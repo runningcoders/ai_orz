@@ -899,3 +899,44 @@ frontend 几何：`properCrossings=0 / resolvedCrossovers=1 / maxBends=3 / route
 **声明值当场实测**（HEAD `1220bd58`）：`graph_runtime.rs` 610 行；`GraphRuntime` 非测试段 `pub(crate)` 方法 **30 个**，与 `REGISTERED` 清单逐字相等（脚本比对 `EQUAL=True`）；`inbox.rs` 576 行。`docs/diagrams/*.json` 收据实测 **0** 个（未入仓）。
 
 **未做人眼视觉复核**：本轮只跑自动化四道门禁 + 读回执几何指标，未在浏览器里逐张目视确认；`frontend` 图的 1 交叉 2 超建议弯道为既有结构，未做重排。
+
+### 2026-11-29 增量同步（3 张重渲染：frontend / think-path / infra，revision → `58a6d287`）
+
+**判定口径**：`archify-source-evidence-data` 的 `nodes{}` 引用路径清单 × **PR 全量 diff 路径**（`git diff --name-only origin/main...HEAD` 119 ∪ `git diff --name-only HEAD` 8 ∪ `git ls-files --others --exclude-standard` 0，去重 **125 条**）求交；rename-aware 与 `--no-renames` 逐位同值（零 rename）。
+
+| 图 | touched | 本批 | 判定 |
+|---|---|---|---|
+| frontend | 4 | **1**（`workspace/live_center.rs`） | **真需刷**：`livepage`（专注浮层实时中心）是该卡的主语组件，本批重写了它的展示语义——「一轮思考」快照从 `outputs: Vec` 改为单 `LiveOutput`（跟真实轮次走、`is_result` 防过程覆盖结果、标题行带思考强度）+ 意图识别 JSON 改走围栏代码块。属组件自身行为变化，不是机械适配 |
+| think-path | 10 | **1**（`cortex/native/http.rs`） | **真需刷**：`cortex` 是「Cortex 慢思考」主语组件，本批在两条协议各补一条让思考可读的通道（Responses `summary:"auto"`、Chat `reasoning_content` 累积并合成展示项），并让 `ThinkOutputEvent` 带出 `thinking_intensity`；`cortex` 副标行数由旧值更新为实测 `4,045 行` |
+| infra | 0 | 0 | **既有腐坏，修**：touched=0 但 `cron` 组件的 source 指向 `src/pkg/cron.rs`，该文件在当前 HEAD 与 `origin/main` 均不存在（`git cat-file -e` 双双失败；实际已迁至 `common/src/schedule/cron.rs`）。全 18 张图 278 条 evidence 路径体检，**唯一缺失就是这一条**。按「图里点名的东西不存在了」= 最硬需更信号处理，与 touched 计数无关 |
+| architecture | 4 | **1**（`cortex/native/http.rs`） | 不刷：`llm` 组件是本批唯一命中，但它在本图是容器级总览的抽象层（sublabel「OpenAI 兼容 /chat」），本批改的是协议内部的可读思考通道与 Chat/Responses 双分支细节，不改变「谁调模型」这层结论。归属承载域是 think-path 图，已刷 |
+| messaging | 5 | 0 | 不刷（`chat.rs` / `dal/message.rs` / `dao/message/mod.rs` / `domain/message/mod.rs` / `awakening.rs` 五个 source 均非本批文件；承载域是「渠道入站归一化 → 路由 → 入站过滤 → MessageDomain → SSE」，与本次专注浮层展示无关）|
+| schedule | 6 | 0 | 不刷（六条 source 全为 `97a38b30` 那笔的账，已由 `24a5beda` 覆盖）|
+| aop | 2 | 0 | 不刷（同上）|
+| search | 4 | 0 | 不刷（四条 source 是 `14c00991` 那笔的账，已由对应图纸笔覆盖）|
+| memory | 3 | 0 | 不刷（`think_loop.rs` 本批未动；记忆四层与检索排序口径未变）|
+| task-project | 3 | 0 | 不刷（`workspace/mod.rs` / `scheduler.rs` / `think_loop.rs` 均非本批；项目/任务状态机与 DAG 未变，本批改的是专注浮层的展示层）|
+| tools | 1 | 0 | 不刷（唯一命中 `think_loop.rs`，本批未动）|
+| a2a / data-model / ontology / org-federation / stats / testing / tool-context | 0 | 0 | 不需更（sources 与 125 条全量路径交集为空）|
+
+**三张改动摘要**：
+
+- **frontend**：`livepage` 副标 → `live_center · SSE · 轮次+强度`；`pages` 副标口径当场实测更新：`72 个页面模块 · 45 条路由` → **`75 个页面模块 · 46 条路由`**（`find frontend/src/pages -name "*.rs" | wc -l` = 75；`pub enum Route` 变体 46 / `#[route(...)]` 标注 46）。「专注浮层实时中心」卡补 2 条（轮次推进 + 结果优先于过程 + 强度入标题行 + 意图 JSON 围栏）。组件 / 连线 / 视图数不变（17 / 17 / 3），卡片 7 不变。
+- **think-path**：`cortex` 副标 `chat 回合 · 3,795 行` → **`chat+responses · 4,045 行`**（`find src/service/dao/cortex -name "*.rs" | xargs wc -l`）。「思考强度」卡补第 7 条（`thinking_intensity` 随输出事件下发，`#[serde(default)]` 保持兼容）；「专注浮层实时思考图」卡补第 8 条（思考结果不再空白的两个协议侧成因）。组件 / 连线 / 视图数不变（18 / 17 / 4），卡片 14 不变。
+- **infra**：`cron` 组件 source `src/pkg/cron.rs`（**已不存在**）→ `common/src/schedule/cron.rs` + `common/src/schedule/occurrence.rs`；副标 `cron.rs` → `common/schedule · 解析 + 展开`；新增第 6 张卡说明下沉理由、失控扫描护栏与本次腐坏修正。组件 16 / 连线 14 / 视图 3 不变，卡片 5 → 6。
+
+**门禁**（三张各四道，全部 exit 0）：`validate` pass（9 artifact checks，0 errors 0 warnings）/ `finalize --browser-check` pass（`ok=true`、`status=pass`、`diagnostics=0`）/ `check` ok=true。`finalize` 首轮用 `review-1`、改 revision 后重编译换 `review-2`（不复用旧目录）。
+
+几何实测（`stages.check.receipt.composition.metrics`）：
+
+| 图 | cross | proper | bendOver | maxBends | stretch | minSeg | labelClr | projPx |
+|---|---|---|---|---|---|---|---|---|
+| frontend | 1 | 0 | 2 | 3 | 1.179 | 24 | 20 | 7.5 |
+| think-path | 0 | 0 | 0 | 2 | 1.00 | 60 | 21.1 | 6.28 |
+| infra | 0 | 0 | 0 | 2 | 1.00 | 24 | 20 | 7.5 |
+
+三张 `visualReviewRecommendation` 均为 **null**（连 advisory 都没有）。frontend 的 1 交叉 + 2 超建议弯道（`pages-hr` 1.179 / `workbench_api` 1.128）与上一轮基线逐项持平，属既有结构路径，本批未做重排。
+
+产物：frontend **869,537 B** sha256 `aae099e82e91a22d…`；think-path **883,190 B** sha256 `9d334927ecfa0544…`；infra **861,094 B** sha256 `c1065972db2f9051…`。`docs/diagrams/*.json` 收据实测 **0**（未入仓）。
+
+**未做人眼视觉复核**：本轮只跑自动化四道门禁 + 读回执几何指标，未在浏览器逐张目视确认。
