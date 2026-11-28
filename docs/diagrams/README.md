@@ -21,13 +21,13 @@
 | [ai-orz-tools.html](./ai-orz-tools.html) | 组件级 | CoreTool 三协议路由（Builtin / HTTP / MCP）+ 工具级凭据契约与身份注入 + 策略拦截与六态授权 + 技能包装配 | 三层调用 / 策略与授权 / 注册与装配 | 06-工具与技能 |
 | [ai-orz-tool-context.html](./ai-orz-tool-context.html) | 组件级 | 工具调用中的上下文（身份）数据流转：声明（`CredentialKind` 的 `UserInfo` / `AgentInfo` 两个非凭据变体 + `field` 白名单 + `binding` 四注入点）→ 解析（`is_identity` 二元分派 + 未命中按来源分叉）→ 注入（`check` 注入 + `base_env` 九键末位硬 insert）→ 使用（git 子进程 4 个 `GIT_*` / commit-msg hook） | 四层主链路 / 失败语义分叉 / 注入与优先级 / 落点实证 | 06-工具与技能 |
 | [ai-orz-aop.html](./ai-orz-aop.html) | 组件级 | pkg/aop 六 Trait + Registry 单例 + 14 类业务消费者（20 处注册 / 10 Sync + 10 Async）+ 3 类 tick 生产者 + context_carrier 贯穿 | 一次事件流转 / 启动顺序 / 生产者与兜底 | 10-异步基建(AOP) |
-| [ai-orz-memory.html](./ai-orz-memory.html) | 组件级 | 四层记忆（Core / Working / Short / Long）+ 两条 JSONL（writer + 旁车索引）+ 三路召回 + 短期记忆索引分层 + 睡眠沉淀 | 四层记忆 / 存储面 / 检索与沉淀 | 03-记忆系统 |
+| [ai-orz-memory.html](./ai-orz-memory.html) | 组件级 | 四层记忆（Core / Working / Short / Long）+ 两条 JSONL（writer + 旁车索引）+ 融合分排序 + 短期记忆索引分层 + 睡眠沉淀（图谱 / 技能 / Soul 三层归位） | 四层记忆 / 存储面 / 检索与沉淀 | 03-记忆系统 |
 | [ai-orz-ontology.html](./ai-orz-ontology.html) | 组件级 | 受控词表 TBox + 属性定义与门闩 + 骨架三元组 + 漂移与有效性治理（口径与现网 `get_ontology_drift_dashboard` / `get_property_effectiveness` 同源） | 读侧链路 / 写入门闩 / 治理面 | 00-总览与架构 |
 | [ai-orz-org-federation.html](./ai-orz-org-federation.html) | 组件级 | 多级组织 + UserRole 并查集继承 + JWT 双模式 + 身份凭证 + 配对码建联与跨组织签名 | 组织与角色 / 认证与凭证 / 联邦组网 | 01-组织与权限 |
 | [ai-orz-task-project.html](./ai-orz-task-project.html) | 组件级 | TaskStatus 六态（含 PendingReview=5）+ 验收闭环 + dependencies DAG（`DependencyReadiness` 单一口径：pending/stale 分箱，创建时未就绪不派发、就绪后按任务去重补发）+ execution_plan / result 增量 + Project 五字段注入；看板/工作台落 `frontend/src/pages/workspace/`（三栏布局 + 固定席位场，`WorkspaceView` 四变体）| 任务状态机 / DAG 与唤醒 / 项目聚合 | 05-任务与项目 |
 | [ai-orz-messaging.html](./ai-orz-messaging.html) | 组件级 | 渠道入站归一化 → 路由策略（含回复仲裁与协作压力）→ 入站过滤（规则门 + 小脑相关性门，渠道无关）→ MessageDomain（builder / delivery）→ 出站媒体分类（MIME 单点判定 / 超限跳过）→ 附件字节流与正文引用 → DAL/DAO → SSE 与唤醒 | 入站与路由 / 编排与投递 / 存储与唤醒 | 04-对话与消息 |
 | [ai-orz-a2a.html](./ai-orz-a2a.html) | 组件级 | Agent Card + JSON-RPC 四方法 + 协议映射与回调 + 30s 轮询兜底 + 联邦签名 | 协议入口 / 结果与兜底 / 联邦与长连接 | 07-外部Agent(A2A) |
-| [ai-orz-search.html](./ai-orz-search.html) | 组件级 | FTS5 全文 + 向量检索 + 图谱遍历三路召回 + 属性精确过滤 + `ids` 直取与 `include_retired` / `include_history` 受控出口 | 工具入口 / 三路召回 / 存储面 | 08-搜索 |
+| [ai-orz-search.html](./ai-orz-search.html) | 组件级 | FTS5 全文 + 向量检索 + 图谱遍历三路召回 + 属性精确过滤 + `ids` 直取与 `include_retired` / `include_history` 受控出口 + 融合排序唯一入口与种子推荐双路径 | 工具入口 / 三路召回 / 存储面 | 08-搜索 |
 | [ai-orz-stats.html](./ai-orz-stats.html) | 组件级 | 业务事件 → AOP 同步消费 → 四类指标落库（含按时序桶的耗时统计）→ 采集器落 pkg/stats/runtime（全局单例，handler 直读）→ 监控 API 与看板 | 采集 / 聚合 / 读取与看板 | 09-统计与监控 |
 | [ai-orz-schedule.html](./ai-orz-schedule.html) | 组件级 | `cron_triggers` 四组顶层参数（When 时间规则三选一 / Who 三字段分工 / What action 列优先回落 payload / How behavior 三值静态决定消费语义） → `common/schedule/` 纯计算（`cron` > `interval` > `run_at` 优先级 · occurrence 展开 · `MAX_SCAN_STEPS=100_000`） → `CronDispatchQueue` 事件驱动派发（`schedule.changed` 即时入队 · 1s tick · 60s 兜底扫 DB · 版本两道防线）→ Scheduler Consumer 租约领取后三分派（SyncMaintenance / AsyncNotify / AsyncAgentWakeup）→ 时刻型按 `fired_at` / Interval 按 `finished_at` 推进 → `TriggerExecEvent` 按「一次 attempt」落 DuckDB `trigger_exec_events`（success / skipped / failed 都记，与 `cron_triggers.total_runs` 配额游标是两张账） → 管理端列表（状态过滤与分页下沉数据端、筛选变更自动重查）与详情页（编辑区按需展开） | 配置写入 / 触发与留痕 / 管理端回读 | 05-任务与项目 |
 | [ai-orz-frontend.html](./ai-orz-frontend.html) | 组件级 | Dioxus WASM 入口 / 路由（45 条）/ 页面模块（72 个 .rs）/ 聊天输入区单一实现（ChatInputArea，页面壳只建信号不读）/ HUD / API 客户端 + 产物预览（HtmlPreview 唯一渲染出口）+ 工作台现场化（workspace/ 十模块，固定席位场 + 5s 场景投影轮询）+ 缓存管理页 + build.rs 产物 | 应用骨架 / 页面与组件 / 数据与产物 | 11-前端应用 |
@@ -752,6 +752,49 @@
 **如实声明**
 - 本次两张图均未做人眼视觉复核（`finalize` 输出 `visualReview: not-requested`）；四道门禁的结构化检查全 pass 不等于人眼观感合格
 - `schedule` 图有一处 `routesOverSuggestedBends=1`（`duckdb → stats_dao`，3 弯道 / stretch 1.34），在阈值内但非零，如实记录
+
+### 2026-11-29 增量同步（2 张重渲染：search / memory，revision → `14c00991`）
+
+**判定基数**：PR 全量已提交 85 条 ∪ 未提交 31 条 ∪ 未跟踪 0 条 = **115 条**（`git diff --name-only origin/main...HEAD` / `git diff --name-only HEAD` / `git ls-files --others --exclude-standard` 三源并集）。每轮重判全部 18 张图，不继承上一轮结论。
+
+**touched 矩阵（只列 >0）**：
+
+| 图 | touched | 命中 | 判定 |
+|---|---|---|---|
+| ai-orz-think-path | 9 | `builder/default.rs`、`awakening.rs`、`graph_runtime.rs`、`inbox*.rs`、`legacy_awaken/context.rs`、`think_loop.rs`、`think_round/runner.rs` | 不刷：命中全部落在既有组件的证据面上，本批只改了沉淀提示词文本与测试，未改变「唤醒 → 小脑 → 轮次 → 轨迹」的拓扑与职责；图内无沉淀分层语义，属承载域之外的细节 |
+| ai-orz-schedule | 6 | `occurrence.rs`、`consumer/scheduler.rs`、`producer/cron_*`、`dal/cron_trigger.rs`、`dao/cron_trigger/sqlite.rs` | 不刷：这些路径属 PR 前段（已刷过 revision `97a38b30`），本批零改动 |
+| ai-orz-messaging | 5 | `chat.rs`、`dal/message.rs`、`dao/message/mod.rs`、`domain/message/mod.rs`、`awakening.rs` | 不刷：`dal/message.rs` 的改动是排序口径收敛（`merge_search_results` 改用统一融合分），属于检索排序的实现细节，不改变「入站归一化 → 路由 → 过滤 → Domain → DAL/DAO → SSE」这条链路；前端 `chat.rs` 属承载域错配 |
+| ai-orz-frontend | 4 | `hr/agent_detail.rs`、`message/chat.rs`、`workspace/live_center.rs`、`workspace/mod.rs` | 不刷：本批前端只有 `knowledge_graph.rs` 一处 `topic: None` 补齐字段（机械适配：调用参数字段新增），四个命中路径均属 PR 前段已刷内容 |
+| ai-orz-search | 4 | `recommend_seed_nodes.rs`、`dao/memory/mod.rs`、`dao/memory/sqlite/knowledge.rs`、`dao/memory/sqlite/mod.rs` | **真需刷**：命中含本图主语组件 `seed`（种子推荐入口签名 + 响应契约变化）与 `kn` / `rel`（DAO 新增度数聚合与种子边裁剪），且本批新增「融合排序唯一入口」这一跨八个检索面的机制，原图 4 张卡完全未覆盖 |
+| ai-orz-memory | 3 | `dal/memory/search.rs`、`dao/memory/sqlite/knowledge.rs`、`think_loop.rs` | **真需刷**：`search` 组件从「三路召回后各自排序」变为「统一融合分排序」，且沉淀语义由两层扩为三层（图谱 / 技能 / Soul），原「睡眠沉淀」卡仍是旧的两层口径 |
+| ai-orz-architecture | 3 | `producer/mod.rs`、`dao/cortex/native/mod.rs`、`awakening.rs` | 不刷：容器级总览的组件副标是「Consumer / Producer」，三处命中均在本图抽象层之下（生产/消费注册行、视觉降级守卫、唤醒入口），三者的分类口径由 aop / tools 图承载 |
+| ai-orz-task-project | 3 | `workspace/mod.rs`、`consumer/scheduler.rs`、`think_loop.rs` | 不刷：`think_loop.rs` 是本批未触及的 PR 前段路径，另两处分别属承载域错配与 2 行注释 |
+| ai-orz-aop | 2 | `producer/cron_dispatch_queue.rs`、`producer/cron_trigger.rs` | 不刷：同 schedule，两处均为 PR 前段已刷（revision `97a38b30`），本批零改动 |
+| ai-orz-tools | 1 | `think_loop.rs` | 不刷：机械适配（形参合并级路径），工具的注册与调用语义未变 |
+| 其余 8 张 | 0 | — | 领域理由：a2a / data-model / ontology / org-federation / stats / testing / tool-context 本批零命中；infra 命中的 `src/pkg/cron.rs` 在当前 HEAD 已不存在（**既有腐坏**，非本批引入：该文件在 `origin/main` 时点亦不存在，属更早批次的 rename/删除未同步），单独记录、本轮不扩范围修 |
+
+**两张重渲染的改动**：
+
+- `ai-orz-search`：`seed` 组件语义从「按连接度推荐」扩展为「topic 融合检索 + 度数补齐」，新增第 6 张卡「融合排序与种子推荐」。结构不变（15 组件 / 15 连线 / 6 卡 / 3 视图），revision `b5eac4ee → 14c00991`。
+- `ai-orz-memory`：「睡眠沉淀」卡改写为三层归位（图谱 / 技能 / Soul，含判据一句话与晋升顺序、`update_agent` 的 soul 字段护栏）；「溯源链」卡补一条「排序只看 `fused_score`」；`search` / `settle` 两个组件副标同步。结构不变（13 组件 / 16 连线 / 5 卡 / 3 视图），revision `b5eac4ee → 14c00991`。
+
+**门禁与产物**：
+
+| 图 | validate | finalize(--browser-check) | check | 产物 | sha256 前 16 |
+|---|---|---|---|---|---|
+| search | exit 0 | exit 0（四道全 pass，diagnostics 0） | exit 0 | 860,936 B | `615e177655b478f6` |
+| memory | exit 0 | exit 0（四道全 pass，diagnostics 0） | exit 0 | 860,243 B | `9f287b023b510ba6` |
+
+几何指标（`check --json` 的 `composition.metrics`）：
+
+- search：`properCrossings=0 / resolvedCrossovers=0 / maxBends=2 / routesOverSuggestedBends=0 / maxStretch=1.0 / minSegmentPx=24 / desktopReadabilityIssues=0 / minProjectedNodeTextPx=7.5` —— 与改造前基线逐项持平。
+- memory：同上逐项持平（`minSegmentPx=73`）。
+
+过程中出现并已修正的两处工艺问题（如实记录）：①首版 search 候选稿复用了 r13 母本，其组件副标已被后续批次改写，重新编译后 `maxBends` 从 2 涨到 4、`routesOverSuggestedBends` 4、`maxStretch` 1.318 —— 判定为母本错配而非门禁问题，改用 r28 已重排母本（`FINAL.json`，与仓内 HTML 同源）后几何回到基线；②新卡 `dot` 取值 `rank` 不在枚举内，被 `schema/enum` 拒，改为 `violet`。两条都不是放宽门禁，是按门禁提示修正输入。
+
+`docs/diagrams/*.json` 实测 **0**（`*.delivery.json` 收据未入仓）。入口三处已同步：`docs/index.html`（memory / search 两张 desc）、`docs/ARCHITECTURE.md`（图清单两行）、本文件（清单两行 + 本节）。
+
+**未做人眼视觉复核**（`visualReview=not-requested`），几何指标与门禁结果为唯一依据。
 
 ## 五、维护约定
 

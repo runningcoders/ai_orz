@@ -341,7 +341,7 @@ data/
 | [docs/diagrams/ai-orz-architecture.html](docs/diagrams/ai-orz-architecture.html) | 总图：三级 workspace、四层单向调用、存储与外部系统、认知架构分层 | 主请求路径 / 异步与 Agent 运行时 / 持久化 |
 | [docs/diagrams/ai-orz-ontology.html](docs/diagrams/ai-orz-ontology.html) | 本体子系统：四条能力线 + 五道门闩 + 治理看板 | 读侧 / 写入门闩 / 治理面 |
 | [docs/diagrams/ai-orz-think-path.html](docs/diagrams/ai-orz-think-path.html) | 思维轨迹：两阶段唤醒 → 快判断 → 输入注入（两层判据：结构同上下文 + 小脑 Choice 多选相关性 → 再 Pick 二选一判意图偏移，循环分批 + token 预算总账，无时间窗、双向缓存、降级放行；跨节点共享状态收在图级运行总线 GraphRuntime）→ 轮次（跨周期收集 + 收尾守卫）→ 相位 → 两段式落盘 → 查询（旁车索引 + seek，PagedResult 分页 + 无项目口径）→ 前端；含思考强度判相对偏移、先验与兜底分离；图引擎激活预算 = 1 + Σ 所在回环上限（declared_loops 推导）+ 总线公开面 30 方法登记 | 一轮思考 / 两阶段唤醒 / 轨迹链路 / 认知分层 |
-| [docs/diagrams/ai-orz-memory.html](docs/diagrams/ai-orz-memory.html) | 记忆子系统：四层记忆 + 两条 JSONL + 三路召回 + 沉淀 | 四层 / 存储面 / 检索与沉淀 |
+| [docs/diagrams/ai-orz-memory.html](docs/diagrams/ai-orz-memory.html) | 记忆子系统：四层记忆 + 两条 JSONL + 融合分排序 + 三层沉淀（图谱 / 技能 / Soul） | 四层 / 存储面 / 检索与沉淀 |
 | [docs/diagrams/ai-orz-tools.html](docs/diagrams/ai-orz-tools.html) | 工具与技能：三层调用 + 凭据编排 + 策略拦截与六态授权 + 技能包 | 三层调用 / 策略与授权 / 注册与装配 |
 | [docs/diagrams/ai-orz-tool-context.html](docs/diagrams/ai-orz-tool-context.html) | 工具调用上下文（身份）数据流转：声明（CredentialKind 的 UserInfo / AgentInfo + field 白名单 + binding）→ 解析（is_identity 二元分派 + 失败语义按来源分叉）→ 注入（check + base_env 九键末位 insert）→ 使用（git 子进程 / commit-msg hook） | 四层主链路 / 失败语义分叉 / 注入与优先级 |
 | [docs/diagrams/ai-orz-aop.html](docs/diagrams/ai-orz-aop.html) | 异步基建：pkg/aop 六 Trait + Registry + 14 类消费者（20 处注册 / 10 Sync + 10 Async）+ 3 生产者 | 一次事件流转 / 启动顺序 / 生产者与兜底 |
@@ -349,7 +349,7 @@ data/
 | [docs/diagrams/ai-orz-task-project.html](docs/diagrams/ai-orz-task-project.html) | 任务与项目：六态状态机（含 PendingReview）+ 验收闭环 + DAG 唤醒（依赖就绪判定下沉 project domain，创建/门闩/补发共用同一口径）+ 制品聚合；看板/工作台落 `pages/workspace/`（三栏 + 固定席位场） | 任务状态机 / DAG 与唤醒 / 项目聚合 |
 | [docs/diagrams/ai-orz-messaging.html](docs/diagrams/ai-orz-messaging.html) | 对话与消息：渠道入站归一化 + 路由策略 + 入站过滤（规则门 + 小脑相关性门）+ MessageDomain（builder / 出站媒体分类 + delivery）+ 附件字节流与正文引用 + SSE | 入站与路由 / 编排与投递 / 存储与唤醒 |
 | [docs/diagrams/ai-orz-a2a.html](docs/diagrams/ai-orz-a2a.html) | 外部 Agent：Agent Card + JSON-RPC 四方法 + 协议映射与回调 + 30s 轮询兜底 | 协议入口 / 结果与兜底 / 联邦与长连接 |
-| [docs/diagrams/ai-orz-search.html](docs/diagrams/ai-orz-search.html) | 搜索：FTS5 + 向量 + 图谱三路召回 + 属性精确过滤 | 工具入口 / 三路召回 / 存储面 |
+| [docs/diagrams/ai-orz-search.html](docs/diagrams/ai-orz-search.html) | 搜索：FTS5 + 向量 + 图谱三路召回 + 属性精确过滤 + 融合排序（fused_score 唯一入口）与种子推荐 | 工具入口 / 三路召回 / 存储面 |
 | [docs/diagrams/ai-orz-stats.html](docs/diagrams/ai-orz-stats.html) | 统计与监控：事件采集（采集器落 pkg/stats/runtime，全局单例）→ AOP 消费 → 四类指标落库 → 监控 API | 采集 / 聚合 / 读取与看板 |
 | [docs/diagrams/ai-orz-schedule.html](docs/diagrams/ai-orz-schedule.html) | 日程与定时调度：`cron_triggers` 四组顶层参数（When / Who / What / How）+ `common/schedule/` 纯计算展开（cron > interval > run_at）→ `CronDispatchQueue` 事件驱动派发（`schedule.changed` 即时入队 + 1s tick + 60s 兜底）→ Scheduler Consumer 租约领取后三分派（SyncMaintenance / AsyncNotify / AsyncAgentWakeup）→ `TriggerExecEvent` 落 DuckDB 执行留痕 → 管理端列表（筛选与分页下沉数据端）与详情页（按需展开编辑） | 配置写入 / 触发与留痕 / 管理端回读 |
 | [docs/diagrams/ai-orz-frontend.html](docs/diagrams/ai-orz-frontend.html) | 前端应用：Dioxus WASM 入口 / 路由（45 条）/ 页面模块（72 个 .rs）/ HUD / API 客户端 + 聊天输入区单一实现（ChatInputArea，页面壳只建信号不读，订阅边界下沉）+ 工作台现场化（workspace/ 十模块）+ 缓存管理页 + 专注浮层文本渲染边界（思考正文/意图走 Markdown，工具详情保原文）+ build.rs | 应用骨架 / 页面与组件 / 数据与产物 |
