@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::components::chat::AgentTracePanel;
 use crate::components::collapsible_content::CollapsibleContent;
+use crate::components::markdown::MarkdownRenderer;
 use crate::hooks::{EventSourceOptions, use_event_source};
 use crate::utils::time::{format_duration, now_ms};
 use common::api::focus::{
@@ -48,6 +49,9 @@ pub struct LiveDetailText {
     pub title: String,
     pub subtitle: String,
     pub body: String,
+    /// `body` 是否为 Markdown 散文（思考输出等）。工具详情是「结构化字段 + JSON
+    /// 载荷」，按 Markdown 折叠换行会破坏可读性，因此显式区分渲染方式。
+    pub markdown: bool,
 }
 
 /// 点击「详情」时交给外层的内容；轨迹类由外层直接渲染完整轨迹面板
@@ -1266,7 +1270,11 @@ pub fn AgentLiveCenter(
                                         }
                                     }
                                     if let Some(intent) = &tool.intent {
-                                        div { class: "mt-1 text-[10px] text-base-content/50", "{intent}" }
+                                        // 模型自述意图常带 Markdown（加粗 / 列表 / 代码），
+                                        // 默认按 Markdown 渲染，避免 `**` 之类的裸标记外露。
+                                        div { class: "mt-1 text-[10px] text-base-content/50",
+                                            MarkdownRenderer { content: intent.clone(), compact: true }
+                                        }
                                     }
                                     if !tool.payload.is_empty() {
                                         CollapsibleContent {
@@ -1354,9 +1362,9 @@ pub fn AgentLiveCenter(
                             CollapsibleContent {
                                 len: text.chars().count(),
                                 max_height: 66,
-                                p { class: "whitespace-pre-wrap text-[11px] leading-snug text-base-content/65",
-                                    "{text}"
-                                }
+                                // Agent 思考结果同样默认 Markdown：模型输出天然带
+                                // 列表 / 强调 / 代码块，纯文本展示会把标记原样漏出。
+                                MarkdownRenderer { content: text.clone(), compact: true }
                             }
                         }
                     }
@@ -1522,6 +1530,13 @@ fn ToolRow(
     on_open_detail: Option<EventHandler<LiveDetail>>,
 ) -> Element {
     let call_id = tool.call_id.clone();
+    // 主行展示的意图文本：模型自述意图优先，缺失时回退参数预览。
+    // 统一走 Markdown 渲染（compact + 单行裁切），避免裸标记外露。
+    let intent_text = tool
+        .intent
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| tool.args_preview.clone());
     let tone = if selected {
         "bg-accent/10 ring-1 ring-accent/25"
     } else {
@@ -1541,8 +1556,9 @@ fn ToolRow(
                 }
                 // 主行内容始终固定为「意图」，完成事件只改状态点与尾部耗时，
                 // 不再切换成结果摘要（避免同一行出现两个时间 + 参数导致重复刷屏）。
-                span { class: "min-w-0 flex-1 truncate text-[10px] text-base-content/35",
-                    "{tool.intent.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or(tool.args_preview.as_str())}"
+                // Markdown 默认渲染：单行裁切，保留加粗 / 行内代码等格式。
+                div { class: "min-w-0 flex-1 max-h-[1.7em] overflow-hidden text-[10px] text-base-content/35",
+                    MarkdownRenderer { content: intent_text.clone(), compact: true }
                 }
                 if let Some(ms) = tool.duration_ms {
                     span { class: "font-mono text-[9px] text-base-content/35", "{format_duration(ms)}" }
@@ -1601,8 +1617,10 @@ fn FeedRow(
                                 "{delta_label(item.delta_ms)}"
                             }
                             span { class: "text-[10px] {kind.tone()}", "{kind.glyph()}" }
-                            span { class: "truncate text-[11px] text-base-content/75",
-                                "{item.title}"
+                            // 信息流标题在工具事件里就是模型自述意图，可能含 Markdown；
+                            // 默认按 Markdown 渲染，单行裁切防止撑高行高。
+                            div { class: "min-w-0 flex-1 max-h-[1.7em] overflow-hidden text-[11px] text-base-content/75",
+                                MarkdownRenderer { content: item.title.clone(), compact: true }
                             }
                             if item.count > 1 {
                                 span { class: "font-mono text-[9px] text-base-content/35",
@@ -1774,6 +1792,7 @@ fn tool_detail_text(tool: &ToolView) -> LiveDetailText {
         title: format!("工具调用 · {}", tool.name),
         subtitle: format!("{} · {}", tool.status, tool.call_id),
         body,
+        markdown: false,
     }
 }
 
@@ -1785,6 +1804,7 @@ fn feed_detail_text(item: &FeedItem) -> LiveDetailText {
             title: item.title.clone(),
             subtitle: item.detail.clone(),
             body: item.payload.clone(),
+            markdown: true,
         };
     }
     let mut body = String::new();
@@ -1805,6 +1825,7 @@ fn feed_detail_text(item: &FeedItem) -> LiveDetailText {
             None => item.kind.label().to_string(),
         },
         body,
+        markdown: false,
     }
 }
 

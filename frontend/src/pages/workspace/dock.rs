@@ -571,8 +571,14 @@ fn FocusDetailOverlay(
                 }
                 if let FocusLeftDetail::LiveText(ref t) = detail {
                     div { class: "hud-glass rounded-lg p-4",
-                        pre { class: "whitespace-pre-wrap break-all font-mono text-xs leading-relaxed text-base-content/75",
-                            "{t.body}"
+                        // 思考正文默认 Markdown（列表 / 加粗 / 代码块）；工具详情
+                        // 是结构化字段 + JSON 载荷，仍按原文预格式展示。
+                        if t.markdown {
+                            MarkdownRenderer { content: t.body.clone() }
+                        } else {
+                            pre { class: "whitespace-pre-wrap break-all font-mono text-xs leading-relaxed text-base-content/75",
+                                "{t.body}"
+                            }
                         }
                     }
                 }
