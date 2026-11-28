@@ -115,12 +115,16 @@ fn messages_to_json(messages: &[ChatMessage]) -> Vec<Value> {
                 content,
             } => Some(json!({"role": "tool", "tool_call_id": tool_call_id, "content": content})),
             // Responses 协议专用变体：本协议丢弃（见函数级注释）
-            ChatMessage::Reasoning { .. } => {
-                log_warn!(
-                    "[cortex_messages_to_json] reasoning message dropped: Chat Completions has no \
-                     reasoning item concept; check api_flavor routing (reasoning items must not \
-                     reach this protocol)"
-                );
+            ChatMessage::Reasoning { item } => {
+                // Chat 侧把 `reasoning_content` 合成成 id=None 的**展示项**，
+                // 回传时静默丢弃；带 id 的 Responses 推理项才是协议错配，需要留痕。
+                if item.id.is_some() {
+                    log_warn!(
+                        "[cortex_messages_to_json] reasoning message dropped: Chat Completions has no \
+                         reasoning item concept; check api_flavor routing (reasoning items must not \
+                         reach this protocol)"
+                    );
+                }
                 None
             }
         })
@@ -318,6 +322,9 @@ fn parse_non_stream_body(text: &str) -> Result<StreamAccumulator> {
             acc.saw_content = true;
             acc.content = content;
         }
+        if let Some(reasoning) = message.reasoning_content.filter(|s| !s.is_empty()) {
+            acc.reasoning_content = reasoning;
+        }
         // 非流式 tool_calls 是完整数组，按数组顺序落槽（无跨 chunk 消歧问题）
         for tc in message.tool_calls.into_iter().flatten() {
             let index = acc.tool_calls.len();
@@ -358,7 +365,8 @@ fn parse_non_stream_body(text: &str) -> Result<StreamAccumulator> {
 /// （否则下游只能看到「参数整包为 null」，病因被永久掩盖，详见本函数内注释）。
 ///
 /// `reasoning_items`：Responses 协议独有的推理项（需上层回传给下一轮）；
-/// Chat Completions 恒传空 Vec。两条协议共用本函数，保证「有 tool_calls → ToolCall
+/// Chat Completions 没有该概念，传空 Vec 时由 `acc.reasoning_content` 合成一条
+/// **仅用于展示**的摘要项。两条协议共用本函数，保证「有 tool_calls → ToolCall
 /// 否则 Final」的判定与参数解析只有一份实现。
 pub(crate) fn finish_think_result(
     ctx: &RequestContext,
@@ -370,6 +378,19 @@ pub(crate) fn finish_think_result(
         .as_ref()
         .map(Usage::to_token_usage)
         .unwrap_or_default();
+
+    // Chat Completions 没有结构化 reasoning item：若 provider 下发了可读的
+    // `reasoning_content`，包成一条 summary 交给 trace / 专注浮层展示。
+    // 回传时 Chat 侧会丢弃 Reasoning 变体（`messages_to_json`），不会污染请求。
+    let reasoning_items = if reasoning_items.is_empty() && !acc.reasoning_content.is_empty() {
+        vec![ReasoningItem {
+            id: None,
+            summary: vec![acc.reasoning_content.clone()],
+            encrypted_content: None,
+        }]
+    } else {
+        reasoning_items
+    };
 
     if acc.saw_index_less_tool_call {
         log_warn!(
@@ -797,6 +818,8 @@ pub(crate) struct StreamAccumulator {
     pub(crate) content: String,
     // 区分「无内容」与「空字符串」（ToolCall.content 的 None/"" 语义对齐非流式）
     pub(crate) saw_content: bool,
+    /// Chat Completions 下发的 `reasoning_content` 累积（部分推理模型会回可读思考）
+    pub(crate) reasoning_content: String,
     /// 是否收到 `[DONE]` 终止标记（流正常结束的证据之一，见 [`check_stream_end`]）
     pub(crate) saw_done: bool,
     /// 最后一次 outcome 标记：`stop` / `length` / `tool_calls` / `content_filter` 等
@@ -827,6 +850,9 @@ impl StreamAccumulator {
             if let Some(c) = choice.delta.content {
                 self.saw_content = true;
                 self.content.push_str(&c);
+            }
+            if let Some(r) = choice.delta.reasoning_content {
+                self.reasoning_content.push_str(&r);
             }
             for tc in choice.delta.tool_calls.into_iter().flatten() {
                 let index = self.resolve_tool_call_index(&tc);
@@ -914,6 +940,8 @@ struct StreamChoice {
 #[derive(Deserialize, Default)]
 struct StreamDelta {
     content: Option<String>,
+    /// 部分推理模型（DeepSeek / vLLM 等）在 Chat 协议下发的可读思考增量
+    reasoning_content: Option<String>,
     tool_calls: Option<Vec<DeltaToolCall>>,
 }
 
@@ -1028,6 +1056,8 @@ struct NonStreamChoice {
 #[derive(Debug, Deserialize)]
 struct NonStreamMessage {
     content: Option<String>,
+    /// 部分推理模型（DeepSeek / vLLM 等）在 Chat 协议下发的可读思考
+    reasoning_content: Option<String>,
     tool_calls: Option<Vec<NonStreamToolCall>>,
 }
 

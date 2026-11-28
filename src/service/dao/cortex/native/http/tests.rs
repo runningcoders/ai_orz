@@ -233,6 +233,38 @@ async fn finish_maps_final_answer_with_default_usage() {
     }
 }
 
+#[tokio::test]
+async fn chat_stream_reasoning_content_is_surfaced_as_summary_item() {
+    let ctx = test_ctx();
+    let mut acc = StreamAccumulator::default();
+    acc.absorb(chunk_of(
+        r#"{"choices":[{"delta":{"reasoning_content":"先想"}}]}"#,
+    ));
+    acc.absorb(chunk_of(
+        r#"{"choices":[{"delta":{"reasoning_content":"再看"}}]}"#,
+    ));
+    acc.absorb(chunk_of(
+        r#"{"choices":[{"delta":{"content":"答"},"finish_reason":"stop"}]}"#,
+    ));
+
+    match finish_think_result(&ctx, acc, Vec::new()) {
+        ThinkResult::Final {
+            content,
+            reasoning_items,
+            ..
+        } => {
+            assert_eq!(content, "答");
+            assert_eq!(reasoning_items.len(), 1);
+            assert_eq!(
+                reasoning_items[0].summary,
+                vec!["先想再看".to_string()],
+                "reasoning_content 应合成为可展示的 summary 项"
+            );
+        }
+        other => panic!("expected final result, got {other:?}"),
+    }
+}
+
 // ==================== 流终止校验（静默截断 → 显式错误） ====================
 
 #[tokio::test]
@@ -548,6 +580,34 @@ async fn parses_non_stream_body_with_content_tool_calls_and_usage() {
             assert_eq!(usage.total_tokens, Some(18));
         }
         other => panic!("expected tool call result, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn chat_non_stream_reasoning_content_is_surfaced_as_summary_item() {
+    let body = r#"{
+        "choices": [{
+            "message": {"content": "answer", "reasoning_content": "先看日志，再定位"},
+            "finish_reason": "stop"
+        }]
+    }"#;
+    let acc = parse_non_stream_body(body).expect("non-stream body parses");
+    assert_eq!(acc.reasoning_content, "先看日志，再定位");
+
+    match finish_think_result(&test_ctx(), acc, Vec::new()) {
+        ThinkResult::Final {
+            content,
+            reasoning_items,
+            ..
+        } => {
+            assert_eq!(content, "answer");
+            assert_eq!(reasoning_items.len(), 1);
+            assert_eq!(
+                reasoning_items[0].summary,
+                vec!["先看日志，再定位".to_string()]
+            );
+        }
+        other => panic!("expected final result, got {other:?}"),
     }
 }
 
