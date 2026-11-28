@@ -217,12 +217,9 @@ struct LiveOutput {
 }
 
 impl LiveOutput {
-    /// 标题行：`R{n} · THOUGHT · 思考强度 {v}`（无强度时省略末段）
+    /// 思考结果块标题：轮次。思考强度已上移到 CORTEX 标题行。
     fn title(&self) -> String {
-        match self.thinking_intensity {
-            Some(v) => format!("R{} · THOUGHT · 思考强度 {}", self.round, v),
-            None => format!("R{} · THOUGHT", self.round),
-        }
+        format!("R{} · THOUGHT", self.round)
     }
 }
 
@@ -1350,16 +1347,41 @@ pub fn AgentLiveCenter(
 
                 // ---- 大脑层：根图（阶段分组）+ 已走过的边 + 轮级子图 ----
                 div { class: "mt-2 border-t border-base-content/10 px-3 pt-2",
-                    div { class: "flex items-center gap-2",
-                        span { class: "font-display text-[9px] tracking-[0.22em] text-base-content/35",
+                    // 标题行：思考强度 + 小脑判定都收敛到这里，避免被正文顶掉。
+                    div { class: "flex min-w-0 items-center gap-2",
+                        span { class: "shrink-0 font-display text-[9px] tracking-[0.22em] text-base-content/35",
                             "CORTEX"
                         }
-                        span { class: "ml-auto font-mono text-[9px] text-base-content/25",
-                            "{live.traversed.len()}/{live.edges.len()} edges"
+                        if let Some(out) = live.output.as_ref() {
+                            if let Some(v) = out.thinking_intensity {
+                                span { class: "shrink-0 font-mono text-[9px] text-base-content/45",
+                                    "思考强度 {v}"
+                                }
+                            }
+                        }
+                        if let Some(line) = &live.cerebellum {
+                            span { class: "min-w-0 flex-1 truncate text-[9px] text-success/80",
+                                "{line}"
+                            }
+                        }
+                    }
+                    // 思考结果紧贴标题行：可展开 / 收起；图流程后置，按需下拉查看。
+                    if let Some(out) = live.output.as_ref() {
+                        div { class: "mt-1.5 border-l-2 border-primary/60 pl-2",
+                            div { class: "text-[9px] tracking-wider text-base-content/30",
+                                "{out.title()}"
+                            }
+                            CollapsibleContent {
+                                len: out.text.chars().count(),
+                                max_height: 66,
+                                // Agent 思考结果同样默认 Markdown：模型输出天然带
+                                // 列表 / 强调 / 代码块，纯文本展示会把标记原样漏出。
+                                MarkdownRenderer { content: out.text.clone(), compact: true }
+                            }
                         }
                     }
                     if !live.stimulus.is_empty() {
-                        div { class: "mt-0.5 truncate text-[10px] italic text-base-content/30",
+                        div { class: "mt-1 truncate text-[10px] italic text-base-content/30",
                             "{brief(&live.stimulus, 42)}"
                         }
                     }
@@ -1396,27 +1418,6 @@ pub fn AgentLiveCenter(
                     // 轮级子图：挂在 deliberate / compact 下的环，不再混进主图
                     for sub in nested_latest.iter() {
                         SubGraphCard { key: "{sub.id}", graph: sub.clone() }
-                    }
-                    if let Some(out) = live.output.as_ref() {
-                        div { class: "mt-1.5 border-l-2 border-primary/60 pl-2",
-                            // 小脑决策行并入标题行，避免被下方正文挤出可视区。
-                            div { class: "flex min-w-0 items-center gap-2 text-[9px] tracking-wider text-base-content/30",
-                                span { class: "shrink-0", "{out.title()}" }
-                                if let Some(line) = &live.cerebellum {
-                                    span { class: "truncate text-success/80", "{line}" }
-                                }
-                            }
-                            CollapsibleContent {
-                                len: out.text.chars().count(),
-                                max_height: 66,
-                                // Agent 思考结果同样默认 Markdown：模型输出天然带
-                                // 列表 / 强调 / 代码块，纯文本展示会把标记原样漏出。
-                                MarkdownRenderer { content: out.text.clone(), compact: true }
-                            }
-                        }
-                    } else if let Some(line) = &live.cerebellum {
-                        // 尚无思考输出时，小脑决策行单独占位（有思考后并入标题行）。
-                        div { class: "mt-1 truncate text-[10px] text-success/80", "{line}" }
                     }
                 }
             }
