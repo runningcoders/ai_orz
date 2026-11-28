@@ -17,6 +17,7 @@ pub fn think_output_event(
     round: usize,
     reasoning: String,
     content: String,
+    thinking_intensity: Option<u8>,
 ) -> ThinkOutputEvent {
     ThinkOutputEvent {
         event_id: common::id::TimeId::generate().to_string(),
@@ -27,6 +28,7 @@ pub fn think_output_event(
         round,
         reasoning,
         content,
+        thinking_intensity,
         created_at: common::constants::utils::current_timestamp_ms(),
     }
 }

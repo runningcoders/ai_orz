@@ -154,6 +154,10 @@ pub struct ThinkOutputEvent {
     pub reasoning: String,
     /// 助手输出预览
     pub content: String,
+    /// 本轮实际下发的思考强度（0–100 分）；`None` = 未下发
+    /// （provider 未配置 `thinking_intensity`，能力开关关闭）
+    #[serde(default)]
+    pub thinking_intensity: Option<u8>,
     /// 服务端事件时间戳（毫秒）
     pub created_at: i64,
 }

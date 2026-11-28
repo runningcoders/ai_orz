@@ -313,6 +313,9 @@ async fn publish_think_output(
         content
             .map(|c| truncate_trace_text(c, TRACE_TEXT_MAX_CHARS))
             .unwrap_or_default(),
+        // 本轮实际下发的思考强度（0–100）：随输出一起带给专注浮层，
+        // 让「思考结果」标题行能直接展示强度，而不是再单列一行小脑决策。
+        deps.call_options.thinking_intensity.map(|v| v.score()),
     );
     crate::pkg::aop::publish(ctx, event).await;
 }
