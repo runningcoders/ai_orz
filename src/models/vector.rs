@@ -387,6 +387,100 @@ pub trait Vectorizable: Send + Sync {
     }
 }
 
+impl SearchMatchInfo {
+    /// 混合检索融合分：语义相似度与关键词相关度**加权相加**。
+    ///
+    /// 语义与关键词是两条互补通道，不是互斥关系：
+    /// - 同一记录同时命中两路 → 两路贡献叠加，分数自然高于只命中一路；
+    /// - 只命中一路 → 另一路记 0，不会被对方"取代"。
+    ///
+    /// # 分项口径
+    /// - 向量：`1 - distance`（clamp 到 `[0, 1]`）
+    /// - 关键词：FTS5 BM25 `rank` 越负越相关 → `|r| / (1 + |r|)`；
+    ///   LIKE 兜底没有 BM25（`fts_rank == None`）但确实命中了关键词 → 记中性分
+    pub fn fused_score(&self) -> f32 {
+        /// 语义分权重：语义是主召回通道
+        const VECTOR_WEIGHT: f32 = 0.6;
+        /// 关键词分权重：词面精确命中是强补充信号
+        const KEYWORD_WEIGHT: f32 = 0.4;
+        /// 关键词命中但拿不到 BM25（短词 LIKE 兜底）时的中性分
+        const KEYWORD_NEUTRAL: f32 = 0.5;
+
+        let vector_score = self
+            .vector_distance
+            .map(|d| (1.0 - d).clamp(0.0, 1.0))
+            .unwrap_or(0.0);
+
+        let keyword_hit = matches!(self.match_type, MatchType::Keyword | MatchType::Hybrid);
+        let keyword_score = if keyword_hit {
+            self.fts_rank
+                .map(|rank| {
+                    let strength = (-rank).max(0.0);
+                    if strength > 0.0 {
+                        strength / (1.0 + strength)
+                    } else {
+                        KEYWORD_NEUTRAL
+                    }
+                })
+                .unwrap_or(KEYWORD_NEUTRAL)
+        } else {
+            0.0
+        };
+
+        vector_score * VECTOR_WEIGHT + keyword_score * KEYWORD_WEIGHT
+    }
+}
+
+/// 同分时的稳定决胜序：Hybrid > Vector > Keyword
+fn match_type_order(match_type: MatchType) -> u8 {
+    match match_type {
+        MatchType::Hybrid => 0,
+        MatchType::Vector => 1,
+        MatchType::Keyword => 2,
+    }
+}
+
+/// 按融合相关性分数降序排序——所有「关键词 + 向量」混合检索的统一排序入口。
+///
+/// - 主序：`SearchMatchInfo::fused_score`（两路加权相加）
+/// - 同分：Hybrid > Vector > Keyword → 向量距离升序 → BM25 升序，保证结果稳定
+///
+/// 传入取 `SearchMatchInfo` 的闭包，即可复用于任意含 `search_match` 字段的实体。
+pub fn sort_by_relevance<T>(
+    items: &mut [T],
+    match_info_of: impl Fn(&T) -> Option<&SearchMatchInfo>,
+) {
+    items.sort_by(|a, b| {
+        let info_a = match_info_of(a);
+        let info_b = match_info_of(b);
+        let score_a = info_a.map(SearchMatchInfo::fused_score).unwrap_or(0.0);
+        let score_b = info_b.map(SearchMatchInfo::fused_score).unwrap_or(0.0);
+
+        score_b
+            .partial_cmp(&score_a)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| {
+                let order_a = info_a.map(|m| match_type_order(m.match_type)).unwrap_or(3);
+                let order_b = info_b.map(|m| match_type_order(m.match_type)).unwrap_or(3);
+                order_a.cmp(&order_b)
+            })
+            .then_with(|| {
+                let dist_a = info_a.and_then(|m| m.vector_distance).unwrap_or(f32::MAX);
+                let dist_b = info_b.and_then(|m| m.vector_distance).unwrap_or(f32::MAX);
+                dist_a
+                    .partial_cmp(&dist_b)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| {
+                let rank_a = info_a.and_then(|m| m.fts_rank).unwrap_or(f32::MAX);
+                let rank_b = info_b.and_then(|m| m.fts_rank).unwrap_or(f32::MAX);
+                rank_a
+                    .partial_cmp(&rank_b)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -407,6 +501,69 @@ mod tests {
     fn test_search_match_info_default_fts_rank_is_none() {
         let info = SearchMatchInfo::default();
         assert!(info.fts_rank.is_none());
+    }
+
+    // ==================== 融合排序（fused_score / sort_by_relevance） ====================
+
+    fn info(match_type: MatchType, distance: Option<f32>, rank: Option<f32>) -> SearchMatchInfo {
+        SearchMatchInfo {
+            match_type,
+            vector_distance: distance,
+            fts_rank: rank,
+            ..Default::default()
+        }
+    }
+
+    /// 双路命中的分数 = 两路贡献相加，必然高于只命中任一路（不是 A 取代 B）
+    #[test]
+    fn fused_score_double_hit_is_sum_of_both_channels() {
+        let hybrid = info(MatchType::Hybrid, Some(0.3), Some(-2.0)).fused_score();
+        let vector_only = info(MatchType::Vector, Some(0.3), None).fused_score();
+        let keyword_only = info(MatchType::Keyword, None, Some(-2.0)).fused_score();
+
+        assert!(hybrid > vector_only);
+        assert!(hybrid > keyword_only);
+        assert!((hybrid - (vector_only + keyword_only)).abs() < 1e-6);
+    }
+
+    /// 短词 LIKE 兜底没有 BM25，但仍有关键词贡献（中性分），不能记为 0
+    #[test]
+    fn fused_score_keyword_without_bm25_gets_neutral_score() {
+        let with_rank = info(MatchType::Keyword, None, Some(-2.0)).fused_score();
+        let like_fallback = info(MatchType::Keyword, None, None).fused_score();
+
+        assert!(like_fallback > 0.0);
+        assert!(with_rank > like_fallback);
+    }
+
+    /// 两路各自单调：向量距离越近越高，BM25 越负（越相关）越高
+    #[test]
+    fn fused_score_is_monotonic_in_both_channels() {
+        let near = info(MatchType::Vector, Some(0.1), None).fused_score();
+        let far = info(MatchType::Vector, Some(0.8), None).fused_score();
+        assert!(near > far);
+
+        let better = info(MatchType::Keyword, None, Some(-5.0)).fused_score();
+        let worse = info(MatchType::Keyword, None, Some(-1.0)).fused_score();
+        assert!(better > worse);
+    }
+
+    /// 统一排序入口：融合分高的在前；同分时 Hybrid > Vector > Keyword
+    #[test]
+    fn sort_by_relevance_orders_by_fused_score() {
+        let mut items = vec![
+            ("keyword", info(MatchType::Keyword, None, Some(-2.0))),
+            ("hybrid", info(MatchType::Hybrid, Some(0.3), Some(-2.0))),
+            ("vector", info(MatchType::Vector, Some(0.3), None)),
+            ("no_match", SearchMatchInfo::default()),
+        ];
+
+        sort_by_relevance(&mut items, |(_, m)| Some(m));
+
+        assert_eq!(items[0].0, "hybrid");
+        assert_eq!(items[1].0, "vector");
+        assert_eq!(items[2].0, "keyword");
+        assert_eq!(items[3].0, "no_match");
     }
 
     // ==================== VectorPayload / VectorFilter 测试 ====================

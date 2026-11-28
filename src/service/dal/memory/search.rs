@@ -2,7 +2,7 @@
 
 use super::{MemoryDalImpl, apply_entity_limit, drop_dangling_relations};
 use crate::models::memory::{LongTermKnowledgeNodePo, Memory, MemoryPo, ShortTermMemoryIndexPo};
-use crate::models::vector::{MatchType, SearchMatchInfo, VectorIndexParams};
+use crate::models::vector::{MatchType, SearchMatchInfo, VectorIndexParams, sort_by_relevance};
 use crate::pkg::RequestContext;
 use crate::service::dao::cortex::CortexDao;
 use crate::service::dao::memory::{MemoryQuery, MemorySearch};
@@ -60,55 +60,8 @@ impl MemoryDalImpl {
         // 「未命名节点」、LLM 拿到「A → ?」的半条信息。
         drop_dangling_relations(&mut results);
 
-        // 4. 统一排序：Hybrid 优先 → Vector 次之 → Keyword/None 最后
-        //    组内排序：Hybrid/Vector 按向量距离升序，Keyword 按 fts_rank 升序（BM25 越小越相关）
-        results.sort_by(|a, b| {
-            let a_type = a.search_match.as_ref().map(|m| m.match_type);
-            let b_type = b.search_match.as_ref().map(|m| m.match_type);
-            let order_a = match a_type {
-                Some(MatchType::Hybrid) => 0,
-                Some(MatchType::Vector) => 1,
-                _ => 2,
-            };
-            let order_b = match b_type {
-                Some(MatchType::Hybrid) => 0,
-                Some(MatchType::Vector) => 1,
-                _ => 2,
-            };
-            order_a.cmp(&order_b).then_with(|| match (a_type, b_type) {
-                (Some(MatchType::Hybrid), Some(MatchType::Hybrid))
-                | (Some(MatchType::Vector), Some(MatchType::Vector)) => {
-                    let a_dist = a
-                        .search_match
-                        .as_ref()
-                        .and_then(|m| m.vector_distance)
-                        .unwrap_or(f32::MAX);
-                    let b_dist = b
-                        .search_match
-                        .as_ref()
-                        .and_then(|m| m.vector_distance)
-                        .unwrap_or(f32::MAX);
-                    a_dist
-                        .partial_cmp(&b_dist)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                }
-                _ => {
-                    let a_rank = a
-                        .search_match
-                        .as_ref()
-                        .and_then(|m| m.fts_rank)
-                        .unwrap_or(f32::MAX);
-                    let b_rank = b
-                        .search_match
-                        .as_ref()
-                        .and_then(|m| m.fts_rank)
-                        .unwrap_or(f32::MAX);
-                    a_rank
-                        .partial_cmp(&b_rank)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                }
-            })
-        });
+        // 4. 统一排序：语义 + 关键词融合分降序（与所有混合检索共用同一套排序口径）
+        sort_by_relevance(&mut results, |m| m.search_match.as_ref());
 
         // 5. 应用 limit
         //
@@ -253,11 +206,15 @@ impl MemoryDalImpl {
             .search_short_term(ctx.clone(), search.clone())
             .await?;
 
-        // 提取 fts_rank 并转换为 Vec<Po> 便于聚合
+        // 提取 fts_rank 并转换为 Vec<Po> 便于聚合；
+        // `keyword_ids` 单独记「命中了关键词」这件事：短词 LIKE 兜底没有 BM25
+        // （`rank == None`），但它确实是关键词命中，不能被当成未命中丢掉。
         let mut fts_ranks: HashMap<String, f32> = HashMap::new();
+        let mut keyword_ids: HashSet<String> = HashSet::new();
         let keyword_pos: Vec<ShortTermMemoryIndexPo> = keyword_results
             .into_iter()
             .map(|(po, rank)| {
+                keyword_ids.insert(po.id.clone());
                 if let Some(r) = rank {
                     fts_ranks.insert(po.id.clone(), r);
                 }
@@ -294,7 +251,7 @@ impl MemoryDalImpl {
         let mut memories = Vec::with_capacity(all_pos.len());
         for po in all_pos {
             let has_vector = vector_scores.contains_key(&po.id);
-            let has_keyword = fts_ranks.contains_key(&po.id);
+            let has_keyword = keyword_ids.contains(&po.id);
             let match_info = if has_vector && has_keyword {
                 // 双命中：向量 + 关键词
                 Some(SearchMatchInfo {
@@ -410,11 +367,15 @@ impl MemoryDalImpl {
             .search_knowledge_nodes(ctx.clone(), search.clone())
             .await?;
 
-        // 提取 fts_rank 并转换为 Vec<Po> 便于聚合
+        // 提取 fts_rank 并转换为 Vec<Po> 便于聚合；
+        // `keyword_ids` 单独记「命中了关键词」这件事：短词 LIKE 兜底没有 BM25
+        // （`rank == None`），但它确实是关键词命中，不能被当成未命中丢掉。
         let mut fts_ranks: HashMap<String, f32> = HashMap::new();
+        let mut keyword_ids: HashSet<String> = HashSet::new();
         let keyword_pos: Vec<LongTermKnowledgeNodePo> = keyword_results
             .into_iter()
             .map(|(po, rank)| {
+                keyword_ids.insert(po.id.clone());
                 if let Some(r) = rank {
                     fts_ranks.insert(po.id.clone(), r);
                 }
@@ -451,7 +412,7 @@ impl MemoryDalImpl {
         let mut nodes = Vec::with_capacity(all_pos.len());
         for po in all_pos {
             let has_vector = vector_scores.contains_key(&po.id);
-            let has_keyword = fts_ranks.contains_key(&po.id);
+            let has_keyword = keyword_ids.contains(&po.id);
             let match_info = if has_vector && has_keyword {
                 // 双命中：向量 + 关键词
                 Some(SearchMatchInfo {

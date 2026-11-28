@@ -789,7 +789,7 @@ async fn do_search(
             }
         }
 
-        // 按向量距离顺序保留命中集：merge_search_results 依赖该顺序打分
+        // 按向量距离顺序保留命中集（去重与融合排序在 merge_search_results 中完成）
         let mut matches = Vec::new();
         for hit in results {
             if let Some(po) = hits_by_id.remove(&hit.row.id) {
@@ -818,53 +818,42 @@ fn merge_search_results(
     vector_matches: Vec<Message>,
     search: &MessageSearch,
 ) -> Vec<Message> {
-    use crate::models::vector::MatchType;
+    use crate::models::vector::{MatchType, sort_by_relevance};
     use std::collections::HashMap;
 
+    // 合并去重：关键词命中作为基底（自带 fts_rank），向量命中补充距离并升级 Hybrid。
+    // 打分与排序统一交给 `sort_by_relevance`：语义 + 关键词加权相加，双路命中叠加。
+    let mut merged: Vec<Message> = Vec::new();
     let mut seen: HashMap<String, usize> = HashMap::new();
 
-    let keyword_weight = 0.7;
-    let vector_weight = 0.3;
-
-    let mut scored_results: Vec<(f64, Message)> = Vec::new();
-
-    let keyword_len = keyword_matches.len() as f64;
-    for (i, msg) in keyword_matches.into_iter().enumerate() {
+    for msg in keyword_matches {
         let id = msg.id().to_string();
         if let std::collections::hash_map::Entry::Vacant(e) = seen.entry(id) {
-            let score = keyword_weight * (1.0 - (i as f64 / keyword_len));
-            e.insert(scored_results.len());
-            scored_results.push((score, msg));
+            e.insert(merged.len());
+            merged.push(msg);
         }
     }
 
-    let vector_len = vector_matches.len() as f64;
-    for (i, msg) in vector_matches.into_iter().enumerate() {
+    for msg in vector_matches {
         let id = msg.id().to_string();
-        let score = vector_weight * (1.0 - (i as f64 / vector_len));
         if let Some(&idx) = seen.get(&id) {
-            let (ref mut total_score, ref mut existing_msg) = scored_results[idx];
-            *total_score += score;
-            if let Some(ref mut match_info) = existing_msg.search_match {
+            let existing = &mut merged[idx];
+            if let Some(match_info) = existing.search_match.as_mut() {
                 match_info.match_type = MatchType::Hybrid;
                 if let Some(distance) = msg.search_match.as_ref().and_then(|m| m.vector_distance) {
                     match_info.vector_distance = Some(distance);
                 }
             }
         } else {
-            seen.insert(id, scored_results.len());
-            scored_results.push((score, msg));
+            seen.insert(id, merged.len());
+            merged.push(msg);
         }
     }
 
-    scored_results.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    sort_by_relevance(&mut merged, |m| m.search_match.as_ref());
 
     let limit = search.filters.limit.unwrap_or(20);
-    scored_results
-        .into_iter()
-        .take(limit)
-        .map(|(_, msg)| msg)
-        .collect()
+    merged.into_iter().take(limit).collect()
 }
 
 fn enrich_ctx(ctx: &RequestContext, po: &MessagePo) -> RequestContext {
