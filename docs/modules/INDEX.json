@@ -3,7 +3,7 @@
   "schema": 1,
   "note": "机器可读知识库索引，由 `make wiki-index` 重建，请勿手工编辑。path 相对 docs/modules/；status 只从文档显式信号推导，未标注表示需人工确认。",
   "total": 683,
-  "total_bytes": 14457650,
+  "total_bytes": 14458256,
   "modules": [
     {
       "id": "00-总览与架构",
@@ -123,7 +123,7 @@
           "path": "00-总览与架构/C-知识/Runtime 领域编排.md",
           "name": "Runtime 领域编排",
           "title": "Runtime 领域编排",
-          "bytes": 39578
+          "bytes": 39586
         },
         {
           "tier": "C-知识",
@@ -1308,7 +1308,7 @@
           "path": "03-记忆系统/C-知识/核心记忆 (Core Memory).md",
           "name": "核心记忆 (Core Memory)",
           "title": "核心记忆 (Core Memory)",
-          "bytes": 17586
+          "bytes": 17718
         },
         {
           "tier": "C-知识",
@@ -3690,7 +3690,7 @@
           "path": "08-搜索/C-知识/知识图谱 traverse：BFS levels 深度返回 + DFS 栈批量预取 edge_cache + IN 列表 400 分块防 999 溢出/知识图谱 traverse：BFS levels 深度返回 + DFS 栈批量预取 edge_cache + IN 列表 400 分块防 999 溢出.md",
           "name": "知识图谱 traverse：BFS levels 深度返回 + DFS 栈批量预取 edge_cache + IN 列表 400 分块防 999 溢出",
           "title": "知识图谱 traverse：BFS levels 深度返回 + DFS 栈批量预取 edge_cache + IN 列表 400 分块防 999 溢出",
-          "bytes": 15797
+          "bytes": 16046
         },
         {
           "tier": "C-知识",
@@ -3711,7 +3711,7 @@
           "path": "08-搜索/C-知识/知识图谱搜索.md",
           "name": "知识图谱搜索",
           "title": "知识图谱搜索",
-          "bytes": 28060
+          "bytes": 28233
         },
         {
           "tier": "C-知识",
@@ -4735,8 +4735,8 @@
           "tier": "C-知识",
           "path": "11-前端应用/C-知识/recommend_seed_nodes 种子节点推荐：三因子打分 0.45 连通度 0.35 内容丰富度 0.2 分享权重 + KnowledgeGraph 组件两端复用/recommend_seed_nodes 种子节点推荐：三因子打分 0.45 连通度 0.35 内容丰富度 0.2 分享权重 + KnowledgeGraph 组件两端复用.md",
           "name": "recommend_seed_nodes 种子节点推荐：三因子打分 0.45 连通度 0.35 内容丰富度 0.2 分享权重 + KnowledgeGraph 组件两端复用",
-          "title": "recommend_seed_nodes 种子节点推荐：度数排序（入边+出边）Top N + published 度数持平决胜 + KnowledgeGraph 组件两端复用 + Agent 神经工具免绑定",
-          "bytes": 17143
+          "title": "recommend_seed_nodes 种子节点推荐：主题融合检索优先 + 度数补齐（含零度数节点）+ Agent 归属加权 + 一跳邻域 hint + KnowledgeGraph 组件两端复用",
+          "bytes": 16943
         },
         {
           "tier": "C-知识",
@@ -4932,7 +4932,7 @@
           "path": "11-前端应用/C-知识/记忆搜索功能.md",
           "name": "记忆搜索功能",
           "title": "记忆搜索功能",
-          "bytes": 17718
+          "bytes": 17962
         },
         {
           "tier": "C-知识",
