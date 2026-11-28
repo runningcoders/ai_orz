@@ -207,10 +207,13 @@ struct NestedGraph {
 struct LiveOutput {
     /// 1 基轮次
     round: usize,
-    /// 推理摘要 + 助手输出（可能为空：纯工具调用轮）
+    /// 展示文本（非空）：一般场景是 reasoning；意图识别是最终 JSON 或 reasoning
     text: String,
     /// 本轮实际下发的思考强度（0–100）；None = provider 未启用
     thinking_intensity: Option<u8>,
+    /// 是否为意图识别的最终结果（JSON）。用于防止后续只有 reasoning 的轮次
+    /// 覆盖掉已有结果。
+    is_result: bool,
 }
 
 impl LiveOutput {
@@ -713,35 +716,39 @@ impl LiveState {
         let content = ev.content.trim();
 
         // 这里是 THOUGHT 面板，展示的是「思考」：
-        // - 意图识别：`content` 才是最终结果（INTENT_ANALYSIS JSON），必须展示并用
-        //   代码块包裹；`reasoning` 只是过程，不能和 JSON 混进同一个代码块。
-        // - 其他场景：只展示 `reasoning`。`content` 往往是即将发送的最终 message，
-        //   由聊天区负责展示，这里不重复。
-        let display_text = if output_as_code(&ev.scene) {
+        // - 意图识别：`content` 是最终结果（INTENT_ANALYSIS JSON），用代码块包裹；
+        //   没有 content 时用 reasoning 兜底，但已有结果后不再被 reasoning 覆盖。
+        // - 其他场景：只展示 `reasoning`；`content` 是最终 message，由聊天区展示。
+        let is_intent = output_as_code(&ev.scene);
+        let (display_text, is_result) = if is_intent {
             if !content.is_empty() {
-                format!("```json\n{content}\n```")
+                (format!("```json\n{content}\n```"), true)
+            } else if !reasoning.is_empty() && !self.output.as_ref().is_some_and(|o| o.is_result) {
+                (reasoning.to_string(), false)
             } else {
-                reasoning.to_string()
+                // 没有新内容，且已有结果：保留原展示，不让空轮次/过程内容顶掉结果。
+                return;
             }
         } else {
-            reasoning.to_string()
+            if reasoning.is_empty() {
+                // 没有新的 reasoning：保留上一条思考。
+                return;
+            }
+            (reasoning.to_string(), false)
         };
-        let brief_text = if output_as_code(&ev.scene) && !content.is_empty() {
+        let brief_text = if is_intent && !content.is_empty() {
             content
         } else {
             display_text.as_str()
         };
         let round = ev.round + 1;
-        // 即使本轮没有 assistant 文本（纯工具调用），也要更新「当前轮」快照：
-        // 标题行必须跟着真实轮次走，不能停在最后一条带文本的输出上。
+        // 只有拿到新的有价值内容才替换：标题行、强度、正文一起更新。
         self.output = Some(LiveOutput {
             round,
             text: display_text.clone(),
             thinking_intensity: ev.thinking_intensity,
+            is_result,
         });
-        if display_text.is_empty() {
-            return;
-        }
         // 信息流优先展示「思考内容摘要」，而不是「第 N 轮思考」这类占位标题；
         // 完整思考正文放在 payload 里，点击「详情」可到左侧大宽页查看。
         self.push_feed(
@@ -1392,27 +1399,23 @@ pub fn AgentLiveCenter(
                     }
                     if let Some(out) = live.output.as_ref() {
                         div { class: "mt-1.5 border-l-2 border-primary/60 pl-2",
-                            div { class: "text-[9px] tracking-wider text-base-content/30",
-                                "{out.title()}"
+                            // 小脑决策行并入标题行，避免被下方正文挤出可视区。
+                            div { class: "flex min-w-0 items-center gap-2 text-[9px] tracking-wider text-base-content/30",
+                                span { class: "shrink-0", "{out.title()}" }
+                                if let Some(line) = &live.cerebellum {
+                                    span { class: "truncate text-success/80", "{line}" }
+                                }
                             }
-                            if out.text.is_empty() {
-                                // 纯工具调用轮：标题行继续按真实轮次推进，正文显式说明
-                                // 本轮没有文本，避免看起来「卡在上一轮」。
-                                div { class: "mt-0.5 text-[10px] text-base-content/30",
-                                    "本轮无思考输出"
-                                }
-                            } else {
-                                CollapsibleContent {
-                                    len: out.text.chars().count(),
-                                    max_height: 66,
-                                    // Agent 思考结果同样默认 Markdown：模型输出天然带
-                                    // 列表 / 强调 / 代码块，纯文本展示会把标记原样漏出。
-                                    MarkdownRenderer { content: out.text.clone(), compact: true }
-                                }
+                            CollapsibleContent {
+                                len: out.text.chars().count(),
+                                max_height: 66,
+                                // Agent 思考结果同样默认 Markdown：模型输出天然带
+                                // 列表 / 强调 / 代码块，纯文本展示会把标记原样漏出。
+                                MarkdownRenderer { content: out.text.clone(), compact: true }
                             }
                         }
-                    }
-                    if let Some(line) = &live.cerebellum {
+                    } else if let Some(line) = &live.cerebellum {
+                        // 尚无思考输出时，小脑决策行单独占位（有思考后并入标题行）。
                         div { class: "mt-1 truncate text-[10px] text-success/80", "{line}" }
                     }
                 }
