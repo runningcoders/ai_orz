@@ -247,12 +247,15 @@ fn continue_to_think() -> NodeOutcome {
 ///
 /// 只取 `ReasoningItem.summary`（provider 主动给出的可读摘要）；
 /// `encrypted_content` 是私有密文，绝不进入轨迹（沿用 RoundDigest 的排除红线）。
+///
+/// 这里**不截断**：专注浮层要展示完整思考。落盘体积由 [`build_trace_round`]
+/// 统一按 `TRACE_TEXT_MAX_CHARS` 限制，展示与存储两条路径互不影响。
 fn reasoning_summaries(result: &ThinkResult) -> Vec<String> {
     result
         .reasoning_items()
         .iter()
         .flat_map(|item| item.summary.iter())
-        .map(|s| truncate_trace_text(s, TRACE_TEXT_MAX_CHARS))
+        .cloned()
         .filter(|s| !s.is_empty())
         .collect()
 }
@@ -281,7 +284,11 @@ fn build_trace_round(
     ThinkTraceRound {
         round: round + 1,
         assistant_text,
-        reasoning,
+        // 展示侧用完整 reasoning；真正落盘的轨迹必须限长（列表扫描型数据）。
+        reasoning: reasoning
+            .into_iter()
+            .map(|s| truncate_trace_text(&s, TRACE_TEXT_MAX_CHARS))
+            .collect(),
         tool_calls,
         input_tokens,
         output_tokens,
@@ -293,8 +300,10 @@ fn build_trace_round(
     }
 }
 
-/// 细节层上报：一轮思考的推理摘要 + 助手输出预览
+/// 细节层上报：一轮思考的推理摘要 + 助手输出（完整，不截断）
 ///
+/// 专注浮层需要看到完整内容，因此事件侧不做长度限制；
+/// 轨迹落盘体积由 [`build_trace_round`] 统一控制。
 /// 发布失败不影响主流程（AOP publish 内部吞掉序列化错误），事件也不落库。
 async fn publish_think_output(
     deps: &RoundDeps,
@@ -310,9 +319,7 @@ async fn publish_think_output(
         &deps.trace_id,
         deps.wake_round_index(local_round),
         reasoning.join("\n"),
-        content
-            .map(|c| truncate_trace_text(c, TRACE_TEXT_MAX_CHARS))
-            .unwrap_or_default(),
+        content.unwrap_or_default().to_string(),
         // 本轮实际下发的思考强度（0–100）：随输出一起带给专注浮层，
         // 让「思考结果」标题行能直接展示强度，而不是再单列一行小脑决策。
         deps.call_options.thinking_intensity.map(|v| v.score()),
