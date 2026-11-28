@@ -202,6 +202,27 @@ struct NestedGraph {
     route_tick: u64,
 }
 
+/// 专注浮层「一轮思考」快照：标题行（轮次 + 思考强度）与正文
+#[derive(Debug, Clone, Default, PartialEq)]
+struct LiveOutput {
+    /// 1 基轮次
+    round: usize,
+    /// 推理摘要 + 助手输出（可能为空：纯工具调用轮）
+    text: String,
+    /// 本轮实际下发的思考强度（0–100）；None = provider 未启用
+    thinking_intensity: Option<u8>,
+}
+
+impl LiveOutput {
+    /// 标题行：`R{n} · THOUGHT · 思考强度 {v}`（无强度时省略末段）
+    fn title(&self) -> String {
+        match self.thinking_intensity {
+            Some(v) => format!("R{} · THOUGHT · 思考强度 {}", self.round, v),
+            None => format!("R{} · THOUGHT", self.round),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 struct LiveState {
     /// 事件计数（兼作 feed id）
@@ -229,7 +250,12 @@ struct LiveState {
     /// 仍在跑的图数量（awaken / settle / 轮级图各自独立）
     running_graphs: usize,
     graphs: Vec<String>,
-    outputs: Vec<(usize, String)>,
+    /// 最近一次「一轮思考」的输出（标题行 + 正文）
+    ///
+    /// 必须是**最新到达**的一轮，而不是「最后一条带文本的输出」：
+    /// 纯工具调用轮没有 assistant 文本，若丢弃这些轮，标题行会一直停在
+    /// 上一个有文本的轮次（实测长任务会卡在意图分析的第 3 轮）。
+    output: Option<LiveOutput>,
     cerebellum: Option<String>,
     tools: Vec<ToolView>,
     feed: Vec<FeedItem>,
@@ -270,7 +296,7 @@ impl LiveState {
         self.nested_ids.clear();
         self.running_ids.clear();
         self.running_graphs = 0;
-        self.outputs.clear();
+        self.output = None;
         self.cerebellum = None;
         self.push_feed(
             FeedKind::Lifecycle,
@@ -421,7 +447,7 @@ impl LiveState {
             self.edges.clear();
             self.traversed.clear();
             self.route_tick = 0;
-            self.outputs.clear();
+            self.output = None;
             self.cerebellum = None;
             // 新 run 的现场重新计数；旧 run 的收尾事件即使迟到也不会再减
             self.running_ids.clear();
@@ -683,38 +709,48 @@ impl LiveState {
     }
 
     fn apply_output(&mut self, ev: ThinkOutputEvent) {
-        let mut text = String::new();
-        if !ev.reasoning.trim().is_empty() {
-            text.push_str(ev.reasoning.trim());
-        }
-        if !ev.content.trim().is_empty() {
-            if !text.is_empty() {
-                text.push('\n');
+        let reasoning = ev.reasoning.trim();
+        let content = ev.content.trim();
+
+        // 这里是 THOUGHT 面板，展示的是「思考」：
+        // - 意图识别：`content` 才是最终结果（INTENT_ANALYSIS JSON），必须展示并用
+        //   代码块包裹；`reasoning` 只是过程，不能和 JSON 混进同一个代码块。
+        // - 其他场景：只展示 `reasoning`。`content` 往往是即将发送的最终 message，
+        //   由聊天区负责展示，这里不重复。
+        let display_text = if output_as_code(&ev.scene) {
+            if !content.is_empty() {
+                format!("```json\n{content}\n```")
+            } else {
+                reasoning.to_string()
             }
-            text.push_str(ev.content.trim());
-        }
-        if text.is_empty() {
-            return;
-        }
+        } else {
+            reasoning.to_string()
+        };
+        let brief_text = if output_as_code(&ev.scene) && !content.is_empty() {
+            content
+        } else {
+            display_text.as_str()
+        };
         let round = ev.round + 1;
-        match self.outputs.iter_mut().find(|(r, _)| *r == round) {
-            Some(slot) => slot.1 = text.clone(),
-            None => {
-                self.outputs.push((round, text.clone()));
-                if self.outputs.len() > 8 {
-                    self.outputs.drain(..self.outputs.len() - 8);
-                }
-            }
+        // 即使本轮没有 assistant 文本（纯工具调用），也要更新「当前轮」快照：
+        // 标题行必须跟着真实轮次走，不能停在最后一条带文本的输出上。
+        self.output = Some(LiveOutput {
+            round,
+            text: display_text.clone(),
+            thinking_intensity: ev.thinking_intensity,
+        });
+        if display_text.is_empty() {
+            return;
         }
         // 信息流优先展示「思考内容摘要」，而不是「第 N 轮思考」这类占位标题；
         // 完整思考正文放在 payload 里，点击「详情」可到左侧大宽页查看。
         self.push_feed(
             FeedKind::Think,
             &format!("think:{round}"),
-            brief(&text, 72),
-            format!("第 {round} 轮思考 · {} 字", text.chars().count()),
+            brief(brief_text, 72),
+            format!("第 {round} 轮思考 · {} 字", display_text.chars().count()),
             FeedMeta::payload(format!(
-                "场景：{}\n轮次：第 {round} 轮\n\n{text}",
+                "场景：{}\n轮次：第 {round} 轮\n\n{display_text}",
                 scene_label(&ev.scene)
             )),
         );
@@ -1354,17 +1390,25 @@ pub fn AgentLiveCenter(
                     for sub in nested_latest.iter() {
                         SubGraphCard { key: "{sub.id}", graph: sub.clone() }
                     }
-                    if let Some((round, text)) = live.outputs.last() {
+                    if let Some(out) = live.output.as_ref() {
                         div { class: "mt-1.5 border-l-2 border-primary/60 pl-2",
                             div { class: "text-[9px] tracking-wider text-base-content/30",
-                                "R{round} · THOUGHT"
+                                "{out.title()}"
                             }
-                            CollapsibleContent {
-                                len: text.chars().count(),
-                                max_height: 66,
-                                // Agent 思考结果同样默认 Markdown：模型输出天然带
-                                // 列表 / 强调 / 代码块，纯文本展示会把标记原样漏出。
-                                MarkdownRenderer { content: text.clone(), compact: true }
+                            if out.text.is_empty() {
+                                // 纯工具调用轮：标题行继续按真实轮次推进，正文显式说明
+                                // 本轮没有文本，避免看起来「卡在上一轮」。
+                                div { class: "mt-0.5 text-[10px] text-base-content/30",
+                                    "本轮无思考输出"
+                                }
+                            } else {
+                                CollapsibleContent {
+                                    len: out.text.chars().count(),
+                                    max_height: 66,
+                                    // Agent 思考结果同样默认 Markdown：模型输出天然带
+                                    // 列表 / 强调 / 代码块，纯文本展示会把标记原样漏出。
+                                    MarkdownRenderer { content: out.text.clone(), compact: true }
+                                }
                             }
                         }
                     }
@@ -1743,6 +1787,14 @@ fn scene_label(scene: &str) -> &str {
         "" => "待命",
         other => other,
     }
+}
+
+/// 场景输出是否为结构化 JSON（当前只有意图识别：intent-analyze）
+///
+/// 这类输出按 Markdown 散文渲染会丢失结构，统一包成围栏代码块，
+/// 让实时卡片与左侧详情都走代码容器。
+fn output_as_code(scene: &str) -> bool {
+    scene == "intent-analyze"
 }
 
 fn phase_order() -> [&'static str; 7] {
