@@ -52,12 +52,12 @@ source_files:
 
 | 文件 | 角色 | 内容摘要 | 锚点 |
 |------|------|---------|------|
-| memory.rs (trait) | 对外签名 | TraverseParams 三参数：seed_node_ids(起始点数组；None = 从 recommend_seed_nodes 里先取 Top5) / traversal_depth(默认 3，>5 强制 truncate 防爆炸) / traversal_strategy(BFS/DFS) | `:L139-L164` |
-| memory.rs (impl 总入口) | 策略分发 | 按 strategy enum dispatch → BFS 调 traverse_bfs / DFS 调 traverse_dfs → 结果 nodes + edges 过 `apply_visibility_filter(agent_id + published_flag)` 共享过滤 | `:L518-L577` |
+| memory.rs (trait) | 对外签名 | TraverseParams：seed_node_ids(起始点数组；为空时由上游 search_memory 用关键词命中节点作种子，遍历本身不内部调 recommend_seed_nodes) / traversal_depth(默认 3，>5 强制 truncate 防爆炸) / traversal_strategy(BFS/DFS) | `:L139-L164` |
+| memory.rs (impl 总入口) | 策略分发 | 按 strategy enum dispatch → BFS 调 traverse_bfs / DFS 调 traverse_dfs → 结果 nodes + edges 过 `drop_dangling_relations()`（只丢端点不在本批的边，不按归属 / published 过滤） | `:L518-L577` |
 | memory.rs (traverse_bfs) | BFS 分层实现 | queue<(node_id, level)> + visited HashSet；每 pop 一批同 level 节点 → fetch_nodes_by_ids 批量 → edges IN_CHUNK_SIZE 拉 → 推入 ordered_levels[level] | `:L805-L890` |
 | memory.rs (traverse_dfs) | DFS 栈批量预取 | stack + edge_cache<NodeId, Vec<Edge>> + fetched_flag HashSet<NodeId>；每次 edge_cache miss 时，「当前栈上所有未 fetched 的节点」→ IN_CHUNK_SIZE 批量查，结果进 cache | `:L891-L990` |
 | memory.rs (list_relations_batch) | 关系批量查 + IN 分块 + Active 过滤 + 闭括号修复 | from_ids + to_ids 两 Vec → 按 IN_CHUNK_SIZE=400 zip 分块 → 每块 SQL "WHERE from_id IN (...) OR to_id IN (...) AND status = Active" → 全部块 UNION ALL 拼接后按 created_at ASC 重排；**2026-09-18 增量 1**：KnowledgeRelationStatus 字段，查询默认只取 Active 边；**2026-09 增量 2（6a529bf5）**：动态 SQL 拼接 IN 列表必须用闭括号包裹（测试断言 SELECT ... WHERE id IN (...) 而不是 SELECT ... WHERE id IN ... 无闭括号）；list_relations_batch 先查 IN 列表存在性再拼接，防止空 ids 产生非法 SQL | `:L653-L720` |
-| memory.rs (fetch_nodes_by_ids) | 节点批量查 + IN 分块 | ids Vec → IN_CHUNK_SIZE 400 分块 → 每块 query_knowledge_nodes(Query { ids: chunk, .. }) → 结果去重 → 共享可见性过滤 | `:L721-L804` |
+| memory.rs (fetch_nodes_by_ids) | 节点批量查 + IN 分块 | ids Vec → IN_CHUNK_SIZE 400 分块 → 每块 query_knowledge_nodes(Query { ids: chunk, .. }) → 结果去重 → 不施加归属过滤（蜂巢共享，仅受软删除 status 约束） | `:L721-L804` |
 | common api/memory.rs | DTO | TraverseKnowledgeGraphResponse：nodes 是去重节点、edges 是去重关系带 weight、ordered_levels 是 BFS/DFS 分层顺序（严格按层，前端渲染顺序的唯一来源）| 见 common DTO |
 
 **章节来源**
@@ -74,7 +74,7 @@ Handler / Domain 调用方
   │  TraverseKnowledgeGraphParams { seed_node_ids, depth, strategy }
   ▼
 traverse_knowledge_graph() (总入口)
-  ├─ seed_node_ids 未传 → 内部先 recommend_seed_nodes(ctx, agent_id, limit=5) 取 Top5 作为默认起点
+  ├─ seed_node_ids 未传且 traversal_depth>0 → 上游 search_memory 先用关键词检索命中的知识节点作种子，再沿图展开（不会内部调用 recommend_seed_nodes）
   ├─ strategy == BFS → traverse_bfs()
   │     ├─ queue<(id, level)> 队列推进
   │     ├─ per-level fetch_nodes_by_ids() (IN_CHUNK_SIZE 400 分块)
@@ -83,9 +83,9 @@ traverse_knowledge_graph() (总入口)
         ├─ stack + visited + fetched_flag + edge_cache
         └─ cache miss → 栈前沿批量预取（一次性拉当前栈上所有未 fetched 的节点的边）
   ▼
-  共享出口：apply_visibility_filter()
-        ├─ 仅保留：node.agent_id == 传入 agent_id  OR  node.is_published = true
-        └─ 对应的 edge 两端节点都保留的 edge 才保留（否则孤立孤立端要被剔除）
+  共享出口：drop_dangling_relations()
+        ├─ 遍历不按归属 / published 过滤：知识节点蜂巢共享，邻居不因属于他人被丢弃
+        └─ 端点不在本批（种子 + 已取回邻居）内的边一律丢弃，绝不让半条边进入结果
   ▼
 TraverseKnowledgeGraphResponse { nodes, edges, ordered_levels }
 ```

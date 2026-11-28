@@ -324,7 +324,7 @@ AW --> PB["PromptBuilder"]
   - delete(memory)：删除短期/长期并清理向量索引。
   - search(search)：混合搜索（keyword/vector）。
   - query(query)：通用查询（agent_id/status/type）。
-  - recommend_seed_nodes(agent_id, limit)：推荐知识图谱起点。
+  - recommend_seed_nodes(agent_id, topic, limit)：推荐知识图谱起点（topic 走语义+关键词融合检索，不足按度数补齐；无 topic 纯度数排序；返回种子 + 一跳邻域）。
   - traverse_knowledge_graph(seed_node_ids, max_depth, max_breadth, strategy)：图谱遍历。
   - load_and_settle(agent_id, limit)：短期沉淀为长期（Domain settle_pending 编排 + DAL mark_short_term_settled）。
   - rebuild_vectors()：重建向量索引。
