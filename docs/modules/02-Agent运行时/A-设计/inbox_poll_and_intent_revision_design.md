@@ -167,7 +167,9 @@ RoundState.injected_ids
 
 **预算总账契约**（2026-11-28 审核后定稿）：预算在 `build_deps_with_backend` 按模型上下文容量派生**一次**，存进唤醒级 `InboxState.remaining_inbox_tokens`（`None` = 无上限）。`collect` 只接受一个「剩余预算」入参、返回「本次实际用量 `used_tokens`」；三个挂点（`poll_front` / `poll_round` / `poll_exit`）各自读当前剩余值传入，完成后在外部做 `剩余 -= 实际用量` 扣减（`InboxState::spend_inbox_tokens`）。返回「实际用量」而非「剩余量」，让预算为零 / 无预算上限等情形仍有明确语义。批次内的退出判据用「是否有候选被预算挡下」，不依赖 `used >= budget`（后者在 token 数不整除预算时永不成立，会空耗小脑刷完整库）。
 
-图引擎的**激活预算必须同步调整**，否则不是降级而是 `runner` 报错（「无合法候选」）：
+图引擎的**激活预算必须同步调整**，否则不是降级而是 `runner` 报错（「无合法候选」）。
+
+> **2026-11-28 更新**：下表的手写数字已全部下线——预算改为「`1 + Σ 所在回环上限`」由 `blueprint::declared_loops()` 推导，新增回边只需登记回环；漏登记由 `every_back_edge_is_covered_by_a_declared_loop` 在测试期拦下（不再等到运行期 Internal）。下表仅作历史对照。
 
 | 节点 | 现值 | 新值 |
 |---|---|---|
