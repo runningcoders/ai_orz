@@ -825,3 +825,34 @@
 **门禁（三次迭代的过程如实记录，不写成一次过）**：候选稿首版 `validate` 连挂两次（`schema/maxItems` sources 超 3 条、`schema/enum` 组件 type 非枚举值），第三次 `architecture/component-sublabel-overflow`（inbox 副标 188px > 172px）；改法都是**改候选稿降粒度**，未放宽任何阈值。几何上先试 `think_loop → graph_runtime` 一条 emphasis 边（引入 `maxBends=4` / `routesOverSuggestedBends=2` / `minSegmentPx=21`），再试 `graph_runtime → inbox` 一条（降为 `maxBends=3` / `routesOverSuggestedBends=1` / `stretch=1.207`），最终判「该关系不属拓扑边」**直接不画边**，几何回到与基线逐项持平。三次 `finalize` 分别用 `review-1` / `review-2` / `review-3` 三个新 `--out-dir`（沿用会撞 `viewer/evidence-path-conflict`）。终版 `validate`（9 checks）→ `finalize --browser-check`（validate / deliver / check / browser-check 四道全 pass、diagnostics=0）→ `check`，全部 exit 0。`docs/diagrams/*.json` = **0**（收据未入仓），图内 **25 条证据路径 / 18 个证据节点 / referenceCount=27 全部 MISSING=0**，`meta.repository.revision` = `404d746e`（已推送 commit，非孤儿锚点）。
 
 **已知局限**：本轮**未做人眼视觉复核**（`visualReview=not-requested`），几何指标全绿≠视觉观感合格。
+
+### 2026-11-28 增量同步（2 张重渲染，revision → `1220bd58`）
+
+**判定口径**：`archify-source-evidence-data` 的 `nodes{}` 引用路径清单 × **PR 全量 diff 路径**（`{ git diff --name-only origin/main...HEAD; git diff --name-only HEAD; git ls-files --others --exclude-standard; } | sort -u`，**85 条**）求交。本批未提交改动 6 条仅用于切笔分组，**不用于判图**。
+
+| 图 | touched | 本批命中 | 判定 |
+|---|---|---|---|
+| think-path | **8** | **1**（`graph_runtime.rs`） | **真需刷**（命中图的主语组件 `graph_runtime` 与 `think_loop`；本批把公开面登记做成测试期硬断言、副标声明值 553 行 → 610 行，且 `think_loop` sublabel 的「三层预算」现由 `declared_loops()` 推导）|
+| frontend | **4** | **1**（`workspace/live_center.rs`） | **真需刷**（`livepage` 是「专注浮层实时中心」这一卡的主语组件，本批重写了它的文本渲染语义——思考正文/意图改 Markdown、工具详情保原文，属该组件自身行为变化，不是调用签名级机械适配）|
+| architecture | 3 | 0 | 不刷（命中 `producer/mod.rs` / `cortex/native/mod.rs` / `awakening.rs` 三个 source，本批均未被本次两笔改动触及；`revision` 落后属历史笔次，逐图重判后语义层未变）|
+| messaging | 4 | 0 | 不刷（`message/mod.rs`、`dao/message/mod.rs`、`awakening.rs`、`chat.rs` 四个 source 本批未动；`exclude_ids` 与 `message_type_in` 是上一轮 `d35b06da`/`404d746e` 的账，已在 PR 全量基数内被计入 touched，但该图承载的是「消息三身份 / 出站附件 / 入站过滤」层，查询参数扩列不改变该层结论）|
+| task-project | 3 | 0 | 不刷（`workspace/mod.rs` / `scheduler.rs` / `think_loop.rs` 均非本批文件；项目/任务状态机与 DAG 未变）|
+| schedule | 6 | 0 | 不刷（六条 source 全为 2026-11-28 凌晨 `97a38b30` 那笔的账，上一轮 `24a5beda` 已重渲染，`revision` 已覆盖）|
+| aop | 2 | 0 | 不刷（同上，`97a38b30` 的账已被上一轮图纸笔覆盖）|
+| memory / tools | 各 1 | 0 | 不刷（唯一命中 `think_loop.rs`，本批未动该文件；记忆四层与工具注册面未变）|
+| a2a / data-model / infra / ontology / org-federation / search / stats / testing / tool-context | 0 | 0 | 不需更（sources 与 85 条全量路径交集为空）|
+
+**既有腐坏（本轮新发现，未修，如实登记）**：`infra` 图的 `cron` 组件 source 指向 `src/pkg/cron.rs`，该文件**已不存在**（其余 17 张图 0 缺失）。它不在 85 条 diff 路径内，故非本批引入；按「不在本批范围不扩面」原则本轮不动，留作下一轮独立修复项。
+
+**两张改动摘要**：
+
+- **think-path**：`graph_runtime` 组件副标 `553 行 · 共享状态 + 锁中毒分级` → **`610 行 · 共享状态 + 锁中毒分级 + 公开面登记`**；「图级运行总线 GraphRuntime（2026-11-28 新增）」卡补第 5 条（30 个 `pub(crate)` 方法被 `graph_runtime_public_surface_is_registered` 逐字钉死）；「三层思考预算」卡补第 4 条（节点激活预算 = 1 + Σ 所在回环上限，由 `declared_loops()` 推导；回边未被声明回环覆盖时测试期失败）。组件 / 连线 / 视图数不变（18 / 20 / 5），卡片 14 不变。
+- **frontend**：「专注浮层实时中心（2026-11-24 新增）」卡补第 7 条（文本渲染边界：思考正文与模型自述意图走 `MarkdownRenderer`，工具详情是结构化字段 + JSON 载荷故保原文，由 `LiveDetailText.markdown` 显式区分）。组件 / 连线 / 视图数不变（17 / 20 / 4），卡片 7 不变。几何残留与基线持平：`properCrossings=0`、`resolvedCrossovers=1`、`routesOverSuggestedBends=2`（`pages-hr` 1.179 / `workbench_api` 1.128），三条均属既有路径。
+
+**门禁**（两张各四道，全部 exit 0）：`validate` pass（9 artifact checks, 0 errors 0 warnings）/ `finalize --browser-check` pass（`gates={validate:pass, deliver:pass, check:pass, browser-check:pass}`，`diagnostics=0`）/ `check` ok=true。
+think-path 几何：`properCrossings=0 / maxBends=2 / routesOverSuggestedBends=0 / minSegmentPx=60 / minProjectedNodeTextPx=6.28`；产物 **882,517 B**，sha256 `eb4b17a0c1723101…`。
+frontend 几何：`properCrossings=0 / resolvedCrossovers=1 / maxBends=3 / routesOverSuggestedBends=2 / minSegmentPx=24 / minProjectedNodeTextPx=7.5`；产物 **868,771 B**，sha256 `31c04e5fc22a955b…`。
+
+**声明值当场实测**（HEAD `1220bd58`）：`graph_runtime.rs` 610 行；`GraphRuntime` 非测试段 `pub(crate)` 方法 **30 个**，与 `REGISTERED` 清单逐字相等（脚本比对 `EQUAL=True`）；`inbox.rs` 576 行。`docs/diagrams/*.json` 收据实测 **0** 个（未入仓）。
+
+**未做人眼视觉复核**：本轮只跑自动化四道门禁 + 读回执几何指标，未在浏览器里逐张目视确认；`frontend` 图的 1 交叉 2 超建议弯道为既有结构，未做重排。
