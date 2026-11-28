@@ -4,7 +4,9 @@
 //! 全部藏在 `match think_result` 的分支里，漏一个分支就是静默丢路径；
 //! 现在是显式的边，可以被断言。
 
-use super::blueprint::{MAX_LOOP_ROUNDS, legacy_awaken_blueprint};
+use super::blueprint::{
+    MAX_LOOP_ROUNDS, declared_loops, derived_max_activations, legacy_awaken_blueprint,
+};
 use super::discover_node::MAX_DISCOVERY_ROUNDS;
 use super::nodes::{EXIT_MAX_ROUNDS, map_think_result, sample_results};
 use super::poll_node::{NODE_POLL_EXIT, NODE_POLL_FRONT};
@@ -110,6 +112,72 @@ fn every_node_declares_an_activation_budget() {
     }
 }
 
+/// 每节点预算必须与 `declared_loops()` 的推导完全一致，且总和受 `max_steps` 兜底
+#[test]
+fn activation_budgets_are_derived_from_declared_loops() {
+    let bp = blueprint();
+    let loops = declared_loops();
+    let mut total = 0usize;
+    for node in &bp.nodes {
+        let derived = derived_max_activations(&node.id, &loops);
+        assert_eq!(
+            node.budget.max_activations,
+            Some(derived),
+            "node {} budget is not derived from declared loops",
+            node.id
+        );
+        total += derived;
+    }
+    assert!(
+        bp.limits.max_steps >= total,
+        "max_steps {} < derived budgets sum {}",
+        bp.limits.max_steps,
+        total
+    );
+}
+
+/// 回边覆盖：边集里静态可见的每个环，都必须被某条已声明回环覆盖
+///
+/// 这是「新增回边忘记同步预算表」的机制化拦截：故障从运行期 Internal
+/// 前移成测试失败，而不是等上线后在「无合法候选」处收场。
+#[test]
+fn every_back_edge_is_covered_by_a_declared_loop() {
+    let bp = blueprint();
+    let loops = declared_loops();
+    let reachable = |start: &str, target: &str| -> bool {
+        let mut stack = vec![start];
+        let mut seen = std::collections::HashSet::new();
+        while let Some(cur) = stack.pop() {
+            if cur == target {
+                return true;
+            }
+            if !seen.insert(cur) {
+                continue;
+            }
+            stack.extend(
+                bp.edges
+                    .iter()
+                    .filter(|e| e.from == cur)
+                    .map(|e| e.to.as_str()),
+            );
+        }
+        false
+    };
+    for e in &bp.edges {
+        // 回边：`to` 能沿其它边走回 `from`
+        if reachable(&e.to, &e.from) {
+            let covered = loops.iter().any(|l| {
+                l.members.contains(&e.from.as_str()) && l.members.contains(&e.to.as_str())
+            });
+            assert!(
+                covered,
+                "back edge {} -> {} lies on a cycle but is not covered by any declared loop",
+                e.from, e.to
+            );
+        }
+    }
+}
+
 #[test]
 fn loop_nodes_budget_is_explicitly_loosened() {
     let bp = blueprint();
@@ -120,19 +188,20 @@ fn loop_nodes_budget_is_explicitly_loosened() {
             .and_then(|n| n.budget.max_activations)
     };
     // 回环上的节点必须允许多次出现；其余默认一次。
-    // ⚠️ 断言的是常量本身而不是抄下来的字面量 —— 抄一份数字到这里就是第三份真相：
-    // 改了蓝图而这里没改，测试照样绿，运行时却在别处静默停车。
+    // 预算 = 1 + Σ 所在回环上限：prepare/deliberate 同时在 overflow、
+    // discovery、absorption 三条环上；compact 不在 discovery 环上。
+    // ⚠️ 断言的是常量推导式而不是抄下来的字面量 —— 抄一份数字到这里就是第三份真相。
     assert_eq!(
         budget_of("prepare"),
-        Some(MAX_LOOP_ROUNDS + MAX_ABSORPTIONS_PER_WAKE)
+        Some(1 + MAX_LOOP_ROUNDS + MAX_DISCOVERY_ROUNDS + MAX_ABSORPTIONS_PER_WAKE)
     );
     assert_eq!(
         budget_of("deliberate"),
-        Some(MAX_LOOP_ROUNDS + MAX_ABSORPTIONS_PER_WAKE)
+        Some(1 + MAX_LOOP_ROUNDS + MAX_DISCOVERY_ROUNDS + MAX_ABSORPTIONS_PER_WAKE)
     );
     assert_eq!(
         budget_of("compact"),
-        Some(MAX_LOOP_ROUNDS.saturating_sub(1) + MAX_ABSORPTIONS_PER_WAKE)
+        Some(1 + MAX_LOOP_ROUNDS + MAX_ABSORPTIONS_PER_WAKE)
     );
     assert_eq!(budget_of("intent"), Some(1 + MAX_ABSORPTIONS_PER_WAKE));
     assert_eq!(
@@ -388,7 +457,7 @@ fn thinking_graph_blueprint_wires_full_loop() {
     );
     assert_eq!(
         budget("prepare"),
-        Some(MAX_LOOP_ROUNDS + MAX_ABSORPTIONS_PER_WAKE)
+        Some(1 + MAX_LOOP_ROUNDS + MAX_DISCOVERY_ROUNDS + MAX_ABSORPTIONS_PER_WAKE)
     );
 }
 

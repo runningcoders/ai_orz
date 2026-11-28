@@ -39,9 +39,9 @@
 //! 两条都会省掉一次完整 LLM 调用。
 //!
 //! discover 节点自带软预算（`MAX_DISCOVERY_ROUNDS`，见 discover_node.rs），
-//! 蓝图硬预算 = 软预算 + 1：多出的那一次激活留给软预算先判——**零模型调用**
-//! 优雅退出（no_new_findings → force_compact 收尾）；硬预算只是兜底（软预算
-//! 判断被绕过时引擎也不会排出更下一个 discover）。两层同值时软预算永远
+//! 蓝图硬预算由回环推导后为 `1 + 软预算 + 吸收预算`：初始那一次留给软预算先判——
+//! **零模型调用**优雅退出（no_new_findings → force_compact 收尾）；硬预算只是兜底
+//! （软预算判断被绕过时引擎也不会排出更下一个 discover）。若两者同值，软预算会
 //! 先撞硬预算的「无合法候选 → run 终止」，唤醒链会以 Internal 收场。
 
 use super::discover_node::MAX_DISCOVERY_ROUNDS;
@@ -74,6 +74,62 @@ pub const MAX_LOOP_ROUNDS: usize = 8;
 pub(crate) const SIGNAL_NEW_FINDINGS: &str = "new_findings";
 /// 无新线索：不走回环，经 `force_compact` 压缩退出收尾
 pub(crate) const SIGNAL_NO_NEW_FINDINGS: &str = "no_new_findings";
+
+/// 一条回环的预算声明
+///
+/// 回环成员 + 迭代上限是**唯一真相**：节点激活预算由 `1 + Σ 所在回环上限`
+/// 推导，不再逐节点手写。新增回边时若忘记登记，`every_back_edge_is_covered_by_a_declared_loop`
+/// 会在测试期失败，而不是运行期走到「无合法候选」的 Internal。
+pub(crate) struct LoopBudget {
+    /// 环上会重复出现的节点
+    pub members: &'static [&'static str],
+    /// 该环在一轮 run 内额外迭代的次数上限
+    pub cap: usize,
+}
+
+/// 溢出 → 压缩 → 重装配
+pub(crate) const LOOP_OVERFLOW: &[&str] = &["prepare", "deliberate", "compact"];
+/// max_rounds → discover → retrieve 再检索
+pub(crate) const LOOP_DISCOVERY: &[&str] = &["retrieve", "prepare", "deliberate", "discover"];
+/// 新输入吸收：回 intent 修订 / 尾插转向，都会让下游重入
+pub(crate) const LOOP_ABSORPTION: &[&str] = &[
+    "intent",
+    NODE_POLL_FRONT,
+    NODE_POLL_EXIT,
+    "retrieve",
+    "prepare",
+    "deliberate",
+    "compact",
+    "discover",
+    "force_compact",
+];
+
+/// 本图声明的全部回环（预算推导与回边覆盖测试共用同一份真相）
+pub(crate) fn declared_loops() -> Vec<LoopBudget> {
+    vec![
+        LoopBudget {
+            members: LOOP_OVERFLOW,
+            cap: MAX_LOOP_ROUNDS,
+        },
+        LoopBudget {
+            members: LOOP_DISCOVERY,
+            cap: MAX_DISCOVERY_ROUNDS,
+        },
+        LoopBudget {
+            members: LOOP_ABSORPTION,
+            cap: MAX_ABSORPTIONS_PER_WAKE,
+        },
+    ]
+}
+
+/// 节点激活预算 = 初始 1 次 + 它所在每条回环的迭代上限之和
+pub(crate) fn derived_max_activations(node_id: &str, loops: &[LoopBudget]) -> usize {
+    1 + loops
+        .iter()
+        .filter(|l| l.members.contains(&node_id))
+        .map(|l| l.cap)
+        .sum::<usize>()
+}
 
 pub fn legacy_awaken_blueprint() -> Result<ThinkPathBlueprint> {
     let mut bp = ThinkPathBuilder::new("legacy_awaken")
@@ -132,35 +188,19 @@ pub fn legacy_awaken_blueprint() -> Result<ThinkPathBlueprint> {
         .edge(NODE_POLL_EXIT, "consolidate", Some(SIGNAL_EXIT_DONE))
         .edge("deliberate", "consolidate", Some(SIGNAL_CANCELLED))
         .limits(PathLimits {
-            // 各节点激活预算之和 ≈ 61，96 留出余量；仍是回环死循环的硬护栏
+            // 预算之和（推导后）= 69，96 留出余量；仍是回环死循环的硬护栏
             max_steps: 96,
             ..PathLimits::default()
         })
         .build()?;
 
-    // 只有「允许重复出现」的节点才显式放开预算，其余保持默认一次。
-    // 卡点哲学：图维度看回环总数（激活预算 + max_steps 护栏），周期内部的
-    // 轮次分配由 think loop 自决（每周期满额重启，见 nodes.rs DeliberateNode）。
-    // `compact` 比 `prepare` 少一次：第 N 次 prepare 才有第 N-1 次压缩；
-    // `retrieve` / `discover` 是新发现回环的配对预算：N 轮再识别 = N 次新词
-    // 回检索 + 1 次初始检索，discover 再多 1 次激活留给软预算优雅退出。
-    //
-    // 新输入挂点的预算按「最多吸收 `MAX_ABSORPTIONS_PER_WAKE` 次」推导：
-    // 每次吸收无论是回 intent 还是尾插，都会让下游节点再次进入。意图/挂点
-    // 是 `1 + 吸收次数`；轮级节点叠加各自的周期预算。漏算会在「无合法候选」
-    // 处报错收场，而不是优雅降级。
+    // 激活预算由回环结构推导，而不是逐节点手写：
+    //   预算 = 1（初始）+ Σ 该节点所在回环的迭代上限
+    // 新增回边只需登记 `declared_loops()` 里的一条回环；忘记登记会被
+    // `every_back_edge_is_covered_by_a_declared_loop` 在测试期拦下。
+    let loops = declared_loops();
     for node in bp.nodes.iter_mut() {
-        node.budget.max_activations = Some(match node.id.as_str() {
-            "intent" => 1 + MAX_ABSORPTIONS_PER_WAKE,
-            NODE_POLL_FRONT => 1 + MAX_ABSORPTIONS_PER_WAKE,
-            NODE_POLL_EXIT => 1 + MAX_ABSORPTIONS_PER_WAKE,
-            "prepare" | "deliberate" => MAX_LOOP_ROUNDS + MAX_ABSORPTIONS_PER_WAKE,
-            "compact" => MAX_LOOP_ROUNDS.saturating_sub(1) + MAX_ABSORPTIONS_PER_WAKE,
-            "force_compact" => 1 + MAX_ABSORPTIONS_PER_WAKE,
-            "retrieve" => MAX_DISCOVERY_ROUNDS + 1 + MAX_ABSORPTIONS_PER_WAKE,
-            "discover" => MAX_DISCOVERY_ROUNDS + 1 + MAX_ABSORPTIONS_PER_WAKE,
-            _ => 1,
-        });
+        node.budget.max_activations = Some(derived_max_activations(&node.id, &loops));
     }
     Ok(bp)
 }

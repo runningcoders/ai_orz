@@ -20,7 +20,7 @@
 //! 新词时回 retrieve 再检索，无新词时走 force_compact 压缩退出。
 
 use super::backend::{CompactInput, DiscoverInput, IntentInput, ThinkBackend, ThinkInput};
-use super::blueprint::MAX_LOOP_ROUNDS;
+use super::blueprint::{declared_loops, derived_max_activations};
 use super::context::{AwakenDeps, RetrievalPack, build_deps_with_backend, read_bus};
 use super::nodes::{
     EXIT_CANCELLED, EXIT_CLARIFY, EXIT_DIRECT, EXIT_FINAL, EXIT_MAX_ROUNDS, NODE_CONSOLIDATE,
@@ -37,7 +37,6 @@ use crate::pkg::policy::decision::{DecisionAnswers, DecisionRequest, DecisionVal
 use crate::pkg::think_path::{ContextKey, LoadDepth, NodeSignal, ThinkBus, ThinkNode};
 use crate::service::dal::brain::{BrainDal, DecisionOutcome};
 use crate::service::domain::runtime::compaction::CompactOutcome;
-use crate::service::domain::runtime::inbox::MAX_ABSORPTIONS_PER_WAKE;
 use crate::service::domain::runtime::inbox_intent_shift::QUESTION_ID;
 use crate::service::domain::runtime::types::{IntentAnalysis, ThinkLoopResult, ThinkingOptions};
 use async_trait::async_trait;
@@ -935,10 +934,10 @@ async fn deliberation_error_propagates(pool: SqlitePool) {
 #[sqlx::test]
 async fn loop_budget_exhaustion_errors_instead_of_returning_ok(pool: SqlitePool) {
     let ctx = init_env(pool);
-    // 一路溢出：`prepare / deliberate` 各能出现
-    // `MAX_LOOP_ROUNDS + MAX_ABSORPTIONS_PER_WAKE` 次（新输入吸收的预留额度），
-    // `compact` 比之少一次。队列按新预算给足，下一次 prepare 无处可去时应中断。
-    let loop_capacity = MAX_LOOP_ROUNDS + MAX_ABSORPTIONS_PER_WAKE;
+    // 一路溢出：`prepare / deliberate` 的预算由回环推导（overflow + discovery +
+    // absorption），`compact` 比之少 discovery 那一份。队列按推导预算给足，
+    // 下一次 prepare 无处可去时应中断。
+    let loop_capacity = derived_max_activations("prepare", &declared_loops());
     let backend = ScriptedBackend::new(
         (0..loop_capacity)
             .map(|_| ThinkLoopResult::ContextOverflow {

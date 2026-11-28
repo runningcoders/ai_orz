@@ -550,4 +550,61 @@ mod tests {
         assert_eq!(runtime.note_retrieve_search(), 2);
         assert_eq!(runtime.retrieve_search_count(), 2);
     }
+
+    /// 总线公开面登记：`GraphRuntime` 新增/删除 `pub(crate)` 方法必须同步本清单
+    ///
+    /// 节点通过总线拿到的是**命令式契约**（推进游标、扣注入预算……），
+    /// `NodeContract.writes` 覆盖不到。方法面一旦膨胀，总线就会重新变成上帝对象。
+    /// 这里把 30 条隐式契约钉死：任何漂移都会让测试变红，迫使评审时确认
+    /// 「这个能力是否应该落在节点的 Input trait，而不是再加一个裸访问器」。
+    #[test]
+    fn graph_runtime_public_surface_is_registered() {
+        const REGISTERED: &[&str] = &[
+            "new",
+            "queried_terms",
+            "record_queried_terms",
+            "discovery_rounds",
+            "note_discovery_round",
+            "note_retrieve_search",
+            "retrieve_search_count",
+            "set_queried_terms",
+            "set_discovery_rounds",
+            "set_judge_dal",
+            "record_resources",
+            "take_collected",
+            "inbox_absorptions",
+            "inbox_remaining_tokens",
+            "inbox_collect",
+            "inbox_record_judged",
+            "inbox_advance_revision",
+            "inbox_advance_round",
+            "inbox_advance_supplement",
+            "inbox_take_revision",
+            "inbox_fallback_revision",
+            "inbox_clear_pending_turn",
+            "inbox_take_resume_append_and_pending",
+            "inbox_absorbed_attachment_ids",
+            "inbox_injected_ids",
+            "compaction_slot",
+            "set_compaction_slot",
+            "intent_seed_slot",
+            "take_intent_seed",
+            "intent_seed_messages",
+        ];
+        let actual: Vec<String> = include_str!("graph_runtime.rs")
+            .lines()
+            .filter_map(|line| {
+                let line = line.trim();
+                let rest = line
+                    .strip_prefix("pub(crate) fn ")
+                    .or_else(|| line.strip_prefix("pub(crate) async fn "))?;
+                Some(rest.split('(').next()?.trim().to_string())
+            })
+            .collect();
+        assert_eq!(
+            actual, REGISTERED,
+            "GraphRuntime 公开面发生漂移：新增/删除方法必须同步本清单，并确认该能力\
+             是否应落在节点 Input trait，而不是再加一个裸访问器"
+        );
+    }
 }
