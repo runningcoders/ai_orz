@@ -900,7 +900,7 @@ frontend 几何：`properCrossings=0 / resolvedCrossovers=1 / maxBends=3 / route
 
 **未做人眼视觉复核**：本轮只跑自动化四道门禁 + 读回执几何指标，未在浏览器里逐张目视确认；`frontend` 图的 1 交叉 2 超建议弯道为既有结构，未做重排。
 
-### 2026-11-29 增量同步（3 张重渲染：frontend / think-path / infra，revision → `58a6d287`）
+### 2026-11-29 增量同步（3 张重渲染：frontend / think-path / infra，revision → `d5929086`）
 
 **判定口径**：`archify-source-evidence-data` 的 `nodes{}` 引用路径清单 × **PR 全量 diff 路径**（`git diff --name-only origin/main...HEAD` 119 ∪ `git diff --name-only HEAD` 8 ∪ `git ls-files --others --exclude-standard` 0，去重 **125 条**）求交；rename-aware 与 `--no-renames` 逐位同值（零 rename）。
 
@@ -937,6 +937,10 @@ frontend 几何：`properCrossings=0 / resolvedCrossovers=1 / maxBends=3 / route
 
 三张 `visualReviewRecommendation` 均为 **null**（连 advisory 都没有）。frontend 的 1 交叉 + 2 超建议弯道（`pages-hr` 1.179 / `workbench_api` 1.128）与上一轮基线逐项持平，属既有结构路径，本批未做重排。
 
-产物：frontend **869,537 B** sha256 `aae099e82e91a22d…`；think-path **883,190 B** sha256 `9d334927ecfa0544…`；infra **861,094 B** sha256 `c1065972db2f9051…`。`docs/diagrams/*.json` 收据实测 **0**（未入仓）。
+产物：frontend **869,537 B** sha256 `b84ab11a6d85f1d9…`；think-path **883,644 B** sha256 `e32e92edde9b1102…`；infra **861,094 B** sha256 `5e71aabda1b1f75b…`。三张 revision 均指向**代码终笔** `d5929086`（图纸笔自身不再改代码树）。
+**重编译记录（如实）**：本轮 finalize 跑了四轮 —— `review-1`（rev `7e901e42`）→ `review-2`（rev `58a6d287`，我提交后用户又补了 `is_result` 防覆盖与标题行合并小脑决策）→ `review-3`（rev `0c85e855`，用户把「展示不截断 / 落盘限长」分离）→ `review-4`（rev `980b7f0d`，**用户最终把落盘截断也取消**，`TRACE_TEXT_MAX_CHARS` 整条删除，展示与落盘统一保留完整文本，仅工具入参/结果预览仍限 500 字）。每轮换新 `--out-dir`，不复用旧目录；三张最终指标见上表。
+第 4 轮之后 pre-push 的 clippy 报 1 处 `iter_overeager_cloned`（`reasoning_summaries` 里 `.cloned().filter()` 顺序），按「门禁红只改代码不放宽门禁」修为 `.filter().cloned()` 并 amend 进代码笔 ⇒ 代码终笔由 `980b7f0d` 变为 **`b8eb5851`**，因此三张图又重编译了一次（`review-5`）。
+**代价如实记**：think_trace 每轮 reasoning / assistant_text 不再有 2,000 字符上限，单条轨迹行体积上界变为当轮模型输出长度；轨迹是列表扫描型数据（按 agent 分页 + 旁车索引 seek），单行变长会抬高单页字节数与解析成本——若后续观察到轨迹文件增长过快，应回到「落盘限长」而不是砍展示。
+`docs/diagrams/*.json` 收据实测 **0**（未入仓）。
 
 **未做人眼视觉复核**：本轮只跑自动化四道门禁 + 读回执几何指标，未在浏览器逐张目视确认。
