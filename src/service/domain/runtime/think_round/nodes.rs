@@ -8,10 +8,7 @@ use super::blueprint::{
     SIGNAL_CONTINUE, SIGNAL_EXIT, SIGNAL_FINAL, SIGNAL_REDIRECT, SIGNAL_REFLECT, SIGNAL_TOOL_CALLS,
 };
 use super::deps::RoundDeps;
-use super::state::{
-    OutputKind, RoundState, TRACE_TEXT_MAX_CHARS, pending_tool_trace, tool_result_preview,
-    truncate_trace_text,
-};
+use super::state::{OutputKind, RoundState, pending_tool_trace, tool_result_preview};
 use crate::models::cortex_types::{ChatMessage, ThinkResult};
 use crate::models::events::ThinkRoundEvent;
 use crate::pkg::agent_runtime_state::AgentRuntimeStateManager;
@@ -248,15 +245,14 @@ fn continue_to_think() -> NodeOutcome {
 /// 只取 `ReasoningItem.summary`（provider 主动给出的可读摘要）；
 /// `encrypted_content` 是私有密文，绝不进入轨迹（沿用 RoundDigest 的排除红线）。
 ///
-/// 这里**不截断**：专注浮层要展示完整思考。落盘体积由 [`build_trace_round`]
-/// 统一按 `TRACE_TEXT_MAX_CHARS` 限制，展示与存储两条路径互不影响。
+/// 展示与落盘都使用**完整文本**，不做长度截断。
 fn reasoning_summaries(result: &ThinkResult) -> Vec<String> {
     result
         .reasoning_items()
         .iter()
         .flat_map(|item| item.summary.iter())
-        .cloned()
         .filter(|s| !s.is_empty())
+        .cloned()
         .collect()
 }
 
@@ -284,11 +280,7 @@ fn build_trace_round(
     ThinkTraceRound {
         round: round + 1,
         assistant_text,
-        // 展示侧用完整 reasoning；真正落盘的轨迹必须限长（列表扫描型数据）。
-        reasoning: reasoning
-            .into_iter()
-            .map(|s| truncate_trace_text(&s, TRACE_TEXT_MAX_CHARS))
-            .collect(),
+        reasoning,
         tool_calls,
         input_tokens,
         output_tokens,
@@ -327,13 +319,12 @@ async fn publish_think_output(
     crate::pkg::aop::publish(ctx, event).await;
 }
 
-/// 把非空文本截断为可落盘的预览
+/// 助手文本落盘：完整保留（空文本返回 None）
 fn assistant_preview(content: &str) -> Option<String> {
-    let preview = truncate_trace_text(content, TRACE_TEXT_MAX_CHARS);
-    if preview.is_empty() {
+    if content.is_empty() {
         None
     } else {
-        Some(preview)
+        Some(content.to_string())
     }
 }
 
