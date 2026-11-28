@@ -161,6 +161,12 @@ fn sleep_initial_messages_carry_full_task_and_forbid_short_term_write() {
     // 为凑产出制造低价值节点 / 重复节点，把图谱写脏。
     assert!(system.contains("本轮什么都不做就是成功"), "{system}");
     assert!(system.contains("不是「每批必须产出节点」"), "{system}");
+    // 三层沉淀模型：Soul / 图谱 / 技能。回归守住 Soul 有落点、工具面点名 update_agent，
+    // 否则沉淀只会长知识、不会成长人格。
+    assert!(system.contains("三层沉淀模型"), "{system}");
+    assert!(system.contains("能写成步骤 → 技能"), "{system}");
+    assert!(system.contains("update_agent"), "{system}");
+    assert!(system.contains("Soul 沉淀"), "{system}");
 
     let user = match &msgs[1] {
         ChatMessage::User { content } => content,
