@@ -176,13 +176,14 @@ pub trait RuntimeMemory: Send + Sync {
         memory_ids: &[String],
     ) -> Result<usize>;
 
-    /// 推荐知识图谱起点节点（按关联度数 Top N）
+    /// 推荐知识图谱起点节点（主题 / Agent 相关优先，度数兜底）
     async fn recommend_seed_nodes(
         &self,
         ctx: RequestContext,
         agent_id: Option<String>,
+        topic: Option<String>,
         limit: usize,
-    ) -> Result<Vec<crate::models::memory::SeedNodeRecommendation>>;
+    ) -> Result<crate::models::memory::SeedNodeRecommendationResult>;
 
     /// 获取知识图谱全量数据（全局点线视图：R1 仅知识节点+关系边 / R2 双端活跃 / R4 度数仅计生效边）
     async fn get_knowledge_graph(

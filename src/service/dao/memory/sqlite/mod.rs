@@ -162,6 +162,12 @@ memory_dao_impl! {
     list_incoming_relations(ctx: RequestContext, target_id: &str) -> Result<Vec<KnowledgeNodeRelationPo>>,
     list_all_relations_for_node(ctx: RequestContext, node_id: &str) -> Result<Vec<KnowledgeNodeRelationPo>>,
     list_relations_batch(ctx: RequestContext, node_ids: &[String]) -> Result<Vec<KnowledgeNodeRelationPo>>,
+    top_relations_by_seed_ids(ctx: RequestContext, seed_ids: &[String], per_seed: usize)
+        -> Result<Vec<KnowledgeNodeRelationPo>>,
+    top_seed_nodes_by_degree(ctx: RequestContext, agent_id: Option<String>, limit: usize)
+        -> Result<Vec<(LongTermKnowledgeNodePo, usize, usize)>>,
+    degrees_for_node_ids(ctx: RequestContext, node_ids: &[String])
+        -> Result<std::collections::HashMap<String, (usize, usize)>>,
     query_knowledge_relations(ctx: RequestContext, query: MemoryQuery) -> Result<Vec<KnowledgeNodeRelationPo>>,
     delete_knowledge_relation(ctx: RequestContext, relation_id: &str) -> Result<()>,
     delete_all_relations_for_node(ctx: RequestContext, node_id: &str) -> Result<()>,

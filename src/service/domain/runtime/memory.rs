@@ -187,10 +187,11 @@ impl RuntimeMemory for RuntimeDomainImpl {
         &self,
         ctx: RequestContext,
         agent_id: Option<String>,
+        topic: Option<String>,
         limit: usize,
-    ) -> Result<Vec<crate::models::memory::SeedNodeRecommendation>> {
+    ) -> Result<crate::models::memory::SeedNodeRecommendationResult> {
         self.memory_dal
-            .recommend_seed_nodes(ctx, agent_id, limit)
+            .recommend_seed_nodes(ctx, agent_id, topic, limit)
             .await
     }
 

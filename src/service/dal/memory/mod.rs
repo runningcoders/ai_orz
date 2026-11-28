@@ -181,15 +181,17 @@ pub trait MemoryDal: Send + Sync {
     /// # 参数
     /// - ctx: 请求上下文
     /// - agent_id: 归属筛选；`None`（或空串）= 蜂巢全域节点都进推荐池
+    /// - topic: 可选主题，按语义相关性提权（与 Agent 归属是「或」关系）
     /// - limit: 返回数量上限，默认 5
     ///
-    /// 排序：连接度倒序；度数持平时 `is_published`（重要性/影响力）优先。
+    /// 排序：主题相关 > 归属 > 连接度；度数持平时 `is_published`（重要性/影响力）优先。
     async fn recommend_seed_nodes(
         &self,
         ctx: RequestContext,
         agent_id: Option<String>,
+        topic: Option<String>,
         limit: usize,
-    ) -> Result<Vec<crate::models::memory::SeedNodeRecommendation>>;
+    ) -> Result<crate::models::memory::SeedNodeRecommendationResult>;
 
     /// 🕸️ 获取知识图谱全量数据（全局点线视图聚合）
     ///
@@ -492,8 +494,8 @@ memory_dal_impl! {
     get_trace(ctx: RequestContext, agent_id: &str, trace_id: &str) -> Result<Option<MemoryTrace>>,
     resolve_trace_positions(ctx: RequestContext, agent_id: &str, trace_ids: &[String])
         -> Result<HashMap<String, MemoryTracePosition>>,
-    recommend_seed_nodes(ctx: RequestContext, agent_id: Option<String>, limit: usize)
-        -> Result<Vec<crate::models::memory::SeedNodeRecommendation>>,
+    recommend_seed_nodes(ctx: RequestContext, agent_id: Option<String>, topic: Option<String>, limit: usize)
+        -> Result<crate::models::memory::SeedNodeRecommendationResult>,
     get_knowledge_graph(ctx: RequestContext, agent_id: Option<String>)
         -> Result<crate::models::memory::KnowledgeGraphData>,
     create(ctx: RequestContext, params: MemoryCreateParams) -> Result<Vec<Memory>>,

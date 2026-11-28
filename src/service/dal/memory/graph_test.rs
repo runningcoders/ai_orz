@@ -422,3 +422,187 @@ async fn get_knowledge_graph_carries_directed_direction_for_lexicon_hit(pool: sq
         Some("undirected")
     );
 }
+
+/// 种子推荐：度数下推 SQL 排序、Agent 归属加权（不硬隔离）、并带回一跳邻域
+#[sqlx::test]
+async fn test_recommend_seed_nodes_boost_and_one_hop(pool: SqlitePool) -> Result<()> {
+    init_test_tables(&pool).await;
+    let dal = init_test(pool.clone()).await;
+    let mut ctx = create_test_ctx(pool.clone());
+    ctx.agent_id = Some("agent-001".to_string());
+    let now = chrono::Utc::now().timestamp();
+
+    // agent-001：o1→o2（两个自有节点，度数都低）
+    // agent-002：h1→h2..h8（h1 度数最高，全局第一）
+    let mut nodes = vec![
+        traverse_node("o1", now),
+        traverse_node("o2", now),
+        traverse_node("h1", now),
+    ];
+    let mut relations = vec![traverse_rel("r-oo", "o1", "o2", now + 10)];
+    for index in 2..=8 {
+        let id = format!("h{index}");
+        let mut hub_leaf = traverse_node(&id, now);
+        hub_leaf.agent_id = "agent-002".to_string();
+        nodes.push(hub_leaf);
+        relations.push(traverse_rel(
+            &format!("r-h1-{index}"),
+            "h1",
+            &id,
+            now + index,
+        ));
+    }
+    nodes[2].agent_id = "agent-002".to_string(); // h1
+
+    seed_graph(&dal, &ctx, nodes, relations).await?;
+
+    // 不指定 Agent：纯度数排序，h1 第一
+    let global = dal.recommend_seed_nodes(ctx.clone(), None, None, 1).await?;
+    assert_eq!(global.recommendations[0].node.id, "h1");
+
+    // 指定 Agent：不硬隔离，但自有节点（o1/o2）靠归属加权压过全局高度数节点 h1
+    let scoped = dal
+        .recommend_seed_nodes(ctx.clone(), Some("agent-001".to_string()), None, 3)
+        .await?;
+    assert_eq!(scoped.recommendations.len(), 3);
+    assert_eq!(
+        scoped.recommendations[0].node.id, "o1",
+        "自有节点应被提权到第一"
+    );
+    assert_eq!(scoped.recommendations[1].node.id, "o2");
+    assert!(
+        scoped.recommendations.iter().any(|r| r.node.id == "h1"),
+        "不得硬隔离：其它 Agent 的高度数节点仍应可被推荐"
+    );
+
+    // 一跳邻域：o1 的邻居 o2；h1 有 7 条边，但每条种子最多带 5 条
+    let neighbor_ids: std::collections::HashSet<&str> =
+        scoped.neighbors.iter().map(|n| n.id.as_str()).collect();
+    assert!(neighbor_ids.contains("h8"), "应优先带出最近更新的强关系");
+    assert!(!neighbor_ids.contains("o1"), "种子本身不应出现在邻居列表");
+    assert!(scoped.edges.iter().any(|e| e.id == "r-oo"));
+    let h1_edge_count = scoped
+        .edges
+        .iter()
+        .filter(|e| e.source_node_id == "h1" || e.target_node_id == "h1")
+        .count();
+    assert!(
+        h1_edge_count <= 5,
+        "每条种子最多 5 条一跳边，实际 {h1_edge_count}"
+    );
+
+    // 批量度数：SQL 聚合结果与图结构一致（h1 出度 7、o1 出度 1）
+    // 直接调 DAO 层：这是推荐内部使用的聚合入口，不属于 DAL 的公开业务面。
+    let degrees = crate::service::dao::memory::new_memory_dao()
+        .degrees_for_node_ids(ctx.clone(), &["h1".to_string(), "o1".to_string()])
+        .await?;
+    assert_eq!(degrees.get("h1"), Some(&(0, 7)));
+    assert_eq!(degrees.get("o1"), Some(&(0, 1)));
+    Ok(())
+}
+
+/// 有主题：主题即查询（先检索命中集），搜不满 `limit` 才按度数补齐
+#[sqlx::test]
+async fn test_recommend_seed_nodes_topic_first_then_degree_fill(pool: SqlitePool) -> Result<()> {
+    init_test_tables(&pool).await;
+    let dal = init_test(pool.clone()).await;
+    let mut ctx = create_test_ctx(pool.clone());
+    ctx.agent_id = Some("agent-001".to_string());
+    let now = chrono::Utc::now().timestamp();
+
+    // 主题命中节点：度数为 0（孤立），只有文本相关
+    let mut topic_node = traverse_node("topic-node", now);
+    topic_node.node_name = "Rust async runtime Tokio".to_string();
+    topic_node.summary = "Rust async runtime internals".to_string();
+    topic_node.node_description = "Notes about Rust async runtime".to_string();
+    let mut hub = traverse_node("hub", now);
+    hub.node_name = "hub node".to_string();
+
+    let mut nodes = vec![topic_node, hub];
+    let mut relations = Vec::new();
+    for index in 0..10 {
+        let leaf = format!("leaf{index}");
+        nodes.push(traverse_node(&leaf, now));
+        relations.push(traverse_rel(
+            &format!("r-hub-{index}"),
+            "hub",
+            &leaf,
+            now + index,
+        ));
+    }
+    seed_graph(&dal, &ctx, nodes, relations).await?;
+
+    let result = dal
+        .recommend_seed_nodes(ctx.clone(), None, Some("Rust async".to_string()), 3)
+        .await?;
+
+    assert_eq!(result.recommendations.len(), 3, "不足 limit 时应补齐");
+    assert_eq!(
+        result.recommendations[0].node.id, "topic-node",
+        "主题命中的低度数节点应排在度数补齐项之前"
+    );
+    assert!(
+        result.recommendations.iter().any(|r| r.node.id == "hub"),
+        "主题命中不足时，应按度数倒序补齐（hub 度数最高）"
+    );
+    Ok(())
+}
+
+/// 冷启动：没有任何生效关系的孤点也必须能作为起点推荐（旧 INNER JOIN 会漏掉）
+#[sqlx::test]
+async fn test_recommend_seed_nodes_includes_isolated_nodes(pool: SqlitePool) -> Result<()> {
+    init_test_tables(&pool).await;
+    let dal = init_test(pool.clone()).await;
+    let mut ctx = create_test_ctx(pool.clone());
+    ctx.agent_id = Some("agent-001".to_string());
+    let now = chrono::Utc::now().timestamp();
+
+    // hub 连 3 条边；iso-a / iso-b 零度数（iso-b 属于当前 Agent）
+    let mut hub = traverse_node("hub", now);
+    hub.agent_id = "agent-002".to_string();
+    let mut iso_a = traverse_node("iso-a", now);
+    iso_a.agent_id = "agent-002".to_string();
+    let mut iso_b = traverse_node("iso-b", now);
+    iso_b.agent_id = "agent-001".to_string();
+
+    let mut nodes = vec![hub, iso_a, iso_b];
+    let mut relations = Vec::new();
+    for index in 0..3 {
+        let leaf = format!("leaf{index}");
+        let mut leaf_node = traverse_node(&leaf, now);
+        leaf_node.agent_id = "agent-002".to_string();
+        nodes.push(leaf_node);
+        relations.push(traverse_rel(
+            &format!("r-{index}"),
+            "hub",
+            &leaf,
+            now + index,
+        ));
+    }
+    seed_graph(&dal, &ctx, nodes, relations).await?;
+
+    // 无主题、无 Agent：孤点也要出现在结果里，只是排在度数高的节点之后
+    let result = dal
+        .recommend_seed_nodes(ctx.clone(), None, None, 10)
+        .await?;
+    let ids: Vec<&str> = result
+        .recommendations
+        .iter()
+        .map(|r| r.node.id.as_str())
+        .collect();
+    assert_eq!(ids.first(), Some(&"hub"), "有边节点应按度数排在前面");
+    assert!(
+        ids.contains(&"iso-a") && ids.contains(&"iso-b"),
+        "零度数节点不能被丢弃，否则冷启动图会返回空"
+    );
+
+    // 指定 Agent：该 Agent 自己的孤点同样要能推荐出来
+    let scoped = dal
+        .recommend_seed_nodes(ctx, Some("agent-001".to_string()), None, 10)
+        .await?;
+    assert!(
+        scoped.recommendations.iter().any(|r| r.node.id == "iso-b"),
+        "Agent 自己的零度数节点也必须能作为起点"
+    );
+    Ok(())
+}

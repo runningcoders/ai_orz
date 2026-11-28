@@ -656,6 +656,27 @@ pub trait MemoryDao: Send + Sync {
         node_id: &str,
     ) -> Result<Vec<KnowledgeNodeRelationPo>>;
 
+    /// 按关系度数倒序取 Top N 活跃知识节点
+    ///
+    /// 聚合下推到 SQLite，只返回最终 N 行 `(节点, 入度, 出度)`；
+    /// 避免「全量节点 + 全量关系」进内存再排序。
+    async fn top_seed_nodes_by_degree(
+        &self,
+        ctx: RequestContext,
+        agent_id: Option<String>,
+        limit: usize,
+    ) -> Result<Vec<(LongTermKnowledgeNodePo, usize, usize)>>;
+
+    /// 批量查询指定节点的入/出度（SQL 聚合，不返回边明细）
+    ///
+    /// 用于主题推荐：命中集通常很小，但可能包含高度数 hub，
+    /// 只回传聚合值，避免把 hub 的全部关系拉回内存。
+    async fn degrees_for_node_ids(
+        &self,
+        ctx: RequestContext,
+        node_ids: &[String],
+    ) -> Result<std::collections::HashMap<String, (usize, usize)>>;
+
     /// 批量获取多个节点的所有关系（出入边都包含）
     ///
     /// 相当于对每个 node_id 调用 list_all_relations_for_node，然后合并去重。
@@ -669,6 +690,14 @@ pub trait MemoryDao: Send + Sync {
         &self,
         ctx: RequestContext,
         node_ids: &[String],
+    ) -> Result<Vec<KnowledgeNodeRelationPo>>;
+
+    /// 按「每条种子最多 `per_seed` 条边」取一跳邻域（裁剪在 SQL 侧完成）
+    async fn top_relations_by_seed_ids(
+        &self,
+        ctx: RequestContext,
+        seed_ids: &[String],
+        per_seed: usize,
     ) -> Result<Vec<KnowledgeNodeRelationPo>>;
 
     /// 按 ID 批量查询生效关系边（仅 status = Active）

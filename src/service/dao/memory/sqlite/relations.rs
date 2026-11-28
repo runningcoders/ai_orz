@@ -104,6 +104,69 @@ WHERE (source_node_id IN ("#,
             .collect())
     }
 
+    /// 按「每条种子最多 `per_seed` 条边」取一跳邻域（裁剪在 SQL 侧完成）
+    ///
+    /// 高度数种子可能挂着上千条边；先全量拉回再在内存里截断会浪费带宽和内存，
+    /// 这里用窗口函数按种子分区取 Top K，只返回最终需要的少量行。
+    pub(super) async fn top_relations_by_seed_ids(
+        &self,
+        ctx: RequestContext,
+        seed_ids: &[String],
+        per_seed: usize,
+    ) -> Result<Vec<KnowledgeNodeRelationPo>> {
+        use sqlx::QueryBuilder;
+
+        if seed_ids.is_empty() || per_seed == 0 {
+            return Ok(Vec::new());
+        }
+        let pool = self.pool(ctx);
+        let mut builder = QueryBuilder::new(
+            "WITH seed_edges AS (\
+             SELECT r.*, r.rowid AS rowid, r.source_node_id AS seed_id \
+             FROM knowledge_node_relation r \
+             WHERE r.\"status\" = 1 AND r.source_node_id IN (",
+        );
+        {
+            let mut separated = builder.separated(", ");
+            for id in seed_ids {
+                separated.push_bind(id);
+            }
+        }
+        builder.push(
+            ") UNION ALL \
+             SELECT r.*, r.rowid AS rowid, r.target_node_id AS seed_id \
+             FROM knowledge_node_relation r \
+             WHERE r.\"status\" = 1 AND r.target_node_id IN (",
+        );
+        {
+            let mut separated = builder.separated(", ");
+            for id in seed_ids {
+                separated.push_bind(id);
+            }
+        }
+        builder.push(
+            ")), ranked AS (\
+             SELECT id, source_node_id, target_node_id, relation_type, weight, \"status\", \
+                    created_at, updated_at, \
+                    ROW_NUMBER() OVER (\
+                        PARTITION BY seed_id \
+                        ORDER BY (weight IS NULL) ASC, weight DESC, updated_at DESC, created_at DESC, rowid DESC\
+                    ) AS rn \
+             FROM seed_edges\
+             ) \
+             SELECT DISTINCT id, source_node_id, target_node_id, relation_type, weight, \"status\", \
+                    created_at, updated_at \
+             FROM ranked WHERE rn <= ",
+        );
+        builder.push_bind(per_seed as i64);
+        builder.push(
+            " ORDER BY (weight IS NULL) ASC, weight DESC, updated_at DESC, created_at DESC, id",
+        );
+
+        let rows = builder.build().fetch_all(&pool).await?;
+        Ok(rows.iter().map(Self::knowledge_relation_from_row).collect())
+    }
+
     /// `query_knowledge_relations` 的单块查询（调用方保证 chunk 长度 ≤ IN_CLAUSE_CHUNK）
     async fn query_relations_by_ids_chunk(
         &self,

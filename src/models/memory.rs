@@ -1342,6 +1342,20 @@ pub struct SeedNodeRecommendation {
     pub outgoing_count: usize,
 }
 
+/// 种子推荐结果：种子节点 + 其一跳邻域
+///
+/// 只给种子节点会让 Agent 停在孤点；把「种子—邻居」这一层边和邻居节点一起带出，
+/// 才能在冷启动时引导它认识图的局部结构。邻域按每条种子取有限条边做裁剪。
+#[derive(Debug, Clone)]
+pub struct SeedNodeRecommendationResult {
+    /// 推荐种子节点（按综合分排序）
+    pub recommendations: Vec<SeedNodeRecommendation>,
+    /// 一跳邻居节点（不含种子本身）
+    pub neighbors: Vec<LongTermKnowledgeNodePo>,
+    /// 种子与邻居之间的生效边（可能含种子之间的边）
+    pub edges: Vec<KnowledgeNodeRelationPo>,
+}
+
 /// 知识图谱全量数据（domain 层结构）
 ///
 /// 由 DAL 层 `get_knowledge_graph` 返回，供全局点线视图一次拉取：

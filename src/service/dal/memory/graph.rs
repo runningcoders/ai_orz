@@ -3,80 +3,286 @@
 use super::{MemoryDalImpl, TraversalStrategy, TraverseState, drop_dangling_relations};
 use crate::models::memory::{
     KnowledgeGraphData, KnowledgeNodeRelationPo, LongTermKnowledgeNodePo, Memory, MemoryPo,
-    SeedNodeRecommendation,
+    SeedNodeRecommendation, SeedNodeRecommendationResult,
 };
 use crate::pkg::RequestContext;
-use crate::service::dao::memory::MemoryQuery;
+use crate::service::dao::memory::{MemoryQuery, MemorySearch};
 use common::enums::{MemoryStatus, MemoryType};
 use common::error::Result;
 use std::collections::{HashMap, HashSet, VecDeque};
+
+/// 每条种子最多带回的一跳边数
+const SEED_NEIGHBOR_BREADTH: usize = 5;
+/// 一跳邻居节点总数上限（防止高度数种子把响应撑爆）
+const SEED_NEIGHBOR_NODE_CAP: usize = 30;
 
 impl MemoryDalImpl {
     pub(super) async fn recommend_seed_nodes(
         &self,
         ctx: RequestContext,
         agent_id: Option<String>,
+        topic: Option<String>,
+        limit: usize,
+    ) -> Result<SeedNodeRecommendationResult> {
+        // 归属口径：指定 Agent 时**不硬隔离**池子，而是给该 Agent 自有节点加权；
+        // 公共/他人节点仍可能因主题相关或连接度高被推荐，只是排在自有节点之后。
+        let agent_scope = agent_id.filter(|s| !s.is_empty());
+        let topic_keyword = topic.as_deref().map(str::trim).filter(|s| !s.is_empty());
+
+        // 主题是一个明确查询：先用主题做语义检索，取相关性高的节点；
+        // 只有搜不满 limit 时，才用「按边数倒序」补足。Agent 归属始终是加权项。
+        let recommendations: Vec<SeedNodeRecommendation> = match topic_keyword {
+            None => {
+                self.recommend_by_degree(ctx.clone(), agent_scope.as_deref(), limit)
+                    .await?
+            }
+            Some(topic) => {
+                let mut picked = self
+                    .recommend_by_topic(ctx.clone(), topic, agent_scope.as_deref(), limit)
+                    .await?;
+                if picked.len() < limit {
+                    let existing: HashSet<String> =
+                        picked.iter().map(|r| r.node.id.clone()).collect();
+                    let need = limit - picked.len();
+                    // 补齐按「无主题、无 Agent」的纯度数口径：主题是明确查询，
+                    // 搜不满时才用连接度倒序填坑，不再叠加归属偏好。
+                    let fill_cap = limit.saturating_mul(4).max(need).min(200);
+                    let fill = self
+                        .recommend_by_degree(ctx.clone(), None, fill_cap)
+                        .await?;
+                    picked.extend(
+                        fill.into_iter()
+                            .filter(|r| !existing.contains(&r.node.id))
+                            .take(need),
+                    );
+                }
+                picked
+            }
+        };
+
+        // 只给种子会停在孤点：把种子的一跳邻域（节点 + 边）一并带出，
+        // 用于冷启动时引导 Agent 认识图的局部结构。
+        let seed_ids: Vec<String> = recommendations.iter().map(|r| r.node.id.clone()).collect();
+        let (neighbors, edges) = self.load_seed_neighborhood(ctx, &seed_ids).await?;
+
+        Ok(SeedNodeRecommendationResult {
+            recommendations,
+            neighbors,
+            edges,
+        })
+    }
+
+    /// 无主题推荐：把「按关系度数倒序」下推到关系表。
+    ///
+    /// 指定 Agent 时取「全局高连接度」+「自有高连接度」两份候选合并，
+    /// 再用归属加权重排——只取全局 Top N 会漏掉度数偏低的自有节点。
+    async fn recommend_by_degree(
+        &self,
+        ctx: RequestContext,
+        agent_scope: Option<&str>,
         limit: usize,
     ) -> Result<Vec<SeedNodeRecommendation>> {
-        // 1. 拉取知识节点
-        //
-        // ⚠️ 蜂巢语义：不选 Agent 时（`agent_id = None`）池子是**全部** Agent 的知识节点，
-        // 不再是「只挑 published」。`published` 降级为「重要性/影响力」信号，只在
-        // 连接度持平时作为决胜项（见下方排序），不再决定可见性/入池资格。
-        let query = MemoryQuery {
-            memory_type: Some(MemoryType::KnowledgeNode),
-            agent_id: agent_id.clone().filter(|s| !s.is_empty()),
-            status: Some(MemoryStatus::Active),
-            exclude_status: Some(MemoryStatus::Forgotten),
-            limit: Some(500), // 上限保护，避免节点过多拖慢统计
-            ..Default::default()
-        };
-        let nodes = self
-            .memory_dao
-            .query_knowledge_nodes(ctx.clone(), query)
-            .await?;
+        match agent_scope {
+            Some(agent) => {
+                let candidate_cap = limit.saturating_mul(4).max(limit).min(200);
+                let global = self
+                    .memory_dao
+                    .top_seed_nodes_by_degree(ctx.clone(), None, candidate_cap)
+                    .await?;
+                let own = self
+                    .memory_dao
+                    .top_seed_nodes_by_degree(ctx.clone(), Some(agent.to_string()), candidate_cap)
+                    .await?;
 
-        if nodes.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        // 2. 批量查询这批节点的所有关系
-        let node_ids: Vec<String> = nodes.iter().map(|n| n.id.clone()).collect();
-        let relations = self.memory_dao.list_relations_batch(ctx, &node_ids).await?;
-
-        // 3. 应用层统计每个节点的度数
-        let mut degree_map: HashMap<String, (usize, usize)> = HashMap::new();
-        for rel in &relations {
-            // 出边：rel.source_node_id 指向 rel.target_node_id
-            degree_map.entry(rel.source_node_id.clone()).or_default().1 += 1;
-            // 入边：rel.target_node_id 被 rel.source_node_id 引用
-            degree_map.entry(rel.target_node_id.clone()).or_default().0 += 1;
-        }
-
-        // 4. 组装推荐列表：连接度倒序；度数持平用 `is_published`（重要性/影响力）决胜
-        //    —— 这是该标记在新语义下唯一的用途：不是门槛，只是「同等连接度时更值得当起点」。
-        let mut recommendations: Vec<SeedNodeRecommendation> = nodes
-            .into_iter()
-            .map(|node| {
-                let (incoming, outgoing) = degree_map.get(&node.id).copied().unwrap_or((0, 0));
-                SeedNodeRecommendation {
+                let mut seen = HashSet::new();
+                let mut degree_map: HashMap<String, (usize, usize)> = HashMap::new();
+                let mut nodes: Vec<LongTermKnowledgeNodePo> = Vec::new();
+                for (node, incoming, outgoing) in global.into_iter().chain(own) {
+                    if seen.insert(node.id.clone()) {
+                        degree_map.insert(node.id.clone(), (incoming, outgoing));
+                        nodes.push(node);
+                    }
+                }
+                Ok(rank_seed_recommendations(
+                    nodes,
+                    &degree_map,
+                    &HashMap::new(),
+                    Some(agent),
+                    limit,
+                ))
+            }
+            None => Ok(self
+                .memory_dao
+                .top_seed_nodes_by_degree(ctx, None, limit)
+                .await?
+                .into_iter()
+                .map(|(node, incoming, outgoing)| SeedNodeRecommendation {
                     degree: incoming + outgoing,
                     incoming_count: incoming,
                     outgoing_count: outgoing,
                     node,
+                })
+                .collect()),
+        }
+    }
+
+    /// 有主题推荐：主题即查询，先检索相关节点，再用度数/归属加分重排。
+    ///
+    /// 不再「先拉 500 个任意候选、再用主题打分」——那样主题相关但不在候选里的
+    /// 节点会被直接丢掉。
+    async fn recommend_by_topic(
+        &self,
+        ctx: RequestContext,
+        topic: &str,
+        agent_scope: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<SeedNodeRecommendation>> {
+        // 取比 limit 略多的命中，给归属/度数重排留余量；不做全图扫描。
+        let candidate_cap = limit.saturating_mul(4).clamp(10, 50);
+        let hits = self
+            .seed_topic_hits(ctx.clone(), topic, candidate_cap)
+            .await;
+        if hits.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let node_ids: Vec<String> = hits.iter().map(|(node, _)| node.id.clone()).collect();
+        // 度数在 SQL 里聚合，只回传值；命中里即使有高度数 hub，
+        // 也不会把它的全部边拉回内存。
+        let degree_map = self.memory_dao.degrees_for_node_ids(ctx, &node_ids).await?;
+
+        let mut similarity: HashMap<String, f32> = HashMap::new();
+        let mut nodes: Vec<LongTermKnowledgeNodePo> = Vec::new();
+        for (node, score) in hits {
+            similarity.insert(node.id.clone(), score);
+            nodes.push(node);
+        }
+        Ok(rank_seed_recommendations(
+            nodes,
+            &degree_map,
+            &similarity,
+            agent_scope,
+            limit,
+        ))
+    }
+
+    /// 取种子节点的一跳邻域：每条种子最多 `SEED_NEIGHBOR_BREADTH` 条边，
+    /// 邻居节点总数封顶 `SEED_NEIGHBOR_NODE_CAP`，避免高度数节点把响应撑爆。
+    async fn load_seed_neighborhood(
+        &self,
+        ctx: RequestContext,
+        seed_ids: &[String],
+    ) -> Result<(Vec<LongTermKnowledgeNodePo>, Vec<KnowledgeNodeRelationPo>)> {
+        if seed_ids.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        // 每条种子最多取 SEED_NEIGHBOR_BREADTH 条边：裁剪在 SQL 侧完成，
+        // 避免高度数种子把全部关系先拉回内存。
+        let edges = self
+            .memory_dao
+            .top_relations_by_seed_ids(ctx.clone(), seed_ids, SEED_NEIGHBOR_BREADTH)
+            .await?;
+
+        let seed_set: HashSet<&str> = seed_ids.iter().map(String::as_str).collect();
+        let mut seen = HashSet::new();
+        let mut neighbor_ids: Vec<String> = Vec::new();
+        for rel in &edges {
+            for id in [&rel.source_node_id, &rel.target_node_id] {
+                if seed_set.contains(id.as_str()) {
+                    continue;
                 }
+                if seen.insert(id.clone()) {
+                    neighbor_ids.push(id.clone());
+                    if neighbor_ids.len() >= SEED_NEIGHBOR_NODE_CAP {
+                        break;
+                    }
+                }
+            }
+            if neighbor_ids.len() >= SEED_NEIGHBOR_NODE_CAP {
+                break;
+            }
+        }
+        let neighbor_id_set: HashSet<String> = neighbor_ids.into_iter().collect();
+        let neighbors = self
+            .fetch_nodes_by_ids(ctx, &neighbor_id_set, false)
+            .await?;
+
+        // 丢弃悬挂边：邻居节点可能已 retired/删除，边不能指向响应里不存在的节点。
+        let valid: HashSet<&str> = seed_ids
+            .iter()
+            .map(String::as_str)
+            .chain(neighbors.iter().map(|n| n.id.as_str()))
+            .collect();
+        let edges = edges
+            .into_iter()
+            .filter(|rel| {
+                valid.contains(rel.source_node_id.as_str())
+                    && valid.contains(rel.target_node_id.as_str())
             })
             .collect();
-        recommendations.sort_by_key(|r| {
-            (
-                std::cmp::Reverse(r.degree),
-                std::cmp::Reverse(r.node.is_published),
-            )
-        });
+        Ok((neighbors, edges))
+    }
 
-        // 5. 截断到 limit
-        recommendations.truncate(limit);
-        Ok(recommendations)
+    /// 主题检索：返回命中的知识节点及其**融合相关性分数**
+    ///（语义 + 关键词加权相加，双路命中叠加；与通用混合检索共用
+    /// `SearchMatchInfo::fused_score` 口径）
+    ///
+    /// 主题按一次真正的搜索处理（支持整句/多关键词），命中集直接作为候选；
+    /// 检索失败返回空表，由调用方用度数补齐，不阻断推荐。
+    async fn seed_topic_hits(
+        &self,
+        ctx: RequestContext,
+        keyword: &str,
+        top_k: usize,
+    ) -> Vec<(LongTermKnowledgeNodePo, f32)> {
+        let search = MemorySearch {
+            keyword: Some(keyword.to_string()),
+            query_vector: None,
+            top_k: Some(top_k as i32),
+            vector_distance_threshold: None,
+            filters: MemoryQuery {
+                memory_type: Some(MemoryType::KnowledgeNode),
+                agent_id: None,
+                status: Some(MemoryStatus::Active),
+                exclude_status: Some(MemoryStatus::Forgotten),
+                // 关键词通道的 LIMIT 取 `filters.limit`（`top_k` 只作用于向量通道），
+                // 不设就会默认放行 50 条，超出本方法承诺的候选上限。
+                limit: Some(top_k),
+                ..Default::default()
+            },
+        };
+        let hits = match self.search(ctx.clone(), search).await {
+            Ok(hits) => hits,
+            Err(e) => {
+                // 主题检索失败不阻断推荐：退化为纯度数补齐，但必须留痕便于排查
+                log_warn!(ctx, "seed_recommend", "主题检索失败，退化为度数补齐: {}", e);
+                return Vec::new();
+            }
+        };
+        // 同一条节点可能被向量与关键词各命中一次，按节点去重取最高分。
+        // 用与通用记忆检索一致的融合分：语义与关键词加权相加，
+        // 双路命中的节点自然更高，而不是只看向量距离、把关键词贡献丢掉。
+        let mut by_id: HashMap<String, (LongTermKnowledgeNodePo, f32)> = HashMap::new();
+        for hit in hits {
+            let MemoryPo::KnowledgeNode(node) = &hit.po else {
+                continue;
+            };
+            let Some(info) = &hit.search_match else {
+                continue;
+            };
+            let score = info.fused_score();
+            by_id
+                .entry(node.id.clone())
+                .and_modify(|(_, best)| {
+                    if score > *best {
+                        *best = score;
+                    }
+                })
+                .or_insert_with(|| (node.clone(), score));
+        }
+        let mut hits: Vec<(LongTermKnowledgeNodePo, f32)> = by_id.into_values().collect();
+        hits.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        hits
     }
 
     pub(super) async fn get_knowledge_graph(
@@ -535,5 +741,168 @@ impl MemoryDalImpl {
         let mut memories = self.build_memories(nodes, relations);
         drop_dangling_relations(&mut memories);
         memories
+    }
+}
+
+/// 种子节点综合打分：主题相关 `0.7` + 度数归一化 `0.2` + 归属 `0.3`
+///
+/// 「或」关系体现在：主题命中与归属命中各自独立加分，不要求同时满足；
+/// 归属**不是硬过滤**——公共/他人节点仍可凭主题或度数入榜，只是自有节点
+/// 会稳定获得一次加分，在同等主题/度数下优先。
+fn rank_seed_recommendations(
+    nodes: Vec<LongTermKnowledgeNodePo>,
+    degree_map: &HashMap<String, (usize, usize)>,
+    topic_similarity: &HashMap<String, f32>,
+    agent_scope: Option<&str>,
+    limit: usize,
+) -> Vec<SeedNodeRecommendation> {
+    const TOPIC_WEIGHT: f32 = 0.7;
+    const DEGREE_WEIGHT: f32 = 0.2;
+    const AGENT_WEIGHT: f32 = 0.3;
+
+    let max_degree = nodes
+        .iter()
+        .map(|n| degree_map.get(&n.id).copied().unwrap_or((0, 0)))
+        .map(|(incoming, outgoing)| incoming + outgoing)
+        .max()
+        .unwrap_or(0);
+
+    let mut scored: Vec<(f32, SeedNodeRecommendation)> = nodes
+        .into_iter()
+        .map(|node| {
+            let (incoming, outgoing) = degree_map.get(&node.id).copied().unwrap_or((0, 0));
+            let degree = incoming + outgoing;
+            let topic_score = topic_similarity.get(&node.id).copied().unwrap_or(0.0);
+            let degree_score = if max_degree == 0 {
+                0.0
+            } else {
+                degree as f32 / max_degree as f32
+            };
+            let agent_score = match agent_scope {
+                Some(agent) if !agent.is_empty() && node.agent_id.as_str() == agent => 1.0,
+                _ => 0.0,
+            };
+            let score = topic_score * TOPIC_WEIGHT
+                + degree_score * DEGREE_WEIGHT
+                + agent_score * AGENT_WEIGHT;
+            (
+                score,
+                SeedNodeRecommendation {
+                    degree,
+                    incoming_count: incoming,
+                    outgoing_count: outgoing,
+                    node,
+                },
+            )
+        })
+        .collect();
+
+    scored.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.1.degree.cmp(&a.1.degree))
+            .then_with(|| b.1.node.is_published.cmp(&a.1.node.is_published))
+            .then_with(|| a.1.node.id.cmp(&b.1.node.id))
+    });
+
+    scored
+        .into_iter()
+        .take(limit)
+        .map(|(_, recommendation)| recommendation)
+        .collect()
+}
+
+#[cfg(test)]
+mod seed_ranking_tests {
+    use super::*;
+
+    fn node(id: &str, agent_id: &str, published: bool) -> LongTermKnowledgeNodePo {
+        LongTermKnowledgeNodePo {
+            id: id.to_string(),
+            agent_id: agent_id.to_string(),
+            node_name: id.to_string(),
+            node_description: String::new(),
+            node_type: "concept".to_string(),
+            summary: String::new(),
+            tags: "[]".to_string(),
+            user_tags: "[]".to_string(),
+            status: MemoryStatus::Active,
+            is_published: published,
+            created_at: 0,
+            updated_at: 0,
+        }
+    }
+
+    fn degrees(entries: &[(&str, usize, usize)]) -> HashMap<String, (usize, usize)> {
+        entries
+            .iter()
+            .map(|(id, incoming, outgoing)| (id.to_string(), (*incoming, *outgoing)))
+            .collect()
+    }
+
+    /// 不指定主题与 Agent 时，保持旧的「度数倒序 + published 决胜」口径
+    #[test]
+    fn no_topic_no_agent_keeps_degree_order() {
+        let nodes = vec![node("low", "A", false), node("high", "A", false)];
+        let ranked = rank_seed_recommendations(
+            nodes,
+            &degrees(&[("low", 0, 1), ("high", 3, 2)]),
+            &HashMap::new(),
+            None,
+            5,
+        );
+        assert_eq!(ranked[0].node.id, "high");
+        assert_eq!(ranked[0].degree, 5);
+        assert_eq!(ranked[1].node.id, "low");
+    }
+
+    /// 主题命中的低度数节点应压过未命中的高度数节点
+    #[test]
+    fn topic_match_outranks_higher_degree_node() {
+        let nodes = vec![node("hub", "A", true), node("relevant", "A", false)];
+        let topic = HashMap::from([("relevant".to_string(), 0.9f32)]);
+        let ranked = rank_seed_recommendations(
+            nodes,
+            &degrees(&[("hub", 10, 10), ("relevant", 0, 1)]),
+            &topic,
+            None,
+            5,
+        );
+        assert_eq!(ranked[0].node.id, "relevant");
+        assert_eq!(ranked[1].node.id, "hub");
+    }
+
+    /// 归属命中单独加分：自有节点在主题/度数持平时优先
+    #[test]
+    fn agent_ownership_adds_boost() {
+        let nodes = vec![node("own", "A", false), node("other", "B", false)];
+        let ranked = rank_seed_recommendations(
+            nodes,
+            &degrees(&[("own", 0, 1), ("other", 0, 1)]),
+            &HashMap::new(),
+            Some("A"),
+            5,
+        );
+        assert_eq!(ranked[0].node.id, "own");
+    }
+
+    /// 只取前 limit 个
+    #[test]
+    fn truncates_to_limit() {
+        let nodes = vec![
+            node("a", "A", false),
+            node("b", "A", false),
+            node("c", "A", false),
+        ];
+        let ranked = rank_seed_recommendations(
+            nodes,
+            &degrees(&[("a", 0, 3), ("b", 0, 2), ("c", 0, 1)]),
+            &HashMap::new(),
+            None,
+            2,
+        );
+        assert_eq!(ranked.len(), 2);
+        assert_eq!(ranked[0].node.id, "a");
+        assert_eq!(ranked[1].node.id, "b");
     }
 }
