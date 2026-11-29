@@ -1046,6 +1046,20 @@ impl LiveState {
 
 // ============================== 线上格式 ==============================
 
+/// 轮次事件带出的上下文水位快照（喂给专注浮层的上下文小组件）
+///
+/// `context_length` 与后端 `AgentRuntimeInfo.context_length` 同源同值：都取
+/// 本轮 `usage.input_tokens`，所以事件到了直接用，不必等 30s 的 Agent 接口轮询。
+/// `at_ms` 在接收侧打点，供「事件新鲜期」判定；过期或无事件时回落轮询值。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContextUsageUpdate {
+    pub context_length: u64,
+    /// 压缩阈值（0 = 未配置，此时回落轮询值）
+    pub context_length_threshold: u64,
+    /// 事件到达时刻（epoch ms）
+    pub at_ms: i64,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 struct ThinkRoundWire {
     #[serde(default)]
@@ -1060,6 +1074,8 @@ struct ThinkRoundWire {
     tokens_input: u64,
     #[serde(default)]
     tokens_output: u64,
+    #[serde(default)]
+    context_length_threshold: u64,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -1107,6 +1123,10 @@ enum ToolStatusWire {
 pub fn AgentLiveCenter(
     agent_id: String,
     #[props(default)] on_open_detail: Option<EventHandler<LiveDetail>>,
+    /// 轮次事件带出的上下文水位：专注浮层用它即时刷新小组件，轮询只作兜底。
+    /// `use_event_source` 的回调只捕获 Copy 句柄，故传 Signal 而非闭包捕获普通值。
+    #[props(default)]
+    context_usage_sink: Option<Signal<Option<ContextUsageUpdate>>>,
 ) -> Element {
     let mut state = use_signal(LiveState::default);
     let mut raw = use_signal(Vec::<serde_json::Value>::new);
@@ -1131,6 +1151,20 @@ pub fn AgentLiveCenter(
     };
     let on_message = EventHandler::new(move |data: String| {
         if let Ok(value) = serde_json::from_str::<serde_json::Value>(&data) {
+            // 轮次事件到站即写上下文快照：tokens_input 与后端 context_length 同源，
+            // 阈值随事件带下；两者合一让专注浮层不必等下一次 30s 轮询。
+            if value.get("kind").and_then(|v| v.as_str()) == Some("agent.think.round")
+                && let (Some(mut sink), Ok(wire)) = (
+                    context_usage_sink,
+                    serde_json::from_value::<ThinkRoundWire>(value.clone()),
+                )
+            {
+                sink.set(Some(ContextUsageUpdate {
+                    context_length: wire.tokens_input,
+                    context_length_threshold: wire.context_length_threshold,
+                    at_ms: now_ms(),
+                }));
+            }
             raw.write().push(value);
         }
     });
@@ -1946,4 +1980,25 @@ fn entry_payload(entry: &ToolEntryWire) -> serde_json::Value {
         "output": entry.output,
         "error": entry.error,
     })
+}
+
+#[cfg(test)]
+mod context_usage_wire_tests {
+    use super::ThinkRoundWire;
+
+    #[test]
+    fn wire_reads_threshold_and_defaults_to_zero() {
+        let with: ThinkRoundWire = serde_json::from_str(
+            r#"{"kind":"agent.think.round","tokens_input":90000,"tokens_output":123,"context_length_threshold":180000}"#,
+        )
+        .expect("wire with threshold");
+        assert_eq!(with.tokens_input, 90_000);
+        assert_eq!(with.context_length_threshold, 180_000);
+
+        // 老事件不带阈值字段：serde(default) 兜 0，前端据此回落轮询值
+        let legacy: ThinkRoundWire =
+            serde_json::from_str(r#"{"kind":"agent.think.round","tokens_input":90000}"#)
+                .expect("legacy wire");
+        assert_eq!(legacy.context_length_threshold, 0);
+    }
 }

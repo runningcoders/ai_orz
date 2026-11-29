@@ -24,7 +24,9 @@ use crate::components::markdown::MarkdownRenderer;
 use crate::components::mention_picker::{MentionState, mention_kinds_for, mention_tabs};
 use crate::components::ring_progress::RingProgress;
 use crate::hooks::use_attachments::AttachmentComposer;
-use crate::pages::workspace::live_center::{AgentLiveCenter, LiveDetail, LiveDetailText};
+use crate::pages::workspace::live_center::{
+    AgentLiveCenter, ContextUsageUpdate, LiveDetail, LiveDetailText,
+};
 use crate::store::directory::use_directory;
 use crate::utils::{
     avatar_initials,
@@ -33,7 +35,7 @@ use crate::utils::{
         agent_runtime_badge, priority_badge, progress_tone, project_status_badge,
         project_status_text, tag_chip, task_status_badge, task_status_text,
     },
-    time::format_datetime,
+    time::{format_datetime, now_ms},
 };
 
 use super::helpers::{WORKSPACE_CHAT_INPUT_ID, WORKSPACE_CHAT_SCROLL_ID, agent_runtime_label};
@@ -499,6 +501,39 @@ struct SceneSnapshots {
     project: Signal<Option<GetProjectResponse>>,
 }
 
+/// 事件上下文快照的有效期：超过它没新轮次事件，就退回 Agent 接口轮询值。
+///
+/// 取 15s：专注态 5s 一拍、profile 30s 一拍，一轮 think 通常数秒~数十秒；
+/// 15s 足够覆盖「两轮之间」的间隙，又不会在 Agent 转 Idle 后让旧值停留太久。
+const CONTEXT_EVENT_TTL_MS: i64 = 15_000;
+
+/// 事件驱动的上下文值 vs 轮询快照：决定小组件此刻展示哪一份。
+///
+/// 规则（用户拍板）：
+/// - 事件有值且未过期 → 用事件值（`tokens_input` 与后端 `context_length` 同源）；
+/// - 事件从未写过（无值）→ 用轮询值，避免首屏空白；
+/// - 事件过期（一段时间没新轮次）→ 用轮询值兜底，防止 Stop/断线后冻住旧读数。
+///
+/// 注意顺序：先看事件是否「新鲜可用」，再退回轮询；不能用轮询无条件覆盖事件，
+/// 否则 30s 的滞后轮询会把刚到的事件值盖掉。
+fn resolve_context_usage(
+    event: Option<ContextUsageUpdate>,
+    polled: Option<(u64, Option<u64>)>,
+    now: i64,
+) -> Option<(u64, Option<u64>)> {
+    if let Some(ev) = event
+        && now.saturating_sub(ev.at_ms) < CONTEXT_EVENT_TTL_MS
+    {
+        let threshold = if ev.context_length_threshold > 0 {
+            Some(ev.context_length_threshold)
+        } else {
+            polled.and_then(|(_, t)| t)
+        };
+        return Some((ev.context_length, threshold));
+    }
+    polled
+}
+
 /// 左侧详情浮层：任务 / 项目 / 实时详情。只读现场快照 + 详情槽，
 /// 不订阅消息列表 —— 开合详情不影响消息区滚动位置。
 #[component]
@@ -613,9 +648,14 @@ fn FocusScenePanel(
         project: focus_project,
     } = scene;
     let mut active_agent = use_signal(|| Option::<String>::None);
+    // 轮次事件带出的上下文快照（事件源）。与 profile 轮询值分开存，
+    // 由 resolve_context_usage 按「事件新鲜优先、无值/过期回落轮询」裁决展示值。
+    let mut event_context = use_signal(|| Option::<ContextUsageUpdate>::None);
     use_effect(use_reactive!(|focus_agent_id| {
         if active_agent.peek().as_ref() != focus_agent_id.as_ref() {
             active_agent.set(focus_agent_id.clone());
+            // 切 Agent：清掉上一个 Agent 的事件读数，避免错代值在新 Agent 首帧闪现
+            event_context.set(None);
         }
     }));
     // Agent 专注运行时轮询：5 秒一次拉「这个 Agent 此刻在处理什么」。
@@ -785,10 +825,12 @@ fn FocusScenePanel(
     let tokens_output = token_summary.map(|t| t.total_tokens_output);
     let tokens_cached = token_summary.map(|t| t.total_cached_tokens).unwrap_or(0);
     let tokens_reasoning = token_summary.map(|t| t.total_reasoning_tokens).unwrap_or(0);
-    let context_usage = profile.as_ref().and_then(|p| {
+    // 事件值新鲜时优先，否则回落 profile 轮询值（首屏无事件 / 断线过期兜底）
+    let polled_context = profile.as_ref().and_then(|p| {
         p.context_length
             .map(|len| (len, p.context_length_threshold))
     });
+    let context_usage = resolve_context_usage(event_context(), polled_context, now_ms());
 
     rsx! {
         div { class: "pointer-events-auto flex-1 min-w-[300px] min-h-0 h-full hud-glass rounded-xl border border-base-content/10 flex flex-col overflow-hidden",
@@ -944,6 +986,7 @@ fn FocusScenePanel(
                                 LiveDetail::Trace => FocusLeftDetail::LiveTrace,
                             }));
                         })),
+                        context_usage_sink: Some(event_context),
                     }
                 } else {
                     div { class: "hud-glass rounded-lg p-3 text-xs text-base-content/50",
@@ -1237,5 +1280,63 @@ mod problem7_placeholder_tests {
             list.contains(".last().map(|m| m.message_id.clone())"),
             "scroll-follow effect must depend on tail message id"
         );
+    }
+}
+
+#[cfg(test)]
+mod context_usage_fallback_tests {
+    use super::{CONTEXT_EVENT_TTL_MS, ContextUsageUpdate, resolve_context_usage};
+
+    fn event(len: u64, threshold: u64, at_ms: i64) -> ContextUsageUpdate {
+        ContextUsageUpdate {
+            context_length: len,
+            context_length_threshold: threshold,
+            at_ms,
+        }
+    }
+
+    #[test]
+    fn fresh_event_wins_over_stale_poll() {
+        // 事件刚到：即使用轮询值更新，也不能盖掉事件读数（30s 轮询天然滞后）
+        let got = resolve_context_usage(
+            Some(event(90_000, 180_000, 1_000)),
+            Some((70_000, Some(140_000))),
+            5_000,
+        );
+        assert_eq!(got, Some((90_000, Some(180_000))));
+    }
+
+    #[test]
+    fn no_event_falls_back_to_poll() {
+        // 首屏 SSE 还没来事件：直接用 Agent 接口轮询值，不留空白
+        let got = resolve_context_usage(None, Some((70_000, Some(140_000))), 5_000);
+        assert_eq!(got, Some((70_000, Some(140_000))));
+    }
+
+    #[test]
+    fn expired_event_falls_back_to_poll() {
+        // 断线 / Agent 转 Idle 后旧事件过期：回落轮询，避免冻住旧读数
+        let got = resolve_context_usage(
+            Some(event(90_000, 180_000, 1_000)),
+            Some((70_000, Some(140_000))),
+            1_000 + CONTEXT_EVENT_TTL_MS,
+        );
+        assert_eq!(got, Some((70_000, Some(140_000))));
+    }
+
+    #[test]
+    fn zero_threshold_in_event_borrows_poll_threshold() {
+        // 事件里的阈值=0（未配置/老事件）：长度用事件，分母回落轮询
+        let got = resolve_context_usage(
+            Some(event(90_000, 0, 1_000)),
+            Some((70_000, Some(140_000))),
+            5_000,
+        );
+        assert_eq!(got, Some((90_000, Some(140_000))));
+    }
+
+    #[test]
+    fn no_event_no_poll_is_empty() {
+        assert_eq!(resolve_context_usage(None, None, 5_000), None);
     }
 }
