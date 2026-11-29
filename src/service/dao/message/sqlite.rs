@@ -707,6 +707,23 @@ fn push_query_filters<'args>(
     if let Some(to_id) = &query.to_id {
         builder.push(" AND to_id = ").push_bind(to_id.clone());
     }
+    // 双向参与者：收发双方都必须落在集合内 —— 1v1 私聊的 SQL 层收窄。
+    // 空 vec 不过滤（与 ids / project_ids 的 IN 语义一致）。
+    if let Some(participants) = &query.participants
+        && !participants.is_empty()
+    {
+        builder.push(" AND from_id IN (");
+        let mut separated = builder.separated(", ");
+        for id in participants {
+            separated.push_bind(id.clone());
+        }
+        separated.push_unseparated(") AND to_id IN (");
+        let mut separated = builder.separated(", ");
+        for id in participants {
+            separated.push_bind(id.clone());
+        }
+        separated.push_unseparated(")");
+    }
     if let Some(reply_to_id) = &query.reply_to_id {
         builder
             .push(" AND reply_to_id = ")
@@ -767,5 +784,10 @@ fn push_query_filters<'args>(
         builder
             .push(" AND organization_id = ")
             .push_bind(org_id.clone());
+    }
+    if let Some(root_user_id) = &query.root_user_id {
+        builder
+            .push(" AND root_user_id = ")
+            .push_bind(root_user_id.clone());
     }
 }

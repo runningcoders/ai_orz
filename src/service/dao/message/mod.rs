@@ -40,6 +40,11 @@ pub struct MessageQuery {
     pub from_role: Option<MessageRole>,
     /// 按接收方 ID 查询
     pub to_id: Option<String>,
+    /// 双向参与者过滤：`from_id IN (...) AND to_id IN (...)`（收发双方都在集合内）
+    ///
+    /// 用于 1v1 私聊精确收窄成「我↔目标 Agent」的消息流。空 vec 不过滤。
+    /// 与 `from_id` / `to_id` 的等值条件可叠加（进一步缩小范围）。
+    pub participants: Option<Vec<String>>,
     /// 按回复目标消息 ID 查询（直接回复某条消息的消息）
     pub reply_to_id: Option<String>,
     /// 按外部会话 ID 查询（飞书 `oc_xxx`，私聊 / 群聊统一）
@@ -86,6 +91,12 @@ pub struct MessageQuery {
     pub keyword: Option<String>,
     /// 按组织 ID 查询（多租户隔离）
     pub organization_id: Option<String>,
+    /// 按归属用户查询（「与我相关」的消息集合）
+    ///
+    /// 语义见 [`MessagePo::root_user_id`]：我发的 / 发给我的 / Agent 间但归属我的。
+    /// 默认会话（哨兵 `project_id`）用它把同组织其他人的无项目消息挡在外面，
+    /// 且下推 SQL 以保证 LIMIT / total 语义准确。
+    pub root_user_id: Option<String>,
 }
 
 /// ✅ 消息搜索统一入参（关键词搜索 + 向量语义搜索共用）

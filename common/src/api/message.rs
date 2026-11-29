@@ -27,6 +27,15 @@ pub struct ListMessagesRequest {
     #[param(source = "query")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub to_id: Option<String>,
+    /// 双向参与者过滤（逗号分隔的 Agent / User ID 列表）
+    ///
+    /// 只返回**收发双方都在列表内**的消息（`from_id IN (...) AND to_id IN (...)`）。
+    /// 工作台 1v1 私聊传 `我,目标Agent`，即可在 SQL 层收窄成严格双向消息流，
+    /// 把「别人→该 Agent」「该 Agent→别人」「Agent 间横向派发」挡在响应之外。
+    /// GET query 不支持重复键，故用单键逗号分隔（见 `common::api::split_csv_ids`）。
+    #[param(source = "query")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub participants: Option<String>,
     /// 按消息链根 ID 过滤（拉取整条消息链 / 话题讨论区）
     #[param(source = "query")]
     #[serde(skip_serializing_if = "Option::is_none")]
