@@ -1058,3 +1058,49 @@ frontend 几何：`properCrossings=0 / resolvedCrossovers=1 / maxBends=3 / route
 **声明值当场实测**：`docs/diagrams/*.json` 收据 **0** 个（未入仓）；全 18 张图 evidence 路径体检 `MISSING_TOTAL = 0`。
 
 **未做人眼视觉复核**：只跑自动化四道门禁 + 读回执几何信号，未在浏览器目视确认卡片 12 条 items 的排版观感。
+
+### 2026-11-29 卡片说明精简（13 张重渲染，revision 仍为 `46e93b03`）
+
+**起因**：架构图主体是图，下方卡片只承担「这是个什么东西 + 设计要点 / 设计思路」。存量卡片大量写成了节点内部功能清单、使用方式、接口路径（如 `PUT /projects/{project_id}/owner`）与字段级说明，读者在卡片区被淹没，反而偏离了看图的主线。本轮按此口径统一收口。
+
+**改动口径（只改卡片条目文案，不动图本身）**
+
+- 保留：卡片标题、色点、卡片张数、视图、组件、连线、布局坐标、`meta.title`、`meta.repository.revision`（代码树本轮零变更）。
+- 重写：卡片 `items` 条目。判据是「这条是在解释设计取舍，还是在罗列实现细节」——罗列实现细节的一律删，或改写成一句话结论。
+- 典型删法：接口路径与请求体字段、表名与列名清单、常量数值与行数统计（除非该数字本身是设计结论，如「覆盖率门槛 PR 38% / main 45%」）、函数名与模块内文件清单、操作步骤。
+- 典型保留：为什么这么分层、为什么必须同步、降级为什么放行、哪两个概念不可混用、边界与已知取舍。
+
+**逐图判定（18 张全覆盖）**
+
+| 图 | 卡片数 | 条目字数 前 → 后 | 判定 |
+|---|---|---|---|
+| think-path | 15 | 7,601 → 1,677 | **重写**（最重：多张卡是功能清单，含 `detail` 字段级说明与七类出口枚举展开） |
+| frontend | 7 | 2,374 → 777 | **重写**（专注浮层卡 12 条 → 6 条；删端口、字段名、行数拆分） |
+| messaging | 10 | 2,268 → 831 | **重写**（删 `GET /finance/attachments/{id}/file` 一类接口与 `root_user_id` 迁移编号） |
+| task-project | 8 | 1,898 → 754 | **重写**（删 `PUT /tasks/{id}/confirm` 与六态判别值 0..5 列举） |
+| aop | 6 | 1,530 → 611 | **重写**（删 20 个 Consumer 名字枚举与行号级实现） |
+| architecture | 6 | 1,456 → 665 | **重写**（删四处反向依赖的文件级清单与行数） |
+| schedule | 7 | 1,422 → 688 | **重写**（删字段名与「1s tick / 60s 兜底」之外的实现细节） |
+| memory | 5 | 1,231 → 592 | **重写**（删 `paths.rs:68` 行号与 `settle_pending` 函数名） |
+| tools | 5 | 1,054 → 445 | **重写**（删 9 个 CredentialKind 枚举与 `params.id == ctx.agent_id` 代码级判据） |
+| infra | 6 | 910 → 544 | **重写**（删 `MAX_SCAN_STEPS = 100_000` 之外的文件清单） |
+| ontology | 4 | 874 → 353 | **重写**（删 26 handler / 5 DAO / 1,366 行等规模明细，保留「两口径不可互抄」） |
+| search | 5 | 843 → 447 | **重写**（删 0.6 / 0.4 权重与 5/30/80 三个裁剪阈值之外的实现细节） |
+| stats | 5 | 601 → 394 | **重写**（删三个文件路径的迁移前后对照） |
+| a2a / data-model / org-federation / testing / tool-context | 4/4/4/4/4 | 未改 | 已符合口径（卡片本就是设计要点，无实现细节） |
+
+合计条目字数 **24,062 → 8,778（−64%）**。
+
+**语义零变更自证（逐张比对候选稿）**：13 张的 `components` / `connections` / `meta.views` / 卡片标题序列 / 卡片色点序列 / `meta.title` **全部逐字节相等**，`ALL_SEMANTIC_IDENTICAL = True`。差异只在 `cards[].items`，以及 aop / frontend / messaging / think-path 这 4 张过长的 `meta.subtitle` 一并收短。
+
+**门禁（13 张逐张串行，全部 exit 0）**
+
+| 门禁 | exit | 关键值 |
+|---|---|---|
+| validate | **0** × 13 | 逐张 9 artifact checks，0 errors 0 warnings |
+| finalize（`--browser-check`） | **0** × 13 | `status=pass`、`gates={validate:pass, deliver:pass, check:pass, browser-check:pass}`、`diagnostics=0` |
+| check | **0** × 13 | `ok=true` |
+
+**产物字节数（18 张中 13 张变动，另 5 张零改动）**：aop 857,504 / architecture 866,667 / frontend 866,785 / infra 860,474 / memory 858,995 / messaging 873,813 / ontology 855,480 / schedule 866,813 / search 860,359 / stats 856,188 / task-project 884,912 / think-path 875,611 / tools 862,050。`docs/diagrams/*.json` 收据 **0**（未入仓）。
+
+**未做人眼视觉复核**：只跑自动化四道门禁 + 回读 composition 信号，未在浏览器逐张目视确认改后卡片区的排版观感（卡片变短后网格高度会变化，观感需人眼确认）。
