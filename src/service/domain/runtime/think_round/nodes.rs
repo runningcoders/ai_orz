@@ -35,6 +35,18 @@ fn lock(state: &Mutex<RoundState>) -> Result<MutexGuard<'_, RoundState>> {
         .map_err(|_| err!(Internal, "think round state lock poisoned"))
 }
 
+/// 本 Agent 的上下文压缩阈值，随轮次事件带给专注浮层当「水位分母」
+///
+/// 与 `think_loop` 写入 `AgentRuntimeInfo` 的是同一份值（`build_policy_for_scene`
+/// 在循环开始前已写入），未配置时为 0。读不到运行时条目（测试 / 外部 Agent）
+/// 同样按 0 处理，前端退化为纯读数。
+fn context_threshold_for(agent_id: &str) -> u64 {
+    AgentRuntimeStateManager::global()
+        .get(agent_id)
+        .map(|info| info.context_length_threshold)
+        .unwrap_or(0)
+}
+
 /// 节点角色
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Role {
@@ -501,6 +513,7 @@ async fn run_think(deps: &Arc<RoundDeps>) -> Result<NodeOutcome> {
                     0,
                 )
                 .with_model_usage(d.model_provider_id.clone(), d.model_name.clone(), &usage)
+                .with_context_threshold(context_threshold_for(&d.agent.po.id))
                 .with_context(
                     ctx.organization_id().cloned(),
                     ctx.user_id().cloned(),
@@ -870,6 +883,7 @@ async fn run_dispatch(deps: &Arc<RoundDeps>) -> Result<NodeOutcome> {
             d.model_name.clone(),
             &usage.unwrap_or_default(),
         )
+        .with_context_threshold(context_threshold_for(&d.agent.po.id))
         .with_context(
             ctx.organization_id().cloned(),
             ctx.user_id().cloned(),

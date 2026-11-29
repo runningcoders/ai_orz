@@ -33,6 +33,13 @@ pub struct ThinkRoundEvent {
     pub cached_tokens: u64,
     /// 思考/推理消耗的输出 token 数（provider 未上报时为 0）
     pub reasoning_tokens: u64,
+    /// 上下文压缩阈值（prompt token 数，与 `ContextOverflowPolicy` 同源；0 = 未配置）
+    ///
+    /// `tokens_input` 就是本轮实际送进模型的 prompt token 数（= 前端上下文水位），
+    /// 阈值单独带出，让专注浮层收到 `agent.think.round` 即可一次刷新「水位 + 分母」，
+    /// 不必等下一次 30s 的 Agent 接口轮询。与 `AgentRuntimeInfo` 同源、纯内存。
+    #[serde(default)]
+    pub context_length_threshold: u64,
     /// 组织 ID
     pub organization_id: Option<String>,
     /// 用户 ID
@@ -71,6 +78,7 @@ impl ThinkRoundEvent {
             total_tokens: 0,
             cached_tokens: 0,
             reasoning_tokens: 0,
+            context_length_threshold: 0,
             organization_id: None,
             user_id: None,
             task_id: None,
@@ -96,6 +104,15 @@ impl ThinkRoundEvent {
         self.total_tokens = usage.total();
         self.cached_tokens = usage.cached_tokens;
         self.reasoning_tokens = usage.reasoning_tokens;
+        self
+    }
+
+    /// 链式设置上下文压缩阈值（0 = 未配置，前端据此退化为纯读数）
+    ///
+    /// 与 `tokens_input` 一起构成专注浮层所需的「水位 + 分母」，`ThinkRoundWire`
+    /// 同步反序列化该字段；缺省 0 时老事件仍可正常消费。
+    pub fn with_context_threshold(mut self, threshold: u64) -> Self {
+        self.context_length_threshold = threshold;
         self
     }
 
@@ -130,5 +147,31 @@ impl Event for ThinkRoundEvent {
 
     fn created_at(&self) -> i64 {
         self.created_at
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ThinkRoundEvent;
+
+    #[test]
+    fn context_threshold_defaults_to_zero_and_round_trips() {
+        let event = ThinkRoundEvent::new("a", "t", "awaken", 0, 10, false, 0);
+        assert_eq!(event.context_length_threshold, 0, "缺省=未配置");
+
+        let with = event.with_context_threshold(180_000);
+        assert_eq!(with.context_length_threshold, 180_000);
+
+        // serde(default)：老事件缺该字段也能反序列化，前端据此回落轮询阈值
+        let json = serde_json::to_string(&with).expect("serialize");
+        let back: ThinkRoundEvent = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(back.context_length_threshold, 180_000);
+
+        let mut obj: serde_json::Value = serde_json::from_str(&json).expect("value");
+        obj.as_object_mut()
+            .expect("object")
+            .remove("context_length_threshold");
+        let legacy: ThinkRoundEvent = serde_json::from_value(obj).expect("legacy event");
+        assert_eq!(legacy.context_length_threshold, 0, "老事件缺字段按 0 处理");
     }
 }
