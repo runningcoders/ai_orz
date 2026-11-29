@@ -34,13 +34,13 @@ fn needs_expand(text: &str, max_chars: usize) -> bool {
 }
 
 /// 裁决结果 → 中文文案
-fn decision_label(decision: &str) -> &'static str {
+fn decision_label(decision: &str) -> &str {
     match decision {
         "final" => "最终回复",
         "continue" => "继续",
         "reflect" => "自省",
         "exit" => "退出",
-        _ => "其他",
+        other => other,
     }
 }
 
@@ -55,14 +55,14 @@ fn decision_class(decision: &str) -> &'static str {
 }
 
 /// 工具执行状态 → 中文文案
-fn tool_status_label(status: &str) -> &'static str {
+fn tool_status_label(status: &str) -> &str {
     match status {
         "ok" => "成功",
         "error" => "失败",
         "blocked" => "已拦截",
         "not_found" => "未找到",
         "pending" => "待执行",
-        _ => "其他",
+        other => other,
     }
 }
 
@@ -577,12 +577,17 @@ mod tests {
         assert_eq!(decision_label("continue"), "继续");
         assert_eq!(decision_label("reflect"), "自省");
         assert_eq!(decision_label("exit"), "退出");
-        assert_eq!(decision_label("unknown"), "其他");
+        assert_eq!(decision_label("unknown"), "unknown", "未知裁决原样透出");
 
         assert_eq!(tool_status_label("ok"), "成功");
         assert_eq!(tool_status_label("error"), "失败");
         assert_eq!(tool_status_label("blocked"), "已拦截");
         assert_eq!(tool_status_label("not_found"), "未找到");
         assert_eq!(tool_status_label("pending"), "待执行");
+        assert_eq!(
+            tool_status_label("new_status"),
+            "new_status",
+            "未知状态原样透出"
+        );
     }
 }
