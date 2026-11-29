@@ -17,7 +17,7 @@
 | 文件 | 层级 | 讲什么 | 视图 | 对应知识库模块 |
 |---|---|---|---|---|
 | [ai-orz-architecture.html](./ai-orz-architecture.html) | 容器级总图 | 三级 workspace、四层单向调用、存储与外部系统、认知架构分层 | 主请求路径 / 异步与 Agent 运行时 / 持久化 | 00-总览与架构 |
-| [ai-orz-think-path.html](./ai-orz-think-path.html) | 组件级 | 两阶段唤醒 → 小脑决策契约（entry_gate / entry_pool / chain_reply, close_default）→ 思考中注入新输入（两层判据：结构同上下文 + 小脑 Choice 多选相关性 → 再小脑 Pick 二选一判意图偏移 reinterpret/supplement；无时间窗、双向缓存、降级放行；循环分批 + token 预算总账）→ 三层预算循环（跨周期 RoundCollected 收集）→ 七相位图引擎 → 两段式落盘（增量 + 收尾，TraceFinishGuard 五条退出路径兜底 close 行）→ 前端时间线 → 专注浮层实时（RunObserver 骨架事件经 FocusLiveConsumer 出 SSE）；轨迹查询走 `.jsonl.idx` 旁车索引（索引过滤 + seek 命中行），返回契约为 PagedResult（items + total，total 取自索引命中数），作用域新增 `without_project` 无项目口径（带 ctx.project_id 时拒绝）；含思考强度判相对偏移、先验与兜底分离 | 一轮思考 / 两阶段唤醒 / 轨迹链路 / 认知分层 | 02-Agent运行时 |
+| [ai-orz-think-path.html](./ai-orz-think-path.html) | 组件级 | 两阶段唤醒 → 小脑决策契约（entry_gate / entry_pool / chain_reply, close_default）→ 思考中注入新输入（两层判据：结构同上下文 + 小脑 Choice 多选相关性 → 再小脑 Pick 二选一判意图偏移 reinterpret/supplement；无时间窗、双向缓存、降级放行；循环分批 + token 预算总账）→ 三层预算循环（跨周期 RoundCollected 收集）→ 七相位图引擎 → 两段式落盘（增量 + 收尾，TraceFinishGuard 五条退出路径兜底 close 行）→ 前端时间线 → 专注浮层实时（RunObserver 骨架事件经 FocusLiveConsumer 出 SSE）；轨迹查询走 `.jsonl.idx` 旁车索引（索引过滤 + seek 命中行），返回契约为 PagedResult（items + total，total 取自索引命中数），作用域新增 `without_project` 无项目口径（带 ctx.project_id 时拒绝）；含思考强度判相对偏移、先验与兜底分离；小脑判定在每个出口写穿思考轨迹（七类出口、detail 承接场景上下文）| 一轮思考 / 两阶段唤醒 / 轨迹链路 / 认知分层 | 02-Agent运行时 |
 | [ai-orz-tools.html](./ai-orz-tools.html) | 组件级 | CoreTool 三协议路由（Builtin / HTTP / MCP）+ 工具级凭据契约与身份注入 + 策略拦截与六态授权 + 技能包装配 | 三层调用 / 策略与授权 / 注册与装配 | 06-工具与技能 |
 | [ai-orz-tool-context.html](./ai-orz-tool-context.html) | 组件级 | 工具调用中的上下文（身份）数据流转：声明（`CredentialKind` 的 `UserInfo` / `AgentInfo` 两个非凭据变体 + `field` 白名单 + `binding` 四注入点）→ 解析（`is_identity` 二元分派 + 未命中按来源分叉）→ 注入（`check` 注入 + `base_env` 九键末位硬 insert）→ 使用（git 子进程 4 个 `GIT_*` / commit-msg hook） | 四层主链路 / 失败语义分叉 / 注入与优先级 / 落点实证 | 06-工具与技能 |
 | [ai-orz-aop.html](./ai-orz-aop.html) | 组件级 | pkg/aop 六 Trait + Registry 单例 + 14 类业务消费者（20 处注册 / 10 Sync + 10 Async）+ 3 类 tick 生产者 + context_carrier 贯穿 | 一次事件流转 / 启动顺序 / 生产者与兜底 | 10-异步基建(AOP) |
@@ -944,3 +944,36 @@ frontend 几何：`properCrossings=0 / resolvedCrossovers=1 / maxBends=3 / route
 `docs/diagrams/*.json` 收据实测 **0**（未入仓）。
 
 **未做人眼视觉复核**：本轮只跑自动化四道门禁 + 读回执几何指标，未在浏览器逐张目视确认。
+
+### 2026-11-29 增量同步（第 2 批：think-path 1 张重渲染，revision → `e1471db3`）
+
+**判定口径**：`archify-source-evidence-data` 的 `nodes{}` 引用路径清单 × **PR 全量 diff 路径**（`git diff --name-only origin/main...HEAD` 127 ∪ `git diff --name-only HEAD` 24 ∪ `git ls-files --others --exclude-standard` 0，去重 **138 条**）求交；rename-aware 与 `--no-renames` 逐位同值（零 rename）。
+
+| 图 | touched | 本批 | 判定 |
+|---|---|---|---|
+| think-path | 14 | **7**（`inbox_relevance.rs` / `inbox.rs` / `think_trace.rs` / `think_trace_tests.rs` / `think_loop.rs` / `query_think_traces.rs` / `think_rounds_timeline.rs`） | **真需刷**：本批把「小脑判定全程留痕」落成机制（`ThinkTraceCerebellum.detail` + 统一构造器 + `inbox_relevance` 七个出口全覆盖），且把收件箱预算口径由「按条截断」改为「按批次边界判断」——两者都是本图卡片直接描述的那一层，`inbox` / `trace` / `handlers` 三个组件副标与两张既有卡的文案同时失效 |
+| architecture | 5 | **1**（`think_trace.rs`） | 不刷：命中落在 `traces` 组件（`src/pkg/jsonl/writer.rs` + `think_trace.rs`），但本图该组件讲的是「轨迹走 JSONL 落盘」这层容器级结论；`think_trace.rs` 本批新增的是小脑判定留痕的**行内字段与构造器**，承载域是 think-path 的「小脑决策契约」卡，已刷 |
+| memory | 3 | **1**（`think_loop.rs`） | 机械适配：`think_loop.rs` 本批只有 `ThinkTraceCerebellum::new(...)` 构造调用替换（字段填法逐字不变，`degraded` 由 `Option<String>` 改 `.as_deref()` 传参）。记忆四层与检索排序口径未变，把构造器替换画进记忆图等于把噪声当机制 |
+| task-project | 3 | **1**（`think_loop.rs`） | 机械适配：同上，命中点只有留痕构造调用；项目/任务状态机与 DAG 派发未变 |
+| tools | 1 | **1**（`think_loop.rs`） | 机械适配：同上，工具编排链路未变 |
+| aop / frontend / infra / messaging / schedule / search | 2 / 4 / 1 / 5 / 6 / 4 | 0 | 不刷（六张的命中项全部是前几批的账：`cron_trigger.rs` / `cron_dispatch_queue.rs` / `chat.rs` / `agent_detail.rs` / `workspace/mod.rs` / `live_center.rs` / `occurrence.rs` / `scheduler.rs` / `message/*` / `awakening.rs` / `recommend_seed_nodes.rs` / `dao/memory/*`；本批零命中） |
+| a2a / data-model / ontology / org-federation / stats / testing / tool-context | 0 | 0 | 不需更（sources 与 138 条全量路径交集为空） |
+
+**think-path 改动摘要**：
+- `inbox` 组件副标 `576 行 · 三挂点 poll · 两层判据` → **`547 行 · 三挂点 poll · 两层判据`**（`wc -l` 当场实测；`inbox_relevance` 由 319 → 474 行）
+- `trace` 组件副标 `928 行` → **`980 行 · 两段式落盘 + 旁车索引 + 收尾守卫`**（`wc -l think_trace.rs` 实测）
+- `think_loop` 组件副标 `887 行` → **`892 行 · 三层预算 + 运行总线`**（实测）
+- 「思考中接收新输入（inbox）」卡第 5 条重写：预算判断位置由「批内逐条截断」改为「批次边界判断、单批允许突破」，并写明旧口径的失效模式（判为相关却放不下的消息＝白判一场）
+- 「小脑决策契约与场景矩阵」卡补 2 条：留痕行统一由 `ThinkTraceCerebellum::new()` 单点构造（`intent_gate` / `chain_reply` / `wake_gate` / `summary_gate` 四份逐字节相同的私有 `trace()` 已删）；平表六字段是聚合维度、`detail` 是排障维度，两者不互相污染
+- **新增第 15 张卡**「小脑判定留痕：每个出口都写一条（2026-11-29 新增）」7 条，含七类出口清单、decision/degraded 语义、detail 承载什么、`latency_ms` 口径与 `applied` 语义
+- 组件 18 / 连线 17 不变，卡片 14 → **15**
+
+**门禁**（各四道，全部 exit 0）：`validate` pass（9 artifact checks，0 errors 0 warnings）/ `finalize --browser-check` pass（`ok=true`、`status=pass`、`gates={validate:pass, deliver:pass, check:pass, browser-check:pass}`、`diagnostics=0`）/ `check` ok=true。`finalize` 用 `review-1`（新目录，未复用上一轮）。
+
+几何实测（`stages.check.receipt.composition.metrics`）：`properCrossings=0 / resolvedCrossovers=0 / ambiguousCorridors=0 / arrowheadCollisions=0 / maxBends=2 / routesOverSuggestedBends=0 / maxStretch=1 / minSegmentPx=60 / minProjectedNodeTextPx=6.28 / desktopReadabilityIssues=0`——与上一轮基线逐项持平，新增卡片未引入任何新几何债务。
+
+产物：think-path **886,156 B**，sha256 `b2b40ab7743f7f10…`。`revision` 指向本批**代码终笔** `e1471db3`（图纸笔自身不改代码树）。
+
+**声明值当场实测**：`docs/diagrams/*.json` 收据 **0** 个（未入仓）。
+
+**未做人眼视觉复核**：本轮只跑自动化四道门禁 + 读回执几何指标，未在浏览器里目视确认新增第 15 张卡的排版观感。
