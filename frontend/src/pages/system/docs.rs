@@ -720,7 +720,7 @@ pub fn SystemDocs() -> Element {
 
                         // 右侧文档内容：Markdown 走 MarkdownRenderer；架构图 HTML 走 iframe 隔离内嵌
                         HudPanel { signal: Some(true), extra_class: Some("flex-1 w-full min-w-0".to_string()),
-                            div { class: "card-body",
+                            div { class: "card-body lg:max-h-[75vh] overflow-y-auto overscroll-contain",
                                 if loading_doc() {
                                     div { class: "flex justify-center py-12",
                                         Loading { size: "md" }
