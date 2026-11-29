@@ -1,45 +1,50 @@
 ---
 kind: RAG 原子知识卡
-name: recommend_seed_nodes 种子节点推荐：度数排序（入边+出边）Top N + published 度数持平决胜 + KnowledgeGraph 组件两端复用 + Agent 神经工具免绑定
+name: recommend_seed_nodes 种子节点推荐：主题融合检索优先 + 度数补齐（含零度数节点）+ Agent 归属加权 + 一跳邻域 hint + KnowledgeGraph 组件两端复用
 category: 记忆系统 / 前端组件复用
 scope:
-  - "src/service/dal/memory/mod.rs"
+  - "src/service/dal/memory/*.rs"
+  - "src/service/dao/memory/sqlite/*.rs"
   - "src/handlers/hr/agent/recommend_seed_nodes.rs"
   - "src/models/memory.rs"
+  - "src/models/vector.rs"
   - "common/src/api/neural_tools.rs"
   - "frontend/src/pages/hr/knowledge_graph.rs"
   - "frontend/src/pages/hr/agent_detail.rs"
   - "frontend/src/components/graph_canvas.rs"
 source_files:
-  - src/service/dal/memory/graph.rs#L139-L144 (MemoryDal trait：recommend_seed_nodes 签名 —— agent_id: Option<String>（None / 空串 = 蜂巢全域） + limit → Vec<SeedNodeRecommendation>)
-  - src/service/dao/memory/sqlite/relations.rs#L419-L489 (DAL 实现：① 查知识节点（status Active、排除 Forgotten、query limit 500 总池上限）② list_relations_batch 批量拉边 ③ HashMap 统计每节点入度/出度 ④ degree=入+出 倒序、度数持平 `is_published` 决胜 ⑤ truncate(limit))
-  - src/models/memory.rs#L608-L617 (领域模型 SeedNodeRecommendation { node: LongTermKnowledgeNodePo, degree, incoming_count, outgoing_count })
-  - src/handlers/hr/agent/recommend_seed_nodes.rs#L20-L27 (register_handler_tool(id="recommend_seed_nodes", neural, tags="memory") —— 免绑定神经工具，所有 Agent 自动装配)
-  - src/handlers/hr/agent/recommend_seed_nodes.rs#L29-L43 (双入口：HTTP + 工具；limit = params.limit.unwrap_or(5).min(50) → runtime_domain().memory().recommend_seed_nodes → to_api 扁平化映射)
-  - common/src/api/neural_tools.rs#L221-L257 (DTO：RecommendSeedNodesParams{agent_id,limit} / RecommendSeedNodesResponse{recommendations} / SeedNodeRecommendation{node_id,node_name,node_description,node_type,summary,tags,degree,incoming_count,outgoing_count})
-  - frontend/src/pages/hr/knowledge_graph.rs#L164 (KnowledgeGraph(agent_id: Option<String>) 可复用子组件：单 prop)
-  - frontend/src/pages/hr/knowledge_graph.rs#L876 (HrKnowledgeGraph 路由入口：AppLayout + Agent 选择器 + KnowledgeGraph)
-  - frontend/src/pages/hr/agent_detail.rs (Agent 详情页内嵌 KnowledgeGraph { agent_id: Some(...) } —— 两端复用落地证据)
-  - frontend/src/components/graph_canvas.rs (画布渲染组件：nodes + edges + levels，与推荐算法完全解耦)
-  - docs/modules/03-记忆系统/B-落地方案/知识图谱推荐起点与组件复用重构.md (② Plan 快照：度数统计 + 前端组件拆分 HrKnowledgeGraph vs KnowledgeGraph 两端复用 + agent_id Option 语义)
-  - docs/modules/08-搜索/A-设计/memory_search_enhancement_design.md (① Design 快照：记忆搜索增强决策表，含图谱推荐起点)
-  - docs/modules/02-Agent运行时/C-知识/记忆系统管理.md (③ Wiki 长文：种子节点推荐面板 + 点击定位画布)
-  - docs/modules/08-搜索/C-知识/知识图谱搜索.md (③ Wiki 长文：推荐起点 + 画布渲染 + 链式探索三段)
-  - 【平行卡】docs/modules/08-搜索/C-知识/知识图谱 traverse：BFS levels 深度返回 + DFS 栈批量预取 edge_cache + IN 列表 400 分块防 999 溢出/知识图谱 traverse：BFS levels 深度返回 + DFS 栈批量预取 edge_cache + IN 列表 400 分块防 999 溢出.md：BFS levels 深度返回 + DFS 栈批量预取 edge_cache + IN 列表 400 分块防 999 溢出/知识图谱 traverse：BFS levels 深度返回 + DFS 栈批量预取 edge_cache + IN 列表 400 分块防 999 溢出.md (下游：用户点推荐卡片后实际调用 traverse_knowledge_graph 展开邻域)
-  - 【总卡】docs/modules/08-搜索/C-知识/记忆搜索增强三合一：FTS5 tags 语义过滤 + 图谱 traverse BFS／DFS 遍历 + recommend_seed_nodes 三因子推荐/记忆搜索增强三合一：FTS5 tags 语义过滤 + 图谱 traverse BFS／DFS 遍历 + recommend_seed_nodes 三因子推荐.md：FTS5%20tags%20语义过滤%20+%20图谱%20traverse%20BFS／DFS%20遍历%20+%20recommend_seed_nodes%20三因子推荐/记忆搜索增强三合一：FTS5%20tags%20语义过滤%20+%20图谱%20traverse%20BFS／DFS%20遍历%20+%20recommend_seed_nodes%20三因子推荐.md (本卡是「recommend_seed_nodes 起点推荐」这一段的总-分细卡)
---->
-> ⚠️ 疑似过期 / 已重构：本文档引用的以下代码路径在当前代码库中已失效（`tools/wiki_index.py --stale` 体检发现）。使用前请核对现行实现：
-> - `common/src/api/memory.rs`：memory API 已重构（相关逻辑在 src/service/dao/memory/）
+  - src/service/dal/memory/mod.rs#L188-L194 (MemoryDal trait：recommend_seed_nodes(ctx, agent_id: Option<String>, topic: Option<String>, limit: usize) -> SeedNodeRecommendationResult)
+  - src/service/dal/memory/graph.rs#L20-L76 (总编排：无 topic → 纯度数；有 topic → 主题检索 + 度数补齐；最后统一挂一跳邻域)
+  - src/service/dal/memory/graph.rs#L82-L134 (recommend_by_degree：无 topic 口径；指定 Agent 时「全局 Top + 自有 Top」合并后用归属权重重排)
+  - src/service/dal/memory/graph.rs#L140-L177 (recommend_by_topic：topic 即查询，候选上限 max(limit*4,10).min(50)，度数 SQL 聚合后重排)
+  - src/service/dal/memory/graph.rs#L181-L234 (load_seed_neighborhood：每种子最多 5 条边，邻居总数封顶 30，排除种子，双端有效过滤)
+  - src/service/dal/memory/graph.rs#L242-L301 (seed_topic_hits：一次 search 双通道命中，按节点去重取 fused_score 最高)
+  - src/service/dal/memory/graph.rs#L767-L828 (rank_seed_recommendations：topic*0.7 + degree_norm*0.2 + agent*0.3，四段排序)
+  - src/service/dao/memory/sqlite/knowledge.rs#L517-L568 (top_seed_nodes_by_degree：nodes LEFT JOIN degree，零度数活跃节点也返回，排最后)
+  - src/service/dao/memory/sqlite/knowledge.rs#L457-L508 (degrees_for_node_ids：按 id 集合 SQL 聚合一端二端入/出度)
+  - src/service/dao/memory/sqlite/relations.rs#L111-L160 (top_relations_by_seed_ids：ROW_NUMBER 每种子 5 条边)
+  - src/handlers/hr/agent/recommend_seed_nodes.rs#L22-L48 (register_handler_tool neural/tags=memory + HTTP 双入口；limit = unwrap_or(5).clamp(1,50))
+  - common/src/api/neural_tools.rs#L430-L515 (DTO：Params{agent_id,topic,limit} / Response{recommendations,neighbors,edges,hint} / SeedNeighborNode 截断预览)
+  - src/models/memory.rs#L1334-L1357 (领域模型 SeedNodeRecommendation + SeedNodeRecommendationResult)
+  - src/models/vector.rs#L398-L412 (融合分 fused_score：向量 0.6 + 关键词 0.4，双路命中相加)
+  - frontend/src/pages/hr/knowledge_graph.rs#L273,L1154-L1230 (KnowledgeGraph{agent_id: Option<String>} 子组件 + HrKnowledgeGraph 路由入口)
+  - frontend/src/pages/hr/agent_detail.rs#L2050 (Agent 详情页内嵌 KnowledgeGraph{agent_id: Some(id)} —— 两端复用)
+  - src/service/dal/memory/graph_test.rs#L544 (回归测试：零度数节点也必须能被推荐)
+  - docs/modules/03-记忆系统/B-落地方案/知识图谱推荐起点与组件复用重构.md (历史 Plan 快照，仅供追溯)
+  - 【平行卡】docs/modules/08-搜索/C-知识/知识图谱 traverse：BFS levels 深度返回 + DFS 栈批量预取 edge_cache + IN 列表 400 分块防 999 溢出/知识图谱 traverse：BFS levels 深度返回 + DFS 栈批量预取 edge_cache + IN 列表 400 分块防 999 溢出.md (下游：点推荐卡片后调用 traverse_knowledge_graph 展开)
+  - 【总卡】docs/modules/08-搜索/C-知识/记忆搜索增强三合一：FTS5 tags 语义过滤 + 图谱 traverse BFS／DFS 遍历 + recommend_seed_nodes 三因子推荐/记忆搜索增强三合一：FTS5 tags 语义过滤 + 图谱 traverse BFS／DFS 遍历 + recommend_seed_nodes 三因子推荐.md (本卡是该总卡「起点推荐」一段的细卡)
+---
 
 ## §1 概述
 
-**本卡角色**：知识图谱页面「起步入口」推荐能力的双域（后端算法 + 前端组件）综合卡。覆盖后端 DAL 的**度数排序推荐算法**、HTTP/神经工具双入口、以及前端 `KnowledgeGraph { agent_id: Option<String> }` 可复用子组件——既能在 HrKnowledgeGraph 路由页以「全域 + Agent 选择器」模式用，也能在 Agent 详情页直接嵌入固定 agent_id 的单 Agent 模式。
+**本卡角色**：知识图谱「起步入口」推荐能力的后端算法 + 前端组件综合卡。后端做两件事：给定 `topic` 时把它当成**真正的检索查询**返回相关节点，名额没满再用**度数**补齐；不给 `topic` 时直接按度数推荐。前端用 `KnowledgeGraph { agent_id: Option<String> }` 一个组件同时服务路由页（全域）与 Agent 详情页（单 Agent）。
 
-- **算法（现行）**：按知识节点的**关联度数（入边 + 出边总数）倒序**取 Top N；**度数持平时 `is_published` 优先**。`published` 不再是入池门槛，而是降级为「同等连接度时更值得当起点」的决胜信号——因此即使全库没有 published 节点，全域推荐依然有结果。
-- **⚠️ 卡片名历史口径**：卡片路径与标题沿用了早期实现「三因子打分（0.45 连通度 + 0.35 内容丰富度 + 0.2 分享权重）」的命名；该三因子加权实现**已重构为上述度数排序**（见 §5）。`name` 字段已更新为度数排序口径，路径保留不变以维持全库引用稳定（旧名仍可被检索命中）。
-- **返回值扁平化**：DTO `SeedNodeRecommendation` 直接摊平节点字段（node_id / node_name / node_type / summary / tags）+ 三个度数指标（degree / incoming_count / outgoing_count），不再有早期 `reasons: Vec<String>` 打分明细。
-- **神经工具免绑定**：Handler 带 `neural` 标记 + `tags = "memory"`，所有 Agent 自动装配（无需在工具绑定里手动勾选）。LLM 冷启动时可直接调用本工具挑起点，再用 `search_memory(seed_node_ids=[...], traversal_depth=1~2)` 沿邻域展开——这正是「推荐 → 展开」两段式图谱探索的入口。
-- **组件拆分硬约束**：`KnowledgeGraph` 子组件对外只暴露一个 `agent_id: Option<String>` prop，其余状态（推荐结果、搜索参数、画布节点坐标、levels）全部收敛在组件内部 signal 中。
+- **有 topic（语义优先）**：走一次 `search`（向量 + FTS 双通道），同节点双路命中按 `SearchMatchInfo::fused_score()` **加权相加**（语义 0.6 + 关键词 0.4，不是 A 取代 B）；再按 `topic*0.7 + degree_norm*0.2 + agent_owned*0.3` 重排取 Top N。命中不足 `limit` 时，才用「纯度数」补齐。
+- **无 topic（度数优先）**：`top_seed_nodes_by_degree` 把聚合下推到 SQLite。**`nodes LEFT JOIN degree`，零度数（无任何生效边）的活跃节点也会返回、只是排最后**——冷启动图（还没建关系）同样能给出起点（旧实现用内连接 `JOIN` 会把零度数节点整批漏掉，已修复并加回归测试）。
+- **agent_id 是加权、不是硬过滤**：`None` / 空串 = 蜂巢全域候选；`Some(id)` 时自有节点稳定 +0.3，但公共/他人节点仍可凭主题或度数入选。
+- **返回值不只有种子**：`SeedNodeRecommendationResult { recommendations, neighbors, edges }`。`neighbors` 是种子的一跳邻域（轻量字段 + **正文截断预览**），`edges` 是生效边，`hint` 显式告诉模型如何继续展开。这样冷启动时模型不会只拿到几个孤点。
+- **神经工具免绑定**：Handler 标 `neural` + `tags = "memory"`，所有 Agent 自动装配；LLM 冷启动可先 `recommend_seed_nodes` 拿种子，再用 `search_memory(seed_node_ids=[...], traversal_depth=1~2)` 展开。
+- **历史口径**：卡片路径/标题沿用了早期「三因子打分（0.45 连通度 + 0.35 内容丰富度 + 0.2 分享权重）」命名，该实现已完全废弃；`name` 字段以现行算法为准。路径保留不变以保证全库引用稳定（旧名仍可被检索命中）。
 
 ---
 
@@ -47,75 +52,89 @@ source_files:
 
 | 文件 | 角色 | 内容摘要 | 锚点 |
 |------|------|---------|------|
-| memory.rs (DAL trait) | 对外签名 | `recommend_seed_nodes(ctx, agent_id: Option<String>, limit)`：`None` / 空串 = 蜂巢全域候选；`Some(id)` = 只筛该 Agent 归属节点；返回 `Vec<SeedNodeRecommendation>` | `:L139-L144` |
-| memory.rs (DAL impl) | 度数排序核心 | ① `query_knowledge_nodes`（`Status::Active`、排除 `Forgotten`、query `limit = 500` 总池上限）② `list_relations_batch` 一次批量拉候选点所有出入边 ③ `HashMap<NodeId,(in,out)>` 统计 ④ `degree = in + out`，`sort_by_key((Reverse(degree), Reverse(is_published)))` ⑤ `truncate(limit)` | `:L419-L489` |
-| recommend_seed_nodes.rs (Handler) | 神经工具 + HTTP 双入口 | `#[register_handler_tool(id="recommend_seed_nodes", neural, tags="memory")]` 免绑定装配；`limit = params.limit.unwrap_or(5).min(50)`；经 `runtime_domain().memory()` 调 DAL；`to_api` 把 domain 模型映射为 API DTO 并 `parse_tags_json` 解析 tags | `:L20-L43` |
-| models/memory.rs | 领域模型 | `SeedNodeRecommendation { node: LongTermKnowledgeNodePo, degree, incoming_count, outgoing_count }` | `:L608-L617` |
-| neural_tools.rs (common) | API DTO | `RecommendSeedNodesParams{agent_id,limit}` / `RecommendSeedNodesResponse{recommendations}` / `SeedNodeRecommendation{node_id..tags, degree, incoming_count, outgoing_count}` | `:L221-L257` |
-| knowledge_graph.rs (子组件) | KnowledgeGraph 复用子组件 | 单 prop `agent_id: Option<String>`；内部 `use_signal`(推荐结果) + `use_effect(deps=[agent_id])` 自动重拉；推荐卡片网格 → 点击 → seed_node_ids → 调 traverse 展开 → 喂给画布组件 | `:L164` |
-| knowledge_graph.rs (路由入口) | HrKnowledgeGraph 页面 | `AppLayout` + 顶部 Agent 选择器（「不选」= None 语义）→ `KnowledgeGraph { agent_id }` | `:L876` |
-| agent_detail.rs (Agent 详情页) | 两端复用证据 | Agent 详情页内嵌 `KnowledgeGraph { agent_id: Some(current_agent_id) }` —— 与路由页共用同一子组件 | 见文件 |
-| graph_canvas.rs (前端组件) | 画布渲染 | 接收 `nodes + edges + levels`，独立 state，与推荐算法解耦 | 见文件 |
+| dal/memory/mod.rs (trait) | 对外签名 | `recommend_seed_nodes(ctx, agent_id: Option<String>, topic: Option<String>, limit: usize) -> SeedNodeRecommendationResult` | `:L188-L194` |
+| dal/memory/graph.rs (总编排) | 算法入口 | 按 topic 分流：无 topic → `recommend_by_degree`；有 topic → `recommend_by_topic`，不足 limit 用 `recommend_by_degree(ctx, None, fill_cap)` 补；最后 `load_seed_neighborhood` 挂邻域 | `:L20-L76` |
+| dal/memory/graph.rs (纯度数) | 无 topic 口径 | `Some(agent)`：全局 Top + 自有 Top 合并去重 → `rank_seed_recommendations`；`None`：直接 `top_seed_nodes_by_degree` 映射 | `:L82-L134` |
+| dal/memory/graph.rs (主题) | 有 topic 口径 | `seed_topic_hits` 取命中（候选 `max(limit*4,10).min(50)`）→ `degrees_for_node_ids` 聚合 → `rank_seed_recommendations` | `:L140-L177` |
+| dal/memory/graph.rs (邻域) | 一跳邻域 | `top_relations_by_seed_ids` 每种子 5 条边 → 邻居节点封顶 30、排除种子 → `fetch_nodes_by_ids(include_retired=false)` → 丢弃双端不全的悬挂边 | `:L181-L234` |
+| dal/memory/graph.rs (主题检索) | 融合分 | 一次 `search`（向量 + FTS），同节点按 `fused_score` 取最高；检索失败打 warn 返回空，由度数补齐兜底 | `:L242-L301` |
+| dal/memory/graph.rs (重排) | 加权公式 | `topic*0.7 + degree_norm*0.2 + agent_owned*0.3`；排序 score↓ → degree↓ → is_published↓ → id↑ | `:L767-L828` |
+| sqlite/knowledge.rs (Top N) | SQL 下推 | `nodes LEFT JOIN degree`，`COALESCE` 度数；`ORDER BY (in+out) DESC, is_published DESC, id ASC LIMIT ?` —— **零度数节点包含在内** | `:L517-L568` |
+| sqlite/knowledge.rs (度数聚合) | 批量度数 | `degrees_for_node_ids`：UNION ALL 出边/入边，按 id 集合 GROUP BY | `:L457-L508` |
+| sqlite/relations.rs (种子边) | 邻域裁剪 | `top_relations_by_seed_ids(seed_ids, per_seed)`：`ROW_NUMBER() PARTITION BY seed_id ORDER BY weight…` 每种子取前 N 条 | `:L111-L160` |
+| handlers/hr/agent/recommend_seed_nodes.rs | 双入口 | `#[register_handler_tool(id="recommend_seed_nodes", neural, tags="memory")]`；`limit = params.limit.unwrap_or(5).clamp(1,50)`；`to_api` 扁平化 + tags JSON 解析 + 邻居正文截断 80 字符 | `:L22-L48` |
+| common/src/api/neural_tools.rs | API DTO | `Params{agent_id,topic,limit}` / `Response{recommendations,neighbors,edges,hint}` / `SeedNeighborNode{node_id..tags,summary,node_description(预览)}` / `SeedNeighborEdge` | `:L430-L515` |
+| models/memory.rs | 领域模型 | `SeedNodeRecommendation { node, degree, incoming_count, outgoing_count }`、`SeedNodeRecommendationResult { recommendations, neighbors, edges }` | `:L1334-L1357` |
+| models/vector.rs | 融合分 | `fused_score()`：向量 `0.6*(1-distance)` + 关键词 `0.4*BM25归一`，LIKE 兜底给 0.5 中性分；双路命中相加 | `:L398-L412` |
+| knowledge_graph.rs (子组件) | 前端复用 | `KnowledgeGraph(agent_id: Option<String>)` 单 prop；`use_effect` 监听 agent_id 自动重拉；推荐卡片 → seed_node_ids → traverse → 画布 | `:L273` |
+| knowledge_graph.rs (路由页) | 全域入口 | `HrKnowledgeGraph`：AppLayout + Agent 选择器（不选 = None）→ `KnowledgeGraph { agent_id }` | `:L1154-L1230` |
+| agent_detail.rs | 两端复用 | Agent 详情页内嵌 `KnowledgeGraph { agent_id: Some(id.clone()) }` | `:L2050` |
+| graph_canvas.rs | 画布渲染 | 接收 `nodes + edges + levels`，与推荐算法解耦 | 见文件 |
 
 **章节来源**
 - [dal/memory/mod.rs](src/service/dal/memory/mod.rs)
-- [recommend_seed_nodes.rs:L20-L43](src/handlers/hr/agent/recommend_seed_nodes.rs#L20-L43)
-- [neural_tools.rs:L221-L257](common/src/api/neural_tools.rs#L221-L257)
-- [knowledge_graph.rs:L164](frontend/src/pages/hr/knowledge_graph.rs#L164)
-- [knowledge_graph.rs:L876](frontend/src/pages/hr/knowledge_graph.rs#L876)
+- [dal/memory/graph.rs](src/service/dal/memory/graph.rs)
+- [sqlite/knowledge.rs](src/service/dao/memory/sqlite/knowledge.rs)
+- [recommend_seed_nodes.rs](src/handlers/hr/agent/recommend_seed_nodes.rs)
+- [neural_tools.rs](common/src/api/neural_tools.rs)
+- [knowledge_graph.rs](frontend/src/pages/hr/knowledge_graph.rs)
 
 ---
 
 ## §3 架构约定与扩展模式
 
-**关联声明（Level 4 细卡）**：本卡是【总卡】`记忆搜索增强三合一`（FTS5 / traverse / recommend_seed_nodes 三位一体）中「起点推荐」这一段的分细卡，二者构成总-分关系；下游展开能力见【平行卡】`知识图谱 traverse`。
+**关联声明（Level 4 细卡）**：本卡是【总卡】`记忆搜索增强三合一` 中「起点推荐」一段的分细卡；下游展开见【平行卡】`知识图谱 traverse`。
 
-### 3.1 agent_id 语义与候选池
+### 3.1 两条推荐路径
 
-| 入参 | 候选池 | 说明 |
-|------|--------|------|
-| `agent_id = None` 或 `Some("")` | **蜂巢全域**所有 Agent 的知识节点 | DAL 内 `agent_id.clone().filter(\|s\| !s.is_empty())` 把空串归一为 None；`published` 只参与决胜 |
-| `agent_id = Some(id)` | 只筛该 Agent 归属的知识节点 | 用于 Agent 详情页 Tab 内嵌场景 |
+| 输入 | 主路径 | 补齐 | 备注 |
+|------|--------|------|------|
+| `topic` 为空 | `recommend_by_degree` → `top_seed_nodes_by_degree` | 不需要（Top N 直接取满） | 零度数节点也在候选内，排最后 |
+| `topic` 非空 | `seed_topic_hits`（融合分）→ `rank_seed_recommendations` | 命中 < limit 时用 `recommend_by_degree(ctx, None, fill_cap)` 去重补齐 | `fill_cap = limit*4.max(need).min(200)`；补齐不叠加归属偏好 |
 
-### 3.2 排序与决胜
+`topic` 经 `trim` 后为空串一律视为「无主题」。
 
-1. 主排序键：`degree = incoming_count + outgoing_count`（有向图总度数，**入边与出边同等计入**），倒序。
-2. 次排序键：`is_published` 倒序 —— 仅当度数完全相等时生效。
-3. 截断：`limit`（Handler 侧 `unwrap_or(5).min(50)`）；候选池另有 query `limit = 500` 的总量上限，避免节点过多拖慢应用层统计。
+### 3.2 打分与排序
 
-### 3.3 双端复用数据流
+1. 主题分：`seed_topic_hits` 返回的 `fused_score`（语义 + 关键词加权相加；同节点双路命中取最高分）。
+2. 度数分：`degree_norm = degree / 本批 max_degree`（max_degree = 0 时记 0）。
+3. 归属分：`node.agent_id == agent_scope` 时记 1.0，否则 0。
+4. 综合分：`topic*0.7 + degree_norm*0.2 + agent*0.3`。
+5. 排序：综合分↓ → `degree`↓ → `is_published`↓ → `id`↑（三级决胜保证结果稳定）。
+6. 纯度数路径的 SQL 排序：`(incoming+outgoing) DESC, is_published DESC, id ASC`。
+
+### 3.3 数据流
 
 ```
-后端推荐算法（DAL 应用层 HashMap 度数统计）
-  query_knowledge_nodes(agent_id_filter, status=Active, !Forgotten, pool<=500)
-        + list_relations_batch(node_ids)
-        │
-        ▼  统计 (in, out) → degree=in+out → 倒序 → is_published 决胜 → truncate(limit)
-  Vec<SeedNodeRecommendation>（领域模型）
-        │  to_api 扁平化
-        ▼  RecommendSeedNodesResponse
-  ┌─ HTTP：GET/POST /api/v1/hr/agents/recommend_seed_nodes
-  └─ 工具：register_handler_tool(neural, tags="memory")
-                ▲
-                │ 三种调用者：
-前端路由页 HrKnowledgeGraph ─┐  Agent 详情页内嵌 ─┐  所有 Agent（神经工具）
-     agent_id = None / 选择器值  agent_id = Some(id)   冷启动自主调用
-                └────────┬───────────────┘
-                         ▼  统一 KnowledgeGraph { agent_id: Option<String> }
-                         │  use_effect(agent_id): 自动拉推荐
-                         │  推荐卡片网格：点击 → seed_node_ids → 图谱 traverse
-                         ▼
-                  graph_canvas 画布 (nodes + edges + ordered_levels)
+Handler / Agent 工具 (neural, tags="memory")
+  │ params { agent_id?, topic?, limit? }  limit = unwrap_or(5).clamp(1,50)
+  ▼
+MemoryDal::recommend_seed_nodes(ctx, agent_id, topic, limit)
+  ├─ topic 空 ─→ recommend_by_degree
+  │     ├─ agent=None  → top_seed_nodes_by_degree(None, limit)      [LEFT JOIN：零度数也返回]
+  │     └─ agent=Some  → global Top + 自有 Top → rank(归属 +0.3)
+  └─ topic 有 ─→ recommend_by_topic
+        ├─ seed_topic_hits：一次 search（向量+FTS）→ fused_score 去重排序
+        ├─ degrees_for_node_ids(ids)：SQL 聚合入/出度
+        ├─ rank_seed_recommendations(top*0.7 + deg*0.2 + agent*0.3)
+        └─ 不足 limit → recommend_by_degree(None, fill_cap) 去重补齐
+  ▼
+load_seed_neighborhood(seed_ids)
+  ├─ top_relations_by_seed_ids(seed_ids, 5)  [ROW_NUMBER 每种子 5 条]
+  ├─ 邻居去重、排除种子、上限 30 → fetch_nodes_by_ids(include_retired=false)
+  └─ 丢弃端点不在 {种子 ∪ 邻居} 内的悬挂边
+  ▼
+SeedNodeRecommendationResult { recommendations, neighbors, edges }
+  ▼ to_api：邻居正文截断 80 字符 +「正文已省略」尾巴；响应附 hint
+前端：KnowledgeGraph{agent_id} → 卡片点击 → seed_node_ids → traverse → graph_canvas
 ```
 
-### 3.4 扩展模式：想引入「度数与发布之外」的新排序信号
+### 3.4 扩展模式
 
-现行实现**没有因子框架**（三因子加权已废弃），新增信号时按下面口径扩展，避免重新引入不可解释的加权：
-
-1. **在 DAL 排序键里加第二/第三排序键**，而不是恢复加权求和。例如「近 7 天访问热度」→ `sort_by_key((Reverse(degree), Reverse(hotness), Reverse(is_published)))`，语义直观、可解释。
-2. **DTO 扁平化扩展**：若要把新信号回传前端展示，在 `SeedNodeRecommendation` 加一个明确命名的字段（如 `recent_hits: usize`），不要恢复成自由文本 `reasons`。
-3. **前端零改动**：`KnowledgeGraph` 组件不改；`agent_id` 仍是唯一 prop。业务差异（项目/团队维度）通过「过滤 agent_id」实现，不允许污染通用组件。
-4. **组件新增嵌入位置**：例如 Project 详情页要嵌项目维度图谱 → 直接新增一行 `KnowledgeGraph { agent_id: Some(owner_agent_id) }`。
+1. **新增排序信号**：优先在 `rank_seed_recommendations` 里加**独立权重项**并把权重写成常量；若要回传前端，在 `SeedNodeRecommendation` 加明确命名字段，不要恢复自由文本 `reasons`。
+2. **新增候选来源**：例如项目维度推荐，用 `agent_id` / 新的过滤参数收窄候选，不要把筛选逻辑塞进前端通用组件。
+3. **前端新增嵌入点**：直接加一行 `KnowledgeGraph { agent_id: Some(owner_agent_id) }`；组件对外仍只暴露 `agent_id`。
+4. **不要复用 `get_knowledge_graph` 做推荐**：它返回全量点线视图（无 LIMIT），推荐必须走 `top_seed_nodes_by_degree` 的 SQL 下推。
 
 ---
 
@@ -123,27 +142,23 @@ source_files:
 
 ### 4.1 必守红线
 
-1. **红线 1：`published` 只做决胜、绝不做入池门槛**。全域推荐（`agent_id = None`）池子必须是**全部**知识节点；把 `is_published` 当 WHERE 过滤会让「没有 published 节点时全域推荐为空」成为必然 bug。它只在度数相等时提升排序。
-2. **红线 2：`limit` 两层保护缺一不可** —— Handler 层 `min(50)`（对外契约）+ DAL 候选池 `limit = 500`（一次统计的总量上限）。禁止只做一层：绕过 Handler 直调 DAL 时仍要有池上限兜底。
-3. **红线 3：度数口径必须 `in + out`**。`degree` 是入边 + 出边总数；只算一边会让「被大量引用」或「大量引用他人」的节点排名严重失真。`incoming_count` / `outgoing_count` 必须与 `degree` 自洽（`degree == incoming_count + outgoing_count`）。
-4. **红线 4：`KnowledgeGraph` 子组件绝不暴露除 `agent_id` 外的状态**。需要自定义筛选时，正确做法是 (a) 后端 DTO 加字段、(b) 组件内部按 `agent_id` 派生；绝不把内部 signal 通过 prop 透出，否则两端调用方会写出大量 `if custom_mode { ... }`，复用退化为复制粘贴。
-5. **红线 5：`recommend_seed_nodes` 是纯读操作**。注册为 `neural` 免绑定工具意味着所有 Agent 都会自动加载，它必须无副作用（不写库、不改状态），否则一次误调用会污染全库。
+1. **零度数节点不得被排除**：纯度数路径必须 `nodes LEFT JOIN degree`（不是内连接），度数用 `COALESCE(...,0)`。冷启动图/孤立节点是最需要被推荐的起点；内连接会让推荐直接为空。回归测试见 `graph_test.rs::test_recommend_seed_nodes_includes_isolated_nodes`。
+2. **`published` 只做决胜、绝不做入池门槛**：`is_published` 只参与排序（度数/综合分之后的决胜），不能写成 `WHERE` 条件，否则全域推荐在全库无 published 节点时必然为空。
+3. **`limit` 两层保护**：Handler 层 `unwrap_or(5).clamp(1,50)`（对外契约）；DAL 内部候选/补齐上限 `min(200)`（防止大 limit 拉到海量候选）。`clamp` 保证 0 → 1、超 50 → 50，不会「不传就返回全部」。
+4. **度数口径必须 `in + out`**：`degree == incoming_count + outgoing_count` 必须自洽；只算单侧会让「被大量引用」或「大量引用他人」的节点排名失真。
+5. **归属加权不是硬过滤**：`agent_id` 只提供 +0.3，公共/他人节点仍可凭主题或度数入选。禁止把 `agent_id` 变成 SQL `WHERE` 硬隔离（会破坏蜂巢共享知识与冷启动召回）。
+6. **主题检索双路相加、不是互相取代**：同一节点同时命中语义与关键词时，分数是两路贡献之和（`fused_score`），不要退化为「有向量就丢掉关键词」。
+7. **邻域必须有上限**：每种子边数 5、邻居节点 30，且边在 SQL 侧裁剪（`ROW_NUMBER`）；否则高度数 hub 会把响应撑爆。
+8. **`recommend_seed_nodes` 是纯读操作**：`neural` 免绑定意味着所有 Agent 都会加载，绝不能有写库/改状态副作用。
 
 ### 4.2 故障排查路径
 
 | 症状 | 起点锚点 | 次级排查 |
 |------|---------|---------|
-| 全域图谱（HrKnowledgeGraph 未选 Agent）推荐卡片为空 | [dal/memory/graph.rs](src/service/dal/memory/graph.rs) 检查候选查询 | 典型：知识库确实为空（无 Active 知识节点）。注意**不是** published 过滤导致（published 已不做门槛）；若库内有节点仍为空，检查 `status`/`exclude_status` 是否把节点误排除 |
-| 推荐顺序「看起来和关联数不符」 | [dal/memory/graph.rs](src/service/dal/memory/graph.rs) 度数统计与排序 | 典型：只统计了单侧边（入或出）；或两条边指向同一对节点的重复统计；核对 `degree == incoming_count + outgoing_count` 自洽性 |
-| 同一 Agent 在路由页与详情页推荐结果不同 | [knowledge_graph.rs:L164](frontend/src/pages/hr/knowledge_graph.rs#L164) 两端调用参数 | 典型：两端 `limit` 不同（截断点不同）→ 节点集合有交集但顺序不保证；或 `agent_id` 一端 `None`（全域）一端 `Some(id)`（仅该 Agent），候选池本就不同 |
-| Agent 详情页切到知识图谱 Tab 卡顿/重复请求 | 检查 `use_effect` 是否每次切换都重拉 | [agent_detail.rs](frontend/src/pages/hr/agent_detail.rs) 确认传给 `KnowledgeGraph` 的 `agent_id` 是否每次 render 新建 String（依赖判定为变化 → 不停重拉）；应传稳定值 |
-| 新加的排序信号生效但前端看不到 | [neural_tools.rs:L221-L257](common/src/api/neural_tools.rs#L221-L257) | 典型：只改了 DAL 排序键但没在 `SeedNodeRecommendation` / `to_api` 里补字段回传；或前端卡片按固定字段渲染，新字段未接入展示 |
-
----
-
-## §5 历史演进
-
-- **卡片命名沿革**：最早实现为三因子加权打分（0.45 连通度 + 0.35 内容丰富度 + 0.2 分享权重），返回 `RecommendedSeedNode { node, score, reasons: Vec<String> }`，DTO 落在 `common/src/api/memory.rs`。上述实现与命名一并被本卡标题/路径继承。
-- **重构为度数排序**：`recommend_seed_nodes` 改为按关联度数（入边 + 出边）倒序、度数持平用 `is_published` 决胜；`published` 从「入池门槛」降级为「决胜信号」；返回模型改为 `SeedNodeRecommendation { node, degree, incoming_count, outgoing_count }`，DTO 迁至 `common/src/api/neural_tools.rs` 并扁平化（去掉 `score` / `reasons`）。
-- **神经工具化（2026-09，b82d3f7f→8fa050d0 区间）**：Handler 补 `#[register_handler_tool(id="recommend_seed_nodes", neural, tags="memory")]`，从纯 HTTP 接口升级为**所有 Agent 自动装配的神经工具**（免绑定），使 Agent 在冷启动时能自主挑选图谱起点再沿 `search_memory(seed_node_ids, traversal_depth)` 展开邻域。
-- **前端组件复用**：拆出 `KnowledgeGraph { agent_id: Option<String> }` 子组件，HrKnowledgeGraph 路由页与 Agent 详情页两处共用（早期 Plan 快照见 `docs/modules/03-记忆系统/B-落地方案/知识图谱推荐起点与组件复用重构.md`）。
+| 冷启动（图里没有边）推荐为空 | [sqlite/knowledge.rs](src/service/dao/memory/sqlite/knowledge.rs#L517-L568) | 检查是否退化为内连接或 `COALESCE` 缺失；确认节点 `status=1`、未被 `Forgotten` 排除 |
+| 传了 topic 但结果与主题无关 | [graph.rs](src/service/dal/memory/graph.rs#L242-L301) `seed_topic_hits` | 主题检索失败会打 `seed_recommend` warn 并退化为度数补齐；另确认 `filters.limit` 已传入（关键词通道靠它限流） |
+| 主题命中的节点被高度数节点挤掉 | [graph.rs](src/service/dal/memory/graph.rs#L767-L828) 权重 | 检查 `TOPIC_WEIGHT=0.7` 是否被误改；`max_degree=0` 时 degree 项为 0 属正常 |
+| 推荐顺序看起来和关联数不符 | [graph.rs](src/service/dal/memory/graph.rs#L767-L828) / [sqlite/knowledge.rs](src/service/dao/memory/sqlite/knowledge.rs#L517-L568) | 有 topic 时是综合分而非纯度数；纯度数路径核对三级排序键 |
+| 邻居为空但种子有边 | [graph.rs](src/service/dal/memory/graph.rs#L181-L234) | 邻居端点可能已 retired/删除 → 悬挂边被丢弃；`top_relations_by_seed_ids` 只取 `status=1` 边 |
+| 同一 Agent 在路由页与详情页结果不同 | [knowledge_graph.rs](frontend/src/pages/hr/knowledge_graph.rs#L273) | 两端 `agent_id` 不同或 `limit` 不同；`use_effect` 若每次拿到新 String 会反复重拉，应传稳定值 |
+| 新排序信号生效但前端看不到 | [neural_tools.rs](common/src/api/neural_tools.rs#L494-L515) | 只改 DAL 排序键、没在 DTO / `to_api` 补字段；或前端卡片按固定字段渲染 |

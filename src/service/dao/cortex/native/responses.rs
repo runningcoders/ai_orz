@@ -160,7 +160,13 @@ fn build_responses_body(
     // 配置后以调用方 override 优先，否则回退 provider 基准分数。
     // 平台 0–100 分在此按下游完整六档（minimal/low/medium/high/xhigh/max）转换为 wire 值。
     if let Some(intensity) = resolve_intensity(provider, options.thinking_intensity) {
-        body["reasoning"] = json!({ "effort": intensity.to_reasoning_effort_wire() });
+        // effort 控制思考预算；summary 显式索取**可读思考摘要**。
+        // 不传 summary 时，Responses 只回 reasoning_tokens（模型确实思考了），
+        // 但 reasoning item 里没有可读文本，前端「思考结果」只能为空。
+        body["reasoning"] = json!({
+            "effort": intensity.to_reasoning_effort_wire(),
+            "summary": "auto",
+        });
     }
     if access_mode == ModelAccessMode::Stream {
         body["stream"] = json!(true);
@@ -443,6 +449,8 @@ fn parse_response_object(ctx: &RequestContext, obj: ResponseObject) -> Result<Th
     let acc = StreamAccumulator {
         content,
         saw_content,
+        // Responses 的推理文本已在 reasoning_items.summary 里，无需再合成
+        reasoning_content: String::new(),
         saw_done: true,
         finish_reason: None,
         saw_index_less_tool_call: false,

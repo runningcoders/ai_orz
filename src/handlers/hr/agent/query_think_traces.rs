@@ -77,6 +77,7 @@ fn to_list_item(entry: ThinkTraceEntry) -> ThinkTraceListItem {
                 degraded: c.degraded,
                 applied: c.applied,
                 latency_ms: c.latency_ms,
+                detail: c.detail,
             })
             .collect(),
         rounds: entry
@@ -158,7 +159,7 @@ mod tests {
         //
         // 手写映射（不是 From）的风险：后端 `ThinkTraceCerebellum` 将来加字段时，
         // 编译器不会提醒这里漏映射 —— 轨迹里有了、接口里没有，前端永远看不到。
-        // 所以先把 6 个字段全部填成**非默认值**，再逐项比对：任何一项漏映射
+        // 所以先把 7 个字段全部填成**非默认值**，再逐项比对：任何一项漏映射
         // （或被静默改成默认值）这条立即红。
         use crate::service::domain::runtime::think_trace::{ThinkTraceCerebellum, ThinkTraceEntry};
         let entry = ThinkTraceEntry {
@@ -169,6 +170,7 @@ mod tests {
                 degraded: Some("circuit_open".to_string()),
                 applied: true,
                 latency_ms: Some(1_234),
+                detail: Some(serde_json::json!({"related": ["m1"]})),
             }],
             ..Default::default()
         };
@@ -181,6 +183,11 @@ mod tests {
         assert_eq!(c.degraded.as_deref(), Some("circuit_open"));
         assert!(c.applied);
         assert_eq!(c.latency_ms, Some(1_234), "p95 时延的回收点不能丢");
+        assert_eq!(
+            c.detail,
+            Some(serde_json::json!({"related": ["m1"]})),
+            "场景详情必须原样透出，否则排障时看不到判定依据"
+        );
     }
 
     #[test]

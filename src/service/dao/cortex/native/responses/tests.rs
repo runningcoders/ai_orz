@@ -150,6 +150,21 @@ fn reasoning_uses_provider_default_effort() {
     assert_eq!(body["reasoning"]["effort"], json!("medium"));
 }
 
+/// 必须显式索取可读思考摘要：不传 summary 时 provider 只回 reasoning_tokens，
+/// reasoning item 没有文本，前端思考框只能是空的。
+#[test]
+fn reasoning_requests_readable_summary() {
+    let provider = provider_with_config(r#"{"thinking_intensity":50}"#);
+    let body = build_responses_body(
+        &provider,
+        &[],
+        &[],
+        ModelAccessMode::NonStream,
+        &crate::models::cortex_types::ModelCallOptions::default(),
+    );
+    assert_eq!(body["reasoning"]["summary"], json!("auto"));
+}
+
 /// Provider 配置后：override 优先，分数按六档转换
 #[test]
 fn reasoning_override_wins() {

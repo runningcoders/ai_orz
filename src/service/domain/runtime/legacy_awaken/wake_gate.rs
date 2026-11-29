@@ -140,24 +140,6 @@ fn policy() -> PickOnePolicy {
     .with_state_keys(STATE_KEYS)
 }
 
-/// 一条小脑留痕（三态 + 降级共用一个构造器，避免字段漏填）
-fn trace(
-    decision: &str,
-    confidence: Option<f32>,
-    degraded: Option<&str>,
-    applied: bool,
-    latency_ms: Option<u64>,
-) -> ThinkTraceCerebellum {
-    ThinkTraceCerebellum {
-        scene: SCENE.to_string(),
-        decision: decision.to_string(),
-        confidence,
-        degraded: degraded.map(|s| s.to_string()),
-        applied,
-        latency_ms,
-    }
-}
-
 /// **唯一翻译点**：判决 → 行为参数（轮次上限, 绝对强度）
 ///
 /// 调用点只消费返回值，**不得自行翻译**（`nodes.rs` 里不出现字面量 `1` /
@@ -228,7 +210,8 @@ pub(crate) async fn maybe_shallow(
             used = brain.cerebellum_quota.used(),
             "cerebellum call budget exhausted, fall back to original logic"
         );
-        scope.cerebellum(trace(
+        scope.cerebellum(ThinkTraceCerebellum::new(
+            SCENE,
             DECISION_FALLBACK,
             None,
             Some(DEGRADED_BUDGET),
@@ -264,7 +247,8 @@ pub(crate) async fn maybe_shallow(
             latency_ms = latency_ms,
             "wake gate degraded to original logic"
         );
-        scope.cerebellum(trace(
+        scope.cerebellum(ThinkTraceCerebellum::new(
+            SCENE,
             DECISION_FALLBACK,
             None,
             Some(reason.as_str()),
@@ -286,7 +270,8 @@ pub(crate) async fn maybe_shallow(
             latency_ms = latency_ms,
             "wake gate produced no usable answer"
         );
-        scope.cerebellum(trace(
+        scope.cerebellum(ThinkTraceCerebellum::new(
+            SCENE,
             DECISION_FALLBACK,
             None,
             Some(DEGRADED_NO_ANSWER),
@@ -306,7 +291,8 @@ pub(crate) async fn maybe_shallow(
             latency_ms = latency_ms,
             "awaken answered in shallow mode by cerebellum"
         );
-        scope.cerebellum(trace(
+        scope.cerebellum(ThinkTraceCerebellum::new(
+            SCENE,
             DECISION_SHALLOW,
             Some(pick.confidence),
             None,
@@ -327,7 +313,8 @@ pub(crate) async fn maybe_shallow(
         latency_ms = latency_ms,
         "wake gate lets original path run"
     );
-    scope.cerebellum(trace(
+    scope.cerebellum(ThinkTraceCerebellum::new(
+        SCENE,
         DECISION_DEEP,
         Some(pick.confidence),
         None,

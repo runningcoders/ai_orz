@@ -343,6 +343,7 @@ pub fn KnowledgeGraph(agent_id: Option<String>) -> Element {
         spawn(async move {
             let params = RecommendSeedNodesParams {
                 agent_id: aid,
+                topic: None,
                 limit: Some(5),
             };
             match recommend_seed_nodes(&params).await {

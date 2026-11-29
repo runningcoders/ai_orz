@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::components::chat::AgentTracePanel;
 use crate::components::collapsible_content::CollapsibleContent;
+use crate::components::markdown::MarkdownRenderer;
 use crate::hooks::{EventSourceOptions, use_event_source};
 use crate::utils::time::{format_duration, now_ms};
 use common::api::focus::{
@@ -48,6 +49,9 @@ pub struct LiveDetailText {
     pub title: String,
     pub subtitle: String,
     pub body: String,
+    /// `body` 是否为 Markdown 散文（思考输出等）。工具详情是「结构化字段 + JSON
+    /// 载荷」，按 Markdown 折叠换行会破坏可读性，因此显式区分渲染方式。
+    pub markdown: bool,
 }
 
 /// 点击「详情」时交给外层的内容；轨迹类由外层直接渲染完整轨迹面板
@@ -198,6 +202,27 @@ struct NestedGraph {
     route_tick: u64,
 }
 
+/// 专注浮层「一轮思考」快照：标题行（轮次 + 思考强度）与正文
+#[derive(Debug, Clone, Default, PartialEq)]
+struct LiveOutput {
+    /// 1 基轮次
+    round: usize,
+    /// 展示文本（非空）：一般场景是 reasoning；意图识别是最终 JSON 或 reasoning
+    text: String,
+    /// 本轮实际下发的思考强度（0–100）；None = provider 未启用
+    thinking_intensity: Option<u8>,
+    /// 是否为意图识别的最终结果（JSON）。用于防止后续只有 reasoning 的轮次
+    /// 覆盖掉已有结果。
+    is_result: bool,
+}
+
+impl LiveOutput {
+    /// 思考结果块标题：轮次。思考强度已上移到 CORTEX 标题行。
+    fn title(&self) -> String {
+        format!("R{} · THOUGHT", self.round)
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 struct LiveState {
     /// 事件计数（兼作 feed id）
@@ -225,7 +250,12 @@ struct LiveState {
     /// 仍在跑的图数量（awaken / settle / 轮级图各自独立）
     running_graphs: usize,
     graphs: Vec<String>,
-    outputs: Vec<(usize, String)>,
+    /// 最近一次「一轮思考」的输出（标题行 + 正文）
+    ///
+    /// 必须是**最新到达**的一轮，而不是「最后一条带文本的输出」：
+    /// 纯工具调用轮没有 assistant 文本，若丢弃这些轮，标题行会一直停在
+    /// 上一个有文本的轮次（实测长任务会卡在意图分析的第 3 轮）。
+    output: Option<LiveOutput>,
     cerebellum: Option<String>,
     tools: Vec<ToolView>,
     feed: Vec<FeedItem>,
@@ -266,7 +296,7 @@ impl LiveState {
         self.nested_ids.clear();
         self.running_ids.clear();
         self.running_graphs = 0;
-        self.outputs.clear();
+        self.output = None;
         self.cerebellum = None;
         self.push_feed(
             FeedKind::Lifecycle,
@@ -417,7 +447,7 @@ impl LiveState {
             self.edges.clear();
             self.traversed.clear();
             self.route_tick = 0;
-            self.outputs.clear();
+            self.output = None;
             self.cerebellum = None;
             // 新 run 的现场重新计数；旧 run 的收尾事件即使迟到也不会再减
             self.running_ids.clear();
@@ -679,38 +709,52 @@ impl LiveState {
     }
 
     fn apply_output(&mut self, ev: ThinkOutputEvent) {
-        let mut text = String::new();
-        if !ev.reasoning.trim().is_empty() {
-            text.push_str(ev.reasoning.trim());
-        }
-        if !ev.content.trim().is_empty() {
-            if !text.is_empty() {
-                text.push('\n');
+        let reasoning = ev.reasoning.trim();
+        let content = ev.content.trim();
+
+        // 这里是 THOUGHT 面板，展示的是「思考」：
+        // - 意图识别：`content` 是最终结果（INTENT_ANALYSIS JSON），用代码块包裹；
+        //   没有 content 时用 reasoning 兜底，但已有结果后不再被 reasoning 覆盖。
+        // - 其他场景：只展示 `reasoning`；`content` 是最终 message，由聊天区展示。
+        let is_intent = output_as_code(&ev.scene);
+        let (display_text, is_result) = if is_intent {
+            if !content.is_empty() {
+                (format!("```json\n{content}\n```"), true)
+            } else if !reasoning.is_empty() && !self.output.as_ref().is_some_and(|o| o.is_result) {
+                (reasoning.to_string(), false)
+            } else {
+                // 没有新内容，且已有结果：保留原展示，不让空轮次/过程内容顶掉结果。
+                return;
             }
-            text.push_str(ev.content.trim());
-        }
-        if text.is_empty() {
-            return;
-        }
+        } else {
+            if reasoning.is_empty() {
+                // 没有新的 reasoning：保留上一条思考。
+                return;
+            }
+            (reasoning.to_string(), false)
+        };
+        let brief_text = if is_intent && !content.is_empty() {
+            content
+        } else {
+            display_text.as_str()
+        };
         let round = ev.round + 1;
-        match self.outputs.iter_mut().find(|(r, _)| *r == round) {
-            Some(slot) => slot.1 = text.clone(),
-            None => {
-                self.outputs.push((round, text.clone()));
-                if self.outputs.len() > 8 {
-                    self.outputs.drain(..self.outputs.len() - 8);
-                }
-            }
-        }
+        // 只有拿到新的有价值内容才替换：标题行、强度、正文一起更新。
+        self.output = Some(LiveOutput {
+            round,
+            text: display_text.clone(),
+            thinking_intensity: ev.thinking_intensity,
+            is_result,
+        });
         // 信息流优先展示「思考内容摘要」，而不是「第 N 轮思考」这类占位标题；
         // 完整思考正文放在 payload 里，点击「详情」可到左侧大宽页查看。
         self.push_feed(
             FeedKind::Think,
             &format!("think:{round}"),
-            brief(&text, 72),
-            format!("第 {round} 轮思考 · {} 字", text.chars().count()),
+            brief(brief_text, 72),
+            format!("第 {round} 轮思考 · {} 字", display_text.chars().count()),
             FeedMeta::payload(format!(
-                "场景：{}\n轮次：第 {round} 轮\n\n{text}",
+                "场景：{}\n轮次：第 {round} 轮\n\n{display_text}",
                 scene_label(&ev.scene)
             )),
         );
@@ -1002,6 +1046,47 @@ impl LiveState {
 
 // ============================== 线上格式 ==============================
 
+/// 轮次事件带出的上下文水位快照（喂给专注浮层的上下文小组件）
+///
+/// `context_length` 与后端 `AgentRuntimeInfo.context_length` 同源同值：都取
+/// 本轮 `usage.input_tokens`，所以事件到了直接用，不必等 30s 的 Agent 接口轮询。
+/// `at_ms` 在接收侧打点，供「事件新鲜期」判定；过期或无事件时回落轮询值。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContextUsageUpdate {
+    pub context_length: u64,
+    /// 压缩阈值（0 = 未配置，此时回落轮询值）
+    pub context_length_threshold: u64,
+    /// 事件到达时刻（epoch ms）
+    pub at_ms: i64,
+}
+
+/// 本次专注期间累计的模型用量（由 `agent.think.round` 事件逐轮累加）
+///
+/// 与后端 `token_summary`（近 60 分钟窗口）是两种口径：这里是「进入专注之后
+/// 发生了多少」，随事件即时增长；后端查询只在从未收到事件时兜底。四项都与
+/// provider `usage` 同源，`cached` / `reasoning` 分别是 input / output 的子集。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TokenUsageTotals {
+    pub input: u64,
+    pub output: u64,
+    pub cached: u64,
+    pub reasoning: u64,
+}
+
+/// 把一轮事件的四项 usage 增量并入累计值；饱和加，避免异常上报溢出。
+fn accumulate_token_usage(
+    current: Option<TokenUsageTotals>,
+    wire: &ThinkRoundWire,
+) -> TokenUsageTotals {
+    let prev = current.unwrap_or_default();
+    TokenUsageTotals {
+        input: prev.input.saturating_add(wire.tokens_input),
+        output: prev.output.saturating_add(wire.tokens_output),
+        cached: prev.cached.saturating_add(wire.cached_tokens),
+        reasoning: prev.reasoning.saturating_add(wire.reasoning_tokens),
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 struct ThinkRoundWire {
     #[serde(default)]
@@ -1016,6 +1101,12 @@ struct ThinkRoundWire {
     tokens_input: u64,
     #[serde(default)]
     tokens_output: u64,
+    #[serde(default)]
+    cached_tokens: u64,
+    #[serde(default)]
+    reasoning_tokens: u64,
+    #[serde(default)]
+    context_length_threshold: u64,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -1063,6 +1154,13 @@ enum ToolStatusWire {
 pub fn AgentLiveCenter(
     agent_id: String,
     #[props(default)] on_open_detail: Option<EventHandler<LiveDetail>>,
+    /// 轮次事件带出的上下文水位：专注浮层用它即时刷新小组件，轮询只作兜底。
+    /// `use_event_source` 的回调只捕获 Copy 句柄，故传 Signal 而非闭包捕获普通值。
+    #[props(default)]
+    context_usage_sink: Option<Signal<Option<ContextUsageUpdate>>>,
+    /// 本次专注期间逐轮累加的模型用量；换 Agent 时由事件中心清零。
+    #[props(default)]
+    token_usage_sink: Option<Signal<Option<TokenUsageTotals>>>,
 ) -> Element {
     let mut state = use_signal(LiveState::default);
     let mut raw = use_signal(Vec::<serde_json::Value>::new);
@@ -1070,13 +1168,16 @@ pub fn AgentLiveCenter(
     let mut tool_detail = use_signal(|| Option::<String>::None);
     let mut trace_open = use_signal(|| false);
 
-    // 换 Agent 时重置现场
+    // 换 Agent 时重置现场（含累计用量：换人即换账本）
     use_effect(use_reactive!(|agent_id| {
         let _ = agent_id;
         state.set(LiveState::default());
         raw.write().clear();
         open_item.set(None);
         tool_detail.set(None);
+        if let Some(mut sink) = token_usage_sink {
+            sink.set(None);
+        }
     }));
 
     // SSE 生命周期统一由 hook 管理：URL 随 Agent 变化自动重连，卸载自动关闭
@@ -1085,8 +1186,36 @@ pub fn AgentLiveCenter(
     } else {
         format!("/api/v1/hr/agents/{agent_id}/live")
     };
+    let on_message_agent_id = agent_id.clone();
     let on_message = EventHandler::new(move |data: String| {
         if let Ok(value) = serde_json::from_str::<serde_json::Value>(&data) {
+            // 换 Agent 瞬间旧连接的在途事件可能晚到：上下文是覆盖（污染一次即被新值盖掉），
+            // token 是累加（混进旧账本不会自愈）。事件自带 agent_id，明确错代的直接丢弃。
+            if value
+                .get("agent_id")
+                .and_then(|v| v.as_str())
+                .is_some_and(|id| id != on_message_agent_id.as_str())
+            {
+                return;
+            }
+            // 轮次事件到站即写两份快照，都不必等 30s 的 Agent 接口轮询：
+            // - 上下文水位：tokens_input 与后端 context_length 同源，阈值随事件带下；
+            // - 累计用量：四项 usage 逐轮并入账本，供「本次专注」口径实时展示。
+            if value.get("kind").and_then(|v| v.as_str()) == Some("agent.think.round")
+                && let Ok(wire) = serde_json::from_value::<ThinkRoundWire>(value.clone())
+            {
+                if let Some(mut sink) = context_usage_sink {
+                    sink.set(Some(ContextUsageUpdate {
+                        context_length: wire.tokens_input,
+                        context_length_threshold: wire.context_length_threshold,
+                        at_ms: now_ms(),
+                    }));
+                }
+                if let Some(mut sink) = token_usage_sink {
+                    let prev = sink.peek().as_ref().copied();
+                    sink.set(Some(accumulate_token_usage(prev, &wire)));
+                }
+            }
             raw.write().push(value);
         }
     });
@@ -1266,7 +1395,11 @@ pub fn AgentLiveCenter(
                                         }
                                     }
                                     if let Some(intent) = &tool.intent {
-                                        div { class: "mt-1 text-[10px] text-base-content/50", "{intent}" }
+                                        // 模型自述意图常带 Markdown（加粗 / 列表 / 代码），
+                                        // 默认按 Markdown 渲染，避免 `**` 之类的裸标记外露。
+                                        div { class: "mt-1 text-[10px] text-base-content/50",
+                                            MarkdownRenderer { content: intent.clone(), compact: true }
+                                        }
                                     }
                                     if !tool.payload.is_empty() {
                                         CollapsibleContent {
@@ -1299,16 +1432,41 @@ pub fn AgentLiveCenter(
 
                 // ---- 大脑层：根图（阶段分组）+ 已走过的边 + 轮级子图 ----
                 div { class: "mt-2 border-t border-base-content/10 px-3 pt-2",
-                    div { class: "flex items-center gap-2",
-                        span { class: "font-display text-[9px] tracking-[0.22em] text-base-content/35",
+                    // 标题行：思考强度 + 小脑判定都收敛到这里，避免被正文顶掉。
+                    div { class: "flex min-w-0 items-center gap-2",
+                        span { class: "shrink-0 font-display text-[9px] tracking-[0.22em] text-base-content/35",
                             "CORTEX"
                         }
-                        span { class: "ml-auto font-mono text-[9px] text-base-content/25",
-                            "{live.traversed.len()}/{live.edges.len()} edges"
+                        if let Some(out) = live.output.as_ref() {
+                            if let Some(v) = out.thinking_intensity {
+                                span { class: "shrink-0 font-mono text-[9px] text-base-content/45",
+                                    "思考强度 {v}"
+                                }
+                            }
+                        }
+                        if let Some(line) = &live.cerebellum {
+                            span { class: "min-w-0 flex-1 truncate text-[9px] text-success/80",
+                                "{line}"
+                            }
+                        }
+                    }
+                    // 思考结果紧贴标题行：可展开 / 收起；图流程后置，按需下拉查看。
+                    if let Some(out) = live.output.as_ref() {
+                        div { class: "mt-1.5 border-l-2 border-primary/60 pl-2",
+                            div { class: "text-[9px] tracking-wider text-base-content/30",
+                                "{out.title()}"
+                            }
+                            CollapsibleContent {
+                                len: out.text.chars().count(),
+                                max_height: 66,
+                                // Agent 思考结果同样默认 Markdown：模型输出天然带
+                                // 列表 / 强调 / 代码块，纯文本展示会把标记原样漏出。
+                                MarkdownRenderer { content: out.text.clone(), compact: true }
+                            }
                         }
                     }
                     if !live.stimulus.is_empty() {
-                        div { class: "mt-0.5 truncate text-[10px] italic text-base-content/30",
+                        div { class: "mt-1 truncate text-[10px] italic text-base-content/30",
                             "{brief(&live.stimulus, 42)}"
                         }
                     }
@@ -1345,23 +1503,6 @@ pub fn AgentLiveCenter(
                     // 轮级子图：挂在 deliberate / compact 下的环，不再混进主图
                     for sub in nested_latest.iter() {
                         SubGraphCard { key: "{sub.id}", graph: sub.clone() }
-                    }
-                    if let Some((round, text)) = live.outputs.last() {
-                        div { class: "mt-1.5 border-l-2 border-primary/60 pl-2",
-                            div { class: "text-[9px] tracking-wider text-base-content/30",
-                                "R{round} · THOUGHT"
-                            }
-                            CollapsibleContent {
-                                len: text.chars().count(),
-                                max_height: 66,
-                                p { class: "whitespace-pre-wrap text-[11px] leading-snug text-base-content/65",
-                                    "{text}"
-                                }
-                            }
-                        }
-                    }
-                    if let Some(line) = &live.cerebellum {
-                        div { class: "mt-1 truncate text-[10px] text-success/80", "{line}" }
                     }
                 }
             }
@@ -1522,6 +1663,13 @@ fn ToolRow(
     on_open_detail: Option<EventHandler<LiveDetail>>,
 ) -> Element {
     let call_id = tool.call_id.clone();
+    // 主行展示的意图文本：模型自述意图优先，缺失时回退参数预览。
+    // 统一走 Markdown 渲染（compact + 单行裁切），避免裸标记外露。
+    let intent_text = tool
+        .intent
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| tool.args_preview.clone());
     let tone = if selected {
         "bg-accent/10 ring-1 ring-accent/25"
     } else {
@@ -1541,8 +1689,9 @@ fn ToolRow(
                 }
                 // 主行内容始终固定为「意图」，完成事件只改状态点与尾部耗时，
                 // 不再切换成结果摘要（避免同一行出现两个时间 + 参数导致重复刷屏）。
-                span { class: "min-w-0 flex-1 truncate text-[10px] text-base-content/35",
-                    "{tool.intent.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or(tool.args_preview.as_str())}"
+                // Markdown 默认渲染：单行裁切，保留加粗 / 行内代码等格式。
+                div { class: "min-w-0 flex-1 max-h-[1.7em] overflow-hidden text-[10px] text-base-content/35",
+                    MarkdownRenderer { content: intent_text.clone(), compact: true }
                 }
                 if let Some(ms) = tool.duration_ms {
                     span { class: "font-mono text-[9px] text-base-content/35", "{format_duration(ms)}" }
@@ -1601,8 +1750,10 @@ fn FeedRow(
                                 "{delta_label(item.delta_ms)}"
                             }
                             span { class: "text-[10px] {kind.tone()}", "{kind.glyph()}" }
-                            span { class: "truncate text-[11px] text-base-content/75",
-                                "{item.title}"
+                            // 信息流标题在工具事件里就是模型自述意图，可能含 Markdown；
+                            // 默认按 Markdown 渲染，单行裁切防止撑高行高。
+                            div { class: "min-w-0 flex-1 max-h-[1.7em] overflow-hidden text-[11px] text-base-content/75",
+                                MarkdownRenderer { content: item.title.clone(), compact: true }
                             }
                             if item.count > 1 {
                                 span { class: "font-mono text-[9px] text-base-content/35",
@@ -1727,6 +1878,14 @@ fn scene_label(scene: &str) -> &str {
     }
 }
 
+/// 场景输出是否为结构化 JSON（当前只有意图识别：intent-analyze）
+///
+/// 这类输出按 Markdown 散文渲染会丢失结构，统一包成围栏代码块，
+/// 让实时卡片与左侧详情都走代码容器。
+fn output_as_code(scene: &str) -> bool {
+    scene == "intent-analyze"
+}
+
 fn phase_order() -> [&'static str; 7] {
     [
         "stimulus",
@@ -1774,6 +1933,7 @@ fn tool_detail_text(tool: &ToolView) -> LiveDetailText {
         title: format!("工具调用 · {}", tool.name),
         subtitle: format!("{} · {}", tool.status, tool.call_id),
         body,
+        markdown: false,
     }
 }
 
@@ -1785,6 +1945,7 @@ fn feed_detail_text(item: &FeedItem) -> LiveDetailText {
             title: item.title.clone(),
             subtitle: item.detail.clone(),
             body: item.payload.clone(),
+            markdown: true,
         };
     }
     let mut body = String::new();
@@ -1805,6 +1966,7 @@ fn feed_detail_text(item: &FeedItem) -> LiveDetailText {
             None => item.kind.label().to_string(),
         },
         body,
+        markdown: false,
     }
 }
 
@@ -1869,4 +2031,49 @@ fn entry_payload(entry: &ToolEntryWire) -> serde_json::Value {
         "output": entry.output,
         "error": entry.error,
     })
+}
+
+#[cfg(test)]
+mod context_usage_wire_tests {
+    use super::{ThinkRoundWire, accumulate_token_usage};
+
+    #[test]
+    fn wire_reads_threshold_and_defaults_to_zero() {
+        let with: ThinkRoundWire = serde_json::from_str(
+            r#"{"kind":"agent.think.round","tokens_input":90000,"tokens_output":123,"cached_tokens":80000,"reasoning_tokens":40,"context_length_threshold":180000}"#,
+        )
+        .expect("wire with threshold");
+        assert_eq!(with.tokens_input, 90_000);
+        assert_eq!(with.cached_tokens, 80_000);
+        assert_eq!(with.reasoning_tokens, 40);
+        assert_eq!(with.context_length_threshold, 180_000);
+
+        // 老事件不带阈值 / cached / reasoning：serde(default) 兜 0
+        let legacy: ThinkRoundWire =
+            serde_json::from_str(r#"{"kind":"agent.think.round","tokens_input":90000}"#)
+                .expect("legacy wire");
+        assert_eq!(legacy.context_length_threshold, 0);
+        assert_eq!(legacy.cached_tokens, 0);
+        assert_eq!(legacy.reasoning_tokens, 0);
+    }
+
+    #[test]
+    fn token_usage_accumulates_across_rounds() {
+        let r1: ThinkRoundWire =
+            serde_json::from_str(r#"{"tokens_input":1000,"tokens_output":200,"cached_tokens":800,"reasoning_tokens":50}"#)
+                .expect("round 1");
+        let r2: ThinkRoundWire =
+            serde_json::from_str(r#"{"tokens_input":1500,"tokens_output":300,"cached_tokens":1200,"reasoning_tokens":70}"#)
+                .expect("round 2");
+        let once = accumulate_token_usage(None, &r1);
+        assert_eq!(
+            (once.input, once.output, once.cached, once.reasoning),
+            (1000, 200, 800, 50)
+        );
+        let twice = accumulate_token_usage(Some(once), &r2);
+        assert_eq!(
+            (twice.input, twice.output, twice.cached, twice.reasoning),
+            (2500, 500, 2000, 120)
+        );
+    }
 }

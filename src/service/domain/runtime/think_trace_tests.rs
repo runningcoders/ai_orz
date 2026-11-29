@@ -607,11 +607,7 @@ fn query_does_not_merge_same_run_id_across_scenes() {
 // ---------- 写穿观测事实：行形态是扩展契约 ----------
 
 fn cerebellum(scene: &str, decision: &str) -> ThinkTraceCerebellum {
-    ThinkTraceCerebellum {
-        scene: scene.to_string(),
-        decision: decision.to_string(),
-        ..Default::default()
-    }
+    ThinkTraceCerebellum::new(scene, decision, None, None, false, None)
 }
 
 fn scope() -> TraceSink {

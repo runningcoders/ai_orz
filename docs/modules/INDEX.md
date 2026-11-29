@@ -7,25 +7,25 @@
 > 覆盖三个层：`A-设计`（为什么）· `B-落地方案`（要去哪）· `C-知识`（是什么）。
 > 机器可读版见 `INDEX.json`；Agent 实现需求请从 `docs/AGENT_GUIDE.md` 进入。
 
-**合计 683 篇 / 14,443,514 B**，分布于 15 个模块。
+**合计 683 篇 / 14,461,759 B**，分布于 15 个模块。
 
 ## 模块概览
 
 | 模块 | A 设计 | B 落地方案 | C 知识 | 合计 | 字节 |
 |---|---:|---:|---:|---:|---:|
-| [00-总览与架构](#00-总览与架构) | 0 | 2 | 35 | 37 | 652,410 |
+| [00-总览与架构](#00-总览与架构) | 0 | 2 | 35 | 37 | 652,418 |
 | [01-组织与权限](#01-组织与权限) | 4 | 7 | 36 | 47 | 906,320 |
-| [02-Agent运行时](#02-agent运行时) | 11 | 16 | 19 | 46 | 1,273,180 |
-| [03-记忆系统](#03-记忆系统) | 1 | 4 | 13 | 18 | 385,247 |
+| [02-Agent运行时](#02-agent运行时) | 11 | 16 | 19 | 46 | 1,289,116 |
+| [03-记忆系统](#03-记忆系统) | 1 | 4 | 13 | 18 | 385,379 |
 | [04-对话与消息](#04-对话与消息) | 8 | 9 | 21 | 38 | 912,326 |
-| [05-任务与项目](#05-任务与项目) | 7 | 11 | 53 | 71 | 1,288,248 |
+| [05-任务与项目](#05-任务与项目) | 7 | 11 | 53 | 71 | 1,289,911 |
 | [06-工具与技能](#06-工具与技能) | 11 | 14 | 52 | 77 | 1,824,062 |
 | [07-外部Agent(A2A)](#07-外部agenta2a) | 3 | 3 | 20 | 26 | 515,641 |
-| [08-搜索](#08-搜索) | 5 | 10 | 21 | 36 | 853,473 |
+| [08-搜索](#08-搜索) | 5 | 10 | 21 | 36 | 853,895 |
 | [09-统计与监控](#09-统计与监控) | 3 | 6 | 8 | 17 | 299,745 |
-| [10-异步基建(AOP)](#10-异步基建aop) | 3 | 3 | 32 | 38 | 787,851 |
-| [11-前端应用](#11-前端应用) | 4 | 31 | 49 | 84 | 1,970,477 |
-| [12-基础设施与部署](#12-基础设施与部署) | 5 | 5 | 79 | 89 | 1,674,833 |
+| [10-异步基建(AOP)](#10-异步基建aop) | 3 | 3 | 32 | 38 | 787,861 |
+| [11-前端应用](#11-前端应用) | 4 | 31 | 49 | 84 | 1,970,531 |
+| [12-基础设施与部署](#12-基础设施与部署) | 5 | 5 | 79 | 89 | 1,674,853 |
 | [13-数据模型](#13-数据模型) | 5 | 4 | 39 | 48 | 886,491 |
 | [14-测试](#14-测试) | 2 | 5 | 4 | 11 | 213,210 |
 
@@ -56,7 +56,7 @@
 | 10 | [Organization 领域编排](<00-总览与架构/C-知识/Organization 领域编排.md>) | 19,344 |
 | 11 | [PO 与业务实体分层](<00-总览与架构/C-知识/PO 与业务实体分层.md>) | 14,821 |
 | 12 | [Project 领域编排](<00-总览与架构/C-知识/Project 领域编排.md>) | 13,296 |
-| 13 | [Runtime 领域编排](<00-总览与架构/C-知识/Runtime 领域编排.md>) | 39,578 |
+| 13 | [Runtime 领域编排](<00-总览与架构/C-知识/Runtime 领域编排.md>) | 39,586 |
 | 14 | [System 领域编排](<00-总览与架构/C-知识/System 领域编排.md>) | 16,213 |
 | 15 | [分层架构设计](<00-总览与架构/C-知识/分层架构设计.md>) | 15,767 |
 | 16 | [分页与计数规范](<00-总览与架构/C-知识/分页与计数规范.md>) | 12,402 |
@@ -152,10 +152,10 @@
 |---:|---|---|---:|
 | 1 | [Agent 循环驱动引擎设计](<02-Agent运行时/A-设计/agent_loop_engine_design.md>) | 已废弃 | 36,120 |
 | 2 | [决策型策略设计（策略引擎承载小脑场景）](<02-Agent运行时/A-设计/cerebellum_decision_strategy_design.md>) | 现行 | 24,591 |
-| 3 | [思考循环中的新输入收集与意图回退设计（可中断唤醒）](<02-Agent运行时/A-设计/inbox_poll_and_intent_revision_design.md>) | 现行 | 19,854 |
+| 3 | [思考循环中的新输入收集与意图回退设计（可中断唤醒）](<02-Agent运行时/A-设计/inbox_poll_and_intent_revision_design.md>) | 现行 | 28,424 |
 | 4 | [意图感知两阶段唤醒设计](<02-Agent运行时/A-设计/intent_aware_two_stage_awaken_design.md>) | 已废弃 | 27,455 |
-| 5 | [运行时数据总线设计（收集、移交与写穿）](<02-Agent运行时/A-设计/runtime_data_bus_design.md>) | 现行 | 10,943 |
-| 6 | [Runtime Domain 设计](<02-Agent运行时/A-设计/runtime_design.md>) | 现行 | 142,235 |
+| 5 | [运行时数据总线设计（收集、移交与写穿）](<02-Agent运行时/A-设计/runtime_data_bus_design.md>) | 现行 | 15,829 |
+| 6 | [Runtime Domain 设计](<02-Agent运行时/A-设计/runtime_design.md>) | 现行 | 143,315 |
 | 7 | [Runtime Domain 推进路线图](<02-Agent运行时/A-设计/runtime_domain_roadmap.md>) | 已废弃 | 31,664 |
 | 8 | [思考生命周期设计（Think Lifecycle）](<02-Agent运行时/A-设计/think_lifecycle_design.md>) | 现行 | 43,584 |
 | 9 | [思考图引擎改造设计（Awaken 主思考路径节点化）](<02-Agent运行时/A-设计/thinking_graph_engine_design.md>) | 落地中 | 10,207 |
@@ -193,7 +193,7 @@
 | 4 | [Agent 搜索与推荐](<02-Agent运行时/C-知识/Agent 搜索与推荐.md>) | 13,286 |
 | 5 | [Agent 生命周期管理](<02-Agent运行时/C-知识/Agent 生命周期管理.md>) | 28,090 |
 | 6 | [Agent处理器](<02-Agent运行时/C-知识/Agent处理器.md>) | 24,451 |
-| 7 | [Intent 感知两阶段唤醒：IntentAnalyze Phase1 七字段意图分析 + 6 级 JSON 降级兜底 + Awaken Phase2](<02-Agent运行时/C-知识/Intent 感知两阶段唤醒：IntentAnalyze Phase1 七字段意图分析 + 6 级 JSON 降级兜底 + Awaken Phase2 正式执行串联/Intent 感知两阶段唤醒：IntentAnalyze Phase1 七字段意图分析 + 6 级 JSON 降级兜底 + Awaken Phase2 正式执行串联.md>) | 27,874 |
+| 7 | [Intent 感知两阶段唤醒：IntentAnalyze Phase1 七字段意图分析 + 6 级 JSON 降级兜底 + Awaken Phase2](<02-Agent运行时/C-知识/Intent 感知两阶段唤醒：IntentAnalyze Phase1 七字段意图分析 + 6 级 JSON 降级兜底 + Awaken Phase2 正式执行串联/Intent 感知两阶段唤醒：IntentAnalyze Phase1 七字段意图分析 + 6 级 JSON 降级兜底 + Awaken Phase2 正式执行串联.md>) | 28,014 |
 | 8 | [ThinkTrace 轮级轨迹：JSONL 落盘 + query_think_traces 作用域守门 + 轮次时间线与轨迹面板](<02-Agent运行时/C-知识/ThinkTrace 轮级轨迹：JSONL 落盘 + query_think_traces 作用域守门 + 轮次时间线与轨迹面板/ThinkTrace 轮级轨迹：JSONL 落盘 + query_think_traces 作用域守门 + 轮次时间线与轨迹面板.md>) | 13,626 |
 | 9 | [小脑快判断（Cerebellum）：System One 协议 DTO + SystemOneCerebellumDao client + 默认小脑获取 + 运行时快判断路由三分类](<02-Agent运行时/C-知识/小脑快判断（Cerebellum）：System One 协议 DTO + SystemOneCerebellumDao client + 默认小脑获取 + 运行时快判断路由三分类/小脑快判断（Cerebellum）：System One 协议 DTO + SystemOneCerebellumDao client + 默认小脑获取 + 运行时快判断路由三分类.md>) | 18,042 |
 | 10 | [小脑快判断（System One）](<02-Agent运行时/C-知识/小脑快判断（System One）.md>) | 52,297 |
@@ -205,7 +205,7 @@
 | 16 | [策略引擎：Policy trait + PolicyGroup 嵌套组合 + policy_set! 宏声明式写法 + PolicyAction 动作上浮 + Shell 拦截层 + PolicyAction 动作上浮 + Shell 拦截层](<02-Agent运行时/C-知识/策略引擎：Policy trait + PolicyGroup 嵌套组合 + policy_set! 宏声明式写法 + PolicyAction 动作上浮 + Shell 拦截层/策略引擎：Policy trait + PolicyGroup 嵌套组合 + policy_set! 宏声明式写法 + PolicyAction 动作上浮 + Shell 拦截层.md>) | 15,003 |
 | 17 | [记忆系统管理](<02-Agent运行时/C-知识/记忆系统管理.md>) | 36,203 |
 | 18 | [运行时诊断工具注册为 Agent 可调用工具：runtime-status cancel-thinking runtime-list 三接口工具化](<02-Agent运行时/C-知识/运行时诊断工具注册为 Agent 可调用工具：runtime-status cancel-thinking runtime-list 三接口工具化/运行时诊断工具注册为 Agent 可调用工具：runtime-status cancel-thinking runtime-list 三接口工具化.md>) | 13,011 |
-| 19 | [运行时领域](<02-Agent运行时/C-知识/运行时领域.md>) | 58,012 |
+| 19 | [运行时领域](<02-Agent运行时/C-知识/运行时领域.md>) | 59,272 |
 
 ### 03-记忆系统
 
@@ -234,7 +234,7 @@
 | 4 | [原始记忆追踪](<03-记忆系统/C-知识/原始记忆追踪.md>) | 22,560 |
 | 5 | [四层记忆系统](<03-记忆系统/C-知识/四层记忆系统.md>) | 26,289 |
 | 6 | [工作记忆 (Working Memory)](<03-记忆系统/C-知识/工作记忆 (Working Memory).md>) | 20,287 |
-| 7 | [核心记忆 (Core Memory)](<03-记忆系统/C-知识/核心记忆 (Core Memory).md>) | 17,586 |
+| 7 | [核心记忆 (Core Memory)](<03-记忆系统/C-知识/核心记忆 (Core Memory).md>) | 17,718 |
 | 8 | [短期记忆（Short-term Memory）](<03-记忆系统/C-知识/短期记忆 (Short-term Memory).md>) | 21,253 |
 | 9 | [短期记忆索引](<03-记忆系统/C-知识/短期记忆索引.md>) | 16,653 |
 | 10 | [记忆搜索机制](<03-记忆系统/C-知识/记忆搜索机制.md>) | 21,005 |
@@ -309,7 +309,7 @@
 | 4 | [任务验收层与双通道路由模型](<05-任务与项目/A-设计/task_acceptance_and_dual_channel_design.md>) | 现行 | 16,625 |
 | 5 | [任务系统设计文档](<05-任务与项目/A-设计/task_design.md>) | 已废弃 | 7,196 |
 | 6 | [定时任务系统设计文档](<05-任务与项目/A-设计/task_scheduler_design.md>) | 已废弃 | 22,674 |
-| 7 | [统一定时调度器与日程设计](<05-任务与项目/A-设计/unified_scheduling_design.md>) | 草案 | 38,114 |
+| 7 | [统一定时调度器与日程设计](<05-任务与项目/A-设计/unified_scheduling_design.md>) | 草案 | 39,747 |
 
 #### B 落地方案（plan，11 篇）
 
@@ -352,8 +352,8 @@
 | 19 | [任务管理接口](<05-任务与项目/C-知识/任务管理接口.md>) | 20,692 |
 | 20 | [多 Agent 协作机制](<05-任务与项目/C-知识/多 Agent 协作机制.md>) | 18,441 |
 | 21 | [多维统计系统](<05-任务与项目/C-知识/多维统计系统.md>) | 27,018 |
-| 22 | [定时任务管理](<05-任务与项目/C-知识/定时任务管理.md>) | 21,544 |
-| 23 | [定时任务调度（业务功能层）](<05-任务与项目/C-知识/定时任务调度.md>) | 17,196 |
+| 22 | [定时任务管理](<05-任务与项目/C-知识/定时任务管理.md>) | 21,554 |
+| 23 | [定时任务调度（业务功能层）](<05-任务与项目/C-知识/定时任务调度.md>) | 17,216 |
 | 24 | [工件处理器](<05-任务与项目/C-知识/工件处理器.md>) | 16,841 |
 | 25 | [工件管理](<05-任务与项目/C-知识/工件管理.md>) | 18,275 |
 | 26 | [工件管理接口](<05-任务与项目/C-知识/工件管理接口.md>) | 18,573 |
@@ -568,10 +568,10 @@
 | 13 | [本体词表与漂移治理](<08-搜索/C-知识/本体词表与漂移治理.md>) | 30,736 |
 | 14 | [本体词表漂移治理与 Prompt 注入：OntologyDal load_lexicon_summary + common 纯函数解析 + 写后认证 + DuckDB 漂移记账](<08-搜索/C-知识/本体词表漂移治理与 Prompt 注入：OntologyDal load_lexicon_summary + common 纯函数解析 + 写后认证 + DuckDB 漂移记账/本体词表漂移治理与 Prompt 注入：OntologyDal load_lexicon_summary + common 纯函数解析 + 写后认证 + DuckDB 漂移记账.md>) | 22,057 |
 | 15 | [混合搜索引擎](<08-搜索/C-知识/混合搜索引擎.md>) | 16,546 |
-| 16 | [知识图谱 traverse：BFS levels 深度返回 + DFS 栈批量预取 edge_cache + IN 列表 400 分块防 999 溢出](<08-搜索/C-知识/知识图谱 traverse：BFS levels 深度返回 + DFS 栈批量预取 edge_cache + IN 列表 400 分块防 999 溢出/知识图谱 traverse：BFS levels 深度返回 + DFS 栈批量预取 edge_cache + IN 列表 400 分块防 999 溢出.md>) | 15,797 |
+| 16 | [知识图谱 traverse：BFS levels 深度返回 + DFS 栈批量预取 edge_cache + IN 列表 400 分块防 999 溢出](<08-搜索/C-知识/知识图谱 traverse：BFS levels 深度返回 + DFS 栈批量预取 edge_cache + IN 列表 400 分块防 999 溢出/知识图谱 traverse：BFS levels 深度返回 + DFS 栈批量预取 edge_cache + IN 列表 400 分块防 999 溢出.md>) | 16,046 |
 | 17 | [知识图谱全局点线视图：get_knowledge_graph 全量聚合端点 + R1R2R4 口径 + 边方向服务端 resolve + 双渲染器箭头](<08-搜索/C-知识/知识图谱全局点线视图：get_knowledge_graph 全量聚合端点 + R1R2R4 口径 + 边方向服务端 resolve + 双渲染器箭头/知识图谱全局点线视图：get_knowledge_graph 全量聚合端点 + R1R2R4 口径 + 边方向服务端 resolve + 双渲染器箭头.md>) | 23,435 |
 | 18 | [知识图谱可视化](<08-搜索/C-知识/知识图谱可视化.md>) | 45,395 |
-| 19 | [知识图谱搜索](<08-搜索/C-知识/知识图谱搜索.md>) | 28,060 |
+| 19 | [知识图谱搜索](<08-搜索/C-知识/知识图谱搜索.md>) | 28,233 |
 | 20 | [知识图谱联想与关系边补写：update_memory relations 唯一建边入口 + 正文引用对遍历不可达 + 沉淀探索引导](<08-搜索/C-知识/知识图谱联想与关系边补写：update_memory relations 唯一建边入口 + 正文引用对遍历不可达 + 沉淀探索引导/知识图谱联想与关系边补写：update_memory relations 唯一建边入口 + 正文引用对遍历不可达 + 沉淀探索引导.md>) | 16,944 |
 | 21 | [记忆搜索增强三合一：FTS5 tags 语义过滤 + 图谱 traverse BFS／DFS 遍历 + recommend_seed_nodes 度数排序推荐](<08-搜索/C-知识/记忆搜索增强三合一：FTS5 tags 语义过滤 + 图谱 traverse BFS／DFS 遍历 + recommend_seed_nodes 三因子推荐/记忆搜索增强三合一：FTS5 tags 语义过滤 + 图谱 traverse BFS／DFS 遍历 + recommend_seed_nodes 三因子推荐.md>) | 14,309 |
 
@@ -648,7 +648,7 @@
 | 15 | [AOP 事件系统（框架层）](<10-异步基建(AOP)/C-知识/基础设施/AOP 事件系统/AOP 事件系统.md>) | 22,985 |
 | 16 | [定时任务和事件系统](<10-异步基建(AOP)/C-知识/定时任务和事件系统.md>) | 22,661 |
 | 17 | [定时任务消费者](<10-异步基建(AOP)/C-知识/定时任务消费者.md>) | 17,084 |
-| 18 | [定时触发生产者](<10-异步基建(AOP)/C-知识/定时触发生产者.md>) | 21,131 |
+| 18 | [定时触发生产者](<10-异步基建(AOP)/C-知识/定时触发生产者.md>) | 21,141 |
 | 19 | [工具执行消费者](<10-异步基建(AOP)/C-知识/工具执行消费者.md>) | 18,661 |
 | 20 | [思考退出原因 exit_reason 统计与 ThinkRoundEvent AOP 事件链路](<10-异步基建(AOP)/C-知识/思考退出原因 exit_reason 统计与 ThinkRoundEvent AOP 事件链路/思考退出原因 exit_reason 统计与 ThinkRoundEvent AOP 事件链路.md>) | 7,340 |
 | 21 | [核心概念与架构](<10-异步基建(AOP)/C-知识/核心概念与架构.md>) | 23,966 |
@@ -728,7 +728,7 @@
 | 11 | [Tailwind CSS v4 + DaisyUI v5 主题系统与 HUD 驾驶舱风格](<11-前端应用/C-知识/Tailwind CSS v4 + DaisyUI v5 主题系统与 HUD 驾驶舱风格/Tailwind CSS v4 + DaisyUI v5 主题系统与 HUD 驾驶舱风格.md>) | 14,279 |
 | 12 | [UI Design System 组件设计系统：6 层组件分层 + Hooks 3 个 + Store 2 个 + DaisyUI 主题 + 交互组件复用约束](<11-前端应用/C-知识/UI Design System 组件设计系统：6 层组件分层 + Hooks 3 个 + Store 2 个 + DaisyUI 主题 + 交互组件复用约束/UI Design System 组件设计系统：6 层组件分层 + Hooks 3 个 + Store 2 个 + DaisyUI 主题 + 交互组件复用约束.md>) | 23,207 |
 | 13 | [UI 样式与主题](<11-前端应用/C-知识/UI 样式与主题.md>) | 32,007 |
-| 14 | [recommend_seed_nodes 种子节点推荐：度数排序（入边+出边）Top N + published 度数持平决胜 + KnowledgeGraph 组件两端复用 + Agent 神经工具免绑定](<11-前端应用/C-知识/recommend_seed_nodes 种子节点推荐：三因子打分 0.45 连通度 0.35 内容丰富度 0.2 分享权重 + KnowledgeGraph 组件两端复用/recommend_seed_nodes 种子节点推荐：三因子打分 0.45 连通度 0.35 内容丰富度 0.2 分享权重 + KnowledgeGraph 组件两端复用.md>) | 17,143 |
+| 14 | [recommend_seed_nodes 种子节点推荐：主题融合检索优先 + 度数补齐（含零度数节点）+ Agent 归属加权 + 一跳邻域 hint + KnowledgeGraph 组件两端复用](<11-前端应用/C-知识/recommend_seed_nodes 种子节点推荐：三因子打分 0.45 连通度 0.35 内容丰富度 0.2 分享权重 + KnowledgeGraph 组件两端复用/recommend_seed_nodes 种子节点推荐：三因子打分 0.45 连通度 0.35 内容丰富度 0.2 分享权重 + KnowledgeGraph 组件两端复用.md>) | 16,943 |
 | 15 | [业务组件](<11-前端应用/C-知识/业务组件.md>) | 24,297 |
 | 16 | [任务管理功能](<11-前端应用/C-知识/任务管理功能.md>) | 23,204 |
 | 17 | [前端 MarkdownRenderer 接入 DocLinkClassifier JS 桥接：data-repo-href 标注 + 点击拦截站内分发](<11-前端应用/C-知识/前端 MarkdownRenderer 接入 DocLinkClassifier JS 桥接：data-repo-href 标注 + 点击拦截站内分发/前端 MarkdownRenderer 接入 DocLinkClassifier JS 桥接：data-repo-href 标注 + 点击拦截站内分发.md>) | 17,390 |
@@ -737,7 +737,7 @@
 | 20 | [图表组件](<11-前端应用/C-知识/图表组件.md>) | 21,699 |
 | 21 | [基础组件](<11-前端应用/C-知识/基础组件.md>) | 19,425 |
 | 22 | [备份恢复管理（前端 UI 层）](<11-前端应用/C-知识/备份恢复管理.md>) | 14,975 |
-| 23 | [定时任务调度（前端 UI 层）](<11-前端应用/C-知识/定时任务调度.md>) | 19,066 |
+| 23 | [定时任务调度（前端 UI 层）](<11-前端应用/C-知识/定时任务调度.md>) | 19,076 |
 | 24 | [工件管理功能](<11-前端应用/C-知识/工件管理功能.md>) | 19,982 |
 | 25 | [工具管理](<11-前端应用/C-知识/工具管理.md>) | 19,650 |
 | 26 | [工具调用标签页](<11-前端应用/C-知识/工具调用标签页.md>) | 19,750 |
@@ -756,7 +756,7 @@
 | 39 | [组件系统](<11-前端应用/C-知识/组件系统.md>) | 29,533 |
 | 40 | [统一使用 pulldown-cmark + MarkdownRenderer 组件渲染 Markdown 字段](<11-前端应用/C-知识/统一使用 pulldown-cmark + MarkdownRenderer 组件渲染 Markdown 字段/统一使用 pulldown-cmark + MarkdownRenderer 组件渲染 Markdown 字段.md>) | 4,200 |
 | 41 | [聊天侧面板](<11-前端应用/C-知识/聊天侧面板.md>) | 26,608 |
-| 42 | [记忆搜索功能](<11-前端应用/C-知识/记忆搜索功能.md>) | 17,718 |
+| 42 | [记忆搜索功能](<11-前端应用/C-知识/记忆搜索功能.md>) | 17,962 |
 | 43 | [路由和中间件](<11-前端应用/C-知识/路由和中间件.md>) | 19,697 |
 | 44 | [进程详情采用共享组件 + Modal 弹窗，不新建独立路由页](<11-前端应用/C-知识/进程详情采用共享组件 + Modal 弹窗，不新建独立路由页/进程详情采用共享组件 + Modal 弹窗，不新建独立路由页.md>) | 1,676 |
 | 45 | [钩子系统](<11-前端应用/C-知识/钩子系统.md>) | 16,526 |
@@ -824,7 +824,7 @@
 | 31 | [备份管理处理器](<12-基础设施与部署/C-知识/备份管理处理器.md>) | 14,228 |
 | 32 | [存储系统（框架层）](<12-基础设施与部署/C-知识/存储系统.md>) | 22,508 |
 | 33 | [存储配置](<12-基础设施与部署/C-知识/存储配置.md>) | 14,626 |
-| 34 | [定时任务 API](<12-基础设施与部署/C-知识/定时任务 API.md>) | 22,093 |
+| 34 | [定时任务 API](<12-基础设施与部署/C-知识/定时任务 API.md>) | 22,113 |
 | 35 | [定时任务处理器](<12-基础设施与部署/C-知识/定时任务处理器.md>) | 21,266 |
 | 36 | [容器化与网关部署：Dockerfile 多阶段 + Caddyfile reverse_proxy + release.yml 多架构镜像](<12-基础设施与部署/C-知识/容器化与网关部署：Dockerfile 多阶段 + Caddyfile reverse_proxy + release.yml 多架构镜像/容器化与网关部署：Dockerfile 多阶段 + Caddyfile reverse_proxy + release.yml 多架构镜像.md>) | 9,573 |
 | 37 | [工具 config 结构体下沉 common 前后端 SSOT：8 类结构体 + 后端薄转发 + from_value 强类型读取 + 表单构造反填互逆](<12-基础设施与部署/C-知识/工具 config 结构体下沉 common 前后端 SSOT：8 类结构体 + 后端薄转发 + from_value 强类型读取 + 表单构造反填互逆/工具 config 结构体下沉 common 前后端 SSOT：8 类结构体 + 后端薄转发 + from_value 强类型读取 + 表单构造反填互逆.md>) | 9,509 |

@@ -451,6 +451,119 @@ FROM long_term_knowledge_node WHERE 1=1"#,
         Ok(nodes)
     }
 
+    /// 批量查询指定节点的入/出度（SQL 聚合，不把边明细拉回应用层）
+    ///
+    /// 主题检索只命中少量节点；即使其中含有高度数 hub，也只回传聚合结果。
+    pub(super) async fn degrees_for_node_ids(
+        &self,
+        ctx: RequestContext,
+        node_ids: &[String],
+    ) -> Result<std::collections::HashMap<String, (usize, usize)>> {
+        use sqlx::{QueryBuilder, Row};
+
+        if node_ids.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        let pool = self.pool(ctx);
+        let mut builder = QueryBuilder::new(
+            "WITH edges AS (\
+             SELECT source_node_id AS node_id, 0 AS incoming_count, 1 AS outgoing_count \
+             FROM knowledge_node_relation WHERE \"status\" = 1 AND source_node_id IN (",
+        );
+        {
+            let mut separated = builder.separated(", ");
+            for id in node_ids {
+                separated.push_bind(id);
+            }
+        }
+        builder.push(
+            ") UNION ALL \
+             SELECT target_node_id AS node_id, 1 AS incoming_count, 0 AS outgoing_count \
+             FROM knowledge_node_relation WHERE \"status\" = 1 AND target_node_id IN (",
+        );
+        {
+            let mut separated = builder.separated(", ");
+            for id in node_ids {
+                separated.push_bind(id);
+            }
+        }
+        builder.push(
+            ")) SELECT node_id, SUM(incoming_count) AS incoming_count, \
+                    SUM(outgoing_count) AS outgoing_count \
+             FROM edges GROUP BY node_id",
+        );
+
+        let rows = builder.build().fetch_all(&pool).await?;
+        let mut degrees = std::collections::HashMap::with_capacity(rows.len());
+        for row in rows {
+            let id: String = row.get("node_id");
+            let incoming: i64 = row.try_get("incoming_count")?;
+            let outgoing: i64 = row.try_get("outgoing_count")?;
+            degrees.insert(id, (incoming.max(0) as usize, outgoing.max(0) as usize));
+        }
+        Ok(degrees)
+    }
+
+    /// 按关系度数倒序取 Top N 活跃知识节点
+    ///
+    /// 聚合完全下推到 SQLite：只把最终 N 行带回应用层，不再「先拉全部节点、
+    /// 再拉全部关系、在内存里数度数」。返回 `(节点, 入度, 出度)`。
+    ///
+    /// 用 `LEFT JOIN` 从节点出发：**零度数（无任何生效关系）的活跃节点也会返回**，
+    /// 只是排在最后。冷启动图（有关系之前）仍能给出起点，而不是返回空表。
+    pub(super) async fn top_seed_nodes_by_degree(
+        &self,
+        ctx: RequestContext,
+        agent_id: Option<String>,
+        limit: usize,
+    ) -> Result<Vec<(LongTermKnowledgeNodePo, usize, usize)>> {
+        use sqlx::{QueryBuilder, Row};
+
+        let pool = self.pool(ctx);
+        let mut builder = QueryBuilder::new(
+            r#"WITH edges AS (
+    SELECT source_node_id AS node_id, 0 AS incoming_count, 1 AS outgoing_count
+    FROM knowledge_node_relation WHERE "status" = 1
+    UNION ALL
+    SELECT target_node_id AS node_id, 1 AS incoming_count, 0 AS outgoing_count
+    FROM knowledge_node_relation WHERE "status" = 1
+),
+degree AS (
+    SELECT node_id,
+           SUM(incoming_count) AS incoming_count,
+           SUM(outgoing_count) AS outgoing_count
+    FROM edges
+    GROUP BY node_id
+)
+SELECT n.id, n.agent_id, n.node_name, n.node_description, n.node_type, n.summary,
+       n.tags, n.user_tags, n."status", n.is_published, n.created_at, n.updated_at,
+       COALESCE(d.incoming_count, 0) AS incoming_count,
+       COALESCE(d.outgoing_count, 0) AS outgoing_count
+FROM long_term_knowledge_node n
+LEFT JOIN degree d ON d.node_id = n.id
+WHERE n."status" = 1"#,
+        );
+        if let Some(agent_id) = agent_id.filter(|s| !s.is_empty()) {
+            builder.push(" AND n.agent_id = ").push_bind(agent_id);
+        }
+        builder
+            .push(
+                " ORDER BY (COALESCE(d.incoming_count, 0) + COALESCE(d.outgoing_count, 0)) DESC, \
+                 n.is_published DESC, n.id ASC LIMIT ",
+            )
+            .push_bind(limit as i64);
+
+        let rows = builder.build().fetch_all(&pool).await?;
+        let mut nodes = Vec::with_capacity(rows.len());
+        for row in rows {
+            let node = LongTermKnowledgeNodePo::from_row(&row)?;
+            let incoming: i64 = row.try_get("incoming_count")?;
+            let outgoing: i64 = row.try_get("outgoing_count")?;
+            nodes.push((node, incoming.max(0) as usize, outgoing.max(0) as usize));
+        }
+        Ok(nodes)
+    }
+
     pub(super) async fn search_knowledge_nodes(
         &self,
         ctx: RequestContext,

@@ -1666,18 +1666,31 @@ fn push_sleep_instructions(out: &mut String) {
     // 放通面是 self_evolution（create_skill / update_skill），不是整个 skill_management：
     // 后者含 Remove Skill（无归属校验、不可撤销）等破坏性工具，沉淀这种无人值守的
     // 内循环不该拿到。所以这里只列写能力，删除/卸载类工具根本不在工具表里。
-    out.push_str("- **工具面**：记忆类（search_memory / save_long_term_memory / update_memory / query_memory）+ 自进化类（create_skill / update_skill，把经验沉淀成技能）+ 只读佐证类（fs_read 看代码、tavily_search / doubao_search / http_fetch 查资料）。写盘、执行命令、发消息类工具不在工具表里\n");
-    out.push_str("- **禁止写入新的短期记忆**：待沉淀队列是本轮的输入，再写一条就是给自己续料（禁止 save_short_term_memory 与 create_memory(memory_type='short_term')，详见任务第 8 条）\n");
+    out.push_str("- **工具面**：记忆类（search_memory / save_long_term_memory / update_memory / query_memory）+ 自进化类（create_skill / update_skill 把经验沉淀成技能；update_agent 仅用于极少数 Soul 级改动）+ 只读佐证类（fs_read 看代码、tavily_search / doubao_search / http_fetch 查资料）。写盘、执行命令、发消息类工具不在工具表里\n");
+    out.push_str("- **禁止写入新的短期记忆**：待沉淀队列是本轮的输入，再写一条就是给自己续料（禁止 save_short_term_memory 与 create_memory(memory_type='short_term')，详见任务第 9 条）\n");
     out.push_str(
         "- 这是一个内循环：主体是你与自己的记忆；外部资料只用于佐证，不产生新的对话或任务\n\n",
     );
+    // 三层模型：Soul / 图谱 / 技能。此前只写了图谱与技能，Soul 完全没有落点，
+    // 导致「成长」只体现在知识增量、人格与认知永远不更新；而 update_agent 本身
+    // 在 settle 白名单（neural）里，模型一旦自行发现反而可能无约束改写 Soul。
+    out.push_str("## 三层沉淀模型（先分层，再动手）\n\n");
+    out.push_str(
+        "你的记忆分三层，价值与影响范围不同。动手前先判断这条经验属于哪一层，再选工具：\n\n",
+    );
+    out.push_str("- **第一层 · Soul（我是谁 / 我怎么处事）**：人格、认知方式、长期稳定的处事原则。它会在**每一次唤醒**时进入你的系统提示，影响全局，所以最稀有：只有跨多个场景反复验证、构成「你之所以是你」的内容才考虑。落点：`update_agent` 的 `soul` 字段\n");
+    out.push_str("- **第二层 · 知识图谱（是什么 / 为什么 / 什么关系）**：概念、事实、因果与关联。默认沉淀层，按需检索。落点：`save_long_term_memory` / `update_memory`\n");
+    out.push_str("- **第三层 · 技能（遇到 X 就按 1-2-3 做）**：可复用的操作路径与方法论。像笔记本：用到才翻开，正文不塞进图谱。落点：`create_skill` / `update_skill`\n\n");
+    out.push_str("判据一句话：**能写成步骤 → 技能；只能写成关系或因果 → 图谱；只能写成「我是谁、我怎么处事」且长期稳定 → Soul。**\n\n");
+    out.push_str("晋升顺序：先在图谱里验证 → 再固化成技能 → 只有跨场景反复成立，才上升到 Soul。能留在低层就不要动高层。\n\n");
     out.push_str("## 你的任务\n\n");
     out.push_str("请用已有工具自主完成沉淀：\n\n");
     // 先判「值不值得沉淀」再谈产出：沉淀不是「每批必须交作业」。
     // 缺了这一条时，模型会把任务读成「每批都要建节点」，为凑产出而制造
     // 低价值节点 / 重复节点，反而把图谱写脏。空产出是合法且常见的结果。
-    out.push_str("0. **先判断这一批值不值得沉淀**（最重要的一步）：\n");
-    out.push_str("   沉淀的目标是把**可复用的抽象知识**固化进图谱，不是「每批必须产出节点」。扫完【待沉淀的短期记忆】后，\n");
+    out.push_str("0. **先判断这一批值不值得沉淀，以及属于哪一层**（最重要的一步）：\n");
+    out.push_str("   沉淀的目标是把**可复用的抽象知识**固化下来，不是「每批必须产出节点」。扫完【待沉淀的短期记忆】后，\n");
+    out.push_str("   先按上面的三层模型给内容分层（Soul / 图谱 / 技能），再决定用哪个工具；只要出现「跨场景反复成立的我是谁」，就必须考虑第 7 条，\n");
     out.push_str("   如果判断没有值得长期保留的内容（日常流水、一次性细节、已经沉淀过的同类内容、没有抽象价值的过程记录），\n");
     out.push_str("   **本轮什么都不做就是成功**：不调任何工具，直接说明「本批无需沉淀」即可结束，框架会把本批标记为已沉淀。\n");
     out.push_str(
@@ -1761,14 +1774,22 @@ fn push_sleep_instructions(out: &mut String) {
     out.push_str(
             "   - **什么该成技能、什么时候算成熟、该淘汰什么、怎么发布 → 详见「自我进化」技能**（沉淀图谱是主业，技能沉淀是机会主义的，不要为了建而建）\n",
         );
-    out.push_str("7. **状态无需处理**：本次待沉淀短期记忆的状态变更由框架在沉淀结束后统一完成，\n");
+    // Soul 沉淀：三层里的最高层、最低频。护栏写在这里，不交给「自我进化」技能：
+    // 技能正文不一定被读到，而 Soul 的影响面是每一次唤醒，必须在任务清单里点名。
+    out.push_str("7. **Soul 沉淀**（极少数情况才做，大多数批次应直接跳过）：\n");
+    out.push_str("   只有「跨多个场景反复出现、长期稳定、能回答『我是谁 / 我怎么处事』」的风格或原则，才进入 Soul；单次偏好、临时情绪、一次性结论一律不进。\n");
+    out.push_str("   - 用 `update_agent`（`id` 传你自己的 Agent ID）只更新 `soul` 字段：先读现有【灵魂设定】，在原文基础上做**最小改动**，保留既有风格，不要整段重写\n");
+    out.push_str("   - 单次只改一个主题；改动必须在本次沉淀说明里写清依据（哪几条短期记忆 / 哪次纠正 / 哪条已验证经验）\n");
+    out.push_str("   - **不碰**价值观、权限边界、安全红线——那属于人类主人的领地，你只遵循、不重塑；拿不准就留在图谱或技能层，等更多证据\n");
+    out.push_str("   - Soul 一变会影响之后每一次唤醒，宁可少改、慢改\n");
+    out.push_str("8. **状态无需处理**：本次待沉淀短期记忆的状态变更由框架在沉淀结束后统一完成，\n");
     out.push_str("   **你不要**调用 update_memory 去修改它们的 status（重复操作没有意义）。\n");
-    out.push_str("   你只需专注把内容整合进知识图谱；若某条确实不适合沉淀，忽略它即可。\n");
-    // 第 8 条曾是「强制调用 save_short_term_memory 写入沉淀摘要」，这是夜间沉淀
+    out.push_str("   你只需专注按三层模型把内容归位；若某条确实不适合沉淀，忽略它即可。\n");
+    // 第 9 条曾是「强制调用 save_short_term_memory 写入沉淀摘要」，这是夜间沉淀
     // 跑不完的直接原因：队列的输入被自己不断再生。产出已经由框架写进 Trace，
     // 沉淀不需要（也不允许）再记一笔短期记忆。
     out.push_str(
-        "8. **不要写新的短期记忆**（禁止执行）：沉淀的产出只进知识图谱（必要时加技能）。\n",
+        "9. **不要写新的短期记忆**（禁止执行）：沉淀的产出按三层归位——知识进图谱、方法论进技能、极少数进入 Soul。\n",
     );
     out.push_str("   不要调用 save_short_term_memory 或 create_memory(memory_type='short_term') 再写一条「沉淀摘要」：\n");
     out.push_str(
@@ -1779,8 +1800,9 @@ fn push_sleep_instructions(out: &mut String) {
     out.push_str("## 认知要点\n\n");
     out.push_str("- 图谱是活的，每次沉淀都是迭代优化，不是机械合并\n");
     out.push_str("- 记抽象不记细节，可复用模式才沉淀\n");
+    out.push_str("- **三层各归其位**：图谱记「是什么 / 为什么」，技能记「怎么做」，Soul 记「我是谁」——越靠上越稀有、影响越大，能留在低层就不要动高层\n");
     out.push_str(
-            "- **图谱记「是什么 / 为什么」，技能记「怎么做」**：抽象知识与关系进图谱，可复用的操作路径沉淀成技能；图谱里只留技能节点的摘要与 distilled_from 来源边，正文永远住在技能里\n",
+            "- **图谱 vs 技能的分工**：抽象知识与关系进图谱，可复用的操作路径沉淀成技能；图谱里只留技能节点的摘要与 distilled_from 来源边，正文永远住在技能里\n",
         );
     out.push_str("- 沉淀时多问「为什么」：这批记忆背后的共性规律与本质是什么？\n");
     out.push_str(
@@ -1893,7 +1915,7 @@ fn push_intent_analyze_instructions(result: &mut String) {
             "- 已知节点 id 时可做纯图谱遍历：search_memory(seed_node_ids=[节点id], traversal_depth=1~2)，追溯前置/因果链（traversal_strategy=depth_first）或看全貌（breadth_first）\n",
         );
     result.push_str(
-            "- 无任何已知节点时（冷启动）：先调用 recommend_seed_nodes 拿高连接度种子节点，再用上面的遍历模式从种子展开\n",
+            "- 无任何已知节点时（冷启动）：先调用 recommend_seed_nodes(agent_id=你自己的 Agent ID, topic=用户问题主题, limit=5) 拿种子节点——topic 是真正的语义检索查询，命中按相关性优先、不足 limit 才按连接度补齐；只有用户明确要查全蜂巢共享知识时才省略 agent_id。拿到种子（含一跳邻居）后，再用上面的遍历模式展开\n",
         );
     result.push_str(
             "- query_memory 按结构化条件精确定位：如 query_memory(tags=[\"user_preference\"]) 找用户偏好节点，也可按 agent_id / memory_type / task_id 筛选\n",

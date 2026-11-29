@@ -37,25 +37,26 @@ const PAGE_SIZE: usize = 20;
 const REFRESH_DEBOUNCE_MS: u64 = 2000;
 
 /// 思考场景 → 中文文案
-pub fn scene_label(scene: &str) -> &'static str {
+pub fn scene_label(scene: &str) -> &str {
     match scene {
         "awaken" => "唤醒",
         "settle" => "沉淀",
         "summary" => "总结",
         "compact" => "压缩",
         "intent-analyze" => "意图",
-        _ => "其他",
+        // 没有更友好的译名时原样透出：吞成「其他」会让新场景在界面上彻底消失
+        other => other,
     }
 }
 
 /// 选路来源 → 中文文案
-pub fn via_label(via: &str) -> &'static str {
+pub fn via_label(via: &str) -> &str {
     match via {
         "unique" => "唯一路径",
         "deterministic" => "确定性",
         "advisor" => "advisor",
         "fallback" => "兜底",
-        _ => "其他",
+        other => other,
     }
 }
 
@@ -475,7 +476,7 @@ mod tests {
         assert_eq!(scene_label("summary"), "总结");
         assert_eq!(scene_label("compact"), "压缩");
         assert_eq!(scene_label("intent-analyze"), "意图");
-        assert_eq!(scene_label("unknown"), "其他");
+        assert_eq!(scene_label("unknown"), "unknown", "未知场景原样透出");
     }
 
     #[test]
@@ -484,7 +485,7 @@ mod tests {
         assert_eq!(via_label("deterministic"), "确定性");
         assert_eq!(via_label("advisor"), "advisor");
         assert_eq!(via_label("fallback"), "兜底");
-        assert_eq!(via_label("other"), "其他");
+        assert_eq!(via_label("other"), "other", "未知来源原样透出");
     }
 
     #[test]

@@ -6,7 +6,7 @@
 //! - 混合搜索（FTS5 关键词 + 向量语义）
 
 use crate::models::project::Project;
-use crate::models::vector::{MatchType, SearchMatchInfo, Vectorizable};
+use crate::models::vector::{MatchType, SearchMatchInfo, Vectorizable, sort_by_relevance};
 use crate::pkg::RequestContext;
 use crate::pkg::background_task::TaskProgressCounter;
 use crate::pkg::stats::{ModelCallEvent, ProjectEvent};
@@ -671,55 +671,8 @@ impl ProjectDal for ProjectDalImpl {
             });
         }
 
-        // Step 7: 统一排序：Hybrid 优先 → Vector 次之 → Keyword 最后
-        //    组内排序：Hybrid/Vector 按向量距离升序，Keyword 按 fts_rank 升序（BM25 越小越相关）
-        projects.sort_by(|a, b| {
-            let a_type = a.search_match.as_ref().map(|m| m.match_type);
-            let b_type = b.search_match.as_ref().map(|m| m.match_type);
-            let order_a = match a_type {
-                Some(MatchType::Hybrid) => 0,
-                Some(MatchType::Vector) => 1,
-                _ => 2,
-            };
-            let order_b = match b_type {
-                Some(MatchType::Hybrid) => 0,
-                Some(MatchType::Vector) => 1,
-                _ => 2,
-            };
-            order_a.cmp(&order_b).then_with(|| match (a_type, b_type) {
-                (Some(MatchType::Hybrid), Some(MatchType::Hybrid))
-                | (Some(MatchType::Vector), Some(MatchType::Vector)) => {
-                    let a_dist = a
-                        .search_match
-                        .as_ref()
-                        .and_then(|m| m.vector_distance)
-                        .unwrap_or(f32::MAX);
-                    let b_dist = b
-                        .search_match
-                        .as_ref()
-                        .and_then(|m| m.vector_distance)
-                        .unwrap_or(f32::MAX);
-                    a_dist
-                        .partial_cmp(&b_dist)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                }
-                _ => {
-                    let a_rank = a
-                        .search_match
-                        .as_ref()
-                        .and_then(|m| m.fts_rank)
-                        .unwrap_or(f32::MAX);
-                    let b_rank = b
-                        .search_match
-                        .as_ref()
-                        .and_then(|m| m.fts_rank)
-                        .unwrap_or(f32::MAX);
-                    a_rank
-                        .partial_cmp(&b_rank)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                }
-            })
-        });
+        // Step 7: 融合排序：语义 + 关键词加权相加（Hybrid 双路命中自然更高）
+        sort_by_relevance(&mut projects, |p| p.search_match.as_ref());
 
         // Step 8: 截断到 MAX_SEARCH_RESULTS + 分页
         // 搜索场景限制总结果数（MAX_SEARCH_RESULTS=20），搜不到应换关键词而非无限分页

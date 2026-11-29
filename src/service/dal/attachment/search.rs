@@ -5,7 +5,7 @@
 
 use super::AttachmentDalImpl;
 use crate::models::attachment::Attachment;
-use crate::models::vector::{MatchType, SearchMatchInfo, VectorSearchHit};
+use crate::models::vector::{MatchType, SearchMatchInfo, VectorSearchHit, sort_by_relevance};
 use crate::pkg::RequestContext;
 use crate::service::dao::attachment::{AttachmentQuery, AttachmentSearch};
 use common::error::Result;
@@ -143,45 +143,8 @@ impl AttachmentDalImpl {
             attachments.push(attachment);
         }
 
-        // Step 7: 综合排序（Hybrid > Vector > Keyword/None；组内按距离/排名）
-        attachments.sort_by(|a, b| {
-            let at = a.search_match.as_ref().map(|m| m.match_type);
-            let bt = b.search_match.as_ref().map(|m| m.match_type);
-            let order = |t: Option<MatchType>| match t {
-                Some(MatchType::Hybrid) => 0,
-                Some(MatchType::Vector) => 1,
-                _ => 2,
-            };
-            order(at).cmp(&order(bt)).then_with(|| match (at, bt) {
-                (Some(MatchType::Hybrid), Some(MatchType::Hybrid))
-                | (Some(MatchType::Vector), Some(MatchType::Vector)) => {
-                    let ad = a
-                        .search_match
-                        .as_ref()
-                        .and_then(|m| m.vector_distance)
-                        .unwrap_or(f32::MAX);
-                    let bd = b
-                        .search_match
-                        .as_ref()
-                        .and_then(|m| m.vector_distance)
-                        .unwrap_or(f32::MAX);
-                    ad.partial_cmp(&bd).unwrap_or(std::cmp::Ordering::Equal)
-                }
-                _ => {
-                    let ar = a
-                        .search_match
-                        .as_ref()
-                        .and_then(|m| m.fts_rank)
-                        .unwrap_or(f32::MAX);
-                    let br = b
-                        .search_match
-                        .as_ref()
-                        .and_then(|m| m.fts_rank)
-                        .unwrap_or(f32::MAX);
-                    ar.partial_cmp(&br).unwrap_or(std::cmp::Ordering::Equal)
-                }
-            })
-        });
+        // Step 7: 融合排序：语义 + 关键词加权相加（Hybrid 双路命中自然更高）
+        sort_by_relevance(&mut attachments, |a| a.search_match.as_ref());
 
         // Step 8: 内存分页。total 取去重后的完整命中数，不是截断后的长度——
         // 否则 offset ≥ 召回上限时第二页起恒空、且 total 永远 ≤ 召回上限（分页语义错误）。

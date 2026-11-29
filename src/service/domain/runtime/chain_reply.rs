@@ -1040,28 +1040,6 @@ fn policy(facts: &ChainPressureFacts) -> PickOnePolicy {
     .with_timeout_ms(SCENE_TIMEOUT_MS)
 }
 
-/// 一条小脑留痕（三态 + 降级共用一个构造器，避免字段漏填）
-///
-/// `latency_ms` 对**没发生调用**的分支传 `None`（空输入 / 配额 / 熔断 / 容量不足），
-/// 对发生过调用的分支一律传 `Some(outcome.latency_ms)` —— 含 `applied=false`
-/// 的放行与 `degraded` 的降级：它们同样付了时延，漏记会让 p95 系统性低估。
-fn trace(
-    decision: &str,
-    confidence: Option<f32>,
-    degraded: Option<&str>,
-    applied: bool,
-    latency_ms: Option<u64>,
-) -> ThinkTraceCerebellum {
-    ThinkTraceCerebellum {
-        scene: SCENE.to_string(),
-        decision: decision.to_string(),
-        confidence,
-        degraded: degraded.map(|s| s.to_string()),
-        applied,
-        latency_ms,
-    }
-}
-
 /// 本场景的裁决（三个「有结论」分支）
 ///
 /// 返回值 `None` = 没结论 ⇒ 调用方走静态判定（含硬墙 `Escalate`），逐字节不变。
@@ -1166,7 +1144,8 @@ pub(crate) async fn judge_chain_reply(
             // 本就 `Escalate → CloseChainAsNotify`，下游**没变**；且本态根本没问小脑
             // （`degraded = ceiling_forced`），记 true 等于把「没判」记成「生效」，
             // 会污染生效率。`degraded` + `applied = false` 合起来才是「未生效但留痕」。
-            trace(
+            ThinkTraceCerebellum::new(
+                SCENE,
                 DECISION_FALLBACK,
                 None,
                 Some(DEGRADED_CEILING_FORCED),
@@ -1202,7 +1181,8 @@ pub(crate) async fn judge_chain_reply(
             probe_every = crate::pkg::agent_runtime_state::CEREBELLUM_PROBE_EVERY,
             "chain reply gate skipped by circuit breaker (endpoint keeps failing)"
         );
-        scope.cerebellum(trace(
+        scope.cerebellum(ThinkTraceCerebellum::new(
+            SCENE,
             DECISION_FALLBACK,
             None,
             Some(DEGRADED_CIRCUIT_OPEN),
@@ -1257,7 +1237,8 @@ pub(crate) async fn judge_chain_reply(
             body_budget = body_budget,
             "chain reply gate skipped: provider capacity below judge skeleton"
         );
-        scope.cerebellum(trace(
+        scope.cerebellum(ThinkTraceCerebellum::new(
+            SCENE,
             DECISION_FALLBACK,
             None,
             Some(DEGRADED_CAPACITY),
@@ -1327,7 +1308,14 @@ pub(crate) async fn judge_chain_reply(
         // 空输入没发请求、也没证明端点坏了 ⇒ 按裁定口径记「健康」（清零）：
         // 只有 timeout / call_error 才是熔断证据，其余一律不累加。
         runtime_state.record_cerebellum_healthy(&brain.agent_id);
-        scope.cerebellum(trace(DECISION_EMPTY_INPUT, None, None, false, None));
+        scope.cerebellum(ThinkTraceCerebellum::new(
+            SCENE,
+            DECISION_EMPTY_INPUT,
+            None,
+            None,
+            false,
+            None,
+        ));
         log_info!(
             ctx,
             "chain_reply",
@@ -1352,7 +1340,8 @@ pub(crate) async fn judge_chain_reply(
             used = brain.cerebellum_quota.used(),
             "cerebellum call budget exhausted, fall back to original logic"
         );
-        scope.cerebellum(trace(
+        scope.cerebellum(ThinkTraceCerebellum::new(
+            SCENE,
             DECISION_FALLBACK,
             None,
             Some(DEGRADED_BUDGET),
@@ -1412,7 +1401,8 @@ pub(crate) async fn judge_chain_reply(
             omitted = input.omitted,
             "chain reply gate degraded to static threshold"
         );
-        scope.cerebellum(trace(
+        scope.cerebellum(ThinkTraceCerebellum::new(
+            SCENE,
             DECISION_FALLBACK,
             None,
             Some(reason.as_str()),
@@ -1468,7 +1458,8 @@ pub(crate) async fn judge_chain_reply(
             overrode_static_wall = overrode_static_wall,
             "chain reply gate has no usable answer, default to close (notify only)"
         );
-        scope.cerebellum(trace(
+        scope.cerebellum(ThinkTraceCerebellum::new(
+            SCENE,
             DECISION_CLOSE_DEFAULT,
             None,
             Some(reason),
@@ -1498,7 +1489,8 @@ pub(crate) async fn judge_chain_reply(
             output_tokens = outcome.usage.output_tokens,
             "chain closed by cerebellum (no new information / no need to reply)"
         );
-        scope.cerebellum(trace(
+        scope.cerebellum(ThinkTraceCerebellum::new(
+            SCENE,
             DECISION_CLOSE,
             Some(pick.confidence),
             None,
@@ -1531,7 +1523,8 @@ pub(crate) async fn judge_chain_reply(
             output_tokens = outcome.usage.output_tokens,
             "chain closed silently by cerebellum (nothing the peer needs to know)"
         );
-        scope.cerebellum(trace(
+        scope.cerebellum(ThinkTraceCerebellum::new(
+            SCENE,
             DECISION_SILENT,
             Some(pick.confidence),
             None,
@@ -1571,7 +1564,8 @@ pub(crate) async fn judge_chain_reply(
         omitted = input.omitted,
         "chain reply gate lets the chain continue (soft wall)"
     );
-    scope.cerebellum(trace(
+    scope.cerebellum(ThinkTraceCerebellum::new(
+        SCENE,
         DECISION_CONTINUE,
         Some(pick.confidence),
         None,

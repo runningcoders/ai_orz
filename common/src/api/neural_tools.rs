@@ -429,17 +429,66 @@ pub struct DeleteMemoryResponse {
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, Params)]
 pub struct RecommendSeedNodesParams {
     /// 指定 Agent ID。
-    /// 不传则跨 Agent 全局推荐（池子为全部知识节点；`published` 仅作连接度持平时的排序决胜）。
+    /// **推荐始终传自己的 Agent ID**（自有节点会获得归属加分）；只有在明确要搜
+    /// 「全蜂巢共享知识」时才省略——省略会退化为全局排序，容易推荐出公共大节点。
+    /// 归属是加权项而非硬过滤：公共/其它 Agent 的节点仍可能凭主题或度数入选。
     pub agent_id: Option<String>,
-    /// 返回推荐节点数量上限，默认 5。
+    /// 主题 / 关键词。
+    /// **有主题就传**：文本相关度是基础分（权重最高），与 Agent 归属是「或」关系。
+    /// 不传则退化为纯度数排序。
+    pub topic: Option<String>,
+    /// 返回推荐节点数量上限。
+    /// 不传默认 **5**；传 0 会按 1 处理，超过 50 会被压到 50——不会出现“不传就返回全部”。
     pub limit: Option<usize>,
 }
 
 /// 推荐起点响应。
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 pub struct RecommendSeedNodesResponse {
-    /// 推荐节点列表（按关联度数倒序）。
+    /// 推荐种子节点列表（按综合分排序，含完整描述）。
     pub recommendations: Vec<SeedNodeRecommendation>,
+    /// 种子节点的一跳邻居（轻量摘要，不含全文），用于引导 Agent 继续认识图。
+    pub neighbors: Vec<SeedNeighborNode>,
+    /// 种子与一跳邻居之间的生效边（可能包含种子之间的边）。
+    pub edges: Vec<SeedNeighborEdge>,
+    /// 使用提示：邻居只带摘要；查看全文或继续展开时，以邻居 node_id 为 seed 再检索。
+    pub hint: String,
+}
+
+/// 种子节点的一跳邻居（轻量）。
+///
+/// 只带定位与筛选所需的基础信息 + 摘要 + **正文截断预览**，避免把响应撑大。
+/// `node_description` 是有上限的预览，被截断时末尾会显式标注「正文已省略」；
+/// 需要全文时以 `node_id` 为中心再次检索。
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, PartialEq)]
+pub struct SeedNeighborNode {
+    /// 节点 ID（可作为下一次检索的 seed）。
+    pub node_id: String,
+    /// 节点名称。
+    pub node_name: String,
+    /// 节点类型（concept/fact/skill/pattern...）。
+    pub node_type: String,
+    /// 标签列表。
+    pub tags: Vec<String>,
+    /// 节点摘要（短摘要，可直接用于判断相关性）。
+    pub summary: String,
+    /// 正文的**截断预览**（不是全文）。
+    /// 超过预览上限时末尾带「……（正文已省略，需全文请以该 node_id 再检索）」；
+    /// 未超限时即完整正文。
+    pub node_description: String,
+}
+
+/// 种子邻域中的一条生效边。
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, PartialEq)]
+pub struct SeedNeighborEdge {
+    /// 源节点 ID。
+    pub source_node_id: String,
+    /// 目标节点 ID。
+    pub target_node_id: String,
+    /// 关系类型原文。
+    pub relation_type: String,
+    /// 关系强度（0.0~1.0）；`None` = 未标注。
+    pub weight: Option<f32>,
 }
 
 /// 单个推荐起点节点。

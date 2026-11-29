@@ -10,9 +10,6 @@ use crate::service::domain::runtime::think_trace::{ThinkTraceRound, ThinkTraceTo
 use crate::service::domain::runtime::types::ThinkLoopResult;
 use std::collections::{HashMap, HashSet};
 
-/// 思考文本落盘上限（字符数）：reasoning / assistant 文本可能很长，
-/// think trace 是列表扫描型数据，必须限制单条体积。
-pub(crate) const TRACE_TEXT_MAX_CHARS: usize = 2000;
 /// 工具入参 / 结果预览落盘上限（字符数）；完整内容在 tool_tracing 中
 pub(crate) const TRACE_TOOL_PREVIEW_MAX_CHARS: usize = 500;
 

@@ -293,7 +293,7 @@ class RuntimeMemory {
 +write_thinking_trace(ctx, trace) Memory
 +search(ctx, search) Vec~Memory~
 +query(ctx, query) Vec~Memory~
-+recommend_seed_nodes(ctx, agent_id, limit) Vec~SeedNodeRecommendation~
++recommend_seed_nodes(ctx, agent_id, topic, limit) SeedNodeRecommendationResult
 +create(ctx, params) Vec~Memory~
 +update(ctx, memory) Memory
 +delete(ctx, memory) void

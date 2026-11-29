@@ -330,16 +330,13 @@ impl RuntimeDomainImpl {
             thinking_intensity_offset,
             force_intensity,
             usage,
-            inbox,
-            collected,
+            runtime,
             silent,
         } = params;
 
         // 唤醒级用量：None = 本次循环独立计量（compact / intent / settle）
         let usage = usage.unwrap_or_else(super::types::WakeUsage::shared);
         let base = super::types::WakeUsage::snapshot(&usage);
-        // 唤醒级产出收集器：None = 本次循环自建（内部小循环），图结束即随 deps 回收
-        let collected = collected.unwrap_or_else(super::RoundCollected::shared);
 
         // brain 统一在此解析：四个场景取的都是 agent.brain，
         // 不必让每个调用点各自判空一遍「大脑未唤醒」。
@@ -466,14 +463,14 @@ impl RuntimeDomainImpl {
                             false,
                         ),
                     };
-                scope.cerebellum(ThinkTraceCerebellum {
-                    scene: cerebellum_router::ENTRY_GATE_SCENE.to_string(),
-                    decision: route_decision,
-                    confidence: route_confidence,
-                    degraded: route_degraded,
-                    applied: route_applied,
-                    latency_ms: gate_latency_ms,
-                });
+                scope.cerebellum(ThinkTraceCerebellum::new(
+                    cerebellum_router::ENTRY_GATE_SCENE,
+                    route_decision,
+                    route_confidence,
+                    route_degraded.as_deref(),
+                    route_applied,
+                    gate_latency_ms,
+                ));
                 log_info!(
                     &ctx,
                     "think_loop",
@@ -503,14 +500,14 @@ impl RuntimeDomainImpl {
                                 Some(cerebellum_router::POOL_FALLBACK_DEGRADED.to_string()),
                             ),
                         };
-                        scope.cerebellum(ThinkTraceCerebellum {
-                            scene: cerebellum_router::ENTRY_POOL_SCENE.to_string(),
-                            decision: pool_decision,
-                            confidence: pool_confidence,
-                            degraded: pool_degraded,
-                            applied: pool_applied,
-                            latency_ms: pool_latency_ms,
-                        });
+                        scope.cerebellum(ThinkTraceCerebellum::new(
+                            cerebellum_router::ENTRY_POOL_SCENE,
+                            pool_decision,
+                            pool_confidence,
+                            pool_degraded.as_deref(),
+                            pool_applied,
+                            pool_latency_ms,
+                        ));
                         log_info!(
                             &ctx,
                             "think_loop",
@@ -570,25 +567,25 @@ impl RuntimeDomainImpl {
                 //  无可用答案 / 分数坏），不再一律折叠成 no_usable_answer
                 match selection.choice {
                     Some(choice) => {
-                        scope.cerebellum(ThinkTraceCerebellum {
-                            scene: thinking_strength::trace_scene(scene).to_string(),
-                            decision: choice.strength.score().to_string(),
-                            confidence: Some(choice.confidence),
-                            degraded: None,
-                            applied: provider_capable,
-                            latency_ms: selection.latency_ms,
-                        });
+                        scope.cerebellum(ThinkTraceCerebellum::new(
+                            thinking_strength::trace_scene(scene),
+                            choice.strength.score().to_string(),
+                            Some(choice.confidence),
+                            None,
+                            provider_capable,
+                            selection.latency_ms,
+                        ));
                         Some(choice.strength)
                     }
                     None => {
-                        scope.cerebellum(ThinkTraceCerebellum {
-                            scene: thinking_strength::trace_scene(scene).to_string(),
-                            decision: "fallback".to_string(),
-                            confidence: None,
-                            degraded: selection.degraded.map(str::to_string),
-                            applied: false,
-                            latency_ms: selection.latency_ms,
-                        });
+                        scope.cerebellum(ThinkTraceCerebellum::new(
+                            thinking_strength::trace_scene(scene),
+                            "fallback",
+                            None,
+                            selection.degraded,
+                            false,
+                            selection.latency_ms,
+                        ));
                         None
                     }
                 }
@@ -673,8 +670,7 @@ impl RuntimeDomainImpl {
                     loop_start,
                     usage,
                     base,
-                    inbox,
-                    collected,
+                    runtime,
                     trace_sink: scope.clone(),
                     silent,
                 },
@@ -721,10 +717,15 @@ impl RuntimeDomainImpl {
 /// 泛型 `T` 而非 `&ModelProviderPo`：判定只关心「有没有」，与具体配置无关，
 /// 单测用 `Some(&())` 就能覆盖「装配正常不写」那一侧，不必构造 provider。
 fn bootstrap_not_assembled_item<T>(cerebellum: Option<&T>) -> Option<ThinkTraceCerebellum> {
-    cerebellum.is_none().then(|| ThinkTraceCerebellum {
-        scene: cerebellum_router::BOOTSTRAP_SCENE.to_string(),
-        decision: cerebellum_router::BOOTSTRAP_NOT_ASSEMBLED.to_string(),
-        ..Default::default()
+    cerebellum.is_none().then(|| {
+        ThinkTraceCerebellum::new(
+            cerebellum_router::BOOTSTRAP_SCENE,
+            cerebellum_router::BOOTSTRAP_NOT_ASSEMBLED,
+            None,
+            None,
+            false,
+            None,
+        )
     })
 }
 

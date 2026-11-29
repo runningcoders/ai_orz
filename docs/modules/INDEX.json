@@ -3,7 +3,7 @@
   "schema": 1,
   "note": "机器可读知识库索引，由 `make wiki-index` 重建，请勿手工编辑。path 相对 docs/modules/；status 只从文档显式信号推导，未标注表示需人工确认。",
   "total": 683,
-  "total_bytes": 14443514,
+  "total_bytes": 14461759,
   "modules": [
     {
       "id": "00-总览与架构",
@@ -123,7 +123,7 @@
           "path": "00-总览与架构/C-知识/Runtime 领域编排.md",
           "name": "Runtime 领域编排",
           "title": "Runtime 领域编排",
-          "bytes": 39578
+          "bytes": 39586
         },
         {
           "tier": "C-知识",
@@ -729,7 +729,7 @@
           "path": "02-Agent运行时/A-设计/inbox_poll_and_intent_revision_design.md",
           "name": "inbox_poll_and_intent_revision_design",
           "title": "思考循环中的新输入收集与意图回退设计（可中断唤醒）",
-          "bytes": 19854,
+          "bytes": 28424,
           "status": "现行",
           "scope": [
             "src/service/domain/runtime/legacy_awaken/blueprint.rs",
@@ -771,7 +771,7 @@
           "path": "02-Agent运行时/A-设计/runtime_data_bus_design.md",
           "name": "runtime_data_bus_design",
           "title": "运行时数据总线设计（收集、移交与写穿）",
-          "bytes": 10943,
+          "bytes": 15829,
           "status": "现行",
           "scope": [
             "src/service/domain/runtime/think_trace.rs",
@@ -786,7 +786,7 @@
           "path": "02-Agent运行时/A-设计/runtime_design.md",
           "name": "runtime_design",
           "title": "Runtime Domain 设计",
-          "bytes": 142235,
+          "bytes": 143315,
           "status": "现行",
           "scope": [
             "common/config/ai_orz.toml",
@@ -1114,7 +1114,7 @@
           "path": "02-Agent运行时/C-知识/Intent 感知两阶段唤醒：IntentAnalyze Phase1 七字段意图分析 + 6 级 JSON 降级兜底 + Awaken Phase2 正式执行串联/Intent 感知两阶段唤醒：IntentAnalyze Phase1 七字段意图分析 + 6 级 JSON 降级兜底 + Awaken Phase2 正式执行串联.md",
           "name": "Intent 感知两阶段唤醒：IntentAnalyze Phase1 七字段意图分析 + 6 级 JSON 降级兜底 + Awaken Phase2 正式执行串联",
           "title": "Intent 感知两阶段唤醒：IntentAnalyze Phase1 七字段意图分析 + 6 级 JSON 降级兜底 + Awaken Phase2",
-          "bytes": 27874
+          "bytes": 28014
         },
         {
           "tier": "C-知识",
@@ -1198,7 +1198,7 @@
           "path": "02-Agent运行时/C-知识/运行时领域.md",
           "name": "运行时领域",
           "title": "运行时领域",
-          "bytes": 58012
+          "bytes": 59272
         }
       ]
     },
@@ -1308,7 +1308,7 @@
           "path": "03-记忆系统/C-知识/核心记忆 (Core Memory).md",
           "name": "核心记忆 (Core Memory)",
           "title": "核心记忆 (Core Memory)",
-          "bytes": 17586
+          "bytes": 17718
         },
         {
           "tier": "C-知识",
@@ -1919,7 +1919,7 @@
           "path": "05-任务与项目/A-设计/unified_scheduling_design.md",
           "name": "unified_scheduling_design",
           "title": "统一定时调度器与日程设计",
-          "bytes": 38114,
+          "bytes": 39747,
           "status": "草案",
           "scope": [
             "src/models/cron_trigger.rs",
@@ -2272,14 +2272,14 @@
           "path": "05-任务与项目/C-知识/定时任务管理.md",
           "name": "定时任务管理",
           "title": "定时任务管理",
-          "bytes": 21544
+          "bytes": 21554
         },
         {
           "tier": "C-知识",
           "path": "05-任务与项目/C-知识/定时任务调度.md",
           "name": "定时任务调度",
           "title": "定时任务调度（业务功能层）",
-          "bytes": 17196
+          "bytes": 17216
         },
         {
           "tier": "C-知识",
@@ -3690,7 +3690,7 @@
           "path": "08-搜索/C-知识/知识图谱 traverse：BFS levels 深度返回 + DFS 栈批量预取 edge_cache + IN 列表 400 分块防 999 溢出/知识图谱 traverse：BFS levels 深度返回 + DFS 栈批量预取 edge_cache + IN 列表 400 分块防 999 溢出.md",
           "name": "知识图谱 traverse：BFS levels 深度返回 + DFS 栈批量预取 edge_cache + IN 列表 400 分块防 999 溢出",
           "title": "知识图谱 traverse：BFS levels 深度返回 + DFS 栈批量预取 edge_cache + IN 列表 400 分块防 999 溢出",
-          "bytes": 15797
+          "bytes": 16046
         },
         {
           "tier": "C-知识",
@@ -3711,7 +3711,7 @@
           "path": "08-搜索/C-知识/知识图谱搜索.md",
           "name": "知识图谱搜索",
           "title": "知识图谱搜索",
-          "bytes": 28060
+          "bytes": 28233
         },
         {
           "tier": "C-知识",
@@ -4131,7 +4131,7 @@
           "path": "10-异步基建(AOP)/C-知识/定时触发生产者.md",
           "name": "定时触发生产者",
           "title": "定时触发生产者",
-          "bytes": 21131
+          "bytes": 21141
         },
         {
           "tier": "C-知识",
@@ -4735,8 +4735,8 @@
           "tier": "C-知识",
           "path": "11-前端应用/C-知识/recommend_seed_nodes 种子节点推荐：三因子打分 0.45 连通度 0.35 内容丰富度 0.2 分享权重 + KnowledgeGraph 组件两端复用/recommend_seed_nodes 种子节点推荐：三因子打分 0.45 连通度 0.35 内容丰富度 0.2 分享权重 + KnowledgeGraph 组件两端复用.md",
           "name": "recommend_seed_nodes 种子节点推荐：三因子打分 0.45 连通度 0.35 内容丰富度 0.2 分享权重 + KnowledgeGraph 组件两端复用",
-          "title": "recommend_seed_nodes 种子节点推荐：度数排序（入边+出边）Top N + published 度数持平决胜 + KnowledgeGraph 组件两端复用 + Agent 神经工具免绑定",
-          "bytes": 17143
+          "title": "recommend_seed_nodes 种子节点推荐：主题融合检索优先 + 度数补齐（含零度数节点）+ Agent 归属加权 + 一跳邻域 hint + KnowledgeGraph 组件两端复用",
+          "bytes": 16943
         },
         {
           "tier": "C-知识",
@@ -4799,7 +4799,7 @@
           "path": "11-前端应用/C-知识/定时任务调度.md",
           "name": "定时任务调度",
           "title": "定时任务调度（前端 UI 层）",
-          "bytes": 19066
+          "bytes": 19076
         },
         {
           "tier": "C-知识",
@@ -4932,7 +4932,7 @@
           "path": "11-前端应用/C-知识/记忆搜索功能.md",
           "name": "记忆搜索功能",
           "title": "记忆搜索功能",
-          "bytes": 17718
+          "bytes": 17962
         },
         {
           "tier": "C-知识",
@@ -5369,7 +5369,7 @@
           "path": "12-基础设施与部署/C-知识/定时任务 API.md",
           "name": "定时任务 API",
           "title": "定时任务 API",
-          "bytes": 22093
+          "bytes": 22113
         },
         {
           "tier": "C-知识",
