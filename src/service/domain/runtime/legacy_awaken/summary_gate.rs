@@ -127,24 +127,6 @@ fn policy() -> PickOnePolicy {
     .with_state_keys(STATE_KEYS)
 }
 
-/// 一条小脑留痕（三态 + 降级共用一个构造器，避免字段漏填）
-fn trace(
-    decision: &str,
-    confidence: Option<f32>,
-    degraded: Option<&str>,
-    applied: bool,
-    latency_ms: Option<u64>,
-) -> ThinkTraceCerebellum {
-    ThinkTraceCerebellum {
-        scene: SCENE.to_string(),
-        decision: decision.to_string(),
-        confidence,
-        degraded: degraded.map(|s| s.to_string()),
-        applied,
-        latency_ms,
-    }
-}
-
 /// **唯一翻译点**：判决 → 「本轮是否走 TurnArchive 压缩」
 ///
 /// 调用点只消费返回值，**不得自行翻译**（`nodes.rs` 里不出现
@@ -213,7 +195,8 @@ pub(crate) async fn maybe_skip(
             used = brain.cerebellum_quota.used(),
             "cerebellum call budget exhausted, fall back to original logic"
         );
-        scope.cerebellum(trace(
+        scope.cerebellum(ThinkTraceCerebellum::new(
+            SCENE,
             DECISION_FALLBACK,
             None,
             Some(DEGRADED_BUDGET),
@@ -249,7 +232,8 @@ pub(crate) async fn maybe_skip(
             latency_ms = latency_ms,
             "summary gate degraded to original logic"
         );
-        scope.cerebellum(trace(
+        scope.cerebellum(ThinkTraceCerebellum::new(
+            SCENE,
             DECISION_FALLBACK,
             None,
             Some(reason.as_str()),
@@ -271,7 +255,8 @@ pub(crate) async fn maybe_skip(
             latency_ms = latency_ms,
             "summary gate produced no usable answer"
         );
-        scope.cerebellum(trace(
+        scope.cerebellum(ThinkTraceCerebellum::new(
+            SCENE,
             DECISION_FALLBACK,
             None,
             Some(DEGRADED_NO_ANSWER),
@@ -291,7 +276,8 @@ pub(crate) async fn maybe_skip(
             latency_ms = latency_ms,
             "turn summary skipped by cerebellum, falling back to quick store"
         );
-        scope.cerebellum(trace(
+        scope.cerebellum(ThinkTraceCerebellum::new(
+            SCENE,
             DECISION_SKIP,
             Some(pick.confidence),
             None,
@@ -312,7 +298,8 @@ pub(crate) async fn maybe_skip(
         latency_ms = latency_ms,
         "summary gate lets original compaction run"
     );
-    scope.cerebellum(trace(
+    scope.cerebellum(ThinkTraceCerebellum::new(
+        SCENE,
         DECISION_SUMMARIZE,
         Some(pick.confidence),
         None,

@@ -141,6 +141,11 @@ pub struct InboxJudgeContext {
     pub scene: String,
     /// 当前思考现场要点：任务/项目/输入理解摘要 + 最近动作 + 消息序列规模
     pub situation: Vec<String>,
+    /// run 的轨迹出口：判定结果与降级兜底写穿到思考轨迹（`None` = 纯函数测试不落盘）
+    ///
+    /// 判定现场本来就包含「这次判定属于谁」，留痕出口属于同一份现场；这样
+    /// `collect` / `rank_related` 的签名不必为了观测再加一个参数。
+    pub trace_sink: Option<crate::service::domain::runtime::think_trace::TraceSink>,
 }
 
 /// 从思考现场组装判定上下文（供轮边界 poll 节点调用）
@@ -165,6 +170,8 @@ pub fn build_judge_context(
         agent_name: agent.po.name.clone(),
         scene: format!("{scene:?}"),
         situation: context::node_message_facts(messages, snippet_tokens),
+        // 写口由调用方（poll_node / think_round nodes）注入：domain 构造器不持有图级 TraceSink
+        trace_sink: None,
     }
 }
 
@@ -219,6 +226,66 @@ pub fn related_ids_from_weights(
         .collect()
 }
 
+/// 判定留痕：把这一次「谁被判相关、谁被判不相关、为什么」写穿到思考轨迹
+///
+/// 这是本场景缺失的那条事件：不写它，事后只能靠「有没有 poll 注入日志」反推
+/// 小脑结论，分不开「判不相关」与「结构过滤没捞到」。降级路径同样写，并显式
+/// 标出 `fallback=all_related`，让「小脑不可用所以全放行」在轨迹里自解释。
+// 一次判定把「现场 + 平表六字段 + 场景详情」写穿；调用点固定在本文件的出口分支，
+// 收成结构体只会给每个出口增加样板，故沿用项目对纯入口函数的既有口径。
+#[allow(clippy::too_many_arguments)]
+fn trace_verdict(
+    judge: &InboxJudgeContext,
+    anchor_id: &str,
+    candidates: &BTreeSet<String>,
+    related: &BTreeSet<String>,
+    reason: &str,
+    // 平表统一降级原因（DegradedReason::as_str() 口径）
+    degraded: Option<&str>,
+    // 兜底语义标记（all_related = 判不了就全放行）
+    fallback: Option<&str>,
+    extra: serde_json::Map<String, serde_json::Value>,
+) {
+    let Some(sink) = &judge.trace_sink else {
+        return;
+    };
+    let mut payload = serde_json::Map::new();
+    payload.insert("anchor_id".into(), anchor_id.into());
+    payload.insert("candidates".into(), serde_json::json!(candidates));
+    payload.insert("related".into(), serde_json::json!(related));
+    let unrelated: BTreeSet<String> = candidates.difference(related).cloned().collect();
+    payload.insert("unrelated".into(), serde_json::json!(unrelated));
+    payload.insert("reason".into(), reason.into());
+    if let Some(fallback) = fallback {
+        payload.insert("fallback".into(), fallback.into());
+    }
+    for (key, value) in extra {
+        payload.insert(key, value);
+    }
+    let latency_ms = payload.get("latency_ms").and_then(|v| v.as_u64());
+    // 平表结论：降级全放行一眼可见；正常判定直接列出被合并的消息 ID。
+    let decision = if fallback.is_some() {
+        "all_related".to_string()
+    } else if related.is_empty() {
+        "none_related".to_string()
+    } else {
+        related.iter().cloned().collect::<Vec<_>>().join(",")
+    };
+    // 平表 `degraded` 只放统一口径的原因串（前端词表按它翻译、统计按它聚合）；
+    // 细分原因（no_brain / quota_exhausted / degraded:*）留在 detail.reason。
+    sink.cerebellum(
+        crate::service::domain::runtime::think_trace::ThinkTraceCerebellum::new(
+            DECISION_SCENE,
+            decision,
+            None,
+            degraded,
+            !related.is_empty(),
+            latency_ms,
+        )
+        .with_detail(serde_json::Value::Object(payload)),
+    );
+}
+
 /// 判定一批同上下文候选，返回其中「与锚点同一件事」的消息 ID
 ///
 /// 先查缓存，只有未命中的才进一次 Pick 多选；单条候选时退化为判断题
@@ -234,6 +301,7 @@ pub async fn rank_related(
 ) -> BTreeSet<String> {
     let mut related = BTreeSet::new();
     let fingerprint = situation_fingerprint(judge);
+    let all_ids: BTreeSet<String> = candidates.iter().map(|m| m.po.id.clone()).collect();
     // 待判定候选：(id, 正文片段)
     let mut to_judge: Vec<(String, String)> = Vec::new();
 
@@ -252,15 +320,53 @@ pub async fn rank_related(
     }
 
     if to_judge.is_empty() {
+        // 缓存命中也是一次判定结果，照样留痕：否则轨迹里只看到「没调小脑」，
+        // 看不出这批候选此前已被判成相关 / 不相关。
+        trace_verdict(
+            judge,
+            &anchor.id,
+            &all_ids,
+            &related,
+            "cache_hit",
+            None,
+            None,
+            serde_json::Map::new(),
+        );
         return related;
     }
 
     let judged_ids: BTreeSet<String> = to_judge.iter().map(|(id, _)| id.clone()).collect();
     // Brain 未装配（外部 Agent / 尚未唤醒）或没有小脑 ⇒ 零调用降级
-    if brain.and_then(|brain| brain.cerebellum.as_ref()).is_none()
-        || !brain.is_some_and(|brain| brain.cerebellum_quota.try_acquire())
-    {
-        return cache_as_related(&anchor.id, &judged_ids, fingerprint);
+    let no_cerebellum = brain.and_then(|brain| brain.cerebellum.as_ref()).is_none();
+    // 短路顺序与原判据一致：没小脑时不去动配额。
+    let quota_exhausted =
+        !no_cerebellum && !brain.is_some_and(|brain| brain.cerebellum_quota.try_acquire());
+    if no_cerebellum || quota_exhausted {
+        let reason = if brain.is_none() {
+            "no_brain"
+        } else if no_cerebellum {
+            "no_cerebellum"
+        } else {
+            "quota_exhausted"
+        };
+        let admitted = cache_as_related(&anchor.id, &judged_ids, fingerprint);
+        // 平表原因复用统一词表值：前端能翻成中文，且与 chain_reply 等门一致。
+        let degraded = if brain.is_none() || no_cerebellum {
+            common::api::cerebellum::DegradedReason::NoProvider.as_str()
+        } else {
+            common::api::cerebellum::DegradedReason::BudgetExhausted.as_str()
+        };
+        trace_verdict(
+            judge,
+            &anchor.id,
+            &all_ids,
+            &admitted,
+            reason,
+            Some(degraded),
+            Some("all_related"),
+            serde_json::Map::new(),
+        );
+        return admitted;
     }
     let brain = brain.expect("上面已确认 Brain 存在");
 
@@ -292,12 +398,45 @@ pub async fn rank_related(
     // 与其他小脑场景同一入口：provider / 超时 / 协议 / 降级全在 DAL。
     // DAL 由调用方注入，便于测试替换成 mock 覆盖各降级路径。
     let outcome = dal.decide(ctx.clone(), brain, vec![request]).await;
-    if outcome.degraded.is_some() {
-        return cache_as_related(&anchor.id, &judged_ids, fingerprint);
+    if let Some(degraded) = &outcome.degraded {
+        let admitted = cache_as_related(&anchor.id, &judged_ids, fingerprint);
+        let mut extra = serde_json::Map::new();
+        // 降级也真实付过调用（超时 / 调用失败）：漏记会让 p95 系统性低估。
+        extra.insert(
+            "latency_ms".into(),
+            serde_json::json!(outcome.traced_latency_ms()),
+        );
+        trace_verdict(
+            judge,
+            &anchor.id,
+            &all_ids,
+            &admitted,
+            &format!("degraded:{}", degraded.as_str()),
+            Some(degraded.as_str()),
+            Some("all_related"),
+            extra,
+        );
+        return admitted;
     }
     let Some(DecisionValue::Pick { weights, .. }) = outcome.answers.get(QUESTION_ID) else {
         // 有应答但没结论：同样视为本次已判定并放行
-        return cache_as_related(&anchor.id, &judged_ids, fingerprint);
+        let admitted = cache_as_related(&anchor.id, &judged_ids, fingerprint);
+        let mut extra = serde_json::Map::new();
+        extra.insert(
+            "latency_ms".into(),
+            serde_json::json!(outcome.traced_latency_ms()),
+        );
+        trace_verdict(
+            judge,
+            &anchor.id,
+            &all_ids,
+            &admitted,
+            "no_answer",
+            Some("no_answer"),
+            Some("all_related"),
+            extra,
+        );
+        return admitted;
     };
 
     let hit = related_ids_from_weights(weights, &judged_ids);
@@ -306,6 +445,15 @@ pub async fn rank_related(
         verdict_cache().insert(cache_key(&anchor.id, id, fingerprint), hit.contains(id));
     }
     related.extend(hit);
+    let mut extra = serde_json::Map::new();
+    extra.insert("weights".into(), serde_json::json!(weights));
+    extra.insert(
+        "latency_ms".into(),
+        serde_json::json!(outcome.traced_latency_ms()),
+    );
+    trace_verdict(
+        judge, &anchor.id, &all_ids, &related, "pick", None, None, extra,
+    );
     related
 }
 

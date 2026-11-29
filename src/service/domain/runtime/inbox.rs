@@ -26,14 +26,15 @@ pub const MAX_ABSORPTIONS_PER_WAKE: usize = 3;
 
 /// 单次 `collect` 最多拉取的批次数（硬护栏）
 ///
-/// 预算与「被挡下」只能兜住「有相关消息」的情形：若库中积压了大量**不相关**
-/// 的 `Pending` 候选，`blocked` 永远不置位、`batch_len == INBOX_SCAN_LIMIT`
-/// 也永远成立，循环就会一直刷库、每批一次小脑调用。用批次数封顶，把单次
-/// 挂点的扫描量收敛到可预期范围，剩余候选留给后续挂点或下一次唤醒。
+/// token 预算只在**批次边界**判断：一批内的相关消息全部注入（允许单批突破
+/// 预算），批末发现预算已用尽就停止拉新批。若库中积压大量**不相关**的
+/// `Pending` 候选，预算始终不增长、每批又都拉满，循环仍可能连续刷库；用
+/// 批次数封顶，把单次挂点的扫描量收敛到可预期范围，剩余候选留给后续挂点
+/// 或下一次唤醒。
 pub const MAX_COLLECT_BATCHES: usize = 8;
 // 语义判据（同上下文候选的相关性判断）与扫描上限见 `super::inbox_relevance`：
 // 不设 SQL 时间上界，判定结果双向缓存；
-// 单批吸收条数不另设硬上限，容量只由 `take_batch` 的 token 预算兜住。
+// 单批吸收条数不另设硬上限，容量由「批末 token 预算」兜住。
 
 /// 唤醒锚点消息的结构快照
 ///
@@ -346,63 +347,29 @@ pub fn is_after_cursor(cursor: &InboxCursor, message: &Message) -> bool {
         || (message.po.created_at == cursor.created_at && message.po.id > cursor.id)
 }
 
-/// 在 token 预算内截取一批消息
+/// 过滤出本批真正可注入的消息（游标之后 + 结构判据通过）
 ///
-/// `budget_tokens` 由调用方按模型上下文容量的占比算好传入（`None` ⇒ 不设预算）：
-/// 注入内容最终进的是模型输入，预算单位必须是 token，字符口径会在中英混排下
-/// 差出 4 倍，且无法与容量直接比较。不再另设条数硬上限 —— 小脑判定相关的消息
-/// 应全部吸收，容量只由 token 预算兜住。
-#[cfg(test)]
-pub fn take_batch(
+/// ⚠️ 这里**不检查 token 预算**：预算按轮判断，在 [`collect`] 的批次边界做。
+/// 批次内逐条截断会让「已判定为相关」的消息白判一场——判定缓存已经写了，
+/// 消息却仍是 Pending，下一次唤醒还要重判。整批放行 + 批末停拉才是正确口径。
+fn take_batch(
     anchor: &InboxAnchor,
     cursor: &InboxCursor,
     rows: Vec<Message>,
-    budget_tokens: Option<usize>,
 ) -> Vec<InjectedMessage> {
-    take_batch_with_usage(anchor, cursor, rows, budget_tokens, 0).0
-}
-
-/// 带预算用量的批处理：`already_used` 是本唤醒前几批/前几个挂点已消耗的 token。
-///
-/// 返回 `(本批可注入消息, 累计已用 token, 是否被预算挡下)`：第三项让调用方
-/// 在「剩余预算连最短一条都放不下」时立即结束分批，避免 `used_tokens` 停在
-/// 非整除的余量上却继续拉库、空耗小脑判定。
-fn take_batch_with_usage(
-    anchor: &InboxAnchor,
-    cursor: &InboxCursor,
-    rows: Vec<Message>,
-    budget_tokens: Option<usize>,
-    already_used: usize,
-) -> (Vec<InjectedMessage>, usize, bool) {
-    let mut batch = Vec::new();
-    let mut used_tokens = already_used;
-    let mut blocked_by_budget = false;
-    for message in rows {
-        if !is_after_cursor(cursor, &message) || !accepts(anchor, &message) {
-            continue;
-        }
-        let content_tokens = estimate_tokens(&message.po.content);
-        let over_budget = match budget_tokens {
-            Some(budget) => used_tokens + content_tokens > budget,
-            None => false,
-        };
-        if over_budget {
-            // 跳过超预算的单条，不能 break：否则一条超长消息会卡住整批，
-            // 后面的短消息也能在同一批里被吸收。是否结束分批由第三项回报给
-            // collect 决定（超长条本身保持 Pending，留给下一轮独立唤醒）。
-            blocked_by_budget = true;
-            continue;
-        }
-        used_tokens += content_tokens;
-        let attachment_ids = message.attachment_ref_ids();
-        batch.push(InjectedMessage {
-            id: message.po.id,
-            created_at: message.po.created_at,
-            attachment_ids,
-            content: message.po.content,
-        });
-    }
-    (batch, used_tokens, blocked_by_budget)
+    rows.into_iter()
+        .filter(|message| is_after_cursor(cursor, message) && accepts(anchor, message))
+        .map(|message| {
+            // 先借后移：attachment_ref_ids() 要整个 message，id/content 随后 move。
+            let attachment_ids = message.attachment_ref_ids();
+            InjectedMessage {
+                id: message.po.id,
+                created_at: message.po.created_at,
+                attachment_ids,
+                content: message.po.content,
+            }
+        })
+        .collect()
 }
 
 /// 一次拉取的结果：可注入的消息 + 本批已判定的候选 ID + 本次实际 token 用量
@@ -424,9 +391,10 @@ pub struct CollectOutcome {
 /// 排除本唤醒内已判定的候选，保证扫描窗口向后推进而不是每批重扫头部。
 ///
 /// **分批机制**：每批取 [`INBOX_SCAN_LIMIT`](super::inbox_relevance::INBOX_SCAN_LIMIT)
-/// 条 → 小脑多选判断（判定结果缓存复用）→ 相关的按 token 预算尾插。一批处理完
-/// 继续取下一批，直到：① 取不满一批（DB 已无更多 Pending 候选）；② token 预算
-/// 耗尽；③ 达到 [`MAX_COLLECT_BATCHES`] 硬上限。这样即使有 20+ 条待处理消息，
+/// 条 → 小脑多选判断（判定结果缓存复用）→ 判定相关的**整批全部尾插**（单批允许
+/// 突破预算，避免已判定的消息白判）。一批处理完在**批次边界**检查 token 预算，
+/// 用尽/超出即停止拉新批；另两个退出条件是取不满一批与 [`MAX_COLLECT_BATCHES`]
+/// 硬上限。这样即使有 20+ 条待处理消息，
 /// 也能在一次唤醒内全部判完，而不会只吃前 10 条、把后面的留到下一次唤醒；同时
 /// 积压大量不相关候选时也只会扫描有限批次，不会无限刷库。预算跨批累加（同一份
 /// 「思考空间占比」），不在每批重置。
@@ -476,6 +444,11 @@ pub async fn collect(
 
     loop {
         if batches >= MAX_COLLECT_BATCHES {
+            break;
+        }
+        // 阈值按轮判断：上一批已用尽 / 超出预算 ⇒ 不再拉新批、不再空耗小脑。
+        // 批次内不做单条判断，否则判为相关却放不下的消息等于白判。
+        if budget_tokens.is_some_and(|budget| used_tokens >= budget) {
             break;
         }
         let query = MessageQuery {
@@ -544,19 +517,17 @@ pub async fn collect(
             .filter(|row| related_ids.contains(&row.po.id))
             .collect();
 
-        let (batch, used, blocked) =
-            take_batch_with_usage(anchor, cursor, related, budget_tokens, used_tokens);
-        used_tokens = used;
+        let batch = take_batch(anchor, cursor, related);
+        // 本批实际用量（含突破部分）计入总账；外部据此扣减，剩余归零后
+        // 后续挂点自然早退。批末不在这里判断：下一轮循环开头统一按轮检查。
+        used_tokens += batch
+            .iter()
+            .map(|item| estimate_tokens(&item.content))
+            .sum::<usize>();
         injected.extend(batch);
 
-        // 收尾判据：① DB 已取不满一批 ⇒ 没有更多候选；② 本批有候选被预算挡下 ⇒
-        // 继续拉也只会重复挡下、白耗小脑调用。用 `blocked` 而非 `used >= budget`：
-        // 后者在 token 数不整除预算时永远不成立（被挡的条目不计入 used），
-        // 导致循环刷完整库；前者只认「确有条目放不下」，整除/非整除都正确。
+        // DB 已取不满一批 ⇒ 没有更多候选，不必再拉。
         if batch_len < super::inbox_relevance::INBOX_SCAN_LIMIT {
-            break;
-        }
-        if blocked {
             break;
         }
     }

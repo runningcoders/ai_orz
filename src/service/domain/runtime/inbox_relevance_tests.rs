@@ -282,6 +282,7 @@ fn build_context_carries_identity_scene_and_situation() {
             "【任务上下文】摘要：修复登录页打不开".to_string(),
             "最近动作（时间正序）：读取了登录页代码".to_string(),
         ],
+        trace_sink: None,
     };
     let rendered = build_context(&a, &judge);
 
@@ -441,5 +442,175 @@ async fn rank_related_quota_exhausted_admits_and_caches() {
     assert_eq!(hit, BTreeSet::from([mid]));
     assert_eq!(dal.calls(), 0, "配额耗尽时零调用");
     assert_eq!(verdict_cache().get(&key), Some(true));
+    verdict_cache().invalidate(&key);
+}
+
+/// 判定留痕：正常 Pick 把「相关 / 不相关 / 权重」写成一条小脑判定留痕
+#[tokio::test]
+async fn rank_related_traces_pick_verdict() {
+    crate::pkg::storage::test_support::init_for_test().await;
+    let ctx = RequestContext::builder().build();
+    let mut a = anchor("我准备测试一下消息合并");
+    a.id = "anchor-trace-pick".to_string();
+    let related_id = "m-trace-related".to_string();
+    let unrelated_id = "m-trace-unrelated".to_string();
+    let candidates = vec![
+        candidate(&related_id, "你再介绍一下我"),
+        candidate(&unrelated_id, "另外帮我查一下天气"),
+    ];
+    let sink = crate::service::domain::runtime::think_trace::TraceSink::memory(
+        "agent-1",
+        "run-trace-pick",
+        "awaken",
+    );
+    let judge = InboxJudgeContext {
+        trace_sink: Some(sink.clone()),
+        ..Default::default()
+    };
+    for id in [&related_id, &unrelated_id] {
+        verdict_cache().invalidate(&cache_key(&a.id, id, situation_fingerprint(&judge)));
+    }
+
+    let dal = ScriptedBrainDal::new(Some(pick(BTreeMap::from([
+        (related_id.clone(), 0.8),
+        (unrelated_id.clone(), 0.05),
+        (NONE_OPTION_ID.to_string(), 0.15),
+    ]))));
+    let hit = rank_related(
+        &ctx,
+        &a,
+        &candidates,
+        &judge,
+        Some(&brain_with_cerebellum()),
+        &dal,
+    )
+    .await;
+    assert_eq!(hit, BTreeSet::from([related_id.clone()]));
+
+    let lines = sink.recorded();
+    assert_eq!(lines.len(), 1, "一次判定写一条小脑留痕");
+    let line = &lines[0];
+    assert_eq!(line["kind"], "fact");
+    assert_eq!(line["fact"], "cerebellum", "与其他小脑判定共用同一品类");
+    assert_eq!(line["run_id"], "run-trace-pick");
+    let item = &line["cerebellum"][0];
+    assert_eq!(item["scene"], "inbox_relevance");
+    assert_eq!(item["decision"], related_id, "平表结论直接列出被合并的消息");
+    assert!(item["degraded"].is_null());
+    assert_eq!(item["applied"], true);
+    assert_eq!(item["detail"]["reason"], "pick");
+    assert_eq!(item["detail"]["related"][0], related_id);
+    assert_eq!(item["detail"]["unrelated"][0], unrelated_id);
+    assert!(
+        item["detail"].get("weights").is_some(),
+        "权重收在 detail，不污染平表维度"
+    );
+    assert!(item.get("latency_ms").is_some(), "正常判定带出耗时");
+}
+
+/// 判定留痕：小脑不可用时写清「全部按相关处理」的兜底语义
+#[tokio::test]
+async fn rank_related_traces_unavailable_fallback() {
+    crate::pkg::storage::test_support::init_for_test().await;
+    let ctx = RequestContext::builder().build();
+    let mut a = anchor("我准备测试一下消息合并");
+    a.id = "anchor-trace-fallback".to_string();
+    let mid = "m-trace-fallback".to_string();
+    let candidates = vec![candidate(&mid, "你再介绍一下我")];
+    let sink = crate::service::domain::runtime::think_trace::TraceSink::memory(
+        "agent-1",
+        "run-trace-fallback",
+        "awaken",
+    );
+    let judge = InboxJudgeContext {
+        trace_sink: Some(sink.clone()),
+        ..Default::default()
+    };
+    let key = cache_key(&a.id, &mid, situation_fingerprint(&judge));
+    verdict_cache().invalidate(&key);
+
+    let dal = ScriptedBrainDal::new(None);
+    let hit = rank_related(&ctx, &a, &candidates, &judge, None, &dal).await;
+    assert_eq!(hit, BTreeSet::from([mid.clone()]));
+
+    let lines = sink.recorded();
+    assert_eq!(lines.len(), 1);
+    let line = &lines[0];
+    assert_eq!(line["fact"], "cerebellum");
+    let item = &line["cerebellum"][0];
+    assert_eq!(item["scene"], "inbox_relevance");
+    assert_eq!(item["decision"], "all_related", "小脑不可用须说明全放行");
+    assert_eq!(
+        item["degraded"], "no_provider",
+        "平表复用统一降级原因，前端能翻成中文"
+    );
+    assert_eq!(item["applied"], true, "全放行确实改变了下游");
+    assert_eq!(item["detail"]["reason"], "no_brain");
+    assert_eq!(item["detail"]["fallback"], "all_related");
+    assert_eq!(item["detail"]["related"][0], mid);
+    assert_eq!(
+        item["detail"]["unrelated"].as_array().map(Vec::len),
+        Some(0)
+    );
+    verdict_cache().invalidate(&key);
+}
+
+/// 判定留痕：调用降级仍要记真实耗时，平表原因复用统一词表值
+#[tokio::test]
+async fn rank_related_traces_degraded_verdict() {
+    crate::pkg::storage::test_support::init_for_test().await;
+    let ctx = RequestContext::builder().build();
+    let mut a = anchor("我准备测试一下消息合并");
+    a.id = "anchor-trace-degraded".to_string();
+    let mid = "m-trace-degraded".to_string();
+    let candidates = vec![candidate(&mid, "你再介绍一下我")];
+    let sink = crate::service::domain::runtime::think_trace::TraceSink::memory(
+        "agent-1",
+        "run-trace-degraded",
+        "awaken",
+    );
+    let judge = InboxJudgeContext {
+        trace_sink: Some(sink.clone()),
+        ..Default::default()
+    };
+    let key = cache_key(&a.id, &mid, situation_fingerprint(&judge));
+    verdict_cache().invalidate(&key);
+
+    let outcome = DecisionOutcome {
+        answers: DecisionAnswers::new(),
+        degraded: Some(DegradedReason::Timeout),
+        latency_ms: 25,
+        usage: CerebellumUsage::default(),
+    };
+    let dal = ScriptedBrainDal::new(Some(outcome));
+    let hit = rank_related(
+        &ctx,
+        &a,
+        &candidates,
+        &judge,
+        Some(&brain_with_cerebellum()),
+        &dal,
+    )
+    .await;
+    assert_eq!(hit, BTreeSet::from([mid.clone()]));
+
+    let lines = sink.recorded();
+    assert_eq!(lines.len(), 1);
+    let item = &lines[0]["cerebellum"][0];
+    assert_eq!(item["scene"], "inbox_relevance");
+    assert_eq!(item["decision"], "all_related");
+    assert_eq!(
+        item["degraded"], "timeout",
+        "平表放统一原因串，前端词表能翻成「超时」"
+    );
+    assert_eq!(
+        item["latency_ms"], 25,
+        "降级同样真实付过调用，漏记会让 p95 系统性低估"
+    );
+    assert_eq!(
+        item["detail"]["reason"], "degraded:timeout",
+        "细分原因留在 detail"
+    );
+    assert_eq!(item["detail"]["fallback"], "all_related");
     verdict_cache().invalidate(&key);
 }

@@ -154,11 +154,12 @@ async fn run_poll_round(deps: &Arc<RoundDeps>) -> Result<NodeOutcome> {
         let round_state = lock(&deps.state)?;
         // 现场上下文在锁内组装：身份 + 场景 + 任务/项目/输入理解摘要 + 最近动作，
         // 让小脑能判断候选与「正在处理的那件事」的间接关联。
-        let judge_ctx = crate::service::domain::runtime::inbox_relevance::build_judge_context(
+        let mut judge_ctx = crate::service::domain::runtime::inbox_relevance::build_judge_context(
             &deps.agent,
             deps.scene,
             &round_state.messages,
         );
+        judge_ctx.trace_sink = Some(deps.trace_sink.clone());
         (judge_ctx, round_state.rounds_started)
     };
 

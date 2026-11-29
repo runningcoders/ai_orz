@@ -250,7 +250,7 @@ pub fn think_trace_has_memory_entry(scene: &str) -> bool {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ThinkTraceCerebellumDto {
     /// 场景（entry_gate / entry_pool / thinking_strength.* / memory_relevance /
-    /// skill_relevance / chain_reply / bootstrap）
+    /// skill_relevance / inbox_relevance / chain_reply / bootstrap）
     pub scene: String,
     /// 决策结论（选中的选项 / 分数 / fallback / not_assembled）
     pub decision: String,
@@ -262,6 +262,8 @@ pub struct ThinkTraceCerebellumDto {
     pub applied: bool,
     /// 本次判定的真实调用耗时（毫秒）；未发生调用时为 None
     pub latency_ms: Option<u64>,
+    /// 场景专属详情（与后端落盘字段一一对应；平表只读前六字段）
+    pub detail: Option<serde_json::Value>,
 }
 
 /// 单轮思考明细

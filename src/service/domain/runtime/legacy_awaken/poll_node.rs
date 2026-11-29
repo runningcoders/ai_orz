@@ -92,6 +92,9 @@ pub(crate) trait PollNodeInput: NodeBase {
     /// Phase 1 初始消息快照（用于抽取小脑判定现场）
     fn intent_seed_messages(&self) -> Option<Vec<ChatMessage>>;
 
+    /// run 的轨迹出口：判定结果写穿到思考轨迹
+    fn trace_sink(&self) -> crate::service::domain::runtime::think_trace::TraceSink;
+
     /// 收集本挂点可注入的新输入
     async fn collect(&self, judge_ctx: &InboxJudgeContext) -> Result<CollectOutcome>;
 
@@ -132,6 +135,10 @@ impl PollNodeInput for AwakenDeps {
 
     fn intent_seed_messages(&self) -> Option<Vec<ChatMessage>> {
         self.runtime.intent_seed_messages()
+    }
+
+    fn trace_sink(&self) -> crate::service::domain::runtime::think_trace::TraceSink {
+        AwakenDeps::trace_sink(self)
     }
 
     async fn collect(&self, judge_ctx: &InboxJudgeContext) -> Result<CollectOutcome> {
@@ -249,11 +256,14 @@ async fn run_poll(
     let judge_ctx = {
         let seed = input.intent_seed_messages();
         let messages: &[ChatMessage] = seed.as_deref().unwrap_or(&[]);
-        crate::service::domain::runtime::inbox_relevance::build_judge_context(
+        let mut ctx = crate::service::domain::runtime::inbox_relevance::build_judge_context(
             input.agent(),
             common::enums::ThinkingScene::Awaken,
             messages,
-        )
+        );
+        // 判定留痕归属本 run：写穿的行与前一次思考同轨迹、同场景。
+        ctx.trace_sink = Some(input.trace_sink());
+        ctx
     };
 
     // 共享参数（锚点 / 游标 / 已判定 / 剩余预算）由运行总线自己取出；

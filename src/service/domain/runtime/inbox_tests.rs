@@ -315,14 +315,14 @@ fn cursor_uses_id_tie_break_and_limits() {
             )
         })
         .collect();
-    let batch = take_batch(&a, &cursor, rows, None);
-    // 不设条数硬上限：7 条合法候选全收（容量只由 token 预算兜住）
+    let batch = take_batch(&a, &cursor, rows);
+    // 不设条数硬上限：7 条合法候选全收（容量只由批末 token 预算兜住）
     assert_eq!(batch.len(), 7);
     assert_eq!(batch.last().unwrap().id, "m6");
 }
 
 #[test]
-fn token_budget_skips_oversized_without_blocking_later() {
+fn take_batch_keeps_every_accepted_message_without_item_budget_check() {
     let a = anchor(MessageRole::User, None, None, None, MessageType::Text);
     let cursor = default_cursor();
     let rows = vec![
@@ -338,7 +338,7 @@ fn token_budget_skips_oversized_without_blocking_later() {
             None,
             &"x".repeat(1500),
         ),
-        // 单条已超总预算：应跳过，而不是让整批停在它这里
+        // 超长条不再逐条判定预算：判定相关的消息整批放行
         message(
             "m2",
             1002,
@@ -364,20 +364,20 @@ fn token_budget_skips_oversized_without_blocking_later() {
             &"z".repeat(400),
         ),
     ];
-    // 预算 500 token：m1 375 + m2 625 装不下 ⇒ 跳过 m2；m1 375 + m3 100 刚好装得下
-    let batch = take_batch(&a, &cursor, rows, Some(500));
+    // 批次内不按条截断：三条全收，是否超阈值由 collect 在批末判断。
+    let batch = take_batch(&a, &cursor, rows);
     let ids: Vec<&str> = batch.iter().map(|item| item.id.as_str()).collect();
     assert_eq!(
         ids,
-        vec!["m1", "m3"],
-        "超预算单条被跳过，后续短消息仍应吸收"
+        vec!["m1", "m2", "m3"],
+        "批次内逐条跳过会让已判定的消息白判，必须整批放行"
     );
     assert_eq!(
         batch
             .iter()
             .map(|i| estimate_tokens(&i.content))
             .sum::<usize>(),
-        475
+        1100
     );
 }
 
@@ -398,8 +398,8 @@ fn unknown_token_budget_keeps_every_message() {
         None,
         &"x".repeat(100_000),
     )];
-    let batch = take_batch(&a, &cursor, rows, None);
-    assert_eq!(batch.len(), 1, "无预算时不得因体量跳过");
+    let batch = take_batch(&a, &cursor, rows);
+    assert_eq!(batch.len(), 1, "不得因体量跳过");
 }
 
 /// 续跑标记只被 PrepareNode 消费一次，避免压缩回环误走追加路径
@@ -540,5 +540,11 @@ fn budget_ledger_spends_actual_usage_and_keeps_unlimited() {
         state.remaining_inbox_tokens(),
         Some(0),
         "下限截到 0，不溢出"
+    );
+    state.spend_inbox_tokens(1);
+    assert_eq!(
+        state.remaining_inbox_tokens(),
+        Some(0),
+        "归零后继续扣减不得再往下走"
     );
 }

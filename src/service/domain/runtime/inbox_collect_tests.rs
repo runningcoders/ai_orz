@@ -70,6 +70,7 @@ fn judge_ctx(agent_id: &str) -> InboxJudgeContext {
         agent_name: "test-agent".to_string(),
         scene: "Awaken".to_string(),
         situation: Vec::new(),
+        trace_sink: None,
     }
 }
 
@@ -123,8 +124,8 @@ async fn collect_processes_all_batches(pool: SqlitePool) {
     assert_eq!(outcome.injected.last().unwrap().id, format!("{tag}-m24"));
 }
 
-/// token 预算跨批累加：第一批用满部分、第二批只再放 2 条即触顶停止，
-/// 不会有「每批各自一份预算」导致的超额吸收
+/// token 预算按批判断：一批内判定相关的消息全收（允许突破），
+/// 批末发现预算用尽即停止拉新批，不会再把后续候选白判一遍
 #[sqlx::test]
 async fn collect_budget_accumulates_across_batches(pool: SqlitePool) {
     let ctx = init(pool);
@@ -150,7 +151,8 @@ async fn collect_budget_accumulates_across_batches(pool: SqlitePool) {
         .await;
     }
 
-    // 预算 120 token ⇒ 恰好 12 条；第 1 批 10 条 + 第 2 批 2 条后触顶
+    // 预算 120 token：第 1 批 10 条（100）未触顶继续；第 2 批整批 10 条
+    // （累计 200）突破预算后停拉，不再取第三批
     let outcome = collect(
         &ctx,
         &a,
@@ -164,7 +166,15 @@ async fn collect_budget_accumulates_across_batches(pool: SqlitePool) {
     .await
     .expect("collect");
 
-    assert_eq!(outcome.injected.len(), 12, "预算跨批累加，恰好放 12 条");
+    assert_eq!(
+        outcome.injected.len(),
+        20,
+        "两批判定相关的消息全部注入，批次内不按条截断"
+    );
+    assert_eq!(
+        outcome.used_tokens, 200,
+        "实际用量含突破部分，供外部扣减到 0"
+    );
     assert_eq!(
         outcome.judged.len(),
         20,
@@ -321,11 +331,10 @@ async fn collect_carries_attachment_refs_from_mixed_messages(pool: SqlitePool) {
     );
 }
 
-/// 非整除预算：预算 120、每条 11 token（44 字符）时，used 停在 110
-/// 永远达不到 budget。旧退出条件 `used >= budget` 会失效、刷完整库；
-/// 新判据用 `blocked` 标志，第二批遇到放不下的候选即停。
+/// 非整除预算 + 批次边界：预算 120、每条 11 token，第一批 110 未触顶，
+/// 第二批整批注入后累计 220 触顶 ⇒ 停拉，不会刷完 25 条。
 #[sqlx::test]
-async fn collect_stops_when_next_item_exceeds_remaining_budget(pool: SqlitePool) {
+async fn collect_stops_at_batch_boundary_when_budget_exceeded(pool: SqlitePool) {
     let ctx = init(pool);
     let tag = uuid::Uuid::now_v7().to_string();
     let a = anchor(&format!("anchor-{tag}"));
@@ -362,27 +371,26 @@ async fn collect_stops_when_next_item_exceeds_remaining_budget(pool: SqlitePool)
     .await
     .expect("collect");
 
-    // 预算 120 只放得下 10 条（10×11=110，第 11 条 121>120 被挡）。
+    // 第一批 10 条（110）未触顶；第二批整批 10 条注入后累计 220 触顶 ⇒ 停。
     assert_eq!(
         outcome.injected.len(),
-        10,
-        "非整除预算按实际放得下的条数截断"
+        20,
+        "批次内不逐条截断，两批相关的消息全部注入"
     );
     assert_eq!(
-        outcome.used_tokens, 110,
-        "返回本次实际用量（10×11），供外部做 剩余 -= 用量"
+        outcome.used_tokens, 220,
+        "返回本次实际用量（含突破部分），供外部扣减到 0"
     );
-    // 第二批仍有候选被挡 ⇒ 立即停，不刷完 25 条。
-    assert!(
-        outcome.judged.len() < 25,
-        "预算触顶后不得继续拉库判完所有候选（实际 {}）",
-        outcome.judged.len()
+    assert_eq!(
+        outcome.judged.len(),
+        20,
+        "预算触顶后不得继续拉库判完所有候选"
     );
 }
 
 /// 剩余预算语义：模拟 poll_front 已用掉 110，外部把剩余 10 传进来；
-/// collect 只认传入的剩余值，放不下任何一条，`used_tokens` 返回本次实际的 0
-/// （而非累计 110）。外部据此扣减后剩余仍为 10，不会重领一份 5%。
+/// collect 只认传入的剩余值，本批判定相关的消息仍整批注入（阈值突破），
+/// `used_tokens` 返回本次实际用量（55，而非累计 165），外部扣减后剩余归零。
 #[sqlx::test]
 async fn collect_honours_reduced_remaining_budget_from_earlier_poll(pool: SqlitePool) {
     let ctx = init(pool);
@@ -421,12 +429,13 @@ async fn collect_honours_reduced_remaining_budget_from_earlier_poll(pool: Sqlite
     .await
     .expect("collect");
 
-    assert!(
-        outcome.injected.is_empty(),
-        "剩余 10 放不下 11 token 的一条"
+    assert_eq!(
+        outcome.injected.len(),
+        5,
+        "单批允许突破剩余预算，已判定的消息不能白判"
     );
     assert_eq!(
-        outcome.used_tokens, 0,
-        "返回本次实际用量（0），不是累计用量（110）"
+        outcome.used_tokens, 55,
+        "返回本次实际用量（5×11），不是累计用量（165）"
     );
 }

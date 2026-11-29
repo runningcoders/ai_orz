@@ -111,24 +111,6 @@ fn policy() -> PickOnePolicy {
     .with_state_keys(STATE_KEYS)
 }
 
-/// 一条小脑留痕（三态 + 降级共用一个构造器，避免字段漏填）
-fn trace(
-    decision: &str,
-    confidence: Option<f32>,
-    degraded: Option<&str>,
-    applied: bool,
-    latency_ms: Option<u64>,
-) -> ThinkTraceCerebellum {
-    ThinkTraceCerebellum {
-        scene: SCENE.to_string(),
-        decision: decision.to_string(),
-        confidence,
-        degraded: degraded.map(|s| s.to_string()),
-        applied,
-        latency_ms,
-    }
-}
-
 /// 跳过路径产出的意图结论（**不是`默认值`，是「跳过后的等价现状」**）
 ///
 /// K4-b 定谳：跳过时只有用户原文可用，整句当检索词（不拆词）。整句的语义召回
@@ -158,7 +140,14 @@ pub(crate) async fn skip_if_pointless(
     //    判定面严格限 `trim()` 后为空：纯标点仍送小脑判，别让本地黑名单和
     //    小脑黑名单变成两套真相（本地只兜「形态上零信息量」那一种）。
     if text.trim().is_empty() {
-        scope.cerebellum(trace(DECISION_EMPTY_INPUT, None, None, true, None));
+        scope.cerebellum(ThinkTraceCerebellum::new(
+            SCENE,
+            DECISION_EMPTY_INPUT,
+            None,
+            None,
+            true,
+            None,
+        ));
         log_info!(
             ctx,
             "intent_gate",
@@ -189,7 +178,8 @@ pub(crate) async fn skip_if_pointless(
             used = brain.cerebellum_quota.used(),
             "cerebellum call budget exhausted, fall back to original logic"
         );
-        scope.cerebellum(trace(
+        scope.cerebellum(ThinkTraceCerebellum::new(
+            SCENE,
             DECISION_FALLBACK,
             None,
             Some(DEGRADED_BUDGET),
@@ -225,7 +215,8 @@ pub(crate) async fn skip_if_pointless(
             latency_ms = latency_ms,
             "intent gate degraded to original logic"
         );
-        scope.cerebellum(trace(
+        scope.cerebellum(ThinkTraceCerebellum::new(
+            SCENE,
             DECISION_FALLBACK,
             None,
             Some(reason.as_str()),
@@ -247,7 +238,8 @@ pub(crate) async fn skip_if_pointless(
             latency_ms = latency_ms,
             "intent gate produced no usable answer"
         );
-        scope.cerebellum(trace(
+        scope.cerebellum(ThinkTraceCerebellum::new(
+            SCENE,
             DECISION_FALLBACK,
             None,
             Some(DEGRADED_NO_ANSWER),
@@ -269,7 +261,8 @@ pub(crate) async fn skip_if_pointless(
             output_tokens = outcome.usage.output_tokens,
             "intent analysis skipped by cerebellum"
         );
-        scope.cerebellum(trace(
+        scope.cerebellum(ThinkTraceCerebellum::new(
+            SCENE,
             DECISION_SKIP,
             Some(pick.confidence),
             None,
@@ -290,7 +283,8 @@ pub(crate) async fn skip_if_pointless(
         latency_ms = latency_ms,
         "intent gate lets original path run"
     );
-    scope.cerebellum(trace(
+    scope.cerebellum(ThinkTraceCerebellum::new(
+        SCENE,
         DECISION_ANALYZE,
         Some(pick.confidence),
         None,

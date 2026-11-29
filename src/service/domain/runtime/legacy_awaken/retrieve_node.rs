@@ -542,19 +542,18 @@ async fn rerank_if_enabled(
     // 小脑留痕：精选是增强，没出结论时也要能看见「这次是靠老路径兜的」
     if let Some(scene) = rerank_scene {
         input.trace_sink().cerebellum(
-            crate::service::domain::runtime::think_trace::ThinkTraceCerebellum {
-                scene: scene.to_string(),
-                decision: if ranked.is_some() {
+            crate::service::domain::runtime::think_trace::ThinkTraceCerebellum::new(
+                scene,
+                if ranked.is_some() {
                     "select"
                 } else {
                     "fallback"
-                }
-                .to_string(),
-                confidence: None,
-                degraded: ranked.is_none().then(|| "no_usable_answer".to_string()),
-                applied: ranked.is_some(),
-                latency_ms: rerank_latency_ms,
-            },
+                },
+                None,
+                ranked.is_none().then_some("no_usable_answer"),
+                ranked.is_some(),
+                rerank_latency_ms,
+            ),
         );
     }
 
@@ -925,19 +924,18 @@ impl ThinkNode for RetrieveNode {
             // 把「没发请求 / 配额耗尽 / 调用失败 / 答案不可用」一律折叠成
             // no_usable_answer，看板上就只能看到一片「无可用答案」。
             input.trace_sink().cerebellum(
-                crate::service::domain::runtime::think_trace::ThinkTraceCerebellum {
-                    scene: super::skill_relevance::SCENE.to_string(),
-                    decision: if ranked.is_some() {
+                crate::service::domain::runtime::think_trace::ThinkTraceCerebellum::new(
+                    super::skill_relevance::SCENE,
+                    if ranked.is_some() {
                         "select"
                     } else {
                         "fallback"
-                    }
-                    .to_string(),
-                    confidence: None,
-                    degraded: reason,
-                    applied: ranked.is_some(),
+                    },
+                    None,
+                    reason.as_deref(),
+                    ranked.is_some(),
                     latency_ms,
-                },
+                ),
             );
             ranked
         } else {

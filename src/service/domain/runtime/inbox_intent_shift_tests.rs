@@ -18,6 +18,7 @@ fn judge() -> InboxJudgeContext {
             "【任务上下文】摘要：修登录页".to_string(),
             "【输入理解结果】意图：修复登录失败问题".to_string(),
         ],
+        trace_sink: None,
     }
 }
 

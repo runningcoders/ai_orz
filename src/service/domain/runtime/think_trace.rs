@@ -534,7 +534,8 @@ pub struct ThinkTraceRound {
 /// 否则「小脑到底判了什么」只能靠翻日志。
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct ThinkTraceCerebellum {
-    /// 场景（`DecisionRequest.scene`：route / thinking_strength / memory_relevance / skill_relevance）
+    /// 场景（`DecisionRequest.scene`：route / thinking_strength / memory_relevance /
+    /// skill_relevance / inbox_relevance 等）
     #[serde(default)]
     pub scene: String,
     /// 决策结论（选中的选项或分数；`fallback` = 未产出可用结论）
@@ -560,6 +561,50 @@ pub struct ThinkTraceCerebellum {
     /// 这次调用的时延，漏记会把 p95 系统性低估（只统计成功样本）。
     #[serde(default)]
     pub latency_ms: Option<u64>,
+    /// 场景专属详情（可选）：平表六字段装不下的上下文
+    ///
+    /// 例如 `inbox_relevance` 的相关 / 不相关消息 ID 与权重。刻意不放进
+    /// `decision`：那是平表的「结论」维度，塞详情会破坏按结论聚合的统计。
+    /// 前端小脑表格只读六字段，本字段随行落盘、供排障与接口查询。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<serde_json::Value>,
+}
+
+impl ThinkTraceCerebellum {
+    /// 统一构造器：小脑场景只声明场景和结论，六字段一次填齐
+    ///
+    /// 替代此前 `intent_gate` / `chain_reply` / `wake_gate` / `summary_gate`
+    /// 各写一份、签名逐字节相同的私有 `trace()`；字段填法保持原样，
+    /// `detail` 默认空，需要时再 [`Self::with_detail`]。
+    ///
+    /// ⚠️ `latency_ms` 口径：没发生调用的分支传 `None`（空输入 / 配额 / 熔断 /
+    /// 容量不足）；发生过调用的分支一律传 `Some(实测值)`，含 `applied=false`
+    /// 的放行与 `degraded` 的降级——它们同样付了时延，漏记会让 p95 系统性低估。
+    /// 调用方应统一用 `DecisionOutcome::traced_latency_ms()`。
+    pub fn new(
+        scene: impl Into<String>,
+        decision: impl Into<String>,
+        confidence: Option<f32>,
+        degraded: Option<&str>,
+        applied: bool,
+        latency_ms: Option<u64>,
+    ) -> Self {
+        Self {
+            scene: scene.into(),
+            decision: decision.into(),
+            confidence,
+            degraded: degraded.map(str::to_string),
+            applied,
+            latency_ms,
+            detail: None,
+        }
+    }
+
+    /// 挂上场景专属详情（不参与平表统计，仅随行落盘供排障）
+    pub fn with_detail(mut self, detail: serde_json::Value) -> Self {
+        self.detail = Some(detail);
+        self
+    }
 }
 
 /// 单轮内的一次工具调用
