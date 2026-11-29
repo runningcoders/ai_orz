@@ -1018,7 +1018,7 @@ frontend 几何：`properCrossings=0 / resolvedCrossovers=1 / maxBends=3 / route
 
 全量口径的必要性来源是「**求交需要全量，否则会漏判**」——但它的真正语义是**每条路径在被首次引入的那个批里必须判一次**，而不是每轮把所有历史路径重判一遍。历史路径的档位判定一旦落定且路径内容未变，结论在本 PR 内恒真。
 
-因此本轮起启用**增量判定台账**（本文件各「增量同步」节即为台账本体，共 22 节）：
+因此本轮起启用**增量判定台账**（本文件各「增量同步」节即为台账本体，共 16 节；口径＝`grep -cE '^#{2,6} .*增量同步' docs/diagrams/README.md`，原写「22 节」为早期自述值，与本文件实测标题数不符，现已按实测更正）：
 
 - **判图基数改用「本批路径」**，逐条判定；全量基数只用于**季度体检 / 图 evidence 存活检查**。
 - **保留两条不可省的全量检查**：① `MISSING_TOTAL`（图内路径是否仍存在，防 rename 延迟炸弹）——本轮实测 **0**；② 本批命中的图必须给档位理由。
@@ -1104,3 +1104,40 @@ frontend 几何：`properCrossings=0 / resolvedCrossovers=1 / maxBends=3 / route
 **产物字节数（18 张中 13 张变动，另 5 张零改动）**：aop 857,504 / architecture 866,667 / frontend 866,785 / infra 860,474 / memory 858,995 / messaging 873,813 / ontology 855,480 / schedule 866,813 / search 860,359 / stats 856,188 / task-project 884,912 / think-path 875,611 / tools 862,050。`docs/diagrams/*.json` 收据 **0**（未入仓）。
 
 **未做人眼视觉复核**：只跑自动化四道门禁 + 回读 composition 信号，未在浏览器逐张目视确认改后卡片区的排版观感（卡片变短后网格高度会变化，观感需人眼确认）。
+
+### 2026-11-29 增量同步（第 5 批：frontend / messaging 2 张重渲染，revision → `c1d9ec3d`）
+
+**本批主题**：消息读侧两条收窄（默认会话按归属用户；1v1 私聊按双向参与者）+ 气泡身份视角四档。代码笔 3 笔（`db9419da` / `b94c427b` / `c1d9ec3d`），图纸笔紧随其后。
+
+**判图基数**：本批 **21 条路径**（`git status --porcelain` 21 行，全部为 tracked 修改、零 untracked；`origin/main...HEAD` 在本批提交前为 0 条，故并集即本批 21 条）。求交用 18 张图 HTML 内嵌 `archify-source-evidence-data` 的 `nodes{}`（不是 `sources[]`）。
+
+**存活体检（不可省）**：全 18 张图 evidence 路径 **279 条**，`MISSING_TOTAL = 0`。
+
+**求交矩阵（touched>0 的全部列出，其余 15 张 touched=0）**
+
+| 图 | srcs | touched | 档位与理由 |
+|---|---|---|---|
+| **frontend** | 19 | **3** | **真需刷**：命中 `pages/message/chat.rs`、`pages/hr/agent_detail.rs`、`pages/workspace/mod.rs`——三处都是该图「页面模块」这一层的主语组件本体，本批重写了它们的气泡视角判定与取数收窄口径（新增 `BubbleTone` 四档、新增 `private_chat_participants` 并接到首屏/上拉/轮询三条链路），属「机制没被画进去」而非机械适配 |
+| **messaging** | 21 | **2** | **真需刷**：命中 `service/dao/message/mod.rs`（`MessageQuery` 新增两个过滤维度）+ `pages/message/chat.rs`；本图 `dao` 组件的副标与「消息三身份」卡都直接描述读侧查询口径，本批把「读侧只允许查自己的归属」推进到「两条正交收窄且必须下推 SQL」 |
+| task-project | 23 | 1 | **机械适配**：唯一命中 `pages/workspace/mod.rs`，在本图是 `board` 组件（工作台席位场），本批只改了该文件的取数参数与过滤函数签名，席位场与六态/DAG 语义一字未动 |
+| a2a / aop / architecture / data-model / infra / memory / ontology / org-federation / schedule / search / stats / testing / think-path / tool-context / tools | 16/14/17/1/18/13/14/16/19/15/14/12/25/7/15 | 0 | 不刷：本批零命中（`common/src/api/message.rs` 新增的 `participants` 字段属消息域契约，未触及这 15 张图登记的任何 evidence 路径） |
+
+**两张的改动**（候选稿 `work/diagrams-sync-r43/{frontend,messaging}/candidate.json`，从 `cards-concision/out/` 同图复制后改字段，未从 HTML 逆向）
+
+- `meta.repository.revision` → **`c1d9ec3df1386de8ce60fde204bf64fe1e109ef5`**（本批代码终笔，图纸笔在其后；两图同值）
+- frontend：`chat` 副标补「气泡四档配色」；卡片「聊天输入区统一」→「聊天输入区统一 + 消息身份视角」，items 4 → **7**（新增 3 条：视角恒为当前用户、四档配色只有「我」用彩色、三条取数链路同口径双向收窄且下推 SQL）；`meta.subtitle` 追加同一口径。**未新增第 8 张卡**——真需刷但不加卡片，避免撞 `composition/desktop-readability`（按「门禁红时降粒度不放宽」处置）
+- messaging：`dao` 副标 `SQLite + 向量 · MessageQuery 支持 chat_id` → `SQLite + 向量 · 读侧按归属收窄`（原拟写全三个过滤维度，validate 报 `component-sublabel-overflow`：需 256px 而盒宽 192px ⇒ **缩短文案，不放宽门禁**）；卡片「消息三身份」items 3 → **5**（新增：两条正交收窄可叠加 / 收窄必须下推 SQL 否则分页与总数失真）；`meta.subtitle` 的「路由与三身份」补「（写侧归属 · 读侧按归属/双向参与者收窄）」
+- 结构：frontend **17 组件 / 17 连线 / 7 卡片**（不变）；messaging **19 组件 / 21 连线 / 10 卡片**（不变）
+
+**门禁（2 张逐张串行，全部 exit 0）**
+
+| 图 | validate | finalize `--browser-check` | check | 产物 |
+|---|---|---|---|---|
+| frontend | **0**（9 artifact checks，0 err 0 warn） | **0**（`gates` 四道全 pass、`diagnostics=0`、`browserCheck.ran=true`） | **0** | 867,511 B / sha256 `1a3de4f0…` |
+| messaging | **0**（同上） | **0**（同上） | **0** | 874,124 B / sha256 `8ea93e24…` |
+
+**几何（advisory，未放宽任何阈值）**：frontend `resolvedCrossovers=1` / `routesOverSuggestedBends=2`（均为既有 `pages-hr` × `pages-docs` 一条与两条历史弯道，与上一轮逐项持平）；messaging `visualReviewRecommendation` 为空（无可检项）。
+
+**声明值当场实测**：`docs/diagrams/*.json` 收据 **0** 个（未入仓）；两图 `revision` 同指 `c1d9ec3d`；本批改动面 21 条路径与 18 张图求交后 touched>0 仅 3 张（frontend 3 / messaging 2 / task-project 1）。
+
+**未做人眼视觉复核**：只跑自动化四道门禁 + 回读 composition 信号，未在浏览器逐张目视确认 frontend 第 7 张卡 items 由 4 条增到 7 条后的网格观感、以及 messaging `dao` 副标收短后的对齐观感。
