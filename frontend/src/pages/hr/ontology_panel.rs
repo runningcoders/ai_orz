@@ -1977,8 +1977,8 @@ pub fn HrOntologyLexicon() -> Element {
                                                 div { class: "text-[11px] opacity-50", "其中通配 {wildcard_count} 条" }
                                             }
                                         }
-                                        div { class: "grid grid-cols-1 xl:grid-cols-[minmax(0,1fr)_320px] gap-3",
-                                            div { class: "rounded-xl border border-base-300 bg-base-100/40 p-2 overflow-x-auto",
+                                        div { class: "grid grid-cols-1 xl:grid-cols-[minmax(0,1fr)_320px] gap-3 xl:h-[600px] xl:min-h-0",
+                                            div { class: "rounded-xl border border-base-300 bg-base-100/40 p-2 overflow-x-auto min-h-0 xl:overflow-y-auto overscroll-contain",
                                                 if s.classes.is_empty() {
                                                     EmptyState {
                                                         icon: Some("🕸️".to_string()),
@@ -1994,7 +1994,7 @@ pub fn HrOntologyLexicon() -> Element {
                                                     ) }
                                                 }
                                             }
-                                            div { class: "rounded-xl border border-base-300 bg-base-100/40 p-4 space-y-3",
+                                            div { class: "rounded-xl border border-base-300 bg-base-100/40 p-4 space-y-3 min-h-0 xl:overflow-y-auto overscroll-contain",
                                                 if let Some(sel) = skeleton_selected_class() {
                                                     {
                                                         let selected_class = s.classes.iter().find(|c| c.term_key == sel).cloned();

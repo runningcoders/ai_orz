@@ -1529,7 +1529,10 @@ pub fn AgentLiveCenter(
                             }
                         }
                         div { class: "min-h-0 flex-1 overflow-hidden",
-                            AgentTracePanel { agent_id: agent_id.clone() }
+                            AgentTracePanel {
+                                agent_id: agent_id.clone(),
+                                extra_class: Some("h-full".to_string()),
+                            }
                         }
                     }
                 }

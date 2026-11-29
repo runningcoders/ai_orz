@@ -597,7 +597,12 @@ fn FocusDetailOverlay(
                     }
                 }
             }
-            div { class: "flex-1 min-h-0 overflow-y-auto p-4",
+            // 轨迹分栏自带左右独立滚动，外层不能再套一个滚动容器（双滚动条）
+            div { class: if matches!(detail, FocusLeftDetail::LiveTrace) {
+                "flex-1 min-h-0 overflow-hidden p-4"
+            } else {
+                "flex-1 min-h-0 overflow-y-auto p-4"
+            },
                 if let FocusLeftDetail::Task = detail {
                     if let Some(t) = task.as_ref() {
                         {task_detail_body(t, project_name.as_deref())}
@@ -632,7 +637,10 @@ fn FocusDetailOverlay(
                 if let FocusLeftDetail::LiveTrace = detail {
                     if let Some(a) = &selected_agent {
                         div { class: "h-full min-h-0",
-                            AgentTracePanel { agent_id: a.id.clone() }
+                            AgentTracePanel {
+                                agent_id: a.id.clone(),
+                                extra_class: Some("h-full".to_string()),
+                            }
                         }
                     }
                 }
