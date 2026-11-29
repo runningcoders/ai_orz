@@ -29,7 +29,13 @@ const PAGE_SIZE: usize = 20;
 
 /// Agent 轨迹面板
 #[component]
-pub fn AgentTracePanel(agent_id: String) -> Element {
+pub fn AgentTracePanel(
+    agent_id: String,
+    /// 分栏容器高度类：页面 Tab 用默认定高，弹窗 / 专注浮层传 `h-full`。
+    /// 左右两栏各自滚动，必须有一个定高祖先，否则会退化成整页滚动、目录跟着内容动。
+    #[props(default)]
+    extra_class: Option<String>,
+) -> Element {
     let toast = use_toast();
     let mut entries = use_signal(Vec::<ThinkTraceListItem>::new);
     let mut total = use_signal(|| 0usize);
@@ -117,10 +123,12 @@ pub fn AgentTracePanel(agent_id: String) -> Element {
 
     let aid_page = agent_id.clone();
 
+    let panel_class = extra_class.unwrap_or_else(|| "lg:h-[600px]".to_string());
+
     rsx! {
-        div { class: "grid grid-cols-1 lg:grid-cols-[20rem_minmax(0,1fr)] gap-2",
-            // ===== 左：run 列表 =====
-            div { class: "space-y-1",
+        div { class: format!("grid grid-cols-1 lg:grid-cols-[20rem_minmax(0,1fr)] gap-2 {panel_class}"),
+            // ===== 左：run 列表：目录独立滚动，不随右侧内容滚 =====
+            div { class: "space-y-1 min-h-0 lg:overflow-y-auto overscroll-contain pr-1",
                 div { class: "flex items-center justify-between",
                     span { class: "text-xs text-base-content/60", "共 {total_now} 条思考轨迹" }
                     button {
@@ -222,8 +230,8 @@ pub fn AgentTracePanel(agent_id: String) -> Element {
                 }
             }
 
-            // ===== 右：选中 run 的记忆段 + 轮次时间线 =====
-            div { class: "space-y-2",
+            // ===== 右：选中 run 的记忆段 + 轮次时间线：长内容自己滚 =====
+            div { class: "space-y-2 min-h-0 lg:overflow-y-auto overscroll-contain pr-1",
                 if let Some(sel) = selected {
                     // 记忆段在上：与下段轮次时间线同源于同一个 run_id
                     if think_trace_has_memory_entry(&sel.scene) {
