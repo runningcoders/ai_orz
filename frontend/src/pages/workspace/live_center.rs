@@ -1060,6 +1060,33 @@ pub struct ContextUsageUpdate {
     pub at_ms: i64,
 }
 
+/// 本次专注期间累计的模型用量（由 `agent.think.round` 事件逐轮累加）
+///
+/// 与后端 `token_summary`（近 60 分钟窗口）是两种口径：这里是「进入专注之后
+/// 发生了多少」，随事件即时增长；后端查询只在从未收到事件时兜底。四项都与
+/// provider `usage` 同源，`cached` / `reasoning` 分别是 input / output 的子集。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TokenUsageTotals {
+    pub input: u64,
+    pub output: u64,
+    pub cached: u64,
+    pub reasoning: u64,
+}
+
+/// 把一轮事件的四项 usage 增量并入累计值；饱和加，避免异常上报溢出。
+fn accumulate_token_usage(
+    current: Option<TokenUsageTotals>,
+    wire: &ThinkRoundWire,
+) -> TokenUsageTotals {
+    let prev = current.unwrap_or_default();
+    TokenUsageTotals {
+        input: prev.input.saturating_add(wire.tokens_input),
+        output: prev.output.saturating_add(wire.tokens_output),
+        cached: prev.cached.saturating_add(wire.cached_tokens),
+        reasoning: prev.reasoning.saturating_add(wire.reasoning_tokens),
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 struct ThinkRoundWire {
     #[serde(default)]
@@ -1074,6 +1101,10 @@ struct ThinkRoundWire {
     tokens_input: u64,
     #[serde(default)]
     tokens_output: u64,
+    #[serde(default)]
+    cached_tokens: u64,
+    #[serde(default)]
+    reasoning_tokens: u64,
     #[serde(default)]
     context_length_threshold: u64,
 }
@@ -1127,6 +1158,9 @@ pub fn AgentLiveCenter(
     /// `use_event_source` 的回调只捕获 Copy 句柄，故传 Signal 而非闭包捕获普通值。
     #[props(default)]
     context_usage_sink: Option<Signal<Option<ContextUsageUpdate>>>,
+    /// 本次专注期间逐轮累加的模型用量；换 Agent 时由事件中心清零。
+    #[props(default)]
+    token_usage_sink: Option<Signal<Option<TokenUsageTotals>>>,
 ) -> Element {
     let mut state = use_signal(LiveState::default);
     let mut raw = use_signal(Vec::<serde_json::Value>::new);
@@ -1134,13 +1168,16 @@ pub fn AgentLiveCenter(
     let mut tool_detail = use_signal(|| Option::<String>::None);
     let mut trace_open = use_signal(|| false);
 
-    // 换 Agent 时重置现场
+    // 换 Agent 时重置现场（含累计用量：换人即换账本）
     use_effect(use_reactive!(|agent_id| {
         let _ = agent_id;
         state.set(LiveState::default());
         raw.write().clear();
         open_item.set(None);
         tool_detail.set(None);
+        if let Some(mut sink) = token_usage_sink {
+            sink.set(None);
+        }
     }));
 
     // SSE 生命周期统一由 hook 管理：URL 随 Agent 变化自动重连，卸载自动关闭
@@ -1149,21 +1186,35 @@ pub fn AgentLiveCenter(
     } else {
         format!("/api/v1/hr/agents/{agent_id}/live")
     };
+    let on_message_agent_id = agent_id.clone();
     let on_message = EventHandler::new(move |data: String| {
         if let Ok(value) = serde_json::from_str::<serde_json::Value>(&data) {
-            // 轮次事件到站即写上下文快照：tokens_input 与后端 context_length 同源，
-            // 阈值随事件带下；两者合一让专注浮层不必等下一次 30s 轮询。
-            if value.get("kind").and_then(|v| v.as_str()) == Some("agent.think.round")
-                && let (Some(mut sink), Ok(wire)) = (
-                    context_usage_sink,
-                    serde_json::from_value::<ThinkRoundWire>(value.clone()),
-                )
+            // 换 Agent 瞬间旧连接的在途事件可能晚到：上下文是覆盖（污染一次即被新值盖掉），
+            // token 是累加（混进旧账本不会自愈）。事件自带 agent_id，明确错代的直接丢弃。
+            if value
+                .get("agent_id")
+                .and_then(|v| v.as_str())
+                .is_some_and(|id| id != on_message_agent_id.as_str())
             {
-                sink.set(Some(ContextUsageUpdate {
-                    context_length: wire.tokens_input,
-                    context_length_threshold: wire.context_length_threshold,
-                    at_ms: now_ms(),
-                }));
+                return;
+            }
+            // 轮次事件到站即写两份快照，都不必等 30s 的 Agent 接口轮询：
+            // - 上下文水位：tokens_input 与后端 context_length 同源，阈值随事件带下；
+            // - 累计用量：四项 usage 逐轮并入账本，供「本次专注」口径实时展示。
+            if value.get("kind").and_then(|v| v.as_str()) == Some("agent.think.round")
+                && let Ok(wire) = serde_json::from_value::<ThinkRoundWire>(value.clone())
+            {
+                if let Some(mut sink) = context_usage_sink {
+                    sink.set(Some(ContextUsageUpdate {
+                        context_length: wire.tokens_input,
+                        context_length_threshold: wire.context_length_threshold,
+                        at_ms: now_ms(),
+                    }));
+                }
+                if let Some(mut sink) = token_usage_sink {
+                    let prev = sink.peek().as_ref().copied();
+                    sink.set(Some(accumulate_token_usage(prev, &wire)));
+                }
             }
             raw.write().push(value);
         }
@@ -1984,21 +2035,45 @@ fn entry_payload(entry: &ToolEntryWire) -> serde_json::Value {
 
 #[cfg(test)]
 mod context_usage_wire_tests {
-    use super::ThinkRoundWire;
+    use super::{ThinkRoundWire, accumulate_token_usage};
 
     #[test]
     fn wire_reads_threshold_and_defaults_to_zero() {
         let with: ThinkRoundWire = serde_json::from_str(
-            r#"{"kind":"agent.think.round","tokens_input":90000,"tokens_output":123,"context_length_threshold":180000}"#,
+            r#"{"kind":"agent.think.round","tokens_input":90000,"tokens_output":123,"cached_tokens":80000,"reasoning_tokens":40,"context_length_threshold":180000}"#,
         )
         .expect("wire with threshold");
         assert_eq!(with.tokens_input, 90_000);
+        assert_eq!(with.cached_tokens, 80_000);
+        assert_eq!(with.reasoning_tokens, 40);
         assert_eq!(with.context_length_threshold, 180_000);
 
-        // 老事件不带阈值字段：serde(default) 兜 0，前端据此回落轮询值
+        // 老事件不带阈值 / cached / reasoning：serde(default) 兜 0
         let legacy: ThinkRoundWire =
             serde_json::from_str(r#"{"kind":"agent.think.round","tokens_input":90000}"#)
                 .expect("legacy wire");
         assert_eq!(legacy.context_length_threshold, 0);
+        assert_eq!(legacy.cached_tokens, 0);
+        assert_eq!(legacy.reasoning_tokens, 0);
+    }
+
+    #[test]
+    fn token_usage_accumulates_across_rounds() {
+        let r1: ThinkRoundWire =
+            serde_json::from_str(r#"{"tokens_input":1000,"tokens_output":200,"cached_tokens":800,"reasoning_tokens":50}"#)
+                .expect("round 1");
+        let r2: ThinkRoundWire =
+            serde_json::from_str(r#"{"tokens_input":1500,"tokens_output":300,"cached_tokens":1200,"reasoning_tokens":70}"#)
+                .expect("round 2");
+        let once = accumulate_token_usage(None, &r1);
+        assert_eq!(
+            (once.input, once.output, once.cached, once.reasoning),
+            (1000, 200, 800, 50)
+        );
+        let twice = accumulate_token_usage(Some(once), &r2);
+        assert_eq!(
+            (twice.input, twice.output, twice.cached, twice.reasoning),
+            (2500, 500, 2000, 120)
+        );
     }
 }

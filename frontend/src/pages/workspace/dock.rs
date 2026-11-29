@@ -25,7 +25,7 @@ use crate::components::mention_picker::{MentionState, mention_kinds_for, mention
 use crate::components::ring_progress::RingProgress;
 use crate::hooks::use_attachments::AttachmentComposer;
 use crate::pages::workspace::live_center::{
-    AgentLiveCenter, ContextUsageUpdate, LiveDetail, LiveDetailText,
+    AgentLiveCenter, ContextUsageUpdate, LiveDetail, LiveDetailText, TokenUsageTotals,
 };
 use crate::store::directory::use_directory;
 use crate::utils::{
@@ -534,6 +534,18 @@ fn resolve_context_usage(
     polled
 }
 
+/// 累计 token（本次专注）vs 轮询 token（近 60 分钟）：
+/// 只要本次专注收到过轮次事件，就用事件账本；它没有 TTL——轮次停了表示没有新消耗，
+/// 累计值本就该停住，回落窗口值反而会让数字倒退。从未收到事件时才用轮询兜底首屏。
+fn resolve_token_usage(
+    event: Option<TokenUsageTotals>,
+    polled: Option<(u64, u64, u64, u64)>,
+) -> Option<(u64, u64, u64, u64)> {
+    event
+        .map(|t| (t.input, t.output, t.cached, t.reasoning))
+        .or(polled)
+}
+
 /// 左侧详情浮层：任务 / 项目 / 实时详情。只读现场快照 + 详情槽，
 /// 不订阅消息列表 —— 开合详情不影响消息区滚动位置。
 #[component]
@@ -651,11 +663,16 @@ fn FocusScenePanel(
     // 轮次事件带出的上下文快照（事件源）。与 profile 轮询值分开存，
     // 由 resolve_context_usage 按「事件新鲜优先、无值/过期回落轮询」裁决展示值。
     let mut event_context = use_signal(|| Option::<ContextUsageUpdate>::None);
+    // 本次专注期间逐轮累加的 token 账本；由事件中心写入，无事件时回落 profile 轮询。
+    let mut event_tokens: Signal<Option<TokenUsageTotals>> = use_signal(|| None);
     use_effect(use_reactive!(|focus_agent_id| {
         if active_agent.peek().as_ref() != focus_agent_id.as_ref() {
             active_agent.set(focus_agent_id.clone());
             // 切 Agent：清掉上一个 Agent 的事件读数，避免错代值在新 Agent 首帧闪现
             event_context.set(None);
+            // token 账本由事件中心按 agent_id 换人时清零；这里清掉面板持有句柄的旧引用，
+            // 避免新 Agent 首帧读到上一位的累计值。
+            event_tokens.set(None);
         }
     }));
     // Agent 专注运行时轮询：5 秒一次拉「这个 Agent 此刻在处理什么」。
@@ -821,10 +838,24 @@ fn FocusScenePanel(
         .as_ref()
         .and_then(|p| p.model_call_stats.as_ref())
         .and_then(|m| m.token_summary.as_ref());
-    let tokens_input = token_summary.map(|t| t.total_tokens_input);
-    let tokens_output = token_summary.map(|t| t.total_tokens_output);
-    let tokens_cached = token_summary.map(|t| t.total_cached_tokens).unwrap_or(0);
-    let tokens_reasoning = token_summary.map(|t| t.total_reasoning_tokens).unwrap_or(0);
+    let polled_tokens = token_summary.map(|t| {
+        (
+            t.total_tokens_input,
+            t.total_tokens_output,
+            t.total_cached_tokens,
+            t.total_reasoning_tokens,
+        )
+    });
+    // 本次专注累计优先；只有从未收到轮次事件时才回落后端 60min 窗口值。
+    let (tokens_input, tokens_output, tokens_cached, tokens_reasoning) =
+        resolve_token_usage(event_tokens(), polled_tokens).unwrap_or((0, 0, 0, 0));
+    let tokens_from_events = event_tokens().is_some();
+    // 事件账本 = 本次专注口径；轮询快照 = 近 60 分钟口径，悬浮提示区分来源。
+    let token_window = if tokens_from_events {
+        "本次专注"
+    } else {
+        "近 60 分钟"
+    };
     // 事件值新鲜时优先，否则回落 profile 轮询值（首屏无事件 / 断线过期兜底）
     let polled_context = profile.as_ref().and_then(|p| {
         p.context_length
@@ -913,16 +944,16 @@ fn FocusScenePanel(
                 div { class: "flex items-start justify-between gap-2 min-w-0",
                     span { class: "flex-shrink-0 pt-0.5 text-xs font-medium text-base-content/60", "实时事件中心" }
                     div { class: "flex min-w-0 flex-wrap items-center justify-end gap-1 font-mono text-[10px] text-base-content/50",
-                        if let (Some(input), Some(output)) = (tokens_input, tokens_output) {
+                        if tokens_input > 0 || tokens_output > 0 {
                             span {
                                 class: "rounded bg-base-200/60 px-1 py-0.5",
-                                title: "近 60 分钟输入 Token",
-                                "入 {format_compact_count(input)}"
+                                title: "{token_window}输入 Token",
+                                "入 {format_compact_count(tokens_input)}"
                             }
                             span {
                                 class: "rounded bg-base-200/60 px-1 py-0.5",
-                                title: "近 60 分钟输出 Token",
-                                "出 {format_compact_count(output)}"
+                                title: "{token_window}输出 Token",
+                                "出 {format_compact_count(tokens_output)}"
                             }
                             if tokens_cached > 0 {
                                 span {
@@ -987,6 +1018,7 @@ fn FocusScenePanel(
                             }));
                         })),
                         context_usage_sink: Some(event_context),
+                        token_usage_sink: Some(event_tokens),
                     }
                 } else {
                     div { class: "hud-glass rounded-lg p-3 text-xs text-base-content/50",
@@ -1338,5 +1370,41 @@ mod context_usage_fallback_tests {
     #[test]
     fn no_event_no_poll_is_empty() {
         assert_eq!(resolve_context_usage(None, None, 5_000), None);
+    }
+}
+
+#[cfg(test)]
+mod token_usage_source_tests {
+    use super::{TokenUsageTotals, resolve_token_usage};
+
+    fn totals(input: u64, output: u64, cached: u64, reasoning: u64) -> TokenUsageTotals {
+        TokenUsageTotals {
+            input,
+            output,
+            cached,
+            reasoning,
+        }
+    }
+
+    #[test]
+    fn event_ledger_wins_and_keeps_growing_without_ttl() {
+        // 事件账本 = 本次专注累计；没有新轮次就该停住，不能回落到 60min 窗口让数字倒退
+        let got = resolve_token_usage(
+            Some(totals(2_500, 500, 2_000, 120)),
+            Some((99_999, 9_999, 0, 0)),
+        );
+        assert_eq!(got, Some((2_500, 500, 2_000, 120)));
+    }
+
+    #[test]
+    fn no_event_falls_back_to_polled_window() {
+        // 首屏还没收到事件：回落后端 60min 快照，不留空白
+        let got = resolve_token_usage(None, Some((70_000, 1_200, 60_000, 300)));
+        assert_eq!(got, Some((70_000, 1_200, 60_000, 300)));
+    }
+
+    #[test]
+    fn no_event_no_poll_is_empty() {
+        assert_eq!(resolve_token_usage(None, None), None);
     }
 }
