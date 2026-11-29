@@ -8,7 +8,7 @@ use dioxus::prelude::*;
 use crate::components::hud::StatReadout;
 use crate::components::workspace_graph::WorkspaceView;
 use crate::hooks::use_workspace_data::WorkspaceData;
-use crate::utils::in_project_context;
+use crate::utils::{in_project_context, is_from_me};
 use common::api::MessageListItem;
 
 /// Project 状态标签
@@ -120,19 +120,30 @@ pub const WORKSPACE_CHAT_SCROLL_ID: &str = "workspace-chat-scroll";
 /// 历史首屏 / 上拉翻页 / SSE 实时推送三条链路**必须同一口径**，否则会出现
 /// 「实时推来的看得见、一刷新就没了」。收口成一个函数就是为了杜绝这种漂移。
 ///
-/// - `agent_id = Some`（Agent 私聊）：唯一「按人收窄」的视图 —— 它没有项目域，
-///   只能靠 to/from 圈定
+/// - `agent_id = Some`（Agent 私聊）：唯一「按人收窄」的视图，且是**严格双向** ——
+///   只留「我→该 Agent」与「该 Agent→我」，与 1v1 私聊语义一致。中间那些
+///   （其他用户→该 Agent、该 Agent→其他用户、Agent 间横向派发）都是干扰项，
+///   属于项目 / 默认对话该看的，不在这里出现。
 /// - 其余按 `project_id` 判定：项目会话（ProjectDetail / TaskDetail）展示项目内
 ///   **全部**往来（含 Agent 之间的横向交流，用户是旁听者 —— ⚠️ 不可按项目 owner
 ///   收窄，那正是「刷新即丢失」的成因）；Global（`None`）收敛为「只显示无 project
 ///   的默认对话」
+///
+/// ⚠️ `user_id` 未就绪（auth 尚未回填）时退回旧的「与 Agent 相关」宽松口径，
+/// 避免首屏把该 Agent 的消息全滤成空。乐观消息（占位发送者）由 [`is_from_me`] 归一。
 pub fn message_in_context(
     msg: &MessageListItem,
     project_id: Option<&str>,
     agent_id: Option<&str>,
+    user_id: &str,
 ) -> bool {
     if let Some(aid) = agent_id {
-        return msg.to_id == aid || msg.from_id == aid;
+        if user_id.is_empty() {
+            return msg.to_id == aid || msg.from_id == aid;
+        }
+        let i_to_agent = msg.to_id == aid && is_from_me(msg, user_id);
+        let agent_to_me = msg.from_id == aid && msg.to_id == user_id;
+        return i_to_agent || agent_to_me;
     }
     in_project_context(msg, project_id)
 }
@@ -142,9 +153,10 @@ pub fn filter_in_context(
     msgs: Vec<MessageListItem>,
     project_id: Option<&str>,
     agent_id: Option<&str>,
+    user_id: &str,
 ) -> Vec<MessageListItem> {
     msgs.into_iter()
-        .filter(|m| message_in_context(m, project_id, agent_id))
+        .filter(|m| message_in_context(m, project_id, agent_id, user_id))
         .collect()
 }
 
@@ -157,6 +169,23 @@ pub fn context_agent_filter(view: &WorkspaceView, to_agent_id: Option<String>) -
         WorkspaceView::AgentDetail(_) => to_agent_id,
         _ => None,
     }
+}
+
+/// Agent 私聊的「双向参与者」请求参数（逗号分隔单键，GET query 不支持重复键）。
+///
+/// 只在 AgentDetail 且 user_id / agent_id 都就绪时给出 `我,目标Agent`，
+/// 让后端在 SQL 层就收窄成严格双向私聊（见 `ListMessagesRequest::participants`）。
+/// ⚠️ auth 未就绪时宁可返回 `None`（不过滤、由前端降级宽松口径），
+/// 也不能只带一侧 ID —— 双向 AND 会把整个 1v1 流滤空导致白屏。
+pub fn private_chat_participants(
+    view: &WorkspaceView,
+    agent_id: Option<&str>,
+    user_id: &str,
+) -> Option<String> {
+    if !matches!(view, WorkspaceView::AgentDetail(_)) || user_id.is_empty() {
+        return None;
+    }
+    agent_id.map(|aid| format!("{user_id},{aid}"))
 }
 
 /// WorkspaceView → 路由 query 编码（URL 即状态的写入侧）
@@ -191,5 +220,100 @@ pub fn view_from_query(query: &Option<String>) -> WorkspaceView {
                 WorkspaceView::Global
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::utils::message::{MSG_TEXT, OPTIMISTIC_USER_ID};
+
+    fn msg(from_id: &str, from_role: i32, to_id: &str, to_role: i32) -> MessageListItem {
+        MessageListItem {
+            message_id: "m1".to_string(),
+            project_id: None,
+            task_id: None,
+            from_id: from_id.to_string(),
+            from_role,
+            to_id: to_id.to_string(),
+            to_role,
+            message_type: MSG_TEXT,
+            status: 3,
+            content: String::new(),
+            reply_to_id: None,
+            root_id: None,
+            created_at: 100,
+            file_type: None,
+            file_meta: None,
+        }
+    }
+
+    #[test]
+    fn agent_private_chat_keeps_only_strict_bidirectional_messages() {
+        let aid = "a1";
+        let me = "u1";
+        // 我→Agent：保留
+        assert!(message_in_context(&msg(me, 0, aid, 1), None, Some(aid), me));
+        // Agent→我：保留
+        assert!(message_in_context(&msg(aid, 1, me, 0), None, Some(aid), me));
+        // 另一个用户→Agent：过滤（干扰项）
+        assert!(!message_in_context(
+            &msg("u2", 0, aid, 1),
+            None,
+            Some(aid),
+            me
+        ));
+        // Agent→另一个用户：过滤
+        assert!(!message_in_context(
+            &msg(aid, 1, "u2", 0),
+            None,
+            Some(aid),
+            me
+        ));
+        // Agent→其他 Agent（横向派发）：过滤
+        assert!(!message_in_context(
+            &msg(aid, 1, "a2", 1),
+            None,
+            Some(aid),
+            me
+        ));
+    }
+
+    #[test]
+    fn agent_private_chat_normalizes_optimistic_and_unbound_user() {
+        let aid = "a1";
+        // 乐观消息（占位发送者）→ Agent：仍算「我发的」，保留
+        assert!(message_in_context(
+            &msg(OPTIMISTIC_USER_ID, 0, aid, 1),
+            None,
+            Some(aid),
+            "u1"
+        ));
+        // user_id 未就绪 → 降级为旧的宽松口径，避免首屏空白
+        assert!(message_in_context(
+            &msg("u2", 0, aid, 1),
+            None,
+            Some(aid),
+            ""
+        ));
+    }
+
+    #[test]
+    fn private_chat_participants_only_when_identity_ready() {
+        let agent_view = WorkspaceView::AgentDetail("a1".to_string());
+        // AgentDetail + 双向身份就绪 → 逗号分隔的「我,目标Agent」
+        assert_eq!(
+            private_chat_participants(&agent_view, Some("a1"), "u1").as_deref(),
+            Some("u1,a1")
+        );
+        // 非 Agent 视图（项目 / 默认对话）→ 不给，走后端各自的隔离口径
+        assert_eq!(
+            private_chat_participants(&WorkspaceView::Global, Some("a1"), "u1"),
+            None
+        );
+        // user_id 未就绪 → 宁可不过滤（前端降级），不能只带 agent_id 把双向滤空
+        assert_eq!(private_chat_participants(&agent_view, Some("a1"), ""), None);
+        // agent_id 未就绪 → 同样不给
+        assert_eq!(private_chat_participants(&agent_view, None, "u1"), None);
     }
 }

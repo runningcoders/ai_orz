@@ -1677,3 +1677,193 @@ async fn test_query_exclude_ids_skips_judged(pool: SqlitePool) -> Result<()> {
 
     Ok(())
 }
+
+/// 默认会话按归属用户收窄：同组织其他人的无项目消息不应混入
+///
+/// `list_messages` 检测到 `__default__` 哨兵时注入 `root_user_id = ctx.uid()`；
+/// 这里验证 SQL 下推确实生效（query / count 同口径），且不传该条件时不过滤
+/// —— Agent 私聊按 agent 视角看全部消息，不能受归属用户影响。
+#[sqlx::test(migrations = "./migrations")]
+async fn test_default_conversation_filters_by_root_user_id(pool: SqlitePool) -> Result<()> {
+    use common::constants::message::DEFAULT_CONVERSATION_PROJECT_ID;
+
+    let (message_dao, ctx) = init_test_env(pool);
+
+    let make = |root_user_id: &str, from_id: &str, role: MessageRole, content: &str| {
+        let mut po = MessagePo::new(
+            Uuid::now_v7().to_string(),
+            None, // 默认会话：project_id = NULL
+            None,
+            from_id.to_string(),
+            "agent-1".to_string(),
+            role,
+            MessageRole::Agent,
+            MessageType::Text,
+            content.to_string(),
+            None,
+            FileMeta::default(),
+            None,
+            None, // root_id
+            None, // organization_id
+            "test-user".to_string(),
+        );
+        po.root_user_id = root_user_id.to_string();
+        po
+    };
+
+    // user-1 的 3 条（我发的 / 发给我的 / Agent 间但归属我的）
+    // + user-2 的 1 条 + 无归属系统消息 1 条
+    for (root, from, role, content) in [
+        ("user-1", "user-1", MessageRole::User, "mine"),
+        ("user-1", "agent-1", MessageRole::Agent, "to-me"),
+        (
+            "user-1",
+            "agent-2",
+            MessageRole::Agent,
+            "agent-chain-for-me",
+        ),
+        ("user-2", "user-2", MessageRole::User, "others"),
+        ("", "system", MessageRole::System, "no-owner"),
+    ] {
+        message_dao
+            .insert(ctx.clone(), &make(root, from, role, content))
+            .await?;
+    }
+
+    let owned_query = MessageQuery {
+        project_id: Some(DEFAULT_CONVERSATION_PROJECT_ID.to_string()),
+        root_user_id: Some("user-1".to_string()),
+        ..Default::default()
+    };
+    let mine = message_dao.query(ctx.clone(), owned_query.clone()).await?;
+    assert_eq!(mine.len(), 3, "默认会话只返回归属当前用户的消息");
+    assert!(
+        mine.iter().all(|m| m.root_user_id == "user-1"),
+        "其他用户 / 无归属的消息不应混入"
+    );
+
+    let count = message_dao.count(ctx.clone(), owned_query).await?;
+    assert_eq!(count, 3, "count 必须与 query 同口径");
+
+    // 不注入归属条件 → 不过滤（Agent 私聊 / 跨用户视图不受影响）
+    let all = message_dao
+        .query(
+            ctx.clone(),
+            MessageQuery {
+                project_id: Some(DEFAULT_CONVERSATION_PROJECT_ID.to_string()),
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert_eq!(all.len(), 5, "不传 root_user_id 时不应收窄");
+
+    Ok(())
+}
+
+/// 双向参与者过滤：`from_id IN (...) AND to_id IN (...)`。
+///
+/// 回归点：工作台 1v1 私聊要在 SQL 层就收窄成「我↔目标 Agent」，
+/// 把「别人→Agent」「Agent→别人」「Agent 间横向派发」挡在响应之外，
+/// 而不是把全组织消息拉回前端再筛。
+#[sqlx::test(migrations = "./migrations")]
+async fn test_query_participants_bidirectional_filter(pool: SqlitePool) -> Result<()> {
+    let (message_dao, ctx) = init_test_env(pool);
+
+    let make = |from_id: &str, to_id: &str, from_role: MessageRole, content: &str| {
+        MessagePo::new(
+            Uuid::now_v7().to_string(),
+            None,
+            None,
+            from_id.to_string(),
+            to_id.to_string(),
+            from_role,
+            MessageRole::Agent,
+            MessageType::Text,
+            content.to_string(),
+            None,
+            FileMeta::default(),
+            None,
+            None,
+            None,
+            "test-user".to_string(),
+        )
+    };
+
+    // 目标 1v1：u1 ↔ a1（2 条）
+    message_dao
+        .insert(
+            ctx.clone(),
+            &make("u1", "a1", MessageRole::User, "我→Agent"),
+        )
+        .await?;
+    message_dao
+        .insert(
+            ctx.clone(),
+            &make("a1", "u1", MessageRole::Agent, "Agent→我"),
+        )
+        .await?;
+    // 干扰项：都不该进 1v1 流
+    message_dao
+        .insert(
+            ctx.clone(),
+            &make("u2", "a1", MessageRole::User, "别人→Agent"),
+        )
+        .await?;
+    message_dao
+        .insert(
+            ctx.clone(),
+            &make("a1", "u2", MessageRole::Agent, "Agent→别人"),
+        )
+        .await?;
+    message_dao
+        .insert(
+            ctx.clone(),
+            &make("a2", "a3", MessageRole::Agent, "Agent间横向"),
+        )
+        .await?;
+
+    let participants = vec!["u1".to_string(), "a1".to_string()];
+
+    let only_pair = message_dao
+        .query(
+            ctx.clone(),
+            MessageQuery {
+                participants: Some(participants.clone()),
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert_eq!(only_pair.len(), 2, "只保留收发双方都在集合内的双向消息");
+    assert!(
+        only_pair
+            .iter()
+            .all(|m| (m.from_id == "u1" && m.to_id == "a1")
+                || (m.from_id == "a1" && m.to_id == "u1")),
+        "结果必须是严格双向对，不得混入旁人消息"
+    );
+
+    let count = message_dao
+        .count(
+            ctx.clone(),
+            MessageQuery {
+                participants: Some(participants),
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert_eq!(count, 2, "count 必须与 query 同口径");
+
+    // 空 vec = 不过滤
+    let all = message_dao
+        .query(
+            ctx.clone(),
+            MessageQuery {
+                participants: Some(vec![]),
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert_eq!(all.len(), 5, "空参与者列表不应收窄");
+
+    Ok(())
+}

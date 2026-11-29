@@ -257,6 +257,8 @@ fn ChatMessageList(
     chat_messages: Signal<Vec<MessageListItem>>,
     chat_is_typing: Signal<bool>,
     show_receiver: bool,
+    /// 会话目标 Agent（专注态的 Agent）：只决定气泡配色档位，不影响左右
+    target_agent_id: Option<String>,
     on_load_older: EventHandler<()>,
     thread_root: Signal<Option<String>>,
     left_detail: Signal<Option<FocusLeftDetail>>,
@@ -365,6 +367,7 @@ fn ChatMessageList(
                             show_receiver,
                             avatar_popover: focus,
                             collapse_height: if focus { 300 } else if focused { 180 } else { 96 },
+                            target_agent_id: target_agent_id.clone(),
                             quoted: reply_map.get(&msg.message_id).map(|r| QuotedPreview {
                                 sender: r.sender.clone(),
                                 content: r.text.clone(),
@@ -1159,6 +1162,7 @@ pub fn bottom_dock(
                         chat_messages,
                         chat_is_typing,
                         show_receiver,
+                        target_agent_id: focus_agent_id.clone(),
                         on_load_older,
                         thread_root,
                         left_detail,

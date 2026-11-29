@@ -789,30 +789,42 @@
   width: 100%;
 }
 
-/* 2) 配色：DaisyUI 原生 `chat-bubble-primary` / `chat-bubble-neutral` 是高饱和 / 近黑
-   **实底**（浅色主题实测 primary = oklch(0.63 0.24 50) 橙实底、
-   neutral = oklch(0.25 0.01 50) 近黑实底），背景过重、正文被压得不显眼。
-   改为「浅底 + 正文色文字 + 细边」：内容成为视觉主体，身份靠底色/边框区分。
-   用 color-mix 混 `--color-base-100`，8 个主题（含深色）自动适配。
+/* 2) 配色：四档身份，但只有「我」用彩色强调——我=亮橙红（primary）；
+   会话目标 Agent=暗色（黑/深灰）、系统提示=蓝（信息）、其余往来=暗灰（弱化）。
+   ⚠️ 只有我发的消息用 `primary`（暗色主题下是亮橙红），它是唯一彩色强调。
+   目标 Agent 绝不用 primary —— 两条都橙红会撞色、整屏五颜六色；它靠中性底色 +
+   边框亮度突出，不靠彩色。身份靠「底色深浅 + 边框亮度 + 弱化」区分。
+   统一「浅底 + 正文色文字 + 细边」，用 color-mix 混 base 变量，8 个主题自动适配。
    只作用于 `.chat` 内，不影响其它复用 chat-bubble-* 的地方。 */
-/* 用户气泡：HUD 玻璃质感——primary 浅底 + 左 accent 边 + 微光投影 */
-.chat .chat-bubble-primary {
-  background: color-mix(in oklab, var(--color-primary) 14%, var(--color-base-100));
+/* 我发的消息（右侧）：唯一彩色强调——亮橙红（primary），右侧 3px 强调边。 */
+.chat .chat-bubble-mine {
+  background: color-mix(in oklab, var(--color-primary) 16%, var(--color-base-100));
   color: var(--color-base-content);
-  border: 1px solid color-mix(in oklab, var(--color-primary) 35%, transparent);
-  border-left: 3px solid var(--color-primary);
+  border: 1px solid color-mix(in oklab, var(--color-primary) 38%, transparent);
+  border-right: 3px solid var(--color-primary);
   box-shadow: 0 0 0 1px color-mix(in oklab, var(--color-primary) 12%, transparent),
               0 6px 20px -10px color-mix(in oklab, var(--color-primary) 55%, transparent);
 }
-/* Agent 气泡：中性玻璃 + 细边 + 轻投影（层次感） */
-.chat .chat-bubble-neutral {
-  background: color-mix(in oklab, var(--color-base-content) 4%, var(--color-base-100));
+/* 会话目标 Agent 气泡（左侧）：暗色调，靠底色差 + 亮左边框「突出但不染色」。
+   ⚠️ 类名 `chat-bubble-primary` 是历史遗留（组件映射未改），但**色相不用 primary**：
+   primary（亮橙红）现在专属于「我发的」(`chat-bubble-mine`)，两条都用橙红会撞色。
+   这里改用中性 base，浅/深主题下都表现为「比底色略偏灰的块 + 清晰边框」。 */
+.chat .chat-bubble-primary {
+  background: color-mix(in oklab, var(--color-base-content) 8%, var(--color-base-100));
   color: var(--color-base-content);
-  border: 1px solid var(--color-base-300);
-  box-shadow: 0 4px 16px -12px rgba(0, 0, 0, 0.5);
+  border: 1px solid color-mix(in oklab, var(--color-base-content) 22%, transparent);
+  border-left: 3px solid color-mix(in oklab, var(--color-base-content) 45%, transparent);
+  box-shadow: 0 0 0 1px color-mix(in oklab, var(--color-base-content) 6%, transparent),
+              0 6px 20px -10px color-mix(in oklab, var(--color-base-content) 22%, transparent);
 }
-/* 系统提示气泡：原 `chat-bubble-info/20 text-info-content` 在浅底上文字发虚，
-   改为浅 info 底 + info 色文字（对比度稳定）+ 左 info 边 + 微光。 */
+/* 其余 Agent 往来（旁听）：偏暗的灰，文字与边框都压暗、无投影；
+   配合 .chat-bystander 的整体弱化，hover 恢复亮度便于细读。 */
+.chat .chat-bubble-neutral {
+  background: color-mix(in oklab, var(--color-base-content) 3%, var(--color-base-100));
+  color: color-mix(in oklab, var(--color-base-content) 78%, var(--color-base-100));
+  border: 1px solid color-mix(in oklab, var(--color-base-content) 10%, transparent);
+}
+/* 系统提示气泡：蓝（info）—— 信息/提示专用色，不与身份主色混用。 */
 .chat .chat-bubble-system {
   background: color-mix(in oklab, var(--color-info) 12%, var(--color-base-100));
   color: color-mix(in oklab, var(--color-info) 75%, var(--color-base-content));

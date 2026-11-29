@@ -207,6 +207,8 @@ fn ChatMessageRow(
             on_reply: Some(on_reply),
             on_open_thread: Some(on_open_thread),
             agent_status,
+            // 会话目标 Agent（默认对话=前台 / 项目=owner）：只决定配色档位
+            target_agent_id: scene.target_agent_id.read().clone(),
         }
     }
 }
