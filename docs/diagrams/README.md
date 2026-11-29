@@ -1091,7 +1091,7 @@ frontend 几何：`properCrossings=0 / resolvedCrossovers=1 / maxBends=3 / route
 
 合计条目字数 **24,062 → 8,778（−64%）**。
 
-**语义零变更自证（逐张比对候选稿）**：13 张的 `components` / `connections` / `meta.views` / 卡片标题序列 / 卡片色点序列 / `meta.title` **全部逐字节相等**，`ALL_SEMANTIC_IDENTICAL = True`。差异只在 `cards[].items` 与 3 张图（aop / frontend / messaging / think-path 中 4 张）过长的 `meta.subtitle` 收短。
+**语义零变更自证（逐张比对候选稿）**：13 张的 `components` / `connections` / `meta.views` / 卡片标题序列 / 卡片色点序列 / `meta.title` **全部逐字节相等**，`ALL_SEMANTIC_IDENTICAL = True`。差异只在 `cards[].items`，以及 aop / frontend / messaging / think-path 这 4 张过长的 `meta.subtitle` 一并收短。
 
 **门禁（13 张逐张串行，全部 exit 0）**
 
@@ -1101,6 +1101,6 @@ frontend 几何：`properCrossings=0 / resolvedCrossovers=1 / maxBends=3 / route
 | finalize（`--browser-check`） | **0** × 13 | `status=pass`、`gates={validate:pass, deliver:pass, check:pass, browser-check:pass}`、`diagnostics=0` |
 | check | **0** × 13 | `ok=true` |
 
-**产物字节数（17 张中 13 张变动）**：aop 857,504 / architecture 866,667 / frontend 866,785 / infra 860,474 / memory 858,995 / messaging 873,813 / ontology 855,480 / schedule 866,813 / search 860,359 / stats 856,188 / task-project 884,912 / think-path 875,611 / tools 862,050。`docs/diagrams/*.json` 收据 **0**（未入仓）。
+**产物字节数（18 张中 13 张变动，另 5 张零改动）**：aop 857,504 / architecture 866,667 / frontend 866,785 / infra 860,474 / memory 858,995 / messaging 873,813 / ontology 855,480 / schedule 866,813 / search 860,359 / stats 856,188 / task-project 884,912 / think-path 875,611 / tools 862,050。`docs/diagrams/*.json` 收据 **0**（未入仓）。
 
 **未做人眼视觉复核**：只跑自动化四道门禁 + 回读 composition 信号，未在浏览器逐张目视确认改后卡片区的排版观感（卡片变短后网格高度会变化，观感需人眼确认）。
