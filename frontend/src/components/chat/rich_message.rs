@@ -23,9 +23,8 @@ use crate::store::directory::{ensure_agent_name, use_directory};
 use crate::store::toast::{ToastState, use_toast};
 use crate::utils::{
     MSG_AUDIO, MSG_IMAGE, MSG_MIXED, MSG_TASK_ASSIGNMENT, MSG_TEXT, MSG_TOOL_CALL_REQUEST,
-    MSG_TOOL_CALL_RESULT, MSG_VIDEO, avatar_initials, format_file_size,
-    format_message_time as format_time, involves_user, is_attachment_message,
-    normalize_markdown_type,
+    MSG_TOOL_CALL_RESULT, MSG_VIDEO, avatar_initials, bubble_tone, format_file_size,
+    format_message_time as format_time, is_attachment_message, normalize_markdown_type,
 };
 
 /// 被引用消息的预览信息（气泡引用块展示用）
@@ -107,6 +106,10 @@ pub fn RichMessageItem(
     /// 消息来自当前会话目标 Agent 时的运行时状态（驱动头像警示环）
     #[props(default)]
     agent_status: Option<i32>,
+    /// 会话目标 Agent ID（私聊对象 / 项目 owner）：仅决定气泡配色档位（暗色突出），
+    /// 不影响左右——左右恒按当前用户视角（我发的在右）。默认 `None`（无目标档）。
+    #[props(default)]
+    target_agent_id: Option<String>,
 ) -> Element {
     // 工具卡展开状态按消息实例持有：列表 key 是 message_id，切换会话即卸载复位
     let expanded = use_signal(|| false);
@@ -115,27 +118,46 @@ pub fn RichMessageItem(
     let toast = use_toast();
 
     let is_user = msg.from_role == 0;
-    let is_system = msg.from_role == 2;
     if msg.from_role == 1 {
         // 按需补拉名字的去重集合在全局目录里，跨消息共享（同一 Agent 只请求一次）
         ensure_agent_name(directory, msg.from_id.clone());
     }
-
     let sender_name = directory.read().sender_name(&msg);
     let receiver_html = if show_receiver {
         directory.read().receiver_mention(&msg)
     } else {
         None
     };
-    // 收发双方都不是当前用户 → 旁听消息，整体降透明度（hover 恢复）
-    let bystander = !involves_user(&msg, &auth.read().user_id);
-    // 头像气泡形态：用户头像弹用户卡（右对齐），Agent 头像弹 Agent 卡（左对齐）
+
+    // 视角恒为当前用户：我发的在右，其余在左；target_agent_id 只决定配色档位。
+    let tone = bubble_tone(&msg, &auth.read().user_id, target_agent_id.as_deref());
+    let is_self = tone == crate::utils::message::BubbleTone::Mine;
+    let is_system = tone == crate::utils::message::BubbleTone::System;
+    let bystander = tone == crate::utils::message::BubbleTone::Other;
+    // 头像气泡形态：我发的带「本人」气泡（右），其余在左；tone 只影响配色，
+    // 实体类型（User/Agent）仍按 from_role，头像颜色表示是谁、气泡方向表示是不是我。
     let (bubble_agent_id, bubble_user_id, bubble_align) = if is_user {
-        (None, Some(msg.from_id.clone()), BubbleAlign::End)
+        (
+            None,
+            Some(msg.from_id.clone()),
+            if is_self {
+                BubbleAlign::End
+            } else {
+                BubbleAlign::Start
+            },
+        )
     } else {
-        (Some(msg.from_id.clone()), None, BubbleAlign::Start)
+        (
+            Some(msg.from_id.clone()),
+            None,
+            if is_self {
+                BubbleAlign::End
+            } else {
+                BubbleAlign::Start
+            },
+        )
     };
-    let item_class = if is_user {
+    let item_class = if is_self {
         "chat chat-end"
     } else if bystander {
         "chat chat-start chat-bystander"
@@ -196,8 +218,7 @@ pub fn RichMessageItem(
                 render_message_content(
                     &msg,
                     BubbleView {
-                        is_user,
-                        is_system,
+                        tone,
                         expanded: expanded(),
                         collapse_height,
                         toast,
@@ -229,8 +250,8 @@ fn copy_to_clipboard(content: &str, toast: &ToastState) {
 
 /// 单条气泡的静态渲染参数（避免渲染函数参数列表膨胀）
 struct BubbleView {
-    is_user: bool,
-    is_system: bool,
+    /// 视觉档位：决定气泡配色（我=亮橙红 primary / 目标 Agent=暗色 / 系统=蓝 / 其余=暗灰弱化）
+    tone: crate::utils::message::BubbleTone,
     /// 工具卡当前是否展开
     expanded: bool,
     /// 长消息折叠高度
@@ -246,8 +267,7 @@ fn render_message_content(
     reply_ctx: ReplyCtx,
 ) -> Element {
     let BubbleView {
-        is_user,
-        is_system,
+        tone,
         expanded,
         collapse_height,
         toast,
@@ -257,14 +277,16 @@ fn render_message_content(
         on_reply,
         on_open_thread,
     } = reply_ctx;
-    // 气泡配色已收敛到 `styles/input.css` 的 `.chat .chat-bubble-{primary,neutral,system}`：
+    // 四档配色（见 `styles/input.css` 的 .chat .chat-bubble-*）：
+    // 我=亮橙红(primary) / 目标 Agent=暗色(近黑，非 primary) / 系统=蓝(info) / 其余=灰(neutral)。
+    // 只有「我」用彩色强调；目标 Agent 用 primary 会与它撞色，故换中性暗色。
     // 轻量「浅底 + 正文色 + 细边」，替代 DaisyUI 原生高饱和/近黑实底。
-    let bubble_class = if is_user {
-        "chat-bubble chat-bubble-primary"
-    } else if is_system {
-        "chat-bubble chat-bubble-system text-xs"
-    } else {
-        "chat-bubble chat-bubble-neutral"
+    use crate::utils::message::BubbleTone;
+    let bubble_class = match tone {
+        BubbleTone::Mine => "chat-bubble chat-bubble-mine",
+        BubbleTone::TargetAgent => "chat-bubble chat-bubble-primary",
+        BubbleTone::System => "chat-bubble chat-bubble-system text-xs",
+        BubbleTone::Other => "chat-bubble chat-bubble-neutral",
     };
     let time_class = "chat-footer text-xs opacity-50 mt-1";
 

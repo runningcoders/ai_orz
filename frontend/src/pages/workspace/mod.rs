@@ -58,6 +58,7 @@ use crate::components::workspace_graph::WorkspaceView;
 use crate::hooks::use_attachments::{compose_outbound_content, use_attachment_composer};
 use crate::hooks::use_workspace_data::use_workspace_data;
 use crate::layouts::app_layout::AppLayout;
+use crate::store::auth::use_auth_state;
 use crate::store::toast::use_toast;
 use crate::utils::mention::MentionKind;
 use crate::utils::{
@@ -79,8 +80,8 @@ mod scene;
 mod source;
 
 use helpers::{
-    RUNTIME_METRICS_WINDOW_MINUTES, context_agent_filter, filter_in_context, resolve_chat_context,
-    view_from_query, view_to_query,
+    RUNTIME_METRICS_WINDOW_MINUTES, context_agent_filter, filter_in_context,
+    private_chat_participants, resolve_chat_context, view_from_query, view_to_query,
 };
 use scene::SceneField;
 use scene::seats::SEAT_COUNT;
@@ -106,6 +107,7 @@ fn synthetic_agent(agent: &AgentListItem) -> SceneEntity {
 pub fn Workspace(view: Option<String>) -> Element {
     let (sidebar_signal, _) = use_workspace_data();
     let navigator = use_navigator();
+    let auth = use_auth_state();
     let mut current_view = use_signal(|| WorkspaceView::Global);
 
     // URL 单一事实源：路由 query 解析出的 view prop 回流进 current_view 镜像。
@@ -361,6 +363,9 @@ pub fn Workspace(view: Option<String>) -> Element {
             } else {
                 request_scope(pid.as_deref())
             };
+            // Agent 私聊：让后端在 SQL 层按双向参与者收窄（其余视图为 None）
+            let participants =
+                private_chat_participants(&view, aid.as_deref(), &auth.peek().user_id);
             spawn(async move {
                 // 首屏也可能「整页都不可见」：Agent 私聊的可见性收敛在前端
                 // （后端 to/from 是「或」关系），一页原始消息有可能被滤到一条不剩，
@@ -372,6 +377,7 @@ pub fn Workspace(view: Option<String>) -> Element {
                 for _ in 0..HISTORY_SCAN_MAX_PAGES {
                     let req = common::api::ListMessagesRequest {
                         project_id: req_pid.clone(),
+                        participants: participants.clone(),
                         before_timestamp: cursor,
                         limit: Some(HISTORY_PAGE_SIZE),
                         ..Default::default()
@@ -391,6 +397,7 @@ pub fn Workspace(view: Option<String>) -> Element {
                         resp.messages,
                         pid_clone.as_deref(),
                         agent_only.as_deref(),
+                        &auth.peek().user_id,
                     );
                     if !visible.is_empty() || !full_page {
                         break;
@@ -434,6 +441,9 @@ pub fn Workspace(view: Option<String>) -> Element {
         } else {
             request_scope(pid.as_deref())
         };
+        // 与首屏同口径：Agent 私聊按双向参与者收窄
+        let participants =
+            private_chat_participants(&view, chat_to_agent_id().as_deref(), &auth.peek().user_id);
         let Some(mut before) = chat_messages.read().first().map(|m| m.created_at) else {
             return;
         };
@@ -447,6 +457,7 @@ pub fn Workspace(view: Option<String>) -> Element {
             for _ in 0..MAX_SCAN_PAGES {
                 let resp = match load_older_messages(common::api::ListMessagesRequest {
                     project_id: req_pid.clone(),
+                    participants: participants.clone(),
                     before_timestamp: Some(before),
                     limit: Some(HISTORY_PAGE_SIZE),
                     ..Default::default()
@@ -463,7 +474,12 @@ pub fn Workspace(view: Option<String>) -> Element {
                 let full_page = resp.messages.len() >= HISTORY_PAGE_SIZE;
                 // 本页最早的时间戳（ASC 排序）→ 下一页的游标；先取再消费 messages
                 let next_before = resp.messages.first().map(|m| m.created_at);
-                let older = filter_in_context(resp.messages, pid.as_deref(), agent_only.as_deref());
+                let older = filter_in_context(
+                    resp.messages,
+                    pid.as_deref(),
+                    agent_only.as_deref(),
+                    &auth.peek().user_id,
+                );
 
                 let has_visible = !older.is_empty();
                 if has_visible {

@@ -15,11 +15,14 @@ use common::api::{ListMessagesRequest, MessageListItem};
 use crate::api::message::poll_new_messages;
 use crate::components::workspace_graph::WorkspaceView;
 use crate::hooks::{EventSourceOptions, use_event_source};
+use crate::store::auth::use_auth_state;
 use crate::utils::{
     MESSAGE_POLL_LIMIT, MESSAGE_POLL_SECS, page_hidden, replace_tmp_with_real, request_scope,
 };
 
-use super::helpers::{context_agent_filter, filter_in_context, message_in_context};
+use super::helpers::{
+    context_agent_filter, filter_in_context, message_in_context, private_chat_participants,
+};
 
 /// 内存里保留的消息上限（超出后丢最旧的；上拉可再翻回来）
 const MAX_KEEP: usize = 500;
@@ -46,12 +49,13 @@ pub struct MessageFeedSignals {
 
 /// 挂载实时消息通道（SSE + 兜底轮询）
 pub fn use_message_feed(signals: MessageFeedSignals) {
-    use_sse(signals);
-    use_polling_fallback(signals);
+    let auth = use_auth_state();
+    use_sse(signals, auth);
+    use_polling_fallback(signals, auth);
 }
 
 /// SSE 订阅：尽力而为的实时通道
-fn use_sse(signals: MessageFeedSignals) {
+fn use_sse(signals: MessageFeedSignals, auth: Signal<crate::store::auth::AuthState>) {
     let mut messages = signals.messages;
     let mut project_unread = signals.project_unread;
     let mut agent_unread = signals.agent_unread;
@@ -74,8 +78,8 @@ fn use_sse(signals: MessageFeedSignals) {
         // cur_aid 是过滤用的（仅 Agent 私聊才收窄，见 context_agent_filter）
         let raw_aid = chat_to_agent_id.read().clone();
         let cur_aid = context_agent_filter(&view.read().clone(), raw_aid.clone());
-
-        let matched = message_in_context(&msg, cur_pid.as_deref(), cur_aid.as_deref());
+        let user_id = auth.read().user_id.clone();
+        let matched = message_in_context(&msg, cur_pid.as_deref(), cur_aid.as_deref(), &user_id);
 
         if matched {
             // 去重
@@ -117,7 +121,7 @@ fn use_sse(signals: MessageFeedSignals) {
 ///
 /// ⚠️ 这个 effect 只起**一个**循环：同步执行的闭包体里不读任何 signal，
 ///    异步块里读的 signal 不进依赖表，否则每拍都会再 spawn 一个循环。
-fn use_polling_fallback(signals: MessageFeedSignals) {
+fn use_polling_fallback(signals: MessageFeedSignals, auth: Signal<crate::store::auth::AuthState>) {
     let mut messages = signals.messages;
     let chat_project_id = signals.project_id;
     let chat_task_id = signals.task_id;
@@ -147,11 +151,18 @@ fn use_polling_fallback(signals: MessageFeedSignals) {
                 } else {
                     request_scope(pid.as_deref())
                 };
+                // 与首屏 / 上拉同口径：Agent 私聊按双向参与者收窄
+                let participants = private_chat_participants(
+                    &cur_view,
+                    agent_only.as_deref(),
+                    &auth.peek().user_id,
+                );
                 // 游标只认**服务端**时间戳。没有游标时传 `None` ⇒ 取「最新一页」，
                 // 用响应里的时间戳校准；重复的按 `message_id` 去掉。
                 let cursor = poll_cursor();
                 let resp = match poll_new_messages(ListMessagesRequest {
                     project_id: req_pid,
+                    participants,
                     // 开区间 + 回退 1ms：同一毫秒内的多条不会被游标跨过
                     after_timestamp: cursor.map(|c| c.saturating_sub(1)),
                     limit: Some(MESSAGE_POLL_LIMIT),
@@ -175,7 +186,12 @@ fn use_polling_fallback(signals: MessageFeedSignals) {
                 if let Some(newest) = resp.messages.last().map(|m| m.created_at) {
                     poll_cursor.set(Some(cursor.map_or(newest, |c| newest.max(c))));
                 }
-                let fresh = filter_in_context(resp.messages, pid.as_deref(), agent_only.as_deref());
+                let fresh = filter_in_context(
+                    resp.messages,
+                    pid.as_deref(),
+                    agent_only.as_deref(),
+                    &auth.peek().user_id,
+                );
                 if fresh.is_empty() {
                     continue;
                 }

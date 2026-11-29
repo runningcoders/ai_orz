@@ -241,7 +241,7 @@ pub fn render_attachment_file(id: &str, name: &str) -> String {
 /// 群聊（项目会话）里消息不止你 ↔ 一个 Agent 两条线，Agent 之间也会互相说话。
 /// 在气泡头部用**与正文 @ 提及完全一致**的写法标出接收方（同样的 `.mention-chip`
 /// 样式、同样的 `@名` 形态），一眼就能看出「谁在跟谁聊」，再配合旁观消息的
-/// 降透明度（`involves_user`），就不会觉得每条都冲着自己来。
+/// 降透明度（`bubble_tone` 的「其余」档），就不会觉得每条都冲着自己来。
 ///
 /// 接收方是 Agent 时直接复用 [`render_mention_chip`]（info 配色 + `data-mention-*`，
 /// 与正文提及视觉同源）；是用户 / 系统时降级为基础 chip ——

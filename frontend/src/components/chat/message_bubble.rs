@@ -16,8 +16,8 @@ use crate::store::directory::use_directory;
 use crate::utils::avatar::avatar_initials;
 use crate::utils::file::format_file_size;
 use crate::utils::message::{
-    MSG_MIXED, MSG_TEXT, involves_user, is_attachment_message, normalize_markdown_type,
-    role_avatar, role_class, role_label,
+    MSG_MIXED, MSG_TEXT, bubble_tone, is_attachment_message, normalize_markdown_type, role_avatar,
+    role_class, role_label,
 };
 use crate::utils::time::format_message_time;
 
@@ -68,6 +68,11 @@ pub fn MessageBubble(
     /// 有话题面板的宿主传入：点击引用块打开整条消息链，而不是只滚动
     #[props(default)]
     on_open_thread: Option<EventHandler<String>>,
+    /// 会话目标 Agent ID（详情页 Agent）：让它发的消息不落入「其余」弱化档。
+    /// 简版气泡无四档配色，`target_agent_id` 只影响旁听弱化判定，不影响左右
+    /// （简版按角色布局，视角恒为当前用户）。默认 `None`。
+    #[props(default)]
+    target_agent_id: Option<String>,
 ) -> Element {
     let role = msg.from_role;
     let avatar = role_avatar(role);
@@ -84,9 +89,11 @@ pub fn MessageBubble(
     } else {
         None
     };
-    // 收发双方都不是当前用户 → 旁听消息，视觉弱化（hover 恢复，便于细看）
+    // 其余 Agent 往来（旁听）降透明度（hover 恢复，便于细看）。
+    // 视角恒为当前用户：只有「其余」档弱化，我 / 目标 Agent / 系统都正常显示。
     let current_user_id = auth.read().user_id.clone();
-    let bystander = !involves_user(&msg, &current_user_id);
+    let tone = bubble_tone(&msg, &current_user_id, target_agent_id.as_deref());
+    let bystander = tone == crate::utils::message::BubbleTone::Other;
     // 用户头像卡片的副标题：只有自己才是「当前用户」，别人是组织成员
     let user_subtitle = if msg.from_id == current_user_id {
         "当前用户"

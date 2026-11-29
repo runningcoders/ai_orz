@@ -227,6 +227,10 @@ pub fn in_project_context(msg: &MessageListItem, project_id: Option<&str>) -> bo
 /// ⚠️ 只对**默认对话**用。Agent 私聊的 `None` 含义是「不过滤 / 全部消息」——
 /// 它没有项目域、另按 to/from 收窄，套用本函数会把带 `project_id` 的私聊消息丢掉。
 ///
+/// ⚠️ 后端对哨兵还会额外按归属用户收窄（`list_messages` 注入 `root_user_id = ctx.uid()`）：
+/// 默认对话现在是「与我相关的无项目消息」集合，不再把同组织其他人的无项目消息拉回来。
+/// 项目会话与 Agent 私聊（`None`）不受该收窄影响。
+///
 /// ⚠️ 前端内部状态（`selected_project` / `chat_project_id`）的 `None` 语义**不变**：
 /// `mention_kinds_for`、`is_project_mode` 等都靠 `is_some()` 判定「是否项目会话」，
 /// 翻译只发生在 API 调用边界，且只在请求上用翻译后的值，过滤仍用内部值。
@@ -237,22 +241,48 @@ pub fn request_scope(project_id: Option<&str>) -> Option<String> {
     }
 }
 
-/// 消息是否「与当前用户有关」（用户自己发的，或发给该用户的）
+/// 消息气泡的视觉档位：决定配色与左右。
 ///
-/// 群聊（项目会话）里会混进 Agent 之间的横向交流，用户只是旁听者 ——
-/// 这类消息用 `.message-bystander` 降透明度，免得刷屏时误以为都在找自己。
+/// 视角恒为**当前用户**（会话发起者/归属者）：我发的在右，其余在左。
+/// 只有我发的用彩色强调——亮橙红（`primary`）；会话目标 Agent=暗色（近黑，
+/// 靠边框亮度突出）；系统提示用蓝（信息专用色），其余 Agent 往来（旁听）用暗灰并弱化。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BubbleTone {
+    /// 我发的（含乐观消息）→ 右侧 + 亮橙红（primary）
+    Mine,
+    /// 会话目标 Agent 发的 → 左侧 + 暗色（近黑，边框突出）
+    TargetAgent,
+    /// 系统提示 → 左侧 + 蓝
+    System,
+    /// 其余 Agent 往来 → 左侧 + 暗灰 + 弱化
+    Other,
+}
+
+/// 消息是否由当前用户发出（含乐观消息占位 ID）。
+/// `user_id` 未就绪时仅乐观消息算本人，避免把别人的 User 消息误判成我的。
+pub fn is_from_me(msg: &MessageListItem, user_id: &str) -> bool {
+    msg.from_id == OPTIMISTIC_USER_ID || (!user_id.is_empty() && msg.from_id == user_id)
+}
+
+/// 消息的视觉档位：视角恒为当前用户，`target_agent_id` 只决定配色档位。
 ///
-/// ⚠️ 乐观消息的 `from_id` 是占位符 [`OPTIMISTIC_USER_ID`]，不能直接与真实
-/// `user_id` 比对，否则自己刚发出的消息一上来就被判成「旁观」而变灰。
-pub fn involves_user(msg: &MessageListItem, user_id: &str) -> bool {
-    fn user_side(role: i32, id: &str, user_id: &str) -> bool {
-        if role != 0 {
-            return false;
-        }
-        // user_id 未就绪（未登录 / 尚未回填）或占位 ID 时一律视为本人
-        user_id.is_empty() || id == user_id || id == OPTIMISTIC_USER_ID
+/// 判定顺序：我 → 系统 → 目标 Agent → 其余。乐观消息的 `from_id` 是占位符，
+/// 走 [`is_from_me`] 归一后才不会被误判成旁听。
+pub fn bubble_tone(
+    msg: &MessageListItem,
+    user_id: &str,
+    target_agent_id: Option<&str>,
+) -> BubbleTone {
+    if is_from_me(msg, user_id) {
+        return BubbleTone::Mine;
     }
-    user_side(msg.from_role, &msg.from_id, user_id) || user_side(msg.to_role, &msg.to_id, user_id)
+    if msg.from_role == 2 {
+        return BubbleTone::System;
+    }
+    if msg.from_role == 1 && target_agent_id.is_some_and(|id| msg.from_id == id) {
+        return BubbleTone::TargetAgent;
+    }
+    BubbleTone::Other
 }
 
 /// 回退展示：`<前缀> <ID 前 6 位>`，避免把一长串内部 ID 直接铺到 UI 上
@@ -507,5 +537,70 @@ mod tests {
             chat.contains("let for_me = fresh.iter().any(|m| m.to_role == 0);"),
             "轮询兜底分支同样不得被旁观消息清 is_typing"
         );
+    }
+
+    #[test]
+    fn bubble_tone_decides_side_not_role() {
+        // 视角恒为用户：我发的在右，其余在左 —— 不再按 Role=User 恒在右
+        let from_agent = item("m1", 100); // a1(Agent) → u1(User)
+        assert_eq!(
+            bubble_tone(&from_agent, "u1", Some("a1")),
+            BubbleTone::TargetAgent
+        );
+        let mut from_me = item("m2", 200);
+        from_me.from_id = "u1".to_string();
+        from_me.from_role = 0;
+        assert_eq!(bubble_tone(&from_me, "u1", Some("a1")), BubbleTone::Mine);
+        // 关键回归：同组织另一个用户发的消息，在 A 的视角下不靠右、且弱化
+        let mut from_other = item("m3", 300);
+        from_other.from_id = "u2".to_string();
+        from_other.from_role = 0;
+        assert_eq!(
+            bubble_tone(&from_other, "u1", Some("a1")),
+            BubbleTone::Other
+        );
+        // 乐观消息（刚发出、未回填真实 ID）算我
+        let mut optimistic = item("m4", 400);
+        optimistic.from_id = OPTIMISTIC_USER_ID.to_string();
+        optimistic.from_role = 0;
+        assert_eq!(bubble_tone(&optimistic, "u1", Some("a1")), BubbleTone::Mine);
+    }
+
+    #[test]
+    fn bubble_tone_four_tiers() {
+        // 四档：我=亮橙红(primary) / 目标 Agent=暗色(近黑) / 系统=蓝 / 其余 Agent=暗灰弱化
+        let mut system = item("m1", 100);
+        system.from_role = 2;
+        system.from_id = "system".to_string();
+        assert_eq!(bubble_tone(&system, "u1", Some("a1")), BubbleTone::System);
+
+        // 系统消息优先于目标 Agent：即使 from_id 恰好等于 target_agent_id 也判 System
+        let mut system_collision = item("m3", 150);
+        system_collision.from_role = 2;
+        system_collision.from_id = "a1".to_string();
+        assert_eq!(
+            bubble_tone(&system_collision, "u1", Some("a1")),
+            BubbleTone::System
+        );
+
+        // 目标 Agent 发的 = 主色；非目标 Agent 发的 = 其余（灰）
+        let mut peer_agent = item("m2", 200);
+        peer_agent.from_role = 1;
+        peer_agent.from_id = "a2".to_string();
+        peer_agent.to_id = "a3".to_string();
+        peer_agent.to_role = 1;
+        assert_eq!(
+            bubble_tone(&peer_agent, "u1", Some("a1")),
+            BubbleTone::Other
+        );
+        peer_agent.from_id = "a1".to_string();
+        assert_eq!(
+            bubble_tone(&peer_agent, "u1", Some("a1")),
+            BubbleTone::TargetAgent
+        );
+
+        // 无目标 Agent（项目群聊未指定 owner）时，所有 Agent 消息落「其余」
+        peer_agent.from_id = "a2".to_string();
+        assert_eq!(bubble_tone(&peer_agent, "u1", None), BubbleTone::Other);
     }
 }

@@ -21,6 +21,7 @@ pub async fn load_latest_messages(
         ("task_id", req.task_id.clone()),
         ("from_id", req.from_id.clone()),
         ("to_id", req.to_id.clone()),
+        ("participants", req.participants.clone()),
         ("root_id", req.root_id.clone()),
         ("limit", req.limit.map(|v| v.to_string())),
     ]);
@@ -35,6 +36,7 @@ pub async fn load_older_messages(
         ("task_id", req.task_id.clone()),
         ("from_id", req.from_id.clone()),
         ("to_id", req.to_id.clone()),
+        ("participants", req.participants.clone()),
         (
             "before_timestamp",
             req.before_timestamp.map(|v| v.to_string()),
@@ -53,6 +55,7 @@ pub async fn poll_new_messages(
         ("task_id", req.task_id.clone()),
         ("from_id", req.from_id.clone()),
         ("to_id", req.to_id.clone()),
+        ("participants", req.participants.clone()),
         ("root_id", req.root_id.clone()),
         (
             "after_timestamp",
