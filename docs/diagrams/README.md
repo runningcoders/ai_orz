@@ -30,7 +30,7 @@
 | [ai-orz-search.html](./ai-orz-search.html) | 组件级 | FTS5 全文 + 向量检索 + 图谱遍历三路召回 + 属性精确过滤 + `ids` 直取与 `include_retired` / `include_history` 受控出口 + 融合排序唯一入口与种子推荐双路径 | 工具入口 / 三路召回 / 存储面 | 08-搜索 |
 | [ai-orz-stats.html](./ai-orz-stats.html) | 组件级 | 业务事件 → AOP 同步消费 → 四类指标落库（含按时序桶的耗时统计）→ 采集器落 pkg/stats/runtime（全局单例，handler 直读）→ 监控 API 与看板 | 采集 / 聚合 / 读取与看板 | 09-统计与监控 |
 | [ai-orz-schedule.html](./ai-orz-schedule.html) | 组件级 | `cron_triggers` 四组顶层参数（When 时间规则三选一 / Who 三字段分工 / What action 列优先回落 payload / How behavior 三值静态决定消费语义） → `common/schedule/` 纯计算（`cron` > `interval` > `run_at` 优先级 · occurrence 展开 · `MAX_SCAN_STEPS=100_000`） → `CronDispatchQueue` 事件驱动派发（`schedule.changed` 即时入队 · 1s tick · 60s 兜底扫 DB · 版本两道防线）→ Scheduler Consumer 租约领取后三分派（SyncMaintenance / AsyncNotify / AsyncAgentWakeup）→ 时刻型按 `fired_at` / Interval 按 `finished_at` 推进 → `TriggerExecEvent` 按「一次 attempt」落 DuckDB `trigger_exec_events`（success / skipped / failed 都记，与 `cron_triggers.total_runs` 配额游标是两张账） → 管理端列表（状态过滤与分页下沉数据端、筛选变更自动重查）与详情页（编辑区按需展开） | 配置写入 / 触发与留痕 / 管理端回读 | 05-任务与项目 |
-| [ai-orz-frontend.html](./ai-orz-frontend.html) | 组件级 | Dioxus WASM 入口 / 路由（45 条）/ 页面模块（72 个 .rs）/ 聊天输入区单一实现（ChatInputArea，页面壳只建信号不读）/ HUD / API 客户端 + 产物预览（HtmlPreview 唯一渲染出口）+ 工作台现场化（workspace/ 十模块，固定席位场 + 5s 场景投影轮询）+ 缓存管理页 + build.rs 产物 | 应用骨架 / 页面与组件 / 数据与产物 | 11-前端应用 |
+| [ai-orz-frontend.html](./ai-orz-frontend.html) | 组件级 | Dioxus WASM 入口 / 路由（46 条）/ 页面模块（75 个 .rs）/ 聊天输入区单一实现（ChatInputArea，页面壳只建信号不读）/ HUD / API 客户端 + 产物预览（HtmlPreview 唯一渲染出口）+ 工作台现场化（workspace/ 十一模块，固定席位场 + 5s 场景投影轮询）+ 缓存管理页 + 专注浮层（轮次+强度+上下文水位，水位改事件驱动、轮询兜底）+ build.rs 产物 | 应用骨架 / 页面与组件 / 数据与产物 | 11-前端应用 |
 | [ai-orz-infra.html](./ai-orz-infra.html) | 组件级 | 配置 → 连接池与迁移 → 路径与 JSONL（pkg/jsonl：writer + sidecar）→ 向量重建三档 → 后台任务 → 打包发布 | 启动与配置 / 运行期资源 / 构建与发布 | 12-基础设施与部署 |
 | [ai-orz-data-model.html](./ai-orz-data-model.html) | ER 图（表级） | 三族九表：身份 / 工作 / 知识图谱，字段取自现网 SQLite schema | 身份与组织 / 任务与消息 / 知识图谱三件套 | 13-数据模型 |
 | [ai-orz-testing.html](./ai-orz-testing.html) | 组件级 | fmt / clippy / test / docs_lint / inline-test-lint 五道门禁 + 护栏用例 | 门禁组合 / 测试分层 / 文档与索引 | 14-测试 |
@@ -977,3 +977,30 @@ frontend 几何：`properCrossings=0 / resolvedCrossovers=1 / maxBends=3 / route
 **声明值当场实测**：`docs/diagrams/*.json` 收据 **0** 个（未入仓）。
 
 **未做人眼视觉复核**：本轮只跑自动化四道门禁 + 读回执几何指标，未在浏览器里目视确认新增第 15 张卡的排版观感。
+
+### 2026-11-29 增量同步（第 3 批：frontend 1 张重渲染，revision → `36851d7d`）
+
+**基数口径**：`git diff --name-only origin/main...HEAD` = **139 条**（第 8 批两笔已落盘后的 PR 全量），本批 4 条路径全部落在该基数内（4 条与 PR 前段 139 条全重叠，union 仍 139 条）。
+
+**逐图判定（18 张全重判，不继承上一轮结论）**：
+
+| 图 | sources | tPR | tBatch | 判定 |
+|---|---|---|---|---|
+| ai-orz-frontend.html | 19 | 4 | **1** | **真需刷**：命中 `live_center.rs`（本批 +55/−0，新增 `ContextUsageUpdate` 快照与 `context_usage_sink` 通路）—— `livepage` 是该图主语组件本人，行为被重写 ⇒ 必刷 |
+| ai-orz-think-path.html | 25 | 14 | 0 | 不刷：本批改的是 `think_round/nodes.rs` 与 `events/think_round.rs`，两路径均不在该图 sources 内（图内 `think_round` 组件的 evidence 只有 `runner.rs`）；新增的 `with_context_threshold` 属事件载荷字段，承载域在 frontend 图的 `livepage` |
+| 其余 16 张 | — | — | 0 | 不需更（sources 与本批 4 条交集为空） |
+
+**frontend 改动摘要**：
+- `livepage` 组件副标 `live_center · SSE · 轮次+强度` → **`live_center · SSE · 轮次+强度+水位`**
+- 「专注浮层实时中心」卡新增第 10 条：上下文水位改事件驱动（2026-11-29）—— `agent.think.round` 事件带出 `context_length_threshold`，收到即刷新；事件 **15s TTL** 过期或尚未到达时回落轮询，轮询降为兜底；事件阈值 0（未配置）时借轮询阈值
+- 组件 17 / 连线 17 / 卡片 7 不变
+
+**门禁**（各四道，全部 exit 0）：`validate` pass（9 artifact checks，0 errors 0 warnings）/ `finalize --browser-check` pass（`ok=true`、`status=pass`、`gates={validate:pass, deliver:pass, check:pass, browser-check:pass}`、`diagnostics=0`）/ `check` ok=true。`finalize` 用 `review-1`（新目录，未复用上一轮）。
+
+几何实测：`resolvedCrossovers=1`（`pages-hr` × `pages-docs`，共享 `pages` 节点）、`routesOverSuggestedBends=2`（`pages-hr` 3 弯道/stretch 1.179、`workbench_api` 3 弯道/stretch 1.128）、`visualReviewRecommendation.action=inspect-route-readability` —— **三条均为既有路径，与上一轮基线逐项持平**，本批新增卡片未引入任何新几何债务。
+
+产物：frontend **869,782 B**，sha256 `484cdd27416fc017…`。`revision` 指向本批**代码终笔** `36851d7d`（图纸笔自身不改代码树）。
+
+**声明值当场实测**：`docs/diagrams/*.json` 收据 **0** 个（未入仓）；图清单行「路由 46 条 / 页面模块 75 个 .rs」按 `grep -c '#\[route(' frontend/src/pages/mod.rs`=46、`find frontend/src/pages -name '*.rs'|wc -l`=75 当场核正（原写 45 / 72 为过期值）。
+
+**未做人眼视觉复核**：本轮只跑自动化四道门禁 + 读回执几何信号，未在浏览器里目视确认新增第 10 条卡片的排版观感。
