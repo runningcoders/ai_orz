@@ -156,8 +156,8 @@ pub fn FinanceModelProviderDetail(id: String) -> Element {
     // Base URL 占位符随类型变化：只填根路径。域名因付费渠道/代理网关而异，
     // 不再给出任何具体域名示例，避免把用户引向错误的服务地址。
     let edit_base_url_placeholder = match edit_provider_type().as_str() {
-        "Doubao" | "DoubaoVision" => "例如：https://<你的方舟网关域名>/api/v3",
-        "FastEmbed" => "本地模型无需填写",
+        "doubao" | "doubao_vision" => "例如：https://<你的方舟网关域名>/api/v3",
+        "fastembed" => "本地模型无需填写",
         _ => "例如：https://<你的网关域名>/v1",
     };
 
@@ -265,7 +265,7 @@ pub fn FinanceModelProviderDetail(id: String) -> Element {
                                     let provider_name = p.name.clone();
                                     let reload_id = id.clone();
                                     let edit_name_init = p.name.clone();
-                                    let edit_provider_type_init = format!("{:?}", p.provider_type);
+                                    let edit_provider_type_init = p.provider_type.to_string();
                                     let edit_model_name_init = p.model_name.clone();
                                     let edit_base_url_init = p.base_url.clone().unwrap_or_default();
                                     let edit_description_init = p.description.clone().unwrap_or_default();
@@ -446,11 +446,7 @@ pub fn FinanceModelProviderDetail(id: String) -> Element {
                                     span { class: "label-text font-medium", "能力" }
                                 }
                                 div {
-                                    if p.capability.is_embedding() {
-                                        span { class: "badge orz-tag badge-sm", "embedding" }
-                                    } else {
-                                        span { class: "badge orz-tag badge-sm", "agent" }
-                                    }
+                                    span { class: "badge orz-tag badge-sm", "{p.capability}" }
                                 }
                             }
                             div {
@@ -714,15 +710,14 @@ pub fn FinanceModelProviderDetail(id: String) -> Element {
                                     return;
                                 }
                                 let provider_type = match edit_provider_type().as_str() {
-                                    "OpenAI" => ProviderType::OpenAI,
-                                    "DeepSeek" => ProviderType::DeepSeek,
-                                    "Qwen" => ProviderType::Qwen,
-                                    "Doubao" => ProviderType::Doubao,
-                                    "Ollama" => ProviderType::Ollama,
-                                    "Custom" => ProviderType::Custom,
-                                    "FastEmbed" => ProviderType::FastEmbed,
-                                    "DoubaoVision" => ProviderType::DoubaoVision,
-    "Jev" => ProviderType::Jev,
+                                    "deepseek" => ProviderType::DeepSeek,
+                                    "qwen" => ProviderType::Qwen,
+                                    "doubao" => ProviderType::Doubao,
+                                    "ollama" => ProviderType::Ollama,
+                                    "custom" => ProviderType::Custom,
+                                    "fastembed" => ProviderType::FastEmbed,
+                                    "doubao_vision" => ProviderType::DoubaoVision,
+                                    "jev" => ProviderType::Jev,
                                     _ => ProviderType::OpenAI,
                                 };
                                 let access_mode = match edit_access_mode().as_str() {
@@ -736,7 +731,7 @@ pub fn FinanceModelProviderDetail(id: String) -> Element {
                                 let api_key = if edit_api_key().is_empty() { None } else { Some(edit_api_key()) };
                                 // Base URL 不允许清空（FastEmbed 纯本地嵌入除外）：后端已无默认域名兜底，
                                 // 空值会让该 provider 的所有出站请求在运行时失败，这里前置提示
-                                if edit_provider_type().as_str() != "FastEmbed"
+                                if edit_provider_type().as_str() != "fastembed"
                                     && edit_base_url().trim().is_empty()
                                 {
                                     toast.error("Base URL 不能为空（模型服务根地址，如 https://<你的网关域名>/v1）");
@@ -822,26 +817,26 @@ pub fn FinanceModelProviderDetail(id: String) -> Element {
                             // 回显必须用 option 的 selected 属性：select 的 value 属性在
                             // 子选项挂载前被设置，浏览器找不到匹配项会静默回落到第一项。
                             if editing_is_agent {
-                                option { value: "OpenAI", selected: edit_provider_type() == "OpenAI", "OpenAI" }
-                                option { value: "DeepSeek", selected: edit_provider_type() == "DeepSeek", "DeepSeek" }
-                                option { value: "Qwen", selected: edit_provider_type() == "Qwen", "通义千问" }
-                                option { value: "Doubao", selected: edit_provider_type() == "Doubao", "豆包" }
-                                option { value: "Ollama", selected: edit_provider_type() == "Ollama", "Ollama" }
-                                option { value: "Custom", selected: edit_provider_type() == "Custom", "自定义" }
+                                option { value: "openai", selected: edit_provider_type() == "openai", "OpenAI" }
+                                option { value: "deepseek", selected: edit_provider_type() == "deepseek", "DeepSeek" }
+                                option { value: "qwen", selected: edit_provider_type() == "qwen", "通义千问" }
+                                option { value: "doubao", selected: edit_provider_type() == "doubao", "豆包" }
+                                option { value: "ollama", selected: edit_provider_type() == "ollama", "Ollama" }
+                                option { value: "custom", selected: edit_provider_type() == "custom", "自定义" }
                             }
                             if editing_is_embedding {
-                                option { value: "OpenAI", selected: edit_provider_type() == "OpenAI", "OpenAI" }
-                                option { value: "DeepSeek", selected: edit_provider_type() == "DeepSeek", "DeepSeek" }
-                                option { value: "Qwen", selected: edit_provider_type() == "Qwen", "通义千问" }
-                                option { value: "Doubao", selected: edit_provider_type() == "Doubao", "豆包" }
-                                option { value: "DoubaoVision", selected: edit_provider_type() == "DoubaoVision", "豆包 Vision (多模态 Embedding)" }
-                                option { value: "Ollama", selected: edit_provider_type() == "Ollama", "Ollama" }
-                                option { value: "Custom", selected: edit_provider_type() == "Custom", "自定义" }
-                                option { value: "FastEmbed", selected: edit_provider_type() == "FastEmbed", "FastEmbed（本地向量模型）" }
+                                option { value: "openai", selected: edit_provider_type() == "openai", "OpenAI" }
+                                option { value: "deepseek", selected: edit_provider_type() == "deepseek", "DeepSeek" }
+                                option { value: "qwen", selected: edit_provider_type() == "qwen", "通义千问" }
+                                option { value: "doubao", selected: edit_provider_type() == "doubao", "豆包" }
+                                option { value: "doubao_vision", selected: edit_provider_type() == "doubao_vision", "豆包 Vision (多模态 Embedding)" }
+                                option { value: "ollama", selected: edit_provider_type() == "ollama", "Ollama" }
+                                option { value: "custom", selected: edit_provider_type() == "custom", "自定义" }
+                                option { value: "fastembed", selected: edit_provider_type() == "fastembed", "FastEmbed（本地向量模型）" }
                             }
                             if editing_is_decision {
-                                option { value: "Jev", selected: edit_provider_type() == "Jev", "Jev（小脑决策模型）" }
-                                option { value: "Qwen", selected: edit_provider_type() == "Qwen", "通义千问" }
+                                option { value: "jev", selected: edit_provider_type() == "jev", "Jev（小脑决策模型）" }
+                                option { value: "qwen", selected: edit_provider_type() == "qwen", "通义千问" }
                             }
                         }
                     }
@@ -1126,11 +1121,11 @@ mod decision_provider_option_tests {
         let code = src.split("#[cfg(test)]").next().expect("code region");
         let group = rsx_group_block(code, "if editing_is_decision {");
         assert!(
-            group.contains("value: \"Jev\""),
+            group.contains("value: \"jev\""),
             "决策组必须保留 Jev；实际切片：{group}"
         );
         assert!(
-            group.contains("value: \"Qwen\""),
+            group.contains("value: \"qwen\""),
             "决策组必须含 Qwen；实际切片：{group}"
         );
         assert_eq!(
@@ -1154,14 +1149,60 @@ mod decision_provider_option_tests {
             &zone[zone.find("if editing_is_agent {").expect("agent 组") + agent.len()..];
         let embedding = rsx_group_block(after_agent, "if editing_is_embedding {");
         assert_eq!(
-            agent.matches("value: \"Qwen\"").count(),
+            agent.matches("value: \"qwen\"").count(),
             1,
             "Agent 组 Qwen 应恰 1 处；实际切片：{agent}"
         );
         assert_eq!(
-            embedding.matches("value: \"Qwen\"").count(),
+            embedding.matches("value: \"qwen\"").count(),
             1,
             "Embedding 组 Qwen 应恰 1 处；实际切片：{embedding}"
+        );
+    }
+
+    /// 编辑弹窗 ProviderType 的 key 必须与创建页同口径（Display snake_case），
+    /// 禁止用 Debug 名（OpenAI/Jev）另起一套契约。
+    #[test]
+    fn provider_type_select_key_uses_display() {
+        let src = include_str!("model_provider_detail.rs");
+        let code = src.split("#[cfg(test)]").next().expect("code region");
+        assert_eq!(
+            code.matches("let edit_provider_type_init = p.provider_type.to_string();")
+                .count(),
+            1,
+            "回显初值必须走 Display，禁止 format!(\"{{:?}}\") 的 Debug 名"
+        );
+        assert!(
+            !code.contains("format!(\"{:?}\", p.provider_type)"),
+            "Debug 名旧形态必须消失"
+        );
+        // 三组 option 的 value 全为 snake_case：不得残留 Debug 风格 key
+        assert!(
+            !code.contains("value: \"OpenAI\"")
+                && !code.contains("value: \"Qwen\"")
+                && !code.contains("value: \"Jev\"")
+                && !code.contains("value: \"FastEmbed\""),
+            "option value 不得残留 Debug 名"
+        );
+    }
+}
+
+#[cfg(test)]
+mod capability_badge_tests {
+    /// 详情页能力格必须走 ModelCapability 的 Display（agent/embedding/decision 三态），
+    /// 禁止写死 if is_embedding else agent —— Decision 曾被误渲染为 agent。
+    #[test]
+    fn capability_badge_uses_enum_display() {
+        let src = include_str!("model_provider_detail.rs");
+        let code = src.split("#[cfg(test)]").next().expect("code region");
+        assert_eq!(
+            code.matches("\"{p.capability}\"").count(),
+            1,
+            "能力徽标必须且只能用枚举 Display 渲染"
+        );
+        assert!(
+            !code.contains("span { class: \"badge orz-tag badge-sm\", \"agent\" }"),
+            "能力列写死 agent 的旧形态必须消失"
         );
     }
 }
