@@ -88,10 +88,11 @@ fn SkillCard(
     let skill_desc = skill.description.clone();
     let tags = skill.tags.clone();
     let is_expired = matches!(skill.status, SkillStatus::Expired);
-    let (status_label, status_badge_cls) = match skill.status {
-        SkillStatus::Expired => ("已过期", "badge hud-badge badge-error"),
-        SkillStatus::Published => ("已发布", "badge hud-badge badge-success"),
-        SkillStatus::Draft => ("草稿", "badge hud-badge badge-info badge-outline"),
+    let status_label = crate::utils::status::skill_status_text(skill.status);
+    let status_badge_cls = match skill.status {
+        SkillStatus::Expired => "badge hud-badge badge-error",
+        SkillStatus::Published => "badge hud-badge badge-success",
+        SkillStatus::Draft => "badge hud-badge badge-info badge-outline",
     };
     // 过期副本无绑定安装关系，不显示「卸载」；过期的卸载没有语义，也避免用户以为能卸载而 API 失败。
     let show_uninstall = !is_expired;

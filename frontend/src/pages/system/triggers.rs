@@ -18,6 +18,7 @@ use crate::components::modal::Modal;
 use crate::components::state::{EmptyState, Loading};
 use crate::layouts::app_layout::AppLayout;
 use crate::store::toast::use_toast;
+use crate::utils::status::trigger_type_text;
 use common::api::{
     CreateCronTriggerRequest, ListAgentsRequest, ListCronTriggersRequest,
     ListCronTriggersResponseItem, QueryScheduleRequest, QueryScheduleResponse,
@@ -128,15 +129,6 @@ fn parse_payload(payload: &str) -> (String, String, String) {
 /// 当前选中的系统动作模板（`custom` 或无匹配返回 None）
 fn selected_template(value: &str) -> Option<&'static SystemActionTemplate> {
     system_action_template(value)
-}
-
-fn trigger_type_text(t: TriggerType) -> &'static str {
-    match t {
-        TriggerType::Once => "一次性",
-        TriggerType::Cron => "Cron",
-        TriggerType::Interval => "间隔",
-        TriggerType::Schedule => "日程",
-    }
 }
 
 fn trigger_type_badge_class(t: TriggerType) -> &'static str {
@@ -941,7 +933,7 @@ pub fn SystemTriggers() -> Element {
                                                                     "{time_label} {occ.name}"
                                                                 }
                                                                 div { class: "text-base-content/50",
-                                                                    if occ.behavior == TriggerBehavior::AsyncNotify { "通知" } else { "唤醒" }
+                                                                    "{behavior_text(occ.behavior)}"
                                                                 }
                                                             }
                                                         }

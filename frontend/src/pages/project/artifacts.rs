@@ -9,19 +9,12 @@ use crate::components::modal::Modal;
 use crate::components::state::{EmptyState, Loading};
 use crate::layouts::app_layout::AppLayout;
 use crate::store::toast::use_toast;
+use crate::utils::status::artifact_source_text;
 use crate::utils::{format_datetime, format_file_size};
 use common::api::{
     ArtifactDetail, CreateArtifactRequest, ListProjectsRequest, ListProjectsResponseItem,
 };
 use common::enums::ArtifactSourceType;
-
-fn source_type_text(source_type: ArtifactSourceType) -> &'static str {
-    match source_type {
-        ArtifactSourceType::Attachment => "附件",
-        ArtifactSourceType::GeneratedContent => "生成内容",
-        ArtifactSourceType::RemoteUrl => "远程链接",
-    }
-}
 
 #[component]
 pub fn ProjectArtifacts() -> Element {
@@ -189,7 +182,7 @@ pub fn ProjectArtifacts() -> Element {
                                                         "{description}"
                                                     }
                                                 }
-                                                td { "data-label": "来源类型", span { class: "badge orz-tag badge-sm", "{source_type_text(source_type)}" } }
+                                                td { "data-label": "来源类型", span { class: "badge orz-tag badge-sm", "{artifact_source_text(source_type)}" } }
                                                 td { class: "font-mono text-base-content/70", "data-label": "文件大小", "{format_file_size(file_size)}" }
                                                 td { class: "font-mono text-base-content/70", "data-label": "创建时间", "{format_datetime(created_at)}" }
                                                 td { "data-label": "操作",

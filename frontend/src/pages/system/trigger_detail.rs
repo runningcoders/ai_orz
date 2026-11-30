@@ -18,6 +18,7 @@ use crate::components::hud::{HudPanel, PageHeader, StatReadout};
 use crate::components::state::{EmptyState, Loading};
 use crate::layouts::app_layout::AppLayout;
 use crate::store::toast::use_toast;
+use crate::utils::status::trigger_type_text;
 use common::api::{
     QueryTriggerExecResponse, QueryTriggerExecStatsResponse, UpdateCronTriggerRequest,
     UpdateScheduleRequest,
@@ -34,15 +35,6 @@ fn format_time(ts_ms: i64) -> String {
         return "-".to_string();
     }
     crate::utils::time::format_datetime_full(ts_ms)
-}
-
-fn trigger_type_text(t: TriggerType) -> &'static str {
-    match t {
-        TriggerType::Once => "一次性",
-        TriggerType::Cron => "Cron",
-        TriggerType::Interval => "间隔",
-        TriggerType::Schedule => "日程",
-    }
 }
 
 fn schedule_text(t: TriggerType, cron: &str, interval: Option<i64>, run_at: Option<i64>) -> String {

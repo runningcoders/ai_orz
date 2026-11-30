@@ -10,8 +10,9 @@ use crate::components::mcp_server_edit_modal::{McpServerEditModal, McpServerEdit
 use crate::components::state::{EmptyState, Loading};
 use crate::layouts::app_layout::AppLayout;
 use crate::store::toast::use_toast;
+use crate::utils::status::{mcp_status_text, mcp_transport_text};
 use common::api::{GetMcpServerResponse, UpdateMcpServerStatusRequest};
-use common::enums::{McpServerStatus, McpTransport};
+use common::enums::McpServerStatus;
 use dioxus::prelude::*;
 use dioxus_router::{Link, use_navigator};
 
@@ -157,11 +158,11 @@ pub fn FinanceMcpServerDetail(id: String) -> Element {
                                 div { class: "grid grid-cols-1 md:grid-cols-2 gap-4",
                                     div {
                                         div { class: "text-sm text-base-content/60", "传输方式" }
-                                        div { class: "font-mono", "{transport_text(s.transport)}" }
+                                        div { class: "font-mono", "{mcp_transport_text(s.transport)}" }
                                     }
                                     div {
                                         div { class: "text-sm text-base-content/60", "状态" }
-                                        div { span { class: "{mcp_status_badge(s.status)}", "{status_text(s.status)}" } }
+                                        div { span { class: "{mcp_status_badge(s.status)}", "{mcp_status_text(s.status)}" } }
                                     }
                                     div { class: "md:col-span-2",
                                         div { class: "text-sm text-base-content/60 mb-1", "配置" }
@@ -243,21 +244,6 @@ pub fn FinanceMcpServerDetail(id: String) -> Element {
                 on_cancel: move |_| show_delete_confirm.set(false),
             }
         }
-    }
-}
-
-fn transport_text(t: McpTransport) -> &'static str {
-    match t {
-        McpTransport::Stdio => "Stdio",
-        McpTransport::StreamableHttp => "Streamable HTTP",
-    }
-}
-
-fn status_text(s: McpServerStatus) -> &'static str {
-    match s {
-        McpServerStatus::Enabled => "启用",
-        McpServerStatus::Disabled => "禁用",
-        McpServerStatus::Deleted => "已删除",
     }
 }
 

@@ -640,7 +640,7 @@ pub fn FinanceMessageChannelDetail(id: String) -> Element {
                             }
                             div {
                                 div { class: "text-sm text-base-content/60", "状态" }
-                                div { span { class: "{channel_status_badge(c.status)}", "{status_text(c.status)}" } }
+                                div { span { class: "{channel_status_badge(c.status)}", "{channel_status_text(c.status)}" } }
                             }
                             if let Some(url) = &c.webhook_url {
                                 div {
@@ -1254,25 +1254,6 @@ fn identity_mode_text(mode: Option<&str>) -> &'static str {
         Some("bot") => "应用身份（bot）",
         Some("user") => "用户身份（user）",
         _ => "自动（auto）",
-    }
-}
-
-fn channel_type_text(t: ChannelType) -> &'static str {
-    match t {
-        ChannelType::Lark => "飞书",
-        ChannelType::Wechat => "微信",
-        ChannelType::Slack => "Slack",
-        ChannelType::Email => "邮件",
-        ChannelType::Webhook => "Webhook",
-        ChannelType::A2aCallback => "A2A 回调",
-    }
-}
-
-fn status_text(s: ChannelStatus) -> &'static str {
-    match s {
-        ChannelStatus::Active => "启用",
-        ChannelStatus::Disabled => "禁用",
-        ChannelStatus::Deleted => "已删除",
     }
 }
 

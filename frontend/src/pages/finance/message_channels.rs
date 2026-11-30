@@ -15,6 +15,7 @@
 
 use crate::components::hud::PageHeader;
 use crate::components::hud::{HudCallout, HudPanel};
+use crate::utils::status::{channel_status_text, channel_type_text};
 use dioxus::prelude::*;
 use dioxus_router::Link;
 
@@ -428,13 +429,10 @@ pub fn FinanceMessageChannels() -> Element {
                                             rsx! {
                                                 tr { key: "{id}",
                                                     td { class: "font-semibold", "{channel_name}" }
-                                                    td { span { class: "badge orz-tag badge-sm", "{channel_type}" } }
+                                                    td { span { class: "badge orz-tag badge-sm", "{channel_type_text(channel_type)}" } }
                                                     // 凭证列：按类型渲染引用凭证（名称 + 可点击 ID），未绑定/不适用各有兜底
                                                     td { {credential_cell} }
-                                                    td {
-                                                        if is_active { span { class: "badge hud-badge badge-success", "启用" } }
-                                                        else { span { class: "badge hud-badge badge-error", "禁用" } }
-                                                    }
+                                                    td { span { class: "badge hud-badge", if is_active { "badge-success" } else { "badge-error" }, "{channel_status_text(status)}" } }
                                                     td { class: "flex gap-2 items-center",
                                                         Link {
                                                             class: "btn hud-btn btn-ghost btn-sm",

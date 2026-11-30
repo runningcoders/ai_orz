@@ -21,6 +21,7 @@ use crate::components::state::{EmptyState, Loading};
 use crate::layouts::app_layout::AppLayout;
 use crate::store::toast::use_toast;
 use crate::utils::format_datetime_full as format_timestamp;
+use crate::utils::status::{mcp_status_text, mcp_transport_text};
 use common::api::{
     CreateMcpServerRequest, McpServerConfigDto, McpServerListItem, UpdateMcpServerStatusRequest,
 };
@@ -227,15 +228,9 @@ pub fn FinanceMcpServers() -> Element {
                                         rsx! {
                                             tr { key: "{id}",
                                                 td { class: "font-semibold", "{name}" }
-                                                td { span { class: "badge orz-tag badge-sm", "{transport}" } }
+                                                td { span { class: "badge orz-tag badge-sm", "{mcp_transport_text(transport)}" } }
                                                 td { span { class: "text-sm text-base-content/70 truncate block", "{config_display}" } }
-                                                td {
-                                                    if is_enabled {
-                                                        span { class: "badge hud-badge badge-success", "启用" }
-                                                    } else {
-                                                        span { class: "badge hud-badge badge-error", "禁用" }
-                                                    }
-                                                }
+                                                td { span { class: "badge hud-badge", if is_enabled { "badge-success" } else { "badge-error" }, "{mcp_status_text(status)}" } }
                                                 td { span { class: "text-sm text-base-content/70 whitespace-nowrap", "{format_timestamp(created_at)}" } }
                                                 td { class: "flex gap-2 items-center",
                                                     Link {
