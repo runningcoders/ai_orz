@@ -21,12 +21,7 @@ pub async fn get_user_by_username(
 
     let user_response = user.map(|u| {
         let role = u.user_role();
-        let role_name = match role {
-            common::enums::UserRole::Member => "成员",
-            common::enums::UserRole::Admin => "管理员",
-            common::enums::UserRole::SuperAdmin => "超级管理员",
-        }
-        .to_string();
+        let role_name = role.display_name().to_string();
 
         common::api::UserInfoResponse {
             user_id: u.id.clone(),
