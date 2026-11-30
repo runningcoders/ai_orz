@@ -2,7 +2,11 @@
 
 use common::api::{AuthorizationStatusDto, ToolCallStatusDto};
 use common::enums::AgentStatus;
-use common::enums::skill::SkillAuthorType;
+use common::enums::artifact::ArtifactSourceType;
+use common::enums::cron_trigger::TriggerType;
+use common::enums::mcp_server::{McpServerStatus, McpTransport};
+use common::enums::message_channel::{ChannelStatus, ChannelType};
+use common::enums::skill::{SkillAuthorType, SkillStatus};
 
 /// Agent 生命周期状态中文文案（0=已删除, 1=面试中, 2=待入职, 3=已入职, 4=已离职,
 /// 5=待离职, 6=初创）
@@ -420,9 +424,124 @@ pub fn capability_desc(cap: &str) -> String {
     }
 }
 
+/// 消息渠道类型中文文案（列表 / 详情共用，单一事实源）。
+/// Display 给的是机器值（lark / a2a_callback…），展示层统一转中文。
+pub fn channel_type_text(t: ChannelType) -> &'static str {
+    match t {
+        ChannelType::Lark => "飞书",
+        ChannelType::Wechat => "微信",
+        ChannelType::Slack => "Slack",
+        ChannelType::Email => "邮件",
+        ChannelType::Webhook => "Webhook",
+        ChannelType::A2aCallback => "A2A 回调",
+    }
+}
+
+/// 消息渠道状态中文文案（列表 / 详情共用，单一事实源）。
+pub fn channel_status_text(s: ChannelStatus) -> &'static str {
+    match s {
+        ChannelStatus::Active => "启用",
+        ChannelStatus::Disabled => "禁用",
+        ChannelStatus::Deleted => "已删除",
+    }
+}
+
+/// MCP 传输协议中文文案（列表 / 详情共用，单一事实源）。
+pub fn mcp_transport_text(t: McpTransport) -> &'static str {
+    match t {
+        McpTransport::Stdio => "Stdio",
+        McpTransport::StreamableHttp => "Streamable HTTP",
+    }
+}
+
+/// MCP 服务状态中文文案（列表 / 详情共用，单一事实源）。
+pub fn mcp_status_text(s: McpServerStatus) -> &'static str {
+    match s {
+        McpServerStatus::Enabled => "启用",
+        McpServerStatus::Disabled => "禁用",
+        McpServerStatus::Deleted => "已删除",
+    }
+}
+
+/// 触发器类型中文文案（列表 / 详情共用，单一事实源）。
+pub fn trigger_type_text(t: TriggerType) -> &'static str {
+    match t {
+        TriggerType::Once => "一次性",
+        TriggerType::Cron => "Cron",
+        TriggerType::Interval => "间隔",
+        TriggerType::Schedule => "日程",
+    }
+}
+
+/// 技能状态中文文案（详情页 / Agent 卡片共用，单一事实源）。
+pub fn skill_status_text(status: SkillStatus) -> &'static str {
+    match status {
+        SkillStatus::Draft => "草稿",
+        SkillStatus::Published => "已发布",
+        SkillStatus::Expired => "已过期",
+    }
+}
+
+/// 产物来源类型中文文案（列表 / 详情共用，单一事实源）。
+pub fn artifact_source_text(t: ArtifactSourceType) -> &'static str {
+    match t {
+        ArtifactSourceType::Attachment => "附件",
+        ArtifactSourceType::GeneratedContent => "生成内容",
+        ArtifactSourceType::RemoteUrl => "远程链接",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn channel_text_maps_all_variants() {
+        assert_eq!(channel_type_text(ChannelType::Lark), "飞书");
+        assert_eq!(channel_type_text(ChannelType::Wechat), "微信");
+        assert_eq!(channel_type_text(ChannelType::Slack), "Slack");
+        assert_eq!(channel_type_text(ChannelType::Email), "邮件");
+        assert_eq!(channel_type_text(ChannelType::Webhook), "Webhook");
+        assert_eq!(channel_type_text(ChannelType::A2aCallback), "A2A 回调");
+
+        assert_eq!(channel_status_text(ChannelStatus::Active), "启用");
+        assert_eq!(channel_status_text(ChannelStatus::Disabled), "禁用");
+        assert_eq!(channel_status_text(ChannelStatus::Deleted), "已删除");
+    }
+
+    #[test]
+    fn shared_enum_text_maps_all_variants() {
+        assert_eq!(trigger_type_text(TriggerType::Once), "一次性");
+        assert_eq!(trigger_type_text(TriggerType::Cron), "Cron");
+        assert_eq!(trigger_type_text(TriggerType::Interval), "间隔");
+        assert_eq!(trigger_type_text(TriggerType::Schedule), "日程");
+
+        assert_eq!(skill_status_text(SkillStatus::Draft), "草稿");
+        assert_eq!(skill_status_text(SkillStatus::Published), "已发布");
+        assert_eq!(skill_status_text(SkillStatus::Expired), "已过期");
+
+        assert_eq!(artifact_source_text(ArtifactSourceType::Attachment), "附件");
+        assert_eq!(
+            artifact_source_text(ArtifactSourceType::GeneratedContent),
+            "生成内容"
+        );
+        assert_eq!(
+            artifact_source_text(ArtifactSourceType::RemoteUrl),
+            "远程链接"
+        );
+    }
+
+    #[test]
+    fn mcp_text_maps_all_variants() {
+        assert_eq!(mcp_transport_text(McpTransport::Stdio), "Stdio");
+        assert_eq!(
+            mcp_transport_text(McpTransport::StreamableHttp),
+            "Streamable HTTP"
+        );
+        assert_eq!(mcp_status_text(McpServerStatus::Enabled), "启用");
+        assert_eq!(mcp_status_text(McpServerStatus::Disabled), "禁用");
+        assert_eq!(mcp_status_text(McpServerStatus::Deleted), "已删除");
+    }
 
     #[test]
     fn tool_call_status_variants() {

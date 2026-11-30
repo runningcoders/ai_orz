@@ -337,11 +337,7 @@ pub fn FinanceModelProviders() -> Element {
                                                     }
                                                 }
                                                 td {
-                                                    if is_embedding {
-                                                        span { class: "badge orz-tag badge-sm", "embedding" }
-                                                    } else {
-                                                        span { class: "badge orz-tag badge-sm", "agent" }
-                                                    }
+                                                    span { class: "badge orz-tag badge-sm", "{p.capability}" }
                                                 }
                                                 td { class: "font-mono", "{pmodel}" }
                                                 td {
@@ -1058,6 +1054,26 @@ mod decision_provider_option_tests {
                 .count(),
             1,
             "锁回 Jev 只应保留条件分支内一处"
+        );
+    }
+}
+
+#[cfg(test)]
+mod capability_badge_tests {
+    /// 能力列必须走 ModelCapability 的 Display（agent/embedding/decision 三态），
+    /// 禁止写死 if is_embedding else agent —— Decision 曾被误渲染为 agent。
+    #[test]
+    fn capability_badge_uses_enum_display() {
+        let src = include_str!("model_providers.rs");
+        let code = src.split("#[cfg(test)]").next().expect("code region");
+        assert_eq!(
+            code.matches("\"{p.capability}\"").count(),
+            1,
+            "能力徽标必须且只能用枚举 Display 渲染"
+        );
+        assert!(
+            !code.contains("span { class: \"badge orz-tag badge-sm\", \"agent\" }"),
+            "能力列写死 agent 的旧形态必须消失"
         );
     }
 }

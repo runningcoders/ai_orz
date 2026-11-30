@@ -48,11 +48,7 @@ impl UserPo {
     /// 所有字段使用统一的【】标识格式，便于大模型识别和提取
     /// 敏感信息（密码哈希等）不会暴露
     pub fn to_basic_info_prompt(&self) -> String {
-        let role_name = match self.role {
-            UserRole::SuperAdmin => "超级管理员",
-            UserRole::Admin => "管理员",
-            UserRole::Member => "成员",
-        };
+        let role_name = self.role.display_name();
 
         let mut parts = vec![
             format!("【用户 ID】{}", self.id),

@@ -119,18 +119,13 @@ fn provider_bubble_card_content(provider: &GetModelProviderResponse) -> Element 
     let pid = provider.id.clone();
     let desc = provider.description.clone().filter(|s| !s.is_empty());
     let ptype = provider.provider_type.to_string();
-    let cap_label = if provider.capability.is_embedding() {
-        "embedding"
-    } else {
-        "agent"
-    };
     rsx! {
         div { class: "space-y-2",
             div { class: "space-y-1 min-w-0",
                 div { class: "font-semibold truncate", "{provider.name}" }
                 div { class: "flex flex-wrap items-center gap-1",
                     span { class: "badge orz-tag badge-sm", "{ptype}" }
-                    span { class: "badge orz-tag badge-sm", "{cap_label}" }
+                    span { class: "badge orz-tag badge-sm", "{provider.capability}" }
                     span { class: "font-mono text-xs text-base-content/60 truncate", "{provider.model_name}" }
                 }
             }
@@ -189,5 +184,25 @@ fn provider_stats_grid(stats: Option<&ModelCallStats>) -> Element {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod capability_badge_tests {
+    /// 气泡能力徽标必须走 ModelCapability 的 Display（agent/embedding/decision 三态），
+    /// 禁止写死 if is_embedding else agent —— Decision 曾被误渲染为 agent。
+    #[test]
+    fn capability_badge_uses_enum_display() {
+        let src = include_str!("model_provider_bubble.rs");
+        let code = src.split("#[cfg(test)]").next().expect("code region");
+        assert_eq!(
+            code.matches("\"{provider.capability}\"").count(),
+            1,
+            "能力徽标必须且只能用枚举 Display 渲染"
+        );
+        assert!(
+            !code.contains("cap_label"),
+            "能力列写死 agent 的旧形态必须消失"
+        );
     }
 }

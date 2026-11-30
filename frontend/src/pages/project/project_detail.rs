@@ -30,14 +30,6 @@ use common::api::{
 };
 use common::enums::{ArtifactSourceType, ProjectStatus, TaskStatus};
 
-fn artifact_source_type_text(source_type: ArtifactSourceType) -> &'static str {
-    match source_type {
-        ArtifactSourceType::Attachment => "附件",
-        ArtifactSourceType::GeneratedContent => "生成内容",
-        ArtifactSourceType::RemoteUrl => "远程链接",
-    }
-}
-
 /// 给 GetProjectRequest 注入统计参数（详情页时间筛选器产出，毫秒闭区间）。
 ///
 /// 聚合粒度随窗口跨度自动选择（≤3 小时按分钟 / ≤2 天按小时 / 否则按天），
@@ -763,7 +755,7 @@ pub fn ProjectDetail(id: String) -> Element {
                                                                 "{artifact_description}"
                                                             }
                                                         }
-                                                        td { "data-label": "来源类型", span { class: "badge orz-tag badge-sm", "{artifact_source_type_text(artifact_source_type)}" } }
+                                                        td { "data-label": "来源类型", span { class: "badge orz-tag badge-sm", "{crate::utils::status::artifact_source_text(artifact_source_type)}" } }
                                                         td { "data-label": "文件大小", "{format_file_size(artifact_file_size)}" }
                                                         td { "data-label": "创建时间", span { class: "font-mono text-base-content/70", "{format_datetime(artifact_created_at)}" } }
                                                         td { "data-label": "操作",

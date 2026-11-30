@@ -142,13 +142,9 @@ pub fn file_type_text(file_type: FileType) -> &'static str {
     }
 }
 
-/// 来源类型中文文案。
+/// 来源类型中文文案：转发公共映射，避免多处维护同一份文案。
 pub fn source_type_text(source_type: ArtifactSourceType) -> &'static str {
-    match source_type {
-        ArtifactSourceType::Attachment => "附件",
-        ArtifactSourceType::GeneratedContent => "生成内容",
-        ArtifactSourceType::RemoteUrl => "远程链接",
-    }
+    crate::utils::status::artifact_source_text(source_type)
 }
 
 /// 预览区标题。

@@ -15,6 +15,7 @@ use crate::components::skill_content_input_editor::SkillContentInputEditor;
 use crate::components::state::{EmptyState, Loading};
 use crate::layouts::app_layout::AppLayout;
 use crate::store::toast::use_toast;
+use crate::utils::status::skill_status_text;
 use common::api::{
     GetSkillFileContentRequest, PublishSkillRequest, SkillContentInput,
     UpdateSkillFileContentRequest, UpdateSkillRequest,
@@ -535,15 +536,6 @@ fn copy_to_clipboard(content: &str, toast: crate::store::toast::ToastState) {
         });
     } else {
         toast.error("剪贴板不可用");
-    }
-}
-
-fn skill_status_text(status: common::enums::SkillStatus) -> &'static str {
-    use common::enums::SkillStatus::*;
-    match status {
-        Draft => "草稿",
-        Published => "已发布",
-        Expired => "已过期",
     }
 }
 

@@ -11,14 +11,9 @@ use crate::hooks::use_workspace_data::WorkspaceData;
 use crate::utils::{in_project_context, is_from_me};
 use common::api::MessageListItem;
 
-/// Project 状态标签
+/// Project 状态标签：转发公共映射，避免与 status.rs 各维护一份文案。
 pub fn project_status_label(status: i32) -> &'static str {
-    match status {
-        1 => "进行中",
-        2 => "已完成",
-        3 => "已归档",
-        _ => "未知",
-    }
+    crate::utils::status::project_status_text(status)
 }
 
 /// 顶栏聚合指标的时间窗口（分钟）
@@ -45,14 +40,9 @@ pub fn runtime_metric(label: &str, value: String, accent: Option<&str>) -> Eleme
     }
 }
 
-/// Agent 运行时状态标签
+/// Agent 运行时状态标签：转发公共映射，避免与 status.rs 各维护一份文案。
 pub fn agent_runtime_label(runtime_state: i32) -> &'static str {
-    match runtime_state {
-        0 => "空闲",
-        1 => "休息中",
-        2 => "忙碌",
-        _ => "未知",
-    }
+    crate::utils::status::agent_runtime_text(runtime_state)
 }
 
 /// 运行中 Agent 过滤按钮的 active class

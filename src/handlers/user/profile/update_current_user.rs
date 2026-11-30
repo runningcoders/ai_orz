@@ -5,7 +5,6 @@ use crate::service::domain::organization;
 use ai_orz_macros::{generate_http_handler, register_handler_tool};
 use common::api::{UpdateCurrentUserRequest, UpdateCurrentUserResponse, UserInfoResponse};
 use common::constants::utils;
-use common::enums::UserRole;
 use common::error::Result;
 
 /// Update current user's own information (display name, email, password)
@@ -67,12 +66,7 @@ pub async fn update_current_user(
     domain.user_manage().update_user(ctx, &user).await?;
 
     let role = user.user_role();
-    let role_name = match role {
-        UserRole::Member => "成员",
-        UserRole::Admin => "管理员",
-        UserRole::SuperAdmin => "超级管理员",
-    }
-    .to_string();
+    let role_name = role.display_name().to_string();
 
     let info = UserInfoResponse {
         user_id: user.id.clone(),

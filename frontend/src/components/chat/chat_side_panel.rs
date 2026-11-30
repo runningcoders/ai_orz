@@ -73,7 +73,7 @@ use common::api::{
     ArtifactDetail, GetAgentRequest, GetAgentResponse, GetProjectRequest, GetProjectResponse,
     GetTaskRequest, GetTaskResponse, PaginationParams, TaskListItem, TaskQueryRequest,
 };
-use common::enums::{ArtifactSourceType, AssigneeType, TaskStatus};
+use common::enums::{AssigneeType, TaskStatus};
 use common::models::{AgentStats, ModelCallStats};
 
 /// SSE 消息触发的防抖刷新等待时长（毫秒）
@@ -124,15 +124,6 @@ struct ArtifactPreviewScope {
     project_name: String,
     /// 当前打开的预览目标；`None` = 没有弹窗
     target: Signal<Option<ArtifactPreviewTarget>>,
-}
-
-/// 产物来源类型中文文案
-fn artifact_source_type_text(source_type: ArtifactSourceType) -> &'static str {
-    match source_type {
-        ArtifactSourceType::Attachment => "附件",
-        ArtifactSourceType::GeneratedContent => "生成内容",
-        ArtifactSourceType::RemoteUrl => "远程链接",
-    }
 }
 
 /// 侧栏 Tab 序列（索引 ↔ 名称的唯一事实源）
@@ -1305,7 +1296,7 @@ fn artifacts_tab(
 fn ArtifactRow(artifact: ArtifactDetail, on_open: EventHandler<ArtifactDetail>) -> Element {
     let payload = artifact.clone();
     let name = artifact.name.clone();
-    let source_text = artifact_source_type_text(artifact.source_type);
+    let source_text = crate::utils::status::artifact_source_text(artifact.source_type);
     let size = format_file_size(artifact.file_size);
     let created = format_timestamp(Some(artifact.created_at));
     rsx! {
@@ -1519,6 +1510,7 @@ pub(crate) fn AgentInfoTab(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use common::enums::ArtifactSourceType;
     use common::enums::FileType;
 
     #[test]

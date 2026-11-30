@@ -21,6 +21,7 @@ use crate::components::markdown::MarkdownRenderer;
 use crate::components::state::{EmptyState, Loading};
 use crate::layouts::app_layout::AppLayout;
 use crate::store::toast::use_toast;
+use crate::utils::status::artifact_source_text;
 use common::api::UpdateArtifactRequest;
 use common::enums::{ArtifactSourceType, FileType};
 
@@ -215,7 +216,7 @@ pub fn ProjectArtifactDetail(id: String) -> Element {
                         div { class: "grid grid-cols-1 md:grid-cols-2 gap-4 mt-4",
                             div { div { class: "text-sm text-base-content/60", "描述" }, MarkdownRenderer { content: a.description.clone(), compact: true } }
                             div { div { class: "text-sm text-base-content/60", "文件大小" }, div { class: "font-mono", "{crate::utils::format_file_size(a.file_size)}" } }
-                            div { div { class: "text-sm text-base-content/60", "来源类型" }, span { class: "badge orz-tag badge-sm", "{source_type_text(a.source_type)}" } }
+                            div { div { class: "text-sm text-base-content/60", "来源类型" }, span { class: "badge orz-tag badge-sm", "{artifact_source_text(a.source_type)}" } }
                             div { div { class: "text-sm text-base-content/60", "MIME 类型" }, div { class: "font-mono", "{a.mime_type}" } }
                             div { div { class: "text-sm text-base-content/60", "创建时间" }, div { class: "font-mono", "{crate::utils::format_datetime(a.created_at)}" } }
                         }
@@ -393,13 +394,5 @@ pub fn ProjectArtifactDetail(id: String) -> Element {
                 EmptyState { icon: "📦".to_string(), message: "该产物不存在或无权访问" }
             }
         }
-    }
-}
-
-fn source_type_text(t: ArtifactSourceType) -> &'static str {
-    match t {
-        ArtifactSourceType::Attachment => "附件",
-        ArtifactSourceType::GeneratedContent => "生成内容",
-        ArtifactSourceType::RemoteUrl => "远程链接",
     }
 }
