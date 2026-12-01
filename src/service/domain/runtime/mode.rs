@@ -1,11 +1,12 @@
 //! Runtime 运行模式切换（Domain 单点）
 //!
-//! `mode` 与 `state` 正交：这里只翻状态位，不创建反射 session、不抢占 Busy、
-//! 不取消正在跑的思考。常驻循环本体在 `pkg::reflex::ReflexSession`，由调用方持有；
-//! 首期刻意不在这里装配它，避免把「模式标记」与「会话生命周期」耦成一张全局表。
+//! `mode` 与 `state` 正交：这里翻状态位并调用 `ReflexHost` 启停常驻会话，
+//! 不抢占 Busy、不取消正在跑的思考。会话由 `ReflexHost` 独占持有，handler 不碰；
+//! 状态位与会话生命周期在这一个 Domain 入口里成对变更，避免前端看到模式却没循环。
 
 use crate::pkg::RequestContext;
 use crate::pkg::agent_runtime_state::AgentRuntimeStateManager;
+use crate::pkg::reflex::ReflexHost;
 use crate::service::domain::runtime::RuntimeDomainImpl;
 use common::enums::AgentRuntimeMode;
 use common::error::{Result, err};
@@ -39,12 +40,14 @@ impl RuntimeDomainImpl {
         self.ensure_agent_exists(&ctx, agent_id).await?;
 
         let changed = AgentRuntimeStateManager::global().enter_reflex(agent_id);
+        let started = ReflexHost::global().ensure_started(agent_id);
         log_info!(
             &ctx,
             "enter_reflex",
             agent_id = %agent_id,
             changed = changed,
-            "反射模式状态位已设置（常驻循环由调用方持有，本期不在此启动）"
+            started = started,
+            "反射模式状态位已设置，会话宿主已确保启动"
         );
 
         Ok(if changed {
@@ -62,13 +65,15 @@ impl RuntimeDomainImpl {
     ) -> Result<RuntimeModeOutcome> {
         self.ensure_agent_exists(&ctx, agent_id).await?;
 
+        let stopped = ReflexHost::global().stop(agent_id).await;
         let changed = AgentRuntimeStateManager::global().exit_reflex(agent_id);
         log_info!(
             &ctx,
             "exit_reflex",
             agent_id = %agent_id,
             changed = changed,
-            "反射模式状态位已清除（不影响正在进行的 Busy 思考）"
+            stopped = stopped,
+            "反射会话已停机，模式位已清除（不影响正在进行的 Busy 思考）"
         );
 
         Ok(if changed {

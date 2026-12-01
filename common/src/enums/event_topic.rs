@@ -83,6 +83,10 @@ pub enum EventTopic {
     MemoryTermsWritten,
     /// `policy.exec`（策略执行裁决：策略名 / 关键摘要 / 结果，转 DuckDB 统计）
     PolicyExec,
+    /// `agent.reflex.input`（反射快通道输入，单一输入网关发布）
+    AgentReflexInput,
+    /// `agent.reflex.output`（反射快通道响应，ReflexHost 发布）
+    AgentReflexOutput,
 }
 
 impl EventTopic {
@@ -112,6 +116,8 @@ impl EventTopic {
         EventTopic::A2aPollRequested,
         EventTopic::MemoryTermsWritten,
         EventTopic::PolicyExec,
+        EventTopic::AgentReflexInput,
+        EventTopic::AgentReflexOutput,
     ];
 
     /// 线格式：与历史 `EventKind` 的字符串一致
@@ -144,6 +150,8 @@ impl EventTopic {
             EventTopic::A2aPollRequested => "a2a.poll.requested",
             EventTopic::MemoryTermsWritten => "memory.terms.written",
             EventTopic::PolicyExec => "policy.exec",
+            EventTopic::AgentReflexInput => "agent.reflex.input",
+            EventTopic::AgentReflexOutput => "agent.reflex.output",
         }
     }
 
@@ -176,6 +184,8 @@ impl EventTopic {
             "a2a.poll.requested" => Some(EventTopic::A2aPollRequested),
             "memory.terms.written" => Some(EventTopic::MemoryTermsWritten),
             "policy.exec" => Some(EventTopic::PolicyExec),
+            "agent.reflex.input" => Some(EventTopic::AgentReflexInput),
+            "agent.reflex.output" => Some(EventTopic::AgentReflexOutput),
             _ => None,
         }
     }

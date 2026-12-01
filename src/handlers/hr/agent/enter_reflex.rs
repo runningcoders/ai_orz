@@ -1,6 +1,6 @@
 //! Handler: POST /api/v1/hr/agents/{id}/enter-reflex - 进入反射模式
 //!
-//! 首期只翻转正交状态位，常驻循环由调用方持有，不在此启动。
+//! 经 Domain 同时翻转正交状态位并确保常驻会话已启动；handler 不持有会话。
 
 use crate::pkg::RequestContext;
 use crate::service::domain::runtime::domain;

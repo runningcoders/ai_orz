@@ -9,8 +9,10 @@
 //! 与 `runtime_data_bus_design.md` 的「不新增 static HashMap 总线」一致。
 //! 进程级只有 `AgentRuntimeInfo.mode` 这个正交状态位，不承载会话本身。
 
+pub mod host;
 pub mod session;
 pub mod signal;
 
+pub use host::ReflexHost;
 pub use session::{NoopReflexExecutor, ReflexExecutor, ReflexSession, ReflexTick};
 pub use signal::{DEFAULT_SIGNAL_CAPACITY, ReflexSignalSender, SensorSignal};

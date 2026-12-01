@@ -440,7 +440,7 @@ pub async fn cancel_thinking(
     .await
 }
 
-/// 进入反射模式（首期只切状态位，循环骨架待接入）
+/// 进入反射模式（切状态位并确保后端常驻会话已启动）
 /// POST /api/v1/hr/agents/{id}/enter-reflex
 pub async fn enter_reflex(req: RuntimeModeRequest) -> Result<RuntimeModeResponse, ApiError> {
     api_post(&format!("/api/v1/hr/agents/{}/enter-reflex", req.id), &()).await

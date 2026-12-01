@@ -93,7 +93,7 @@ pub fn RuntimePanel(props: RuntimePanelProps) -> Element {
         });
     };
 
-    // 运行模式切换：首期只切正交状态位（常驻循环骨架由调用方持有，尚未接线）
+    // 运行模式切换：后端同步翻状态位并启停常驻会话
     let agent_id_for_mode = props.agent_id.clone();
     let on_toggle_mode = move |_| {
         let target_reflex = status()

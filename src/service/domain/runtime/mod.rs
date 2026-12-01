@@ -79,7 +79,7 @@ pub trait RuntimeDomain: Send + Sync + Debug {
     /// `cancel_thinking` 共用同一个实现，判据只写一遍。
     async fn cancel_thinking(&self, ctx: RequestContext, agent_id: &str) -> Result<CancelOutcome>;
 
-    /// 进入反射模式（正交状态位；不启动会话、不抢占 Busy）
+    /// 进入反射模式（翻正交状态位 + 确保会话启动；不抢占 Busy）
     ///
     /// 幂等：已经是 Reflex 时返回 `Unchanged(Reflex)`；目标不存在返回 `NotFound`。
     async fn enter_reflex(
