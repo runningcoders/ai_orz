@@ -1,8 +1,12 @@
+use std::sync::Arc;
+use std::time::Duration;
+
 use common::enums::EventTopic;
 
 use super::ReflexHost;
 use crate::models::events::{ReflexInputEvent, ReflexOutputEvent};
 use crate::pkg::RequestContext;
+use crate::pkg::agent_runtime_state::AgentRuntimeStateManager;
 use crate::pkg::aop::Event;
 use crate::pkg::reflex::SensorSignal;
 
@@ -72,4 +76,43 @@ async fn route_input_without_session_is_a_no_error_drop() {
         "丢弃事件不应顺手创建 session"
     );
     host.stop("agent-1").await;
+}
+
+#[tokio::test]
+async fn supervisor_recovers_crashed_session_only_while_mode_is_reflex() {
+    crate::pkg::storage::test_support::init_for_test().await;
+    let host = Arc::new(ReflexHost::new());
+    host.start_supervisor();
+
+    let agent_id = "agent-supervisor-test";
+    AgentRuntimeStateManager::global().enter_reflex(agent_id);
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(
+        host.has_session(agent_id),
+        "mode=Reflex 时监督者应补齐未就绪的 session"
+    );
+
+    assert!(host.crash_session_for_test(agent_id).await);
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(
+        host.has_session(agent_id),
+        "意外结束的循环应被重建（仅恢复循环，不补信号）"
+    );
+
+    AgentRuntimeStateManager::global().exit_reflex(agent_id);
+    assert!(host.stop(agent_id).await);
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(
+        !host.has_session(agent_id),
+        "用户主动退出 reflex 后不得复活"
+    );
+
+    host.stop_supervisor().await;
+    AgentRuntimeStateManager::global().enter_reflex(agent_id);
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(
+        !host.has_session(agent_id),
+        "AOP 停机屏障后不得再建 session"
+    );
+    AgentRuntimeStateManager::global().exit_reflex(agent_id);
 }

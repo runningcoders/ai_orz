@@ -572,6 +572,17 @@ impl AgentRuntimeStateManager {
             .unwrap_or(AgentRuntimeMode::Standard)
     }
 
+    /// 列出处于 reflex 模式的 Agent（供会话监督者读期望态）
+    ///
+    /// ⚠️ 只读 id，不克隆运行时快照；不存在的条目天然不在集合内。
+    pub fn list_reflex_agents(&self) -> Vec<String> {
+        self.states
+            .iter()
+            .filter(|entry| entry.value().mode == AgentRuntimeMode::Reflex)
+            .map(|entry| entry.key().clone())
+            .collect()
+    }
+
     /// 获取 Agent 运行时信息
     pub fn get(&self, agent_id: &str) -> Option<AgentRuntimeInfo> {
         self.states.get(agent_id).map(|v| v.clone())

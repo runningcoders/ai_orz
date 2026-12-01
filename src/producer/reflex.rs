@@ -86,10 +86,13 @@ impl Producer for ReflexOutputProducer {
 
     async fn start(&self, sink: EventSink) -> Result<()> {
         self.host.bind_output_sink(sink);
+        self.host.start_supervisor();
         Ok(())
     }
 
     async fn stop(&self) -> Result<()> {
+        // 先停监督者并置屏障，再停会话；否则监督者可能在停机窗口把 session 拉回来。
+        self.host.stop_supervisor().await;
         self.host.stop_all().await;
         Ok(())
     }

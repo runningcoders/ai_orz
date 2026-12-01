@@ -129,6 +129,21 @@ impl ReflexSession {
             let _ = handle.await;
         }
     }
+
+    /// 会话是否需要宿主重建：主动停机过、或 tick task 意外结束。
+    ///
+    /// ⚠️ 只回答「健康状态」，不判断期望态——是否真重建由宿主查 `mode` 位决定，
+    /// 避免用户主动退出 reflex 后被监督者复活。
+    pub(crate) fn needs_recovery(&self) -> bool {
+        if self.loop_ctl.is_stopped() {
+            return true;
+        }
+        self.handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|handle| handle.is_finished())
+    }
 }
 
 #[cfg(test)]

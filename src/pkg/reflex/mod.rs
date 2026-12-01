@@ -15,6 +15,10 @@
 //! ⚠️ 会话表封装在 `ReflexHost` 的**私有字段**，不是散落在各处的 static 总线；
 //! Domain 只经宿主 `ensure_started` / `stop` 管理生命周期，不直接持有 session。
 //! 退出时先清 `AgentRuntimeInfo.mode` 再停机：清位后的未消费消息回退常规唤醒链路。
+//!
+//! ⚠️ 宿主内有半秒级监督者：期望态直接读 `mode` 位，发现 `Reflex` 但 session
+//! 缺失 / 循环意外结束就重建。用户退出或 Agent 删除后 `get_mode` 返回 `Standard`，
+//! **绝不复活**；AOP 停机屏障也会阻止重建。监督者只恢复循环，丢过的信号不补。
 
 pub mod host;
 pub mod route;

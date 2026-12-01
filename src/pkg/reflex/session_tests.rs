@@ -95,6 +95,7 @@ async fn session_runs_ticks_delivers_signals_and_stops_cleanly() {
     );
     tokio::time::sleep(Duration::from_millis(40)).await;
     session.stop().await;
+    assert!(session.needs_recovery(), "已停机的会话对监督者应报告需重建");
 
     assert!(executor.ticks() > 0, "tick 循环应实际跑过");
     assert!(executor.signals() > 0, "信号应被搬到 executor");
