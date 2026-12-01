@@ -93,6 +93,27 @@ impl ReflexOutputEvent {
             }),
         )
     }
+
+    /// 丢弃事件：快通道没有 session、channel 已满或接收端已停止时留痕。
+    ///
+    /// 只带诊断摘要（含 `message_id` 时透传，便于定位指导消息），**绝不回传正文**。
+    /// 丢弃不触发重建、不重投，这里只做可观测性出口。
+    pub fn dropped(agent_id: &str, signal: &SensorSignal, reason: &str) -> Self {
+        let mut payload = serde_json::json!({
+            "source": signal.source,
+            "kind": signal.kind,
+            "at_ms": signal.at_ms,
+            "reason": reason,
+        });
+        if let Some(message_id) = signal
+            .payload
+            .get("message_id")
+            .and_then(|value| value.as_str())
+        {
+            payload["message_id"] = serde_json::json!(message_id);
+        }
+        Self::new(agent_id, "signal_dropped", None, payload)
+    }
 }
 
 impl Event for ReflexOutputEvent {

@@ -8,11 +8,13 @@
 //! - 动作执行 / 旁路大脑 / 异步思考触发：**本期刻意留空**，后续在 executor 里补。
 //!
 //! ⚠️ reflex input topic 的消费者是 `ConsumeMode::Sync`：AOP 内联直投、**不排队**、不重试。
-//! 快通道丢一两帧可接受（下一帧即补），可靠性由 `messages` 落库 + 原 Async 队列负责。
+//! 没有会话 / channel 满 / 接收端停止就**直接丢**：用 `try_publish` 立即失败，不阻塞发布线程，
+//! 也不重建 session。丢弃经 `agent.reflex.output` 的 `signal_dropped` 事件留痕，指导类额外 warn；
+//! 已落库消息的可靠性仍由 `messages` + 常规 Async 队列负责。
 //!
-//! ⚠️ 本模块**不提供全局 session 登记表**：会话与发送端由调用方持有，
-//! 与 `runtime_data_bus_design.md` 的「不新增 static HashMap 总线」一致。
-//! 进程级只有 `AgentRuntimeInfo.mode` 这个正交状态位，不承载会话本身。
+//! ⚠️ 会话表封装在 `ReflexHost` 的**私有字段**，不是散落在各处的 static 总线；
+//! Domain 只经宿主 `ensure_started` / `stop` 管理生命周期，不直接持有 session。
+//! 退出时先清 `AgentRuntimeInfo.mode` 再停机：清位后的未消费消息回退常规唤醒链路。
 
 pub mod host;
 pub mod route;

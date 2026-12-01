@@ -2,6 +2,7 @@ use common::enums::EventTopic;
 
 use super::ReflexHost;
 use crate::models::events::{ReflexInputEvent, ReflexOutputEvent};
+use crate::pkg::RequestContext;
 use crate::pkg::aop::Event;
 use crate::pkg::reflex::SensorSignal;
 
@@ -28,4 +29,47 @@ async fn host_start_stop_is_idempotent() {
 
     assert!(host.stop("agent-1").await);
     assert!(!host.stop("agent-1").await, "重复停机是幂等 no-op");
+}
+
+#[test]
+fn dropped_event_keeps_only_diagnostic_payload() {
+    let signal = SensorSignal::new(
+        "user",
+        "message_guidance",
+        serde_json::json!({
+            "message_id": "msg-1",
+            "content": "现在开始玩原神",
+        }),
+    );
+    let event = ReflexOutputEvent::dropped("agent-1", &signal, "no_session");
+
+    assert_eq!(event.output_kind, "signal_dropped");
+    assert_eq!(event.kind(), EventTopic::AgentReflexOutput);
+    assert_eq!(event.payload["reason"], "no_session");
+    assert_eq!(event.payload["message_id"], "msg-1");
+    assert!(
+        event.payload.get("content").is_none(),
+        "丢弃事件不得回传正文"
+    );
+}
+
+#[tokio::test]
+async fn route_input_without_session_is_a_no_error_drop() {
+    // `RequestContext::new_system()` 内部取全局 Storage（AOP 测试同一约定）
+    crate::pkg::storage::test_support::init_for_test().await;
+    let host = ReflexHost::new();
+    let signal = SensorSignal::new("game", "frame", serde_json::json!({"w": 1}));
+    let event = serde_json::to_value(ReflexInputEvent::new("agent-1", signal)).unwrap();
+
+    // 无会话时按快通道语义丢弃：不重建、不报错（output sink 未绑定，跳过事件上报）
+    assert!(
+        host.route_input(RequestContext::new_system(), event)
+            .await
+            .is_ok()
+    );
+    assert!(
+        host.ensure_started("agent-1"),
+        "丢弃事件不应顺手创建 session"
+    );
+    host.stop("agent-1").await;
 }

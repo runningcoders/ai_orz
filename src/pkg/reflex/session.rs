@@ -1,8 +1,8 @@
 //! 常驻反射会话（骨架）：只负责节拍、信号搬运与生命周期，不负责业务决策。
 //!
-//! ⚠️ 首期 `NoopReflexExecutor` 是唯一内置 executor：tick 会跑、信号会送达，
-//! 但「感知 → 规则集 → IDL 翻译 → 执行器」留到下一期。这样先把生命周期与
-//! 调用方持有关系钉死，避免后面把 session 塞进全局表。
+//! ⚠️ 生产 executor 由 `ReflexHost` 注入（`ReflexBridgeExecutor`，当前只做通道自检），
+//! `NoopReflexExecutor` 仅作占位/测试；「感知 → 规则集 → IDL 翻译 → 执行器」留到下一期。
+//! session 的生命周期只经宿主管理，不散落成全局总线。
 
 use std::fmt::Debug;
 use std::sync::Arc;
@@ -49,7 +49,8 @@ impl ReflexExecutor for NoopReflexExecutor {
 ///
 /// - `start` 是同步的：spawn 后立即返回；`stop` 置位并**等循环退出**；
 /// - receiver 只被取走一次（`start` 之后再 `start` 返回 false），避免两个循环抢信号；
-/// - 不进全局 registry：谁进入反射，谁持有这个 session 和它的 sender。
+/// - 会话由 `ReflexHost` 私有持有，Domain 只调宿主启停，不直接拿 session；
+/// - 不散落成全局总线：与 `runtime_data_bus_design.md` 的红线一致。
 pub struct ReflexSession {
     agent_id: String,
     interval: Duration,

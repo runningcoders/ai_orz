@@ -20,7 +20,7 @@ use once_cell::sync::Lazy;
 use crate::models::events::{ReflexInputEvent, ReflexOutputEvent};
 use crate::pkg::RequestContext;
 use crate::pkg::aop::EventSink;
-use crate::pkg::reflex::route::route_signal;
+use crate::pkg::reflex::route::{ReflexRoute, route_signal};
 use crate::pkg::reflex::session::{ReflexExecutor, ReflexSession, ReflexTick};
 use crate::pkg::reflex::signal::SensorSignal;
 
@@ -120,7 +120,9 @@ impl ReflexHost {
     }
 
     /// 输入消费者的路由：事件里的 `agent_id` 决定投递到哪个 session channel。
-    /// 没有会话时静默丢弃——发信号的一方不该因为目标已退出反射而报错。
+    ///
+    /// ⚠️ 快通道语义：没有会话 / channel 满 / 接收端已停止 → **直接丢**，不重建、
+    /// 不重投、不阻塞 AOP 发布线程。丢弃只留可观测性（output 事件 + 指导类 warn）。
     pub(crate) async fn route_input(
         &self,
         _ctx: RequestContext,
@@ -134,10 +136,58 @@ impl ReflexHost {
             .unwrap_or_else(|e| e.into_inner())
             .get(&event.agent_id)
             .map(|session| session.sender());
-        if let Some(sender) = sender {
-            let _ = sender.publish(event.signal).await;
+
+        match sender {
+            Some(sender) if sender.try_publish(event.signal.clone()) => Ok(()),
+            Some(_) => {
+                self.report_drop(&event.agent_id, &event.signal, "channel_unavailable")
+                    .await;
+                Ok(())
+            }
+            None => {
+                self.report_drop(&event.agent_id, &event.signal, "no_session")
+                    .await;
+                Ok(())
+            }
         }
-        Ok(())
+    }
+
+    /// 丢弃留痕：输出事件给前端/监控，指导类（用户 / Agent / 系统）额外打 warn。
+    /// 高频屏幕帧只走事件，不刷日志；事件载荷不带正文。
+    async fn report_drop(&self, agent_id: &str, signal: &SensorSignal, reason: &str) {
+        if route_signal(signal) == ReflexRoute::Brain {
+            let message_id = signal
+                .payload
+                .get("message_id")
+                .and_then(|value| value.as_str())
+                .unwrap_or("-");
+            sys_warn!(
+                "[reflex] 指导信号丢弃(不重投): agent_id={}, reason={}, message_id={}",
+                agent_id,
+                reason,
+                message_id
+            );
+        }
+
+        let sink = self
+            .output_sink
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let Some(sink) = sink else {
+            return;
+        };
+        let ctx = RequestContext::new_system();
+        if let Err(e) = sink
+            .emit(&ctx, ReflexOutputEvent::dropped(agent_id, signal, reason))
+            .await
+        {
+            sys_warn!(
+                "[reflex] 丢弃事件上报失败: agent_id={}, err={}",
+                agent_id,
+                e
+            );
+        }
     }
 }
 

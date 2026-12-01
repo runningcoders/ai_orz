@@ -31,7 +31,10 @@ impl RuntimeModeOutcome {
 }
 
 impl RuntimeDomainImpl {
-    /// 进入反射模式：存在性校验 → 翻转正交状态位
+    /// 进入反射模式：存在性校验 → 确保会话 → 翻转正交状态位。
+    ///
+    /// 先起会话再翻 mode：任何时刻看到 `mode=Reflex` 都能指望 session 已存在，
+    /// 窗口内先到的消息仍走常规链路（天然回退），不会投给一个不存在的会话。
     pub(crate) async fn enter_reflex_impl(
         &self,
         ctx: RequestContext,
@@ -39,15 +42,15 @@ impl RuntimeDomainImpl {
     ) -> Result<RuntimeModeOutcome> {
         self.ensure_agent_exists(&ctx, agent_id).await?;
 
-        let changed = AgentRuntimeStateManager::global().enter_reflex(agent_id);
         let started = ReflexHost::global().ensure_started(agent_id);
+        let changed = AgentRuntimeStateManager::global().enter_reflex(agent_id);
         log_info!(
             &ctx,
             "enter_reflex",
             agent_id = %agent_id,
             changed = changed,
             started = started,
-            "反射模式状态位已设置，会话宿主已确保启动"
+            "会话宿主已确保启动，反射模式状态位已设置"
         );
 
         Ok(if changed {
@@ -57,7 +60,10 @@ impl RuntimeDomainImpl {
         })
     }
 
-    /// 退出反射模式：只清状态位，不取消慢通道思考
+    /// 退出反射模式：先清状态位 → 再停会话，不取消慢通道思考。
+    ///
+    /// 清位在前形成**明确回退语义**：此后未消费的消息按 `mode=Standard` 走常规唤醒；
+    /// 清位前已改道进 reflex 的信号不回放（快通道允许丢），丢弃由 output 事件留痕。
     pub(crate) async fn exit_reflex_impl(
         &self,
         ctx: RequestContext,
@@ -65,15 +71,15 @@ impl RuntimeDomainImpl {
     ) -> Result<RuntimeModeOutcome> {
         self.ensure_agent_exists(&ctx, agent_id).await?;
 
-        let stopped = ReflexHost::global().stop(agent_id).await;
         let changed = AgentRuntimeStateManager::global().exit_reflex(agent_id);
+        let stopped = ReflexHost::global().stop(agent_id).await;
         log_info!(
             &ctx,
             "exit_reflex",
             agent_id = %agent_id,
             changed = changed,
             stopped = stopped,
-            "反射会话已停机，模式位已清除（不影响正在进行的 Busy 思考）"
+            "模式位已清除（后续消息回退常规唤醒），反射会话已停机"
         );
 
         Ok(if changed {
