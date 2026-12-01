@@ -1295,8 +1295,21 @@ impl ThinkNode for ConsolidateNode {
             );
             let compaction_policy =
                 super::super::compaction::build_compaction_policy(input.agent());
-            let hits = compaction_policy.evaluate(&chain.into_policy_metrics());
+            let chain_metrics = chain.into_policy_metrics();
+            let hits = compaction_policy.evaluate(&chain_metrics);
             let would_compress = !hits.is_empty();
+            // 策略执行留痕：命中 / 未命中都发，统计口径与 think_loop 一致。
+            // 本节点 async 且无锁，可直接 await 发布；落库由 consumer 负责。
+            crate::pkg::aop::publish(
+                input.ctx(),
+                crate::models::events::PolicyExecEvent::from_policy(
+                    compaction_policy.as_ref(),
+                    &chain_metrics,
+                    hits.first().cloned().unwrap_or_else(|| "none".to_string()),
+                    would_compress,
+                ),
+            )
+            .await;
             // 总结门（P3-c / K6）：优先级 = 阈值策略先判、小脑只做减法。
             // 只有「本来要压」且「不是 max_rounds 收尾」时才问小脑 —— 后者已在
             // `CompactNode` / force_compact 压过，再问一次只会多一次调用且无出口。

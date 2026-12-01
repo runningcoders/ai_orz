@@ -268,14 +268,17 @@ impl CoreTool for ShellExecCoreTool {
         // 阻断动作（Deny/Confirm）短路返回 require_confirmation，不执行命令
         let base_root = get().base_data_path();
         let base_root_str = base_root.to_string_lossy().into_owned();
-        let verdict = shell_policy::evaluate(ShellPolicyInput {
+        let policy_input = ShellPolicyInput {
             command: &params.command,
             working_dir: &working_dir,
             base_root: &base_root_str,
             additional_allowed_paths: self.config.additional_allowed_paths(),
             user_id: ctx.user_id.as_deref(),
             agent_id: ctx.agent_id.as_deref(),
-        });
+        };
+        let verdict = shell_policy::evaluate(policy_input);
+        // Shell 拦截策略执行留痕：阻断 / 审计 / 未命中都发，统计口径与 think_loop 一致。
+        crate::pkg::aop::publish(&ctx, shell_policy::exec_event(policy_input)).await;
         if let Some(action) = verdict.blocking {
             let reason = action.reason();
             match action {

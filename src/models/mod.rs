@@ -19,6 +19,7 @@ pub mod organization;
 pub mod organization_link;
 pub mod organization_pairing_code;
 pub mod outbound_media;
+pub mod policy;
 pub mod produced_resource;
 pub mod project;
 pub mod prompt_builder;

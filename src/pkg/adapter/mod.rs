@@ -9,6 +9,7 @@
 //! - 适配者以 `Arc<dyn Any + Send + Sync>` 存储，producer 按渠道 downcast 取用
 //! - `AdaptedMessage` 为 owned 转换结果，producer 据此构造 `SendToAgentCommand`
 
+pub mod game;
 pub mod message;
 
 use common::enums::ChannelType;

@@ -233,18 +233,34 @@ pub(super) struct StageOutcome {
 
 /// 跑策略引擎，取声明序最高的命中档位
 pub(super) fn judge_stage(metrics: &Metrics) -> StageOutcome {
+    judge_stage_with_event(metrics).0
+}
+
+/// 同 [`judge_stage`]，额外产出执行事件供 async 调用方发布。
+pub(super) fn judge_stage_with_event(
+    metrics: &Metrics,
+) -> (StageOutcome, crate::models::events::PolicyExecEvent) {
     let hits = ruleset().evaluate(metrics);
+    let event = crate::models::events::PolicyExecEvent::from_policy(
+        ruleset(),
+        metrics,
+        hits.first().cloned().unwrap_or_else(|| "none".to_string()),
+        !hits.is_empty(),
+    );
     let rule = hits
         .first()
         .and_then(|id| STAGE_DEFS.iter().find(|r| r.id == id))
         .unwrap_or(&FALLBACK);
-    StageOutcome {
-        stage: rule.stage,
-        action: rule.action,
-        policy_id: rule.id,
-        condition_desc: rule.condition_desc,
-        prompt_hint: rule.prompt_hint,
-        recovery_hint: rule.recovery_hint,
-        policy_hits: hits,
-    }
+    (
+        StageOutcome {
+            stage: rule.stage,
+            action: rule.action,
+            policy_id: rule.id,
+            condition_desc: rule.condition_desc,
+            prompt_hint: rule.prompt_hint,
+            recovery_hint: rule.recovery_hint,
+            policy_hits: hits,
+        },
+        event,
+    )
 }

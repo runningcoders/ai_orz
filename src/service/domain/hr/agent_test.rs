@@ -877,6 +877,7 @@ fn init_test_env_with_fs(
         std::sync::Arc::new(crate::service::dal::agent::AgentRuntimeDalImpl),
         crate::service::dal::organization::dal(),
         crate::service::dal::ontology::dal(),
+        crate::service::dal::policy::PolicyDal::new(crate::service::dao::policy::sqlite::new()),
     );
     let ctx = new_ctx("admin", pool);
     (domain, ctx, temp_dir)

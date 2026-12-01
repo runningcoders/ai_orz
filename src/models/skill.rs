@@ -22,6 +22,26 @@ pub(crate) const TRIGGER_SEPARATOR: &str = "必读全文";
 /// 既撑爆上下文又读不了二进制；暴露绝对路径后 Agent 能自由组合工具处理。
 pub const SKILL_MAIN_FILE: &str = common::api::SKILL_MAIN_FILE;
 
+/// 反射技能的分类值（开放字符串 category，不做强枚举）。
+///
+/// 只有 `category == reflex_manual` 的技能才由 domain 在基础技能更新之外
+/// 联动策略 DAL。其他类别（含 uncategorized）一律走普通技能路径。
+pub const REFLEX_SKILL_CATEGORY: &str = "reflex_manual";
+
+/// 反射手册子文件名：内容是关联规则集的 name（一行纯文本）。
+///
+/// 技能侧只记规则集引用，规则树本体仍在策略配置中心三表里；domain 读取本文件
+/// 后按 name 调策略 DAL。skill DAL 把它当普通子文件落盘，不解析语义。
+pub const REFLEX_RULESET_FILE: &str = "reflex.ruleset";
+
+/// 游戏输入协议子文件名（IDL）：内容是声明式 JSON（见 `pkg::adapter::game::GameProtocol`）。
+///
+/// 与 `reflex.ruleset` 并列：前者声明「用哪套规则集决策」，本文件声明「决策出的
+/// action_key 如何翻译成该游戏的输入」。规则集是内部语义，协议是外部接口；
+/// 技能手册同时携带两者即可自行完成「感知 → 决策 → 输入」闭环。
+/// skill DAL 同样只当普通子文件落盘，不解析语义。
+pub const GAME_PROTOCOL_FILE: &str = "game.protocol.json";
+
 /// 判定 `filename` 是否为根引导文件 `skill.md`（**大小写不敏感**）。
 ///
 /// 为什么必须忽略大小写：外部技能包（如 Anthropic Agent Skills 规范）的主文件

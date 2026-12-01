@@ -255,6 +255,13 @@ impl Metrics {
         self.data.get(key)
     }
 
+    /// 把全部键值投影成通用事实桶（规则集 `FactProvider` 拉取用）
+    ///
+    /// pull 模型下调用方「给全部」、策略侧按 key 自取；此处只做值拷贝，不筛选。
+    pub fn to_facts(&self) -> HashMap<String, serde_json::Value> {
+        self.data.clone()
+    }
+
     /// 注入外部决策结论（编排层唯一写入口）
     ///
     /// 只有确实拿到结论时才调用；降级路径不调用，`decisions` 保持 None。

@@ -10,6 +10,7 @@ pub mod lark_inbound;
 pub mod message;
 pub mod message_route_policy;
 pub mod ontology_certify_consumer;
+pub mod policy_exec_stats_consumer;
 pub mod scheduler;
 pub mod task_completion_consumer;
 pub mod task_dispatch_consumer;
@@ -147,6 +148,10 @@ pub async fn init() -> Result<()> {
     aop::registry().register_consumer(Arc::new(focus_live_consumer::FocusLiveConsumer::new()))?;
     aop::registry().register_consumer(Arc::new(
         think_round_stats_consumer::ThinkRoundStatsConsumer::new(),
+    ))?;
+    // 策略执行裁决 → DuckDB policy_decision_events（命中率 / 归因统计）
+    aop::registry().register_consumer(Arc::new(
+        policy_exec_stats_consumer::PolicyExecStatsConsumer::new(),
     ))?;
     aop::registry().register_consumer(Arc::new(task_event_consumer::TaskEventConsumer::new()))?;
     // 任务完成交付：Sync 内联落消息（详见 task_completion_consumer 文件头）。

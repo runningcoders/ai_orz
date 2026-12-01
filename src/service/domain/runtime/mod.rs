@@ -495,6 +495,8 @@ mod memory;
 mod memory_trace_query;
 mod relevance_gate;
 mod think_loop;
+// think_loop 退出裁决的规则集实现（已切生产；老 policy_set! 实现保留为回滚点）
+mod think_loop_policy_rules;
 // 轮级环图：think → dispatch → evaluate，由 think_loop 驱动（单向依赖）
 mod think_round;
 // 思考轨迹的格式与落盘（写穿 `TraceSink` + 查询 + 合并）。归 runtime 而非 `pkg`：

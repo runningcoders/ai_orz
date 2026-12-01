@@ -21,14 +21,22 @@
 //! 包内依赖——合并成子模块后对外路径仍是 `pkg::policy::{DecisionRequest, Metrics}`。
 
 pub mod builtin;
+pub mod config_validate;
 pub mod decision;
 pub mod forms;
+pub mod rule_set;
 
 pub use decision::{
     DecisionAnswers, DecisionRequest, DecisionValue, Grade, Metrics, PickOne, QuestionSpec,
 };
 pub use forms::{
     Candidate, KEY_CANDIDATES, KEY_QUESTION, PickOnePolicy, PresencePolicy, RankPolicy, ScorePolicy,
+};
+pub use rule_set::{
+    CheckSpec, Comparison, Condition, FactProvider, Facts, GameFacts, HitId, Judgement, KEY_FACTS,
+    KEY_GAME_FACTS, LegacyPolicyAdapter, MetricsFactProvider, NoopJudgement, PolicyJudgement,
+    RuleExecution, RuleNode, RuleOutput, RuleSet, RuleSetPolicy,
+    game::{Direction, GameAction},
 };
 
 /// 引擎级通用处置动作（命中后可选携带）
@@ -79,6 +87,26 @@ pub trait Policy: Send + Sync + 'static {
 
     /// 策略条件描述（如 "轮次 >= 365"）
     fn condition_desc(&self) -> &str;
+
+    /// 蓝图来源标记（db / const / unknown），只供统计归因，不参与裁决。
+    ///
+    /// 默认 unknown——现有策略零改动即可编译；规则集适配层显式标记
+    /// 「DB 配置」还是「代码常量」，让命中率能按来源分组。
+    fn source(&self) -> &'static str {
+        "unknown"
+    }
+
+    /// 蓝图版本号（规则集来自配置中心 PO；非规则集策略默认 0）。
+    /// 只供执行统计归因，不参与裁决。
+    fn rule_set_version(&self) -> i64 {
+        0
+    }
+
+    /// 最近一次 evaluate 的实际读取留痕（规则集适配层有实现，其余默认空）。
+    /// 只供执行统计归因，不参与裁决。
+    fn reads(&self) -> Vec<String> {
+        Vec::new()
+    }
 
     /// 声明关注的算子名称（文档化依赖，开发时可校验 Metrics 是否包含）
     fn required_metrics(&self) -> Vec<String>;

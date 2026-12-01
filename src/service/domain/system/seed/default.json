@@ -412,6 +412,104 @@
         "description": "可被智能体调用的外部能力或技能单元",
         "required_fields": [],
         "parent_term_key": "concept"
+      },
+      {
+        "term_key": "game",
+        "display_name": "游戏",
+        "description": "游戏世界：一套可交互的规则系统与虚拟场景，是游戏认知分支的根类",
+        "required_fields": [],
+        "parent_term_key": "concept"
+      },
+      {
+        "term_key": "game_genre",
+        "display_name": "游戏类型",
+        "description": "游戏的类型划分（如动作、策略、角色扮演），同类游戏共享操作语义与本体骨架",
+        "required_fields": [],
+        "parent_term_key": "game"
+      },
+      {
+        "term_key": "game_worldview",
+        "display_name": "游戏世界观",
+        "description": "游戏世界的背景设定、势力关系与内在逻辑，属于认知层而非操作层",
+        "required_fields": [],
+        "parent_term_key": "game"
+      },
+      {
+        "term_key": "game_plot",
+        "display_name": "游戏剧情",
+        "description": "游戏的叙事线、事件序列与角色动机，Agent 理解游戏剧情时归入此类",
+        "required_fields": [],
+        "parent_term_key": "game"
+      },
+      {
+        "term_key": "game_rule",
+        "display_name": "游戏规则",
+        "description": "游戏机制与约束条件（胜负判定、资源消耗、冷却等），是反射策略的语义来源",
+        "required_fields": [],
+        "parent_term_key": "game"
+      },
+      {
+        "term_key": "game_entity",
+        "display_name": "游戏实体",
+        "description": "游戏世界中的存在物：角色、道具、场景对象等",
+        "required_fields": [],
+        "parent_term_key": "game"
+      },
+      {
+        "term_key": "game_character",
+        "display_name": "游戏角色",
+        "description": "游戏中可交互或可控制的角色，包括玩家角色、NPC 与敌人",
+        "required_fields": [],
+        "parent_term_key": "game_entity"
+      },
+      {
+        "term_key": "game_item",
+        "display_name": "游戏道具",
+        "description": "游戏中可持有、使用或交互的物品与装备",
+        "required_fields": [],
+        "parent_term_key": "game_entity"
+      },
+      {
+        "term_key": "game_state",
+        "display_name": "游戏状态",
+        "description": "游戏的可观测量：血量、资源、位置、进度等，是策略判定的事实来源",
+        "required_fields": [],
+        "parent_term_key": "game"
+      },
+      {
+        "term_key": "game_action",
+        "display_name": "游戏操作",
+        "description": "跨游戏复用的动作意图（IR）：只表达语义，具体输入由各游戏协议 IDL 翻译",
+        "required_fields": [],
+        "parent_term_key": "game"
+      },
+      {
+        "term_key": "game_action_move",
+        "display_name": "移动操作",
+        "description": "朝方向位移的通用操作意图，不同游戏可映射到不同按键或摇杆输入",
+        "required_fields": [],
+        "parent_term_key": "game_action"
+      },
+      {
+        "term_key": "game_action_interact",
+        "display_name": "交互操作",
+        "description": "与游戏对象交互或确认的通用操作意图",
+        "required_fields": [],
+        "parent_term_key": "game_action"
+      },
+      {
+        "term_key": "game_action_wait",
+        "display_name": "等待操作",
+        "description": "原地等待或跳过的通用操作意图",
+        "required_fields": [],
+        "parent_term_key": "game_action"
+      },
+      {
+        "term_key": "game_goal",
+        "display_name": "游戏目标",
+        "description": "游戏内的任务、胜负条件或阶段目标，驱动 Agent 的决策方向",
+        "required_fields": [],
+        "parent_term_key": "game"
       }
     ],
     "relation_types": [
@@ -571,6 +669,43 @@
         "display_name": "绑定",
         "description": "头实体与尾实体建立运行时绑定关系",
         "weight_base": 1.5
+      },
+      {
+        "term_key": "governs",
+        "direction": "directed",
+        "display_name": "约束",
+        "description": "游戏规则约束某个操作或状态的成立条件",
+        "weight_base": 1.5
+      },
+      {
+        "term_key": "controls",
+        "direction": "directed",
+        "display_name": "操控",
+        "description": "头实体（玩家或角色）操控尾实体产生行为",
+        "weight_base": 1.5
+      },
+      {
+        "term_key": "leads_to",
+        "direction": "directed",
+        "display_name": "导致",
+        "description": "游戏操作引发可观测的状态变化",
+        "weight_base": 1.5
+      },
+      {
+        "term_key": "belongs_to_genre",
+        "direction": "directed",
+        "display_name": "属于类型",
+        "description": "游戏归属于某个类型，为 has_genre 的逆向",
+        "weight_base": 1.0,
+        "inverse_key": "has_genre"
+      },
+      {
+        "term_key": "has_genre",
+        "direction": "directed",
+        "display_name": "包含类型",
+        "description": "类型下聚合若干游戏，为 belongs_to_genre 的逆向",
+        "weight_base": 1.0,
+        "inverse_key": "belongs_to_genre"
       }
     ],
     "class_relations": [
@@ -951,6 +1086,76 @@
         "object_class_key": "tool",
         "cardinality": "many",
         "required": false
+      },
+      {
+        "subject_class_key": "game",
+        "relation_key": "belongs_to_genre",
+        "object_class_key": "game_genre",
+        "cardinality": "many",
+        "required": false
+      },
+      {
+        "subject_class_key": "game",
+        "relation_key": "contains",
+        "object_class_key": "game_worldview",
+        "cardinality": "many",
+        "required": false
+      },
+      {
+        "subject_class_key": "game",
+        "relation_key": "contains",
+        "object_class_key": "game_plot",
+        "cardinality": "many",
+        "required": false
+      },
+      {
+        "subject_class_key": "game",
+        "relation_key": "contains",
+        "object_class_key": "game_rule",
+        "cardinality": "many",
+        "required": false
+      },
+      {
+        "subject_class_key": "game",
+        "relation_key": "contains",
+        "object_class_key": "game_entity",
+        "cardinality": "many",
+        "required": false
+      },
+      {
+        "subject_class_key": "game",
+        "relation_key": "contains",
+        "object_class_key": "game_state",
+        "cardinality": "many",
+        "required": false
+      },
+      {
+        "subject_class_key": "game",
+        "relation_key": "contains",
+        "object_class_key": "game_action",
+        "cardinality": "many",
+        "required": false
+      },
+      {
+        "subject_class_key": "game",
+        "relation_key": "contains",
+        "object_class_key": "game_goal",
+        "cardinality": "many",
+        "required": false
+      },
+      {
+        "subject_class_key": "game_rule",
+        "relation_key": "governs",
+        "object_class_key": "game_action",
+        "cardinality": "many",
+        "required": false
+      },
+      {
+        "subject_class_key": "game_action",
+        "relation_key": "leads_to",
+        "object_class_key": "game_state",
+        "cardinality": "many",
+        "required": false
       }
     ],
     "properties": [
@@ -1036,6 +1241,66 @@
         "raw_term": "todo",
         "target_kind": "class",
         "target_key": "task"
+      },
+      {
+        "raw_term": "游戏",
+        "target_kind": "class",
+        "target_key": "game"
+      },
+      {
+        "raw_term": "游戏类型",
+        "target_kind": "class",
+        "target_key": "game_genre"
+      },
+      {
+        "raw_term": "世界观",
+        "target_kind": "class",
+        "target_key": "game_worldview"
+      },
+      {
+        "raw_term": "剧情",
+        "target_kind": "class",
+        "target_key": "game_plot"
+      },
+      {
+        "raw_term": "玩法",
+        "target_kind": "class",
+        "target_key": "game_rule"
+      },
+      {
+        "raw_term": "角色",
+        "target_kind": "class",
+        "target_key": "game_character"
+      },
+      {
+        "raw_term": "道具",
+        "target_kind": "class",
+        "target_key": "game_item"
+      },
+      {
+        "raw_term": "操作",
+        "target_kind": "class",
+        "target_key": "game_action"
+      },
+      {
+        "raw_term": "移动",
+        "target_kind": "class",
+        "target_key": "game_action_move"
+      },
+      {
+        "raw_term": "交互",
+        "target_kind": "class",
+        "target_key": "game_action_interact"
+      },
+      {
+        "raw_term": "等待",
+        "target_kind": "class",
+        "target_key": "game_action_wait"
+      },
+      {
+        "raw_term": "目标",
+        "target_kind": "class",
+        "target_key": "game_goal"
       }
     ]
   }

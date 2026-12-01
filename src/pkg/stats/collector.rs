@@ -18,6 +18,7 @@ use super::default::DefaultStatTable;
 use super::erased::{ErasedBuffer, ErasedStatTable, ErasedWrapper};
 use super::model_call::ModelCallStatTable;
 use super::ontology_drift::OntologyDriftStatTable;
+use super::policy_decision::PolicyDecisionStatTable;
 use super::project_event::ProjectStatTable;
 use super::task_event::TaskStatTable;
 use super::tool_call::ToolCallStatTable;
@@ -198,6 +199,7 @@ impl Stats {
         self.register_table(TaskStatTable)?;
         self.register_table(OntologyDriftStatTable)?;
         self.register_table(TriggerExecStatTable)?;
+        self.register_table(PolicyDecisionStatTable)?;
         Ok(())
     }
 

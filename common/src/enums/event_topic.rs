@@ -81,6 +81,8 @@ pub enum EventTopic {
     A2aPollRequested,
     /// `memory.terms.written`（记忆沉淀词条落库，供写后认证 + 漂移记账消费）
     MemoryTermsWritten,
+    /// `policy.exec`（策略执行裁决：策略名 / 关键摘要 / 结果，转 DuckDB 统计）
+    PolicyExec,
 }
 
 impl EventTopic {
@@ -109,6 +111,7 @@ impl EventTopic {
         EventTopic::FederationInboundOther,
         EventTopic::A2aPollRequested,
         EventTopic::MemoryTermsWritten,
+        EventTopic::PolicyExec,
     ];
 
     /// 线格式：与历史 `EventKind` 的字符串一致
@@ -140,6 +143,7 @@ impl EventTopic {
             EventTopic::FederationInboundOther => "federation.inbound.other",
             EventTopic::A2aPollRequested => "a2a.poll.requested",
             EventTopic::MemoryTermsWritten => "memory.terms.written",
+            EventTopic::PolicyExec => "policy.exec",
         }
     }
 
@@ -171,6 +175,7 @@ impl EventTopic {
             "federation.inbound.other" => Some(EventTopic::FederationInboundOther),
             "a2a.poll.requested" => Some(EventTopic::A2aPollRequested),
             "memory.terms.written" => Some(EventTopic::MemoryTermsWritten),
+            "policy.exec" => Some(EventTopic::PolicyExec),
             _ => None,
         }
     }

@@ -19,7 +19,7 @@ use crate::service::domain::runtime::RuntimeToolExecution;
 use crate::service::domain::runtime::inbox::MAX_ABSORPTIONS_PER_WAKE;
 use crate::service::domain::runtime::think_loop::{
     ROUND_DIGEST_MAX_CONTENT, TOOL_NUDGE_AFTER_CONSECUTIVE_ROUNDS, is_recursive_settle_call,
-    is_settle_queue_write, policy_exit, round_metrics,
+    is_settle_queue_write, policy_exit, publish_policy_exec, round_metrics,
 };
 use crate::service::domain::runtime::think_trace::ThinkTraceRound;
 use crate::service::domain::runtime::types::{RoundDigest, ThinkLoopResult};
@@ -453,16 +453,19 @@ async fn run_think(deps: &Arc<RoundDeps>) -> Result<NodeOutcome> {
                     &tool_call_counts,
                     llm_consecutive_errors,
                 );
-                if let Some(p) = d.policy.as_deref()
-                    && !p.evaluate(&metrics).is_empty()
-                {
-                    log_info!(
-                        &ctx,
-                        "think_loop",
-                        "llm error budget exhausted at round={}, propagating",
-                        d.wake_rounds(round)
-                    );
-                    return Err(e);
+                // LLM 连续错误预算同样走策略裁决，发执行事件（含未命中），供统计归因
+                if let Some(p) = d.policy.as_deref() {
+                    let triggered = p.evaluate(&metrics);
+                    publish_policy_exec(&ctx, p, &metrics, &triggered).await;
+                    if !triggered.is_empty() {
+                        log_info!(
+                            &ctx,
+                            "think_loop",
+                            "llm error budget exhausted at round={}, propagating",
+                            d.wake_rounds(round)
+                        );
+                        return Err(e);
+                    }
                 }
                 log_info!(
                     &ctx,
@@ -1043,91 +1046,99 @@ fn set_trace_decision(state: &mut RoundState, decision: &str) {
 /// 统一策略裁决：final 与 tool_calls 两套指标，命中即退出，否则继续下一轮
 async fn run_evaluate(deps: &Arc<RoundDeps>) -> Result<NodeOutcome> {
     let d = deps;
-    let mut state = lock(&d.state)?;
-    let Some(kind) = state.output_kind else {
-        // 防御：evaluate 只由 think / dispatch 的确定信号进入，正常不会走到这里
-        return Ok(NodeSignal::Yield(SIGNAL_EXIT.to_string()).into());
-    };
+    // 持锁部分收进独立作用域：MutexGuard 不得跨 await，否则节点 future 非 Send
+    let (triggered, finished_round, signal, metrics) = {
+        let mut state = lock(&d.state)?;
+        let Some(kind) = state.output_kind else {
+            // 防御：evaluate 只由 think / dispatch 的确定信号进入，正常不会走到这里
+            return Ok(NodeSignal::Yield(SIGNAL_EXIT.to_string()).into());
+        };
 
-    let round = state.last_round;
-    // 唤醒级口径：轮次 / token / 时长都带上前几个周期的已用量
-    let local_tokens = state
-        .total_input_tokens
-        .saturating_add(state.total_output_tokens);
-    d.sync_usage(d.wake_rounds(round), local_tokens);
-    let metrics = round_metrics(
-        d.wake_rounds(round),
-        d.max_rounds,
-        d.wake_elapsed_secs(),
-        d.wake_tokens(local_tokens),
-        state.last_input_tokens,
-        &state.tool_call_counts,
-        state.llm_consecutive_errors,
-    )
-    .with("output_kind", kind.as_str());
+        let round = state.last_round;
+        // 唤醒级口径：轮次 / token / 时长都带上前几个周期的已用量
+        let local_tokens = state
+            .total_input_tokens
+            .saturating_add(state.total_output_tokens);
+        d.sync_usage(d.wake_rounds(round), local_tokens);
+        let metrics = round_metrics(
+            d.wake_rounds(round),
+            d.max_rounds,
+            d.wake_elapsed_secs(),
+            d.wake_tokens(local_tokens),
+            state.last_input_tokens,
+            &state.tool_call_counts,
+            state.llm_consecutive_errors,
+        )
+        .with("output_kind", kind.as_str());
 
-    // 工具轮没有 Final 内容：显式传 None，避免任何历史残留影响策略映射
-    let final_content = match kind {
-        OutputKind::Final => state.final_content.clone(),
-        OutputKind::ToolCalls => None,
-    };
-    let exit = policy_exit(
-        &d.ctx,
-        d.policy.as_deref(),
-        &metrics,
-        &state.messages,
-        d.wake_rounds(round),
-        state.last_input_tokens,
-        final_content,
-    );
+        // 工具轮没有 Final 内容：显式传 None，避免任何历史残留影响策略映射
+        let final_content = match kind {
+            OutputKind::Final => state.final_content.clone(),
+            OutputKind::ToolCalls => None,
+        };
+        let (exit, triggered) = policy_exit(
+            &d.ctx,
+            d.policy.as_deref(),
+            &metrics,
+            &state.messages,
+            d.wake_rounds(round),
+            state.last_input_tokens,
+            final_content,
+        );
 
-    // 先把裁决与出口信号算成一对值，再统一写回轨迹。
-    // 收在一处是为了让「本轮定型」只有一个出口——逐轮增量落盘（见函数尾部）
-    // 才不会因为分支各自 return 而漏记某一轮。
-    let (decision, signal): (&str, &str) = match kind {
-        OutputKind::Final => {
-            state.result = Some(match exit {
-                Some(exit) => exit,
-                None => {
-                    // fail-safe：自定义策略组未含 final_answer 时保持原行为
-                    let content = state.final_content.clone().unwrap_or_default();
-                    let messages = std::mem::take(&mut state.messages);
-                    ThinkLoopResult::Final {
-                        content,
-                        messages,
-                        rounds_used: d.wake_rounds(round),
+        // 先把裁决与出口信号算成一对值，再统一写回轨迹。
+        // 收在一处是为了让「本轮定型」只有一个出口——逐轮增量落盘（见函数尾部）
+        // 才不会因为分支各自 return 而漏记某一轮。
+        let (decision, signal): (&str, &str) = match kind {
+            OutputKind::Final => {
+                state.result = Some(match exit {
+                    Some(exit) => exit,
+                    None => {
+                        // fail-safe：自定义策略组未含 final_answer 时保持原行为
+                        let content = state.final_content.clone().unwrap_or_default();
+                        let messages = std::mem::take(&mut state.messages);
+                        ThinkLoopResult::Final {
+                            content,
+                            messages,
+                            rounds_used: d.wake_rounds(round),
+                        }
                     }
-                }
-            });
-            ("final", SIGNAL_EXIT)
-        }
-        OutputKind::ToolCalls => {
-            if let Some(exit) = exit {
-                state.result = Some(exit);
-                ("exit", SIGNAL_EXIT)
-            } else if d.enable_reflect && !reflect_targets(&state).is_empty() {
-                // 重复调用同一工具：插入自省节点，下一轮换方向
-                log_info!(
-                    &d.ctx,
-                    "think_loop",
-                    "evaluate: repeated tools detected at round={}, entering reflect",
-                    d.wake_rounds(round)
-                );
-                ("reflect", SIGNAL_REFLECT)
-            } else {
-                ("continue", SIGNAL_CONTINUE)
+                });
+                ("final", SIGNAL_EXIT)
             }
-        }
-    };
+            OutputKind::ToolCalls => {
+                if let Some(exit) = exit {
+                    state.result = Some(exit);
+                    ("exit", SIGNAL_EXIT)
+                } else if d.enable_reflect && !reflect_targets(&state).is_empty() {
+                    // 重复调用同一工具：插入自省节点，下一轮换方向
+                    log_info!(
+                        &d.ctx,
+                        "think_loop",
+                        "evaluate: repeated tools detected at round={}, entering reflect",
+                        d.wake_rounds(round)
+                    );
+                    ("reflect", SIGNAL_REFLECT)
+                } else {
+                    ("continue", SIGNAL_CONTINUE)
+                }
+            }
+        };
 
-    set_trace_decision(&mut state, decision);
-    // 本轮明细至此定型（assistant 文本 / reasoning / 工具结果 / 裁决齐备）：
-    // 取快照后立刻释放锁，再追加一行 partial 轨迹。写盘是同步 I/O，不能持锁。
-    // 这样前端在 run 未结束时查询也能看到已完成轮次，异常中断也不会整条丢失。
-    let finished_round = state.trace_rounds.last().cloned();
-    drop(state);
+        set_trace_decision(&mut state, decision);
+        // 本轮明细至此定型（assistant 文本 / reasoning / 工具结果 / 裁决齐备）
+        let finished_round = state.trace_rounds.last().cloned();
+        (triggered, finished_round, signal, metrics)
+    }; // state 在此离开作用域，MutexGuard 不跨下面的 await
+
+    // 写盘是同步 I/O，不持锁；前端在 run 未结束时也能看到已完成轮次
     if let Some(round_trace) = finished_round {
         super::runner::append_partial_round(d, &round_trace);
+    }
+
+    // 锁已释放：发策略执行事件（含未命中），落库由 consumer 负责
+    if let Some(p) = d.policy.as_deref() {
+        publish_policy_exec(&d.ctx, p, &metrics, &triggered).await;
     }
 
     Ok(NodeSignal::Yield(signal.to_string()).into())

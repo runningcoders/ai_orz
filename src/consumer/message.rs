@@ -32,9 +32,10 @@ use std::sync::Arc;
 use super::message_route_policy::{
     AutoReplyRoute, ReplyObligation, RouteInput, cerebellum_close_route, cerebellum_silent_route,
     chain_close_notice, classify_reply_decision, judge_chain_reply_route, judge_static_reply_route,
+    judge_static_reply_route_with_event,
 };
 use super::wake_gate_policy::{
-    STALE_DEPENDENCY_POLICY_ID, WAKEUP_BUDGET_POLICY_ID, WakeGateInput, judge_wake_gate,
+    STALE_DEPENDENCY_POLICY_ID, WAKEUP_BUDGET_POLICY_ID, WakeGateInput, judge_wake_gate_with_event,
 };
 
 use crate::handlers::hr::agent::settle_memory::{SettleAttempt, settle_agent_exclusive};
@@ -621,7 +622,10 @@ impl MessageConsumer {
         let gate_input = self
             .build_wake_gate_input(&ctx, message, &agent, cached_task.as_ref())
             .await;
-        if let Some(skip) = judge_wake_gate(gate_input) {
+        let (gate_skip, gate_event) = judge_wake_gate_with_event(gate_input);
+        // 门闩策略执行留痕：本分支在 async 上下文且无持锁，命中 / 未命中都发。
+        crate::pkg::aop::publish(&ctx, gate_event).await;
+        if let Some(skip) = gate_skip {
             // 唤醒预算耗尽是「合法停止」，来源方（派发者 Agent 或用户）需要知道
             // 为什么停；其余门闩是「还没轮到 / 已终结」，通知只会制造噪音
             if skip.policy_id == WAKEUP_BUDGET_POLICY_ID {
@@ -1058,6 +1062,23 @@ impl MessageConsumer {
         //     （跨用户通知、任务完成后台推送、跨项目广播等）。
         let raw_output = awaken_result.raw_output.trim();
         if !raw_output.is_empty() {
+            // 静态回发路由策略执行留痕：命中 / 未命中都发，统计口径与 think_loop 一致。
+            // 只取事件、不改路由——判定仍由下面的小脑 / resolve_auto_reply_route 负责。
+            let (_, static_route_event) = judge_static_reply_route_with_event(RouteInput {
+                from_role: message.from_role(),
+                from_id: &message.po.from_id,
+                agent_id,
+                message_type: message.message_type(),
+                raw_output,
+            });
+            crate::pkg::aop::publish(&ctx, static_route_event).await;
+
+            // 协作压力策略执行留痕：命中 / 未命中都发；压力数据缺失时按
+            // resolve_auto_reply_route 的语义放行 Peer，无策略可归因故不发。
+            if let Some(pressure) = chain_pressure.as_ref() {
+                crate::pkg::aop::publish(&ctx, pressure.exec_event()).await;
+            }
+
             let project_id = message.po.project_id.as_deref();
             let task_id = message.po.task_id.as_deref();
             let reply_to_id = Some(message.po.id.as_str());

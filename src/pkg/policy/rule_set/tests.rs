@@ -1,0 +1,251 @@
+use super::game::{Direction, GameAction};
+use super::*;
+use serde::{Deserialize, Serialize};
+
+const CHECK_RULES: &str = r#"{
+    "Select": [
+        {
+            "Sequence": [
+                { "Action": { "Check": "bomb_imminent" } },
+                { "Action": { "Act": { "Move": "Left" } } }
+            ]
+        },
+        { "Action": { "Act": "Wait" } }
+    ]
+}"#;
+
+const CONDITION_RULES: &str = r#"{
+    "Select": [
+        {
+            "Sequence": [
+                { "Action": { "Check": { "fact": "rounds", "op": { "Gte": 365 } } } },
+                { "Action": { "Act": "Wait" } }
+            ]
+        },
+        { "Action": { "Act": { "Move": "Right" } } }
+    ]
+}"#;
+
+const POLICY_RULES: &str = r#"{
+    "Select": [
+        {
+            "Sequence": [
+                { "Action": { "Policy": "threat_near" } },
+                { "Action": { "Act": "Interact" } }
+            ]
+        },
+        { "Action": { "Act": "Wait" } }
+    ]
+}"#;
+
+fn facts(pairs: &[(&str, serde_json::Value)]) -> Facts {
+    pairs
+        .iter()
+        .map(|(key, value)| ((*key).to_string(), value.clone()))
+        .collect()
+}
+
+fn bool_facts(pairs: &[(&str, bool)]) -> Facts {
+    pairs
+        .iter()
+        .map(|(key, value)| ((*key).to_string(), serde_json::json!(value)))
+        .collect()
+}
+
+fn noop() -> Arc<dyn Judgement> {
+    Arc::new(NoopJudgement)
+}
+
+struct ThreatPolicy;
+
+impl Policy for ThreatPolicy {
+    fn id(&self) -> &str {
+        "threat_near"
+    }
+
+    fn name(&self) -> &str {
+        "威胁接近"
+    }
+
+    fn condition_desc(&self) -> &str {
+        "threat == true"
+    }
+
+    fn required_metrics(&self) -> Vec<String> {
+        vec!["threat".to_string()]
+    }
+
+    fn evaluate(&self, metrics: &Metrics) -> Vec<String> {
+        if metrics.get_bool("threat").unwrap_or(false) {
+            vec!["threat_near".to_string()]
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+fn judgement() -> Arc<dyn Judgement> {
+    Arc::new(PolicyJudgement::new(vec![Arc::new(ThreatPolicy)]))
+}
+
+#[test]
+fn check_condition_then_action() {
+    let rule_set = RuleSet::<GameAction>::from_json(CHECK_RULES).expect("规则集应能反序列化");
+    let mut execution = rule_set.new_execution(Facts::new(), noop());
+
+    assert_eq!(
+        execution.tick(bool_facts(&[("bomb_imminent", true)]), 0.0),
+        Some(GameAction::Move(Direction::Left))
+    );
+    // bonsai 结束后默认停住；执行器应自动复位，下一帧按新事实决策
+    assert_eq!(
+        execution.tick(bool_facts(&[("bomb_imminent", false)]), 0.0),
+        Some(GameAction::Wait)
+    );
+}
+
+#[test]
+fn comparison_condition_supports_gte() {
+    let rule_set = RuleSet::<GameAction>::from_json(CONDITION_RULES).expect("规则集应能反序列化");
+    let mut execution = rule_set.new_execution(Facts::new(), noop());
+
+    assert_eq!(
+        execution.tick(facts(&[("rounds", serde_json::json!(400))]), 0.0),
+        Some(GameAction::Wait)
+    );
+    assert_eq!(
+        execution.tick(facts(&[("rounds", serde_json::json!(100))]), 0.0),
+        Some(GameAction::Move(Direction::Right))
+    );
+}
+
+#[test]
+fn init_facts_are_merged_and_runtime_overrides() {
+    let rule_set = RuleSet::<GameAction>::from_json(CONDITION_RULES).expect("规则集应能反序列化");
+    // init 提供 rounds=400（命中）；runtime 不提供 → init 保留
+    let init = facts(&[("rounds", serde_json::json!(400))]);
+    let mut execution = rule_set.new_execution(init, noop());
+    assert_eq!(execution.tick(Facts::new(), 0.0), Some(GameAction::Wait));
+
+    // runtime 覆盖成 100 → 走另一分支
+    assert_eq!(
+        execution.tick(facts(&[("rounds", serde_json::json!(100))]), 0.0),
+        Some(GameAction::Move(Direction::Right))
+    );
+}
+
+#[test]
+fn reads_track_actual_keys() {
+    let rule_set = RuleSet::<GameAction>::from_json(CONDITION_RULES).expect("规则集应能反序列化");
+    let mut execution = rule_set.new_execution(Facts::new(), noop());
+    let _ = execution.tick(facts(&[("rounds", serde_json::json!(400))]), 0.0);
+    assert!(execution.reads().contains(&"rounds".to_string()));
+}
+
+#[test]
+fn policy_condition_reuses_existing_strategy_set() {
+    let rule_set = RuleSet::<GameAction>::from_json(POLICY_RULES).expect("规则集应能反序列化");
+    let mut execution = rule_set.new_execution(Facts::new(), judgement());
+
+    assert_eq!(
+        execution.tick(bool_facts(&[("threat", true)]), 0.0),
+        Some(GameAction::Interact)
+    );
+    assert_eq!(
+        execution.tick(bool_facts(&[("threat", false)]), 0.0),
+        Some(GameAction::Wait)
+    );
+}
+
+#[test]
+fn policy_condition_without_judgement_fails_closed() {
+    let rule_set = RuleSet::<GameAction>::from_json(POLICY_RULES).expect("规则集应能反序列化");
+    let mut execution = rule_set.new_execution(Facts::new(), noop());
+
+    assert_eq!(
+        execution.tick(bool_facts(&[("threat", true)]), 0.0),
+        Some(GameAction::Wait)
+    );
+}
+
+#[test]
+fn policy_bridge_maps_action_id() {
+    let rule_set = RuleSet::<GameAction>::from_json(POLICY_RULES).expect("规则集应能反序列化");
+    let policy = RuleSetPolicy::new("bomberman:reflex", "炸弹人反射手册", rule_set)
+        .with_judgement(judgement());
+    let metrics = Metrics::new().with(KEY_FACTS, serde_json::json!({ "threat": true }));
+
+    assert_eq!(policy.required_metrics(), vec![KEY_FACTS]);
+    assert_eq!(
+        policy.evaluate(&metrics),
+        vec!["bomberman:reflex:game_action_interact"]
+    );
+    assert!(policy.evaluate(&Metrics::new()).is_empty());
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+enum TextAction {
+    Approve,
+    Reject,
+}
+
+// RuleOutput 由 blanket impl 覆盖；只有兼容桥才需要 HitId
+impl HitId for TextAction {
+    fn id(&self) -> &'static str {
+        match self {
+            Self::Approve => "approve",
+            Self::Reject => "reject",
+        }
+    }
+}
+
+#[test]
+fn rule_set_is_generic_over_output_type() {
+    let rule_set = RuleSet::<TextAction>::from_json(r#"{"Action":{"Act":"Approve"}}"#)
+        .expect("规则集应能反序列化");
+    assert_eq!(
+        rule_set.decide(Facts::new(), 0.0, noop()),
+        Some(TextAction::Approve)
+    );
+}
+
+#[test]
+fn bool_is_a_valid_output_without_hit_id() {
+    // bool 不实现 HitId，但仍是合法输出（最简判定结果）
+    let rule_set =
+        RuleSet::<bool>::from_json(r#"{"Action":{"Act":true}}"#).expect("规则集应能反序列化");
+    assert_eq!(rule_set.decide(Facts::new(), 0.0, noop()), Some(true));
+}
+
+#[test]
+fn decide_with_reads_keeps_decision_and_exposes_frame_reads() {
+    let rule_set = RuleSet::<TextAction>::from_json(
+        r#"{"Sequence":[
+            {"Action":{"Check":{"fact":"score","op":{"GteField":"threshold"}}}},
+            {"Action":{"Act":"Approve"}}
+        ]}"#,
+    )
+    .expect("规则集应能反序列化");
+
+    let init = || {
+        let mut facts = Facts::new();
+        facts.insert("threshold".into(), serde_json::json!(5));
+        facts
+    };
+    let runtime = || {
+        let mut facts = Facts::new();
+        facts.insert("score".into(), serde_json::json!(7));
+        facts
+    };
+
+    // 决策与 decide_with_init 完全一致
+    assert_eq!(
+        rule_set.decide_with_reads(init(), runtime(), 0.0, noop()).0,
+        rule_set.decide_with_init(init(), runtime(), 0.0, noop())
+    );
+    // GteField 两侧 key 都留痕（阈值来自 init，值来自 runtime）
+    let (decision, reads) = rule_set.decide_with_reads(init(), runtime(), 0.0, noop());
+    assert_eq!(decision, Some(TextAction::Approve));
+    assert!(reads.iter().any(|key| key == "score"));
+    assert!(reads.iter().any(|key| key == "threshold"));
+}

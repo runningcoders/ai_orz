@@ -47,14 +47,17 @@ pub async fn create_request_authorization(
     let base_root = base_path.to_string_lossy().into_owned();
     let working_dir =
         paths::default_workspace(&base_path, ctx.user_id.as_deref(), ctx.agent_id.as_deref());
-    let verdict = shell_policy::evaluate(ShellPolicyInput {
+    let policy_input = ShellPolicyInput {
         command: &command,
         working_dir: &working_dir,
         base_root: &base_root,
         additional_allowed_paths: &[],
         user_id: ctx.user_id.as_deref(),
         agent_id: ctx.agent_id.as_deref(),
-    });
+    };
+    let verdict = shell_policy::evaluate(policy_input);
+    // 授权建单同样走拦截策略，留痕口径与执行侧一致。
+    crate::pkg::aop::publish(&ctx, shell_policy::exec_event(policy_input)).await;
     // 裁决分支：Confirm=受限操作放行建单；Deny=结构性不可授权；Audit=无需授权；
     // 未命中=非受限操作（注意：Audit-only 命中时 blocking=None、audits 非空）
     let (rule_id, rule_idempotent) = match &verdict.blocking {
