@@ -20,6 +20,7 @@ use once_cell::sync::Lazy;
 use crate::models::events::{ReflexInputEvent, ReflexOutputEvent};
 use crate::pkg::RequestContext;
 use crate::pkg::aop::EventSink;
+use crate::pkg::reflex::route::route_signal;
 use crate::pkg::reflex::session::{ReflexExecutor, ReflexSession, ReflexTick};
 use crate::pkg::reflex::signal::SensorSignal;
 
@@ -170,8 +171,11 @@ impl ReflexExecutor for ReflexBridgeExecutor {
 
         let ctx = RequestContext::new_system();
         for signal in tick.signals {
-            sink.emit(&ctx, ReflexOutputEvent::observed(&tick.agent_id, &signal))
-                .await?;
+            // 首期只落分发 hook：路由结果随 observed 回显，规则集/旁路大脑本体下一期接。
+            let route = route_signal(&signal);
+            let mut event = ReflexOutputEvent::observed(&tick.agent_id, &signal);
+            event.payload["route"] = serde_json::json!(route.as_str());
+            sink.emit(&ctx, event).await?;
         }
         Ok(())
     }

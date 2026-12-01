@@ -23,7 +23,7 @@
 //! `MessageCreatedEvent::order_key` 注释里早就写明的设计意图。
 
 use async_trait::async_trait;
-use common::enums::{CallerType, MessageRole, MessageStatus, MessageType};
+use common::enums::{AgentRuntimeMode, CallerType, MessageRole, MessageStatus, MessageType};
 use common::error::{Error, ErrorCode, Result};
 use serde_json::Value;
 use std::collections::HashSet;
@@ -45,6 +45,8 @@ use crate::pkg::RequestContext;
 use crate::pkg::agent_runtime_state::AgentRuntimeStateManager;
 use crate::pkg::aop::{ConsumeMode, Consumer, Subscription};
 use crate::pkg::collaboration_pressure::{ChainHop, ChainPressure, Novelty, PressureConfig};
+use crate::pkg::reflex::route::{SOURCE_AGENT, SOURCE_SYSTEM, SOURCE_USER};
+use crate::pkg::reflex::{ReflexHost, SensorSignal};
 use crate::service::dal::agent::AgentFetchOptions;
 use crate::service::domain::hr::{self as hr_domain, HrDomain};
 use crate::service::domain::message::{
@@ -524,6 +526,42 @@ impl MessageConsumer {
         }
     }
 
+    /// 反射模式改道：把消息作为「上行指导信号」投进 reflex input topic。
+    ///
+    /// ⚠️ 这里只做搬运，不做唤醒 / 不设 Busy / 不发新消息：消息已落库，出队后的
+    /// `notify_producer` 会照常把 status 翻成 Processed。来源角色映射到开放 source，
+    /// 由 `route::route_signal` 在 session 内统一判到旁路大脑。
+    async fn relay_to_reflex(&self, ctx: &RequestContext, message: &Message) -> Result<()> {
+        let source = match message.from_role() {
+            MessageRole::User => SOURCE_USER,
+            MessageRole::Agent => SOURCE_AGENT,
+            MessageRole::System => SOURCE_SYSTEM,
+        };
+        let signal = SensorSignal::new(
+            source,
+            "message_guidance",
+            serde_json::json!({
+                "message_id": message.po.id,
+                "from_id": message.po.from_id,
+                "content": message.po.content,
+                "task_id": message.po.task_id,
+                "project_id": message.po.project_id,
+            }),
+        );
+
+        log_info!(
+            ctx,
+            "reflex_input_relay",
+            agent_id = %message.po.to_id,
+            source = source,
+            message_id = %message.po.id,
+            "反射模式：消息改道到上行信道，不唤醒常规思考"
+        );
+        ReflexHost::global()
+            .publish_input(ctx, message.po.to_id.clone(), signal)
+            .await
+    }
+
     /// Agent 消息处理：调用 RuntimeDomain 唤醒 Agent
     async fn handle_agent_message(&self, ctx: &RequestContext, message: &Message) -> Result<()> {
         // P4：跨组织提及直连路由（agent:<id>@<org_id>），命中即不再唤醒本端 Agent
@@ -532,6 +570,14 @@ impl MessageConsumer {
         }
 
         let agent_id = &message.po.to_id;
+
+        // ⚠️ 反射模式改道必须早于 try_set_busy：
+        // reflex 消息不进唤醒链，没有 BusyGuard 会清理；若先占 Busy 就永久卡住。
+        // 消息本身已在 send_message 落库，status 翻转仍由 message.created 的
+        // notify_producer 照常完成 —— 这里只改「消费后的去向」，不改持久化。
+        if AgentRuntimeStateManager::global().get_mode(agent_id) == AgentRuntimeMode::Reflex {
+            return self.relay_to_reflex(ctx, message).await;
+        }
 
         // 原子地占用 Agent（修复 TOCTOU 竞态）
         // 之前 is_unavailable + 后续 awaken 的 set_busy 之间存在窗口，4 个 worker 并发时
