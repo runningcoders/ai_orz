@@ -143,6 +143,52 @@ impl From<i64> for AgentRuntimeState {
     }
 }
 
+/// Agent 运行模式（与 [`AgentRuntimeState`] 正交）
+///
+/// - `state` 描述「在跑哪一次一次性认知 run」（Idle / Busy / Resting），随 run 结束自动回归；
+/// - `mode` 描述「以什么方式运行」，`Reflex` 是常驻的，直到显式 [`AgentRuntimeMode::Standard`]。
+///
+/// ⚠️ 两者刻意分开：`Reflex` 不做第四态塞进 `state`——常驻态若算「不可用」会永远唤不醒，
+/// 若算「可用」又会被 `try_set_busy` 抢占后丢失。正交后 `Busy + Reflex`（边打边想）是合法组合。
+#[repr(i32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, JsonSchema)]
+pub enum AgentRuntimeMode {
+    /// 常规模式：消息唤醒走 LLM 认知链路
+    #[default]
+    Standard = 0,
+    /// 反射模式：常驻零模型快通道（tick 驱动），可被慢通道唤醒叠加成 Busy + Reflex
+    Reflex = 1,
+}
+
+impl AgentRuntimeMode {
+    /// Convert from i32
+    pub fn from_i32(v: i32) -> Self {
+        match v {
+            1 => Self::Reflex,
+            _ => Self::Standard,
+        }
+    }
+
+    /// Convert to i32
+    pub fn to_i32(&self) -> i32 {
+        *self as i32
+    }
+
+    /// API 字符串："standard" / "reflex"
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Reflex => "reflex",
+        }
+    }
+}
+
+impl From<i32> for AgentRuntimeMode {
+    fn from(v: i32) -> Self {
+        Self::from_i32(v)
+    }
+}
+
 /// ModelProvider status (for soft delete)
 #[repr(i32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, JsonSchema)]

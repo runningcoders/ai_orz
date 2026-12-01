@@ -7,12 +7,14 @@
 //!
 //! 轮询策略：Busy 时 3 秒，Idle/Resting 时 30 秒降频。
 
-use crate::api::hr::{cancel_thinking, get_runtime_status};
+use crate::api::hr::{cancel_thinking, enter_reflex, exit_reflex, get_runtime_status};
 use crate::components::confirm_dialog::ConfirmDialog;
 use crate::components::hud::{HudPanel, HudProgress};
 use crate::store::toast::use_toast;
 use crate::utils::number::format_compact_count;
-use common::api::{CancelThinkingRequest, RuntimeStatusRequest, RuntimeStatusResponse};
+use common::api::{
+    CancelThinkingRequest, RuntimeModeRequest, RuntimeStatusRequest, RuntimeStatusResponse,
+};
 use dioxus::prelude::*;
 
 const POLL_INTERVAL_BUSY_MS: u32 = 3000;
@@ -33,6 +35,7 @@ pub fn RuntimePanel(props: RuntimePanelProps) -> Element {
     let mut loading = use_signal(|| true);
     let mut show_cancel_confirm = use_signal(|| false);
     let mut cancelling = use_signal(|| false);
+    let mut switching_mode = use_signal(|| false);
     let agent_id = props.agent_id.clone();
 
     // 轮询：use_future 自动管理生命周期，组件卸载自动取消
@@ -90,6 +93,35 @@ pub fn RuntimePanel(props: RuntimePanelProps) -> Element {
         });
     };
 
+    // 运行模式切换：首期只切正交状态位（常驻循环骨架由调用方持有，尚未接线）
+    let agent_id_for_mode = props.agent_id.clone();
+    let on_toggle_mode = move |_| {
+        let target_reflex = status()
+            .as_ref()
+            .map(|s| s.mode != "reflex")
+            .unwrap_or(true);
+        let aid = agent_id_for_mode.clone();
+        switching_mode.set(true);
+        spawn(async move {
+            let result = if target_reflex {
+                enter_reflex(RuntimeModeRequest { id: aid }).await
+            } else {
+                exit_reflex(RuntimeModeRequest { id: aid }).await
+            };
+            match result {
+                Ok(resp) => {
+                    toast.success(&resp.message);
+                    // 立即回显，不等下一次轮询（idle 时轮询间隔 30s）
+                    if let Some(s) = status.write().as_mut() {
+                        s.mode = resp.mode.clone();
+                    }
+                }
+                Err(e) => toast.error(format!("切换运行模式失败: {}", e)),
+            }
+            switching_mode.set(false);
+        });
+    };
+
     rsx! {
         div { class: "space-y-4",
             // 加载态
@@ -110,16 +142,35 @@ pub fn RuntimePanel(props: RuntimePanelProps) -> Element {
                         span { class: "badge {runtime_state_badge(&s.state)}",
                             "{runtime_state_label(&s.state)}"
                         }
+                        if s.mode == "reflex" {
+                            span { class: "badge hud-badge badge-info",
+                                "反射模式"
+                            }
+                        }
                     }
-                    if s.state == "busy" {
+                    div { class: "flex items-center gap-2",
                         button {
-                            class: "btn hud-btn btn-sm btn-warning",
-                            disabled: *cancelling.read(),
-                            onclick: move |_| show_cancel_confirm.set(true),
-                            if *cancelling.read() {
-                                "取消中..."
+                            class: "btn hud-btn btn-sm",
+                            disabled: *switching_mode.read(),
+                            onclick: on_toggle_mode,
+                            if *switching_mode.read() {
+                                "切换中..."
+                            } else if s.mode == "reflex" {
+                                "↩ 常规模式"
                             } else {
-                                "⚡ 取消思考"
+                                "⚡ 反射模式"
+                            }
+                        }
+                        if s.state == "busy" {
+                            button {
+                                class: "btn hud-btn btn-sm btn-warning",
+                                disabled: *cancelling.read(),
+                                onclick: move |_| show_cancel_confirm.set(true),
+                                if *cancelling.read() {
+                                    "取消中..."
+                                } else {
+                                    "⚡ 取消思考"
+                                }
                             }
                         }
                     }

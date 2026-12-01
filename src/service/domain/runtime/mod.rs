@@ -29,12 +29,27 @@ use crate::service::dal::ontology::OntologyDal;
 use crate::service::dal::tool::ToolDal;
 use crate::service::dal::user::UserDal;
 use crate::service::dao::memory::{MemoryQuery, MemorySearch};
+use common::enums::AgentRuntimeMode;
 use common::enums::AgentRuntimeState;
 use common::enums::ontology::PropertyTargetType;
 use common::error::Result;
 use common::ontology_property::{PropertyEntry, PropertyFilter, PropertySaveReport};
 
 // ==================== traits 定义 ===================
+
+/// 单个 Agent 运行时状态快照
+///
+/// 解构顺序：(state, mode, current_message_id, task_id, project_id, state_started_at, think_snapshot)
+/// 抽成别名仅为满足 clippy type_complexity，字段语义见 `AgentRuntimeInfo`。
+pub type RuntimeStatusSnapshot = (
+    AgentRuntimeState,
+    AgentRuntimeMode,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    i64,
+    Option<crate::pkg::agent_runtime_state::ThinkRuntimeSnapshot>,
+);
 
 /// Runtime Domain 总 trait
 ///
@@ -64,20 +79,26 @@ pub trait RuntimeDomain: Send + Sync + Debug {
     /// `cancel_thinking` 共用同一个实现，判据只写一遍。
     async fn cancel_thinking(&self, ctx: RequestContext, agent_id: &str) -> Result<CancelOutcome>;
 
+    /// 进入反射模式（正交状态位；不启动会话、不抢占 Busy）
+    ///
+    /// 幂等：已经是 Reflex 时返回 `Unchanged(Reflex)`；目标不存在返回 `NotFound`。
+    async fn enter_reflex(
+        &self,
+        ctx: RequestContext,
+        agent_id: &str,
+    ) -> Result<mode::RuntimeModeOutcome>;
+
+    /// 退出反射模式（只清状态位，不取消正在跑的慢通道思考）
+    async fn exit_reflex(
+        &self,
+        ctx: RequestContext,
+        agent_id: &str,
+    ) -> Result<mode::RuntimeModeOutcome>;
+
     /// 查询 Agent 运行时状态 + 思考运行时快照
     ///
     /// 返回 (state, current_message_id, task_id, project_id, state_started_at, think_runtime_snapshot)
-    fn get_runtime_status(
-        &self,
-        agent_id: &str,
-    ) -> (
-        AgentRuntimeState,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        i64,
-        Option<crate::pkg::agent_runtime_state::ThinkRuntimeSnapshot>,
-    );
+    fn get_runtime_status(&self, agent_id: &str) -> RuntimeStatusSnapshot;
 
     /// 查询运行中 Agent 列表（带过滤参数）
     fn list_runtime_agents(
@@ -493,6 +514,8 @@ pub(crate) mod legacy_awaken;
 pub(crate) mod legacy_settle;
 mod memory;
 mod memory_trace_query;
+// 运行模式切换（正交状态位，不在这里装配常驻反射会话）
+pub mod mode;
 mod relevance_gate;
 mod think_loop;
 // think_loop 退出裁决的规则集实现（已切生产；老 policy_set! 实现保留为回滚点）
@@ -720,29 +743,44 @@ impl RuntimeDomain for RuntimeDomainImpl {
         self.cancel_thinking_impl(ctx, agent_id).await
     }
 
-    fn get_runtime_status(
+    async fn enter_reflex(
         &self,
+        ctx: RequestContext,
         agent_id: &str,
-    ) -> (
-        AgentRuntimeState,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        i64,
-        Option<crate::pkg::agent_runtime_state::ThinkRuntimeSnapshot>,
-    ) {
+    ) -> Result<mode::RuntimeModeOutcome> {
+        self.enter_reflex_impl(ctx, agent_id).await
+    }
+
+    async fn exit_reflex(
+        &self,
+        ctx: RequestContext,
+        agent_id: &str,
+    ) -> Result<mode::RuntimeModeOutcome> {
+        self.exit_reflex_impl(ctx, agent_id).await
+    }
+
+    fn get_runtime_status(&self, agent_id: &str) -> RuntimeStatusSnapshot {
         let mgr = crate::pkg::agent_runtime_state::AgentRuntimeStateManager::global();
         let info = mgr.get(agent_id);
         match info {
             Some(info) => (
                 info.state,
+                info.mode,
                 info.current_message_id,
                 info.task_id,
                 info.project_id,
                 info.state_started_at,
                 info.think_runtime.as_ref().map(|tr| tr.snapshot()),
             ),
-            None => (AgentRuntimeState::Idle, None, None, None, 0, None),
+            None => (
+                AgentRuntimeState::Idle,
+                AgentRuntimeMode::Standard,
+                None,
+                None,
+                None,
+                0,
+                None,
+            ),
         }
     }
 

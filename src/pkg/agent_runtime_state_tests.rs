@@ -440,3 +440,85 @@ fn cerebellum_guard_survives_busy_idle_resting_transitions() {
         "set_resting 不得清零熔断计数"
     );
 }
+
+// ==================== 运行模式（Standard / Reflex 正交维度） ====================
+
+#[test]
+fn reflex_mode_is_independent_from_state_transitions() {
+    let mgr = AgentRuntimeStateManager::new();
+
+    // 默认 Standard
+    assert_eq!(mgr.get_mode("a"), AgentRuntimeMode::Standard);
+
+    // 进入 reflex 后，state 转换不触碰 mode
+    assert!(mgr.enter_reflex("a"));
+    assert_eq!(mgr.get_mode("a"), AgentRuntimeMode::Reflex);
+
+    mgr.set_busy("a", "msg-1", None, None);
+    assert_eq!(mgr.get_state("a"), AgentRuntimeState::Busy);
+    assert_eq!(
+        mgr.get_mode("a"),
+        AgentRuntimeMode::Reflex,
+        "Busy + Reflex 合法组合"
+    );
+
+    mgr.set_idle("a");
+    assert_eq!(mgr.get_state("a"), AgentRuntimeState::Idle);
+    assert_eq!(
+        mgr.get_mode("a"),
+        AgentRuntimeMode::Reflex,
+        "set_idle 不得清 mode"
+    );
+
+    mgr.set_resting("a");
+    assert_eq!(
+        mgr.get_mode("a"),
+        AgentRuntimeMode::Reflex,
+        "set_resting 不得清 mode"
+    );
+}
+
+#[test]
+fn reflex_mode_does_not_gate_busy_preemption() {
+    let mgr = AgentRuntimeStateManager::new();
+    mgr.enter_reflex("a");
+
+    // reflex 不占用「一次性认知 run」的状态位 ⇒ 仍可被消息抢占
+    assert!(mgr.try_set_busy("a", "msg-1", None, None));
+    assert_eq!(mgr.get_state("a"), AgentRuntimeState::Busy);
+    assert_eq!(mgr.get_mode("a"), AgentRuntimeMode::Reflex);
+}
+
+#[test]
+fn enter_exit_reflex_are_idempotent() {
+    let mgr = AgentRuntimeStateManager::new();
+
+    assert!(mgr.enter_reflex("a"), "首次进入应返回 true");
+    assert!(!mgr.enter_reflex("a"), "重复进入应返回 false");
+    assert_eq!(mgr.get_mode("a"), AgentRuntimeMode::Reflex);
+
+    assert!(mgr.exit_reflex("a"), "首次退出应返回 true");
+    assert!(!mgr.exit_reflex("a"), "重复退出应返回 false");
+    assert_eq!(mgr.get_mode("a"), AgentRuntimeMode::Standard);
+}
+
+#[test]
+fn exit_reflex_does_not_cancel_ongoing_thinking() {
+    let mgr = AgentRuntimeStateManager::new();
+    mgr.set_busy("a", "msg-1", None, None);
+    let runtime = Arc::new(AgentThinkRuntime::new(
+        "a".to_string(),
+        "trace-1".to_string(),
+    ));
+    mgr.set_think_runtime("a", runtime);
+
+    mgr.enter_reflex("a");
+    mgr.exit_reflex("a");
+
+    assert_eq!(
+        mgr.get_state("a"),
+        AgentRuntimeState::Busy,
+        "退出 reflex 不改 state"
+    );
+    assert!(mgr.cancel_thinking("a"), "退出 reflex 不取消慢通道思考");
+}

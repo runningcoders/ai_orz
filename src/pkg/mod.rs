@@ -23,6 +23,7 @@ pub mod paths;
 pub mod policy;
 pub mod priority_queue;
 pub mod process;
+pub mod reflex;
 pub mod skill_package;
 pub mod wechat_ilink;
 // 脱敏引擎实现在 common::redaction（前后端共享，单一事实源）；此处仅作路径兼容，

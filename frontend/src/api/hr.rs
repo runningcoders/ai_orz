@@ -24,16 +24,17 @@ use common::api::{
     QueryMemoryResponse, QueryThinkTracesRequest, RecommendSeedNodesParams,
     RecommendSeedNodesResponse, RestoreSkillRequest, RestoreSkillResponse,
     RetireOntologyClassRelationResponse, RetireOntologyClassResponse,
-    RetireOntologyPropertyResponse, RetireOntologyRelationTypeResponse, RuntimeStatusRequest,
-    RuntimeStatusResponse, SearchAgentsRequest, SearchMemoryParams, SearchMemoryResponse,
-    SearchSkillsRequest, SelectAgentCareerRequest, SkillListItem, SkillQueryRequest,
-    StartAgentOffboardRequest, ThinkTraceListItem, UnbindToolFromAgentRequest,
-    UninstallSkillPackRequest, UninstallToolPackRequest, UpdateAgentRequest, UpdateAgentResponse,
-    UpdateAgentStatusRequest, UpdateAgentStatusResponse, UpdateOntologyClassRelationRequest,
-    UpdateOntologyClassRelationResponse, UpdateOntologyClassRequest, UpdateOntologyClassResponse,
-    UpdateOntologyPropertyRequest, UpdateOntologyPropertyResponse,
-    UpdateOntologyRelationTypeRequest, UpdateOntologyRelationTypeResponse,
-    UpdateSkillFileContentRequest, UpdateSkillRequest, UpdateSkillResponse,
+    RetireOntologyPropertyResponse, RetireOntologyRelationTypeResponse, RuntimeModeRequest,
+    RuntimeModeResponse, RuntimeStatusRequest, RuntimeStatusResponse, SearchAgentsRequest,
+    SearchMemoryParams, SearchMemoryResponse, SearchSkillsRequest, SelectAgentCareerRequest,
+    SkillListItem, SkillQueryRequest, StartAgentOffboardRequest, ThinkTraceListItem,
+    UnbindToolFromAgentRequest, UninstallSkillPackRequest, UninstallToolPackRequest,
+    UpdateAgentRequest, UpdateAgentResponse, UpdateAgentStatusRequest, UpdateAgentStatusResponse,
+    UpdateOntologyClassRelationRequest, UpdateOntologyClassRelationResponse,
+    UpdateOntologyClassRequest, UpdateOntologyClassResponse, UpdateOntologyPropertyRequest,
+    UpdateOntologyPropertyResponse, UpdateOntologyRelationTypeRequest,
+    UpdateOntologyRelationTypeResponse, UpdateSkillFileContentRequest, UpdateSkillRequest,
+    UpdateSkillResponse,
 };
 use common::enums::OntologyStatus;
 
@@ -437,6 +438,18 @@ pub async fn cancel_thinking(
         &(),
     )
     .await
+}
+
+/// 进入反射模式（首期只切状态位，循环骨架待接入）
+/// POST /api/v1/hr/agents/{id}/enter-reflex
+pub async fn enter_reflex(req: RuntimeModeRequest) -> Result<RuntimeModeResponse, ApiError> {
+    api_post(&format!("/api/v1/hr/agents/{}/enter-reflex", req.id), &()).await
+}
+
+/// 退出反射模式
+/// POST /api/v1/hr/agents/{id}/exit-reflex
+pub async fn exit_reflex(req: RuntimeModeRequest) -> Result<RuntimeModeResponse, ApiError> {
+    api_post(&format!("/api/v1/hr/agents/{}/exit-reflex", req.id), &()).await
 }
 
 // ===== 思考轨迹 =====

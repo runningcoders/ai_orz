@@ -26,6 +26,9 @@ pub struct RuntimeStatusResponse {
     pub agent_id: String,
     /// 运行时状态："idle" / "busy" / "resting"
     pub state: String,
+    /// 运行模式（与 state 正交）："standard" / "reflex"
+    /// Reflex 为常驻快通道，可与 Busy 并存。
+    pub mode: String,
     /// 当前处理的消息 ID（仅 Busy 时有值）
     pub current_message_id: Option<String>,
     /// 当前关联的任务 ID
@@ -79,6 +82,25 @@ pub struct CancelThinkingResponse {
     /// 是否成功取消（false 表示 Agent 当前未在思考）
     pub success: bool,
     /// 描述信息
+    pub message: String,
+}
+
+/// POST /agents/{id}/enter-reflex 与 /exit-reflex 请求（path 参数：id）
+#[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema, Params)]
+pub struct RuntimeModeRequest {
+    /// Agent ID
+    #[param(source = "path")]
+    pub id: String,
+}
+
+/// 运行模式切换响应
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RuntimeModeResponse {
+    /// Agent ID
+    pub agent_id: String,
+    /// 切换后的实际模式："standard" / "reflex"
+    pub mode: String,
+    /// 描述信息（幂等重复切换也会明确回显）
     pub message: String,
 }
 
