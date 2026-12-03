@@ -302,6 +302,7 @@ fn build_trace_round(
         duration_ms,
         decision: None,
         thinking_intensity,
+        reflex: None,
     }
 }
 
@@ -413,6 +414,39 @@ async fn run_think(deps: &Arc<RoundDeps>) -> Result<NodeOutcome> {
             state.llm_consecutive_errors,
         )
     };
+
+    // ---- Reflex 增量指导注入（按游标查 messages 表）----
+    // 正文在 messages 表，这里在调模型前按 (agent + 游标) 拉增量追加到对话尾部，
+    // 让本轮 LLM 感知到思考期间落库的新指导。非 Reflex 场景 inbox=None，零开销。
+    // 信号丢了也不丢正文——下一轮查库按游标把滞留消息一并带上。
+    if let Some(inbox) = &d.reflex_inbox {
+        // 读库失败只降级为本轮无增量，不中断整条旁路思考：收件箱是增强项，
+        // 正文仍在 messages 表里，下一轮按游标会自动补上。
+        let pending = match inbox.drain(&ctx).await {
+            Ok(pending) => pending,
+            Err(e) => {
+                log_warn!(
+                    &ctx,
+                    "think_loop",
+                    "reflex inbox drain failed, skip injection: {}",
+                    e
+                );
+                Vec::new()
+            }
+        };
+        if !pending.is_empty() {
+            log_info!(
+                &ctx,
+                "think_loop",
+                "reflex inbox injected {} guidance item(s) before round={}",
+                pending.len(),
+                d.wake_rounds(round)
+            );
+            for (index, item) in pending.iter().enumerate() {
+                messages.push(ChatMessage::user(item.numbered_text(index)));
+            }
+        }
+    }
 
     // ---- LLM 调用 + 错误预算 ----
     // 失败不再直接传播，计入因子交由策略裁决：预算内立即重试（无退避，YAGNI），

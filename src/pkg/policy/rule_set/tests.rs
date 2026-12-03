@@ -249,3 +249,44 @@ fn decide_with_reads_keeps_decision_and_exposes_frame_reads() {
     assert!(reads.iter().any(|key| key == "score"));
     assert!(reads.iter().any(|key| key == "threshold"));
 }
+
+#[test]
+fn decide_all_collects_every_matching_branch_in_declaration_order() {
+    let rule_set = RuleSet::<GameAction>::from_json(CHECK_RULES).expect("规则集应能反序列化");
+    let mut facts = Facts::new();
+    facts.insert("bomb_imminent".into(), serde_json::json!(true));
+
+    // decide 短路：只返回第一个命中的分支
+    assert_eq!(
+        rule_set.decide(facts.clone(), 0.0, noop()),
+        Some(GameAction::Move(Direction::Left))
+    );
+
+    // decide_all 不短路：两条都命中，priority 保留声明位置 0 / 1
+    let hits = rule_set.decide_all(Facts::new(), facts, 0.0, noop());
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[0].priority, 0);
+    assert_eq!(hits[0].action, GameAction::Move(Direction::Left));
+    assert_eq!(hits[1].priority, 1);
+    assert_eq!(hits[1].action, GameAction::Wait);
+}
+
+#[test]
+fn decide_all_keeps_priority_gap_when_early_branches_miss() {
+    let rule_set = RuleSet::<GameAction>::from_json(CHECK_RULES).expect("规则集应能反序列化");
+    // bomb_imminent=false：第 0 分支不命中，只有第 1 分支产出，priority 仍是 1
+    let hits = rule_set.decide_all(Facts::new(), Facts::new(), 0.0, noop());
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].priority, 1);
+    assert_eq!(hits[0].action, GameAction::Wait);
+}
+
+#[test]
+fn decide_all_treats_non_select_root_as_single_branch() {
+    let rule_set = RuleSet::<GameAction>::from_json(r#"{"Action":{"Act":"Wait"}}"#)
+        .expect("规则集应能反序列化");
+    let hits = rule_set.decide_all(Facts::new(), Facts::new(), 0.0, noop());
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].priority, 0);
+    assert_eq!(hits[0].action, GameAction::Wait);
+}

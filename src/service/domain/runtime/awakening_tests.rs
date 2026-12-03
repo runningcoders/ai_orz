@@ -101,6 +101,71 @@ fn build_scene_tool_descriptors_keeps_all_bound_tools_on_awaken() {
     assert_eq!(compact_tools, vec!["search_memory".to_string()]);
 }
 
+/// Reflex 场景只把白名单内工具拼进传给大脑的 ToolDescriptor 集合：
+/// 白名单外工具即便绑定在 Agent 上也不下发，省掉 Prompt / schema 体积。
+/// 特别是 skill_management 单独出现的读 / 删 / 卸载工具不能混进来；
+/// create_skill / update_skill 因带 self_evolution 才是写回技能的最小集。
+/// ontology 读认知面（图谱 + 本体只读）要下发供大脑提升认知，纯 ontology_management
+/// 写治理面（create/update/retire class 等）即便绑定也必须挡住。
+#[test]
+fn build_scene_tool_descriptors_drops_non_whitelisted_tools_on_reflex() {
+    use super::build_scene_tool_descriptors;
+    use crate::models::tool::{Tool, ToolPo};
+    use common::enums::{ThinkingScene, ToolProtocol};
+
+    let tool = |name: &str, tags: &[&str]| {
+        Tool::from_po_for_management(ToolPo::new(
+            name.to_string(),
+            name.to_string(),
+            String::new(),
+            ToolProtocol::Builtin,
+            serde_json::Value::Null,
+            None,
+            tags.iter().map(|t| t.to_string()).collect(),
+            None,
+        ))
+    };
+    let agent = Agent::from_po_with_tools(
+        AgentPo::new(
+            "reflex".to_string(),
+            vec!["reflex".to_string()],
+            String::new(),
+            Vec::new(),
+            String::new(),
+            String::new(),
+            "test".to_string(),
+        ),
+        vec![
+            tool("fs_write", &["fs"]),
+            tool("create_skill", &["skill_management", "self_evolution"]),
+            tool("get_skill", &["skill_management"]),
+            tool("delete_skill", &["skill_management"]),
+            tool("send_message", &["messaging"]),
+            tool("search_memory", &["neural"]),
+            tool("get_knowledge_graph", &["memory", "ontology"]),
+            tool(
+                "list_ontology_classes",
+                &["ontology_management", "ontology"],
+            ),
+            tool("create_ontology_class", &["ontology_management"]),
+        ],
+    );
+    let names: Vec<String> = build_scene_tool_descriptors(&agent, ThinkingScene::Reflex)
+        .into_iter()
+        .map(|d| d.name)
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            "fs_write".to_string(),
+            "create_skill".to_string(),
+            "search_memory".to_string(),
+            "get_knowledge_graph".to_string(),
+            "list_ontology_classes".to_string(),
+        ]
+    );
+}
+
 #[test]
 fn truncate_reason_respects_limit_and_trims() {
     // 长文本：超过上限应被截断并追加 "..."

@@ -1,6 +1,7 @@
 pub mod a2a_poll;
 pub mod agent_loop_consumer;
 pub mod aop_stats_hook;
+pub mod artifact_event_consumer;
 pub mod email_inbound;
 pub mod federation_directory;
 pub mod federation_inbound_task;
@@ -154,6 +155,10 @@ pub async fn init() -> Result<()> {
         policy_exec_stats_consumer::PolicyExecStatsConsumer::new(),
     ))?;
     aop::registry().register_consumer(Arc::new(task_event_consumer::TaskEventConsumer::new()))?;
+    // 标准产物事件 → 按 kind 路由到具体通知（当前：反射产物触发快照重载）
+    aop::registry().register_consumer(Arc::new(
+        artifact_event_consumer::ArtifactEventConsumer::new(),
+    ))?;
     // 任务完成交付：Sync 内联落消息（详见 task_completion_consumer 文件头）。
     // ⚠️ 与上面的 Async 消费者订阅同一 topic，职责不重叠：那边只做 DAG 补发。
     aop::registry().register_consumer(Arc::new(

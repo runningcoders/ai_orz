@@ -219,6 +219,15 @@ pub struct ThinkTraceListItem {
     /// `occurrences` / `routes` 可能为空 —— 这些只有收尾行才带。前端据此显示
     /// 「进行中」，不必再靠最后一条 `decision` 反推是否还在跑。
     pub finished: bool,
+    /// 收尾原因：异常中断带 `reflex_session_interrupted` 前缀与具体原因
+    ///
+    /// `None` = 未收尾或历史数据；正常收尾的原因只对排障有意义，前端默认不展示。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub close_reason: Option<String>,
+    /// reflex 会话实际决策总次数；普通帧抽样后 `rounds.len()` 只是样本数，
+    /// 前端显示「判了几次」必须读这里（历史数据为 None）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reflex_total_decisions: Option<usize>,
     /// 关联项目 ID
     pub project_id: Option<String>,
     /// 关联任务 ID
@@ -289,7 +298,7 @@ pub struct ThinkTraceCerebellumDto {
 }
 
 /// 单轮思考明细
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ThinkTraceRoundDto {
     /// 轮次编号（1-based）
     pub round: usize,
@@ -316,6 +325,9 @@ pub struct ThinkTraceRoundDto {
     /// 本轮调用模型时实际下发的思考强度（0–100 分）；None = Provider 未启用该能力
     #[serde(default)]
     pub thinking_intensity: Option<ThinkingIntensity>,
+    /// 反射快通道一轮决策的留痕（规则集摘要 / 小脑详情）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reflex: Option<serde_json::Value>,
 }
 
 /// 单轮内的一次工具调用

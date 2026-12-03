@@ -63,6 +63,8 @@ fn to_list_item(entry: ThinkTraceEntry) -> ThinkTraceListItem {
         // 对外的「是否结束」= 内部落盘粒度 `partial` 的反义：
         // 收尾行到达后 `merge_into` 会把 partial 置 false，此处天然跟随
         finished: !entry.partial,
+        close_reason: entry.close_reason,
+        reflex_total_decisions: entry.reflex_total_decisions,
         project_id: entry.project_id,
         task_id: entry.task_id,
         // run 级小脑留痕：收尾行的全量 + chain_reply 补丁行补的那批（查询侧
@@ -106,6 +108,7 @@ fn to_list_item(entry: ThinkTraceEntry) -> ThinkTraceListItem {
                 duration_ms: r.duration_ms,
                 decision: r.decision,
                 thinking_intensity: r.thinking_intensity,
+                reflex: r.reflex,
             })
             .collect(),
         occurrences: entry
@@ -151,6 +154,32 @@ mod tests {
             ..Default::default()
         });
         assert!(done.finished, "收尾行到达后即为已结束");
+    }
+
+    #[test]
+    fn close_reason_maps_into_dto_for_interrupted_traces() {
+        let interrupted = to_list_item(ThinkTraceEntry {
+            close_reason: Some("reflex_session_interrupted: tick panicked: boom".to_string()),
+            ..Default::default()
+        });
+        assert_eq!(
+            interrupted.close_reason.as_deref(),
+            Some("reflex_session_interrupted: tick panicked: boom"),
+            "中断原因漏映射会让前端把异常退出显示成正常结束"
+        );
+    }
+
+    #[test]
+    fn reflex_total_decisions_maps_into_dto_for_sampled_traces() {
+        let dto = to_list_item(ThinkTraceEntry {
+            reflex_total_decisions: Some(823),
+            ..Default::default()
+        });
+        assert_eq!(
+            dto.reflex_total_decisions,
+            Some(823),
+            "抽样后展开帧数少于实际决策数，总数漏映射会让前端把样本当全量"
+        );
     }
 
     #[test]

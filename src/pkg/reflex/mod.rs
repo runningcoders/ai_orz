@@ -5,7 +5,15 @@
 //!   + 有界 channel）；
 //! - [`route`]：来源分流的**纯判断**（game→规则集 / user·agent·system→旁路大脑）；
 //! - [`session`]：调用方持有的常驻 tick 循环，`start`/`stop` 生命周期显式；
-//! - 动作执行 / 旁路大脑 / 异步思考触发：**本期刻意留空**，后续在 executor 里补。
+//! - [`bridge`]：依赖倒置契约（产物仓储 / 旁路大脑 / 快决策），由 domain 注入实现，pkg 不碰业务；
+//! - [`decision`]：快通道决策结果值对象（来源 / 候选 / 置信度），domain 产生、宿主透传；
+//! - [`context`]：会话绑定的 project/task 值对象（产物归档与任务管理的上下文）；
+//! - [`stream`]：旁路大脑的流式输入锚点（per-agent pending 队列 + 单飞标志），
+//!   连发指导只入队、由单个 worker 在每轮 LLM 前 drain，不查 messages 表。
+
+//!
+//! 主路径读产物锚点快照（无快照回显「未加载技能」），旁路大脑经 [`bridge`] 异步
+//! 写产物；规则集裁决止于 GameAction IR，真实输入执行器下一期接。
 //!
 //! ⚠️ reflex input topic 的消费者是 `ConsumeMode::Sync`：AOP 内联直投、**不排队**、不重试。
 //! 没有会话 / channel 满 / 接收端停止就**直接丢**：用 `try_publish` 立即失败，不阻塞发布线程，
@@ -14,18 +22,27 @@
 //!
 //! ⚠️ 会话表封装在 `ReflexHost` 的**私有字段**，不是散落在各处的 static 总线；
 //! Domain 只经宿主 `ensure_started` / `stop` 管理生命周期，不直接持有 session。
-//! 退出时先清 `AgentRuntimeInfo.mode` 再停机：清位后的未消费消息回退常规唤醒链路。
+//! 退出时先清 `AgentRuntimeInfo.mode` 再停机：清位后**新到**的消息走常规唤醒链路；
+//! 清位前已进快通道但未消费的信号允许丢弃（实时对话语义），正文仍在库里。
 //!
 //! ⚠️ 宿主内有半秒级监督者：期望态直接读 `mode` 位，发现 `Reflex` 但 session
 //! 缺失 / 循环意外结束就重建。用户退出或 Agent 删除后 `get_mode` 返回 `Standard`，
 //! **绝不复活**；AOP 停机屏障也会阻止重建。监督者只恢复循环，丢过的信号不补。
 
+pub mod bridge;
+pub mod context;
+pub mod decision;
 pub mod host;
 pub mod route;
 pub mod session;
 pub mod signal;
+pub mod stream;
 
+pub use bridge::{ReflexArtifactStore, ReflexBrainHook, ReflexDecisionHook};
+pub use context::ReflexContext;
+pub use decision::{ReflexDecision, ReflexDecisionSource, ReflexTraceContext};
 pub use host::ReflexHost;
 pub use route::{ReflexRoute, route_signal};
 pub use session::{NoopReflexExecutor, ReflexExecutor, ReflexSession, ReflexTick};
 pub use signal::{DEFAULT_SIGNAL_CAPACITY, ReflexSignalSender, SensorSignal};
+pub use stream::{GuidanceItem, GuidanceStream, SharedGuidanceStream};

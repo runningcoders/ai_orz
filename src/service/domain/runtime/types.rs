@@ -270,6 +270,11 @@ pub struct ThinkLoopParams<'a> {
     /// 节点通过总线方法读写共享数据，不再直接摸 `Mutex<InboxState>`。
     /// `None` 时拓扑保持不变（intent 单轮 / settle / summary / discover 等）。
     pub runtime: Option<Arc<super::graph_runtime::GraphRuntime>>,
+    /// Reflex 增量收件箱（仅 Reflex 旁路大脑传入）
+    ///
+    /// 正文在 messages 表，锚点只带游标；`Some` 时 `run_think` 每轮调模型前按
+    /// `(agent + 游标)` 查库拉增量追加到对话尾部。`None` 时零开销，常规场景等价。
+    pub reflex_inbox: Option<super::reflex_inbox::ReflexInbox>,
     /// 静默运行：不发布任何实时观测事件（影子模式 / 对照跑）
     ///
     /// 与 `deps.shadow` 同源：影子跑不能引入新副作用（AOP 事件也算）。
@@ -308,6 +313,7 @@ impl<'a> ThinkLoopParams<'a> {
             force_intensity: None,
             usage: None,
             runtime: None,
+            reflex_inbox: None,
             silent: false,
         }
     }
@@ -315,6 +321,12 @@ impl<'a> ThinkLoopParams<'a> {
     /// 接入图级运行总线实例（启用轮级 `poll_round`）
     pub fn with_runtime(mut self, runtime: &Arc<super::graph_runtime::GraphRuntime>) -> Self {
         self.runtime = Some(Arc::clone(runtime));
+        self
+    }
+
+    /// 接入 Reflex 增量收件箱：每轮调模型前按游标查 messages 表拉增量指导。
+    pub fn with_reflex_inbox(mut self, inbox: &super::reflex_inbox::ReflexInbox) -> Self {
+        self.reflex_inbox = Some(inbox.clone());
         self
     }
 

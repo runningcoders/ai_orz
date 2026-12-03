@@ -114,3 +114,60 @@ async fn session_runs_ticks_delivers_signals_and_stops_cleanly() {
         "会话停止后发送端应感知接收端已关闭"
     );
 }
+
+#[derive(Debug)]
+struct PanicExecutor;
+
+#[async_trait]
+impl ReflexExecutor for PanicExecutor {
+    async fn execute(&self, _tick: ReflexTick) -> Result<()> {
+        panic!("boom-from-tick")
+    }
+}
+
+#[tokio::test]
+async fn panic_exit_records_reason_and_is_reported_once() {
+    let mut session = ReflexSession::with_interval("agent-panic", Duration::from_millis(1_000));
+    assert!(session.start(Arc::new(PanicExecutor)));
+
+    for _ in 0..50 {
+        if session.needs_recovery() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(session.needs_recovery(), "tick panic 后会话应报告需处理");
+    assert!(session.should_report_exit(), "异常退出必须上报一次");
+    assert!(
+        !session.should_report_exit(),
+        "监督者巡检不得重复写中断标记"
+    );
+    let reason = session.take_exit_reason();
+    assert!(
+        reason.contains("boom-from-tick"),
+        "trace 要带上可追的异常原因，实际={reason}"
+    );
+    assert!(
+        session.stop().await.is_none(),
+        "已上报的 reason 不应被 stop 再消费一次"
+    );
+}
+
+/// 回归：监督者每 500ms 对健康会话巡检一次，健康轮询不得消耗一次性上报标记。
+///
+/// 旧实现先 `swap(true)` 再判断是否真的退出，健康会话在首次巡检就把标记占掉，
+/// 之后真正意外退出时 `should_report_exit` 恒为 false —— 中断 trace 永远不写。
+#[test]
+fn healthy_poll_does_not_consume_the_exit_report_latch() {
+    let session = ReflexSession::with_interval("agent-latch", Duration::from_millis(1_000));
+    assert!(!session.should_report_exit(), "健康会话不应上报");
+
+    // 模拟 tick 内终态：异常原因已落库但尚未上报
+    *session.exit.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some(super::SessionExit::unexpected());
+    assert!(
+        session.should_report_exit(),
+        "健康轮询过也不能吞掉真正的中断上报"
+    );
+    assert!(!session.should_report_exit(), "上报机会只有一次");
+}

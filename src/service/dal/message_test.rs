@@ -967,15 +967,30 @@ async fn test_producer_owns_message_created_topic(pool: SqlitePool) {
     assert_eq!(dal.topic(), EventTopic::MessageCreated);
 }
 
-/// `on_consumed` → 消息置为 `Processed`（等价于改造前 `Consumer::ack`）
+/// `on_consumed` **不再写消息状态**：终态由真正处理它的业务路径负责
 #[sqlx::test]
-async fn test_producer_on_consumed_marks_processed(pool: SqlitePool) {
+async fn test_producer_on_consumed_does_not_touch_status(pool: SqlitePool) {
+    let (dal, ctx, message_id) = seed_message(pool, MessageStatus::Processing).await;
+
+    dal.on_consumed(&ctx, &envelope(&message_id)).await.unwrap();
+
+    let found = dal.find_by_id(ctx, &message_id).await.unwrap().unwrap();
+    assert_eq!(
+        found.po.status,
+        MessageStatus::Processing,
+        "ack 不得代替业务翻终态"
+    );
+}
+
+/// 反射快通道只送达未消费：业务把状态回退 `Pending` 后，ack 不得误标终态
+#[sqlx::test]
+async fn test_producer_on_consumed_skips_unconsumed_pending(pool: SqlitePool) {
     let (dal, ctx, message_id) = seed_message(pool, MessageStatus::Pending).await;
 
     dal.on_consumed(&ctx, &envelope(&message_id)).await.unwrap();
 
     let found = dal.find_by_id(ctx, &message_id).await.unwrap().unwrap();
-    assert_eq!(found.po.status, MessageStatus::Processed);
+    assert_eq!(found.po.status, MessageStatus::Pending);
 }
 
 /// `on_failed(Retry)` → 消息置回 `Pending`（等价于改造前 `Consumer::nack`）
@@ -1116,16 +1131,16 @@ async fn test_find_by_id_with_recalled_sees_pending_message(pool: SqlitePool) {
     assert_eq!(found.po.status, MessageStatus::Pending);
 }
 
-/// **幂等**：同一事件回调两次结果一致（框架在 `queue.ack` 前回调，崩溃会重投）
+/// **幂等**：同一事件回调两次结果一致（ack 本身不写状态）
 #[sqlx::test]
 async fn test_producer_on_consumed_is_idempotent(pool: SqlitePool) {
-    let (dal, ctx, message_id) = seed_message(pool, MessageStatus::Pending).await;
+    let (dal, ctx, message_id) = seed_message(pool, MessageStatus::Processing).await;
 
     dal.on_consumed(&ctx, &envelope(&message_id)).await.unwrap();
     dal.on_consumed(&ctx, &envelope(&message_id)).await.unwrap();
 
     let found = dal.find_by_id(ctx, &message_id).await.unwrap().unwrap();
-    assert_eq!(found.po.status, MessageStatus::Processed);
+    assert_eq!(found.po.status, MessageStatus::Processing);
 }
 
 /// 封套缺 `event_id`（理论不可达）→ 回调变成无操作，且**不报错**
@@ -1154,7 +1169,7 @@ async fn test_producer_callbacks_tolerate_missing_event_id(pool: SqlitePool) {
 /// 若哪天有人绕过 `finish_consumption` 直接回调，这里会立刻红。
 #[sqlx::test]
 async fn test_producer_has_no_kind_filter_by_design(pool: SqlitePool) {
-    let (dal, ctx, message_id) = seed_message(pool, MessageStatus::Pending).await;
+    let (dal, ctx, message_id) = seed_message(pool, MessageStatus::Processing).await;
 
     // 沉淀事件的 id 不是 message_id：拿它去写库只会命中 0 行、静默 Ok
     let settle_envelope = serde_json::json!({
@@ -1166,5 +1181,6 @@ async fn test_producer_has_no_kind_filter_by_design(pool: SqlitePool) {
     dal.on_consumed(&ctx, &settle_envelope).await.unwrap();
 
     let found = dal.find_by_id(ctx, &message_id).await.unwrap().unwrap();
-    assert_eq!(found.po.status, MessageStatus::Processed);
+    // ack 不写状态：仍是 Processing，由业务路径负责翻终态
+    assert_eq!(found.po.status, MessageStatus::Processing);
 }

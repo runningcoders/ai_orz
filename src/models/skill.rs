@@ -34,6 +34,13 @@ pub const REFLEX_SKILL_CATEGORY: &str = "reflex_manual";
 /// 后按 name 调策略 DAL。skill DAL 把它当普通子文件落盘，不解析语义。
 pub const REFLEX_RULESET_FILE: &str = "reflex.ruleset";
 
+/// 反射技能里的规则集**源文件**：内容是 `ReflexRulesetSource` 信封（name + 根树 JSON）。
+///
+/// 与 `reflex.ruleset`（一行 name 引用）分工：本文件是「规则集内容」的写入口，
+/// 旁路大脑/reflex 复盘写它时由 skill domain 联动 `PolicyDal::save_set` 落三表、
+/// 并同步引用文件；skill DAL 只把它当普通文本落盘，不感知策略语义。
+pub const REFLEX_RULESET_SOURCE_FILE: &str = "reflex.ruleset.json";
+
 /// 游戏输入协议子文件名（IDL）：内容是声明式 JSON（见 `pkg::adapter::game::GameProtocol`）。
 ///
 /// 与 `reflex.ruleset` 并列：前者声明「用哪套规则集决策」，本文件声明「决策出的

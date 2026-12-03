@@ -1305,29 +1305,38 @@ async fn create_reflex_skill(
 }
 
 #[sqlx::test]
-async fn bypass_protocol_update_registers_new_cognition_term(pool: SqlitePool) {
+async fn bypass_protocol_update_accepts_new_cognition_term_without_registering(pool: SqlitePool) {
     let (domain, ctx, skill_id) = create_reflex_skill(pool, "BypassGame").await;
 
-    // 协议引用本体未覆盖的 game_action_charge —— 应提示但不拒绝注册
+    // 协议引用本体未覆盖的 game_action_charge —— 应提示但不拒绝保存
     let body = r#"{"game_action_charge":[{"target":"KeyC","hold_ms":50}]}"#;
+    let protocol = format!("{{\"game_id\":\"BypassGame\",\"version\":1,\"bindings\":{body}}}");
     domain
         .skill_manage()
         .update_skill_file_content(
             ctx.clone(),
             &skill_id,
             crate::models::skill::GAME_PROTOCOL_FILE,
-            &format!("{{\"game_id\":\"BypassGame\",\"version\":1,\"bindings\":{body}}}"),
+            &protocol,
             None,
         )
         .await
-        .expect("本体未覆盖的新操作应作为新认知输入提示，不阻断注册");
+        .expect("本体未覆盖的新操作应作为新认知输入提示，不阻断保存");
 
-    let compiled = crate::pkg::adapter::game::registry()
-        .get("BypassGame")
-        .expect("协议应注册到 registry");
+    // 注册改为「产物加载时惰性完成」：保存阶段只做形态校验、协议落盘，
+    // 不写全局注册表（见 RuntimeDomain 的 reload_game_protocol）。
+    let skill = domain
+        .skill_manage()
+        .get_skill(ctx.clone(), &skill_id)
+        .await
+        .expect("技能应可读回")
+        .expect("技能应存在");
     assert!(
-        compiled.translate("game_action_charge").is_some(),
-        "新 term 的动作应可翻译"
+        skill
+            .files
+            .iter()
+            .any(|file| file.filename == crate::models::skill::GAME_PROTOCOL_FILE),
+        "协议应已落盘，供产物加载时按需注册"
     );
 }
 

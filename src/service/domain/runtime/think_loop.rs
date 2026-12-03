@@ -415,6 +415,7 @@ impl RuntimeDomainImpl {
             force_intensity,
             usage,
             runtime,
+            reflex_inbox,
             silent,
         } = params;
 
@@ -783,6 +784,7 @@ impl RuntimeDomainImpl {
                     usage,
                     base,
                     runtime,
+                    reflex_inbox,
                     trace_sink: scope.clone(),
                     silent,
                 },

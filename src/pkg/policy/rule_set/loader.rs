@@ -36,6 +36,24 @@ pub struct ConfigSnapshot {
     pub sets: Vec<TreeConfig>,
 }
 
+/// 展开一棵**自包含内联树**（产物快照用）：只有 `Check / Act / Select / Sequence ...`，
+/// 不含 `Ref / Policy`，因此不需要 definitions / fragments / sets 上下文，零 I/O。
+///
+/// 与 [`expand`] 的区别：`expand` 按 set 名从三表快照里取根树并允许引用；
+/// 本函数直接展开调用方给出的树，引用节点会因索引为空而报错——这正是产物快照
+/// 「自包含、不许引用外部配置」的校验点。
+pub fn expand_inline<A: RuleOutput>(
+    name: &str,
+    tree: &serde_json::Value,
+) -> Result<Behavior<RuleNode<A>>, ExpandError> {
+    let index = HashSet::new();
+    let sets = HashMap::new();
+    let frags = HashMap::new();
+    let defs = HashMap::new();
+    let mut visiting = vec![name.to_string()];
+    expand_value(tree, &index, &sets, &frags, &defs, &mut visiting)
+}
+
 /// 展开错误
 #[derive(Debug, Clone, PartialEq)]
 pub enum ExpandError {
@@ -180,62 +198,65 @@ fn expand_value<A: RuleOutput>(
     }
 
     // 复合节点：Select / Sequence / While / Timeout
-    let mut result = None;
-    for (key, value) in obj {
-        result = Some(match key.as_str() {
-            "Select" => Behavior::Select(expand_children(
-                value, key, index, sets, frags, defs, visiting,
-            )?),
-            "Sequence" => Behavior::Sequence(expand_children(
-                value, key, index, sets, frags, defs, visiting,
-            )?),
-            "While" => {
-                let arr = value.as_array().ok_or_else(|| ExpandError::InvalidJson {
-                    name: key.clone(),
-                    reason: "While 必须是二元数组 [条件, 循环体]".to_string(),
-                })?;
-                if arr.len() != 2 {
-                    return Err(ExpandError::InvalidJson {
-                        name: key.clone(),
-                        reason: "While 必须是二元数组 [条件, 循环体]".to_string(),
-                    });
-                }
-                Behavior::While(
-                    Box::new(expand_value(&arr[0], index, sets, frags, defs, visiting)?),
-                    expand_children(&arr[1], key, index, sets, frags, defs, visiting)?,
-                )
-            }
-            "Timeout" => {
-                let arr = value.as_array().ok_or_else(|| ExpandError::InvalidJson {
-                    name: key.clone(),
-                    reason: "Timeout 必须是二元数组 [秒数, 子树]".to_string(),
-                })?;
-                if arr.len() != 2 {
-                    return Err(ExpandError::InvalidJson {
-                        name: key.clone(),
-                        reason: "Timeout 必须是二元数组 [秒数, 子树]".to_string(),
-                    });
-                }
-                let secs = arr[0].as_f64().ok_or_else(|| ExpandError::InvalidJson {
-                    name: key.clone(),
-                    reason: "Timeout 秒数必须是数字".to_string(),
-                })?;
-                Behavior::Timeout(
-                    secs,
-                    Box::new(expand_value(&arr[1], index, sets, frags, defs, visiting)?),
-                )
-            }
-            _ => {
-                return Err(ExpandError::InvalidJson {
-                    name: key.clone(),
-                    reason: format!("未知节点类型 {key}"),
-                });
-            }
+    //
+    // ⚠️ 节点对象必须**恰好一个**键。多键对象（如同时写 `Select` 与 `Sequence`）
+    // 语义歧义；旧实现遍历全部键、后写覆盖前写，配置写错也不报错。这里显式拒绝。
+    if obj.len() != 1 {
+        return Err(ExpandError::InvalidJson {
+            name: String::new(),
+            reason: format!("节点对象必须恰好一个键，实际 {} 个", obj.len()),
         });
     }
-    result.ok_or_else(|| ExpandError::InvalidJson {
-        name: String::new(),
-        reason: "空节点".to_string(),
+    let (key, value) = obj.iter().next().expect("len==1");
+    Ok(match key.as_str() {
+        "Select" => Behavior::Select(expand_children(
+            value, key, index, sets, frags, defs, visiting,
+        )?),
+        "Sequence" => Behavior::Sequence(expand_children(
+            value, key, index, sets, frags, defs, visiting,
+        )?),
+        "While" => {
+            let arr = value.as_array().ok_or_else(|| ExpandError::InvalidJson {
+                name: key.clone(),
+                reason: "While 必须是二元数组 [条件, 循环体]".to_string(),
+            })?;
+            if arr.len() != 2 {
+                return Err(ExpandError::InvalidJson {
+                    name: key.clone(),
+                    reason: "While 必须是二元数组 [条件, 循环体]".to_string(),
+                });
+            }
+            Behavior::While(
+                Box::new(expand_value(&arr[0], index, sets, frags, defs, visiting)?),
+                expand_children(&arr[1], key, index, sets, frags, defs, visiting)?,
+            )
+        }
+        "Timeout" => {
+            let arr = value.as_array().ok_or_else(|| ExpandError::InvalidJson {
+                name: key.clone(),
+                reason: "Timeout 必须是二元数组 [秒数, 子树]".to_string(),
+            })?;
+            if arr.len() != 2 {
+                return Err(ExpandError::InvalidJson {
+                    name: key.clone(),
+                    reason: "Timeout 必须是二元数组 [秒数, 子树]".to_string(),
+                });
+            }
+            let secs = arr[0].as_f64().ok_or_else(|| ExpandError::InvalidJson {
+                name: key.clone(),
+                reason: "Timeout 秒数必须是数字".to_string(),
+            })?;
+            Behavior::Timeout(
+                secs,
+                Box::new(expand_value(&arr[1], index, sets, frags, defs, visiting)?),
+            )
+        }
+        _ => {
+            return Err(ExpandError::InvalidJson {
+                name: key.clone(),
+                reason: format!("未知节点类型 {key}"),
+            });
+        }
     })
 }
 

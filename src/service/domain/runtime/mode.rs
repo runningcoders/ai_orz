@@ -42,15 +42,32 @@ impl RuntimeDomainImpl {
     ) -> Result<RuntimeModeOutcome> {
         self.ensure_agent_exists(&ctx, agent_id).await?;
 
-        let started = ReflexHost::global().ensure_started(agent_id);
+        // 首次进入才分配 project/task：重复进入是幂等的，不该堆新任务。
+        // 已有会话但循环意外死亡时，context 仍留在宿主里，监督者重建不会丢绑定。
+        let already =
+            AgentRuntimeStateManager::global().get_mode(agent_id) == AgentRuntimeMode::Reflex;
+        let binding = if already {
+            None
+        } else {
+            Some(self.bind_reflex_context(&ctx, agent_id).await?)
+        };
+        let project_id = binding.as_ref().map(|b| b.project_id.clone());
+        let task_id = binding.as_ref().map(|b| b.task_id.clone());
+        let started = ReflexHost::global().ensure_started_with(agent_id, binding);
         let changed = AgentRuntimeStateManager::global().enter_reflex(agent_id);
+        // 首次/重新进入时先按锚点载入现有产物：快照刷新已改为事件驱动，进程重启后
+        // 不会再有「轮询发现文件存在」这次机会，这里补一次初始加载（幂等，内容没变不替换）。
+        // 放在 enter_reflex 之后：加载失败的通知只发给「当前处于反射模式」的 Agent。
+        ReflexHost::global().refresh_artifact(&ctx, agent_id).await;
         log_info!(
             &ctx,
             "enter_reflex",
             agent_id = %agent_id,
             changed = changed,
             started = started,
-            "会话宿主已确保启动，反射模式状态位已设置"
+            project_id = ?project_id,
+            task_id = ?task_id,
+            "会话宿主已确保启动并绑定任务上下文，反射模式状态位已设置"
         );
 
         Ok(if changed {
@@ -72,14 +89,34 @@ impl RuntimeDomainImpl {
         self.ensure_agent_exists(&ctx, agent_id).await?;
 
         let changed = AgentRuntimeStateManager::global().exit_reflex(agent_id);
+        // 会话绑定的 project/task 在 stop 里会被清除：先取出来给退出复盘锚定归属。
+        let binding = ReflexHost::global().context(agent_id);
         let stopped = ReflexHost::global().stop(agent_id).await;
+        // 退出复盘：给异步大脑发一条用户消息，写明要它做的事（把本次经验整体
+        // 复盘、写回技能与知识图谱）。走与实时指导同一个流式锚点——已在跑的思考
+        // 会把这条追加进下一轮，没在跑就起一个 worker；退出状态不打断已启动思考。
+        if changed {
+            let review_ctx = review_ctx_for_agent(agent_id, binding.as_ref());
+            ReflexHost::global().enqueue_guidance(
+                &review_ctx,
+                agent_id,
+                crate::pkg::reflex::GuidanceItem::inline(
+                    EXIT_REVIEW_GUIDANCE,
+                    binding
+                        .as_ref()
+                        .map(|b| b.project_id.as_str())
+                        .unwrap_or(""),
+                    binding.as_ref().map(|b| b.task_id.as_str()).unwrap_or(""),
+                ),
+            );
+        }
         log_info!(
             &ctx,
             "exit_reflex",
             agent_id = %agent_id,
             changed = changed,
             stopped = stopped,
-            "模式位已清除（后续消息回退常规唤醒），反射会话已停机"
+            "模式位已清除（后续消息回退常规唤醒），反射会话已停机，退出复盘已入队"
         );
 
         Ok(if changed {
@@ -102,4 +139,34 @@ impl RuntimeDomainImpl {
         }
         Ok(())
     }
+}
+
+/// 退出 reflex 时给旁路大脑的复盘指令（作为一条"用户消息"进流式锚点）。
+/// 与思考过程中的「贴补丁」分工：退出时做整体复盘、写回主干。
+const EXIT_REVIEW_GUIDANCE: &str = "你已退出反射模式。请对本次 reflex 会话做一次整体复盘——\
+它是及时反思的延伸，两步都要做：\
+第一步先固化产物：把本次验证过的更好战术 / 打法思路 / 规则用 fs_write 覆盖写回 reflex/manual.md、\
+reflex/game_manual.md、reflex/ruleset.json（写前先 fs_read 现有正文与本体校验）；\
+第二步再总结沉淀：结合三份产物与已装技能总结规律，把有效的打法与经验写回技能 skill.md，\
+定稿的规则写回 reflex.ruleset.json，把可复用的抽象知识与关系写进知识图谱（ontology 工具）。\
+规则集名不能以 builtin. 开头。\
+最终回答给用户一份复盘报告：说明本次改了哪些产物 / 动作 / 战术、总结了哪些规律、沉淀了哪些知识与技能，\
+不要在最终回答里重复输出索引 JSON（它已由 fs_write 落盘）。";
+
+/// 退出复盘用的 System ctx：带 agent_id 与会话绑定的 user/project/task，
+/// 供旁路大脑写技能与知识图谱时定位工作区与归档归属。
+fn review_ctx_for_agent(
+    agent_id: &str,
+    binding: Option<&crate::pkg::reflex::ReflexContext>,
+) -> RequestContext {
+    let mut builder = RequestContext::builder()
+        .caller_type(common::enums::CallerType::System)
+        .agent_id(agent_id);
+    if let Some(binding) = binding {
+        builder = builder
+            .user_id(binding.user_id.clone())
+            .project_id(binding.project_id.clone())
+            .task_id(binding.task_id.clone());
+    }
+    builder.build()
 }

@@ -75,25 +75,25 @@ impl TraceSidecar {
     }
 
     /// 查询：返回命中坐标（调用方 seek 原文读完整 trace）
+    ///
+    /// 索引按目录合并为单文件，记录自带分片键；一次读取 + 按分片键粗筛即可，
+    /// `line_number` 仍是分片内物理行号（引用链坐标口径不变）。
     pub fn query(&self, query: &MemoryTraceQuery) -> Result<Vec<MemoryHit>> {
-        let mut hits = Vec::new();
-        for date in self.inner.data_dates()? {
-            // 文件级日期粗筛（与旧实现的 date_in_range 同口径）
-            if !date_in_range(&date, query) {
+        let inner = &self.inner;
+        let parse = MemoryIndexFields::from_line;
+        // 恢复 + 读取绑在同一把锁内：杜绝并发查询时一个重建清空索引、另一个读到半截。
+        let records = DailyJsonlWriter::with_append_lock(|| inner.records_fresh(parse))?;
+        let mut hits = Vec::with_capacity(records.len());
+        for record in records {
+            if !date_in_range(&record.date, query) {
                 continue;
             }
-            let inner = &self.inner;
-            let parse = MemoryIndexFields::from_line;
-            // 恢复 + 读取绑在同一把锁内：杜绝并发查询时一个重建清空索引、另一个读到半截。
-            let records = DailyJsonlWriter::with_append_lock(|| inner.records_fresh(&date, parse))?;
-            for record in records {
-                if matches_index(&record.fields, query) {
-                    hits.push(MemoryHit {
-                        date: date.clone(),
-                        offset: record.offset,
-                        len: record.len,
-                    });
-                }
+            if matches_index(&record.fields, query) {
+                hits.push(MemoryHit {
+                    date: record.date,
+                    offset: record.offset,
+                    len: record.len,
+                });
             }
         }
         Ok(hits)
@@ -109,18 +109,16 @@ impl TraceSidecar {
         if wanted.is_empty() {
             return Ok(found);
         }
-        for date in self.inner.data_dates()? {
-            let inner = &self.inner;
-            let parse = MemoryIndexFields::from_line;
-            let records = DailyJsonlWriter::with_append_lock(|| inner.records_fresh(&date, parse))?;
-            for record in records {
-                if wanted.remove(record.fields.id.as_str()) {
-                    found.push(PositionHit {
-                        trace_id: record.fields.id,
-                        date_filename: format!("{date}.jsonl"),
-                        line_number: record.fields.line_number,
-                    });
-                }
+        let inner = &self.inner;
+        let parse = MemoryIndexFields::from_line;
+        let records = DailyJsonlWriter::with_append_lock(|| inner.records_fresh(parse))?;
+        for record in records {
+            if wanted.remove(record.fields.id.as_str()) {
+                found.push(PositionHit {
+                    trace_id: record.fields.id,
+                    date_filename: format!("{}.jsonl", record.date),
+                    line_number: record.fields.line_number,
+                });
             }
             if wanted.is_empty() {
                 break;

@@ -314,7 +314,11 @@ impl Registry {
         }
     }
 
-    pub async fn dequeue_for(&self, consumer_name: &str) -> Result<Option<serde_json::Value>> {
+    pub async fn dequeue_for(
+        &self,
+        consumer_name: &str,
+        can_take: &(dyn for<'a> Fn(&'a serde_json::Value) -> bool + Send + Sync),
+    ) -> Result<Option<serde_json::Value>> {
         let queue = {
             let queues = read_lock(&self.queues);
 
@@ -325,7 +329,7 @@ impl Registry {
         };
 
         let ctx = RequestContext::new_system();
-        let value = queue.dequeue_next(ctx).await?;
+        let value = queue.dequeue_next_filtered(ctx, can_take).await?;
         Ok(value)
     }
 
@@ -437,7 +441,10 @@ impl Registry {
                             sys_info!("[{}] worker {} shutting down", consumer_name, worker_id);
                             break;
                         }
-                        match registry_arc.dequeue_for(&consumer_name).await {
+                        match registry_arc
+                            .dequeue_for(&consumer_name, &|event| consumer.can_dequeue(event))
+                            .await
+                        {
                             Ok(Some(event_json)) => {
                                 let event_id = event_json
                                     .get("event_id")

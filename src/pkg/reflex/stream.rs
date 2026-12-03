@@ -1,0 +1,144 @@
+//! 旁路大脑的输入锚点（唤醒信号 + 单飞 + 增量游标，正文在 messages 表）。
+//!
+//! ⚠️ 正文不再由 signal payload 搬运，也不缓存在内存队列：消息落库后由
+//! `agent.reflex.input` 只投一条触发信号（`message_id` + 项目/任务上下文）。
+//! worker 被唤醒后，domain 侧按 `message_id` 读出首条正文，把游标立在该消息上；
+//! 思考循环每轮用 `(agent, project, task) + 游标` 查 messages 表拉增量、推进游标。
+//! 这样信号丢了也不丢正文——下一轮查库会把滞留的消息一并带上。
+//!
+//! 一个 Agent 一份锚点，由 `ReflexHost` 私有持有（不是 static 总线）。大小写
+//! 的 `pending` 队列收集尚未启动思考的触发信号；`running` 标志保证同一 Agent
+//! 同时只有一个旁路大脑 worker，避免连发消息拉起多个独立思考并发写产物。
+//! `cursor` 是跨轮（也跨 worker 接力）的查库位置，只在更晚的消息上单调推进。
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+/// 增量查库游标：已消费到的最后一条消息（created_at + id 做同毫秒 tie-break）。
+pub type GuidanceCursor = (i64, String);
+
+/// 一条旁路触发：正文在库里按 `message_id` 取；内部指令（退出复盘）不走库。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuidanceItem {
+    /// 触发消息 id（已落库）。为空表示纯内部指令。
+    pub message_id: String,
+    /// 消息自带的项目上下文（优先于会话绑定）。
+    pub project_id: String,
+    /// 消息自带的任务上下文（优先于会话绑定）。
+    pub task_id: String,
+    /// 不落库的内部指令正文（退出复盘）。有值时直接用，不查库、不进游标。
+    pub inline: Option<String>,
+}
+
+impl GuidanceItem {
+    /// 落库消息：正文由 domain 按 `message_id` 查 messages 表获得。
+    pub fn from_message(
+        message_id: impl Into<String>,
+        project_id: impl Into<String>,
+        task_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            message_id: message_id.into(),
+            project_id: project_id.into(),
+            task_id: task_id.into(),
+            inline: None,
+        }
+    }
+
+    /// 不落库的内部指令（退出复盘）：正文直给，不查库、不进游标。
+    pub fn inline(
+        content: impl Into<String>,
+        project_id: impl Into<String>,
+        task_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            message_id: String::new(),
+            project_id: project_id.into(),
+            task_id: task_id.into(),
+            inline: Some(content.into()),
+        }
+    }
+
+    /// 是否是不落库的内部指令。
+    pub fn is_internal(&self) -> bool {
+        self.inline.is_some()
+    }
+}
+
+/// 旁路大脑的输入锚点（per-agent，由 host 持有）。
+#[derive(Debug, Default)]
+pub struct GuidanceStream {
+    pending: Mutex<VecDeque<GuidanceItem>>,
+    /// CAS 单飞标志：false→true 成功者获得启动 worker 的权利。
+    running: AtomicBool,
+    /// 增量查库游标：跨轮、跨 worker 接力单调推进。
+    cursor: Mutex<GuidanceCursor>,
+}
+
+impl GuidanceStream {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 追加一条触发信号。入队与 worker 调度解耦：调用方 push 后自行尝试 [`Self::try_start`]。
+    pub fn push(&self, item: GuidanceItem) {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        pending.push_back(item);
+    }
+
+    /// 取走队首一条触发信号（worker 启动时用它定位首条指导）。
+    pub fn drain_one(&self) -> Option<GuidanceItem> {
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop_front()
+    }
+
+    /// 队列是否尚有未启动思考的触发信号（决定 worker 结束后是否接力）。
+    pub fn has_pending(&self) -> bool {
+        !self
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    }
+
+    /// 抢占 worker 权：已有 worker 在跑时返回 false（新信号只入队）。
+    pub fn try_start(&self) -> bool {
+        !self.running.swap(true, Ordering::AcqRel)
+    }
+
+    /// worker 自然结束：释放单飞标志，让后续新信号能再起一轮。
+    pub fn finish(&self) {
+        self.running.store(false, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_running(&self) -> bool {
+        self.running.load(Ordering::Acquire)
+    }
+
+    /// 当前增量游标（已消费到的最后一条消息）。
+    pub fn cursor(&self) -> GuidanceCursor {
+        self.cursor
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// 单调推进游标：只有更晚的消息才能覆盖（防接力时旧锚点回退导致重复注入）。
+    pub fn advance_cursor(&self, created_at: i64, id: &str) {
+        let mut cursor = self.cursor.lock().unwrap_or_else(|e| e.into_inner());
+        if created_at > cursor.0 || (created_at == cursor.0 && id > cursor.1.as_str()) {
+            *cursor = (created_at, id.to_string());
+        }
+    }
+}
+
+/// host 持有的流式锚点句柄（按 agent_id 索引）。
+pub type SharedGuidanceStream = Arc<GuidanceStream>;
+
+#[cfg(test)]
+#[path = "stream_tests.rs"]
+mod tests;

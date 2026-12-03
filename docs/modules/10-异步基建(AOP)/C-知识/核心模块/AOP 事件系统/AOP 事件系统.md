@@ -213,12 +213,13 @@ DEC --> DISC["Discard: ack + 仍回调 on_consumed"]
 - [src/pkg/aop/core/registry.rs](src/pkg/aop/core/registry.rs)
 
 ### 队列抽象与内存实现
-- `EventQueue`：定义 `enqueue` / `enqueue_batch` / `dequeue_next` / `ack` / `nack` / `stats` / `query_events` / `get_event` 等能力
+- `EventQueue`：定义 `enqueue` / `enqueue_ungated` / `enqueue_batch` / `dequeue_next` / `dequeue_next_filtered` / `contains` / `ack` / `nack` / `stats` / `query_events` / `get_event` 等能力
 - `InMemoryEventQueue`：
-  - 数据结构：`events`（HashMap）、`queues`（order_key 堆）、`global_heap`（全局堆）、`in_progress`（进行中）
-  - 顺序保证：`order_key` 非空时，每个 `order_key` 内部严格顺序消费
+  - 数据结构：`events`（HashMap）、`gates[order_key]`（gated 整条队列）、`global`（只放 ungated）、`in_progress`（进行中）、`nudged_at`（催促时刻）
+  - 顺序保证：`ordered` 订阅且 `order_key` 非空时，每个 key 内部严格 FIFO；忙碌 / 门禁拒绝时队首不动、后继不放行
+  - 出队门禁：worker 先过 `Consumer::can_dequeue` 再 `dequeue_next_filtered`，拒绝 = 不出队、不 nack、attempt 不涨、不退避
   - 优先级：`priority` 高者优先，同优先级按 `created_at` 早者优先
-  - 重试计数：`nack` 时 `event_ref.attempt` 自增，下次出队注入封套供消费侧读取 `AopEventMeta.attempt`
+  - 重试计数：真实失败 `nack` 时 `event_ref.attempt` 自增并设退避，下次出队注入封套供消费侧读取 `AopEventMeta.attempt`
   - 统计与查询：`pending` / `in_progress` / `order_keys` / `oldest_event_age_secs`，支持分页过滤
 - 收尾判定：框架用 `DeliveryOutcome { Ack, Nack }`（定义于 `registry.rs`）表达 ack / nack 结果
 
@@ -226,8 +227,11 @@ DEC --> DISC["Discard: ack + 仍回调 on_consumed"]
 classDiagram
 class EventQueue {
 +enqueue(ctx, event) Result
++enqueue_ungated(ctx, event) Result
 +enqueue_batch(ctx, events) Result
 +dequeue_next(ctx) Option~Value~
++dequeue_next_filtered(ctx, can_take) Option~Value~
++contains(event_id) bool
 +ack(ctx, event_id) Result
 +nack(ctx, event_id) Result
 +stats() QueueStats
@@ -236,16 +240,23 @@ class EventQueue {
 }
 class InMemoryEventQueue {
 -events : HashMap~String, Value~
--queues : HashMap~String, BinaryHeap~EventRef~~
--global_heap : BinaryHeap~EventRef~
+-gates : HashMap~String, PriorityQueue~EventRef~~
+-global : PriorityQueue~EventRef~
 -in_progress : HashMap~String, (EventRef, String)~
+-nudged_at : HashMap~String, i64~
 +enqueue(...)
++enqueue_ungated(...)
 +dequeue_next(...)
++dequeue_next_filtered(...)
 +ack(...)
 +nack(...)
 +stats()
 +query_events(...)
 +get_event(...)
+}
+class Consumer {
+<<trait>>
++can_dequeue(ctx, event_json) bool
 }
 EventQueue <|.. InMemoryEventQueue : "实现"
 ```
@@ -303,7 +314,7 @@ H->>C : record(kind, consumer, failed, duration)
   - `EventQueue` 抽象（默认 InMemoryEventQueue）
   - `AopMetricsHook`（可选，零开销）
 - InMemoryEventQueue 依赖：
-  - 标准库容器（HashMap、BinaryHeap）
+  - 标准库 `HashMap` + 项目内 `PriorityQueue`（惰性删除 + 原地更新条目）
   - `RequestContext`（上下文传递）
 - 业务层依赖：
   - `consumer::init` 注册消费者

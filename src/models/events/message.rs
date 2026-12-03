@@ -33,6 +33,10 @@ impl Event for MessageCreatedEvent {
         // - 避免不同 worker 并发取同 agent 消息后 try_set_busy 失败的重试开销
         // - 把串行点从"失败重试"提前到"队列层"，减少无效 IO
         //
+        // ⚠️ 反射模式的消息不在这里排队：写路径判定为反射后直接投快通道（session 队列），
+        // best-effort，由旁路每轮 LLM 前拉消息兜底。只有「发送时还是常态、消费时已切反射」
+        // 的竞态消息仍走本队列，由消费者改道。
+        //
         // 【非 Agent 接收者】（User/System）用 task_id → project_id：
         // - 无状态竞争，不需要 agent 维度串行
         // - 保持用户消息按 task 顺序投递（用户在 task 上下文中看到有序消息）

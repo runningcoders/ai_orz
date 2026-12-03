@@ -84,25 +84,25 @@ impl ThinkSidecar {
     }
 
     /// 查询：返回全部命中坐标（不截断，调用方 merge 后再分页）
+    ///
+    /// 索引已在单目录级合并为 `index.idx`，记录自带分片键，因此一次读取 + 按分片键
+    /// 粗筛即可；不再逐分片打开/补齐多个索引文件。
     pub fn query(&self, query: &ThinkTraceQuery) -> Result<Vec<ThinkHit>> {
-        let mut hits = Vec::new();
-        for date in self.inner.data_dates()? {
-            // 文件级日期粗筛（与旧 date_in_range 同口径）
-            if !date_in_range(&date, query.started_after, query.started_before) {
+        let inner = &self.inner;
+        let parse = ThinkIndexFields::from_line;
+        // 恢复 + 读取绑在同一把锁内：杜绝并发查询时一个重建清空索引、另一个读到半截。
+        let records = DailyJsonlWriter::with_append_lock(|| inner.records_fresh(parse))?;
+        let mut hits = Vec::with_capacity(records.len());
+        for record in records {
+            if !date_in_range(&record.date, query.started_after, query.started_before) {
                 continue;
             }
-            let inner = &self.inner;
-            let parse = ThinkIndexFields::from_line;
-            // 恢复 + 读取绑在同一把锁内：杜绝并发查询时一个重建清空索引、另一个读到半截。
-            let records = DailyJsonlWriter::with_append_lock(|| inner.records_fresh(&date, parse))?;
-            for record in records {
-                if matches_index(&record.fields, query) {
-                    hits.push(ThinkHit {
-                        date: date.clone(),
-                        offset: record.offset,
-                        len: record.len,
-                    });
-                }
+            if matches_index(&record.fields, query) {
+                hits.push(ThinkHit {
+                    date: record.date,
+                    offset: record.offset,
+                    len: record.len,
+                });
             }
         }
         Ok(hits)
@@ -132,8 +132,12 @@ fn get_opt_str(value: &serde_json::Value, key: &str) -> Option<String> {
     }
 }
 
-/// 按日期文件名粗筛（毫秒时间戳 → 本地日期）
-fn date_in_range(date: &str, after: Option<u64>, before: Option<u64>) -> bool {
+/// 按分片键的日期前缀粗筛（毫秒时间戳 → 本地日期）。
+///
+/// 分片键可能是 `YYYYMMDD-002`；直接与 `YYYYMMDD` 比较会把当日后续分片误判成
+/// 「晚于上界」（`-` 的码点大于字符串结束），因此必须先取前 8 位日期。
+pub(super) fn date_in_range(shard: &str, after: Option<u64>, before: Option<u64>) -> bool {
+    let date = shard.get(..8).unwrap_or(shard);
     if let Some(after) = after.and_then(date_string)
         && date < after.as_str()
     {

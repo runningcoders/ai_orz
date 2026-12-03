@@ -1,0 +1,104 @@
+use super::{
+    REFLEX_COMPILED_RULESET_FILE, REFLEX_GAME_MANUAL_FILE, REFLEX_MANUAL_FILE, RulesetChange,
+    RulesetSuggestion, RulesetTarget, compiled_fs_path, compute_build,
+};
+
+#[test]
+fn ruleset_suggestion_needs_name_and_payload_unless_removing() {
+    let base = RulesetSuggestion {
+        op: RulesetChange::Update,
+        target: RulesetTarget::Definition,
+        name: "dodge".to_string(),
+        payload: serde_json::json!({"condition": "hp < 30"}),
+    };
+    assert!(base.is_actionable());
+
+    let no_payload = RulesetSuggestion {
+        payload: serde_json::Value::Null,
+        ..base.clone()
+    };
+    assert!(!no_payload.is_actionable());
+    let no_name = RulesetSuggestion {
+        name: String::new(),
+        ..base
+    };
+    assert!(!no_name.is_actionable());
+
+    let remove = RulesetSuggestion {
+        op: RulesetChange::Remove,
+        target: RulesetTarget::Set,
+        name: "old-dodge".to_string(),
+        payload: serde_json::Value::Null,
+    };
+    assert!(remove.is_actionable());
+}
+
+#[test]
+fn ruleset_suggestion_defaults_to_update_fragment() {
+    let suggestion: RulesetSuggestion =
+        serde_json::from_str(r#"{"name":"dodge","payload":{"priority":9}}"#)
+            .expect("缺省操作/目标应可解析");
+    assert_eq!(suggestion.op, RulesetChange::Update);
+    assert_eq!(suggestion.target, RulesetTarget::Fragment);
+}
+
+#[test]
+fn legacy_artifact_without_drafts_defaults_empty() {
+    let artifact = serde_json::from_str::<super::ReflexArtifact>(r#"{"game_id":"tetris"}"#)
+        .expect("旧索引应兼容");
+    // 正文/规则树是 serde(skip) 的内存态，磁盘索引里永远不带；解析出来必为空。
+    assert!(artifact.ruleset.is_none());
+    assert!(artifact.manual.is_empty());
+    assert!(artifact.game_manual.is_empty());
+    assert!(artifact.ruleset_suggestions.is_empty());
+    assert_eq!(artifact.schema_version, 3);
+}
+
+#[test]
+fn serde_never_persists_compiled_bodies_or_build() {
+    // 即便 JSON 里塞了 ruleset / manual / build，反序列化也必须忽略（serde skip）；
+    // 序列化也不得把内存态正文写回磁盘索引——产物正文只由 FS 工具直接管。
+    let artifact = serde_json::from_str::<super::ReflexArtifact>(
+        r#"{"game_id":"tetris","build":"bdeadbeef","manual":"不该进索引","game_manual":"不该进索引","ruleset":{"name":"x","tree":{}}}"#,
+    )
+    .expect("多余字段应被忽略");
+    assert!(artifact.build.is_empty());
+    assert!(artifact.manual.is_empty());
+    assert!(artifact.game_manual.is_empty());
+    assert!(artifact.ruleset.is_none());
+    let json = serde_json::to_string(&artifact).expect("索引应可序列化");
+    assert!(!json.contains("\"manual\""));
+    assert!(!json.contains("\"ruleset\""));
+    assert!(!json.contains("\"build\""));
+}
+
+#[test]
+fn render_index_shows_build_and_paths_but_no_bodies() {
+    let artifact = super::ReflexArtifact {
+        game_id: "bomberman".to_string(),
+        skills: vec!["reflex-bomberman".to_string()],
+        build: "b0000000000000001".to_string(),
+        manual: "绝密战术细节".to_string(),
+        game_manual: "所有操作清单".to_string(),
+        ..Default::default()
+    };
+    let index = artifact.render_index();
+    assert!(index.contains("b0000000000000001"));
+    assert!(index.contains("bomberman"));
+    assert!(index.contains(&compiled_fs_path(REFLEX_MANUAL_FILE)));
+    assert!(index.contains(&compiled_fs_path(REFLEX_GAME_MANUAL_FILE)));
+    assert!(index.contains(&compiled_fs_path(REFLEX_COMPILED_RULESET_FILE)));
+    // 三份正文一个字都不能进 Prompt 索引。
+    assert!(!index.contains("绝密战术细节"));
+    assert!(!index.contains("所有操作清单"));
+}
+
+#[test]
+fn build_changes_with_any_compiled_body_and_is_stable() {
+    let b = compute_build("m1", "g1", "r1");
+    assert_eq!(b, compute_build("m1", "g1", "r1"));
+    assert_ne!(b, compute_build("m2", "g1", "r1"));
+    assert_ne!(b, compute_build("m1", "g2", "r1"));
+    assert_ne!(b, compute_build("m1", "g1", "r2"));
+    assert!(b.starts_with('b'));
+}

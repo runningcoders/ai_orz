@@ -87,6 +87,10 @@ pub enum EventTopic {
     AgentReflexInput,
     /// `agent.reflex.output`（反射快通道响应，ReflexHost 发布）
     AgentReflexOutput,
+    /// `artifact.created`（标准产物创建事件，产物提供方发布）
+    ArtifactCreated,
+    /// `artifact.updated`（标准产物更新事件，产物提供方发布）
+    ArtifactUpdated,
 }
 
 impl EventTopic {
@@ -118,6 +122,8 @@ impl EventTopic {
         EventTopic::PolicyExec,
         EventTopic::AgentReflexInput,
         EventTopic::AgentReflexOutput,
+        EventTopic::ArtifactCreated,
+        EventTopic::ArtifactUpdated,
     ];
 
     /// 线格式：与历史 `EventKind` 的字符串一致
@@ -152,6 +158,8 @@ impl EventTopic {
             EventTopic::PolicyExec => "policy.exec",
             EventTopic::AgentReflexInput => "agent.reflex.input",
             EventTopic::AgentReflexOutput => "agent.reflex.output",
+            EventTopic::ArtifactCreated => "artifact.created",
+            EventTopic::ArtifactUpdated => "artifact.updated",
         }
     }
 
@@ -186,6 +194,8 @@ impl EventTopic {
             "policy.exec" => Some(EventTopic::PolicyExec),
             "agent.reflex.input" => Some(EventTopic::AgentReflexInput),
             "agent.reflex.output" => Some(EventTopic::AgentReflexOutput),
+            "artifact.created" => Some(EventTopic::ArtifactCreated),
+            "artifact.updated" => Some(EventTopic::ArtifactUpdated),
             _ => None,
         }
     }

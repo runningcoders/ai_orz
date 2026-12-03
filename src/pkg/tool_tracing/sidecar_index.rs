@@ -96,16 +96,15 @@ impl SidecarIndex {
             );
         }
 
+        let inner = &self.inner;
+        let parse = CallIndexFields::from_line;
+        // 恢复 + 读取绑在同一把锁内：杜绝并发查询时一个重建清空索引、另一个读到半截。
+        // 索引已按目录合并为单文件，记录自带分片键，不再逐分片读多个索引。
+        let records = DailyJsonlWriter::with_append_lock(|| inner.records_fresh(parse))?;
         let mut hits: Vec<(CallIndexFields, String, u64, u64)> = Vec::new();
-        for date in self.inner.data_dates()? {
-            let inner = &self.inner;
-            let parse = CallIndexFields::from_line;
-            // 恢复 + 读取绑在同一把锁内：杜绝并发查询时一个重建清空索引、另一个读到半截。
-            let records = DailyJsonlWriter::with_append_lock(|| inner.records_fresh(&date, parse))?;
-            for record in records {
-                if matches_index(&record.fields, query) {
-                    hits.push((record.fields, date.clone(), record.offset, record.len));
-                }
+        for record in records {
+            if matches_index(&record.fields, query) {
+                hits.push((record.fields, record.date, record.offset, record.len));
             }
         }
 

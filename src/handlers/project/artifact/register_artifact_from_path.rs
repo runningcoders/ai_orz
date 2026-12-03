@@ -13,10 +13,14 @@ use common::error::{Result, bail_err, err};
 ///
 /// The file will be **copied** to artifact storage. Source file is preserved
 /// so the agent can continue working on it.
+///
+/// 幂等注册：同 project/task 下已存在「同名 + 同文件名」的 GeneratedContent 产物时，
+/// 本次调用按**更新**处理（覆盖既有产物的正文与元数据），不新建重复记录。
+/// 这让「先写好文件、每轮再注册」的反射产物不会在任务里堆出大量同名产物。
 #[register_handler_tool(
     id = "register_artifact_from_path",
     name = "Register Local File as Artifact",
-    description = "Register a file that already exists in the calling agent's data directory as a project artifact: source_path is relative to the agent's directory and the file is copied into artifact storage while the original stays in place. Returns the artifact detail, whose ID can be referenced in messages as [name](artifact:id). Requires an agent context; missing files or paths escaping the agent directory are rejected.",
+    description = "Register a file that already exists in the calling agent's data directory as a project artifact: source_path is relative to the agent's directory and the file is copied into artifact storage while the original stays in place. Idempotent: if an artifact with the same name and file name already exists in the same project/task, its stored content is replaced instead of creating a duplicate. Returns the artifact detail, whose ID can be referenced in messages as [name](artifact:id). Requires an agent context; missing files or paths escaping the agent directory are rejected.",
     params = "common::api::RegisterArtifactFromPathParams",
     tags = "project_management"
 )]
@@ -91,10 +95,65 @@ pub async fn register_artifact_from_path(
         .file_type
         .unwrap_or_else(|| mime_util::infer_file_type(&mime_type));
 
+    // 幂等注册：同 project/task、同名且同文件名的 GeneratedContent 产物视为同一条，
+    // 覆盖其正文（“先写好文件再更新”），避免每轮反思都新建一条重复归档。
+    // 文件名也要一致：文件名不同说明是另一份产物，仍走新建。
+    let existing_id = project::domain()
+        .artifact_manage()
+        .list(
+            ctx.clone(),
+            project::ListArtifactsParams {
+                project_id: params.project_id.clone(),
+                task_id: params.task_id.clone(),
+                file_type: None,
+                source_type: Some(common::enums::ArtifactSourceType::GeneratedContent),
+                pagination: common::api::PaginationParams {
+                    limit: Some(100),
+                    offset: Some(0),
+                },
+            },
+        )
+        .await?
+        .items
+        .into_iter()
+        .find(|artifact| {
+            artifact.po.name == params.name
+                && artifact.po.task_id == params.task_id
+                && artifact.po.file_meta.0.file_path == file_name
+        })
+        .map(|artifact| artifact.po.id);
+
+    if let Some(artifact_id) = existing_id {
+        let content = std::fs::read(&source_canonical)
+            .map_err(|e| err!(InvalidRequest, "读取源文件失败: {}", e))?;
+        let updated = project::domain()
+            .artifact_manage()
+            .update_artifact(
+                ctx.clone(),
+                &artifact_id,
+                Some(content),
+                None,
+                params.description,
+                params.tags,
+                None,
+            )
+            .await?;
+        // 标准产物事件：无论什么产物都发布，是否相关由消费方按 kind/path 判断。
+        crate::pkg::artifact_events::publish_updated(
+            &ctx,
+            artifact_kind(file_type),
+            agent_id,
+            &params.source_path,
+            common::constants::utils::current_timestamp_ms(),
+        )
+        .await;
+        return Ok(response::to_detail(&updated));
+    }
+
     let artifact = project::domain()
         .artifact_manage()
         .create_generated_artifact_from_file(
-            ctx,
+            ctx.clone(),
             params.project_id,
             params.task_id,
             params.name,
@@ -108,5 +167,26 @@ pub async fn register_artifact_from_path(
         )
         .await?;
 
+    // 标准产物事件：无论什么产物都发布，是否相关由消费方按 kind/path 判断。
+    crate::pkg::artifact_events::publish_created(
+        &ctx,
+        artifact_kind(file_type),
+        agent_id,
+        &params.source_path,
+        common::constants::utils::current_timestamp_ms(),
+    )
+    .await;
+
     Ok(response::to_detail(&artifact))
+}
+
+/// 产物分类（标准产物事件的 `kind`）：按文件类型给通用分类，不绑定具体业务。
+fn artifact_kind(file_type: common::enums::FileType) -> &'static str {
+    match file_type {
+        common::enums::FileType::Document => "document",
+        common::enums::FileType::Image => "image",
+        common::enums::FileType::Audio => "audio",
+        common::enums::FileType::Video => "video",
+        common::enums::FileType::Binary => "binary",
+    }
 }

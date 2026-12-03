@@ -62,6 +62,8 @@ pub(crate) struct RoundRun<'a> {
     pub base: WakeUsage,
     /// 图级运行总线实例（仅 awaken 主链为 Some）
     pub runtime: Option<Arc<crate::service::domain::runtime::graph_runtime::GraphRuntime>>,
+    /// Reflex 增量收件箱（仅旁路大脑为 Some）：每轮 LLM 前按游标查库拉增量
+    pub reflex_inbox: Option<super::super::reflex_inbox::ReflexInbox>,
     /// 与 `run_think_loop` 共享的轨迹信封（收尾去重位同源）
     pub trace_sink: crate::service::domain::runtime::think_trace::TraceSink,
     /// 静默运行：不挂实时观测者（影子模式）
@@ -91,6 +93,7 @@ pub(crate) async fn run(domain: RuntimeDomainImpl, input: RoundRun<'_>) -> Resul
         usage,
         base,
         runtime,
+        reflex_inbox,
         trace_sink,
         silent,
     } = input;
@@ -139,6 +142,7 @@ pub(crate) async fn run(domain: RuntimeDomainImpl, input: RoundRun<'_>) -> Resul
         usage,
         base,
         runtime,
+        reflex_inbox,
         trace_sink,
     });
 

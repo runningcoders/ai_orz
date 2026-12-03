@@ -32,6 +32,7 @@ use crate::models::memory::{
     MEMORY_INDEX_NOMINAL_CONTEXT_TOKENS, Memory, MemoryIndexPlan, memory_index_budget_tokens,
 };
 use crate::models::message::Message;
+use crate::models::prompt_builder::ReflexPromptInput;
 use crate::models::skill::SkillPo;
 use crate::models::user::UserPo;
 use crate::pkg::text_budget::{self, tokens_of};
@@ -1610,6 +1611,33 @@ impl crate::models::prompt_builder::PromptBuilder for DefaultPromptBuilder {
             ]
         }
     }
+
+    fn build_reflex_initial_messages(&self, input: ReflexPromptInput<'_>) -> Vec<ChatMessage> {
+        let system = self.awaken_system_part();
+        // 直接吃 base 的 User 区块：人设/技能/词表/画像/项目/任务/工作空间/
+        // 历史对话/消息链/当前消息都在这里，指导正文由【当前消息】渲染，不重复拼。
+        let mut user = self.awaken_user_part();
+        let _ = input.guidance;
+        push_reflex_section(
+            &mut user,
+            "当前 Reflex 编译产物索引（正文按需 fs_read）",
+            input.artifact_index,
+        );
+        push_reflex_section(
+            &mut user,
+            "已装 Reflex 技能索引（复盘写回用）",
+            input.skill_index,
+        );
+        push_reflex_section(&mut user, "同上下文消息与记忆", input.context_lines);
+        user.push_str(&reflex_tail(
+            input.fs_path,
+            input.source_path,
+            input.project_id,
+            input.task_id,
+            input.scene,
+        ));
+        vec![ChatMessage::system(system), ChatMessage::user(user)]
+    }
 }
 
 impl DefaultPromptBuilder {
@@ -1827,6 +1855,141 @@ fn intent_analyze_tail(builder: &DefaultPromptBuilder) -> String {
     builder.push_intent_revision(&mut out);
     out.push_str(
         "\n\n现在开始：在思考中走完 Step 1~5，然后按上面的 INTENT_ANALYSIS_START/END 锚点格式输出最终 JSON。",
+    );
+    out
+}
+
+/// Reflex 专属区块：有内容才拼，标题风格与 base 区块一致。
+///
+/// 空正文整块跳过——不产出「标题 + 空 body」这种对模型是噪音、对排查是误导的块。
+fn push_reflex_section(out: &mut String, title: &str, body: &str) {
+    let body = body.trim();
+    if body.is_empty() {
+        return;
+    }
+    out.push_str("\n\n===== 【");
+    out.push_str(title);
+    out.push_str("】 =====\n");
+    out.push_str(body);
+    out.push('\n');
+}
+
+/// Reflex 旁路大脑场景指令尾块（追加在 base User 区块之后）。
+///
+/// 场景词告诉 Agent 五件事：现在是旁路反思阶段（过程中贴补丁 / 退出时复盘）、当前
+/// 项目任务、编译产物只给编号+地址（正文按需 fs_read）、用 ontology 工具读图谱与
+/// 本体提升认知、索引 JSON 怎么落盘归档。
+/// 工具集由 `ThinkingScene::Reflex` 白名单收敛（FS / 产物 / 项目任务 / neural /
+/// ontology / self_evolution），这里只声明任务，不重复列举工具实现细节。
+fn reflex_tail(
+    fs_path: &str,
+    source_path: &str,
+    project_id: &str,
+    task_id: &str,
+    scene: crate::models::prompt_builder::ReflexPromptScene,
+) -> String {
+    let mut out = String::new();
+    out.push_str("\n\n===== 【Reflex 旁路思考阶段约束】 =====\n\n");
+    out.push_str("你当前处于 reflex 快速响应模式的**旁路反思阶段**。常规唤醒主循环此刻未运行。\n");
+    match scene {
+        crate::models::prompt_builder::ReflexPromptScene::Guidance => {
+            out.push_str("本次是**过程中指导**：给编译产物贴补丁，让快判下一帧就按新内容执行。\n\n")
+        }
+        crate::models::prompt_builder::ReflexPromptScene::Review => out.push_str(
+            "本次是**退出复盘**：在已有产物基础上总结规律、沉淀知识，它是及时反思的延伸。\n\n",
+        ),
+    }
+
+    out.push_str("## 编译产物（正文不进你的上下文，按需自查）\n");
+    out.push_str("【当前 Reflex 编译产物索引】只给了 build 号与三份文件的相对路径。");
+    out.push_str("**不要把产物正文当成上下文**——需要时用 `fs_read` 读对应文件，");
+    out.push_str("改完 `fs_write` 覆盖写回即贴补丁：\n");
+    out.push_str("- `reflex/manual.md`：**战术手册**（理念 / 打法思路），写规则前先读它；\n");
+    out.push_str("- `reflex/game_manual.md`：**游戏说明书**，列出这款游戏的**全部操作**，");
+    out.push_str("  规则集里的 `Act` 只能取这里定义过的动作；\n");
+    out.push_str("- `reflex/ruleset.json`：**规则集**（纯计算规则），信封 ");
+    out.push_str("`{\"name\":\"规则集名\",\"tree\":<根树>}`，树里只有 Check / Act / Select / ");
+    out.push_str("Sequence 等内联节点，⚠️ 禁 `Ref`（不查三表）、禁 `{\"Action\":...}`");
+    out.push_str("（引擎 serde 格式，不是配置格式）。Select 声明顺序即优先级；叶子形如 ");
+    out.push_str("`{\"Check\":{\"fact\":\"kind\",\"op\":{\"Eq\":\"bomb_near\"}}}` 与 ");
+    out.push_str(
+        "`{\"Act\":\"Wait\"}` / `{\"Act\":\"Interact\"}` / `{\"Act\":{\"Move\":\"Left\"}}`。\n",
+    );
+    out.push_str("⚠️ `Act` 取 GameAction 的 serde 枚举名（Wait / Interact / Move），**不是** ");
+    out.push_str("`game_action_wait` 这类协议 key——后者是结算输出，写进树里会装载失败。\n");
+    out.push_str("build 号由框架自动更新，你不用维护；改哪份就覆盖写哪份，未改的别动。\n");
+    out.push_str("规则树的**结算结果**（命中分支 / 优先级 / 置信度）已由快判写进 trace，");
+    out.push_str("复盘看结果即可，不必把整棵树读进思考。\n\n");
+
+    out.push_str("## 用本体提升认知（过程中随时可用）\n");
+    out.push_str("你可用 ontology 工具读知识图谱与本体：查游戏的动作本体 / term_key / 概念关系，");
+    out.push_str("核对 `game_manual.md` 的操作是否与本体一致、规则集的 `Act` 是否是合法动作。");
+    out.push_str("**读优先于猜**：写新动作 / 新规则前先查本体，别凭字面编造 term_key。\n");
+    out.push_str("退出复盘时还可以把抽象知识 / 关系写回图谱。\n\n");
+
+    out.push_str("## 当前任务上下文（本条消息所属，直接使用）\n");
+    out.push_str(&format!("- project_id: `{}`\n", project_id));
+    out.push_str(&format!("- task_id: `{}`\n", task_id));
+    out.push_str(
+        "这是前端项目/任务对话框带来的真实上下文（默认对话则由本次 reflex 会话绑定兜底），",
+    );
+    out.push_str("不是查询哨兵，本次产物归到上面的 task_id。\n");
+    out.push_str("⚠️ 一个 Reflex Agent 同一时刻只服务一款游戏：锚点文件只有一份，");
+    out.push_str("后一次反思覆盖前一次。用户要换游戏时先退出 reflex 再重新进入。\n\n");
+
+    match scene {
+        crate::models::prompt_builder::ReflexPromptScene::Guidance => {
+            out.push_str("## 本次任务：判断并即时落地\n");
+            out.push_str("1. 用户要玩的是哪款游戏（game_id / game_name）；\n");
+            out.push_str("2. 要加载哪些 reflex 技能（skills：技能 name 列表）；\n");
+            out.push_str("3. 用 `fs_write` 改三份产物文件（覆盖写即补丁）；写规则前先 `fs_read` ");
+            out.push_str("说明书与本体确认动作合法。写完下一帧即生效；\n");
+            out.push_str(
+                "4. 变更说明写进 ruleset_suggestions（结构化清单：op=`add`/`update`/`remove`，",
+            );
+            out.push_str("target=`definition`/`fragment`/`set`，name=配置名，payload=载荷）与 ");
+            out.push_str("reflection（结论）。这两项**不参与快判**，只供退出复盘时参考。\n");
+            out.push_str("5. 最终回答给用户一份简短说明：本次改了哪些产物、下一帧按什么执行；");
+            out.push_str("**不要在最终回答里重复输出索引 JSON**——它已由上面的 fs_write 落盘。\n\n");
+        }
+        crate::models::prompt_builder::ReflexPromptScene::Review => {
+            out.push_str("## 本次任务：复盘总结与沉淀\n");
+            out.push_str("复盘是及时反思的延伸，分两步，**两步都要做**：\n");
+            out.push_str("1. **先固化产物**：把本次会话里验证过的更好战术 / 打法思路 / 规则，");
+            out.push_str("用 `fs_write` 覆盖写回对应产物文件（手册写 `manual.md`、动作写 ");
+            out.push_str("`game_manual.md`、定稿规则写 `ruleset.json`）；发现更好的就写进去，");
+            out.push_str("写前 `fs_read` 现有正文与本体校验，不确定的不要硬编；\n");
+            out.push_str("2. **再总结沉淀**：结合三份产物正文与【已装 Reflex 技能索引】，");
+            out.push_str("总结规律、找到更好的知识与解决方案，把可复用的打法思路写回技能 ");
+            out.push_str(
+                "`skill.md`，定稿规则集写回 `reflex.ruleset.json`（domain 联动落策略三表），",
+            );
+            out.push_str("抽象知识 / 关系写进知识图谱（ontology 工具）。用 ");
+            out.push_str(
+                "`update_skill_file_content`：skill_id 取【已装 Reflex 技能索引】条目的 id，",
+            );
+            out.push_str("filename 用 `skill.md` / `reflex.ruleset.json` / `game.protocol.json`；");
+            out.push_str("规则集名不能以 `builtin.` 开头，拿不到 expected_updated_at 传 null。\n");
+            out.push_str("3. 最终回答给用户一份**复盘报告**：本次改了哪些产物 / 动作 / 战术、");
+            out.push_str("总结了哪些规律、沉淀了哪些知识与技能，让用户据此确认；");
+            out.push_str("**不要在最终回答里重复输出索引 JSON**——它已由上面的 fs_write 落盘。\n\n");
+        }
+    }
+
+    out.push_str("## 索引落盘与归档（必须，按顺序）\n");
+    out.push_str(&format!(
+        "1. 用 `fs_write` 把下面的索引 JSON 写入 `{}`（路径相对你的工作目录）；\n",
+        fs_path
+    ));
+    out.push_str(&format!(
+        "2. 用 `register_artifact_from_path` 把同一个索引文件注册为任务产物：source_path=`{}`，name=`reflex-artifact`，project_id / task_id 就用上面【当前任务上下文】的两个 id，不要再查；\n",
+        source_path
+    ));
+    out.push_str("3. 三份正文与索引各写各的：索引只存 game_id / skills 与说明，");
+    out.push_str("正文由你用 FS 工具直接管；");
+    out.push_str("game_id / skills 至少给出一个，否则主路径认为未加载技能。\n");
+    out.push_str(
+        "若指导不足以判断游戏，就把 game_id / skills 留空，并在 reflection 写明需要补充什么。\n",
     );
     out
 }

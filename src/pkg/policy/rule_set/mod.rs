@@ -134,6 +134,18 @@ impl Judgement for PolicyJudgement {
     }
 }
 
+/// 一条按声明顺序排好优先级的命中记录（全命中裁决的产物）。
+///
+/// `priority` 保留顶层 `Select` 中的**原始声明位置**，未命中的分支不会被
+/// 压缩掉序号——优先级差距是这个序号的差，交给上层判断要不要升级小脑。
+#[derive(Clone, Debug, PartialEq)]
+pub struct RankedHit<A> {
+    /// 顶层 `Select` 中的声明位置（0 = 最高优先级）
+    pub priority: usize,
+    /// 该分支产出的动作
+    pub action: A,
+}
+
 /// 静态规则集蓝图（一份手册，跨多次 run 共享）
 #[derive(Clone, Debug)]
 pub struct RuleSet<A: RuleOutput> {
@@ -209,6 +221,37 @@ impl<A: RuleOutput> RuleSet<A> {
         let mut execution = self.new_execution(init, judgement);
         let decision = execution.tick(facts, dt);
         (decision, execution.reads().to_vec())
+    }
+
+    /// 全命中裁决：展开顶层 `Select` 的**每个分支独立跑一次**，收集所有产出，
+    /// 按声明顺序列出（priority 即分支下标，未命中的分支不占位压缩）。
+    ///
+    /// 与 [`Self::decide`] 的短路语义互补：`decide` 用于需要唯一动作的执行路径，
+    /// 本方法用于「先收集全部可行候选，再结合优先级差距决定要不要升级判断」的
+    /// 场景。非 `Select` 根（单个 `Sequence` / `Action`）等价于只有一个分支。
+    ///
+    /// ⚠️ 只展开顶层一层：嵌套 `Select` 仍由该分支内部的短路语义裁决，避免把
+    /// 一棵复杂手册炸成指数级组合；上层拿到的是「每个顶层分支的一个结论」。
+    pub fn decide_all(
+        &self,
+        init: Facts,
+        facts: Facts,
+        dt: f64,
+        judgement: Arc<dyn Judgement>,
+    ) -> Vec<RankedHit<A>> {
+        let branches: Vec<Behavior<RuleNode<A>>> = match self.behavior.as_ref() {
+            Behavior::Select(children) | Behavior::MemorylessSelector(children) => children.clone(),
+            other => vec![other.clone()],
+        };
+        let mut hits = Vec::new();
+        for (priority, branch) in branches.into_iter().enumerate() {
+            let mut execution =
+                RuleExecution::new(Arc::new(branch), init.clone(), Arc::clone(&judgement));
+            if let Some(action) = execution.tick(facts.clone(), dt) {
+                hits.push(RankedHit { priority, action });
+            }
+        }
+        hits
     }
 }
 

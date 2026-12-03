@@ -44,6 +44,7 @@ pub fn scene_label(scene: &str) -> &str {
         "summary" => "总结",
         "compact" => "压缩",
         "intent-analyze" => "意图",
+        "reflex" => "反射",
         // 没有更友好的译名时原样透出：吞成「其他」会让新场景在界面上彻底消失
         other => other,
     }
@@ -325,6 +326,18 @@ pub fn ThinkTracesTab(
                         // 未收尾的 run（只有逐轮增量行）标「进行中」：此时 rounds
                         // 只到最新完成的一轮、图执行信息还没写，别让人以为它就这么多
                         let running_badge = think_trace_running_badge(e.finished);
+                        // 异常中断单独标出来：原因来自 close_reason，切掉稳定前缀只留原因
+                        let interrupted = e
+                            .close_reason
+                            .as_deref()
+                            .filter(|reason| reason.starts_with("reflex_session_interrupted"))
+                            .map(|reason| {
+                                reason
+                                    .split_once(": ")
+                                    .map(|(_, detail)| detail)
+                                    .unwrap_or(reason)
+                                    .to_string()
+                            });
                         rsx! {
                             div {
                                 key: "{key_for_dom}",
@@ -343,6 +356,13 @@ pub fn ThinkTracesTab(
                                         if let Some(badge_class) = running_badge {
                                             span { class: "{badge_class}", "进行中" }
                                         }
+                                        if let Some(reason) = interrupted.clone() {
+                                            span {
+                                                class: "badge badge-sm badge-error badge-soft",
+                                                title: "{reason}",
+                                                "中断"
+                                            }
+                                        }
                                         div {
                                             class: "flex-none",
                                             IdentityChip {
@@ -360,6 +380,7 @@ pub fn ThinkTracesTab(
                                         finished: e.finished,
                                         steps: steps,
                                         advisor_calls: advisor_calls,
+                                        reflex_total_decisions: e.reflex_total_decisions,
                                     }
                                     // 小脑折叠条：n 次 / 降级 k / 生效 m / 均时延·p95
                                     // 放在统计行之后、元信息之前 —— 它属于「本次 run
@@ -368,6 +389,9 @@ pub fn ThinkTracesTab(
                                     // 元信息单独一行小字，不与统计数字抢位置
                                     div { class: "text-[11px] text-base-content/50 mt-1",
                                         "{created} · 蓝图 {path}"
+                                        if let Some(reason) = interrupted.clone() {
+                                            span { class: "text-error", " · 中断原因: {reason}" }
+                                        }
                                     }
                                 }
                                 if is_expanded {

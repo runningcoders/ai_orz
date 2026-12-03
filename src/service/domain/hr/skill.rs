@@ -1,13 +1,13 @@
 //! Skill 管理具体方法实现
 
+use crate::models::policy::PolicySetPo;
+use crate::models::reflex_ruleset_source::{ReflexRulesetSource, validate_reflex_ruleset_name};
 use crate::models::skill::{
-    GAME_PROTOCOL_FILE, REFLEX_RULESET_FILE, REFLEX_SKILL_CATEGORY, SKILL_MAIN_FILE, Skill,
-    SkillPo, is_main_skill_file, validate_skill_file_target,
+    GAME_PROTOCOL_FILE, REFLEX_RULESET_FILE, REFLEX_RULESET_SOURCE_FILE, REFLEX_SKILL_CATEGORY,
+    SKILL_MAIN_FILE, Skill, SkillPo, is_main_skill_file, validate_skill_file_target,
 };
 use crate::pkg::RequestContext;
-use crate::pkg::adapter::game::{
-    CompiledGameProtocol, GameProtocol, check_ontology_coverage, registry,
-};
+use crate::pkg::adapter::game::{CompiledGameProtocol, GameProtocol, check_ontology_coverage};
 use crate::service::dao::skill::{SkillQuery, SkillSearch};
 use crate::service::domain::hr::{CreateSkillParams, HrDomainImpl, SkillManage, UpdateSkillParams};
 use common::constants::utils::current_timestamp_ms;
@@ -79,13 +79,14 @@ impl HrDomainImpl {
         Self::reflex_decl_text(imports, REFLEX_RULESET_FILE)
     }
 
-    /// 加载并注册反射技能的输入协议（`game.protocol.json`）。
+    /// 校验反射技能的输入协议（`game.protocol.json`）。
     ///
     /// 这是 domain 调度的「专用能力」：skill DAL 只把子文件当文本落盘，
     /// 不感知协议语义。协议是可选的——不带则跳过（反射技能可只有规则集）。
     ///
-    /// ⚠️ 本体可演进（用户拍板）：未覆盖的操作 term 走 `check_ontology_coverage`
-    /// 提示为「新认知输入」，但**不阻断注册**——本体是认知骨架不是封闭白名单。
+    /// ⚠️ 这里只做**形态校验 + 本体覆盖提示**，不写全局注册表：反射从不加载全部
+    /// 技能，注册由产物加载链路（明确 game_id / skills 之后）惰性完成。
+    /// 本体可演进（用户拍板）：未覆盖的操作 term 提示为「新认知输入」，但不阻断。
     async fn load_reflex_protocol(
         &self,
         ctx: &RequestContext,
@@ -114,8 +115,6 @@ impl HrDomainImpl {
                 "反射技能协议引用了本体未覆盖的操作，作为新认知输入提示，不阻断注册"
             );
         }
-        // upsert：技能更新协议是覆盖语义，不是首次注册
-        registry().upsert(compiled)?;
         Ok(())
     }
 
@@ -158,6 +157,50 @@ impl HrDomainImpl {
                 "反射技能引用的规则集 {} 不存在，请先在策略配置中心创建",
                 name
             );
+        }
+        Ok(())
+    }
+
+    /// 反射技能写 `reflex.ruleset.json` 的联动：解析信封 → 校验名 → 落三表 → 同步引用。
+    ///
+    /// 一个工具调用完成「新增 / 更新规则集 + 切换引用」，不留下指向不存在 name 的
+    /// 中间态。`builtin.*` 是全局共享资产，反射写回只能派生自己的具名副本。
+    async fn apply_reflex_ruleset_source(
+        &self,
+        ctx: &RequestContext,
+        po: &SkillPo,
+        content: &str,
+    ) -> Result<()> {
+        let source = ReflexRulesetSource::parse(content)?;
+        // 当前规则集名存在技能的 `reflex.ruleset` 声明文件里（name = envelope.name 缺省时
+        // 的回退），通过 skill DAL 读；SkillPo 只是元数据行，不带子文件内容。
+        let current = self
+            .skill_dal
+            .read_file(po, REFLEX_RULESET_FILE)
+            .unwrap_or_default();
+        let name = source.resolved_name(&current);
+        validate_reflex_ruleset_name(name)?;
+
+        let tree_json = serde_json::to_string(&source.tree)
+            .map_err(|e| err!(InvalidRequest, "规则树序列化失败: {}", e))?;
+        // save_set 内含名字/树形状校验、审计补齐与规则集缓存失效，这里不重复实现。
+        self.policy_dal
+            .save_set(
+                ctx.clone(),
+                &PolicySetPo {
+                    name: name.to_string(),
+                    tree_json,
+                    output_kind: "action".to_string(),
+                    domain_tags: r#"["reflex"]"#.to_string(),
+                    description: format!("反射技能 {} 的规则集", po.name),
+                    status: 1,
+                    version: 1,
+                    ..Default::default()
+                },
+            )
+            .await?;
+        if current.trim() != name {
+            self.skill_dal.write_file(po, REFLEX_RULESET_FILE, name)?;
         }
         Ok(())
     }
@@ -721,6 +764,9 @@ impl SkillManage for HrDomainImpl {
                     bail_err!(InvalidRequest, "反射规则集声明为空");
                 }
                 self.ensure_rule_set_exists(&ctx, name).await?;
+            } else if filename.eq_ignore_ascii_case(REFLEX_RULESET_SOURCE_FILE) {
+                // 规则集内容的唯一 Agent 写入口：联动落三表 + 同步引用声明。
+                self.apply_reflex_ruleset_source(&ctx, &po, content).await?;
             } else if filename.eq_ignore_ascii_case(GAME_PROTOCOL_FILE) {
                 self.load_reflex_protocol(&ctx, po.name.as_str(), content)
                     .await?;

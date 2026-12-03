@@ -42,6 +42,7 @@ pub fn cerebellum_scene_label(scene: &str) -> &str {
         "thinking_strength.summary" => "强度·总结",
         "thinking_strength.compact" => "强度·压缩",
         "thinking_strength.settle" => "强度·沉淀",
+        "reflex_decision" => "反射动作",
         // 词表只覆盖已知场景；新场景原样透出，不能被「其他」吞掉
         other => other,
     }

@@ -30,6 +30,41 @@ use crate::models::message::Message;
 use crate::models::skill::SkillPo;
 use crate::models::user::UserPo;
 
+/// Reflex 旁路大脑初始消息的装配入参。
+///
+/// Reflex 场景词分叉：过程中指导 vs 退出复盘是两套不同的任务，不只是同一段词的开关。
+/// 过程中=即时贴补丁；复盘=先固化产物再总结沉淀（及时反思的延伸）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReflexPromptScene {
+    #[default]
+    Guidance,
+    Review,
+}
+
+/// 把同一次场景编排的所有上下文收在一个值对象里，既避免 trait 方法参数膨胀，
+/// 也让新增上下文块时调用方与实现方的改动集中在一处。字段均为借用，不拥有数据。
+#[derive(Debug, Clone, Default)]
+pub struct ReflexPromptInput<'a> {
+    /// 场景词分叉（默认过程中指导）
+    pub scene: ReflexPromptScene,
+    /// 本次用户指导正文（由 base 的【当前消息】区块渲染）
+    pub guidance: &'a str,
+    /// 产物写入 Agent 工作区的相对路径
+    pub fs_path: &'a str,
+    /// 注册任务产物时的 source_path
+    pub source_path: &'a str,
+    /// 当前任务上下文（消息自带或会话绑定兜底）
+    pub project_id: &'a str,
+    /// 当前任务上下文
+    pub task_id: &'a str,
+    /// 编译产物索引（build 号 + game/skills + 三份路径），不含产物正文
+    pub artifact_index: &'a str,
+    /// Agent 已装 Reflex 技能 name/id 索引（复盘写回用），不含正文/规则树
+    pub skill_index: &'a str,
+    /// 同上下文最近消息 + 相关记忆的渲染行
+    pub context_lines: &'a str,
+}
+
 /// Prompt 构建器 trait
 ///
 /// 统一的 Prompt 组装接口，不同 Agent 类型可提供不同实现。
@@ -477,5 +512,19 @@ pub trait PromptBuilder: Send + Sync {
     /// 默认实现：将 `build_intent_analyze_prompt()` 结果扁平放入单条 User 消息。
     fn build_intent_analyze_initial_messages(&self) -> Vec<ChatMessage> {
         vec![ChatMessage::user(self.build_intent_analyze_prompt())]
+    }
+
+    /// 构建 Reflex 旁路大脑场景的初始消息。
+    ///
+    /// `guidance` 是触发本次旁路思考的用户指导正文（已由调用方脱敏 / 截断）；
+    /// `fs_path` 是 `fs_write.path`（相对 agent workspace），`source_path` 是
+    /// `register_artifact_from_path.source_path`（相对 agent 数据目录）——同一个
+    /// 固定锚点的两种相对写法，提示 Agent 用工具写文件并注册为任务产物。
+    /// `project_id` / `task_id` 是进入 reflex 时绑定的会话上下文，直接给产物工具用，
+    /// 不必让模型自己找项目。与意图分析同构：公共 System 逐字节复用
+    /// `awaken_system_part`，场景指令只追加在 User，保证前缀缓存命中。
+    /// 默认实现忽略场景入参，只适用于不渲染 Reflex 区块的 Builder。
+    fn build_reflex_initial_messages(&self, _input: ReflexPromptInput<'_>) -> Vec<ChatMessage> {
+        vec![ChatMessage::user(self.build())]
     }
 }

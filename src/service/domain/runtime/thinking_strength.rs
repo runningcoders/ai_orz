@@ -108,6 +108,7 @@ pub const fn trace_scene(thought: ThinkingScene) -> &'static str {
         ThinkingScene::Summary => "thinking_strength.summary",
         ThinkingScene::Compact => "thinking_strength.compact",
         ThinkingScene::Settle => "thinking_strength.settle",
+        ThinkingScene::Reflex => "thinking_strength.reflex",
     }
 }
 
@@ -238,6 +239,10 @@ fn node_goal(thought: ThinkingScene) -> (&'static str, &'static str) {
             "沉淀节点（settle）",
             "无人值守的内循环：把待沉淀队列归纳成知识节点、关系与可复用技能，需要关联与抽象；系统默认建议更深，是否兑现由本次判断决定。",
         ),
+        ThinkingScene::Reflex => (
+            "反射旁路大脑节点（reflex）",
+            "快速响应模式的旁路反思：把用户指导转换成结构化产物（游戏 / 技能 / 反思），产出后由宿主重载供主路径读取；可能是短结论，也可能是战术战略复盘或写脚本辅助，轮次由 Agent 思考轮次配置决定。",
+        ),
     }
 }
 
@@ -261,6 +266,9 @@ fn scene_importance(thought: ThinkingScene) -> &'static str {
         ThinkingScene::Settle => {
             "高：无人值守地归纳知识节点、关系与可复用技能，需要关联与抽象；系统默认建议 +30，请按本次队列规模与要点判断是否真需要"
         }
+        ThinkingScene::Reflex => {
+            "中：旁路反思既要产出可解析的游戏 / 技能配置产物，也可能做战术战略复盘与脚本辅助；深度由本次任务决定，轮次走 Agent 配置；系统默认不额外加减"
+        }
     }
 }
 
@@ -272,6 +280,9 @@ fn user_message_semantics(thought: ThinkingScene) -> &'static str {
         ThinkingScene::Summary => "本条是收尾总结 Prompt（含工作摘要，不是用户原话）",
         ThinkingScene::Compact => "本条是压缩指令连同完整对话历史（不是用户原话）",
         ThinkingScene::Settle => "本条是沉淀 Prompt（含待沉淀记忆队列，不是用户原话）",
+        ThinkingScene::Reflex => {
+            "本条是 Reflex 旁路指导（用户指导正文 + 场景约束，不是常规用户原话）"
+        }
     }
 }
 

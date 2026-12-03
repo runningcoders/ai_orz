@@ -22,6 +22,33 @@ use serde::Serialize;
 /// [`DailyJsonlWriter::write_lines`]。
 static APPEND_LOCK: Mutex<()> = Mutex::new(());
 
+/// JSONL 分片策略
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JsonlShardPolicy {
+    /// 一天一个文件：`YYYYMMDD.jsonl`（默认，兼容存量数据）
+    Daily,
+    /// 写满阈值后滚动到 `YYYYMMDD-002.jsonl`、-003 …
+    ///
+    /// ⚠️ 只在**行边界**滚动：一条记录（一轮 trace）即便超过阈值也完整写在同一个
+    /// 文件里，不切分。因此单文件允许「一定程度超限」，换来的是「一轮不跨文件」，
+    /// 查询侧按 `(agent_id, run_id, scene)` 合并时不会被分片打断。
+    MaxBytes(u64),
+}
+
+/// 解析 `YYYYMMDD.jsonl` / `YYYYMMDD-NNN.jsonl` 的文件名，返回分片序号（首片为 1）。
+/// 非当日、非分片格式的文件返回 `None`，避免把旁车索引 `.idx` 或历史杂文件算进来。
+pub(crate) fn shard_sequence(filename: &str, date: &str) -> Option<usize> {
+    let stem = filename.strip_suffix(".jsonl")?;
+    if stem == date {
+        return Some(1);
+    }
+    let suffix = stem.strip_prefix(date)?.strip_prefix('-')?;
+    if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    suffix.parse().ok()
+}
+
 /// A generic writer for daily JSONL files
 ///
 /// Appends JSON-serializable entries to date-partitioned files,
@@ -29,13 +56,20 @@ static APPEND_LOCK: Mutex<()> = Mutex::new(());
 #[derive(Debug, Clone)]
 pub struct DailyJsonlWriter {
     base_path: PathBuf,
+    policy: JsonlShardPolicy,
 }
 
 impl DailyJsonlWriter {
     /// Create a new DailyJsonlWriter with the given base directory
     pub fn new(base_path: impl AsRef<Path>) -> Self {
+        Self::with_policy(base_path, JsonlShardPolicy::Daily)
+    }
+
+    /// 指定分片策略。除 think trace 这类高频写入外，默认按天即可。
+    pub fn with_policy(base_path: impl AsRef<Path>, policy: JsonlShardPolicy) -> Self {
         Self {
             base_path: base_path.as_ref().to_path_buf(),
+            policy,
         }
     }
 
@@ -66,14 +100,51 @@ impl DailyJsonlWriter {
         let _guard = APPEND_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let date = self.current_date_path();
-        let path = self.file_path_for_date(&date);
+        // 分片选择与写入必须在同一把锁内：并发追加时若各自算 shard，两个线程会
+        // 同时认定「当前分片已满」而写进同一新文件，索引坐标随之错位。
+        let shard = self.resolve_shard()?;
+        let path = self.file_path_for_date(&shard);
         let offset = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         let json = serde_json::to_string(entry)?;
         let line_len = (json.len() + 1) as u64; // +1 for '\n'
         self.write_lines_inner(&path, std::slice::from_ref(entry))?;
-        on_appended(&date, offset, line_len)?;
-        Ok(date)
+        on_appended(&shard, offset, line_len)?;
+        Ok(shard)
+    }
+
+    /// 选出本次写入的分片键（日期或 `日期-NNN`）。调用方必须持有 `APPEND_LOCK`。
+    fn resolve_shard(&self) -> Result<String> {
+        let date = self.current_date_path();
+        let JsonlShardPolicy::MaxBytes(limit) = self.policy else {
+            return Ok(date);
+        };
+        if limit == 0 {
+            return Ok(date);
+        }
+        fs::create_dir_all(&self.base_path).ok();
+        let mut max_seq = 1usize;
+        if let Ok(entries) = fs::read_dir(&self.base_path) {
+            for entry in entries.flatten() {
+                let Some(stem) = entry.file_name().to_str().map(str::to_string) else {
+                    continue;
+                };
+                if let Some(seq) = shard_sequence(&stem, &date) {
+                    max_seq = max_seq.max(seq);
+                }
+            }
+        }
+        let current = if max_seq == 1 {
+            date.clone()
+        } else {
+            format!("{date}-{max_seq:03}")
+        };
+        let current_path = self.file_path_for_date(&current);
+        let size = fs::metadata(&current_path).map(|m| m.len()).unwrap_or(0);
+        if size >= limit {
+            Ok(format!("{date}-{:03}", max_seq + 1))
+        } else {
+            Ok(current)
+        }
     }
 
     /// 追加一批，并在**同一把 `APPEND_LOCK` 临界区内**完成「数行 + 写原文 + 索引回调」。

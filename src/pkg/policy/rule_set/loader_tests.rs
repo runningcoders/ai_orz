@@ -103,6 +103,21 @@ fn expand_reports_missing_ref() {
 }
 
 #[test]
+fn expand_rejects_multi_key_node_object() {
+    // 多键节点语义歧义：旧实现遍历全部键、后写覆盖前写，配置写错不报错。
+    let snap = snapshot(
+        r#"{"Sequence":[{"Act":"Go"}],"Select":[{"Act":"Stop"}]}"#,
+        &[],
+        &[],
+    );
+    let err = expand::<TestAction>("root", &snap).expect_err("多键节点应报错");
+    assert!(
+        matches!(err, ExpandError::InvalidJson { ref reason, .. } if reason.contains("恰好一个键")),
+        "实际：{err}"
+    );
+}
+
+#[test]
 fn expand_rejects_duplicate_name_across_tables() {
     let snap = snapshot(
         r#"{"Act":"Go"}"#,

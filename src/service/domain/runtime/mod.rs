@@ -517,6 +517,18 @@ mod memory_trace_query;
 // 运行模式切换（正交状态位，不在这里装配常驻反射会话）
 pub mod mode;
 mod relevance_gate;
+// 反射链路 bridge 适配薄壳（实现 pkg::reflex::bridge 由 init 注入 ReflexHost）
+mod reflex_binding;
+mod reflex_brain;
+// 反射上下文装配器：旁路大脑 / 快决策小脑共用的「同上下文」取数口径
+mod reflex_context_pack;
+// Reflex 增量收件箱：以触发消息为锚点、按游标从 messages 表拉增量指导
+mod reflex_decision;
+mod reflex_inbox;
+mod reflex_ruleset;
+// 反射旁路大脑：Reflex 场景的一次唤醒（与 awakening/legacy_settle 平级的编排），
+// 复用同一套思考底座，只换场景词与产物落盘。
+mod reflex_guidance;
 mod think_loop;
 // think_loop 退出裁决的规则集实现（已切生产；老 policy_set! 实现保留为回滚点）
 mod think_loop_policy_rules;
@@ -900,8 +912,16 @@ pub fn new_with_all(
 
 /// 初始化 Runtime Domain（使用全局单例 DAO）
 pub fn init() {
-    let runtime_domain = RuntimeDomainImpl::new(crate::service::dal::brain::dal());
-    let _ = RUNTIME_DOMAIN.set(Arc::new(runtime_domain));
+    let runtime_domain = Arc::new(RuntimeDomainImpl::new(crate::service::dal::brain::dal()));
+    let _ = RUNTIME_DOMAIN.set(runtime_domain.clone());
+    // 把反射旁路大脑 / 产物仓储经依赖倒置注入 ReflexHost（pkg 不反向依赖 domain）。
+    // 构造时注入具体 impl，bridge 直连 reflex_guidance 实现，不经 RuntimeAwakening 门面。
+    let bridge = Arc::new(reflex_brain::ReflexBridgeImpl::new(runtime_domain.clone()));
+    let decision = Arc::new(reflex_decision::ReflexDecisionImpl::new(runtime_domain));
+    let host = crate::pkg::reflex::ReflexHost::global();
+    host.bind_brain_hook(bridge.clone());
+    host.bind_artifact_store(bridge);
+    host.bind_decision_hook(decision);
     // 思考轨迹落盘基址（未显式初始化时写穿静默 no-op，测试不受影响）。
     // 从 `pkg::init_all` 迁来：pkg 是底层，不该反向依赖 domain。
     if let Some(config) = crate::config::try_get() {
