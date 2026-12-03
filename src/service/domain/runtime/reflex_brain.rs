@@ -438,19 +438,18 @@ impl ReflexBrainHook for ReflexBridgeImpl {
             return;
         }
         // 进入循环 = 真正开始消费，此时才翻终态（投递时不翻，保证循环兜底能拉到）。
-        if let Some(id) = trigger_id {
-            if let Err(e) = crate::service::dal::message::dal()
+        if let Some(id) = trigger_id
+            && let Err(e) = crate::service::dal::message::dal()
                 .update_status(ctx.clone(), &id, common::enums::MessageStatus::Processed)
                 .await
-            {
-                crate::sys_warn!(
-                    ctx,
-                    "reflex_message_mark_processed_failed",
-                    message_id = %id,
-                    err = %e,
-                    "消息状态回写失败"
-                );
-            }
+        {
+            crate::sys_warn!(
+                ctx,
+                "reflex_message_mark_processed_failed",
+                message_id = %id,
+                err = %e,
+                "消息状态回写失败"
+            );
         }
         // 轨迹 run_id：每次指导 / 复盘各一条独立 run（按 message_id 或时间戳区分），
         // 不能共用常量，否则轨迹面板会把历次旁路思考并成一条。

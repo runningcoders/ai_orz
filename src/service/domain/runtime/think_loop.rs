@@ -845,6 +845,15 @@ fn bootstrap_not_assembled_item<T>(cerebellum: Option<&T>) -> Option<ThinkTraceC
     })
 }
 
+#[async_trait::async_trait]
+impl RuntimeThink for RuntimeDomainImpl {
+    async fn run_think_loop(
+        &self,
+        params: super::types::ThinkLoopParams<'_>,
+    ) -> Result<ThinkLoopResult> {
+        RuntimeDomainImpl::run_think_loop(self, params).await
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1004,15 +1013,5 @@ mod tests {
         assert_eq!(items.len(), 1, "记账条目必须能被写穿落盘");
         assert_eq!(items[0].scene, "bootstrap");
         assert_eq!(items[0].decision, "not_assembled");
-    }
-}
-
-#[async_trait::async_trait]
-impl RuntimeThink for RuntimeDomainImpl {
-    async fn run_think_loop(
-        &self,
-        params: super::types::ThinkLoopParams<'_>,
-    ) -> Result<ThinkLoopResult> {
-        RuntimeDomainImpl::run_think_loop(self, params).await
     }
 }

@@ -12,9 +12,9 @@
 //! - 现场上下文复用 [`InboxJudgeContext`] —— 它已含「输入理解结果」（即当前意图），
 //!   再附上本批新消息正文，小脑据此比较「新输入 vs 当前意图」。
 //!
-//! 决策走统一的 [`crate::service::dal::brain::BrainDal::decide`]，生产入口
-//! [`decide_with_default_dao`] 注入默认 DAL，核函数 [`decide`] 注入 `&dyn BrainDal`
-//! 便于测试覆盖各降级路径（同 `thinking_strength::select` 范式）。
+//! 决策走统一的 [`crate::service::dal::brain::BrainDal::decide`]：核函数 [`decide`]
+//! 注入 `&dyn BrainDal` 便于测试覆盖各降级路径（同 `thinking_strength::select` 范式）；
+//! 生产入口由 `legacy_awaken` 的 `intent_shift_dal` 注入（见 `poll_node.rs`）。
 
 use crate::models::brain::Brain;
 use crate::pkg::RequestContext;
@@ -154,18 +154,6 @@ pub async fn decide(
     } else {
         IntentShift::Supplement
     }
-}
-
-/// 测试便捷入口：使用全局 Brain DAL（生产图已由 `PollNodeInput::brain_dal` 注入）
-#[cfg(test)]
-pub async fn decide_with_default_dao(
-    ctx: &RequestContext,
-    judge: &InboxJudgeContext,
-    batch: &[InjectedMessage],
-    brain: Option<&Brain>,
-) -> IntentShift {
-    let dal = crate::service::dal::brain::dal();
-    decide(ctx, judge, batch, brain, dal.as_ref()).await
 }
 
 #[cfg(test)]

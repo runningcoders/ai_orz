@@ -286,8 +286,16 @@ mod tests {
         finish_count: Arc<Mutex<usize>>,
     }
 
+    /// `RecordingLifecycle::new` 的完整返回值：被测对象 + 两个共享句柄
+    /// （事件序列 / 收尾次数）。
+    type RecordingFixture = (
+        RecordingLifecycle,
+        Arc<Mutex<Vec<&'static str>>>,
+        Arc<Mutex<usize>>,
+    );
+
     impl RecordingLifecycle {
-        fn new(fail_at: FailAt) -> (Self, Arc<Mutex<Vec<&'static str>>>, Arc<Mutex<usize>>) {
+        fn new(fail_at: FailAt) -> RecordingFixture {
             let events = Arc::new(Mutex::new(Vec::new()));
             let finish_count = Arc::new(Mutex::new(0));
             (

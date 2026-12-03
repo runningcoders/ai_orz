@@ -470,6 +470,57 @@ fn extract_written_terms(
     Some((agent_id, terms))
 }
 
+#[async_trait::async_trait]
+impl RuntimeMemoryContext for RuntimeDomainImpl {
+    fn memory(&self) -> &dyn RuntimeMemory {
+        self
+    }
+
+    async fn query_past_memories(
+        &self,
+        ctx: RequestContext,
+        agent_id: &str,
+        exclude_id: Option<&str>,
+    ) -> Vec<String> {
+        RuntimeDomainImpl::query_past_memories(self, ctx, agent_id, exclude_id).await
+    }
+
+    async fn query_settled_reference(&self, ctx: RequestContext, agent_id: &str) -> Vec<String> {
+        RuntimeDomainImpl::query_settled_reference(self, ctx, agent_id).await
+    }
+
+    async fn load_memory_index_window(
+        &self,
+        ctx: RequestContext,
+        agent_id: &str,
+        anchor_ts: i64,
+        budget_tokens: usize,
+    ) -> Result<Vec<Memory>> {
+        RuntimeDomainImpl::load_memory_index_window(self, ctx, agent_id, anchor_ts, budget_tokens)
+            .await
+    }
+
+    async fn persist_turn_memory(
+        &self,
+        ctx: RequestContext,
+        agent_id: &str,
+        user_message: &str,
+        reply: &str,
+        trace_id: &str,
+        hard_cap: Option<usize>,
+    ) -> Option<String> {
+        RuntimeDomainImpl::persist_turn_memory(
+            self,
+            ctx,
+            agent_id,
+            user_message,
+            reply,
+            trace_id,
+            hard_cap,
+        )
+        .await
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -578,57 +629,5 @@ mod tests {
         };
 
         assert!(extract_written_terms(&ctx, &params).is_none());
-    }
-}
-
-#[async_trait::async_trait]
-impl RuntimeMemoryContext for RuntimeDomainImpl {
-    fn memory(&self) -> &dyn RuntimeMemory {
-        self
-    }
-
-    async fn query_past_memories(
-        &self,
-        ctx: RequestContext,
-        agent_id: &str,
-        exclude_id: Option<&str>,
-    ) -> Vec<String> {
-        RuntimeDomainImpl::query_past_memories(self, ctx, agent_id, exclude_id).await
-    }
-
-    async fn query_settled_reference(&self, ctx: RequestContext, agent_id: &str) -> Vec<String> {
-        RuntimeDomainImpl::query_settled_reference(self, ctx, agent_id).await
-    }
-
-    async fn load_memory_index_window(
-        &self,
-        ctx: RequestContext,
-        agent_id: &str,
-        anchor_ts: i64,
-        budget_tokens: usize,
-    ) -> Result<Vec<Memory>> {
-        RuntimeDomainImpl::load_memory_index_window(self, ctx, agent_id, anchor_ts, budget_tokens)
-            .await
-    }
-
-    async fn persist_turn_memory(
-        &self,
-        ctx: RequestContext,
-        agent_id: &str,
-        user_message: &str,
-        reply: &str,
-        trace_id: &str,
-        hard_cap: Option<usize>,
-    ) -> Option<String> {
-        RuntimeDomainImpl::persist_turn_memory(
-            self,
-            ctx,
-            agent_id,
-            user_message,
-            reply,
-            trace_id,
-            hard_cap,
-        )
-        .await
     }
 }

@@ -561,6 +561,10 @@ impl ReflexHost {
     /// 旁路大脑每轮调 LLM 前会按游标从库里拉最新消息兜底，所以丢信号不丢消息。
     ///
     /// 上下文兜底：消息未声明 project/task 时回落到会话绑定，保证产物归档有真实项目。
+    // 六个参数是「一条消息的定位与来源」这一件事的字段，各自从上游不同结构取用；
+    // 收成结构体只在两处调用点各加一层搬运样板，不减少任何真实信息。
+    // 沿用仓内既有口径（`models/message.rs` 的构造器、`inbox_relevance::trace_verdict`）。
+    #[allow(clippy::too_many_arguments)]
     pub async fn relay_message_guidance(
         &self,
         ctx: &RequestContext,

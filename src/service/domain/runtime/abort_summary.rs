@@ -535,6 +535,12 @@ impl RuntimeDomainImpl {
     }
 }
 
+#[async_trait::async_trait]
+impl RuntimeAbort for RuntimeDomainImpl {
+    async fn finalize_abort(&self, params: AbortFinalizeParams<'_>) -> AbortOutcome {
+        RuntimeDomainImpl::finalize_abort(self, params).await
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -718,12 +724,5 @@ mod tests {
         );
         assert!(super::estimate_tokens(&cjk_out) >= 90);
         assert!(super::estimate_tokens(&latin_out) >= 90);
-    }
-}
-
-#[async_trait::async_trait]
-impl RuntimeAbort for RuntimeDomainImpl {
-    async fn finalize_abort(&self, params: AbortFinalizeParams<'_>) -> AbortOutcome {
-        RuntimeDomainImpl::finalize_abort(self, params).await
     }
 }
