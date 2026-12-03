@@ -118,6 +118,7 @@ impl ThinkBackend for LegacyBackend {
             input.initial_messages,
             &input.tools,
         )
+        .with_brain_dal(Arc::clone(&deps.brain_dal))
         .with_rounds(input.max_rounds, input.start_round)
         .with_usage(&input.usage)
         .with_monitoring(&deps.think_runtime, &deps.policy)
@@ -209,6 +210,7 @@ impl ThinkBackend for LegacyBackend {
                     vec![ChatMessage::user(input.prompt)],
                     &[],
                 )
+                .with_brain_dal(Arc::clone(&deps.brain_dal))
                 .with_rounds(1, 0),
             )
             .await?;

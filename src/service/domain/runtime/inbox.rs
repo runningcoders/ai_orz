@@ -402,8 +402,39 @@ pub struct CollectOutcome {
 // judged/budget）已由图总线收口为 `inbox_collect` 方法，节点与生产链路不直接调
 // 本函数；余下 7 处是单测直调。结构体化只会给测试增加样板，故就地豁免。
 #[allow(clippy::too_many_arguments)]
+/// 测试便捷入口：使用全局消息 DAL；生产 / 图内统一走 [`collect_with_dal`]
+#[cfg(test)]
 pub async fn collect(
     ctx: &RequestContext,
+    anchor: &InboxAnchor,
+    cursor: &InboxCursor,
+    judged_ids: &BTreeSet<String>,
+    judge_ctx: &super::inbox_relevance::InboxJudgeContext,
+    brain: Option<&crate::models::brain::Brain>,
+    budget_tokens: Option<usize>,
+    judge_dal: Option<&dyn crate::service::dal::brain::BrainDal>,
+) -> Result<CollectOutcome> {
+    let message_dal = crate::service::dal::message::dal();
+    collect_with_dal(
+        ctx,
+        message_dal.as_ref(),
+        anchor,
+        cursor,
+        judged_ids,
+        judge_ctx,
+        brain,
+        budget_tokens,
+        judge_dal,
+    )
+    .await
+}
+
+// 入参均为「本次判定现场」；共享参数已由图总线收口，结构体化只增加测试样板。
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn collect_with_dal(
+    ctx: &RequestContext,
+    // 收件箱取数 DAL：由 `GraphRuntime` 装配期注入，图内不取全局单例
+    message_dal: &dyn crate::service::dal::message::MessageDal,
     anchor: &InboxAnchor,
     cursor: &InboxCursor,
     judged_ids: &BTreeSet<String>,
@@ -413,8 +444,7 @@ pub async fn collect(
     // 本次可用的**剩余**预算（`None` = 无上限）。跨挂点的总账由调用方持有，
     // 每次把剩余值传进来，用返回的 `used_tokens` 扣减。
     budget_tokens: Option<usize>,
-    // 小脑判定 DAL 的可替换入口：`None` = 生产走 `brain::dal()` 真实单例；
-    // `Some` = 测试注入脚本替身，避免集成测试打到真实模型等待超时。
+    // 小脑判定 DAL 的可替换入口：`None` = 回退默认入口；`Some` = 显式注入
     judge_dal: Option<&dyn crate::service::dal::brain::BrainDal>,
 ) -> Result<CollectOutcome> {
     // v1 白名单仅 Text：其他协议类型各自配对，不能并进同一轮
@@ -481,9 +511,7 @@ pub async fn collect(
             ..Default::default()
         };
 
-        let rows = crate::service::dal::message::dal()
-            .query(ctx.clone(), query)
-            .await?;
+        let rows = message_dal.query(ctx.clone(), query).await?;
         let batch_len = rows.len();
         batches += 1;
         if batch_len == 0 {

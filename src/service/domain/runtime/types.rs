@@ -200,8 +200,10 @@ impl WakeUsage {
 /// `too_many_arguments`，也让调用点难以核对，故收敛为结构体。
 ///
 /// # 关于 brain
-/// 不作为入参：四个场景取的都是 `agent.brain`，改由 `run_think_loop` 内部解析，
-/// 省去每个调用点重复写一遍「大脑未唤醒」的判空。
+/// `Brain` 实体不作为入参：四个场景取的都是 `agent.brain`，改由 `run_think_loop`
+/// 内部解析，省去每个调用点重复写一遍「大脑未唤醒」的判空。
+/// 但轮级小脑路由需要 `BrainDal`，由调用方经 [`with_brain_dal`](Self::with_brain_dal)
+/// 显式注入，循环内不再回退全局单例。
 ///
 /// # 典型用法
 /// ```rust,ignore
@@ -215,6 +217,8 @@ pub struct ThinkLoopParams<'a> {
     pub ctx: crate::pkg::request_context::RequestContext,
     /// 执行思考的 Agent（brain 在循环内部由其解析）
     pub agent: &'a Agent,
+    /// 小脑路由 DAL：轮级快判走显式注入，循环内不取全局单例
+    pub brain_dal: Option<Arc<dyn crate::service::dal::brain::BrainDal>>,
     /// 思考场景：决定事件 scene 字段与策略组
     pub scene: ThinkingScene,
     /// 本次思考的 trace id（事件与运行时快照上报用）
@@ -299,6 +303,7 @@ impl<'a> ThinkLoopParams<'a> {
         Self {
             ctx,
             agent,
+            brain_dal: None,
             scene,
             trace_id,
             initial_messages,
@@ -321,6 +326,12 @@ impl<'a> ThinkLoopParams<'a> {
     /// 接入图级运行总线实例（启用轮级 `poll_round`）
     pub fn with_runtime(mut self, runtime: &Arc<super::graph_runtime::GraphRuntime>) -> Self {
         self.runtime = Some(Arc::clone(runtime));
+        self
+    }
+
+    /// 接入小脑路由 DAL：轮级快判走它，循环内不取全局单例
+    pub fn with_brain_dal(mut self, dal: Arc<dyn crate::service::dal::brain::BrainDal>) -> Self {
+        self.brain_dal = Some(dal);
         self
     }
 

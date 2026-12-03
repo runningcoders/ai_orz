@@ -1901,7 +1901,7 @@ fn reflex_tail(
     }
 
     out.push_str("## 编译产物（正文不进你的上下文，按需自查）\n");
-    out.push_str("【当前 Reflex 编译产物索引】只给了 build 号与三份文件的相对路径。");
+    out.push_str("【当前 Reflex 编译产物索引】只给了 build 号、平台侧基础操作与文件相对路径。");
     out.push_str("**不要把产物正文当成上下文**——需要时用 `fs_read` 读对应文件，");
     out.push_str("改完 `fs_write` 覆盖写回即贴补丁：\n");
     out.push_str("- `reflex/manual.md`：**战术手册**（理念 / 打法思路），写规则前先读它；\n");
@@ -1914,6 +1914,14 @@ fn reflex_tail(
     out.push_str("`{\"Check\":{\"fact\":\"kind\",\"op\":{\"Eq\":\"bomb_near\"}}}` 与 ");
     out.push_str(
         "`{\"Act\":\"Wait\"}` / `{\"Act\":\"Interact\"}` / `{\"Act\":{\"Move\":\"Left\"}}`。\n",
+    );
+    out.push_str("- `reflex/protocol.json`：**输入协议快照**（框架从技能 `game.protocol.json` ");
+    out.push_str("编译生成），`bindings` 的 key 就是**平台侧基础操作键**（索引里已列出）；");
+    out.push_str(
+        "**只读**，不要手改。发现 IDL 有问题时，用 `update_skill_file_content` 改对应技能的 ",
+    );
+    out.push_str(
+        "`game.protocol.json`：框架会自动重编译快照并刷新执行注册表，无需重新注册索引。\n",
     );
     out.push_str("⚠️ `Act` 取 GameAction 的 serde 枚举名（Wait / Interact / Move），**不是** ");
     out.push_str("`game_action_wait` 这类协议 key——后者是结算输出，写进树里会装载失败。\n");
@@ -1976,17 +1984,25 @@ fn reflex_tail(
         }
     }
 
-    out.push_str("## 索引落盘与归档（必须，按顺序）\n");
+    out.push_str("## 编译发布（必须，按顺序）\n");
     out.push_str(&format!(
         "1. 用 `fs_write` 把下面的索引 JSON 写入 `{}`（路径相对你的工作目录）；\n",
         fs_path
     ));
     out.push_str(&format!(
-        "2. 用 `register_artifact_from_path` 把同一个索引文件注册为任务产物：source_path=`{}`，name=`reflex-artifact`，project_id / task_id 就用上面【当前任务上下文】的两个 id，不要再查；\n",
+        "2. 用 `register_artifact_from_path` 把索引注册为任务产物：source_path=`{}`，name=`reflex-artifact`，project_id / task_id 就用上面【当前任务上下文】的两个 id，不要再查；\n",
         source_path
     ));
-    out.push_str("3. 三份正文与索引各写各的：索引只存 game_id / skills 与说明，");
-    out.push_str("正文由你用 FS 工具直接管；");
+    out.push_str(
+        "   ⚠️ 这一步就是**编译发布**：框架会把工作区的 `manual.md` / `game_manual.md` / ",
+    );
+    out.push_str("`ruleset.json` 与从技能协议编译出的 `protocol.json` 一并登记到同一任务产物，");
+    out.push_str("并从任务产物重载生效快照。\n");
+    out.push_str(
+        "3. 工作区 `reflex/` 只是**编译前暂存**：可以自由改，但只有重新注册索引才会发布生效；",
+    );
+    out.push_str("三份正文与协议快照**无需单独注册**（单独注册也不会触发编译发布）。\n");
+    out.push_str("4. 索引只存 game_id / skills 与说明，正文由你用 FS 工具直接管；");
     out.push_str("game_id / skills 至少给出一个，否则主路径认为未加载技能。\n");
     out.push_str(
         "若指导不足以判断游戏，就把 game_id / skills 留空，并在 reflection 写明需要补充什么。\n",

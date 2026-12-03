@@ -27,6 +27,7 @@ use crate::models::agent::Agent;
 use crate::models::cortex_types::ChatMessage;
 use crate::pkg::agent_runtime_state::AgentRuntimeStateManager;
 use crate::service::domain::runtime::RuntimeDomainImpl;
+use crate::service::domain::runtime::RuntimeThink;
 use crate::service::domain::runtime::think_trace::{ThinkTraceCerebellum, TraceFinishGuard};
 use common::enums::ThinkingScene;
 use common::error::{Result, err};
@@ -401,6 +402,7 @@ impl RuntimeDomainImpl {
         let super::types::ThinkLoopParams {
             ctx,
             agent,
+            brain_dal,
             scene,
             trace_id,
             initial_messages,
@@ -544,12 +546,12 @@ impl RuntimeDomainImpl {
                     agent.po.id,
                     cerebellum.id,
                 );
-                let route = cerebellum_router::route_with_default_dao(
-                    &ctx,
-                    &brain,
-                    last_user_text.as_deref(),
-                )
-                .await;
+                // 数据源由装配期注入：缺失说明调用方漏配，不能静默回退全局单例
+                let dal = brain_dal.clone().ok_or_else(|| {
+                    err!(Internal, "think_loop: brain_dal 未注入，无法执行小脑路由")
+                })?;
+                let route =
+                    cerebellum_router::route(&ctx, dal, &brain, last_user_text.as_deref()).await;
                 // 门与池是两条独立轨迹，耗时也分两列（合成一个数字会丢掉「谁慢」）
                 let gate_latency_ms = route.gate_latency_ms;
                 let pool_latency_ms = route.pool_latency_ms;
@@ -1002,5 +1004,15 @@ mod tests {
         assert_eq!(items.len(), 1, "记账条目必须能被写穿落盘");
         assert_eq!(items[0].scene, "bootstrap");
         assert_eq!(items[0].decision, "not_assembled");
+    }
+}
+
+#[async_trait::async_trait]
+impl RuntimeThink for RuntimeDomainImpl {
+    async fn run_think_loop(
+        &self,
+        params: super::types::ThinkLoopParams<'_>,
+    ) -> Result<ThinkLoopResult> {
+        RuntimeDomainImpl::run_think_loop(self, params).await
     }
 }

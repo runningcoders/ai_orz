@@ -13,6 +13,7 @@ use crate::models::message::Message;
 use crate::models::skill::SkillPo;
 use crate::pkg::request_context::RequestContext;
 use crate::service::domain::runtime::RuntimeDomainImpl;
+use crate::service::domain::runtime::RuntimeIntent;
 use common::enums::ThinkingScene;
 use common::error::{Result, err};
 
@@ -155,6 +156,7 @@ impl RuntimeDomainImpl {
                     initial_messages,
                     &tool_descriptors,
                 )
+                .with_brain_dal(self.brain_dal_handle())
                 .with_rounds(config_resolve::intent_analyze_max_rounds(agent), 0)
                 .with_monitoring(&think_runtime, &policy),
             )
@@ -404,4 +406,22 @@ pub fn extract_first_json_object(s: &str) -> Option<&str> {
         i += 1;
     }
     None
+}
+
+#[async_trait::async_trait]
+impl RuntimeIntent for RuntimeDomainImpl {
+    async fn analyze_input_intent_inner(
+        &self,
+        ctx: RequestContext,
+        agent: &Agent,
+        message: &Message,
+        options: &ThinkingOptions,
+        trace_id: &str,
+        extra: IntentPhaseInput<'_>,
+    ) -> Result<IntentAnalysis> {
+        RuntimeDomainImpl::analyze_input_intent_inner(
+            self, ctx, agent, message, options, trace_id, extra,
+        )
+        .await
+    }
 }

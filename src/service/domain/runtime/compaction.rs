@@ -32,7 +32,7 @@ use crate::models::events::AgentLoopEvent;
 use crate::models::memory::{MemoryCreateParams, MemoryTrace, ShortTermMemoryIndexPo};
 use crate::pkg::agent_runtime_state::AgentThinkRuntime;
 use crate::pkg::request_context::RequestContext;
-use crate::service::domain::runtime::{RuntimeDomain, RuntimeDomainImpl};
+use crate::service::domain::runtime::{RuntimeCompaction, RuntimeDomain, RuntimeDomainImpl};
 use common::enums::{MemoryRole, MemoryStatus, ThinkingScene};
 use common::error::Result;
 use std::sync::Arc;
@@ -632,6 +632,7 @@ impl RuntimeDomainImpl {
                     messages,
                     &tool_descriptors,
                 )
+                .with_brain_dal(self.brain_dal_handle())
                 .with_rounds(max_rounds, 0)
                 .with_monitoring(&think_runtime, &policy),
             )
@@ -719,3 +720,27 @@ impl RuntimeDomainImpl {
 #[cfg(test)]
 #[path = "compaction_tests.rs"]
 mod tests;
+
+#[async_trait::async_trait]
+impl RuntimeCompaction for RuntimeDomainImpl {
+    async fn compact_context(
+        &self,
+        ctx: RequestContext,
+        work_messages: &[ChatMessage],
+        agent: &Agent,
+        parent_trace_id: &str,
+        trace_ids: &[String],
+        mode: CompactMode,
+    ) -> Result<CompactOutcome> {
+        RuntimeDomainImpl::compact_context(
+            self,
+            ctx,
+            work_messages,
+            agent,
+            parent_trace_id,
+            trace_ids,
+            mode,
+        )
+        .await
+    }
+}

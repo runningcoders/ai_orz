@@ -349,7 +349,8 @@ fn reflex_tail_splits_guidance_and_review_scenes() {
     for text in [&guidance, &review] {
         assert!(text.contains("reflex/manual.md"), "{text}");
         assert!(text.contains("用本体提升认知"), "{text}");
-        assert!(text.contains("索引落盘与归档"), "{text}");
+        assert!(text.contains("编译发布（必须，按顺序）"), "{text}");
+        assert!(text.contains("protocol.json"), "{text}");
         assert!(text.contains("最终回答"), "{text}");
         assert!(
             !text.contains("REFLEX_ARTIFACT_START"),

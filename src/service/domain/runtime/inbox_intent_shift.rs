@@ -156,7 +156,8 @@ pub async fn decide(
     }
 }
 
-/// 生产入口：注入默认 Brain DAL（与 `rank_related_with_default_dao` 同范式）
+/// 测试便捷入口：使用全局 Brain DAL（生产图已由 `PollNodeInput::brain_dal` 注入）
+#[cfg(test)]
 pub async fn decide_with_default_dao(
     ctx: &RequestContext,
     judge: &InboxJudgeContext,

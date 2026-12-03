@@ -7,7 +7,7 @@
 //! ⚠️ 分层约定：只发「定位信息」（分类 / 归属 / 相对路径 / 修改时间），
 //! 不带正文。产物内容由消费方按自己的锚点读取。
 
-use crate::models::events::{ArtifactChange, ArtifactEvent};
+use crate::models::events::{ArtifactChange, ArtifactEvent, ArtifactEventMeta};
 use crate::pkg::RequestContext;
 
 /// 发布任意产物变更事件
@@ -22,6 +22,7 @@ pub async fn publish_created(
     owner_id: &str,
     path: &str,
     modified_at_ms: i64,
+    meta: Option<&ArtifactEventMeta>,
 ) {
     publish(
         ctx,
@@ -31,7 +32,8 @@ pub async fn publish_created(
             path,
             ArtifactChange::Created,
             modified_at_ms,
-        ),
+        )
+        .with_meta(meta),
     )
     .await;
 }
@@ -43,6 +45,7 @@ pub async fn publish_updated(
     owner_id: &str,
     path: &str,
     modified_at_ms: i64,
+    meta: Option<&ArtifactEventMeta>,
 ) {
     publish(
         ctx,
@@ -52,7 +55,8 @@ pub async fn publish_updated(
             path,
             ArtifactChange::Updated,
             modified_at_ms,
-        ),
+        )
+        .with_meta(meta),
     )
     .await;
 }

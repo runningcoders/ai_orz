@@ -16,11 +16,11 @@
 //! 规则集尤其不进上下文——它只是计算规则，小脑用的是它的**结算结果**（命中分支 /
 //! 优先级 / 置信度），那些已经写进 trace 与决策 DTO。
 //!
-//! ⚠️ **生效语义（固定锚点 + 覆盖写 + 整体替换）**：三份文件都在
-//! `{agent}/work/reflex/`。产物注册/更新时发布标准 `artifact.created` /
-//! `artifact.updated` 事件，消费者据此触发宿主整体重读锚点（`ReflexHost::refresh_artifact`）：
-//! 任一文件变更即换整份快照 + 失效规则集缓存；坏规则树保留上一版，不打断快通道。
-//! 宿主不轮询文件 mtime。任务产物记录只是这次快照的归档，**不是加载源**。
+//! ⚠️ **生效语义（工作区暂存 → 编译发布 → 任务产物权威）**：Agent 在
+//! `{agent}/work/reflex/` 自由编辑（暂存），注册索引 `artifact.json` 即触发编译发布：
+//! 框架把三份正文与从技能协议编译出的 `protocol.json` 按名称约定 upsert 到**任务产物**，
+//! 之后宿主只从任务产物加载（`ReflexHost::refresh_artifact_scoped`）。任一产物变更即换
+//! 整份快照 + 失效规则集缓存；坏规则树保留上一版，不打断快通道。宿主不轮询文件 mtime。
 //!
 //! ⚠️ **两阶段思考**：过程中给编译产物贴补丁（即时生效）；退出时整体复盘，把经验
 //! 写回技能（`update_skill_file_content`）与知识图谱（neural 工具）。主干仍是权威源，
@@ -46,9 +46,29 @@ pub const REFLEX_MANUAL_FILE: &str = "manual.md";
 pub const REFLEX_GAME_MANUAL_FILE: &str = "game_manual.md";
 /// 编译规则集文件名（`ReflexRulesetSource` 信封，只给引擎）
 pub const REFLEX_COMPILED_RULESET_FILE: &str = "ruleset.json";
+/// 输入协议快照文件名（框架从技能 `game.protocol.json` 编译生成，只读）
+pub const REFLEX_PROTOCOL_FILE: &str = "protocol.json";
+
+/// 任务产物名称约定：索引
+pub const REFLEX_ARTIFACT_NAME: &str = "reflex-artifact";
+/// 任务产物名称约定：战术手册
+pub const REFLEX_MANUAL_NAME: &str = "reflex-manual";
+/// 任务产物名称约定：游戏说明书
+pub const REFLEX_GAME_MANUAL_NAME: &str = "reflex-game-manual";
+/// 任务产物名称约定：编译规则集
+pub const REFLEX_RULESET_NAME: &str = "reflex-ruleset";
+/// 任务产物名称约定：输入协议快照
+pub const REFLEX_PROTOCOL_NAME: &str = "reflex-protocol";
 
 /// 产物所在子目录（相对 agent workspace）
 pub const REFLEX_ARTIFACT_DIR: &str = "reflex";
+
+/// 反射产物的任务上下文：任务产物是权威加载源，工作区只是编译前的暂存。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReflexArtifactScope {
+    pub project_id: String,
+    pub task_id: String,
+}
 /// 反射产物在标准产物事件里的分类标识（`artifact.*` 事件按它路由）
 pub const REFLEX_ARTIFACT_KIND: &str = "reflex";
 /// 三份编译产物的稳定顺序（算 build 号、枚举路径都按这个顺序）。
@@ -131,6 +151,15 @@ pub struct ReflexArtifact {
     /// `ruleset.json` 解析出的可执行规则树信封
     #[serde(skip)]
     pub ruleset: Option<ReflexRulesetSource>,
+    /// `protocol.json` 里的协议版本（框架生成快照）
+    #[serde(skip)]
+    pub protocol_version: u32,
+    /// `protocol.json` 里平台侧基础操作键（bindings 的 key）
+    #[serde(skip)]
+    pub protocol_actions: Vec<String>,
+    /// `protocol.json` 解析出的完整协议（编译快照，注册执行链路用）
+    #[serde(skip)]
+    pub protocol: Option<crate::pkg::adapter::game::GameProtocol>,
 }
 
 /// 规则集调整建议的操作（复盘时才执行，产物层只暂存）。
@@ -198,6 +227,9 @@ impl Default for ReflexArtifact {
             manual: String::new(),
             game_manual: String::new(),
             ruleset: None,
+            protocol_version: 0,
+            protocol_actions: Vec::new(),
+            protocol: None,
         }
     }
 }
@@ -213,7 +245,7 @@ impl ReflexArtifact {
         self.ruleset.is_some()
     }
 
-    /// 给 Prompt 的极简索引行：build 号 + game/skills + 三份路径。
+    /// 给 Prompt 的极简索引行：build 号 + game/skills + 产物路径 + 平台侧操作。
     /// ⚠️ 绝不拼三份正文——编译产物按需 `fs_read`，不进上下文。
     pub fn render_index(&self) -> String {
         let mut out = format!(
@@ -231,8 +263,19 @@ impl ReflexArtifact {
             ("战术手册", REFLEX_MANUAL_FILE),
             ("游戏说明书", REFLEX_GAME_MANUAL_FILE),
             ("规则集", REFLEX_COMPILED_RULESET_FILE),
+            ("输入协议快照", REFLEX_PROTOCOL_FILE),
         ] {
             out.push_str(&format!("- {label}: `{}`\n", compiled_fs_path(filename)));
+        }
+        if self.protocol_actions.is_empty() {
+            out.push_str(
+                "平台侧基础操作: (协议快照无 bindings 或未编译，检查技能 game.protocol.json)\n",
+            );
+        } else {
+            out.push_str(&format!(
+                "平台侧基础操作（规则集 Act 的合法动作键）: {}\n",
+                self.protocol_actions.join(", ")
+            ));
         }
         out
     }

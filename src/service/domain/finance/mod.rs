@@ -932,7 +932,7 @@ pub trait ToolProviderManage: Send + Sync {
 /// Finance Domain 实现
 ///
 /// 聚合所有财务子功能实现
-pub struct FinanceDomainImpl {
+pub(crate) struct FinanceDomainImpl {
     pub model_provider_dal: Arc<dyn ModelProviderDal>,
     pub message_channel_dal: Arc<dyn MessageChannelDal>,
     pub mcp_server_dal: Arc<dyn McpServerDal + Send + Sync>,

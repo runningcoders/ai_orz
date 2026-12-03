@@ -139,12 +139,14 @@ pub async fn register_artifact_from_path(
             )
             .await?;
         // 标准产物事件：无论什么产物都发布，是否相关由消费方按 kind/path 判断。
+        let meta = crate::models::events::ArtifactEventMeta::from_artifact(&updated);
         crate::pkg::artifact_events::publish_updated(
             &ctx,
             artifact_kind(file_type),
             agent_id,
             &params.source_path,
             common::constants::utils::current_timestamp_ms(),
+            Some(&meta),
         )
         .await;
         return Ok(response::to_detail(&updated));
@@ -168,12 +170,14 @@ pub async fn register_artifact_from_path(
         .await?;
 
     // 标准产物事件：无论什么产物都发布，是否相关由消费方按 kind/path 判断。
+    let meta = crate::models::events::ArtifactEventMeta::from_artifact(&artifact);
     crate::pkg::artifact_events::publish_created(
         &ctx,
         artifact_kind(file_type),
         agent_id,
         &params.source_path,
         common::constants::utils::current_timestamp_ms(),
+        Some(&meta),
     )
     .await;
 

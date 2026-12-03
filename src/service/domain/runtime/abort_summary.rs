@@ -33,7 +33,7 @@ use crate::models::memory::{MemoryCreateParams, MemoryTrace, ShortTermMemoryInde
 use crate::pkg::request_context::RequestContext;
 use crate::pkg::text_budget;
 use crate::pkg::tokens::{estimate_tokens, truncate_to_tokens};
-use crate::service::domain::runtime::{RuntimeDomain, RuntimeDomainImpl};
+use crate::service::domain::runtime::{RuntimeAbort, RuntimeDomain, RuntimeDomainImpl};
 use common::enums::MemoryStatus;
 use common::error::Error;
 
@@ -718,5 +718,12 @@ mod tests {
         );
         assert!(super::estimate_tokens(&cjk_out) >= 90);
         assert!(super::estimate_tokens(&latin_out) >= 90);
+    }
+}
+
+#[async_trait::async_trait]
+impl RuntimeAbort for RuntimeDomainImpl {
+    async fn finalize_abort(&self, params: AbortFinalizeParams<'_>) -> AbortOutcome {
+        RuntimeDomainImpl::finalize_abort(self, params).await
     }
 }

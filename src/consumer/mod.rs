@@ -13,6 +13,7 @@ pub mod message_route_policy;
 pub mod ontology_certify_consumer;
 pub mod policy_exec_stats_consumer;
 pub mod scheduler;
+pub mod skill_event_consumer;
 pub mod task_completion_consumer;
 pub mod task_dispatch_consumer;
 pub mod task_event_consumer;
@@ -159,6 +160,8 @@ pub async fn init() -> Result<()> {
     aop::registry().register_consumer(Arc::new(
         artifact_event_consumer::ArtifactEventConsumer::new(),
     ))?;
+    // 技能变更事件 → 反射协议文件更新时重编译产物（默认同步，写链路内完成）
+    aop::registry().register_consumer(Arc::new(skill_event_consumer::SkillEventConsumer::new()))?;
     // 任务完成交付：Sync 内联落消息（详见 task_completion_consumer 文件头）。
     // ⚠️ 与上面的 Async 消费者订阅同一 topic，职责不重叠：那边只做 DAG 补发。
     aop::registry().register_consumer(Arc::new(

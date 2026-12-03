@@ -22,6 +22,29 @@ pub enum ArtifactChange {
     Updated,
 }
 
+/// 任务产物元数据：消费方按 `name` / `file_name` 约定定位任务产物。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ArtifactEventMeta {
+    pub project_id: Option<String>,
+    pub task_id: Option<String>,
+    pub artifact_id: Option<String>,
+    pub name: Option<String>,
+    pub file_name: Option<String>,
+}
+
+impl ArtifactEventMeta {
+    /// 从已落库的任务产物构造元数据。
+    pub fn from_artifact(artifact: &crate::models::artifact::Artifact) -> Self {
+        Self {
+            project_id: Some(artifact.po.project_id.clone()),
+            task_id: artifact.po.task_id.clone(),
+            artifact_id: Some(artifact.po.id.clone()),
+            name: Some(artifact.po.name.clone()),
+            file_name: Some(artifact.po.file_meta.0.file_path.clone()),
+        }
+    }
+}
+
 /// 产物事件（`artifact.created` / `artifact.updated`）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ArtifactEvent {
@@ -33,6 +56,17 @@ pub struct ArtifactEvent {
     /// 产物相对路径（提供方视角的定位，如 `work/reflex/artifact.json`）；
     /// 消费方用它精确定位自己关心的那一份
     pub path: String,
+    /// 任务产物元数据（旧事件没有这些字段，按 None 兼容）
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub task_id: Option<String>,
+    #[serde(default)]
+    pub artifact_id: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub file_name: Option<String>,
     pub change: ArtifactChange,
     /// 产物文件修改时间（毫秒），供消费侧去重
     pub modified_at_ms: i64,
@@ -52,10 +86,27 @@ impl ArtifactEvent {
             kind: kind.into(),
             owner_id: owner_id.into(),
             path: path.into(),
+            project_id: None,
+            task_id: None,
+            artifact_id: None,
+            name: None,
+            file_name: None,
             change,
             modified_at_ms,
             created_at: current_timestamp_ms(),
         }
+    }
+
+    /// 附带任务产物元数据（按名称约定定位，消费方不再依赖 source path）。
+    pub fn with_meta(mut self, meta: Option<&ArtifactEventMeta>) -> Self {
+        if let Some(meta) = meta {
+            self.project_id = meta.project_id.clone();
+            self.task_id = meta.task_id.clone();
+            self.artifact_id = meta.artifact_id.clone();
+            self.name = meta.name.clone();
+            self.file_name = meta.file_name.clone();
+        }
+        self
     }
 }
 
@@ -107,5 +158,42 @@ mod tests {
         // 同一产物的变更按归属串行
         assert_eq!(created.order_key(), "agent-1");
         assert_eq!(updated.order_key(), "agent-1");
+    }
+
+    /// 旧事件（发布方还没带任务产物元数据）必须按 None 兼容，不能因缺字段反序列化失败。
+    #[test]
+    fn legacy_event_without_task_meta_defaults_none() {
+        let event: ArtifactEvent = serde_json::from_str(
+            r#"{"event_id":"e1","kind":"document","owner_id":"agent-1","path":"work/reflex/artifact.json","change":"created","modified_at_ms":1,"created_at":2}"#,
+        )
+        .expect("旧事件应兼容");
+        assert!(event.project_id.is_none());
+        assert!(event.task_id.is_none());
+        assert!(event.name.is_none());
+        assert!(event.file_name.is_none());
+    }
+
+    /// 带元数据的事件必须能按名称约定定位任务产物（消费方不再依赖 source path）。
+    #[test]
+    fn event_carries_task_artifact_meta() {
+        let meta = ArtifactEventMeta {
+            project_id: Some("p1".to_string()),
+            task_id: Some("t1".to_string()),
+            artifact_id: Some("a1".to_string()),
+            name: Some("reflex-artifact".to_string()),
+            file_name: Some("artifact.json".to_string()),
+        };
+        let event = ArtifactEvent::new(
+            "document",
+            "agent-1",
+            "reflex/artifact.json",
+            ArtifactChange::Created,
+            1,
+        )
+        .with_meta(Some(&meta));
+        assert_eq!(event.project_id.as_deref(), Some("p1"));
+        assert_eq!(event.task_id.as_deref(), Some("t1"));
+        assert_eq!(event.name.as_deref(), Some("reflex-artifact"));
+        assert_eq!(event.file_name.as_deref(), Some("artifact.json"));
     }
 }

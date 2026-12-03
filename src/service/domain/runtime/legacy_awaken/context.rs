@@ -25,9 +25,11 @@ use crate::pkg::think_path::{
     ContextKey, ContextProvider, LoadDepth, LoadFailureMode, ProviderSet, Stimulus,
 };
 use crate::service::dal::brain::BrainDal;
+use crate::service::dal::skill::SkillDal;
 use crate::service::domain::runtime::RuntimeDomainImpl;
 use crate::service::domain::runtime::awakening::build_scene_tool_descriptors;
 use crate::service::domain::runtime::inbox::{InboxAnchor, InboxState};
+use crate::service::domain::runtime::lifecycle::LifecycleRuntime;
 use crate::service::domain::runtime::types::{ThinkLoopProgress, ThinkingOptions};
 use crate::{models::agent::Agent, models::message::Message};
 use common::enums::ThinkingScene;
@@ -67,7 +69,10 @@ pub struct DiscoveryOutcome {
 /// 节点通过持有它拿到「不可进总线」的强类型依赖。它是 Conductor 与节点之间
 /// 唯一的旁路通道——**只有无法 JSON 化的东西才放这里**，其余一律走总线。
 pub(crate) struct AwakenDeps {
-    pub domain: Arc<RuntimeDomainImpl>,
+    /// 生命周期内部服务（domain 的最小能力视图）
+    ///
+    /// 图与轮级循环只通过 `LifecycleRuntime` 取数 / 思考，不直接依赖具体 domain。
+    pub domain: Arc<dyn LifecycleRuntime>,
     /// LLM 触碰点（思考 / 压缩）的可替换后端
     ///
     /// 生产注入 `LegacyBackend`；集成测试替换为脚本后端，从而在**不打模型**
@@ -90,9 +95,16 @@ pub(crate) struct AwakenDeps {
     pub shadow: bool,
     /// 意图变更二选一判据的可替换 DAL（与 `backend` 同一 hook 范式）
     ///
-    /// 生产为 `None`（poll 节点走 `brain::dal()` 默认单例）；集成测试注入
-    /// scripted DAL，从而在**不打模型**的前提下驱动 reinterpret / supplement 两条边。
+    /// 生产为 `None`（poll 节点走注入的 `brain_dal`）；集成测试注入 scripted DAL，
+    /// 从而在**不打模型**的前提下驱动 reinterpret / supplement 两条边。
     pub intent_shift_dal: Option<Arc<dyn BrainDal>>,
+    /// 小脑判定 DAL：唤醒门 / 总结门 / 意图变更默认走它
+    ///
+    /// 装配期从 `RuntimeDomainImpl` 克隆（该实例本身已是外部注入的 DAL 容器），
+    /// 图内节点不再直接取 `brain::dal()` 全局单例。
+    pub brain_dal: Arc<dyn BrainDal>,
+    /// 方法技能召回 DAL：图内检索显式注入，不取 `skill::dal()` 全局单例
+    pub skill_dal: Arc<dyn SkillDal>,
     pub started_at: Instant,
 }
 
@@ -373,6 +385,27 @@ pub(crate) fn build_deps_with_backend(
     backend: Arc<dyn super::backend::ThinkBackend>,
     input: AwakenInput,
 ) -> Arc<AwakenDeps> {
+    build_deps_with_dals(backend, input, AwakenDals::default())
+}
+
+/// 图内数据源的可替换句柄
+///
+/// `None` 时使用生产默认：`brain` 从 `RuntimeDomainImpl` 克隆（该实例本身已是
+/// 外部注入的 DAL 容器），`skill` 取 DAL 单例。集成测试 / 多实例可显式传入替身，
+/// 做到图内节点**不再直接摸全局单例**。
+#[derive(Default)]
+pub(crate) struct AwakenDals {
+    pub brain: Option<Arc<dyn BrainDal>>,
+    pub skill: Option<Arc<dyn SkillDal>>,
+    pub message: Option<Arc<dyn crate::service::dal::message::MessageDal>>,
+}
+
+/// 同 [`build_deps_with_backend`]，但可显式注入图内数据源
+pub(crate) fn build_deps_with_dals(
+    backend: Arc<dyn super::backend::ThinkBackend>,
+    input: AwakenInput,
+    dals: AwakenDals,
+) -> Arc<AwakenDeps> {
     let AwakenInput {
         domain,
         ctx,
@@ -382,6 +415,10 @@ pub(crate) fn build_deps_with_backend(
         trace,
         shadow,
     } = input;
+    let brain_dal = dals.brain.unwrap_or_else(|| Arc::clone(&domain.brain_dal));
+    let skill_dal = dals.skill.unwrap_or_else(crate::service::dal::skill::dal);
+    // 具体 domain 只留在装配期；进入 deps 后统一收敛为最小能力视图
+    let domain: Arc<dyn LifecycleRuntime> = domain;
     let trace_id = trace.id.clone();
     let mut inbox_state = InboxState::new(InboxAnchor::from_message(&agent.po.id, &message));
     // 注入预算按模型上下文容量占比派生一次，存进 InboxState 作为整个唤醒的
@@ -391,10 +428,18 @@ pub(crate) fn build_deps_with_backend(
         super::super::think_loop::context_overflow_threshold(&agent),
         crate::pkg::text_budget::share::INBOX_BATCH_BP,
     ));
-    let runtime = Arc::new(super::super::graph_runtime::GraphRuntime::new(
-        Arc::new(Mutex::new(inbox_state)),
-        crate::service::domain::runtime::RoundCollected::shared(),
-    ));
+    // 收件箱判定 / 取数也走装配期注入，避免图内回退全局单例
+    let runtime = Arc::new(
+        super::super::graph_runtime::GraphRuntime::new(
+            Arc::new(Mutex::new(inbox_state)),
+            crate::service::domain::runtime::RoundCollected::shared(),
+        )
+        .with_judge_dal(Arc::clone(&brain_dal))
+        .with_message_dal(
+            dals.message
+                .unwrap_or_else(crate::service::dal::message::dal),
+        ),
+    );
     let (think_runtime, policy) = super::super::awakening::init_think_runtime_and_policy(
         &agent,
         common::enums::ThinkingScene::Awaken,
@@ -415,6 +460,8 @@ pub(crate) fn build_deps_with_backend(
         runtime,
         shadow,
         intent_shift_dal: None,
+        brain_dal,
+        skill_dal,
         started_at: Instant::now(),
     })
 }

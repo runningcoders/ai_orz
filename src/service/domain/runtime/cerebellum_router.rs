@@ -495,25 +495,6 @@ fn translate_gate(policy: &PickOnePolicy, metrics: &Metrics) -> GateVerdict {
     }
 }
 
-/// 便捷封装：单例 Brain DAL（BrainDal::decide）的生产入口
-///
-/// 前置门（provider 未装配 / api_key 空 / DAO 单例未初始化）已全部下沉到
-/// `BrainDal::decide`——那里是唯一执行点，重复判空只会让两处口径慢慢分叉。
-/// 本函数只取单例 + 透传。
-pub async fn route_with_default_dao(
-    ctx: &RequestContext,
-    brain: &Brain,
-    last_user_message: Option<&str>,
-) -> RouteOutcome {
-    route(
-        ctx,
-        crate::service::dal::brain::dal(),
-        brain,
-        last_user_message,
-    )
-    .await
-}
-
 #[cfg(test)]
 #[path = "cerebellum_router_tests.rs"]
 mod tests;

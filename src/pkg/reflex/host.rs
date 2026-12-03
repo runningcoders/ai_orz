@@ -27,7 +27,7 @@ use common::enums::AgentRuntimeMode;
 use common::error::{Result, err};
 
 use crate::models::events::{ReflexInputEvent, ReflexOutputEvent};
-use crate::models::reflex_artifact::ReflexArtifact;
+use crate::models::reflex_artifact::{ReflexArtifact, ReflexArtifactScope};
 use crate::pkg::RequestContext;
 use crate::pkg::agent_runtime_state::AgentRuntimeStateManager;
 use crate::pkg::aop::{EventSink, ProducerLoop};
@@ -431,13 +431,33 @@ impl ReflexHost {
         }
     }
 
-    /// 产物刷新：仓储从**固定锚点**读出新产物且与缓存不同 → **整体替换**内存快照 +
-    /// 通知重载。锚点每次覆盖写，只有一份；产物工具注册的任务产物只是历史归档，
-    /// 不参与加载。快通道只读这里的内存缓存，不直接读文件。
+    /// 产物刷新：仓储读出产物且与缓存不同 → **整体替换**内存快照 + 通知重载。
+    /// 有任务上下文时从**任务产物**（权威源）加载；工作区暂存只在新任务尚未发布时
+    /// 兜底。快通道只读这里的内存缓存，不直接读文件。
     /// 解析失败 / 无文件 → 保留上一版快照（坏输出不打断快通道）。
     ///
     /// 由标准产物事件消费者调用（`artifact.created` / `artifact.updated`）。
     pub async fn refresh_artifact(&self, ctx: &RequestContext, agent_id: &str) {
+        self.refresh_artifact_inner(ctx, agent_id, None).await;
+    }
+
+    /// 按任务上下文刷新：任务产物是权威源；工作区加载仅用于模式入口兜底。
+    pub async fn refresh_artifact_scoped(
+        &self,
+        ctx: &RequestContext,
+        agent_id: &str,
+        scope: &ReflexArtifactScope,
+    ) {
+        self.refresh_artifact_inner(ctx, agent_id, Some(scope))
+            .await;
+    }
+
+    async fn refresh_artifact_inner(
+        &self,
+        ctx: &RequestContext,
+        agent_id: &str,
+        scope: Option<&ReflexArtifactScope>,
+    ) {
         let Some(store) = self
             .artifact_store
             .lock()
@@ -446,7 +466,11 @@ impl ReflexHost {
         else {
             return;
         };
-        let artifact = match store.load(agent_id).await {
+        let loaded = match scope {
+            Some(scope) => store.load_scoped(ctx, agent_id, scope).await,
+            None => store.load(agent_id).await,
+        };
+        let artifact = match loaded {
             Ok(artifact) => artifact,
             Err(reason) => {
                 // 解析失败 / 文件缺失：保留上一版快照，不影响快通道继续跑；

@@ -51,6 +51,7 @@ fn legacy_artifact_without_drafts_defaults_empty() {
     assert!(artifact.manual.is_empty());
     assert!(artifact.game_manual.is_empty());
     assert!(artifact.ruleset_suggestions.is_empty());
+    assert!(artifact.protocol.is_none());
     assert_eq!(artifact.schema_version, 3);
 }
 
@@ -66,10 +67,12 @@ fn serde_never_persists_compiled_bodies_or_build() {
     assert!(artifact.manual.is_empty());
     assert!(artifact.game_manual.is_empty());
     assert!(artifact.ruleset.is_none());
+    assert!(artifact.protocol.is_none());
     let json = serde_json::to_string(&artifact).expect("索引应可序列化");
     assert!(!json.contains("\"manual\""));
     assert!(!json.contains("\"ruleset\""));
     assert!(!json.contains("\"build\""));
+    assert!(!json.contains("\"protocol\""));
 }
 
 #[test]
@@ -91,6 +94,25 @@ fn render_index_shows_build_and_paths_but_no_bodies() {
     // 三份正文一个字都不能进 Prompt 索引。
     assert!(!index.contains("绝密战术细节"));
     assert!(!index.contains("所有操作清单"));
+}
+
+/// 协议快照编译出的平台侧操作键必须进 Prompt 索引：Agent 只有看到可用的操作集合，
+/// 才能判断规则集里能新增 / 使用哪些动作，而不是凭空猜。
+#[test]
+fn render_index_lists_platform_actions_from_protocol_snapshot() {
+    let artifact = super::ReflexArtifact {
+        game_id: "bomberman".to_string(),
+        protocol_version: 1,
+        protocol_actions: vec![
+            "game_action_interact".to_string(),
+            "game_action_move.up".to_string(),
+        ],
+        ..Default::default()
+    };
+    let index = artifact.render_index();
+    assert!(index.contains("game_action_interact"));
+    assert!(index.contains("game_action_move.up"));
+    assert!(!index.contains("协议未编译"));
 }
 
 #[test]

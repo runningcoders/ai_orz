@@ -5,7 +5,6 @@ use crate::service::domain::hr::domain;
 use ai_orz_macros::{generate_http_handler, register_handler_tool};
 use common::api::{UpdateSkillFileContentRequest, UpdateSkillFileContentResponse};
 use common::error::Result;
-
 /// Create a new file or update the content of an existing text file in a skill. If the file doesn't exist, it will be created. If it exists, it will be overwritten.
 ///
 /// `self_evolution` 是 Reflex 旁路大脑写回（skill.md / reflex.ruleset /
@@ -37,5 +36,7 @@ pub async fn update_skill_file_content(
         )
         .await?;
 
+    // 协议更新的后续动作（重编译反射产物）由技能域发事件、消费者异步跟进，
+    // 这里保持纯写入口。
     Ok(UpdateSkillFileContentResponse {})
 }

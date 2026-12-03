@@ -35,9 +35,9 @@ use crate::pkg::think_path::{
 };
 use crate::pkg::tokens::truncate_to_tokens;
 use crate::service::dal::memory::TraversalStrategy;
+use crate::service::dal::skill::SkillDal;
 use crate::service::dao::memory::{MemoryQuery, MemorySearch};
 use crate::service::dao::skill::{SkillQuery, SkillSearch};
-use crate::service::domain::runtime::RuntimeMemory;
 use crate::service::domain::runtime::cerebellum_context;
 use crate::service::domain::runtime::types::IntentAnalysis;
 use async_trait::async_trait;
@@ -244,8 +244,11 @@ fn prefer_method_tag(skills: &mut [SkillPo]) {
 /// 兜底：关键词零命中 / 搜索报错时退回 `list_published_by_tag`（老路径），
 /// 保证「至少 1 条方法技能」这个既有行为不因换检索方式而丢失。零命中不是
 /// 错误（意图词和技能描述本来就可能不搭），所以用 info 而非 error。
-async fn recall_method_skills(ctx: &RequestContext, keyword: &str) -> Vec<SkillPo> {
-    let dal = crate::service::dal::skill::dal();
+async fn recall_method_skills(
+    ctx: &RequestContext,
+    keyword: &str,
+    dal: Arc<dyn SkillDal>,
+) -> Vec<SkillPo> {
     let searched = dal
         .search(
             ctx.clone(),
@@ -727,8 +730,11 @@ pub(crate) trait RetrieveNodeInput: NodeBase {
     /// 轨迹信封（小脑留痕）
     fn trace_sink(&self) -> crate::service::domain::runtime::think_trace::TraceSink;
 
-    /// 记忆检索领域服务（search / traverse_graph）
-    fn domain(&self) -> &crate::service::domain::runtime::RuntimeDomainImpl;
+    /// 记忆检索能力（search / traverse_graph）
+    fn domain(&self) -> &dyn crate::service::domain::runtime::lifecycle::LifecycleRuntime;
+
+    /// 方法技能召回 DAL；由装配期注入，图内不取全局单例
+    fn skill_dal(&self) -> Arc<dyn SkillDal>;
 }
 
 impl RetrieveNodeInput for AwakenDeps {
@@ -740,8 +746,12 @@ impl RetrieveNodeInput for AwakenDeps {
         AwakenDeps::trace_sink(self)
     }
 
-    fn domain(&self) -> &crate::service::domain::runtime::RuntimeDomainImpl {
-        &self.domain
+    fn domain(&self) -> &dyn crate::service::domain::runtime::lifecycle::LifecycleRuntime {
+        self.domain.as_ref()
+    }
+
+    fn skill_dal(&self) -> Arc<dyn SkillDal> {
+        Arc::clone(&self.skill_dal)
     }
 }
 
@@ -904,7 +914,7 @@ impl ThinkNode for RetrieveNode {
         // 重叠重排会把最相关的那条挤掉。
         // ⚠️ 只有真的要排序才进小脑（[`should_rerank_skills`]）：只有一个技能、
         // 或本 run 没装配小脑时，连零调用请求都不发，也不写 fallback 留痕。
-        let candidates = recall_method_skills(input.ctx(), &keyword).await;
+        let candidates = recall_method_skills(input.ctx(), &keyword, input.skill_dal()).await;
         let brain = input
             .agent()
             .brain

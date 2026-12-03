@@ -55,10 +55,22 @@ impl RuntimeDomainImpl {
         let task_id = binding.as_ref().map(|b| b.task_id.clone());
         let started = ReflexHost::global().ensure_started_with(agent_id, binding);
         let changed = AgentRuntimeStateManager::global().enter_reflex(agent_id);
-        // 首次/重新进入时先按锚点载入现有产物：快照刷新已改为事件驱动，进程重启后
+        // 首次/重新进入时先载入现有产物：快照刷新已改为事件驱动，进程重启后
         // 不会再有「轮询发现文件存在」这次机会，这里补一次初始加载（幂等，内容没变不替换）。
         // 放在 enter_reflex 之后：加载失败的通知只发给「当前处于反射模式」的 Agent。
-        ReflexHost::global().refresh_artifact(&ctx, agent_id).await;
+        // 有任务上下文时按任务产物加载（权威源），否则回退工作区暂存。
+        match (&project_id, &task_id) {
+            (Some(project_id), Some(task_id)) => {
+                let scope = crate::models::reflex_artifact::ReflexArtifactScope {
+                    project_id: project_id.clone(),
+                    task_id: task_id.clone(),
+                };
+                ReflexHost::global()
+                    .refresh_artifact_scoped(&ctx, agent_id, &scope)
+                    .await;
+            }
+            _ => ReflexHost::global().refresh_artifact(&ctx, agent_id).await,
+        }
         log_info!(
             &ctx,
             "enter_reflex",
@@ -146,7 +158,8 @@ impl RuntimeDomainImpl {
 const EXIT_REVIEW_GUIDANCE: &str = "你已退出反射模式。请对本次 reflex 会话做一次整体复盘——\
 它是及时反思的延伸，两步都要做：\
 第一步先固化产物：把本次验证过的更好战术 / 打法思路 / 规则用 fs_write 覆盖写回 reflex/manual.md、\
-reflex/game_manual.md、reflex/ruleset.json（写前先 fs_read 现有正文与本体校验）；\
+reflex/game_manual.md、reflex/ruleset.json（写前先 fs_read 现有正文与本体校验），\
+写完后重新用 register_artifact_from_path 注册 reflex/artifact.json 触发编译发布（任务产物才生效）；\
 第二步再总结沉淀：结合三份产物与已装技能总结规律，把有效的打法与经验写回技能 skill.md，\
 定稿的规则写回 reflex.ruleset.json，把可复用的抽象知识与关系写进知识图谱（ontology 工具）。\
 规则集名不能以 builtin. 开头。\

@@ -91,6 +91,12 @@ pub enum EventTopic {
     ArtifactCreated,
     /// `artifact.updated`（标准产物更新事件，产物提供方发布）
     ArtifactUpdated,
+    /// `skill.created`（技能创建，技能域发布）
+    SkillCreated,
+    /// `skill.updated`（技能更新：元数据 / 批量文件 / 单文件，技能域发布）
+    SkillUpdated,
+    /// `skill.deleted`（技能删除，技能域发布）
+    SkillDeleted,
 }
 
 impl EventTopic {
@@ -124,6 +130,9 @@ impl EventTopic {
         EventTopic::AgentReflexOutput,
         EventTopic::ArtifactCreated,
         EventTopic::ArtifactUpdated,
+        EventTopic::SkillCreated,
+        EventTopic::SkillUpdated,
+        EventTopic::SkillDeleted,
     ];
 
     /// 线格式：与历史 `EventKind` 的字符串一致
@@ -160,6 +169,9 @@ impl EventTopic {
             EventTopic::AgentReflexOutput => "agent.reflex.output",
             EventTopic::ArtifactCreated => "artifact.created",
             EventTopic::ArtifactUpdated => "artifact.updated",
+            EventTopic::SkillCreated => "skill.created",
+            EventTopic::SkillUpdated => "skill.updated",
+            EventTopic::SkillDeleted => "skill.deleted",
         }
     }
 
@@ -196,6 +208,9 @@ impl EventTopic {
             "agent.reflex.output" => Some(EventTopic::AgentReflexOutput),
             "artifact.created" => Some(EventTopic::ArtifactCreated),
             "artifact.updated" => Some(EventTopic::ArtifactUpdated),
+            "skill.created" => Some(EventTopic::SkillCreated),
+            "skill.updated" => Some(EventTopic::SkillUpdated),
+            "skill.deleted" => Some(EventTopic::SkillDeleted),
             _ => None,
         }
     }

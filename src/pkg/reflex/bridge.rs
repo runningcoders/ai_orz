@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use super::decision::{ReflexDecision, ReflexTraceContext};
 use super::signal::SensorSignal;
 use super::stream::{GuidanceItem, SharedGuidanceStream};
-use crate::models::reflex_artifact::ReflexArtifact;
+use crate::models::reflex_artifact::{ReflexArtifact, ReflexArtifactScope};
 use crate::pkg::RequestContext;
 
 /// 产物仓储契约（domain 实现：按 agent 读锚点文件 + 变更时重载下游）
@@ -22,6 +22,18 @@ pub trait ReflexArtifactStore: Send + Sync + Debug {
     /// 读取/解析失败返回可读原因：宿主据此**保留上一版快照**，并在反射模式内
     /// 把原因作为内部指导发回 Agent，形成「改错 → 重注册」的闭环。
     async fn load(&self, agent_id: &str) -> Result<ReflexArtifact, String>;
+
+    /// 按任务上下文读取产物：任务产物是权威源，工作区只作编译前暂存。
+    ///
+    /// 默认回退到 [`Self::load`]（测试替身 / 未实现任务产物的仓储无需改签名）。
+    async fn load_scoped(
+        &self,
+        _ctx: &RequestContext,
+        agent_id: &str,
+        _scope: &ReflexArtifactScope,
+    ) -> Result<ReflexArtifact, String> {
+        self.load(agent_id).await
+    }
 
     /// 产物变更后重载技能 / 协议 / 规则集。失败只告警，不阻断快通道。
     async fn on_changed(&self, ctx: &RequestContext, agent_id: &str, artifact: &ReflexArtifact);

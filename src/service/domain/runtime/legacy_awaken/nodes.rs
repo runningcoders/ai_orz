@@ -19,10 +19,10 @@ use crate::pkg::think_path::{
     ContextKey, LoadDepth, NodeContract, NodeId, NodeOutcome, NodeSignal, PhaseId, ThinkBus,
     ThinkNode,
 };
-use crate::service::domain::runtime::RuntimeDomainImpl;
-use crate::service::domain::runtime::RuntimeMemory;
+use crate::service::dal::brain::BrainDal;
 use crate::service::domain::runtime::compaction::{CompactMode, CompactOutcome};
 use crate::service::domain::runtime::graph_runtime::GraphRuntime;
+use crate::service::domain::runtime::lifecycle::LifecycleRuntime;
 use crate::service::domain::runtime::think_loop::memory_index_budget_for;
 use crate::service::domain::runtime::think_trace::TraceSink;
 use crate::service::domain::runtime::types::{
@@ -271,7 +271,7 @@ pub(crate) trait PrepareNodeInput: NodeBase {
     fn options(&self) -> &ThinkingOptions;
     fn trace_id(&self) -> &str;
     fn runtime(&self) -> &GraphRuntime;
-    fn domain(&self) -> &RuntimeDomainImpl;
+    fn domain(&self) -> &dyn LifecycleRuntime;
 }
 
 /// `DeliberateNode` 对图输入的能力声明
@@ -282,6 +282,8 @@ pub(crate) trait DeliberateNodeInput: NodeBase {
     fn trace_sink(&self) -> TraceSink;
     /// 图级运行时（`Some` 时轮级图启用 poll_round）
     fn runtime(&self) -> Arc<GraphRuntime>;
+    /// 小脑判定 DAL（唤醒门）；由装配期注入，图内不取全局单例
+    fn brain_dal(&self) -> Arc<dyn BrainDal>;
     /// 执行一轮完整思考（工具循环 + 退出策略裁决）
     async fn think(&self, input: ThinkInput) -> Result<ThinkLoopResult>;
 }
@@ -306,7 +308,9 @@ pub(crate) trait ConsolidateNodeInput: NodeBase {
     fn trace_snapshot(&self) -> MemoryTrace;
     fn progress(&self) -> &ThinkLoopProgress;
     fn trace_sink(&self) -> TraceSink;
-    fn domain(&self) -> &RuntimeDomainImpl;
+    fn domain(&self) -> &dyn LifecycleRuntime;
+    /// 小脑判定 DAL（总结门）；由装配期注入，图内不取全局单例
+    fn brain_dal(&self) -> Arc<dyn BrainDal>;
     /// 完成后压缩（`TurnArchive`）
     async fn compact(&self, input: CompactInput) -> Result<CompactOutcome>;
 }
@@ -329,8 +333,8 @@ impl PrepareNodeInput for AwakenDeps {
         &self.runtime
     }
 
-    fn domain(&self) -> &RuntimeDomainImpl {
-        &self.domain
+    fn domain(&self) -> &dyn LifecycleRuntime {
+        self.domain.as_ref()
     }
 }
 
@@ -350,6 +354,10 @@ impl DeliberateNodeInput for AwakenDeps {
 
     fn runtime(&self) -> Arc<GraphRuntime> {
         Arc::clone(&self.runtime)
+    }
+
+    fn brain_dal(&self) -> Arc<dyn BrainDal> {
+        Arc::clone(&self.brain_dal)
     }
 
     async fn think(&self, input: ThinkInput) -> Result<ThinkLoopResult> {
@@ -411,8 +419,12 @@ impl ConsolidateNodeInput for AwakenDeps {
         AwakenDeps::trace_sink(self)
     }
 
-    fn domain(&self) -> &RuntimeDomainImpl {
-        &self.domain
+    fn domain(&self) -> &dyn LifecycleRuntime {
+        self.domain.as_ref()
+    }
+
+    fn brain_dal(&self) -> Arc<dyn BrainDal> {
+        Arc::clone(&self.brain_dal)
     }
 
     async fn compact(&self, input: CompactInput) -> Result<CompactOutcome> {
@@ -890,7 +902,7 @@ impl ThinkNode for DeliberateNode {
         // ⇒ 天然不重走门、判决沿首轮结果。
         let shallow = wake_gate::maybe_shallow(
             input.ctx(),
-            crate::service::dal::brain::dal(),
+            input.brain_dal(),
             input.agent().brain.as_ref(),
             user_text,
             &input.trace_sink(),
@@ -1317,7 +1329,7 @@ impl ThinkNode for ConsolidateNode {
             let skip_summary = if would_compress && artifacts.exit != EXIT_MAX_ROUNDS {
                 summary_gate::maybe_skip(
                     input.ctx(),
-                    crate::service::dal::brain::dal(),
+                    input.brain_dal(),
                     input.agent().brain.as_ref(),
                     input.message().content(),
                     &input.trace_sink(),

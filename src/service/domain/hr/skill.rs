@@ -1,5 +1,6 @@
 //! Skill 管理具体方法实现
 
+use crate::models::events::{SkillChange, SkillEvent};
 use crate::models::policy::PolicySetPo;
 use crate::models::reflex_ruleset_source::{ReflexRulesetSource, validate_reflex_ruleset_name};
 use crate::models::skill::{
@@ -30,6 +31,31 @@ enum SkillAccessIntent {
 /// 先做基础技能更新（skill DAL），若技能是特殊类型再调度专用 DAL（policy DAL）。
 /// skill DAL 与 policy DAL 互不感知，类型分发只发生在这里。
 impl HrDomainImpl {
+    /// 构造带归属上下文的技能事件（models 不依赖 RequestContext，由域补 scope）。
+    fn skill_event(
+        ctx: &crate::pkg::RequestContext,
+        skill: &crate::models::skill::SkillPo,
+        change: SkillChange,
+        file_name: Option<&str>,
+    ) -> SkillEvent {
+        SkillEvent::new(skill, change, file_name).with_scope(
+            ctx.agent_id().map(ToString::to_string),
+            ctx.project_id.clone(),
+            ctx.task_id.clone(),
+        )
+    }
+
+    /// 导入列表里是否包含指定文件（不读取内容，仅供事件标注「本次改到了哪个文件」）。
+    fn imports_contain(imports: &[crate::models::skill::SkillFileImport], filename: &str) -> bool {
+        imports.iter().any(|import| {
+            import
+                .target_path
+                .as_deref()
+                .or(import.suggested_name.as_deref())
+                .is_some_and(|target| target.eq_ignore_ascii_case(filename))
+        })
+    }
+
     /// 从导入文件里读出指定声明子文件的文本内容。
     ///
     /// 同时支持两种来源：handler 上传走 `source_abs_path`，seed / 内存导入走
@@ -85,7 +111,9 @@ impl HrDomainImpl {
     /// 不感知协议语义。协议是可选的——不带则跳过（反射技能可只有规则集）。
     ///
     /// ⚠️ 这里只做**形态校验 + 本体覆盖提示**，不写全局注册表：反射从不加载全部
-    /// 技能，注册由产物加载链路（明确 game_id / skills 之后）惰性完成。
+    /// 技能，注册由产物加载链路（明确 game_id / skills 之后）惰性完成。Agent 在旁路
+    /// 思考中改协议时，更新入口会发布 `skill.updated` 事件，消费者触发一次编译发布，
+    /// 把新协议重算进 `protocol.json` 并刷新注册表。
     /// 本体可演进（用户拍板）：未覆盖的操作 term 提示为「新认知输入」，但不阻断。
     async fn load_reflex_protocol(
         &self,
@@ -232,12 +260,22 @@ impl SkillManage for HrDomainImpl {
         // 再算一次，第一次纯属浪费且会让 hash 记录短暂对应旧内容。
         self.skill_dal
             .create_with_content(
-                ctx,
+                ctx.clone(),
                 params.skill.po.clone(),
                 &params.imports,
                 params.remote_source,
             )
             .await?;
+
+        // 技能域是唯一生产者：创建成功后发标准事件，消费方按 category / file_name
+        // 自行决定是否跟进（例如反射协议文件创建后重编译产物）。
+        let file_name = Self::imports_contain(&params.imports, GAME_PROTOCOL_FILE)
+            .then_some(GAME_PROTOCOL_FILE);
+        crate::pkg::aop::publish(
+            &ctx,
+            Self::skill_event(&ctx, &params.skill.po, SkillChange::Created, file_name),
+        )
+        .await;
         Ok(())
     }
 
@@ -296,7 +334,7 @@ impl SkillManage for HrDomainImpl {
         // 中间不会出现「按旧正文算过一次向量」的浪费。
         self.skill_dal
             .update_with_content(
-                ctx,
+                ctx.clone(),
                 params.skill.clone(),
                 &params.imports,
                 params.remote_source,
@@ -304,20 +342,38 @@ impl SkillManage for HrDomainImpl {
             )
             .await?;
 
+        // 批量更新带了反射协议文件时，事件标注该文件，消费者据此重编译产物。
+        let file_name = Self::imports_contain(&params.imports, GAME_PROTOCOL_FILE)
+            .then_some(GAME_PROTOCOL_FILE);
+        crate::pkg::aop::publish(
+            &ctx,
+            Self::skill_event(&ctx, &params.skill.po, SkillChange::Updated, file_name),
+        )
+        .await;
+
         Ok(())
     }
 
     async fn delete_skill(&self, ctx: RequestContext, id: &str) -> Result<()> {
         // 先拿到 po 做资源级权限判断（po 不存在则删空操作，无副作用不泄漏）
-        if let Some(po) = self
+        let po = self
             .skill_dal
             .get_po_by_id(ctx.clone(), id.to_string())
-            .await?
-        {
-            self.ensure_skill_access(&ctx, &po, SkillAccessIntent::Write)
+            .await?;
+        if let Some(po) = &po {
+            self.ensure_skill_access(&ctx, po, SkillAccessIntent::Write)
                 .await?;
         }
-        self.skill_dal.delete(ctx, id).await
+        self.skill_dal.delete(ctx.clone(), id).await?;
+        // 删除成功后发事件：反射技能被删时，消费者重编译产物，把旧协议替换为空快照。
+        if let Some(po) = po {
+            crate::pkg::aop::publish(
+                &ctx,
+                Self::skill_event(&ctx, &po, SkillChange::Deleted, None),
+            )
+            .await;
+        }
+        Ok(())
     }
 
     // B. 技能查询与搜索
@@ -779,6 +835,8 @@ impl SkillManage for HrDomainImpl {
         // 更新 skill 元数据
         po.updated_at = current_timestamp_ms();
         po.modifier_id = ctx.caller_id_or_system();
+        // 事件在落库前构造（po 随后被移动进 Skill），落库成功后再发布。
+        let event = Self::skill_event(&ctx, &po, SkillChange::Updated, Some(filename));
         self.skill_dal
             .update(
                 ctx.clone(),
@@ -789,6 +847,7 @@ impl SkillManage for HrDomainImpl {
                 },
             )
             .await?;
+        crate::pkg::aop::publish(&ctx, event).await;
 
         Ok(())
     }
