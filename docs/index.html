@@ -86,7 +86,15 @@
       <h3>异步基建 · AOP 事件中心</h3>
       <p class="q">事件从哪来、谁消费：pkg/aop 六 Trait + Registry 单例 + 13 类业务消费者 + 3 类 tick 生产者 + context_carrier 链路贯穿</p>
       <ul>
-        <li><a href="./diagrams/ai-orz-aop.html">打开专题子图</a><span class="desc">一次事件流转 · 启动顺序 · 生产者与兜底（20 处注册）</span></li>
+        <li><a href="./diagrams/ai-orz-aop.html">打开专题子图</a><span class="desc">一次事件流转 · 启动顺序 · 生产者与兜底</span></li>
+      </ul>
+    </section>
+
+    <section class="card ">
+      <h3>反射模式（Reflex） · 组件级</h3>
+      <p class="q">快慢双环：三来源（用户 / Agent / 系统）走旁路大脑深思，其余开放来源走规则集快反射；上行刺激 → 纯函数分流 → 常驻 tick 会话 → 决策（gap 够大直返，否则升级小脑）→ 生命周期执行；三条硬前提：input 同步不排队不重试、会话表封在宿主私有字段、500ms 监督者只补状态不补历史</p>
+      <ul>
+        <li><a href="./diagrams/ai-orz-reflex.html">打开专题子图</a><span class="desc">五段主链路 · 快慢双环 · 会话与监督 · 载体分工</span></li>
       </ul>
     </section>
 
@@ -276,7 +284,7 @@
     <ul>
       <li><a href="https://github.com/runningcoders/ai_orz">GitHub 仓库</a><span class="desc">源码、Issue 与提交历史</span></li>
       <li><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/modules">docs/modules/</a><span class="desc">知识库主体：15 个模块 × 三层</span></li>
-      <li><a href="https://github.com/runningcoders/ai_orz/tree/main/docs/diagrams">docs/diagrams/</a><span class="desc">17 张架构图源文件（自包含 HTML）+ 图目录清单 README</span></li>
+      <li><a href="https://github.com/runningcoders/ai_orz/tree/main/docs/diagrams">docs/diagrams/</a><span class="desc">19 张架构图源文件（自包含 HTML）+ 图目录清单 README</span></li>
     </ul>
   </div>
 

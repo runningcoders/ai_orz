@@ -12,7 +12,7 @@
 - **专题图**回答「这个子系统的能力线、链路过哪几层、口径是多少」（组件级 + 时序混合）。
 - 不把子系统塞进总图：总图连 8 个业务域都只用一行字概括，单拆某一个会破坏层级一致性。
 
-## 二、清单（18 张）
+## 二、清单（19 张）
 
 | 文件 | 层级 | 讲什么 | 视图 | 对应知识库模块 |
 |---|---|---|---|---|
@@ -21,6 +21,7 @@
 | [ai-orz-tools.html](./ai-orz-tools.html) | 组件级 | CoreTool 三协议路由（Builtin / HTTP / MCP）+ 工具级凭据契约与身份注入 + 策略拦截与六态授权 + 技能包装配 | 三层调用 / 策略与授权 / 注册与装配 | 06-工具与技能 |
 | [ai-orz-tool-context.html](./ai-orz-tool-context.html) | 组件级 | 工具调用中的上下文（身份）数据流转：声明（`CredentialKind` 的 `UserInfo` / `AgentInfo` 两个非凭据变体 + `field` 白名单 + `binding` 四注入点）→ 解析（`is_identity` 二元分派 + 未命中按来源分叉）→ 注入（`check` 注入 + `base_env` 九键末位硬 insert）→ 使用（git 子进程 4 个 `GIT_*` / commit-msg hook） | 四层主链路 / 失败语义分叉 / 注入与优先级 / 落点实证 | 06-工具与技能 |
 | [ai-orz-aop.html](./ai-orz-aop.html) | 组件级 | pkg/aop 六 Trait + Registry 单例 + 14 类业务消费者（20 处注册 / 10 Sync + 10 Async）+ 3 类 tick 生产者 + context_carrier 贯穿 | 一次事件流转 / 启动顺序 / 生产者与兜底 | 10-异步基建(AOP) |
+| [ai-orz-reflex.html](./ai-orz-reflex.html) | 组件级 | 反射模式：上行刺激（有界 256 开放结构）→ 来源分流纯函数（三来源→旁路大脑，其余→规则集） → 常驻 tick 会话（50ms / 单帧 64 / 单帧异常隔离）→ 决策六步（分支优先级全局排序、gap≥2 直返、否则升级小脑、降级三档回标待反思） → Reflex 生命周期（prepare → execute → finish，与标准唤醒共用同一套规格与通用上下文）；三条硬前提：input topic 同步不排队不重试、会话表封在宿主私有字段、监督者以模式位为唯一期望态只补不复活 | 五段主链路 / 快慢双环 / 会话与监督 / 载体分工 | 02-Agent运行时 |
 | [ai-orz-memory.html](./ai-orz-memory.html) | 组件级 | 四层记忆（Core / Working / Short / Long）+ 两条 JSONL（writer + 旁车索引）+ 融合分排序 + 短期记忆索引分层 + 睡眠沉淀（图谱 / 技能 / Soul 三层归位） | 四层记忆 / 存储面 / 检索与沉淀 | 03-记忆系统 |
 | [ai-orz-ontology.html](./ai-orz-ontology.html) | 组件级 | 受控词表 TBox + 属性定义与门闩 + 骨架三元组 + 漂移与有效性治理（口径与现网 `get_ontology_drift_dashboard` / `get_property_effectiveness` 同源） | 读侧链路 / 写入门闩 / 治理面 | 00-总览与架构 |
 | [ai-orz-org-federation.html](./ai-orz-org-federation.html) | 组件级 | 多级组织 + UserRole 并查集继承 + JWT 双模式 + 身份凭证 + 配对码建联与跨组织签名 | 组织与角色 / 认证与凭证 / 联邦组网 | 01-组织与权限 |
@@ -1141,3 +1142,68 @@ frontend 几何：`properCrossings=0 / resolvedCrossovers=1 / maxBends=3 / route
 **声明值当场实测**：`docs/diagrams/*.json` 收据 **0** 个（未入仓）；两图 `revision` 同指 `c1d9ec3d`；本批改动面 21 条路径与 18 张图求交后 touched>0 仅 3 张（frontend 3 / messaging 2 / task-project 1）。
 
 **未做人眼视觉复核**：只跑自动化四道门禁 + 回读 composition 信号，未在浏览器逐张目视确认 frontend 第 7 张卡 items 由 4 条增到 7 条后的网格观感、以及 messaging `dao` 副标收短后的对齐观感。
+
+### 2026-12-04 新增 1 张专题图 + 7 张重渲染（反射模式首次成图，revision → `40d57819`）
+
+**本批主题**：反射模式运行时首期落地 + 策略规则集配置中心（PR #26，10 笔提交，`origin/main=3a308989` → `40d57819`）。这批不是小改：新增一整套 `pkg/reflex` 运行时、三层策略配置中心、生命周期协议抽层，以及沿消息链路的反射直投。
+
+**判图基数（实测口径，命令随值给出）**
+- `git diff --name-only origin/main...HEAD | wc -l` → **184**；`--no-renames` 同名 → **184**（逐位同值 ⇒ 零 rename）；两者取并集仍 **184**（`common/src/api/focus.rs` 等无 rename 参与）。
+- 求交用 19 张图 HTML 内嵌 `archify-source-evidence-data` 的 `nodes{}`（不是 `sources[]`）。
+- **存活体检（不可省）**：19 张图 evidence 路径 **296 条**，`MISSING_TOTAL = 0`。
+
+**求交矩阵（touched>0 全部列出，其余 11 张 touched=0）**
+
+| 图 | refs | touched | 档位与理由 |
+|---|---|---|---|
+| **think-path** | 25 | **16** | **真需刷**：命中 `awakening.rs`（−209/+45，唤醒主体迁图编排）、`cerebellum_router.rs`（净删 19 行，场景不再自调模型）、`think_loop.rs`、`inbox*.rs`、`legacy_awaken/context.rs`、`graph_runtime.rs`、`think_round/runner.rs`、`think_trace.rs` —— 这些都是该图主语组件的本体，且本批改了它们的判定载体与落盘口径（不是签名级改动） |
+| **architecture** | 17 | **10** | **真需刷**：`domain` 新增策略配置中心域出口、`runtime` 新增反射常驻会话；总图「认知架构」卡必须补一条「反射弧升级为常驻会话」——否则读者会把反射理解成第四个脑区 |
+| **aop** | 14 | **3** | **真需刷**：`registry.rs` 改出队契约（`dequeue_for` 增谓词 `can_take`），这是框架级语义（消费者可拒收不归自己的事件），不是调用签名补参 |
+| **infra** | 18 | **3** | **真需刷**：`pkg/jsonl/writer.rs` 新增分片策略、`pkg/jsonl/sidecar.rs` 改为目录单索引（+240/−87），本图 `jsonl` 组件与「落盘都走同一套约定」卡直接描述这条面 |
+| **stats** | 14 | **1** | **真需刷**：唯一命中 `pkg/stats/collector.rs` 的两行注册，但本批新增了第五张统计表 `PolicyDecisionStatTable`（`pkg/stats/policy_decision.rs` 为 A，不在图 evidence 内）——图的「四类指标」口径已过期，属「覆盖了但说少了」 |
+| **frontend** | 19 | **2** | **真需刷**：命中 `pages/hr/agent_detail.rs`（+64/−53，消息流收窄为「我↔该 Agent」严格双向私聊）——`hr` 是该图主语页面组件，读侧口径被改写 |
+| **messaging** | 21 | **3** | **真需刷**：命中 `service/dal/message.rs`（+106/−30，反射期直投 best-effort、ack 不再代写终态）与 `awakening.rs`——本图 `wake` 组件与「消息三身份」卡正是描述这条写/读语义 |
+| memory | 13 | 3 | 不刷（**抽象层不符**）：命中 `hr/agent/mod.rs`（仅新增两个 handler 的 mod 声明与 re-export）、`models/prompt_builder.rs`（新增 Reflex 场景入参值对象）、`think_loop.rs` —— 前两者属反射域承载，第三者在本图只作为记忆注入点存在，记忆四层与沉淀语义未变 |
+| task-project | 23 | 3 | 不刷（**机械适配**）：命中 `consumer/wake_gate_policy.rs`（判定函数多返回一条留痕事件，判定面与单测面不变）、`router.rs`（新增两条路由注册）、`think_loop.rs`（同一处的反射改造）——六态 / DAG / 验收闭环一字未动 |
+| ontology | 14 | 2 | 不刷（**抽象层不符**）：命中 `hr/agent/mod.rs` + `models/skill.rs`（新增三个技能子文件名常量）。本体词表、属性门闩、骨架三元组、漂移治理四条面零变更；技能子文件名是技能域承载 |
+| search | 15 | 1 | 不刷（**机械适配**）：唯一命中 `hr/agent/mod.rs` 的模块声明，检索三路召回与受控出口未变 |
+| org-federation | 16 | 1 | 不刷（**机械适配**）：唯一命中 `router.rs` 新增 `/agents/{id}/enter-reflex`、`/exit-reflex` 两条路由；该图主语的 JWT 双模式 / 并查集继承 / 配对码建联零变更 |
+| schedule | 19 | 1 | 不刷（**机械适配**）：唯一命中 `pkg/stats/collector.rs` 的两行新表注册；触发器派发、occurrence 展开、租约三分派未变 |
+| tools | 15 | 3 | 不刷（**抽象层不符**）：命中 `pkg/policy/mod.rs`（策略包导出新增 rule_set 一族）、`service/domain/hr/agent.rs`（软删 Agent 时显式停反射会话）、`think_loop.rs`；工具三协议路由、凭据契约、六态授权未变 |
+| tool-context | 7 | 1 | 不刷（**机械适配**）：唯一命中 `pkg/tool_registry/shell_exec.rs`（把 `ShellPolicyInput` 提成局部变量以便复用发事件），声明→解析→注入→使用四层的语义零变更 |
+| a2a / data-model / testing | 16 / 1 / 12 | 0 | 不刷：本批零命中（a2a 协议四方法与联邦签名、ER 三族九表、五道门禁均未动）。**data-model 特别说明**：本批新增 `migrations/20261130203000_create_policy_config_center.sql` 三张表，但该图按既定边界只画「三族九表核心主链路」，新表属策略配置域、不属三族，故不纳入（口径沿用 2026-11-13 记录的「ER 只覆盖核心主链路」） |
+
+**新增第 19 张：`ai-orz-reflex.html`（反射模式）**
+- 候选稿 `work/diagrams-sync-r44/reflex/candidate.json`；`meta.repository.revision = 40d57819ff2a6fd1156fbee5140ad8eb3b44819e`（远端已存在的代码终笔，不是未来 sha）
+- 结构：**14 组件 / 13 连线 / 6 卡片 / 4 视图**（五段主链路 / 快慢双环 / 会话与监督 / 载体分工）
+- 三处门禁红全部按「降粒度、不放宽」处置，如实记录：①`composition/label-gap`（`ensure_started` 需 94px 而间隙 50px）⇒ 删该边标签而非拉宽画布；②`composition/label-route-clearance`（两条标签压到别的路由）⇒ 同样删标签 + 缩短副标；③`layout/route-out-of-bounds`（一条跨三列的返回边跑到 viewBox 外）⇒ 放弃了「signal→aop 入站边」与「bridge→context」两条长边，主边收敛到 13 条
+- 卡片只写设计取舍（三条硬前提 / 快慢双环判据 / 决策六步与升级闸 / 生命周期为什么要分层 / 载体分工 / 本批两处行为删除），不写文件名与常量清单
+
+**7 张重渲染的改动（全部只改字段，未从 HTML 逆向）**
+
+| 图 | 改动 |
+|---|---|
+| think-path | `cerebellum_router` 副标 →「策略形态声明 · 不再自调模型」；`awakening` →「两阶段 · 主体已迁图编排」；`trace` →「两段式落盘 · 目录单索引 · 收尾守卫」；「小脑决策契约」卡 +2（判定载体已换、反射复用同一底座）；「两条 JSONL」卡 +2（目录单 index.idx、分片只在行边界滚动） |
+| architecture | `runtime` 副标 →「两阶段唤醒 · 反射常驻会话」；`domain` →「7 域 · 策略配置中心」；「认知架构」卡 +1（反射弧升级为常驻会话 + 规则集快反射，不是第四个脑区）；「专题子图索引」卡 +1（指向 reflex 图） |
+| aop | `consumer` 副标改「业务消费者 · 出队按事件门禁」（原「14 类 · 20 处注册 · Sync 10 / Async 10」的静态计数已不准：本批实测算 `register_consumer` 调用点 26 处、`ConsumeMode::Sync`/`Async` 各 21 处，但仍不写进副标——副标讲角色不讲规模）；「Sync 还是 Async」卡 +1（出队可带谓词，被拒事件不消耗也不误标终态） |
+| infra | `jsonl` 副标 →「pkg/jsonl · 分片 + 目录单索引」；「落盘都走同一套约定」卡 +2（分片只在行边界切、目录单 index.idx + 分片级 watermark + 目录级重建） |
+| stats | `pkgstats` 副标 →「stats 定义 · +PolicyDecision」；`meta.subtitle` 四类 → 五类指标；「指标只从事件长出来」卡 +1（策略决策执行留痕，命中未命中都记） |
+| frontend | `hr` 副标 →「agent_detail.rs · 我↔该 Agent 私聊」；「聊天输入区统一 + 消息身份视角」卡 +1（Agent 详情页消息流收窄为严格双向私聊，下推参与者过滤） |
+| messaging | `wake` 副标 →「唤醒 Agent · 反射期直投」；「消息三身份」卡 +2（反射期 best-effort 直投、直投消息保持 Pending 直到旁路真正消费） |
+
+**门禁（9 张逐张串行，全部 exit 0）**
+
+| 图 | validate | finalize（`--browser-check`） | 产物字节 | advisory |
+|---|---|---|---|---|
+| ai-orz-reflex（新） | **0** | **0**（四道全 pass、diagnostics=0、browserCheck.ran=true） | 858,457 B / `9c68a605` | `resolvedCrossovers=5` / `routesOverSuggestedBends=7` |
+| think-path | **0** | **0** | 876,099 B / `d5e99661` | 无 |
+| architecture | **0** | **0** | 866,954 B / `80cc293d` | 无 |
+| aop | **0** | **0** | 857,635 B / `1b122cde` | 无 |
+| infra | **0** | **0** | 860,794 B / `c7dee363` | 无 |
+| stats | **0** | **0** | 856,408 B / `32809cd4` | 无 |
+| frontend | **0** | **0** | 867,692 B / `9731ff5b` | `resolvedCrossovers=1` / `routesOverSuggestedBends=2`（均为既有） |
+| messaging | **0** | **0** | 874,482 B / `267ae6fe` | 无 |
+
+**声明值当场实测**：`docs/diagrams/*.json` 收据 **0**（编译后已删，未入仓）；19 张图 evidence 路径 **296 条**、`MISSING_TOTAL = 0`；新图 `revision` 与 7 张重渲染图 `revision` 同指 `40d57819`。
+
+**未做人眼视觉复核**：只跑自动化四道门禁 + 回读 composition 信号。新图的 5 处交叉与 7 条弯道为 advisory（`inspect-route-readability`），未在浏览器目视确认；7 张重渲染图的改动全部落在卡片 items 与副标文案，网格高度会变化，观感同样未目视确认。
