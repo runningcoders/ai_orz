@@ -21,7 +21,7 @@
 | [ai-orz-tools.html](./ai-orz-tools.html) | 组件级 | CoreTool 三协议路由（Builtin / HTTP / MCP）+ 工具级凭据契约与身份注入 + 策略拦截与六态授权 + 技能包装配 | 三层调用 / 策略与授权 / 注册与装配 | 06-工具与技能 |
 | [ai-orz-tool-context.html](./ai-orz-tool-context.html) | 组件级 | 工具调用中的上下文（身份）数据流转：声明（`CredentialKind` 的 `UserInfo` / `AgentInfo` 两个非凭据变体 + `field` 白名单 + `binding` 四注入点）→ 解析（`is_identity` 二元分派 + 未命中按来源分叉）→ 注入（`check` 注入 + `base_env` 九键末位硬 insert）→ 使用（git 子进程 4 个 `GIT_*` / commit-msg hook） | 四层主链路 / 失败语义分叉 / 注入与优先级 / 落点实证 | 06-工具与技能 |
 | [ai-orz-aop.html](./ai-orz-aop.html) | 组件级 | pkg/aop 六 Trait + Registry 单例 + 14 类业务消费者（20 处注册 / 10 Sync + 10 Async）+ 3 类 tick 生产者 + context_carrier 贯穿 | 一次事件流转 / 启动顺序 / 生产者与兜底 | 10-异步基建(AOP) |
-| [ai-orz-reflex.html](./ai-orz-reflex.html) | 组件级 | 反射模式：上行刺激（有界 256 开放结构）→ 来源分流纯函数（三来源→旁路大脑，其余→规则集） → 常驻 tick 会话（50ms / 单帧 64 / 单帧异常隔离）→ 决策六步（分支优先级全局排序、gap≥2 直返、否则升级小脑、降级三档回标待反思） → Reflex 生命周期（prepare → execute → finish，与标准唤醒共用同一套规格与通用上下文）；三条硬前提：input topic 同步不排队不重试、会话表封在宿主私有字段、监督者以模式位为唯一期望态只补不复活 | 五段主链路 / 快慢双环 / 会话与监督 / 载体分工 | 02-Agent运行时 |
+| [ai-orz-reflex.html](./ai-orz-reflex.html) | 组件级 | 反射模式：上行刺激（有界 256 开放结构）→ 来源分流纯函数（三来源→旁路大脑，其余→规则集） → 常驻 tick 会话（50ms / 单帧 64 / 单帧异常隔离）→ 决策六步（分支优先级全局排序、gap≥2 直返、否则升级小脑、降级三档回标待反思） → 协议查表把 `action_key` 翻译成输入步骤（声明式 IDL，新游戏零代码）→ 工具执行（Lightweight 档：跳 AOP 打点与失败 trace_ref，不改决策）→ Reflex 生命周期（prepare → execute → finish，与标准唤醒共用同一套规格与通用上下文）；输出三型关键帧（判定 > 变化 > 3 秒抽样，互斥归一型）；三条硬前提：input topic 同步不排队不重试、会话表封在宿主私有字段、监督者以模式位为唯一期望态只补不复活 | 五段主链路 / 快慢双环 / 三型关键帧 / 载体分工 | 02-Agent运行时 |
 | [ai-orz-memory.html](./ai-orz-memory.html) | 组件级 | 四层记忆（Core / Working / Short / Long）+ 两条 JSONL（writer + 旁车索引）+ 融合分排序 + 短期记忆索引分层 + 睡眠沉淀（图谱 / 技能 / Soul 三层归位） | 四层记忆 / 存储面 / 检索与沉淀 | 03-记忆系统 |
 | [ai-orz-ontology.html](./ai-orz-ontology.html) | 组件级 | 受控词表 TBox + 属性定义与门闩 + 骨架三元组 + 漂移与有效性治理（口径与现网 `get_ontology_drift_dashboard` / `get_property_effectiveness` 同源） | 读侧链路 / 写入门闩 / 治理面 | 00-总览与架构 |
 | [ai-orz-org-federation.html](./ai-orz-org-federation.html) | 组件级 | 多级组织 + UserRole 并查集继承 + JWT 双模式 + 身份凭证 + 配对码建联与跨组织签名 | 组织与角色 / 认证与凭证 / 联邦组网 | 01-组织与权限 |
@@ -1207,3 +1207,56 @@ frontend 几何：`properCrossings=0 / resolvedCrossovers=1 / maxBends=3 / route
 **声明值当场实测**：`docs/diagrams/*.json` 收据 **0**（编译后已删，未入仓）；19 张图 evidence 路径 **296 条**、`MISSING_TOTAL = 0`；新图 `revision` 与 7 张重渲染图 `revision` 同指 `40d57819`。
 
 **未做人眼视觉复核**：只跑自动化四道门禁 + 回读 composition 信号。新图的 5 处交叉与 7 条弯道为 advisory（`inspect-route-readability`），未在浏览器目视确认；7 张重渲染图的改动全部落在卡片 items 与副标文案，网格高度会变化，观感同样未目视确认。
+
+### 2026-12-04 增量同步（5 张重渲染，revision → `2b0b0522`）
+
+**求交基数**：PR 全量路径 **228 条**（`git diff --name-only origin/main...HEAD | wc -l`，含 rename 两侧同值）；本批（`9e39014e..2b0b0522`，AMan 2 笔 + 本轮 clippy 修复 1 笔）**62 条**。判图求交用 **PR 全量**、从每张图 HTML 内嵌 `archify-source-evidence-data` 的 `nodes{}` 展开（不是 `sources[]`）。
+
+**存活体检（不可省）**：19 张图 evidence 路径 **299 条**（reflex 图本批新增 3 条：`pkg/adapter/game.rs`、`dao/tool_call/impl.rs`、`pkg/request_context.rs`），`MISSING_TOTAL = 0`。
+
+**逐图判定（每轮重判全部图，不继承上轮结论）**
+
+| 图 | 证据 | PR∩ | 本批∩ | 档位与理由 |
+|---|---|---|---|---|
+| **reflex** | 20 | 20 | **6** | **真需刷**：命中 `pkg/reflex/host.rs` / `session.rs` / `domain/runtime/reflex_decision.rs` 三处主语组件本体。本批把反射从「规则集裁决止于 GameAction IR」推进到**真实动作落地**（协议翻译 + 工具执行），并新增三型关键帧分类、命中聚合。新增 2 组件 + 2 连线 + 2 卡片 |
+| **tool-context** | 7 | 2 | **1** | **真需刷**：命中 `pkg/request_context.rs`，而该图的 `base_env` 组件正是「子进程看到什么」的主语。本批新增 `CallProfile` 两档，且**刻意不进 base_env / ContextCarrier**——这条边界必须画出来，否则读者会以为档位也走注入通道。改 1 处副标 + 加 1 卡 |
+| **tools** | 15 | 4 | **1** | **真需刷**：命中 `dao/tool_call/impl.rs`，该图 `dal` 组件是 `ToolCallDao` 本体。本批新增「调用事件可降档」三条分支（跳 started / 跳 ToolExecEvent / 跳 trace_ref），属能力面变化而非签名补参。改 1 处副标 + 加 1 卡 |
+| **think-path** | 25 | 16 | **7** | **真需刷**：命中 `think_trace.rs`（`+30`，新增 `ReflexHitStats` 字段与覆盖式合并）与 `query_think_traces.rs`（DTO 映射）——本图 `trace` / `handlers` 组件正是轨迹落盘与查询的主语。改法：并入既有「小脑判定留痕」卡（同主题：判定留痕与统计），卡片数保持 15 不变 |
+| **frontend** | 19 | 4 | **2** | **真需刷**：命中 `pages/workspace/live_center.rs` 与 `mod.rs`。本批在专注浮层新增反射实时 feed（三型关键帧分流、非关键帧不入 feed）。改 1 处副标 + 加 1 卡 |
+| architecture | 17 | 10 | 1 | 不刷（**抽象层不符**）：唯一命中 `think_trace.rs` 的字段扩充。总图只到容器级，且其「认知架构」卡已写明「反射弧升级为常驻会话 + 规则集快反射」；本批是该链路内部实现，不需总图改口径 |
+| memory | 13 | 3 | 2 | 不刷（**抽象层不符**）：命中 `models/prompt_builder.rs`（**删除** `render_method_skills_section` / `method_skills` 两个默认空方法）与 `hr/agent/mod.rs`（mod 声明）。memory 图的 `prompt` 组件讲的是「Core 全拼 + 检索包」四层装配，本批删的是思考图 retrieve 节点的方法技能召回通道，属思考域承载；记忆四层与沉淀语义零变更 |
+| ontology | 14 | 2 | 1 | 不刷（**抽象层不符**）：唯一命中 `hr/agent/mod.rs` 的模块声明。本体词表、属性门闩、骨架三元组、漂移治理四条面零变更 |
+| org-federation | 16 | 2 | 1 | 不刷（**机械适配**）：唯一命中 `request_context.rs` 加字段（`call_profile`）。该图 `user` 组件主题是「身份与凭据怎么来」，档位不进身份链；JWT 双模式 / 并查集继承 / 配对码签名零变更 |
+| search | 15 | 1 | 1 | 不刷（**机械适配**）：唯一命中 `hr/agent/mod.rs` 模块声明。三路召回与受控出口未变 |
+| task-project | 23 | 4 | 1 | 不刷（**机械适配**）：唯一命中 `pages/workspace/mod.rs`（本批只加 `reflex_feed_kind` 纯函数）。六态 / DAG / 验收闭环一字未动 |
+| testing | 12 | 1 | 1 | 不刷（**机械适配**）：唯一命中 `tool_registry/builtin_tests.rs`（新增反射自切两个工具的注册断言）。五道门禁本身未变 |
+| aop / infra / messaging / stats / schedule | 14/18/21/14/19 | 3/3/3/1/1 | **0** | 不刷：本批零命中（AOP 双 topic 契约、jsonl 分片策略、消息三身份、四类→五类指标、触发器派发均未动） |
+| a2a / data-model | 16/1 | 0/0 | 0 | 不刷：本批零命中（协议四方法与联邦签名、ER 三族九表均未动） |
+
+> 与上轮（r44）的差异如实标注：上轮判「真需刷」的 architecture / aop / infra / stats / messaging 本轮**重算后为 0 命中或抽象层不符**——不是继承结论，是本批没碰它们的主语面。
+
+**5 张重渲染的改动（全部只改字段，未从 HTML 逆向）**
+
+| 图 | 改动 |
+|---|---|
+| reflex | 新增组件 `protocol`（游戏协议 IDL：`action_key` → 输入步骤，零 Rust 代码）与 `toolexec`（工具执行 · 轻量档）；新增连线 `decision→protocol`（查表翻译）、`protocol→toolexec`（tool: 步骤）；新增卡片「三型关键帧：分类优先级决定推不推」与「动作怎么落地：协议查表 + 轻量工具链路」；「载体分工」卡 +1（命中聚合是会话内载体）；main 视图 note 与 focus 扩到协议/工具执行；`meta.subtitle` 改为「…→ 协议翻译执行；快慢双环 + 三型关键帧 + 载体分工；普通链路已接入工具后端」 |
+| tool-context | `base_env` 副标 →「九键末位 insert · 与调用档位正交」；新增卡片「可观测档位：不进 base_env，也不进上下文载体」 |
+| tools | `dal` 副标 →「ToolCallDao · 两档可观测」；新增卡片「调用事件可降档：高频链路只跳留痕」 |
+| think-path | 「小脑判定留痕」卡标题改「小脑判定留痕 + 反射命中聚合（2026-12-04 扩充）」并 +3 items（精确计数 / 载荷嵌套避撞名 / QPS 派生）。**`trace` 副标加长「· 命中聚合」会撞 `composition/desktop-readability`（1480 > 1413px），按「降粒度不放宽」回退该副标、只留卡片承接** |
+| frontend | `livepage` 副标 →「专注浮层实时中心 · 反射三型关键帧」；新增卡片「反射实时 feed：只展示三类关键帧」 |
+
+**门禁（5 张逐张串行，全部四道 pass）**
+
+| 图 | validate | finalize（`--browser-check`） | 产物字节 | advisory |
+|---|---|---|---|---|
+| reflex | **0** | **0**（diagnostics=0、browserCheck.ran=true） | 866,200 B / `15da95d7` | `resolvedCrossovers=11` / `routesOverSuggestedBends=9` |
+| tool-context | **0** | **0** | 858,677 B / `f9d36c5b` | 无 |
+| tools | **0** | **0** | 863,683 B / `29b86e65` | 无 |
+| think-path | **0** | **0** | 876,629 B / `df5b59a8` | 无 |
+| frontend | **0** | **0** | 868,546 B / `db861566` | `resolvedCrossovers=1` / `routesOverSuggestedBends=2`（均为既有） |
+
+**一轮门禁红与处置（如实记录）**：think-path 首版 validate 报 `composition/desktop-readability`（viewBox 1480px > 上限 1413px）。第一次处置（把新增卡并入既有卡，卡片数 15→15）未解——定位到真因是 `trace` 副标加长 12 字符；按「门禁表达画布容不下这个粒度」回退副标，语义改由卡片 item 承接，复跑全绿。**未放宽任何阈值、未拉宽画布**。
+
+**声明值当场实测**：`docs/diagrams/*.json` 收据 **0**（编译后已删，未入仓）；19 张图 evidence 路径 **299 条**、`MISSING_TOTAL = 0`；5 张重渲染图 `revision` 同指 `2b0b0522`（远端已存在的代码笔）。
+
+**未做人眼视觉复核**：只跑自动化四道门禁 + 回读 composition 信号。reflex 图因新增 2 组件 2 连线，交叉从 5 升到 11、弯道从 7 升到 9（advisory，`inspect-route-readability`），主线仍走 `signal → route → session → decision → protocol → toolexec`，但未在浏览器目视确认；其余 4 张改动只落在副标与卡片 items。
