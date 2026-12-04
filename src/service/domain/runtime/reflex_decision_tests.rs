@@ -162,3 +162,46 @@ fn track_change_advances_baseline_and_attaches_result() {
     assert!(!fourth.change.kind_changed);
     assert_eq!(fourth.change.reason(), "action");
 }
+
+/// 决策 → 工具调用翻译：只有 tool: 步骤产出调用，args 透传给工具；
+/// 按键步骤与未声明动作都返回空（IDL 是白名单，不猜工具）。
+#[test]
+fn resolve_action_tool_calls_reads_idl_bindings() {
+    use crate::pkg::adapter::game::{GameInput, GameProtocol, registry};
+
+    let game_id = "tool-backend-test";
+    let protocol = GameProtocol {
+        game_id: game_id.to_string(),
+        version: 1,
+        bindings: [(
+            "game_action_move.up".to_string(),
+            vec![
+                GameInput::tool("game_move", json!({"direction": "up"})),
+                GameInput {
+                    target: "ArrowUp".to_string(),
+                    hold_ms: 0,
+                    args: None,
+                },
+            ],
+        )]
+        .into_iter()
+        .collect(),
+    };
+    registry()
+        .upsert(crate::pkg::adapter::game::CompiledGameProtocol::compile(protocol).unwrap())
+        .unwrap();
+
+    assert_eq!(
+        resolve_action_tool_calls(game_id, "game_action_move.up"),
+        vec![("game_move".to_string(), json!({"direction": "up"}))],
+        "按键步骤应被过滤，只留工具调用"
+    );
+    assert!(
+        resolve_action_tool_calls(game_id, "game_action_wait").is_empty(),
+        "未声明动作不猜工具"
+    );
+    assert!(
+        resolve_action_tool_calls("unknown-game", "game_action_move.up").is_empty(),
+        "未注册游戏不猜工具"
+    );
+}

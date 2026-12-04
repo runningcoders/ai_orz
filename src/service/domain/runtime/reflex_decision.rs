@@ -33,7 +33,7 @@ use crate::service::domain::runtime::reflex_context_pack::collect_keywords;
 use crate::service::domain::runtime::think_trace::{
     ThinkTraceCerebellum, ThinkTraceRound, TraceSink,
 };
-use crate::service::domain::runtime::{RuntimeAwakening, RuntimeDomainImpl};
+use crate::service::domain::runtime::{RuntimeAwakening, RuntimeDomainImpl, RuntimeToolExecution};
 
 /// 同一 scene 固定一个 qid：决策请求只有一题，不做多题拼批。
 const QUESTION_ID: &str = "action";
@@ -90,7 +90,74 @@ impl ReflexDecisionImpl {
 
 #[async_trait]
 impl ReflexDecisionHook for ReflexDecisionImpl {
+    /// 决策产出后按协议把 `action_key` 翻译成工具调用并执行。
+    ///
+    /// ⚠️ 执行失败只告警、不改决策：快通道照常推帧，工具副作用由 TraceSink 独立留痕；
+    /// 若在这里吞掉决策，前端会拿不到判定帧，掩盖「规则集判对了但工具没发出去」。
+    /// 工具调用统一走 Lightweight profile：高频下不发 AOP，避免几秒写满日志。
     async fn decide(
+        &self,
+        ctx: &RequestContext,
+        agent_id: &str,
+        artifact: &ReflexArtifact,
+        signal: &SensorSignal,
+        trace: &ReflexTraceContext,
+    ) -> Option<ReflexDecision> {
+        let decision = self
+            .decide_inner(ctx, agent_id, artifact, signal, trace)
+            .await?;
+        self.execute_action(ctx, artifact, &decision).await;
+        Some(decision)
+    }
+
+    async fn on_session_stopped(
+        &self,
+        ctx: &RequestContext,
+        agent_id: &str,
+        trace: &ReflexTraceContext,
+        close: ReflexSessionClose,
+    ) {
+        self.on_session_stopped_inner(ctx, agent_id, trace, close)
+            .await;
+    }
+}
+
+impl ReflexDecisionImpl {
+    /// 把一次决策的 `action_key` 按游戏协议翻译成工具调用并执行。
+    ///
+    /// 协议注册表只放无状态编译产物（`pkg::adapter::game::registry`），加载侧在
+    /// 产物就绪时已 upsert；这里纯查表，零 I/O。非 `tool:` 前缀的步骤是按键/手柄
+    /// 等直连语义，普通游戏链路（HTTP/CLI 工具）暂不处理，留给后续流式后端。
+    async fn execute_action(
+        &self,
+        ctx: &RequestContext,
+        artifact: &ReflexArtifact,
+        decision: &ReflexDecision,
+    ) {
+        for (tool_id, args) in resolve_action_tool_calls(&artifact.game_id, &decision.action_key) {
+            let tool_ctx = ctx
+                .to_builder()
+                .call_profile(crate::pkg::request_context::CallProfile::Lightweight)
+                .build();
+            if let Err(e) = self
+                .domain
+                .call_tool_by_id(tool_ctx, tool_id.to_string(), args)
+                .await
+            {
+                crate::sys_warn!(
+                    ctx,
+                    "reflex_action_tool_failed",
+                    game_id = %artifact.game_id,
+                    tool_id = %tool_id,
+                    action_key = %decision.action_key,
+                    err = %e,
+                    "反射动作的工具调用失败，决策保留、副作用未发出"
+                );
+            }
+        }
+    }
+
+    async fn decide_inner(
         &self,
         ctx: &RequestContext,
         agent_id: &str,
@@ -517,7 +584,7 @@ impl ReflexDecisionHook for ReflexDecisionImpl {
         }
     }
 
-    async fn on_session_stopped(
+    async fn on_session_stopped_inner(
         &self,
         ctx: &RequestContext,
         agent_id: &str,
@@ -654,6 +721,25 @@ impl ReflexDecisionImpl {
             })),
         );
     }
+}
+
+/// 按游戏协议把 `action_key` 解析为工具调用序列（纯查表，零 I/O）。
+///
+/// `tool:` 步骤才产出调用；按键/手柄等 opaque target 留给后续直连后端。
+/// 未注册游戏 / 未声明动作返回空，不猜工具——IDL 是白名单。
+fn resolve_action_tool_calls(game_id: &str, action_key: &str) -> Vec<(String, serde_json::Value)> {
+    crate::pkg::adapter::game::translate(game_id, action_key)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|step| {
+            step.tool_id().map(|id| {
+                (
+                    id.to_string(),
+                    step.args.clone().unwrap_or(serde_json::Value::Null),
+                )
+            })
+        })
+        .collect()
 }
 
 /// 把开放结构的刺激摊平成规则集事实：`source` / `kind` 是两个固定键，

@@ -243,3 +243,60 @@ async fn test_execute_without_intent_leaves_metadata_untouched() {
     let (_output, entry) = dao.execute(base_ctx(), &tool, args).await.unwrap();
     assert!(entry.metadata.get("intent").is_none());
 }
+
+/// 轻量链路（Reflex 每 tick 调工具）：结果/entry 正常返回，但不落 ToolCallLogger。
+#[cfg(unix)]
+#[tokio::test]
+async fn test_lightweight_profile_returns_entry_without_persisting() {
+    use crate::pkg::request_context::CallProfile;
+
+    setup();
+    let dao = new();
+    let tool = make_shell_tool();
+    let args = serde_json::json!({"command": "echo lightweight"});
+    let ctx = base_ctx()
+        .to_builder()
+        .call_profile(CallProfile::Lightweight)
+        .build();
+
+    let (output, entry) = dao.execute(ctx, &tool, args).await.unwrap();
+    assert_eq!(entry.status, ToolCallStatus::Completed);
+    assert!(!entry.call_id.is_empty(), "entry 仍构造，call_id 不可省");
+    assert!(
+        output
+            .get("output")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s.contains("lightweight")),
+        "轻量档不影响执行结果"
+    );
+    // ⚠️ 不在此断言 AOP 是否发布：单测环境未注册落盘消费者，Standard 档同样不落盘，
+    // 「不落盘」无法区分档位。档位分支的正确性由 to_builder 透传测试 +
+    // 失败 trace_ref 测试覆盖（见 request_context_test / 下方 lightweight_failure 测试）。
+}
+
+/// 轻量档失败时不挂 trace_ref：没落盘却给悬空引用比多打点更糟。
+#[cfg(unix)]
+#[tokio::test]
+async fn test_lightweight_failure_has_no_trace_ref() {
+    use crate::pkg::request_context::CallProfile;
+
+    setup();
+    let dao = new();
+    // 用一个必定 Err 的 CoreTool：未知 tool protocol 由 registry 工厂不可用时 assemble 失败，
+    // 这里改用 shell_exec 的非法参数（缺 command）触发参数校验 Err。
+    let tool = make_shell_tool();
+    let args = serde_json::json!({});
+    let ctx = base_ctx()
+        .to_builder()
+        .call_profile(CallProfile::Lightweight)
+        .build();
+
+    let err = dao.execute(ctx, &tool, args).await.unwrap_err();
+    let typed = err
+        .downcast_ref::<common::error::Error>()
+        .expect("execute 失败必须是 typed Error");
+    assert!(
+        typed.field().is_none_or(|f| f.trace_ref.is_none()),
+        "轻量档失败不得携带 trace_ref"
+    );
+}

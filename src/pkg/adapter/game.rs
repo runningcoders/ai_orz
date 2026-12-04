@@ -38,25 +38,57 @@ const GAME_ACTION_PREFIX: &str = "game_action_";
 
 // ==================== IDL 数据形态 ====================
 
-/// 单个输入步骤：执行一次按键/按钮动作。
+/// 游戏输入目标前缀：真实交付走平台工具体系（HTTP / CLI / MCP 都是工具）。
 ///
-/// `target` 是协议层的**不透明字符串**（如 `ArrowUp` / `btn_south` / `api:jump`），
+/// `target = "tool:<tool_id>"` 表示该步骤是一次工具调用，执行器按 id 取工具，
+/// 入参取 [`GameInput::args`]。不带该前缀的 target 仍是按键/手柄等 opaque 语义，
+/// 留给未来直连执行器（如流式 WS 后端），本层不解释。
+const TOOL_TARGET_PREFIX: &str = "tool:";
+
+/// 单个输入步骤：执行一次按键/按钮动作，或调用一个平台工具。
+///
+/// `target` 是协议层的**不透明字符串**（如 `ArrowUp` / `btn_south` / `tool:game_move`），
 /// 本模块不解释它——由持有会话的执行器按游戏约定解释。这样才能覆盖键盘、
-/// 手柄、无障碍 API 等不同输入后端，而协议层保持纯数据。
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// 手柄、平台工具等不同输入后端，而协议层保持纯数据。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GameInput {
     /// 输入目标（协议约定，本层不解释）
     pub target: String,
     /// 按住时长（毫秒）；0 = 点按
     #[serde(default)]
     pub hold_ms: u64,
+    /// 工具调用入参（仅 `tool:` 前缀时有意义；按键步骤留空）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args: Option<serde_json::Value>,
+}
+
+impl GameInput {
+    /// 构造一次工具调用步骤。`id` 是平台工具 ID，`args` 是工具入参。
+    pub fn tool(id: impl Into<String>, args: serde_json::Value) -> Self {
+        Self {
+            target: format!("{TOOL_TARGET_PREFIX}{}", id.into()),
+            hold_ms: 0,
+            args: Some(args),
+        }
+    }
+
+    /// 该步骤是否是工具调用，并取出工具 ID。
+    pub fn tool_id(&self) -> Option<&str> {
+        self.target
+            .strip_prefix(TOOL_TARGET_PREFIX)
+            .filter(|id| !id.trim().is_empty())
+    }
+
+    pub fn is_tool_call(&self) -> bool {
+        self.tool_id().is_some()
+    }
 }
 
 /// 声明式游戏输入协议（IDL 源数据，可直接落为 JSON 文件）。
 ///
 /// `bindings` 的 key 是 [`crate::pkg::policy::rule_set::game::GameAction::action_key`]
 /// 产出的协议键（`game_action_move.up` / `game_action_interact` 等）。
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct GameProtocol {
     /// 游戏标识（注册键）
     pub game_id: String,
@@ -105,6 +137,15 @@ impl CompiledGameProtocol {
                     return Err(err!(
                         InvalidRequest,
                         "游戏协议 {} 的动作 {} 存在空输入目标",
+                        protocol.game_id,
+                        key
+                    ));
+                }
+                // `tool:` 前缀是工具调用：ID 不能空；args 允许缺省（工具无入参）。
+                if step.target.starts_with(TOOL_TARGET_PREFIX) && step.tool_id().is_none() {
+                    return Err(err!(
+                        InvalidRequest,
+                        "游戏协议 {} 的动作 {} 声明了空工具 ID",
                         protocol.game_id,
                         key
                     ));
@@ -330,6 +371,7 @@ mod tests {
                     vec![GameInput {
                         target: "ArrowUp".to_string(),
                         hold_ms: 80,
+                        args: None,
                     }],
                 ),
                 (
@@ -337,6 +379,7 @@ mod tests {
                     vec![GameInput {
                         target: "Space".to_string(),
                         hold_ms: 0,
+                        args: None,
                     }],
                 ),
                 (
@@ -358,12 +401,53 @@ mod tests {
                 &[GameInput {
                     target: "ArrowUp".to_string(),
                     hold_ms: 80,
+                    args: None,
                 }][..]
             )
         );
         // 有意空序列与未声明必须可区分
         assert_eq!(compiled.translate("game_action_wait"), Some(&[][..]));
         assert_eq!(compiled.translate("game_action_move.down"), None);
+    }
+
+    /// 工具后端：target = tool:<id>，args 是工具入参（真实协议在工具层）。
+    #[test]
+    fn tool_call_step_parses_and_round_trips() {
+        let step = GameInput::tool("game_move", serde_json::json!({"direction": "up"}));
+        assert_eq!(step.target, "tool:game_move");
+        assert_eq!(step.tool_id(), Some("game_move"));
+        assert!(step.is_tool_call());
+        assert_eq!(step.args, Some(serde_json::json!({"direction": "up"})));
+
+        // 普通按键步骤不算工具调用
+        let key = GameInput {
+            target: "ArrowUp".to_string(),
+            hold_ms: 0,
+            args: None,
+        };
+        assert!(!key.is_tool_call());
+        assert_eq!(key.tool_id(), None);
+
+        // serde 往返：无 args 的旧 IDL 仍可反序列化
+        let legacy: GameInput = serde_json::from_str(r#"{"target":"Space","hold_ms":0}"#).unwrap();
+        assert_eq!(legacy.args, None);
+        let json = serde_json::to_string(&step).unwrap();
+        assert_eq!(serde_json::from_str::<GameInput>(&json).unwrap(), step);
+    }
+
+    /// 空工具 ID 必须在编译期 fail fast，不让运行期静默找不到工具。
+    #[test]
+    fn rejects_empty_tool_id() {
+        let mut p = protocol();
+        p.bindings.insert(
+            "game_action_charge".to_string(),
+            vec![GameInput {
+                target: "tool:".to_string(),
+                hold_ms: 0,
+                args: None,
+            }],
+        );
+        assert!(CompiledGameProtocol::compile(p).is_err());
     }
 
     #[test]
@@ -374,6 +458,7 @@ mod tests {
             vec![GameInput {
                 target: "Space".to_string(),
                 hold_ms: 0,
+                args: None,
             }],
         );
         assert!(CompiledGameProtocol::compile(p).is_err());
@@ -388,6 +473,7 @@ mod tests {
             vec![GameInput {
                 target: "KeyC".to_string(),
                 hold_ms: 300,
+                args: None,
             }],
         );
         let compiled = CompiledGameProtocol::compile(p).unwrap();
@@ -402,6 +488,7 @@ mod tests {
             vec![GameInput {
                 target: " ".to_string(),
                 hold_ms: 0,
+                args: None,
             }],
         );
         assert!(CompiledGameProtocol::compile(p).is_err());
@@ -455,6 +542,7 @@ mod tests {
             vec![GameInput {
                 target: "KeyC".to_string(),
                 hold_ms: 0,
+                args: None,
             }],
         );
         let compiled = CompiledGameProtocol::compile(p).unwrap();
