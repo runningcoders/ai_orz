@@ -1283,4 +1283,4 @@ frontend 几何：`properCrossings=0 / resolvedCrossovers=1 / maxBends=3 / route
 
 **门禁**：两张 `finalize`（validate + deliver + check + browser-check）**四道全 pass、`diagnostics=0`**，`--out-dir` 各用独立 `review-reflex` / `review-frontend` 目录（未复用已绑定 browser 证据的旧目录）。产物：reflex 863,860 B / `038a65e1`、frontend 868,382 B / `203e2464`。
 
-**全量基线（19 张现测，本轮后）**：`resolvedCrossovers` **19/19 全为 0**；`bends≤2` 者 16 张，`bends=3` 者 3 张（frontend / reflex / data-model，均 `over=1`）。
+**全量基线（19 张现测，本轮后）**：`resolvedCrossovers` **19/19 全为 0**；`bends≤2` 者 **15** 张，`bends=3` 者 **4** 张（frontend / reflex / data-model / schedule，均 `over=1`；`schedule` 的 `stretch=1.34` 亦为既有基线）。
