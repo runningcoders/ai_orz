@@ -1260,3 +1260,27 @@ frontend 几何：`properCrossings=0 / resolvedCrossovers=1 / maxBends=3 / route
 **声明值当场实测**：`docs/diagrams/*.json` 收据 **0**（编译后已删，未入仓）；19 张图 evidence 路径 **299 条**、`MISSING_TOTAL = 0`；5 张重渲染图 `revision` 同指 `2b0b0522`（远端已存在的代码笔）。
 
 **未做人眼视觉复核**：只跑自动化四道门禁 + 回读 composition 信号。reflex 图因新增 2 组件 2 连线，交叉从 5 升到 11、弯道从 7 升到 9（advisory，`inspect-route-readability`），主线仍走 `signal → route → session → decision → protocol → toolexec`，但未在浏览器目视确认；其余 4 张改动只落在副标与卡片 items。
+
+### 2026-12-04 视觉重排（2 张重排，语义零变更，revision 仍 `2b0b0522`）
+
+**起因**：上一轮 5 张重渲染只过了自动化四道门禁，`resolvedCrossovers` 是 advisory（reflex 11 / frontend 1），人眼观感「线打结」。本轮按《架构图视觉可读性重排 SOP》做几何重排，**只改坐标与一处节点高度，其余一字未动**。
+
+**根因定位（不是渲染色带问题，是摆位问题）**：从 `archify check` 的 `composition.routeReview.crossings` 逐条读明细，交叉全部可归到两类——
+
+- **reflex（11 处）**：主因是 `c3 route→brain` 这条跨 2 列的边横穿整个第一行（一处边身兼 5 处交叉：c4 / c9 / c10 / c12 / c1…），以及 `session` 与 `decision` 上下错位造成的斜穿。属「长边横穿 + 行错位」，不是标签或端口问题。
+- **frontend（1 处）**：`pages` 一个节点扇出 6 条出边到右侧 4 个目标（comp / chat / hr / onto / docs / workbench / cachepage），出边在节点右边界 64px 高度内挤不下，`pages-hr` 与 `pages-docs` 两条同源边在边界外侧互穿。属**同源扇出超界**，不是排列顺序问题（24 种右侧排列枚举全部 `X=1`，全无效）。
+
+**处置与实测（真门禁当适应度，`render`+`check` 单轮约 1.0s，共 700+ 轮）**
+
+| 图 | 手段 | 改前 | 改后 |
+|---|---|---|---|
+| **reflex** | 6×3 网格槽位重排 14 个节点（分层种子 + 单点/双点/随机扰动三轮搜索，每步都过真门禁） | `X=11` / `bends=4` / `over=9` / `stretch=1.197` | **`X=0` / `bends=3` / `over=1` / `stretch=1.164`** |
+| **frontend** | 只把 `pages` 高度 64→96（**零位置改动**；24 种右侧排列枚举证明排列无效后改高度才归零） | `X=1` / `bends=3` / `over=2` / `stretch=1.179` | **`X=0` / `bends=3` / `over=1` / `stretch=1.128`** |
+
+**为什么 reflex 停在 `bends=3 / over=1` 而不是 2**（穷举证明，非放弃）：`c12 lifecycle→aop` 是唯一超限弯道。已穷举 aop 全部 6×3=18 个落点（其余 7 个可行位全部更差：`X` 回到 1~9）、`aop × lifecycle` 双点全组合、双节点联合移动全组合、`c12` 的 16 种 `fromSide/toSide` 组合（`top→bottom` 能到 `bends=2/over=0` 但 `X` 回到 2）——**`X=0` 与 `bends=2` 在该连通拓扑下不可兼得**，按 SOP 取主目标（交叉归零）并如实披露。另 `schedule`（`stretch=1.34`）与 `data-model`（`bends=3`）为既有基线，不在本轮范围。
+
+**语义零变更六件自证（逐字段比对 r45→r46 源 JSON）**：① 去 `pos`/`size` 后两份 JSON **完全相等**；② 组件/连线/卡片计数 reflex 16/15/8、frontend 17/17/8 不变；③ 16+17 个组件的 `label`/`sublabel`/`sources`/`type` 全同，尺寸只 `frontend.pages` 一处变化；④ 连线集合（id/from/to/label）**逐条全同**；⑤ `cards` 全同；⑥ `meta` 八个字段（title/locale/subtitle/output/quality_profile/repository/views/legend）全同。
+
+**门禁**：两张 `finalize`（validate + deliver + check + browser-check）**四道全 pass、`diagnostics=0`**，`--out-dir` 各用独立 `review-reflex` / `review-frontend` 目录（未复用已绑定 browser 证据的旧目录）。产物：reflex 863,860 B / `038a65e1`、frontend 868,382 B / `203e2464`。
+
+**全量基线（19 张现测，本轮后）**：`resolvedCrossovers` **19/19 全为 0**；`bends≤2` 者 16 张，`bends=3` 者 3 张（frontend / reflex / data-model，均 `over=1`）。
