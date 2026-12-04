@@ -103,6 +103,50 @@ pub fn route_label(r: &ThinkTraceRouteDto) -> String {
 /// - `refresh_tick`：SSE 消息/手动刷新计数器，变化时防抖 2s 后刷新
 ///
 /// 三项范围均为空时不查询（保持与 ToolCallsTab 同源的 fail-closed 行为）。
+/// 命中排行：按次数降序、同次数按 key 升序，取前 N 条
+fn rank_reflex_hits(
+    hits: std::collections::BTreeMap<String, usize>,
+    top_n: usize,
+) -> Vec<(String, usize)> {
+    let mut ranked: Vec<(String, usize)> = hits.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    ranked.into_iter().take(top_n).collect()
+}
+
+/// 反射会话的规则命中分布：按命中帧数降序，取 Top N。
+///
+/// 命中数是会话内逐帧聚合的精确值（含未抽中的普通帧），展开区陈列出来，
+/// 供排查「哪个动作在反复触发」。折叠行的 QPS / 规则数来自同一份快照。
+#[component]
+fn ReflexHitSummaryPanel(stats: common::api::ReflexHitStatsDto) -> Element {
+    let top = rank_reflex_hits(stats.hits, 8);
+    if top.is_empty() {
+        return rsx! {};
+    }
+    rsx! {
+        div { class: "rounded-md border border-base-300 bg-base-200/40 p-2 space-y-1",
+            div { class: "flex items-center gap-2 flex-wrap",
+                span { class: "form-label", "规则命中分布" }
+                span { class: "text-[11px] text-base-content/60 font-mono",
+                    "{stats.decisions} 帧 · {stats.elapsed_ms}ms"
+                }
+            }
+            div { class: "space-y-0.5",
+                for (key, count) in top.iter() {
+                    div { class: "flex items-center gap-2 text-[11px]",
+                        span {
+                            class: "font-mono text-base-content/80 truncate",
+                            title: "{key}",
+                            "{key}"
+                        }
+                        span { class: "ml-auto badge badge-xs badge-ghost", "×{count}" }
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[component]
 pub fn ThinkTracesTab(
     project_id: Option<String>,
@@ -317,6 +361,7 @@ pub fn ThinkTracesTab(
                         let routes = e.routes.clone();
                         let rounds = e.rounds.clone();
                         let rounds_for_stats = rounds.clone();
+                        let hit_stats = e.reflex_hit_stats.clone();
                         // 小脑留痕：形态丙（run 卡片内折叠条 + 展开三维平表）
                         // 空数组 = 本 run 无留痕，两个组件都会自行渲染成空
                         let cerebellum = e.cerebellum.clone();
@@ -381,6 +426,7 @@ pub fn ThinkTracesTab(
                                         steps: steps,
                                         advisor_calls: advisor_calls,
                                         reflex_total_decisions: e.reflex_total_decisions,
+                                        reflex_hit_stats: hit_stats.clone(),
                                     }
                                     // 小脑折叠条：n 次 / 降级 k / 生效 m / 均时延·p95
                                     // 放在统计行之后、元信息之前 —— 它属于「本次 run
@@ -411,6 +457,11 @@ pub fn ThinkTracesTab(
                                         ThinkPathGraphView {
                                             occurrences: occurrences.clone(),
                                             routes: routes.clone(),
+                                        }
+                                        // 规则命中分布：会话内逐帧聚合的精确命中数，
+                                        // 与抽样的轮次时间线互补，放时间线前先看统计全景。
+                                        if let Some(stats) = hit_stats.clone() {
+                                            ReflexHitSummaryPanel { stats }
                                         }
                                         // 轮次时间线放最后：模型每一轮想了什么、调了什么、如何裁决
                                         ThinkRoundsTimeline { rounds: rounds.clone() }
@@ -492,6 +543,23 @@ pub fn ThinkTracesTab(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reflex_hits_are_ranked_by_count_then_key() {
+        let mut hits = std::collections::BTreeMap::new();
+        hits.insert("game_action_wait".to_string(), 3);
+        hits.insert("game_action_move.up".to_string(), 12);
+        hits.insert("game_action_interact".to_string(), 3);
+        let top = rank_reflex_hits(hits, 2);
+        assert_eq!(
+            top,
+            vec![
+                ("game_action_move.up".to_string(), 12),
+                ("game_action_interact".to_string(), 3)
+            ],
+            "按命中降序；同数按 binding key 升序，Top N 截断"
+        );
+    }
 
     #[test]
     fn scene_label_maps_known_scenes() {

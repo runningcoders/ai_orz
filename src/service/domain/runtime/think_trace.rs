@@ -417,6 +417,25 @@ impl Drop for TraceFinishGuard {
 
 /// 一次轮级思考循环的轨迹条目
 ///
+/// reflex 会话的规则命中聚合（收尾时随 `reflex_hit_summary` fact 落盘）
+///
+/// `hits` 的 key 是 `action_key`（`RankedHit` 无独立规则 id，重排规则树会改变
+/// priority，故只认稳定的 binding key），值为命中帧数；`decisions` 是参与统计的
+/// 总帧数，`avg_qps` 由耗时换算。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ReflexHitStats {
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub decisions: usize,
+    #[serde(default)]
+    pub elapsed_ms: u64,
+    #[serde(default)]
+    pub avg_qps: Option<f64>,
+    #[serde(default)]
+    pub hits: std::collections::BTreeMap<String, usize>,
+}
+
 /// 字段名与落盘 JSON 一一对应；`#[serde(default)]` 让历史行/字段扩展时仍可读取。
 /// 唯一的例外是 `partial_round_count` —— 它是查询合并期的内部状态，不落盘。
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -507,6 +526,13 @@ pub struct ThinkTraceEntry {
         skip_serializing_if = "Option::is_none"
     )]
     pub reflex_total_decisions: Option<usize>,
+    /// reflex 规则命中聚合（`kind=fact, fact=reflex_hit_summary` 行写入）
+    ///
+    /// 载荷嵌在 `reflex_hit_stats` 对象下，不与检索事实 `retrieval` 的 `hits`
+    /// 数组撞名。未抽中的普通帧也计入 ⇒ 命中数是精确值，QPS 由
+    /// `decisions / elapsed_ms` 换算。历史数据没有该字段时为 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reflex_hit_stats: Option<ReflexHitStats>,
     /// 查询合并期内部状态：当前片段已累积的逐轮增量 `rounds` 条数（不落盘）
     ///
     /// 一次唤醒内可能因意图修订多次重跑，每个片段各自「N 行增量 + 1 行收尾」。
@@ -973,6 +999,10 @@ fn merge_into(base: &mut ThinkTraceEntry, next: ThinkTraceEntry) {
     // 只做覆盖式合并，不参与轮次/半成品语义。
     if next.reflex_total_decisions.is_some() {
         base.reflex_total_decisions = next.reflex_total_decisions;
+    }
+    // 命中聚合同样是覆盖式合并：一行 fact 给全量快照，不参与轮次语义。
+    if next.reflex_hit_stats.is_some() {
+        base.reflex_hit_stats = next.reflex_hit_stats;
     }
 
     // 半成品标记只由收尾行关闭：写穿的事实行（`kind=fact`）随时可能追加到

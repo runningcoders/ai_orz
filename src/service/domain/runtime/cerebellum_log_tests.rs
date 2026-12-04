@@ -40,11 +40,10 @@ use super::thinking_strength;
 use crate::models::brain::{Brain, CerebellumQuota};
 use crate::models::memory::{LongTermKnowledgeNodePo, Memory, MemoryPo};
 use crate::models::model_provider::ModelProviderPo;
-use crate::models::skill::SkillPo;
 use crate::pkg::RequestContext;
 use crate::pkg::policy::{DecisionAnswers, DecisionRequest};
 use crate::service::dal::brain::{BrainDal, DecisionOutcome};
-use crate::service::domain::runtime::legacy_awaken::{memory_relevance, skill_relevance};
+use crate::service::domain::runtime::legacy_awaken::memory_relevance;
 use async_trait::async_trait;
 use common::api::cerebellum::{CerebellumUsage, DegradedReason};
 use common::enums::{MemoryStatus, ThinkingScene};
@@ -247,17 +246,6 @@ fn node(id: &str, name: &str, desc: &str) -> Memory {
     }))
 }
 
-/// 方法技能候选：`name` / `description` / `category` 全空 ⇒ 判据文本为空 ⇒ 不进选项
-fn skill(id: &str, name: &str, desc: &str, category: &str) -> SkillPo {
-    SkillPo {
-        id: id.to_string(),
-        name: name.to_string(),
-        description: desc.to_string(),
-        category: category.to_string(),
-        ..Default::default()
-    }
-}
-
 // ==================== 证据①：捕获器自证非空 ====================
 
 /// 捕获器先在**既有生产日志**上自证有效，再谈新增点位
@@ -387,106 +375,6 @@ fn memory_rerank_early_exit_logs_zero_dropped_when_all_candidates_usable() {
     assert_eq!(calls, 0);
 
     let hits = writer.lines_with("memory rerank asked nothing, keep original order");
-    assert_eq!(
-        hits.len(),
-        1,
-        "早退日志应恰被打出一次，实际捕获：\n{}",
-        head(&writer.text())
-    );
-    let line = &hits[0];
-    assert!(line.contains("candidates=1"), "candidates 原始值：{line}");
-    assert!(line.contains("usable=1"), "usable 原始值：{line}");
-    assert!(line.contains("dropped=0"), "dropped 原始值：{line}");
-}
-
-// ==================== 证据②（同形）：skill_relevance 早退日志的原始值 ====================
-
-/// 正样本：`candidates=2` / `usable=1` / `dropped=1`
-#[test]
-fn skill_rerank_early_exit_logs_dropped_raw_values() {
-    let writer = CaptureWriter::default();
-    let subscriber = capture_subscriber(writer.clone());
-
-    let (kept, latency, reason, calls) = tracing::subscriber::with_default(subscriber, || {
-        block_on(async {
-            crate::pkg::storage::test_support::init_for_test().await;
-            let ctx = test_ctx();
-            let brain = brain_with_quota(0);
-            let mock = Arc::new(MockBrainDal::new());
-            let dal: Arc<dyn BrainDal> = mock.clone();
-            // 2 条候选：1 条的 name/description/category 全空 ⇒ 判据文本为空
-            let skills = vec![
-                skill("s1", "反过度工程", "评估该不该写这么多", "coding_standards"),
-                skill("s2", "", "", ""),
-            ];
-            let (kept, latency, reason) =
-                skill_relevance::rank(&ctx, dal, &brain, "要不要加这一层抽象", &skills, 2).await;
-            (kept, latency, reason, mock.calls())
-        })
-    });
-
-    assert!(kept.is_none(), "早退必须保持老路径（None）");
-    assert_eq!(latency, None, "零调用 ⇒ 轨迹耗时 None");
-    assert_eq!(
-        reason.as_deref(),
-        Some("empty_requests"),
-        "判据被剔到只剩 1 条属「问都没问出去」，不能折叠成无可用答案"
-    );
-    assert_eq!(calls, 0);
-
-    let hits = writer.lines_with("skill rerank asked nothing, keep original order");
-    assert_eq!(
-        hits.len(),
-        1,
-        "早退日志应恰被打出一次，实际捕获：\n{}",
-        head(&writer.text())
-    );
-    let line = &hits[0];
-    assert!(
-        line.contains("decision=\"empty_requests\""),
-        "decision 字段：{line}"
-    );
-    assert!(line.contains("candidates=2"), "candidates 原始值：{line}");
-    assert!(line.contains("usable=1"), "usable 原始值：{line}");
-    assert!(line.contains("dropped=1"), "dropped 原始值：{line}");
-    assert!(line.contains("keep=2"), "keep 入参：{line}");
-}
-
-/// 反样本：`candidates=1` / `usable=1` / `dropped=0`
-#[test]
-fn skill_rerank_early_exit_logs_zero_dropped_when_all_candidates_usable() {
-    let writer = CaptureWriter::default();
-    let subscriber = capture_subscriber(writer.clone());
-
-    let (kept, latency, reason, calls) = tracing::subscriber::with_default(subscriber, || {
-        block_on(async {
-            crate::pkg::storage::test_support::init_for_test().await;
-            let ctx = test_ctx();
-            let brain = brain_with_quota(0);
-            let mock = Arc::new(MockBrainDal::new());
-            let dal: Arc<dyn BrainDal> = mock.clone();
-            let skills = vec![skill(
-                "s1",
-                "反过度工程",
-                "评估该不该写这么多",
-                "coding_standards",
-            )];
-            let (kept, latency, reason) =
-                skill_relevance::rank(&ctx, dal, &brain, "要不要加这一层抽象", &skills, 2).await;
-            (kept, latency, reason, mock.calls())
-        })
-    });
-
-    assert!(kept.is_none());
-    assert_eq!(latency, None);
-    assert_eq!(
-        reason.as_deref(),
-        Some("empty_requests"),
-        "单候选的直接放行由调用方处理，rank 仍须如实回报没发请求"
-    );
-    assert_eq!(calls, 0);
-
-    let hits = writer.lines_with("skill rerank asked nothing, keep original order");
     assert_eq!(
         hits.len(),
         1,

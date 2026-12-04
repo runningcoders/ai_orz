@@ -80,10 +80,12 @@ fn ReflexRoundDetail(value: serde_json::Value) -> Element {
         .pointer("/cerebellum/needs_reflection")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let sampled = value
+    let frame_kind = value
         .get("kind")
         .and_then(|v| v.as_str())
-        .is_some_and(|kind| kind == "sample");
+        .unwrap_or_default();
+    let sampled = frame_kind == "sample";
+    let changed = frame_kind == "change";
     let detail = serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string());
     rsx! {
         div { class: "rounded border border-base-300/70 bg-base-100 p-1.5 space-y-1",
@@ -91,6 +93,9 @@ fn ReflexRoundDetail(value: serde_json::Value) -> Element {
                 span { class: "badge badge-xs badge-info badge-soft", "{reflex_source_label(&source)}" }
                 if sampled {
                     span { class: "badge badge-xs badge-ghost", "抽样摘要" }
+                }
+                if changed {
+                    span { class: "badge badge-xs badge-success badge-soft", "明显变化" }
                 }
                 if needs_reflection {
                     span { class: "badge badge-xs badge-warning badge-soft", "待反思" }
@@ -483,6 +488,7 @@ pub fn RoundStatsLine(
     steps: usize,
     advisor_calls: usize,
     reflex_total_decisions: Option<usize>,
+    reflex_hit_stats: Option<common::api::ReflexHitStatsDto>,
 ) -> Element {
     let stats = summarize_rounds(&rounds);
     let progress = round_progress_label(&rounds, finished);
@@ -508,6 +514,24 @@ pub fn RoundStatsLine(
                     }
                 } else {
                     span { title: "{progress_title}", "{progress}" }
+                }
+                // 命中快照（会话收尾落盘）：QPS 是会话平均值，命中规则数来自
+                // action_key 去重集合。未抽中帧也计入，所以数字是精确值。
+                if let Some(hit) = reflex_hit_stats {
+                    if let Some(qps) = hit.avg_qps {
+                        span {
+                            class: "text-[11px] text-base-content/60 font-mono",
+                            title: "会话平均 QPS = 决策帧数 / 会话耗时",
+                            "{qps:.1} QPS"
+                        }
+                    }
+                    if !hit.hits.is_empty() {
+                        span {
+                            class: "text-[11px] text-base-content/60",
+                            title: "命中过的规则动作数（action_key 去重）",
+                            "命中 {hit.hits.len()} 类规则"
+                        }
+                    }
                 }
                 if stats.duration_ms > 0 {
                     span { class: "text-[11px] text-base-content/50 font-mono",

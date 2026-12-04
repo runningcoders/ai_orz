@@ -25,7 +25,6 @@ use super::think_loop::memory_index_budget_for;
 use super::types::config_resolve;
 use super::types::{IntentAnalysis, ThinkingOptions};
 
-/// 意图识别阶段的可选追加/回写能力
 pub(crate) struct IntentPhaseInput<'a> {
     /// 增量修订入参：上次完整结论 + 新增输入（首次识别为 `None`）
     pub revision: Option<&'a super::inbox::IntentRevision>,
@@ -186,6 +185,8 @@ impl RuntimeDomainImpl {
         };
 
         // 10. 解析 IntentAnalysis JSON（6 级降级，全部失败则返回 Err，由调用方降级）
+        //     retrieved_context 完全由大脑在本阶段检索后精选产出：系统不再机械追加
+        //     用户认知种子，Phase 2 也不再二次宽召回覆盖它。
         parse_intent_analysis_json(&final_text)
     }
 }
@@ -328,6 +329,7 @@ fn try_lenient_parse(s: &str) -> Option<IntentAnalysis> {
     let key_terms = extract_str_arr("key_terms");
     let resolutions = extract_str_arr("resolutions");
     let retrieved_context = extract_str_arr("retrieved_context");
+    let related_skills = extract_str_arr("related_skills");
     let need_clarification = extract_str_arr("need_clarification");
     let direct_answer = val
         .get("direct_answer")
@@ -352,6 +354,7 @@ fn try_lenient_parse(s: &str) -> Option<IntentAnalysis> {
         key_terms,
         resolutions,
         retrieved_context,
+        related_skills,
         need_clarification,
         direct_answer,
         summary,

@@ -22,7 +22,10 @@ use common::error::{Result, bail_err, err};
     name = "Register Local File as Artifact",
     description = "Register a file that already exists in the calling agent's data directory as a project artifact: source_path is relative to the agent's directory and the file is copied into artifact storage while the original stays in place. Idempotent: if an artifact with the same name and file name already exists in the same project/task, its stored content is replaced instead of creating a duplicate. Returns the artifact detail, whose ID can be referenced in messages as [name](artifact:id). Requires an agent context; missing files or paths escaping the agent directory are rejected.",
     params = "common::api::RegisterArtifactFromPathParams",
-    tags = "project_management"
+    // Reflex 产物发布链路：先 fs_write 落索引、再本工具注册触发编译发布。
+    // 只挂 project_management 时与 fs_read/fs_write 的 `fs` 包在预置 Agent 上没有交集
+    // ⇒ 提示词里的发布步骤是静默空引导。与写侧同挂 fs，装 fs 包即得完整链路。
+    tags = "project_management, fs"
 )]
 #[generate_http_handler]
 pub async fn register_artifact_from_path(

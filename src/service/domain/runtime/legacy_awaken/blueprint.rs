@@ -20,7 +20,8 @@
 //!   各记一次、同池封顶，不再分「回退次数」与「注入次数」两套计数；
 //! - 预算耗尽或无新输入才正常收尾，避免把已作废的直答/澄清发出去。
 //!
-//! 主链 =「意图识别 → 检索 → 装配 → 执行」，`deliberate` 之后按退出的不同分岔。
+//! 主链 =「意图识别（大脑完成信息获取 + 精选知识）→ 装配 → 执行」；
+//! `retrieve` 不在默认主链上，只有 discover 发现新线索时才回它补查。
 //!
 //! 三条循环/退出边对应思考图的三种「再来一次或收手」：
 //! - `overflow` → **压缩回环**：`compact → prepare` 重装配后再思考（既有语义）
@@ -150,7 +151,7 @@ pub fn legacy_awaken_blueprint() -> Result<ThinkPathBlueprint> {
             "retrieve",
             PhaseId::Prepare,
             0,
-            "知识+方法技能检索（机械，Top-K）",
+            "按需补查：仅消费 discover 新线索",
         )
         .node_with("prepare", PhaseId::Prepare, 0, "装配本轮 Prompt")
         .node_with("deliberate", PhaseId::Deliberate, 0, "执行一轮思考")

@@ -41,12 +41,12 @@ const QUESTION_ID: &str = "action";
 const TRACE_SCENE: &str = "reflex";
 /// 小脑决策留痕的 scene（平表按此分列）
 const DECISION_SCENE: &str = "reflex_decision";
-/// 普通规则集直返帧的抽样间隔：每 N 次决策写 1 条极简摘要。
+/// 普通直返帧摘要的抽样写盘间隔：与 SSE 抽样共用会话时钟的 3 秒窗口。
 ///
 /// 高频屏幕帧下「每帧一份 trace」会把 JSONL 撑到每分钟数 MB，而这些帧的
 /// 规则集输入输出通常与相邻帧高度重复。关键帧（升级小脑 / 降级 / 不可用）
 /// 不参与抽样，一律全量落盘——它们才是事后复盘的原料。
-const REFLEX_SUMMARY_EVERY: usize = 20;
+const REFLEX_SUMMARY_EVERY_SECS: u64 = 3;
 /// 同步等待小脑的上限：人玩游戏对突发情况也有反应时间，超时即降级。
 const DECISION_TIMEOUT_MS: u64 = 1500;
 /// 优先级差距阈值：排序后相邻候选的分支序号差 >= 此值视为规则集意见明确，
@@ -206,6 +206,12 @@ impl ReflexDecisionHook for ReflexDecisionImpl {
             .map(|c| (c.action.action_key().to_string(), c.branch_priority))
             .collect();
 
+        // 命中聚合：普通帧每 20 次才写一条 trace，但**每一帧**都在这里记命中，
+        // 只在内存累加；收尾 fact 一次性落盘，所以「某规则命中几次」是精确值。
+        trace
+            .hit_stats
+            .record(ranked.iter().map(|(key, _)| key.clone()));
+
         // 4. 优先级差距够大（或只有一个候选）→ 规则集意见明确，直返最优。
         // 零命中不在此分支，交给小脑从全集里选。
         let gap = priority_gap(&ranked);
@@ -216,25 +222,28 @@ impl ReflexDecisionHook for ReflexDecisionImpl {
                 .first()
                 .map(|(key, _)| key.clone())
                 .unwrap_or_else(|| GameAction::Wait.action_key().to_string());
-            // 普通帧只留「确实判过一次」的轻量证据：轮次本身连续编号，未写出的帧
-            // 由会话收尾的总数事实补齐，不需要每帧一次 IO。
-            if sample_ordinary(trace.round) {
-                self.write_round(
-                    &sink,
-                    trace,
-                    &action_key,
-                    started,
-                    serde_json::json!({
-                        "source": "ruleset",
-                        "kind": "sample",
-                        "action": action_key,
-                        "signal": format!("{}/{}", signal.source, signal.kind),
-                        "candidates": ranked.len(),
-                        "sample_every": REFLEX_SUMMARY_EVERY,
-                    }),
-                );
+            let decision = track_change(
+                trace,
+                signal,
+                ReflexDecision::from_ruleset(action_key, ranked),
+            );
+            // 抽样帧只留轻量证据；变化帧不受 3 秒窗口限制，额外带刺激原文供复盘。
+            if trace.sample_due || decision.change.is_change() {
+                let mut detail = serde_json::json!({
+                    "source": "ruleset",
+                    "kind": if decision.change.is_change() { "change" } else { "sample" },
+                    "change": decision.change.reason(),
+                    "action": &decision.action_key,
+                    "signal": format!("{}/{}", signal.source, signal.kind),
+                    "candidates": decision.candidates.len(),
+                    "sample_interval_secs": REFLEX_SUMMARY_EVERY_SECS,
+                });
+                if decision.change.is_change() {
+                    detail["payload"] = serde_json::to_value(&signal.payload).unwrap_or_default();
+                }
+                self.write_round(&sink, trace, &decision.action_key, started, detail);
             }
-            return Some(ReflexDecision::from_ruleset(action_key, ranked));
+            return Some(decision);
         }
 
         // 关键帧才构造完整详情：facts / 命中分支 / 手册 / 刺激原文一律不截断。
@@ -368,7 +377,7 @@ impl ReflexDecisionHook for ReflexDecisionImpl {
         {
             Ok(Some(agent)) => agent,
             _ => {
-                let decision = fallback_decision(&ranked);
+                let decision = track_change(trace, signal, fallback_decision(&ranked));
                 self.write_degraded_round(
                     &sink,
                     trace,
@@ -388,7 +397,7 @@ impl ReflexDecisionHook for ReflexDecisionImpl {
         let brain_ctx = match self.domain.wake_agent_brain(ctx.clone(), &mut agent).await {
             Ok(brain_ctx) => brain_ctx,
             Err(_) => {
-                let decision = fallback_decision(&ranked);
+                let decision = track_change(trace, signal, fallback_decision(&ranked));
                 self.write_degraded_round(
                     &sink,
                     trace,
@@ -406,7 +415,7 @@ impl ReflexDecisionHook for ReflexDecisionImpl {
             }
         };
         let Some(brain) = agent.brain.as_ref().cloned() else {
-            let decision = fallback_decision(&ranked);
+            let decision = track_change(trace, signal, fallback_decision(&ranked));
             self.write_degraded_round(
                 &sink,
                 trace,
@@ -441,11 +450,15 @@ impl ReflexDecisionHook for ReflexDecisionImpl {
                 confidence,
                 weights,
             }) if all_keys.contains(chosen) => {
-                let decision = ReflexDecision::from_cerebellum(
-                    chosen.clone(),
-                    ranked,
-                    *confidence,
-                    weights.clone(),
+                let decision = track_change(
+                    trace,
+                    signal,
+                    ReflexDecision::from_cerebellum(
+                        chosen.clone(),
+                        ranked,
+                        *confidence,
+                        weights.clone(),
+                    ),
                 );
                 self.write_round(
                     &sink,
@@ -485,7 +498,7 @@ impl ReflexDecisionHook for ReflexDecisionImpl {
                 Some(decision)
             }
             _ => {
-                let decision = fallback_decision(&ranked);
+                let decision = track_change(trace, signal, fallback_decision(&ranked));
                 self.write_degraded_round(
                     &sink,
                     trace,
@@ -519,8 +532,30 @@ impl ReflexDecisionHook for ReflexDecisionImpl {
             serde_json::json!({
                 "session_id": trace.session_id,
                 "total_decisions": trace.round,
-                "summary_every": REFLEX_SUMMARY_EVERY,
+                "summary_interval_secs": REFLEX_SUMMARY_EVERY_SECS,
                 "close": close.reason().unwrap_or("stopped"),
+            }),
+        );
+        // 规则命中聚合：每帧内存累计、收尾一次性落盘（含异常中断）。
+        // 未抽中的普通帧也计入 ⇒ 命中数精确；decisions / elapsed_ms 可直接换算会话平均 QPS。
+        let (hits, decisions, elapsed_ms) = trace.hit_stats.snapshot();
+        // ⚠️ 载荷必须嵌在 `reflex_hit_stats` 下：fact 行是平铺写入的，检索事实
+        // `retrieval` 也用 `hits` 键（数组）。顶层同名会让 ThinkTraceEntry 的
+        // `hits: BTreeMap` 反序列化失败，整条历史轨迹随之丢失。
+        sink.fact(
+            "reflex_hit_summary",
+            serde_json::json!({
+                "reflex_hit_stats": {
+                    "session_id": &trace.session_id,
+                    "decisions": decisions,
+                    "elapsed_ms": elapsed_ms,
+                    "avg_qps": if elapsed_ms > 0 {
+                        Some(decisions as f64 / (elapsed_ms as f64 / 1000.0))
+                    } else {
+                        None
+                    },
+                    "hits": hits,
+                }
             }),
         );
         if let Some(reason) = close.reason() {
@@ -635,6 +670,24 @@ fn signal_facts(signal: &SensorSignal) -> Facts {
     facts
 }
 
+/// 决定性帧也要推进变化基线：把本帧的 `(kind, action_key)` 交会话检测器判一次，
+/// 结果随决策值对象带回，trace detail 与 SSE 分类共用同一份判定。
+///
+/// ⚠️ 每条返回 `Some(decision)` 的路径都必须经过这里，否则基线停在旧帧，
+/// 下一次直返帧会把「隔了几帧的动作切换」误报成变化。判定帧（小脑/降级）也在此
+/// 推进基线，但其变化结果不写 detail、也不推 SSE——它们本就按 Decision 全量落盘，
+/// 复盘时从 `cerebellum.chosen` / 相邻帧的 `decision` 即可定位动作切换。
+fn track_change(
+    trace: &ReflexTraceContext,
+    signal: &SensorSignal,
+    decision: ReflexDecision,
+) -> ReflexDecision {
+    let change = trace
+        .change_detector
+        .observe(&signal.kind, &decision.action_key);
+    decision.with_change(change)
+}
+
 /// 小脑不可用时的安全回退：用第一候选；连候选都没有则 Wait。
 fn fallback_decision(ranked: &[(String, usize)]) -> ReflexDecision {
     ReflexDecision::fallback(ranked)
@@ -687,14 +740,6 @@ fn describe_action(action: &GameAction) -> String {
         GameAction::Interact => "与对象交互 / 确认".to_string(),
         GameAction::Wait => "原地等待".to_string(),
     }
-}
-
-/// 普通规则集直返帧是否落一条极简摘要。
-///
-/// 用会话内决策序号取模即可，不需要额外计数器或共享状态；会话重建会换 session_id，
-/// 抽样从新会话的第 1 次决策重新开始。
-fn sample_ordinary(round: usize) -> bool {
-    round > 0 && round.is_multiple_of(REFLEX_SUMMARY_EVERY)
 }
 
 #[cfg(test)]

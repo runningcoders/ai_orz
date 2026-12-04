@@ -115,16 +115,6 @@ fn decision_fallback_prefers_first_candidate_or_safe_wait() {
 }
 
 #[test]
-fn ordinary_frames_are_sampled_by_session_round() {
-    assert!(!sample_ordinary(1));
-    assert!(!sample_ordinary(REFLEX_SUMMARY_EVERY - 1));
-    assert!(sample_ordinary(REFLEX_SUMMARY_EVERY));
-    assert!(sample_ordinary(REFLEX_SUMMARY_EVERY * 3));
-    // 宿主构造收尾上下文时 round=0 表示「无决策」，不能写出第 0 轮摘要
-    assert!(!sample_ordinary(0));
-}
-
-#[test]
 fn fallback_decision_keeps_first_candidate_or_waits() {
     let ranked = vec![
         ("game_action_move.up".to_string(), 0),
@@ -137,4 +127,38 @@ fn fallback_decision_keeps_first_candidate_or_waits() {
 
     let empty = fallback_decision(&[]);
     assert_eq!(empty.action_key, GameAction::Wait.action_key());
+}
+
+#[test]
+fn track_change_advances_baseline_and_attaches_result() {
+    let detector = Arc::new(crate::pkg::reflex::ReflexChangeDetector::new());
+    let trace = ReflexTraceContext {
+        session_id: "s".to_string(),
+        round: 1,
+        hit_stats: Arc::new(crate::pkg::reflex::ReflexHitStats::new()),
+        sample_due: false,
+        change_detector: detector.clone(),
+    };
+    let signal = SensorSignal::new("screen", "frame", json!({}));
+
+    let first = track_change(&trace, &signal, fallback_decision(&[]));
+    assert!(!first.change.is_change(), "首帧只立基线");
+
+    // kind 未变、动作未变 → 无变化
+    let second = track_change(&trace, &signal, fallback_decision(&[]));
+    assert!(!second.change.is_change());
+
+    // kind 突变 → 变化帧
+    let event = SensorSignal::new("screen", "enemy_near", json!({}));
+    let third = track_change(&trace, &event, fallback_decision(&[]));
+    assert!(third.change.kind_changed);
+    assert!(!third.change.action_changed);
+    assert_eq!(third.change.reason(), "kind");
+
+    // 动作切换 → 变化帧（kind 保持）
+    let ranked = vec![("game_action_move.up".to_string(), 0)];
+    let fourth = track_change(&trace, &event, fallback_decision(&ranked));
+    assert!(fourth.change.action_changed);
+    assert!(!fourth.change.kind_changed);
+    assert_eq!(fourth.change.reason(), "action");
 }

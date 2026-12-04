@@ -34,8 +34,9 @@ use crate::pkg::aop::{EventSink, ProducerLoop};
 use crate::pkg::reflex::bridge::{
     ReflexArtifactStore, ReflexBrainHook, ReflexDecisionHook, ReflexSessionClose,
 };
+use crate::pkg::reflex::change_detector::ReflexChangeDetector;
 use crate::pkg::reflex::context::ReflexContext;
-use crate::pkg::reflex::decision::ReflexTraceContext;
+use crate::pkg::reflex::decision::{ReflexFrameKind, ReflexTraceContext, classify_frame};
 use crate::pkg::reflex::route::{ReflexRoute, route_signal};
 use crate::pkg::reflex::session::{ReflexExecutor, ReflexSession, ReflexTick};
 use crate::pkg::reflex::signal::SensorSignal;
@@ -164,6 +165,9 @@ impl ReflexHost {
             contexts: Arc::clone(&self.contexts),
             guidance: Arc::clone(&self.guidance),
             decision_round: session.decision_count(),
+            hit_stats: session.hit_stats(),
+            sample_clock: session.sample_clock(),
+            change_detector: session.change_detector(),
         });
         if !session.start(executor) {
             return false;
@@ -222,6 +226,9 @@ impl ReflexHost {
             let trace = ReflexTraceContext {
                 session_id: session.session_id().to_string(),
                 round: session.total_decisions(),
+                hit_stats: session.hit_stats(),
+                sample_due: false,
+                change_detector: session.change_detector(),
             };
             let close = exit
                 .map(|exit| ReflexSessionClose::Interrupted {
@@ -273,6 +280,9 @@ impl ReflexHost {
             let trace = ReflexTraceContext {
                 session_id: session.session_id().to_string(),
                 round: session.total_decisions(),
+                hit_stats: session.hit_stats(),
+                sample_due: false,
+                change_detector: session.change_detector(),
             };
             let close = exit
                 .map(|exit| ReflexSessionClose::Interrupted {
@@ -362,7 +372,7 @@ impl ReflexHost {
                 .get(&agent_id)
                 .is_some_and(|session| session.should_report_exit());
             if interrupted {
-                let (session_id, reason, total_decisions) = {
+                let (session_id, reason, total_decisions, hit_stats, change_detector) = {
                     let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
                     sessions
                         .get(&agent_id)
@@ -371,6 +381,8 @@ impl ReflexHost {
                                 session.session_id().to_string(),
                                 session.take_exit_reason(),
                                 session.total_decisions(),
+                                session.hit_stats(),
+                                session.change_detector(),
                             )
                         })
                         .unwrap_or_default()
@@ -379,6 +391,9 @@ impl ReflexHost {
                     let trace = ReflexTraceContext {
                         session_id,
                         round: total_decisions,
+                        hit_stats,
+                        sample_due: false,
+                        change_detector,
                     };
                     let binding = self
                         .contexts
@@ -711,6 +726,12 @@ struct ReflexBridgeExecutor {
     /// 本会话内已发出的实时决策数；每次 decide 前 +1，作为 trace round 编号。
     /// 与 `ReflexSession` 共享，收尾时读总数写会话摘要。
     decision_round: Arc<AtomicUsize>,
+    /// 与会话共享的规则命中聚合句柄：每帧只改内存，收尾落盘。
+    hit_stats: Arc<super::hit_stats::ReflexHitStats>,
+    /// 与会话共享的抽样节流时钟：每次决策 tick 一次，3 秒窗口。
+    sample_clock: Arc<super::sample_clock::ReflexSampleClock>,
+    /// 与会话共享的变化检测基线：domain 判定后随 `ReflexDecision.change` 带回。
+    change_detector: Arc<ReflexChangeDetector>,
 }
 
 impl fmt::Debug for ReflexBridgeExecutor {
@@ -747,6 +768,9 @@ impl ReflexExecutor for ReflexBridgeExecutor {
             let route = route_signal(&signal);
             let mut event = ReflexOutputEvent::observed(&tick.agent_id, &signal);
             event.payload["route"] = serde_json::json!(route.as_str());
+            // 只对规则集决策帧收窄：Brain 指导信号是低频回执，不属于决策帧。
+            // 普通直返且未命中抽样时不下发，避免高频刺激灌满 SSE。
+            let mut emit_frame = true;
 
             match route {
                 ReflexRoute::Brain => {
@@ -814,6 +838,10 @@ impl ReflexExecutor for ReflexBridgeExecutor {
                             let trace = ReflexTraceContext {
                                 session_id: session_id.clone(),
                                 round: self.decision_round.fetch_add(1, Ordering::Relaxed) + 1,
+                                hit_stats: Arc::clone(&self.hit_stats),
+                                // 会话级 3 秒节流：判定一次，trace 落盘与 SSE 共用。
+                                sample_due: self.sample_clock.tick(),
+                                change_detector: Arc::clone(&self.change_detector),
                             };
                             event.payload["trace_run_id"] = serde_json::json!(trace.session_id);
                             event.payload["trace_round"] = serde_json::json!(trace.round);
@@ -828,20 +856,39 @@ impl ReflexExecutor for ReflexBridgeExecutor {
                             };
                             match decision {
                                 Some(decision) => {
-                                    event.output_kind = "action_decided".to_string();
-                                    event.action_key = Some(decision.action_key.clone());
-                                    event.payload["action_key"] =
-                                        serde_json::json!(decision.action_key);
-                                    event.payload["decision"] = serde_json::json!({
-                                        "source": decision.source.as_str(),
-                                        "candidates": decision.candidates,
-                                        "ranked_candidates": decision.ranked_candidates,
-                                        "confidence": decision.confidence,
-                                        "weights": decision.weights,
-                                        "needs_reflection": decision.needs_reflection,
-                                    });
+                                    match classify_frame(trace.sample_due, &decision) {
+                                        Some(kind) => {
+                                            event.output_kind = kind.as_str().to_string();
+                                            event.action_key = Some(decision.action_key.clone());
+                                            event.payload["frame_kind"] =
+                                                serde_json::json!(kind.as_str());
+                                            event.payload["action_key"] =
+                                                serde_json::json!(decision.action_key);
+                                            event.payload["decision"] = serde_json::json!({
+                                                "source": decision.source.as_str(),
+                                                "candidates": decision.candidates,
+                                                "ranked_candidates": decision.ranked_candidates,
+                                                "confidence": decision.confidence,
+                                                "weights": decision.weights,
+                                                "needs_reflection": decision.needs_reflection,
+                                            });
+                                            if kind == ReflexFrameKind::Change {
+                                                event.payload["change"] = serde_json::json!({
+                                                    "reason": decision.change.reason(),
+                                                    "kind_changed": decision.change.kind_changed,
+                                                    "action_changed": decision.change.action_changed,
+                                                });
+                                            }
+                                        }
+                                        None => emit_frame = false,
+                                    }
                                 }
                                 None => {
+                                    // 小脑不可用 / 无候选：判定帧照推，但按 decision 型标记。
+                                    event.output_kind =
+                                        ReflexFrameKind::Decision.as_str().to_string();
+                                    event.payload["frame_kind"] =
+                                        serde_json::json!(ReflexFrameKind::Decision.as_str());
                                     event.payload["action_key"] = serde_json::json!(null);
                                     event.payload["decision"] = serde_json::json!("unavailable");
                                 }
@@ -855,7 +902,9 @@ impl ReflexExecutor for ReflexBridgeExecutor {
                     }
                 }
             }
-            sink.emit(&ctx, event).await?;
+            if emit_frame {
+                sink.emit(&ctx, event).await?;
+            }
         }
         Ok(())
     }

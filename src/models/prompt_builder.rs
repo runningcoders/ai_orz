@@ -334,15 +334,6 @@ pub trait PromptBuilder: Send + Sync {
         String::new()
     }
 
-    /// 渲染【思维方法】区块（retrieve 节点召回的 thinking_method 类技能）
-    ///
-    /// 方法技能教「怎么想」，与知识区块同属阶段相关上下文。
-    /// 空切片 → 不渲染任何区块，返回 ""。
-    /// 默认实现为空（其他 Builder 不渲染此区块）。
-    fn render_method_skills_section(&self) -> String {
-        String::new()
-    }
-
     /// 渲染【上一轮思考摘要】区块（思考图 discover 回环产出）
     ///
     /// 检索回环的衔接线索：告诉模型上一轮已尝试与已知的结论。
@@ -440,15 +431,6 @@ pub trait PromptBuilder: Send + Sync {
     /// 默认实现为空（不影响 sleep / summary 等场景）。
     fn retrieved_knowledge(&mut self, hits: &[String]) {
         let _ = hits;
-    }
-
-    /// 注入【思维方法】命中技能（仅 awaken 场景，thinking_method 类方法技能召回）
-    ///
-    /// retrieve 节点按意图关键词召回的方法技能，build 时渲染成【思维方法】区块。
-    /// 空切片不渲染区块。
-    /// 默认实现为空（不影响 sleep / summary 等场景）。
-    fn method_skills(&mut self, skills: &[SkillPo]) {
-        let _ = skills;
     }
 
     /// 注入【上一轮思考摘要】（仅 awaken 场景，思考图 discover 回环产出）

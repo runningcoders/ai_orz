@@ -250,6 +250,28 @@ fn render_seed_prompt(messages: &[ChatMessage]) -> String {
     out
 }
 
+/// discover 回环补查命中 → 追加成一条 assistant 消息（append-only，不碰 base 前缀）。
+///
+/// 与 Phase 1 的意图 JSON 同位置（seed / base 之后、执行段之前），模型能直接看到
+/// 新线索补查到的知识；`knowledge_hits` 为空时不产出。⚠️ A 续跑追加路径刻意不调
+/// 本函数：那条路径的 messages 已含此前装配，且 pack 不会清空，重复追加会叠行。
+fn supplement_knowledge_message(pack: &super::context::RetrievalPack) -> Option<ChatMessage> {
+    if pack.knowledge_hits.is_empty() {
+        return None;
+    }
+    let mut text = String::from(
+        "【补查知识】上一轮思考发现新线索后补查到的知识（仅供参考，以你当下判断为准）：\n\
+         带 [索引] 前缀的行只有元信息与摘要：完整内容用 query_memory(ids=[...]) 按 id 反查，\
+         关联边用 search_memory(seed_node_ids=[节点id], traversal_depth=1) 沿图展开。\n",
+    );
+    for line in &pack.knowledge_hits {
+        text.push_str("- ");
+        text.push_str(line);
+        text.push('\n');
+    }
+    Some(ChatMessage::assistant(text))
+}
+
 /// 写 Artifacts 到总线（`Intent` 直答分支与各思考节点共用同一份编码逻辑）
 pub(super) fn write_artifacts(bus: &mut ThinkBus, artifacts: &Artifacts) -> Result<()> {
     let value = serde_json::to_value(artifacts)
@@ -545,11 +567,17 @@ impl ThinkNode for PrepareNode {
         }
         // 思考图上游产物：分区缺失 = 空产物（intent 降级为空结构、首轮无 discover
         // 摘要都是合法路径），unwrap_or_default 吞错是有意的——图语义允许降级装配
-        let intent = read_bus::<crate::service::domain::runtime::types::IntentAnalysis>(
-            bus,
-            ContextKey::Intent,
-        )
-        .unwrap_or_default();
+        // Intent 分区整个缺失（连 gate skip 的结论都没有）= 最深的降级：
+        // 只在此时补提示，正常路径的 IntentAnalysis 已有大脑精选集合，不能污染。
+        // 直答路径在 intent 节点就短路，不进 prepare，故不会误伤。
+        let intent = match read_bus::<IntentAnalysis>(bus, ContextKey::Intent) {
+            Ok(ia) => ia,
+            Err(_) => {
+                let mut degraded = IntentAnalysis::default();
+                degraded.mark_unanalyzed();
+                degraded
+            }
+        };
         let pack = read_bus::<super::context::RetrievalPack>(bus, ContextKey::Knowledge)
             .unwrap_or_default();
 
@@ -604,12 +632,8 @@ impl ThinkNode for PrepareNode {
             && slot.summary.is_none()
         {
             let mut exec = input.domain().prompt_builder(input.agent());
-            if !pack.knowledge_hits.is_empty() {
-                exec.retrieved_knowledge(&pack.knowledge_hits);
-            }
-            if !pack.method_skills.is_empty() {
-                exec.method_skills(&pack.method_skills);
-            }
+            // 知识与技能集合只来自 Phase 1 大脑精选的 IntentAnalysis
+            // （整份 JSON 作为 assistant 消息拼在 seed 后）；不再机械注入 retrieve 命中。
             if let Some(summary) = &pack.prior_thinking_summary {
                 exec.prior_thinking_summary(summary);
             }
@@ -630,6 +654,11 @@ impl ThinkNode for PrepareNode {
             // Phase 1 修订若已把图片放进 seed，这里按 base64 去重，不会重复注入
             append_injected_images_to_last_user(&mut messages, &biz.injected_vision_parts);
             messages.push(ChatMessage::assistant(intent_json));
+            // discover 回环补查命中的知识追加为 assistant 消息：不碰 seed 前缀，
+            // 首轮 pack.knowledge_hits 为空 → 不追加（与旧行为逐字节一致）。
+            if let Some(msg) = supplement_knowledge_message(&pack) {
+                messages.push(msg);
+            }
             messages.push(ChatMessage::user(segment));
             let prompt = render_seed_prompt(&messages);
             crate::log_info!(
@@ -683,15 +712,10 @@ impl ThinkNode for PrepareNode {
             crate::pkg::tokens::estimate_tokens,
         ));
         builder.history(&recent);
-        // 重建路径保留「重点前置」的短聚焦装配：意图理解 + 检索命中的
-        // 知识/方法技能 + 上一轮思考摘要；空集合跳过
+        // 重建路径保留「重点前置」的短聚焦装配：意图理解（含大脑精选的
+        // retrieved_context / related_skills）+ 上一轮思考摘要；空集合跳过。
+        // 机械检索命中的 knowledge_hits 不再注入，避免与意图 JSON 里的知识集合重复。
         builder.intent_analysis(&intent);
-        if !pack.knowledge_hits.is_empty() {
-            builder.retrieved_knowledge(&pack.knowledge_hits);
-        }
-        if !pack.method_skills.is_empty() {
-            builder.method_skills(&pack.method_skills);
-        }
         if let Some(summary) = &pack.prior_thinking_summary {
             builder.prior_thinking_summary(summary);
         }
@@ -718,11 +742,17 @@ impl ThinkNode for PrepareNode {
             builder.injected_inputs(&pending);
         }
 
+        let mut initial_messages = builder.build_initial_messages();
+        // 与 B 路径同口径：补查知识追加在 base 之后，不进 builder 的区块
+        // （避免每轮可变内容插进稳定前缀），首轮空命中不追加。
+        if let Some(msg) = supplement_knowledge_message(&pack) {
+            initial_messages.push(msg);
+        }
         write_prompt_pack(
             bus,
             &PromptPack {
                 prompt: builder.build(),
-                initial_messages: builder.build_initial_messages(),
+                initial_messages,
             },
         )?;
         echo_budget(bus)?;
@@ -1530,5 +1560,43 @@ mod image_merge_tests {
             }
             other => panic!("期望升级为多模态用户消息，实际 {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod supplement_knowledge_tests {
+    use super::*;
+
+    #[test]
+    fn empty_hits_produce_no_message() {
+        let pack = super::super::context::RetrievalPack::default();
+        assert!(
+            supplement_knowledge_message(&pack).is_none(),
+            "首轮 retrieve 短路写空 pack ⇒ 不追加消息，与旧行为逐字节一致"
+        );
+    }
+
+    #[test]
+    fn hits_become_one_assistant_message_with_all_lines() {
+        let pack = super::super::context::RetrievalPack {
+            knowledge_hits: vec![
+                "[知识] 项目X 方案A 已定稿（node_id=kn_1）".to_string(),
+                "[索引] 另一条摘要（node_id=kn_2）".to_string(),
+            ],
+            ..Default::default()
+        };
+        let msg = supplement_knowledge_message(&pack).expect("非空命中必须产出消息");
+        let ChatMessage::Assistant {
+            content: Some(text),
+            ..
+        } = msg
+        else {
+            panic!("补查知识必须是 assistant 消息，实际 {msg:?}");
+        };
+        assert!(text.contains("【补查知识】"));
+        assert!(text.contains("query_memory(ids=[...])"));
+        assert!(text.contains("项目X 方案A"));
+        assert!(text.contains("另一条摘要"));
+        assert_eq!(text.matches("- [").count(), 2, "每条命中一行，不丢条目");
     }
 }

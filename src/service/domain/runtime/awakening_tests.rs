@@ -138,7 +138,7 @@ fn build_scene_tool_descriptors_drops_non_whitelisted_tools_on_reflex() {
         vec![
             tool("fs_write", &["fs"]),
             tool("create_skill", &["skill_management", "self_evolution"]),
-            tool("get_skill", &["skill_management"]),
+            tool("get_skill", &["skill_management", "neural"]),
             tool("delete_skill", &["skill_management"]),
             tool("send_message", &["messaging"]),
             tool("search_memory", &["neural"]),
@@ -159,6 +159,7 @@ fn build_scene_tool_descriptors_drops_non_whitelisted_tools_on_reflex() {
         vec![
             "fs_write".to_string(),
             "create_skill".to_string(),
+            "get_skill".to_string(),
             "search_memory".to_string(),
             "get_knowledge_graph".to_string(),
             "list_ontology_classes".to_string(),
@@ -770,6 +771,9 @@ fn intent_analysis_json_roundtrip() {
         key_terms: vec!["项目X".into(), "方案A".into(), "进度".into()],
         resolutions: vec!["\"上次那个方案\" → project=123, task=456".into()],
         retrieved_context: vec!["2026-08-10 方案 A/B 比较结论，推荐方案 A（相似度 0.88）".into()],
+        related_skills: vec![
+            "skill_id=sk_review | 名称：方案评审流程 | 本轮用途：比较方案 A/B 时逐项核对".into(),
+        ],
         need_clarification: vec![],
         direct_answer: String::new(),
         summary: "用户想知道项目 X 方案 A 的当前推进进度".into(),
@@ -783,6 +787,7 @@ fn intent_analysis_json_roundtrip() {
     assert_eq!(ia.key_terms, ia2.key_terms);
     assert_eq!(ia.resolutions, ia2.resolutions);
     assert_eq!(ia.retrieved_context, ia2.retrieved_context);
+    assert_eq!(ia.related_skills, ia2.related_skills);
     assert_eq!(ia.need_clarification, ia2.need_clarification);
     assert_eq!(ia.summary, ia2.summary);
 }
@@ -802,6 +807,7 @@ fn parse_intent_analysis_json_level4_fallback() {
 "key_terms": ["项目X", "方案A", "进度", "上次那个方案"],
 "resolutions": ["\"上次那个方案\" → project=proj_123, task=task_456"],
 "retrieved_context": ["通过 search_memory 查到 2026-08-10 记忆：推荐方案 A"],
+"related_skills": ["skill_id=sk_review | 名称：方案评审流程 | 本轮用途：评审方案 A", 42],
 "need_clarification": [],
 "summary": "用户想知道项目 X 中方案 A 的推进情况"
 }
@@ -816,6 +822,9 @@ fn parse_intent_analysis_json_level4_fallback() {
     assert_eq!(ia.key_terms.len(), 4);
     assert_eq!(ia.key_terms[0], "项目X");
     assert_eq!(ia.resolutions.len(), 1);
+    assert_eq!(ia.related_skills.len(), 2);
+    assert!(ia.related_skills[0].contains("skill_id=sk_review"));
+    assert_eq!(ia.related_skills[1], "42");
     assert!(ia.need_clarification.is_empty());
     assert_eq!(ia.summary, "用户想知道项目 X 中方案 A 的推进情况");
 }

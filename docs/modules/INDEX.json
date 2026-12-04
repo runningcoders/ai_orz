@@ -3,7 +3,7 @@
   "schema": 1,
   "note": "机器可读知识库索引，由 `make wiki-index` 重建，请勿手工编辑。path 相对 docs/modules/；status 只从文档显式信号推导，未标注表示需人工确认。",
   "total": 683,
-  "total_bytes": 14474647,
+  "total_bytes": 14474403,
   "modules": [
     {
       "id": "00-总览与架构",
@@ -847,7 +847,7 @@
           "path": "02-Agent运行时/A-设计/thinking_graph_engine_design.md",
           "name": "thinking_graph_engine_design",
           "title": "思考图引擎改造设计（Awaken 主思考路径节点化）",
-          "bytes": 10207,
+          "bytes": 10531,
           "status": "落地中",
           "scope": [],
           "related": []
@@ -881,7 +881,7 @@
           "path": "02-Agent运行时/A-设计/two_stage_append_only_prompt_design.md",
           "name": "two_stage_append_only_prompt_design",
           "title": "两阶段唤醒 Prompt 追加化与前缀缓存设计",
-          "bytes": 24512,
+          "bytes": 24690,
           "status": "现行",
           "scope": [
             "src/service/domain/runtime/intent_analyze.rs",
@@ -1002,7 +1002,7 @@
           "path": "02-Agent运行时/B-落地方案/思考图引擎改造.md",
           "name": "思考图引擎改造",
           "title": "思考图引擎改造实施计划",
-          "bytes": 34989,
+          "bytes": 35447,
           "status": "进行中",
           "scope": [],
           "related": []
@@ -1170,7 +1170,7 @@
           "path": "02-Agent运行时/C-知识/策略引擎与 Shell 拦截层.md",
           "name": "策略引擎与 Shell 拦截层",
           "title": "策略引擎与 Shell 拦截层",
-          "bytes": 35017
+          "bytes": 33813
         },
         {
           "tier": "C-知识",

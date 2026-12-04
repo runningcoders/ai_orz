@@ -438,6 +438,31 @@ mod tests {
         }
     }
 
+    /// 预置 Agent 必须持有 `fs` 工具包，才能跑通 Reflex 产物发布链路。
+    ///
+    /// `reflex_tail` 的「fs_write 落索引 → register_artifact_from_path 注册发布」
+    /// 两端都靠 `fs` 包授权（注册工具同时带 project_management + fs）。缺 fs 时
+    /// 提示词里的发布步骤会静默变成做不到的指令，且不会有任何报错。
+    #[test]
+    fn test_preset_agents_have_fs_pack_for_reflex_artifacts() {
+        let snapshot = crate::service::domain::system::seed::default::embedded_default_snapshot();
+        for agent in &snapshot.agents {
+            let cfg: serde_json::Value = serde_json::from_str(&agent.runtime_config)
+                .unwrap_or_else(|e| {
+                    panic!("预置 Agent {} 的 runtime_config 非法 JSON: {e}", agent.id)
+                });
+            let tags = cfg
+                .get("installed_tags")
+                .and_then(|v| v.as_array())
+                .unwrap_or_else(|| panic!("预置 Agent {} 缺少 installed_tags", agent.id));
+            assert!(
+                tags.iter().any(|t| t.as_str() == Some("fs")),
+                "预置 Agent {} 缺少 fs 工具包：Reflex 产物发布链路会变成空引导",
+                agent.id
+            );
+        }
+    }
+
     /// 预置 Agent 的 id 必须是 `TEMPLATE_*` 规范 id。
     ///
     /// **本护栏防的回归**：seed 与运行库的匹配键是 **id**（见 `sync_preset_agents`

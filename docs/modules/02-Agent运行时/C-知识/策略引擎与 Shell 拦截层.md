@@ -425,12 +425,11 @@ pub trait DecisionPolicy: Policy {
 | 场景 | 形态 | 业务侧剩余代码 |
 |------|------|----------------|
 | 检索结果精选（`legacy_awaken/memory_relevance.rs`） | `RankPolicy` | `Memory → Candidate` 与 `id → Memory` 两头映射 |
-| 方法技能精选（`legacy_awaken/skill_relevance.rs`） | `RankPolicy` | `SkillPo → Candidate` 与 `id → SkillPo` 两头映射 |
 | 琐碎请求路由（`cerebellum_router.rs`） | `PickOnePolicy` | 选中项 → `Direct` / `Inject` / `Skip` 三分类翻译 |
 
-**技能精选与知识精选是同一个 `RankPolicy`**：同为一次 `Pick` 拿全部选项权重，按 `WEIGHT_THRESHOLD=0.08` 阈值 + `keep` 上限截断，**没有置信门禁**（`confidence` 只作观测）。历史上的差异全在召回层：知识是关键词宽召回 15 / 20 条，技能却是 `list_published_by_tag("thinking_method")` 单 tag 全量拉；生产库该 tag 下只有 1 条已发布根技能 ⇒ `RankPolicy::request` 的「候选 < 2 不发」恒真，技能精选 0 次调用、看板上一片 `fallback / no_usable_answer`（其中大半来自未装配小脑的 run，属留痕误标）。
+> 历史用例：方法技能精选原由 `legacy_awaken/skill_relevance.rs` 承担（与知识精选同为 `RankPolicy`，`WEIGHT_THRESHOLD=0.08` + `keep` 截断）。**该模块已删除**：技能选择已上移到 Phase 1 大脑——意图阶段按本体与任务需要调用 `search_skills` / `search_skill`，精选最多 3 条写进 `IntentAnalysis.related_skills`，Phase 2 按 `skill_id` 自行 `get_skill` 读全文。retrieve 节点不再做技能召回与小脑排序，避免机械填充与意图 JSON 重复。
 
-现状（`retrieve_node.rs` 第 5 步）：技能与知识三路共用同一份意图关键词（`new_terms` 差集），走 `SkillDal::search` 的 FTS5 + 向量混合搜索（向量路由 DAL 用同一份 keyword 现算查询 embedding，调用方不拼 `query_vector`），过滤为 `status=Published` + `has_parent=false`（与老路径口径一致），宽召回 `METHOD_SKILLS_TOP_K × RECALL_WIDTH_FACTOR = 6` 条；`top_k`（向量路）与 `pagination.limit`（FTS 路）必须同宽，否则向量路按缺省 20 条召回、聚合排序后把 FTS 命中挤出分页。向量路任一步失败（provider 读取 / 查询向量生成 / 向量检索）只 warn 降级为纯关键词，不把 `search` 打成 `Err`；`thinking_method` 只作召回序里的稳定优先项、**不作硬过滤**（硬过滤会退回 1 条的老问题）；零命中或搜索报错兜底回 `list_published_by_tag` 保住「至少 1 条」。降级路径按**召回序**取前 2，不再按词面重叠重排（召回序本身已是 BM25 / 综合相关度序）。只有候选 ≥ 2 且本 run 装配了小脑才进排序，其余直接放候选、不写 fallback 留痕。
+现状（`retrieve_node.rs`）：只保留长期知识 / 短期记忆两路补查，且仅在 discover 发现新线索时触发；默认路径短路。技能不再占用 `RankPolicy` 用例。
 
 #### 执行在哪
 

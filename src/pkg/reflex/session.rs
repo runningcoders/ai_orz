@@ -124,6 +124,14 @@ pub struct ReflexSession {
     /// 会话内已裁决次数：与 executor 共享，收尾时交给 domain 写会话总账。
     /// 不进全局表——调用方持有 Arc，生命周期与会话严格一致。
     decision_count: Arc<AtomicUsize>,
+    /// 会话内规则命中聚合：每帧只改内存，收尾一次性落盘（不抽帧漏计数）。
+    hit_stats: Arc<super::hit_stats::ReflexHitStats>,
+    /// 会话内抽样节流时钟：每次决策 tick 一次，结果随 trace 下传，
+    /// trace 落盘与 SSE 输出共用同一次判定。
+    sample_clock: Arc<super::sample_clock::ReflexSampleClock>,
+    /// 会话内「明显变化」检测基线（上一帧 kind / action）：与 executor 共享，
+    /// domain 每帧判一次并随决策带回，trace 落盘与 SSE 共用。
+    change_detector: Arc<super::change_detector::ReflexChangeDetector>,
     channel: ReflexSignalChannel,
 }
 
@@ -142,6 +150,9 @@ impl ReflexSession {
             exit: Arc::new(Mutex::new(None)),
             exit_reported: AtomicBool::new(false),
             decision_count: Arc::new(AtomicUsize::new(0)),
+            hit_stats: Arc::new(super::hit_stats::ReflexHitStats::new()),
+            sample_clock: Arc::new(super::sample_clock::ReflexSampleClock::new()),
+            change_detector: Arc::new(super::change_detector::ReflexChangeDetector::new()),
             channel: ReflexSignalChannel::new(),
         }
     }
@@ -164,6 +175,21 @@ impl ReflexSession {
     /// 本次会话已经裁决过的实时刺激数（收尾事实用）。
     pub(crate) fn total_decisions(&self) -> usize {
         self.decision_count.load(Ordering::Relaxed)
+    }
+
+    /// 与 executor / hook 共享的命中聚合句柄。
+    pub(crate) fn hit_stats(&self) -> Arc<super::hit_stats::ReflexHitStats> {
+        Arc::clone(&self.hit_stats)
+    }
+
+    /// 与 executor 共享的抽样节流时钟句柄。
+    pub(crate) fn sample_clock(&self) -> Arc<super::sample_clock::ReflexSampleClock> {
+        Arc::clone(&self.sample_clock)
+    }
+
+    /// 与 executor 共享的变化检测句柄（上一帧基线只随会话存活）。
+    pub(crate) fn change_detector(&self) -> Arc<super::change_detector::ReflexChangeDetector> {
+        Arc::clone(&self.change_detector)
     }
 
     /// 启动常驻循环。重复启动返回 false（首期不支持 stop 后重启）。

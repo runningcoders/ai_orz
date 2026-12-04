@@ -147,8 +147,6 @@ pub struct DefaultPromptBuilder {
     pub intent_analysis: Option<crate::models::intent_analysis::IntentAnalysis>,
     /// 检索命中知识摘要行（仅 awaken 场景：思考图 retrieve 节点产出，重点前置）
     retrieved_knowledge_lines: Vec<String>,
-    /// 命中的思维方法技能（仅 awaken 场景：retrieve 节点召回的 thinking_method 类技能）
-    method_skills: Vec<SkillPo>,
     /// 上一轮思考摘要（仅 awaken 场景：思考图 discover 回环产出的衔接线索）
     prior_thinking_summary: Option<String>,
     /// 意图增量修订入参（上次结论 + 新增输入，仅修订 Prompt 尾部区块使用）
@@ -690,7 +688,7 @@ impl crate::models::prompt_builder::PromptBuilder for DefaultPromptBuilder {
     /// 姿态：反复强调"仅供参考，以你当下判断为准"，避免 Agent 被前置结论带偏。
     ///
     /// 截断规则（防止 Prompt 过长超 token，CRITICAL）：
-    /// - key_terms / resolutions / retrieved_context / need_clarification：
+    /// - key_terms / resolutions / retrieved_context / related_skills / need_clarification：
     ///   每项最多 150 字符，每个数组最多 10 项，超出 "... 及 N 项已省略"
     /// - summary：最多 800 字符
     ///
@@ -768,8 +766,17 @@ impl crate::models::prompt_builder::PromptBuilder for DefaultPromptBuilder {
         }
 
         if !ia.retrieved_context.is_empty() {
-            s.push_str("📚 **检索补充上下文摘要**：\n");
-            let (content, _) = format_array(&ia.retrieved_context, "-", "检索摘要");
+            s.push_str("📚 **最相关知识集合**（上一阶段按本体检索后精选，直接可用）：\n");
+            let (content, _) = format_array(&ia.retrieved_context, "-", "知识");
+            s.push_str(&content);
+            s.push('\n');
+        }
+
+        if !ia.related_skills.is_empty() {
+            s.push_str(
+                "🛠️ **相关技能集合**（上一阶段精选，Phase 2 可按需 `get_skill` 读全文）：\n",
+            );
+            let (content, _) = format_array(&ia.related_skills, "-", "技能");
             s.push_str(&content);
             s.push('\n');
         }
@@ -808,26 +815,6 @@ impl crate::models::prompt_builder::PromptBuilder for DefaultPromptBuilder {
         for line in &self.retrieved_knowledge_lines {
             s.push_str("- ");
             s.push_str(line);
-            s.push('\n');
-        }
-        s.push('\n');
-        s
-    }
-
-    /// 渲染【思维方法】区块（retrieve 节点召回的 thinking_method 类技能）
-    ///
-    /// 方法技能教「怎么想」，与知识区块同属阶段相关上下文；渲染复用
-    /// `SkillPo::to_prompt_summary`（与技能区块同一口径，含 id 便于按需读全文）。
-    /// 空切片 → 不渲染任何区块，返回 ""。
-    fn render_method_skills_section(&self) -> String {
-        if self.method_skills.is_empty() {
-            return String::new();
-        }
-        let mut s = String::new();
-        s.push_str("【思维方法】\n");
-        s.push_str("以下是本轮召回的思维方式技能，动手前建议先参考：\n");
-        for skill in &self.method_skills {
-            s.push_str(&skill.to_prompt_summary());
             s.push('\n');
         }
         s.push('\n');
@@ -1157,16 +1144,12 @@ impl crate::models::prompt_builder::PromptBuilder for DefaultPromptBuilder {
         if !intent_section.is_empty() {
             s.push_str(&intent_section);
         }
-        // 思考图阶段相关上下文（design §3.2 重点前置）：retrieve 节点命中的知识与
-        // 方法技能、discover 产出的上一轮思考摘要——紧随意图区块同段，置于易变区块
+        // 思考图阶段相关上下文（design §3.2 重点前置）：retrieve 节点补查命中的
+        // 知识、discover 产出的上一轮思考摘要——紧随意图区块同段，置于易变区块
         // （警告/Trace/当前消息）之前，与「稳定性递减」的排布口径一致
         let retrieved_section = self.render_retrieved_knowledge_section();
         if !retrieved_section.is_empty() {
             s.push_str(&retrieved_section);
-        }
-        let method_section = self.render_method_skills_section();
-        if !method_section.is_empty() {
-            s.push_str(&method_section);
         }
         let prior_section = self.render_prior_thinking_summary_section();
         if !prior_section.is_empty() {
@@ -1423,10 +1406,6 @@ impl crate::models::prompt_builder::PromptBuilder for DefaultPromptBuilder {
         self.retrieved_knowledge_lines = hits.to_vec();
     }
 
-    fn method_skills(&mut self, skills: &[SkillPo]) {
-        self.method_skills = skills.to_vec();
-    }
-
     fn prior_thinking_summary(&mut self, summary: &str) {
         self.prior_thinking_summary = Some(summary.to_string());
     }
@@ -1453,8 +1432,9 @@ impl crate::models::prompt_builder::PromptBuilder for DefaultPromptBuilder {
 
     /// Phase 2 执行段：追加在 Phase 1 初始消息（seed）之后
     ///
-    /// 顺序固定：切换语 → 本次新消息（当前消息 + 吸收批次）→ 知识/方法/摘要 →
-    /// 执行要求。历史对话、消息链、资源行、视觉 parts 已在 base 中，不重复。
+    /// 顺序固定：切换语 → 本次新消息（当前消息 + 吸收批次）→ 补查知识/摘要 →
+    /// 执行要求。技能集合已在意图结论里，历史对话、消息链、资源行、视觉 parts
+    /// 已在 base 中，不重复。
     fn build_execution_segment(&self) -> String {
         let mut s = String::new();
         s.push_str("以上为意图识别部分。下面开始真正处理本次新消息。\n\n");
@@ -1466,10 +1446,6 @@ impl crate::models::prompt_builder::PromptBuilder for DefaultPromptBuilder {
         let knowledge = self.render_retrieved_knowledge_section();
         if !knowledge.is_empty() {
             s.push_str(&knowledge);
-        }
-        let method = self.render_method_skills_section();
-        if !method.is_empty() {
-            s.push_str(&method);
         }
         let prior = self.render_prior_thinking_summary_section();
         if !prior.is_empty() {
@@ -1663,7 +1639,7 @@ impl DefaultPromptBuilder {
             "4. 无法判断是否改变意图时，保守地清空 `direct_answer`，让流程回到完整链路；\n",
         );
         out.push_str("5. 始终输出完整的 IntentAnalysis JSON（不是增量补丁），并按锚点格式包裹。\n");
-        out.push_str("注意：`direct_answer` / `need_clarification` / `retrieved_context` 是针对上一条消息的终态判断，新输入一到即失效，必须重新计算。\n");
+        out.push_str("注意：`direct_answer` / `need_clarification` / `retrieved_context` / `related_skills` 是针对上一条消息的终态判断，新输入一到即失效，必须重新计算。\n");
     }
 
     /// 渲染「对话过程中追加的输入」尾部区块
@@ -1930,9 +1906,22 @@ fn reflex_tail(
     out.push_str("复盘看结果即可，不必把整棵树读进思考。\n\n");
 
     out.push_str("## 用本体提升认知（过程中随时可用）\n");
-    out.push_str("你可用 ontology 工具读知识图谱与本体：查游戏的动作本体 / term_key / 概念关系，");
-    out.push_str("核对 `game_manual.md` 的操作是否与本体一致、规则集的 `Act` 是否是合法动作。");
-    out.push_str("**读优先于猜**：写新动作 / 新规则前先查本体，别凭字面编造 term_key。\n");
+    out.push_str("base 里的【本体词表】给出实体类 / 关系词 / 属性 / 同义的规范词，但**不含继承链与边的类约束**；");
+    out.push_str("要知道某类是否属于另一类、某条关系允许哪两类节点，用 ontology 工具现查骨架，别按字面推断。\n");
+    out.push_str("- **校验动作**：查游戏的动作本体 / term_key / 概念关系，核对 `game_manual.md` 的操作是否与本体一致、");
+    out.push_str("规则集的 `Act` 是否是合法动作。**读优先于猜**：写新动作 / 新规则前先查本体，别凭字面编造 term_key。\n");
+    out.push_str("- **按需取知识**：用 `search_memory` / `query_memory` 按本体实体类与关系词组织检索（不是拿整句原文去搜），");
+    out.push_str("命中知识节点后用 `get_knowledge_graph` 或 `search_memory(seed_node_ids=[...], traversal_depth=1)` 沿关系边展开；");
+    out.push_str("查某个用户的认知时，用户 id 在 `node_name` 末尾全角括号 `（{user_id}）` 里，要精确比对（别用裸 contains，");
+    out.push_str(
+        "`123` 会误命中 `user_123`），并看 `user_context` / `user_preference` 等维度 tag。",
+    );
+    out.push_str("只把最相关的 3~5 条**结论 + 来源 node_id / 关系链**用于本次判断，不要把检索流水或原始 JSON 塞进产物。\n");
+    out.push_str("- **按需取技能**：先核对【已装 Reflex 技能索引】有没有现成战术；要找库里更好的打法就用 `search_skills` / `search_skill` ");
+    out.push_str(
+        "按关键词检索，再用 `get_skill` 读全文（含 `skill.md`）。复盘沉淀前先搜一次同题技能，",
+    );
+    out.push_str("避免造重复的；需要新动作时优先复用游戏说明书里已有的操作。\n");
     out.push_str("退出复盘时还可以把抽象知识 / 关系写回图谱。\n\n");
 
     out.push_str("## 当前任务上下文（本条消息所属，直接使用）\n");
@@ -2022,7 +2011,7 @@ fn push_intent_analyze_instructions(result: &mut String) {
     result.push_str(
         "   1. 在思考中严格按下方「理解 SOP 五步走」执行一遍，每一步都要有实质思考，不要跳过\n",
     );
-    result.push_str("   2. 必须执行多步检索：至少调用一次 search_memory（关键词语义检索，traversal_depth>0 时同步展开知识图谱关联网络）+ 一次 query_memory 或 recommend_seed_nodes（「直答前置判断」命中时全额豁免；100% 全新无历史的闲聊可豁免，但必须在思考中明确说明理由）\n");
+    result.push_str("   2. 必须执行多步检索：至少调用一次 search_memory（关键词语义检索，traversal_depth>0 时同步展开知识图谱关联网络）+ 一次 query_memory 或 recommend_seed_nodes；按任务需要用 search_skills / search_skill 查一次技能库（「直答前置判断」命中时全额豁免；100% 全新无历史的闲聊可豁免记忆检索，但必须在思考中明确说明理由）\n");
     result.push_str("   3. 关键词联想要充分展开，联想扩展词与基础关键词一起写入 key_terms\n");
     result.push_str("   4. 最终输出严格的 JSON 对象，字段完整可被解析\n");
     result.push_str("   5. 「直答前置判断」命中时，直接把给用户的答复写进 direct_answer，并跳过下方 Step 1~5\n\n");
@@ -2038,7 +2027,7 @@ fn push_intent_analyze_instructions(result: &mut String) {
     result.push_str("- 不需要调用任何工具（不查库、不读写文件、不发消息、不改状态）\n");
     result.push_str("- 没有指代歧义，无需向用户澄清\n");
     result.push_str("- 你能用 1~3 句话给出确定、完整、无需后续跟进的答复\n\n");
-    result.push_str("命中时：跳过下方 Step 1~5，把答复写进 direct_answer，其余字段按真实判断填写（key_terms / retrieved_context / need_clarification 留空，summary 写一句话理解结论）；不要为了凑字段编造检索结果。\n");
+    result.push_str("命中时：跳过下方 Step 1~5，把答复写进 direct_answer，其余字段按真实判断填写（key_terms / retrieved_context / related_skills / need_clarification 留空，summary 写一句话理解结论）；不要为了凑字段编造检索结果。\n");
     result.push_str(
         "只要有任何一条不满足（包括「把握不准」），direct_answer 必须留空，正常走 Step 1~5。\n\n",
     );
@@ -2077,44 +2066,28 @@ fn push_intent_analyze_instructions(result: &mut String) {
     result.push_str("3.3 把基础关键词 + 联想扩展词都写进 key_terms 数组（5~12 个），\n");
     result.push_str("这些词将直接用于 Step 4 的多角度检索，越丰富检索越全面。\n\n");
 
-    result.push_str("### Step 4：多步语义检索与知识图谱关联分析（强制执行，本阶段核心价值所在）\n");
-    result.push_str("本步直接决定后续执行阶段的信息完备性。宁可多检索一步，不要遗漏关键上下文。\n");
-    result.push_str("你的检索策略应该是有层次的，不是随机调工具：\n\n");
-    result.push_str("4.1 短期记忆检索（search_memory）——第一轮：\n");
-    result.push_str("- 用 Step 3 的核心关键词组合成 query，调用 search_memory\n");
-    result.push_str("- 如果第一批结果不够相关，换一组关键词组合再搜一轮（不要一次不中就放弃）\n");
-    result.push_str("- 示例：用户问上次那个方案进度 → 先搜「方案 进度」，再搜「方案A 项目X」\n\n");
+    result.push_str("### Step 4：自主信息获取与知识 / 技能精选（本阶段完成全部信息获取）\n");
+    result.push_str("本步直接决定后续执行阶段的信息完备性：**下游不会再按 key_terms 机械宽召回，也不会机械召回方法技能**，只会消费你写进 retrieved_context 的知识集合与 related_skills 的技能集合。因此检索要一次做到位，输出要宁缺毋滥。\n\n");
+    result.push_str("4.1 按【本体词表】组织检索，而不是随机试词：\n");
+    result.push_str("- 实体类决定 node_type 口径，关系词决定图谱遍历方向，属性定义决定可比较事实怎么取；同义映射用于归并扩展词\n");
+    result.push_str("- 语义检索命中后沿关系边展开（search_memory(query=核心概念, traversal_depth=1~2) 或 seed_node_ids=[节点id]）；关系链本身就是信息：A 依赖 B、A 衍生自 C、A 取代了 D\n");
+    result.push_str("- 结构化条件用 query_memory（tags / node_type / task_id / 属性过滤）精确定位；冷启动用 recommend_seed_nodes(topic=用户问题主题) 拿种子再展开\n");
+    result.push_str("- 用户认知：user_id 在 node_name 末尾的全角括号里；先 search_memory(keyword=user_id 用户认知, tags=[\"user_context\"], node_type=concept/preference)，再按相关关系展开；user_id 必须精确匹配，别把 user_123 当成 123\n\n");
+    result.push_str("4.2 多轮检索：\n");
+    result.push_str("- 用 Step 3 的关键词组合检索短期记忆与知识图谱；第一批不够相关就换组关键词再搜一轮，不要一次不中就放弃\n");
+    result
+        .push_str("- 必要时用 list_messages 补最近对话中用户的类似需求与你之前给过的承诺或结论\n");
+    result.push_str("- 如果判定无历史可检索（100% 全新话题），必须在思考中说明理由，且 retrieved_context 留空\n\n");
+    result.push_str("4.3 只保留最相关的知识集合（写入 retrieved_context）：\n");
+    result.push_str("- **只保留 3~5 条**你确认后续阶段真正用得上的知识；宁缺毋滥，不要贴检索流水、低相关索引行或整段原始 JSON\n");
+    result.push_str("- 每条 1~2 句：结论 + 来源（[记忆]/[图谱]/[对话] + node_id / message_id / 关键关系链），后续阶段拿到就能直接用\n");
+    result.push_str("- 去重并按价值排序，最相关的放前面；用户认知与当前任务强相关的优先\n");
+    result.push_str("- 写进 retrieved_context 数组；直答分支必须为空数组\n\n");
+    result.push_str("4.4 只保留最相关的技能集合（写入 related_skills）：\n");
+    result.push_str("- 按任务需要用 search_skills（语义/混合检索）或 search_skill（关键词/tag）查技能库；只有后续阶段确实要按其方法执行的技能才留下，不要因为搜到了就塞满\n");
+    result.push_str("- **最多 3 条**，每条 1 句：`skill_id={id} | 名称：{name} | 本轮用途：{为什么要用它 / 用在哪一步}`；Phase 2 会按 skill_id 自行 `get_skill` 读全文\n");
     result.push_str(
-            "4.2 知识图谱探索（search_memory 遍历模式 + query_memory / recommend_seed_nodes）——第二轮：\n",
-        );
-    result.push_str(
-            "- 语义检索命中知识节点后，用 search_memory(query=核心概念, traversal_depth=1~2) 沿关系边展开关联网络：起点节点一定在结果里，每条边两端节点一起返回，不会出现半条边\n",
-        );
-    result.push_str(
-            "- 已知节点 id 时可做纯图谱遍历：search_memory(seed_node_ids=[节点id], traversal_depth=1~2)，追溯前置/因果链（traversal_strategy=depth_first）或看全貌（breadth_first）\n",
-        );
-    result.push_str(
-            "- 无任何已知节点时（冷启动）：先调用 recommend_seed_nodes(agent_id=你自己的 Agent ID, topic=用户问题主题, limit=5) 拿种子节点——topic 是真正的语义检索查询，命中按相关性优先、不足 limit 才按连接度补齐；只有用户明确要查全蜂巢共享知识时才省略 agent_id。拿到种子（含一跳邻居）后，再用上面的遍历模式展开\n",
-        );
-    result.push_str(
-            "- query_memory 按结构化条件精确定位：如 query_memory(tags=[\"user_preference\"]) 找用户偏好节点，也可按 agent_id / memory_type / task_id 筛选\n",
-        );
-    result.push_str(
-        "- 重点关注：用户偏好节点（user_preference tag）、历史决策节点、相关项目/任务节点\n",
-    );
-    result.push_str("- 知识图谱中的关系链路本身就是信息：A 依赖 B、A 衍生自 C、A 取代了 D\n\n");
-    result.push_str("4.3 历史对话补充（list_messages，可选第三轮）：\n");
-    result.push_str("- 如果短期记忆和知识图谱都不够，调用 list_messages 上拉最近对话记录\n");
-    result.push_str("- 特别关注：用户最近提过的类似需求、Agent 之前给过的承诺或结论\n\n");
-    result.push_str("4.4 检索结果整理：\n");
-    result.push_str(
-        "- 把所有检索命中的高相关内容**你自己概括为短摘要**（1~2 句每条，不要贴原始 JSON）\n",
-    );
-    result.push_str("- 每条摘要注明来源类型：[记忆]/[图谱]/[对话]\n");
-    result.push_str("- 按相关度排序，最相关的放前面\n");
-    result.push_str("- 写进 retrieved_context 数组\n\n");
-    result.push_str(
-        "如果跳过了 4.1 或 4.2，必须在思考中明确说明理由（如：100%全新话题，无历史可检索）。\n\n",
+        "- 没有相关技能就写空数组，并在思考中说明「本轮无需加载技能」；直答分支必须为空数组\n\n",
     );
 
     result.push_str("### Step 5：综合研判与总结\n");
@@ -2138,7 +2111,7 @@ fn push_intent_analyze_instructions(result: &mut String) {
     result.push_str("## 最终输出规范（必须严格遵守）\n\n");
     result.push_str("你输出的【最终 Final 内容】必须严格符合以下格式：\n");
     result.push_str("- Final block MUST start with `--- INTENT_ANALYSIS_START ---` followed by pure JSON and end with `--- INTENT_ANALYSIS_END ---`\n");
-    result.push_str("- 中间 JSON 对象必须严格符合以下 schema（8 个字段全包含，不要省略）：\n\n");
+    result.push_str("- 中间 JSON 对象必须严格符合以下 schema（9 个字段全包含，不要省略）：\n\n");
     result.push_str("JSON Schema 字段说明：\n");
     result.push_str("- intent_type：字符串，取值为 Question | TaskRequest | Confirm | FollowUp | ClarificationResponse | Chat | Mixed\n");
     result.push_str("- confidence：数字，0.0 到 1.0，你对自己意图判断的置信度\n");
@@ -2146,7 +2119,8 @@ fn push_intent_analyze_instructions(result: &mut String) {
     result.push_str(
         "- resolutions：字符串数组，指代消歧映射结果，每条格式 \"\\\"XXX\\\" → 具体对象\"\n",
     );
-    result.push_str("- retrieved_context：字符串数组，search_memory / recommend_seed_nodes 等命中结果的你自己概括的短摘要（不要原始 JSON）\n");
+    result.push_str("- retrieved_context：字符串数组，你自主检索后精选的 3~5 条最相关知识（结论 + 来源 id / 关系链）；不是检索日志，也不要原始 JSON\n");
+    result.push_str("- related_skills：字符串数组，最多 3 条相关技能；每条 `skill_id={id} | 名称：{name} | 本轮用途：{为什么要用 / 用在哪一步}`；没有就空数组，直答分支必须为空数组\n");
     result.push_str(
         "- need_clarification：字符串数组，需要向用户澄清的具体问题（空列表 = 理解充分）\n",
     );
@@ -2161,7 +2135,8 @@ fn push_intent_analyze_instructions(result: &mut String) {
     result.push_str(
         "  \"resolutions\": [\"\\\"上次那个方案\\\" → project=proj_123, task=task_456\"],\n",
     );
-    result.push_str("  \"retrieved_context\": [\"2026-08-10 短期记忆：项目X 方案 A/B 比较，推荐方案 A（相似度 0.88）\"],\n");
+    result.push_str("  \"retrieved_context\": [\"[图谱] 项目X 方案 A 已定稿并依赖任务 task_456（node_id=kn_789 → related → task_456）\", \"[记忆] 用户上次明确要求结论先给、细节后补\"],\n");
+    result.push_str("  \"related_skills\": [\"skill_id=sk_review | 名称：代码评审流程 | 本轮用途：评审方案 A 的落地代码时按该流程逐项检查\"],\n");
     result.push_str("  \"need_clarification\": [],\n");
     result.push_str("  \"direct_answer\": \"\",\n");
     result.push_str(

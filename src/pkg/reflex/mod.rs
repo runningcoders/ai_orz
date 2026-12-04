@@ -30,17 +30,24 @@
 //! **绝不复活**；AOP 停机屏障也会阻止重建。监督者只恢复循环，丢过的信号不补。
 
 pub mod bridge;
+pub mod change_detector;
 pub mod context;
 pub mod decision;
+pub mod hit_stats;
 pub mod host;
 pub mod route;
+pub mod sample_clock;
 pub mod session;
 pub mod signal;
 pub mod stream;
 
 pub use bridge::{ReflexArtifactStore, ReflexBrainHook, ReflexDecisionHook};
+pub use change_detector::{ReflexChange, ReflexChangeDetector};
 pub use context::ReflexContext;
-pub use decision::{ReflexDecision, ReflexDecisionSource, ReflexTraceContext};
+pub use decision::{
+    ReflexDecision, ReflexDecisionSource, ReflexFrameKind, ReflexTraceContext, classify_frame,
+};
+pub use hit_stats::ReflexHitStats;
 pub use host::ReflexHost;
 pub use route::{ReflexRoute, route_signal};
 pub use session::{NoopReflexExecutor, ReflexExecutor, ReflexSession, ReflexTick};

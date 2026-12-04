@@ -123,7 +123,12 @@ impl ThinkingScene {
     /// - Reflex 场景：允许 reflex / fs / artifact / project_management / neural /
     ///   ontology（读图谱 + 读本体提升认知）/ self_evolution（复盘写回技能）；
     ///   不放通整个 skill_management 与 messaging 等破坏性面，也不放通纯
-    ///   ontology_management 写治理面（本体 class/property/relation 的增删改）
+    ///   ontology_management 写治理面（本体 class/property/relation 的增删改）。
+    ///
+    /// ⚠️ 白名单只决定「允许进 Prompt / 可执行」，工具能否进入 Agent 工具面仍取决于
+    ///   `neural ∪ (tool.tags ∩ installed_tags)`。Reflex 产物发布链路的
+    ///   `register_artifact_from_path` 因此同时带 `project_management` + `fs`，
+    ///   与 `fs_read` / `fs_write` 的 `fs` 包对齐，预置 Agent 默认均装有 fs 包。
     ///
     /// ⚠️ 本函数同时被用于**技能过滤**（`legacy_settle/context.rs` 的 build_providers）：
     /// 给 Settle 加 tag 会连带把同 tag 的技能加载进沉淀 Prompt。当前库内

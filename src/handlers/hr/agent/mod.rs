@@ -27,6 +27,7 @@ pub mod query_memory;
 pub mod query_memory_traces;
 pub mod query_think_traces;
 pub mod recommend_seed_nodes;
+pub mod reflex_tools;
 pub mod runtime_list;
 pub mod runtime_status;
 pub mod save_long_term_memory;

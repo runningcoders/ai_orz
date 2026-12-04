@@ -25,7 +25,6 @@ use crate::pkg::think_path::{
     ContextKey, ContextProvider, LoadDepth, LoadFailureMode, ProviderSet, Stimulus,
 };
 use crate::service::dal::brain::BrainDal;
-use crate::service::dal::skill::SkillDal;
 use crate::service::domain::runtime::RuntimeDomainImpl;
 use crate::service::domain::runtime::awakening::build_scene_tool_descriptors;
 use crate::service::domain::runtime::inbox::{InboxAnchor, InboxState};
@@ -39,18 +38,18 @@ use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-/// 检索产物（总线 ContextKey::Knowledge 分区的载荷）
+/// 按需补查产物（总线 ContextKey::Knowledge 分区的载荷）
 ///
-/// retrieve 写入完整字段；discover 回环时先写入「新词 + 思考摘要」，
-/// 由下一次 retrieve 覆写为完整产物——两写者按节点顺序串行，无并发。
+/// 默认检索与技能精选已在 Phase 1 由大脑完成，写入
+/// `IntentAnalysis.retrieved_context` / `related_skills`；这里只承载 discover
+/// 明确发现新线索后的补查：discover 先写「新词 + 思考摘要」，下一次 retrieve
+/// 覆写为完整产物。两写者按节点顺序串行，无并发。
 #[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct RetrievalPack {
     /// 本次实际用于检索的词（差集后的新词）
     pub query_terms: Vec<String>,
     /// 知识命中摘要行（每条一行，已截断）
     pub knowledge_hits: Vec<String>,
-    /// 命中的思维方法技能（category=thinking_method）
-    pub method_skills: Vec<SkillPo>,
     /// discover 产出的上一轮思考摘要（首轮为 None）
     pub prior_thinking_summary: Option<String>,
 }
@@ -103,8 +102,6 @@ pub(crate) struct AwakenDeps {
     /// 装配期从 `RuntimeDomainImpl` 克隆（该实例本身已是外部注入的 DAL 容器），
     /// 图内节点不再直接取 `brain::dal()` 全局单例。
     pub brain_dal: Arc<dyn BrainDal>,
-    /// 方法技能召回 DAL：图内检索显式注入，不取 `skill::dal()` 全局单例
-    pub skill_dal: Arc<dyn SkillDal>,
     pub started_at: Instant,
 }
 
@@ -391,12 +388,11 @@ pub(crate) fn build_deps_with_backend(
 /// 图内数据源的可替换句柄
 ///
 /// `None` 时使用生产默认：`brain` 从 `RuntimeDomainImpl` 克隆（该实例本身已是
-/// 外部注入的 DAL 容器），`skill` 取 DAL 单例。集成测试 / 多实例可显式传入替身，
-/// 做到图内节点**不再直接摸全局单例**。
+/// 外部注入的 DAL 容器）。集成测试 / 多实例可显式传入替身，做到图内节点
+/// **不再直接摸全局单例**。
 #[derive(Default)]
 pub(crate) struct AwakenDals {
     pub brain: Option<Arc<dyn BrainDal>>,
-    pub skill: Option<Arc<dyn SkillDal>>,
     pub message: Option<Arc<dyn crate::service::dal::message::MessageDal>>,
 }
 
@@ -416,7 +412,6 @@ pub(crate) fn build_deps_with_dals(
         shadow,
     } = input;
     let brain_dal = dals.brain.unwrap_or_else(|| Arc::clone(&domain.brain_dal));
-    let skill_dal = dals.skill.unwrap_or_else(crate::service::dal::skill::dal);
     // 具体 domain 只留在装配期；进入 deps 后统一收敛为最小能力视图
     let domain: Arc<dyn LifecycleRuntime> = domain;
     let trace_id = trace.id.clone();
@@ -461,7 +456,6 @@ pub(crate) fn build_deps_with_dals(
         shadow,
         intent_shift_dal: None,
         brain_dal,
-        skill_dal,
         started_at: Instant::now(),
     })
 }

@@ -41,6 +41,7 @@ fn entry(run_id: &str, agent_id: &str, created_at: u64) -> ThinkTraceEntry {
         partial: false,
         close_reason: None,
         reflex_total_decisions: None,
+        reflex_hit_stats: None,
         partial_round_count: 0,
     }
 }
@@ -1275,6 +1276,34 @@ fn reflex_total_decisions_survives_merge_from_summary_fact() {
         Some(420),
         "会话总账若被合并丢掉，前端只能把抽样帧数当成决策次数"
     );
+}
+
+#[test]
+fn reflex_hit_stats_survive_merge_and_keep_hit_counts() {
+    use std::collections::BTreeMap;
+
+    let mut base = entry("reflex-hit-run", "agent-reflex", 1_000);
+    let mut hits = BTreeMap::new();
+    hits.insert("notice#0".to_string(), 7);
+    hits.insert("focus#1".to_string(), 3);
+    let summary = ThinkTraceEntry {
+        run_id: "reflex-hit-run".to_string(),
+        agent_id: "agent-reflex".to_string(),
+        fact: Some("reflex_hit_summary".to_string()),
+        reflex_hit_stats: Some(super::ReflexHitStats {
+            session_id: "sid".to_string(),
+            decisions: 10,
+            elapsed_ms: 2_000,
+            avg_qps: Some(5.0),
+            hits: hits.clone(),
+        }),
+        ..Default::default()
+    };
+    merge_into(&mut base, summary);
+    let stats = base.reflex_hit_stats.expect("命中快照合并后不应丢失");
+    assert_eq!(stats.decisions, 10);
+    assert_eq!(stats.hits, hits, "未抽中帧的命中也应计入");
+    assert_eq!(stats.avg_qps, Some(5.0));
 }
 
 #[test]

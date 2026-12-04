@@ -93,6 +93,10 @@ pub struct RuntimeModeRequest {
     pub id: String,
 }
 
+/// Agent 工具面自切运行模式的请求（无参数：目标恒为调用 Agent 自身）
+#[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema, Params)]
+pub struct SelfRuntimeModeRequest {}
+
 /// 运行模式切换响应
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RuntimeModeResponse {
@@ -228,6 +232,12 @@ pub struct ThinkTraceListItem {
     /// 前端显示「判了几次」必须读这里（历史数据为 None）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reflex_total_decisions: Option<usize>,
+    /// reflex 规则命中聚合（会话收尾 fact 落盘；未抽中普通帧也计入）
+    ///
+    /// 历史数据或普通场景为 None。`hits` key 为 `action_key`（协议 binding key），
+    /// value 为命中帧数；`avg_qps = decisions / (elapsed_ms / 1000)`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reflex_hit_stats: Option<ReflexHitStatsDto>,
     /// 关联项目 ID
     pub project_id: Option<String>,
     /// 关联任务 ID
@@ -245,6 +255,23 @@ pub struct ThinkTraceListItem {
     pub occurrences: Vec<ThinkTraceOccurrenceDto>,
     /// 选路记录
     pub routes: Vec<ThinkTraceRouteDto>,
+}
+
+/// reflex 会话规则命中聚合（对应 `ThinkTraceEntry::reflex_hit_stats`）
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ReflexHitStatsDto {
+    /// 反射会话 ID
+    pub session_id: String,
+    /// 参与统计的决策帧数（含未抽中的普通帧）
+    pub decisions: usize,
+    /// 会话耗时（毫秒）
+    pub elapsed_ms: u64,
+    /// 会话平均 QPS（可能为 None：耗时 0 或历史数据）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_qps: Option<f64>,
+    /// action_key -> 命中帧数（同帧去重）
+    #[serde(default)]
+    pub hits: std::collections::BTreeMap<String, usize>,
 }
 
 /// 轨迹条目的展示 / 合并标识：`(agent_id, run_id, scene)`

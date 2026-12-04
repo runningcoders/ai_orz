@@ -6,6 +6,10 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use super::change_detector::{ReflexChange, ReflexChangeDetector};
+use super::hit_stats::ReflexHitStats;
 
 /// 一次反射决策的 trace 定位：会话 ID + 会话内决策轮次。
 ///
@@ -16,6 +20,19 @@ use std::collections::BTreeMap;
 pub struct ReflexTraceContext {
     pub session_id: String,
     pub round: usize,
+    /// 会话内命中聚合句柄：每帧只改内存，收尾由 domain 一次性写 fact。
+    /// 不参与序列化——它只是运行期载体，不是 trace 定位信息。
+    #[serde(skip)]
+    pub hit_stats: Arc<ReflexHitStats>,
+    /// 会话时钟 3 秒节流的结果：本次普通直返帧是否命中抽样窗口。
+    /// 宿主判定一次后写入，trace 落盘与 SSE 输出共用，避免两边口径错位。
+    /// 不参与序列化——它只是运行期判定，不是 trace 定位信息。
+    #[serde(skip)]
+    pub sample_due: bool,
+    /// 会话内「明显变化」检测句柄：domain 在产出 action_key 后判一次并写入本帧
+    /// `change` 字段，SSE 分类直接读它。不参与序列化——运行期载体。
+    #[serde(skip)]
+    pub change_detector: Arc<ReflexChangeDetector>,
 }
 
 /// 决策来源：快判直返 / 小脑裁决 / 小脑降级回退规则集首候选。
@@ -42,6 +59,46 @@ impl ReflexDecisionSource {
 /// 由旁路大脑在后续反思里捞出来复盘（规则集为什么没覆盖 / 手册该怎么补）。
 pub const REFLECTION_CONFIDENCE_THRESHOLD: f32 = 0.6;
 
+/// 实时输出的关键帧类型：三类都推 SSE，普通直返帧不推。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReflexFrameKind {
+    /// 普通规则集直返的抽样帧：轻量心跳，证明快通道还活着。
+    Sample,
+    /// 明显变化帧：刺激 kind 突变 / 决策动作相对上一帧切换。
+    Change,
+    /// 真判定帧：升级小脑 / 降级回退 / 小脑不可用，或待反思标记。
+    Decision,
+}
+
+impl ReflexFrameKind {
+    /// 输出事件的 `output_kind` 稳定字符串（前端按它分流展示）。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Sample => "reflex_sample",
+            Self::Change => "reflex_change",
+            Self::Decision => "reflex_decision",
+        }
+    }
+}
+
+/// 一次决策是否作为关键帧推 SSE，以及按哪型推。
+///
+/// 优先级：判定帧（升级小脑 / 降级 / 不可用 / 待反思）> 变化帧（kind 突变 /
+/// 动作切换）> 抽样帧（`sample_due` 命中 3 秒窗口）。三者互斥，一帧只归一型。
+/// ⚠️ `sample_due` 由宿主在决策前判定，`change` 由 domain 在产出 action_key 后
+/// 判定并写进决策值对象，两处判定各自只做一次，trace 落盘与 SSE 共用。
+pub fn classify_frame(sample_due: bool, decision: &ReflexDecision) -> Option<ReflexFrameKind> {
+    if decision.source != ReflexDecisionSource::Ruleset || decision.needs_reflection {
+        Some(ReflexFrameKind::Decision)
+    } else if decision.change.is_change() {
+        Some(ReflexFrameKind::Change)
+    } else if sample_due {
+        Some(ReflexFrameKind::Sample)
+    } else {
+        None
+    }
+}
+
 /// 一次实时刺激的最终决策。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReflexDecision {
@@ -59,6 +116,10 @@ pub struct ReflexDecision {
     pub weights: BTreeMap<String, f32>,
     /// 低置信度场景标记：值得后续反思复盘（快通道不因此改变执行）
     pub needs_reflection: bool,
+    /// 本帧相对上一帧的明显变化（domain 判定一次后写入，SSE 分类直接读）：
+    /// `kind` 突变 = 重要事件触发，`action_key` 变化 = 运动状态切换。
+    #[serde(default)]
+    pub change: ReflexChange,
 }
 
 impl ReflexDecision {
@@ -73,6 +134,7 @@ impl ReflexDecision {
             confidence: None,
             weights: BTreeMap::new(),
             needs_reflection: false,
+            change: ReflexChange::default(),
         }
     }
 
@@ -87,6 +149,7 @@ impl ReflexDecision {
             confidence: None,
             weights: BTreeMap::new(),
             needs_reflection: true, // 小脑不可用本身就是要复盘的场景
+            change: ReflexChange::default(),
         })
     }
 
@@ -105,6 +168,117 @@ impl ReflexDecision {
             confidence: Some(confidence),
             weights,
             needs_reflection: confidence < REFLECTION_CONFIDENCE_THRESHOLD,
+            change: ReflexChange::default(),
         }
+    }
+
+    /// domain 判定完变化后回填到决策值对象（builder 风格，便于在返回前链式调用）。
+    pub fn with_change(mut self, change: ReflexChange) -> Self {
+        self.change = change;
+        self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ordinary_ruleset_frame_is_pushed_only_when_sample_due() {
+        let ranked = vec![("game_action_wait".to_string(), 1usize)];
+        let d = ReflexDecision::from_ruleset("game_action_wait", ranked);
+        assert_eq!(classify_frame(false, &d), None, "节流窗口外不该推");
+        assert_eq!(
+            classify_frame(true, &d),
+            Some(ReflexFrameKind::Sample),
+            "命中 3 秒窗口才推抽样帧"
+        );
+    }
+
+    #[test]
+    fn judgement_frames_are_pushed_every_round() {
+        let ranked = vec![("game_action_move.up".to_string(), 1usize)];
+        let cerebellum = ReflexDecision::from_cerebellum(
+            "game_action_move.up",
+            ranked.clone(),
+            0.9,
+            BTreeMap::new(),
+        );
+        let fallback = ReflexDecision::fallback(&ranked).unwrap();
+        // 判定帧不受节流窗口影响：窗口内外都推。
+        for due in [false, true] {
+            assert_eq!(
+                classify_frame(due, &cerebellum),
+                Some(ReflexFrameKind::Decision),
+                "升级小脑是判定帧，不该被节流吞掉"
+            );
+            assert_eq!(
+                classify_frame(due, &fallback),
+                Some(ReflexFrameKind::Decision),
+                "降级回退是判定帧，不该被节流吞掉"
+            );
+        }
+    }
+
+    #[test]
+    fn low_confidence_ruleset_like_frame_is_decision_kind() {
+        let mut d = ReflexDecision::from_ruleset("game_action_wait", vec![]);
+        d.needs_reflection = true;
+        assert_eq!(
+            classify_frame(false, &d),
+            Some(ReflexFrameKind::Decision),
+            "待反思标记优先于节流，判定帧恒推"
+        );
+    }
+
+    #[test]
+    fn sample_and_decision_have_distinct_wire_kinds() {
+        assert_eq!(ReflexFrameKind::Sample.as_str(), "reflex_sample");
+        assert_eq!(ReflexFrameKind::Change.as_str(), "reflex_change");
+        assert_eq!(ReflexFrameKind::Decision.as_str(), "reflex_decision");
+        let kinds = [
+            ReflexFrameKind::Sample.as_str(),
+            ReflexFrameKind::Change.as_str(),
+            ReflexFrameKind::Decision.as_str(),
+        ];
+        for (i, left) in kinds.iter().enumerate() {
+            for right in kinds.iter().skip(i + 1) {
+                assert_ne!(left, right, "三类关键帧的 wire kind 必须互不相同");
+            }
+        }
+    }
+
+    #[test]
+    fn change_kind_beats_sample_but_yields_to_decision() {
+        let ranked = vec![("game_action_wait".to_string(), 1usize)];
+        let kind_change = ReflexChange {
+            kind_changed: true,
+            action_changed: false,
+        };
+        let action_change = ReflexChange {
+            kind_changed: false,
+            action_changed: true,
+        };
+
+        // 变化帧不受 3 秒节流影响：窗口内外都推 Change。
+        for change in [kind_change, action_change] {
+            let d = ReflexDecision::from_ruleset("game_action_wait", ranked.clone())
+                .with_change(change);
+            assert_eq!(classify_frame(false, &d), Some(ReflexFrameKind::Change));
+            assert_eq!(classify_frame(true, &d), Some(ReflexFrameKind::Change));
+        }
+        // 无变化时仍按抽样窗口判定。
+        let plain = ReflexDecision::from_ruleset("game_action_wait", ranked.clone());
+        assert_eq!(classify_frame(false, &plain), None);
+        assert_eq!(classify_frame(true, &plain), Some(ReflexFrameKind::Sample));
+
+        // 判定帧优先级最高：即使同时有变化也归 Decision。
+        let cerebellum =
+            ReflexDecision::from_cerebellum("game_action_move.up", ranked, 0.9, BTreeMap::new())
+                .with_change(kind_change);
+        assert_eq!(
+            classify_frame(false, &cerebellum),
+            Some(ReflexFrameKind::Decision)
+        );
     }
 }
