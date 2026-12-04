@@ -2170,15 +2170,15 @@ mod context_usage_wire_tests {
     #[test]
     fn reflex_output_maps_three_key_frame_kinds_and_ignores_rest() {
         assert_eq!(
-            super::reflex_feed_kind("reflex_sample").map(|(k, t)| (k, t)),
+            super::reflex_feed_kind("reflex_sample"),
             Some((super::FeedKind::ReflexSample, "反射抽样"))
         );
         assert_eq!(
-            super::reflex_feed_kind("reflex_change").map(|(k, t)| (k, t)),
+            super::reflex_feed_kind("reflex_change"),
             Some((super::FeedKind::ReflexChange, "反射变化"))
         );
         assert_eq!(
-            super::reflex_feed_kind("reflex_decision").map(|(k, t)| (k, t)),
+            super::reflex_feed_kind("reflex_decision"),
             Some((super::FeedKind::ReflexDecision, "反射判定"))
         );
         // 通道自检 / 丢弃 / 旧 action_decided 都不是关键帧，不刷 feed
