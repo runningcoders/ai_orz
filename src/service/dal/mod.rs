@@ -55,6 +55,7 @@ pub mod message_push;
 pub mod model_provider;
 pub mod ontology;
 pub mod organization;
+pub mod policy;
 pub mod project;
 pub mod skill;
 pub mod task;

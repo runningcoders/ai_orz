@@ -8,6 +8,28 @@ use serde::{Deserialize, Serialize};
 use sqlx::sqlite::SqlitePool;
 use std::sync::Arc;
 
+/// 工具调用的可观测档位（决定 `ToolCallDao::execute` 是否发 AOP 留痕）。
+///
+/// - `Standard`（默认）：存量行为，started + finished 都发布，落 ToolCallEntry。
+/// - `Lightweight`：高频快判链路（Reflex 每 tick 一次工具调用）专用，跳过 AOP
+///   publish 与失败 trace_ref，避免几秒内写满日志；`ToolCallEntry` 仍构造返回。
+///
+/// ⚠️ 归属：这是**单次调用链**的档位，随 `RequestContext::to_builder()` 在同链路
+/// 透传；**不进 [`ContextCarrier`]**——否则工具产生的 AOP 事件被下游消费者唤醒
+/// 的 Agent 继承，会把它们的工具调用也静默降级成「不记录」（同 `tool_call_id` 禁传）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CallProfile {
+    #[default]
+    Standard,
+    Lightweight,
+}
+
+impl CallProfile {
+    pub fn is_lightweight(self) -> bool {
+        self == Self::Lightweight
+    }
+}
+
 /// 请求上下文
 ///
 /// 【不可变约定】构建完成后即为不可变对象。
@@ -81,6 +103,10 @@ pub struct RequestContext {
     /// 显式列字段，本字段不在其中。
     pub trigger_message_id: Option<String>,
 
+    /// 工具调用可观测档位（见 [`CallProfile`]；默认 Standard，不改存量行为）
+    /// ⚠️ 随 `to_builder` 透传，不进 `ContextCarrier` / `base_env`。
+    pub call_profile: CallProfile,
+
     /// 统一存储门面（SQLite + Vector）
     storage: Storage,
 }
@@ -119,6 +145,7 @@ pub struct RequestContextBuilder {
     model_name: Option<String>,
     tool_call_id: Option<String>,
     trigger_message_id: Option<String>,
+    call_profile: CallProfile,
     storage: Option<Storage>,
 }
 
@@ -139,6 +166,7 @@ impl RequestContextBuilder {
             model_name: None,
             tool_call_id: None,
             trigger_message_id: None,
+            call_profile: CallProfile::default(),
             storage: None,
         }
     }
@@ -215,6 +243,12 @@ impl RequestContextBuilder {
     /// 设置本次唤醒的入口消息 ID（消息链锚点，见字段说明）
     pub fn trigger_message_id(mut self, message_id: impl Into<String>) -> Self {
         self.trigger_message_id = Some(message_id.into());
+        self
+    }
+
+    /// 设置工具调用可观测档位（高频快判链路传 Lightweight，见 [`CallProfile`]）
+    pub fn call_profile(mut self, profile: CallProfile) -> Self {
+        self.call_profile = profile;
         self
     }
 
@@ -319,6 +353,7 @@ impl RequestContextBuilder {
             model_name: self.model_name,
             tool_call_id: self.tool_call_id,
             trigger_message_id: self.trigger_message_id,
+            call_profile: self.call_profile,
             storage: self.storage.unwrap_or_else(|| storage::get().clone()),
         }
     }
@@ -353,6 +388,7 @@ impl RequestContext {
             model_name: self.model_name.clone(),
             tool_call_id: self.tool_call_id.clone(),
             trigger_message_id: self.trigger_message_id.clone(),
+            call_profile: self.call_profile,
             storage: Some(self.storage.clone()),
         }
     }
@@ -489,6 +525,11 @@ impl RequestContext {
     /// 获取本次唤醒的入口消息 ID（消息链锚点）
     pub fn trigger_message_id(&self) -> Option<&String> {
         self.trigger_message_id.as_ref()
+    }
+
+    /// 工具调用可观测档位（轻量链路跳过 AOP 打点，见 [`CallProfile`]）
+    pub fn call_profile(&self) -> CallProfile {
+        self.call_profile
     }
 
     /// 获取当前 Task ID

@@ -245,6 +245,16 @@ fn wake_gate_ruleset() -> &'static dyn Policy {
 /// | 前置已失效 | `dependency_stale` | 前置被撤销/归档，等待不会结束，需人工介入 |
 /// | 唤醒预算耗尽 | `wakeup_budget_exhausted` | 单任务唤醒次数上限，防无限自唤醒 |
 pub fn judge_wake_gate(input: WakeGateInput) -> Option<WakeGateSkip> {
+    judge_wake_gate_with_event(input).0
+}
+
+/// 同 [`judge_wake_gate`]，额外返回一条 `PolicyExecEvent` 供调用方发布。
+///
+/// 判定仍是同步纯函数（单测面不变），事件只作旁路留痕；调用方在 async
+/// 上下文 publish，命中 / 未命中都发，统计口径与 think_loop 一致。
+pub fn judge_wake_gate_with_event(
+    input: WakeGateInput,
+) -> (Option<WakeGateSkip>, crate::models::events::PolicyExecEvent) {
     let mut metrics = Metrics::new();
     if let Some(status) = input.task_status {
         metrics = metrics.with(keys::TASK_STATUS, status.to_i32() as u64);
@@ -261,12 +271,29 @@ pub fn judge_wake_gate(input: WakeGateInput) -> Option<WakeGateSkip> {
     metrics = metrics.with(keys::MAX_WAKEUPS, input.max_wakeups);
 
     // Or 组：按声明顺序上浮首个命中
-    let policy_id = wake_gate_ruleset().evaluate(&metrics).first()?.clone();
-    let rule = WAKE_GATE_DEFS.iter().find(|r| r.id == policy_id)?;
-    Some(WakeGateSkip {
-        policy_id: rule.id,
-        reason: (rule.describe)(&metrics),
-    })
+    let triggered = wake_gate_ruleset().evaluate(&metrics);
+    let event = crate::models::events::PolicyExecEvent::from_policy(
+        wake_gate_ruleset(),
+        &metrics,
+        triggered
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "none".to_string()),
+        !triggered.is_empty(),
+    );
+    let Some(policy_id) = triggered.first() else {
+        return (None, event);
+    };
+    let Some(rule) = WAKE_GATE_DEFS.iter().find(|r| r.id == *policy_id) else {
+        return (None, event);
+    };
+    (
+        Some(WakeGateSkip {
+            policy_id: rule.id,
+            reason: (rule.describe)(&metrics),
+        }),
+        event,
+    )
 }
 #[cfg(test)]
 #[path = "wake_gate_policy_tests.rs"]

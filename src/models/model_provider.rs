@@ -48,7 +48,9 @@ pub struct ModelProviderConfig {
     pub timeout_ms: Option<u64>,
     /// 是否支持图像输入（vision 能力位，批5：UI 开关收编）
     ///
-    /// 语义：chat 推理端点能否接收图像（OpenAI vision content parts）。
+    /// 语义：chat 推理端点与决策（System One）端点能否接收图像（OpenAI vision
+    /// content parts）。两条链路共用这一能力位：Cortex 未开启时把多模态消息降级为
+    /// 文本占位，小脑未开启时把 `state` 里的视觉 part 剥掉并留占位说明。
     /// None=false（保守降级，保持批4 存量行为）；存量 config JSON 缺字段
     /// 自动兼容，零迁移。**与 provider_type 相互独立**（含 DoubaoVision——
     /// 批4 已裁定其语义=多模态 embedding 端点≠chat vision 能力位，UI 开关

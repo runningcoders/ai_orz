@@ -26,6 +26,9 @@ pub struct RuntimeStatusResponse {
     pub agent_id: String,
     /// 运行时状态："idle" / "busy" / "resting"
     pub state: String,
+    /// 运行模式（与 state 正交）："standard" / "reflex"
+    /// Reflex 为常驻快通道，可与 Busy 并存。
+    pub mode: String,
     /// 当前处理的消息 ID（仅 Busy 时有值）
     pub current_message_id: Option<String>,
     /// 当前关联的任务 ID
@@ -79,6 +82,29 @@ pub struct CancelThinkingResponse {
     /// 是否成功取消（false 表示 Agent 当前未在思考）
     pub success: bool,
     /// 描述信息
+    pub message: String,
+}
+
+/// POST /agents/{id}/enter-reflex 与 /exit-reflex 请求（path 参数：id）
+#[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema, Params)]
+pub struct RuntimeModeRequest {
+    /// Agent ID
+    #[param(source = "path")]
+    pub id: String,
+}
+
+/// Agent 工具面自切运行模式的请求（无参数：目标恒为调用 Agent 自身）
+#[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema, Params)]
+pub struct SelfRuntimeModeRequest {}
+
+/// 运行模式切换响应
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RuntimeModeResponse {
+    /// Agent ID
+    pub agent_id: String,
+    /// 切换后的实际模式："standard" / "reflex"
+    pub mode: String,
+    /// 描述信息（幂等重复切换也会明确回显）
     pub message: String,
 }
 
@@ -197,6 +223,21 @@ pub struct ThinkTraceListItem {
     /// `occurrences` / `routes` 可能为空 —— 这些只有收尾行才带。前端据此显示
     /// 「进行中」，不必再靠最后一条 `decision` 反推是否还在跑。
     pub finished: bool,
+    /// 收尾原因：异常中断带 `reflex_session_interrupted` 前缀与具体原因
+    ///
+    /// `None` = 未收尾或历史数据；正常收尾的原因只对排障有意义，前端默认不展示。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub close_reason: Option<String>,
+    /// reflex 会话实际决策总次数；普通帧抽样后 `rounds.len()` 只是样本数，
+    /// 前端显示「判了几次」必须读这里（历史数据为 None）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reflex_total_decisions: Option<usize>,
+    /// reflex 规则命中聚合（会话收尾 fact 落盘；未抽中普通帧也计入）
+    ///
+    /// 历史数据或普通场景为 None。`hits` key 为 `action_key`（协议 binding key），
+    /// value 为命中帧数；`avg_qps = decisions / (elapsed_ms / 1000)`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reflex_hit_stats: Option<ReflexHitStatsDto>,
     /// 关联项目 ID
     pub project_id: Option<String>,
     /// 关联任务 ID
@@ -214,6 +255,23 @@ pub struct ThinkTraceListItem {
     pub occurrences: Vec<ThinkTraceOccurrenceDto>,
     /// 选路记录
     pub routes: Vec<ThinkTraceRouteDto>,
+}
+
+/// reflex 会话规则命中聚合（对应 `ThinkTraceEntry::reflex_hit_stats`）
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ReflexHitStatsDto {
+    /// 反射会话 ID
+    pub session_id: String,
+    /// 参与统计的决策帧数（含未抽中的普通帧）
+    pub decisions: usize,
+    /// 会话耗时（毫秒）
+    pub elapsed_ms: u64,
+    /// 会话平均 QPS（可能为 None：耗时 0 或历史数据）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_qps: Option<f64>,
+    /// action_key -> 命中帧数（同帧去重）
+    #[serde(default)]
+    pub hits: std::collections::BTreeMap<String, usize>,
 }
 
 /// 轨迹条目的展示 / 合并标识：`(agent_id, run_id, scene)`
@@ -267,7 +325,7 @@ pub struct ThinkTraceCerebellumDto {
 }
 
 /// 单轮思考明细
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ThinkTraceRoundDto {
     /// 轮次编号（1-based）
     pub round: usize,
@@ -294,6 +352,9 @@ pub struct ThinkTraceRoundDto {
     /// 本轮调用模型时实际下发的思考强度（0–100 分）；None = Provider 未启用该能力
     #[serde(default)]
     pub thinking_intensity: Option<ThinkingIntensity>,
+    /// 反射快通道一轮决策的留痕（规则集摘要 / 小脑详情）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reflex: Option<serde_json::Value>,
 }
 
 /// 单轮内的一次工具调用

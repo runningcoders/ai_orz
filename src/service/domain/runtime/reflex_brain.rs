@@ -1,0 +1,539 @@
+//! 反射链路 bridge 适配（domain 实现薄壳）
+//!
+//! `pkg::reflex` 只持有 trait object，不能反向依赖 domain；本文件把两个契约接到
+//! domain 实现上：
+//! - `ReflexBrainHook` → 直连 `reflex_guidance::run_reflex_guidance_impl`（一次
+//!   Reflex 场景的唤醒），**不经过 `RuntimeAwakening` trait 门面**——上层
+//!   `ReflexHost` 已完成 Brain/Ruleset 分发与流式锚点单飞调度，这里只跑一次思考；
+//!   思考期间新到的指导由 `run_think` 每轮从锚点 drain 注入，不在此重复读信号；
+//! - `ReflexArtifactStore` → 从**任务产物**加载权威快照（工作区仅是编译前暂存），
+//!   产物变更时失效规则集缓存并刷新协议注册表。
+//!
+//! ⚠️ 构造时注入具体 `Arc<RuntimeDomainImpl>`（注入优于全局拉取）；不新增
+//! `domain_impl()` 之类的具体类型全局单例出口。
+
+use async_trait::async_trait;
+use std::path::Path;
+use std::sync::Arc;
+
+use common::api::PaginationParams;
+use common::enums::ArtifactSourceType;
+
+use crate::models::artifact::Artifact;
+use crate::models::reflex_artifact::{
+    COMPILED_FILES, REFLEX_ARTIFACT_NAME, REFLEX_GAME_MANUAL_NAME, REFLEX_MANUAL_NAME,
+    REFLEX_PROTOCOL_FILE, REFLEX_PROTOCOL_NAME, REFLEX_RULESET_NAME, ReflexArtifact,
+    ReflexArtifactScope, artifact_path, compiled_path, compute_build,
+};
+use crate::models::reflex_ruleset_source::ReflexRulesetSource;
+use crate::pkg::RequestContext;
+use crate::pkg::adapter::game::GameProtocol;
+use crate::pkg::reflex::bridge::{ReflexArtifactStore, ReflexBrainHook};
+use crate::pkg::reflex::frame_buffer::ReflexKeyFrameBuffer;
+use crate::pkg::reflex::stream::{GuidanceItem, SharedGuidanceStream};
+use crate::service::dal::artifact::ArtifactQuery;
+use crate::service::domain::runtime::RuntimeDomainImpl;
+
+#[derive(Debug)]
+pub struct ReflexBridgeImpl {
+    domain: Arc<RuntimeDomainImpl>,
+}
+
+impl ReflexBridgeImpl {
+    pub(crate) fn new(domain: Arc<RuntimeDomainImpl>) -> Self {
+        Self { domain }
+    }
+}
+
+#[async_trait]
+impl ReflexArtifactStore for ReflexBridgeImpl {
+    async fn load(&self, agent_id: &str) -> Result<ReflexArtifact, String> {
+        load_workspace(agent_id).await
+    }
+
+    async fn load_scoped(
+        &self,
+        ctx: &RequestContext,
+        agent_id: &str,
+        scope: &ReflexArtifactScope,
+    ) -> Result<ReflexArtifact, String> {
+        load_from_task(ctx, agent_id, scope).await
+    }
+
+    async fn on_changed(&self, ctx: &RequestContext, agent_id: &str, artifact: &ReflexArtifact) {
+        // 规则集蓝图缓存按 version 缓存，产物变更 = 指导可能改了规则集语义 ⇒ 失效。
+        // 具体规则集由技能写入链路负责；这里只做失效 + 留痕 + 协议注册，
+        // 不跨域调用 hr domain，守住「域之间只通过参数交互」。
+        crate::service::dal::policy::invalidate_all_rule_set_caches();
+        // 产物已经明确了「玩哪款游戏 / 用哪些技能」，此时才需要输入协议。
+        // 优先用编译快照（`protocol.json`，权威）；旧产物没有快照时再按技能现查，
+        // 保证升级前后的行为连续。不扫全量技能。
+        let protocols = match artifact.protocol.clone() {
+            Some(protocol) => vec![protocol],
+            None => load_game_protocols(ctx, agent_id, artifact).await,
+        };
+        for protocol in protocols {
+            // 尚未判断出游戏时空快照是合法的；没有 game_id 就无从注册。
+            if protocol.game_id.trim().is_empty() {
+                continue;
+            }
+            let game_id = protocol.game_id.clone();
+            match crate::pkg::adapter::game::CompiledGameProtocol::compile(protocol) {
+                Ok(compiled) => {
+                    if let Err(e) = crate::pkg::adapter::game::registry().upsert(compiled) {
+                        crate::sys_warn!(
+                            ctx,
+                            "reflex_protocol_register_failed",
+                            game_id = %game_id,
+                            err = %e,
+                            "反射协议注册失败"
+                        );
+                    }
+                }
+                Err(e) => crate::sys_warn!(
+                    ctx,
+                    "reflex_protocol_invalid",
+                    game_id = %game_id,
+                    err = %e,
+                    "反射技能协议解析/编译失败，跳过注册"
+                ),
+            }
+        }
+        crate::sys_info!(
+            ctx,
+            "reflex_artifact_reloaded",
+            agent_id = %agent_id,
+            game_id = %artifact.game_id,
+            skills = ?artifact.skills,
+            "反射产物变更：已失效规则集缓存"
+        );
+    }
+}
+
+// ==================== 加载：任务产物为权威源 ====================
+
+/// 按任务上下文加载反射产物。
+///
+/// 任务产物是**权威源**：按 `name` 名称约定找到索引 / 三份正文 / 协议快照，
+/// 再从产物自己的落盘路径读取。任务下尚无索引（本次会话还没发布过）时回退工作区
+/// 暂存——那是编译前状态，用于新任务首次进入时延续上一版策略。
+pub(crate) async fn load_from_task(
+    ctx: &RequestContext,
+    agent_id: &str,
+    scope: &ReflexArtifactScope,
+) -> Result<ReflexArtifact, String> {
+    let page = crate::service::dal::artifact::dal()
+        .query(
+            ctx.clone(),
+            ArtifactQuery {
+                project_id: Some(scope.project_id.clone()),
+                task_id: Some(scope.task_id.clone()),
+                file_type: None,
+                source_type: Some(ArtifactSourceType::GeneratedContent),
+                pagination: PaginationParams {
+                    limit: Some(200),
+                    offset: Some(0),
+                },
+            },
+        )
+        .await
+        .map_err(|e| format!("查询任务产物失败: {e}"))?;
+    // 名称约定是唯一解析口径：任务产物的 `name` 由框架 / 注册方固定，
+    // 文件名只影响落盘位置（读取时直接用产物自己的路径）。
+    let find = |name: &str| page.items.iter().find(|a| a.po.name == name);
+
+    let Some(index_artifact) = find(REFLEX_ARTIFACT_NAME) else {
+        // 新任务尚未发布过产物：回退工作区暂存。一旦索引注册进任务，
+        // 后续一律以任务产物为准，避免工作区残留覆盖权威内容。
+        return load_workspace(agent_id).await;
+    };
+
+    let base = crate::config::get().base_data_path();
+    let index_text = read_task_text(index_artifact, &base, "产物索引").await?;
+    let artifact = serde_json::from_str::<ReflexArtifact>(&index_text)
+        .map_err(|e| format!("产物索引 JSON 解析失败: {e}"))?;
+
+    const NAMES: [&str; 3] = [
+        REFLEX_MANUAL_NAME,
+        REFLEX_GAME_MANUAL_NAME,
+        REFLEX_RULESET_NAME,
+    ];
+    let mut bodies = Vec::with_capacity(COMPILED_FILES.len());
+    for name in NAMES {
+        bodies.push(match find(name) {
+            Some(a) => read_task_text(a, &base, name).await?,
+            None => String::new(),
+        });
+    }
+    let protocol_text = match find(REFLEX_PROTOCOL_NAME) {
+        Some(a) => read_task_text(a, &base, REFLEX_PROTOCOL_NAME).await?,
+        None => String::new(),
+    };
+
+    finalize_artifact(
+        artifact,
+        bodies[0].clone(),
+        bodies[1].clone(),
+        &bodies[2],
+        &protocol_text,
+    )
+}
+
+/// 从工作区暂存目录加载（`work/reflex/`）。
+///
+/// 仅用于：① 新任务尚未发布产物的首次加载兜底；② 未绑定任务上下文的模式入口。
+/// 任何一步解析/读取失败都返回 `Err(原因)`——宿主据此**保留上一版快照**，绝不拿
+/// 半份或坏内容覆盖运行中的产物，并把原因发回 Agent 修正。
+pub(crate) async fn load_workspace(agent_id: &str) -> Result<ReflexArtifact, String> {
+    let base = crate::config::get().base_data_path();
+    let index_path = artifact_path(&base, agent_id);
+    let text = match tokio::fs::read_to_string(&index_path).await {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(format!("产物索引缺失: {}", index_path.display()));
+        }
+        Err(e) => {
+            return Err(format!("产物索引读取失败: {} ({e})", index_path.display()));
+        }
+    };
+    let artifact = match serde_json::from_str::<ReflexArtifact>(&text) {
+        Ok(artifact) => artifact,
+        Err(e) => {
+            return Err(format!(
+                "产物索引 JSON 解析失败: {} ({e})",
+                index_path.display()
+            ));
+        }
+    };
+
+    // 索引 + 三份编译产物整体读入。缺文件按空串处理（首次配置）；文件存在但读失败
+    // 则拒绝替换。
+    let mut bodies: Vec<String> = Vec::with_capacity(COMPILED_FILES.len());
+    for filename in COMPILED_FILES {
+        let path = compiled_path(&base, agent_id, filename);
+        match tokio::fs::read_to_string(&path).await {
+            Ok(body) => bodies.push(body),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => bodies.push(String::new()),
+            Err(e) => {
+                return Err(format!("编译产物读取失败: {} ({e})", path.display()));
+            }
+        }
+    }
+    // 协议快照是框架编译产物，缺失/非法只降级为空操作集，不阻断产物加载。
+    let protocol_text =
+        tokio::fs::read_to_string(compiled_path(&base, agent_id, REFLEX_PROTOCOL_FILE))
+            .await
+            .unwrap_or_default();
+
+    finalize_artifact(
+        artifact,
+        bodies[0].clone(),
+        bodies[1].clone(),
+        &bodies[2],
+        &protocol_text,
+    )
+}
+
+/// 装配运行态产物：正文 + 规则树 + build 号 + 协议动作集。
+fn finalize_artifact(
+    mut artifact: ReflexArtifact,
+    manual: String,
+    game_manual: String,
+    ruleset_text: &str,
+    protocol_text: &str,
+) -> Result<ReflexArtifact, String> {
+    artifact.manual = manual;
+    artifact.game_manual = game_manual;
+    if !ruleset_text.trim().is_empty() {
+        let source =
+            ReflexRulesetSource::parse(ruleset_text).map_err(|e| format!("规则集解析失败: {e}"))?;
+        artifact.ruleset = Some(source);
+        if super::reflex_ruleset::load_artifact_ruleset(&artifact).is_none() {
+            return Err("规则树无法装载（节点引用/动作不合法）".to_string());
+        }
+    }
+    artifact.build = compute_build(&artifact.manual, &artifact.game_manual, ruleset_text);
+    if !protocol_text.trim().is_empty()
+        && let Ok(protocol) = GameProtocol::from_json(protocol_text)
+    {
+        artifact.protocol_version = protocol.version;
+        let mut actions: Vec<String> = protocol.bindings.keys().cloned().collect();
+        actions.sort();
+        artifact.protocol_actions = actions;
+        artifact.protocol = Some(protocol);
+    }
+    Ok(artifact)
+}
+
+/// 读取任务产物正文（按产物落盘路径，而不是重新拼名字）。
+async fn read_task_text(artifact: &Artifact, base: &Path, label: &str) -> Result<String, String> {
+    let path = artifact
+        .resolve_file_abs_path(base)
+        .map_err(|e| format!("{label}定位失败: {e}"))?;
+    tokio::fs::read_to_string(&path)
+        .await
+        .map_err(|e| format!("{label}读取失败: {} ({e})", path.display()))
+}
+
+/// 读取产物声明的技能输入协议（`game.protocol.json`）。
+///
+/// 为什么不在技能保存时集中注册：反射从不加载「全部技能」，只有产物明确了
+/// `game_id` / `skills` 之后才需要这份协议。启动时省掉一次全表扫描，也避免
+/// 已装但未被选中的技能占用注册表。技能保存仍做形态校验（见 skill domain），
+/// 注册由这里按需补齐；协议缺失 / 非法只降级不阻断产物加载。
+///
+/// 返回通过形态校验、且 `game_id` 与技能名一致的原始协议；调用方负责编译注册
+/// （`on_changed`）或序列化为快照（编译发布）。
+pub(crate) async fn load_game_protocols(
+    ctx: &RequestContext,
+    agent_id: &str,
+    artifact: &ReflexArtifact,
+) -> Vec<GameProtocol> {
+    use crate::models::skill::{GAME_PROTOCOL_FILE, REFLEX_SKILL_CATEGORY};
+    use crate::pkg::adapter::game::CompiledGameProtocol;
+
+    // 产物声明的技能优先；未声明时按 game_id 找同名反射技能。
+    let names: Vec<String> = if artifact.skills.is_empty() {
+        vec![artifact.game_id.trim().to_string()]
+    } else {
+        artifact.skills.clone()
+    };
+    let names: Vec<&str> = names
+        .iter()
+        .map(String::as_str)
+        .filter(|name| !name.is_empty())
+        .collect();
+    if names.is_empty() {
+        return Vec::new();
+    }
+    let page = match crate::service::dal::skill::dal()
+        .query(
+            ctx.clone(),
+            crate::service::dao::skill::SkillQuery {
+                category: Some(REFLEX_SKILL_CATEGORY.to_string()),
+                visible_to_agent_id: Some(agent_id.to_string()),
+                pagination: PaginationParams {
+                    limit: Some(100),
+                    offset: Some(0),
+                },
+                ..Default::default()
+            },
+        )
+        .await
+    {
+        Ok(page) => page,
+        Err(e) => {
+            crate::sys_warn!(
+                ctx,
+                "reflex_protocol_query_failed",
+                agent_id = %agent_id,
+                err = %e,
+                "加载反射协议时查询技能失败，跳过协议注册"
+            );
+            return Vec::new();
+        }
+    };
+
+    let mut protocols = Vec::new();
+    for name in names {
+        let Some(skill) = page.items.iter().find(|skill| skill.name() == name) else {
+            continue;
+        };
+        let Some(text) = skill
+            .file_content(GAME_PROTOCOL_FILE)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+        else {
+            continue;
+        };
+        let protocol = match GameProtocol::from_json(text) {
+            Ok(protocol) => protocol,
+            Err(e) => {
+                crate::sys_warn!(
+                    ctx,
+                    "reflex_protocol_invalid",
+                    skill = %name,
+                    err = %e,
+                    "反射技能协议解析失败，跳过注册"
+                );
+                continue;
+            }
+        };
+        match CompiledGameProtocol::compile(protocol.clone()) {
+            Ok(compiled) if compiled.game_id().eq_ignore_ascii_case(name) => {
+                protocols.push(protocol);
+            }
+            Ok(compiled) => crate::sys_warn!(
+                ctx,
+                "reflex_protocol_game_mismatch",
+                skill = %name,
+                protocol_game_id = %compiled.game_id(),
+                "反射技能协议 game_id 与技能名不一致，跳过注册"
+            ),
+            Err(e) => crate::sys_warn!(
+                ctx,
+                "reflex_protocol_invalid",
+                skill = %name,
+                err = %e,
+                "反射技能协议编译失败，跳过注册"
+            ),
+        }
+    }
+    protocols
+}
+
+#[async_trait]
+impl ReflexBrainHook for ReflexBridgeImpl {
+    async fn handle_guidance(
+        &self,
+        ctx: &RequestContext,
+        agent_id: &str,
+        item: &GuidanceItem,
+        stream: &SharedGuidanceStream,
+        key_frames: Option<&Arc<ReflexKeyFrameBuffer>>,
+    ) {
+        // 正文唯一源头是 messages 表：signal 只带 message_id，worker 按 id 读出
+        // 首条并把游标立在它上面；内部指令（退出复盘）不落库，直给 inline 正文。
+        let (guidance, inbox, scene, trigger_id, images) = if let Some(inline) = &item.inline {
+            (
+                inline.clone(),
+                None,
+                // 内部指令默认是退出复盘；调参升级等「过程中」内部指令显式带 Guidance。
+                item.scene
+                    .unwrap_or(crate::models::prompt_builder::ReflexPromptScene::Review),
+                None,
+                item.images.clone(),
+            )
+        } else {
+            let Some(msg) = crate::service::dal::message::dal()
+                .find_by_id(ctx.clone(), &item.message_id)
+                .await
+                .ok()
+                .flatten()
+            else {
+                crate::sys_warn!(
+                    ctx,
+                    "reflex_guidance_missing_message",
+                    message_id = %item.message_id,
+                    "触发消息已不可读，跳过本轮旁路思考"
+                );
+                return;
+            };
+            // 出队二级校验：直投信号与补投改道可能对同一条消息产生多个触发项。
+            // 状态是权威的消费记录——只有真正进入过循环的消息才会被置为终态，
+            // 已被消费 / 已撤回的直接丢弃，避免同一正文被注入两轮。
+            if msg.po.status.is_terminal() {
+                return;
+            }
+            let inbox = super::reflex_inbox::ReflexInbox::new(
+                &msg.po,
+                &item.project_id,
+                &item.task_id,
+                stream,
+            );
+            inbox.seed_cursor(&msg.po);
+            // 触发消息自带的图片（用户发截图等）：复用正常唤醒同一套附件解析，
+            // 与内部消息携带的画面合并，共享单次 4 张上限。
+            let mut images = item.images.clone();
+            if msg.from_role() == common::enums::MessageRole::User {
+                let (attached, _) =
+                    super::awakening::resolve_injected_images(ctx, &msg.attachment_ref_ids()).await;
+                for image in attached {
+                    if images.len() >= super::awakening::MAX_IMAGES_PER_MESSAGE {
+                        break;
+                    }
+                    if !images
+                        .iter()
+                        .any(|existing| existing.data_base64 == image.data_base64)
+                    {
+                        images.push(image);
+                    }
+                }
+            }
+            (
+                msg.content().to_string(),
+                Some(inbox),
+                item.scene
+                    .unwrap_or(crate::models::prompt_builder::ReflexPromptScene::Guidance),
+                Some(msg.po.id.clone()),
+                images,
+            )
+        };
+        if guidance.trim().is_empty() {
+            return;
+        }
+        // 进入循环 = 真正开始消费，此时才翻终态（投递时不翻，保证循环兜底能拉到）。
+        if let Some(id) = trigger_id
+            && let Err(e) = crate::service::dal::message::dal()
+                .update_status(ctx.clone(), &id, common::enums::MessageStatus::Processed)
+                .await
+        {
+            crate::sys_warn!(
+                ctx,
+                "reflex_message_mark_processed_failed",
+                message_id = %id,
+                err = %e,
+                "消息状态回写失败"
+            );
+        }
+        // 轨迹 run_id：每次指导 / 复盘各一条独立 run（按 message_id 或时间戳区分），
+        // 不能共用常量，否则轨迹面板会把历次旁路思考并成一条。
+        let run_id = match &item.inline {
+            Some(_) => format!(
+                "reflex-review-{}",
+                common::constants::utils::current_timestamp_ms()
+            ),
+            None => format!("reflex-guidance-{}", item.message_id),
+        };
+        // 上层已分发完毕，这里只落一次实现调用，不再经 RuntimeAwakening 门面。
+        // inbox 透传给思考循环：每轮 LLM 前按游标查库，把思考期间新到的消息追加进对话。
+        if let Err(e) = self
+            .domain
+            .run_reflex_guidance_impl(
+                ctx.clone(),
+                agent_id,
+                super::reflex_guidance::ReflexGuidanceInput {
+                    guidance: &guidance,
+                    project_id: &item.project_id,
+                    task_id: &item.task_id,
+                    inbox: inbox.as_ref(),
+                    scene,
+                    run_id: &run_id,
+                    key_frames: key_frames.cloned(),
+                    images: &images,
+                },
+            )
+            .await
+        {
+            crate::sys_warn!(
+                ctx,
+                "reflex_brain_failed",
+                agent_id = %agent_id,
+                err = %e,
+                "旁路大脑反思失败（工具调用可能已部分落盘，Final 报告未产出）"
+            );
+        }
+    }
+
+    async fn handle_poll_tune(
+        &self,
+        ctx: &RequestContext,
+        agent_id: &str,
+        item: &GuidanceItem,
+        trace: &crate::pkg::reflex::decision::ReflexTraceContext,
+    ) {
+        // 特殊内部消息只带当帧刺激与变化原因；产物用宿主缓存的同一份快照，
+        // 避免高频调参重复读盘 / 查库。
+        let (Some(signal), Some(change_reason)) =
+            (item.signal.as_ref(), item.change_reason.as_deref())
+        else {
+            return;
+        };
+        let Some(artifact) = crate::pkg::reflex::ReflexHost::global().artifact(agent_id) else {
+            return;
+        };
+        super::reflex_decision::ReflexDecisionImpl::new(Arc::clone(&self.domain))
+            .tune_poll(ctx, agent_id, &artifact, signal, trace, change_reason)
+            .await;
+    }
+}

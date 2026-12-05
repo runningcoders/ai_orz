@@ -193,6 +193,23 @@ pub fn view_to_query(view: &WorkspaceView) -> Option<String> {
     }
 }
 
+/// reflex:<id> 紧凑入口的目标 Agent（非 reflex 视图返回 None）
+pub fn reflex_target_from_query(query: &Option<String>) -> Option<String> {
+    query
+        .as_deref()
+        .and_then(|raw| raw.strip_prefix("reflex:"))
+        .map(str::to_string)
+}
+
+/// 专注页切回常规后，是否要把 reflex 深链改写成普通 Agent 视图。
+///
+/// 只有 URL 仍是同 Agent 的 `reflex:<id>` 时才改写：刷新后入口 effect 不会
+/// 再把用户刚退出的模式切回去。其他情况（普通 agent: 深链、聚焦席位上的
+/// 另一个 Agent、浏览器后退留下的历史 URL）一律不动，避免抢走用户的导航。
+pub fn should_normalize_reflex_url(reflex_entry: Option<&str>, switched_agent_id: &str) -> bool {
+    reflex_entry == Some(switched_agent_id)
+}
+
 /// 路由 query → WorkspaceView 解码（URL 即状态的读取侧）
 ///
 /// 未知编码（旧链接 / 手改 URL）回落全局视图，避免页面卡死在空状态。
@@ -203,6 +220,10 @@ pub fn view_from_query(query: &Option<String>) -> WorkspaceView {
             if let Some(id) = raw.strip_prefix("project:") {
                 WorkspaceView::ProjectDetail(id.to_string())
             } else if let Some(id) = raw.strip_prefix("agent:") {
+                WorkspaceView::AgentDetail(id.to_string())
+            } else if let Some(id) = raw.strip_prefix("reflex:") {
+                // 反射模式页 = 专注模式页的特殊版本：视图层完全复用 AgentDetail，
+                // 只在进入时由页面壳调 enter_reflex 确保状态位（见 mod.rs 的 reflex effect）。
                 WorkspaceView::AgentDetail(id.to_string())
             } else if let Some(id) = raw.strip_prefix("task:") {
                 WorkspaceView::TaskDetail(id.to_string())
@@ -305,5 +326,33 @@ mod tests {
         assert_eq!(private_chat_participants(&agent_view, Some("a1"), ""), None);
         // agent_id 未就绪 → 同样不给
         assert_eq!(private_chat_participants(&agent_view, None, "u1"), None);
+    }
+
+    #[test]
+    fn reflex_query_reuses_focus_view_and_targets_agent() {
+        let query = Some("reflex:a1".to_string());
+        assert_eq!(
+            view_from_query(&query),
+            WorkspaceView::AgentDetail("a1".into())
+        );
+        assert_eq!(reflex_target_from_query(&query).as_deref(), Some("a1"));
+        assert_eq!(
+            reflex_target_from_query(&Some("agent:a1".to_string())),
+            None
+        );
+        assert_eq!(reflex_target_from_query(&None), None);
+    }
+
+    #[test]
+    fn exiting_reflex_only_normalizes_the_same_agent_deeplink() {
+        // 切回常规的 Agent 就是 reflex 深链目标 → 改写 URL，刷新不再重进反射
+        assert!(should_normalize_reflex_url(Some("a1"), "a1"));
+        // 普通 agent: 深链没有 reflex 语义 → 不动
+        assert!(!should_normalize_reflex_url(None, "a1"));
+        // 聚焦席位上切的是别的 Agent → 不改 URL，抢导航
+        assert!(!should_normalize_reflex_url(Some("a2"), "a1"));
+        // 改写后 reflex_target 消失，入口 effect 不再触发
+        let normalized = view_to_query(&WorkspaceView::AgentDetail("a1".into()));
+        assert_eq!(reflex_target_from_query(&normalized), None);
     }
 }

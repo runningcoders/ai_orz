@@ -457,7 +457,8 @@ pub async fn rank_related(
     related
 }
 
-/// 生产入口：注入默认 Brain DAL（与 `thinking_strength::select_with_default_dao` 同范式）
+/// 默认回退入口：生产图已由 `GraphRuntime::with_judge_dal` 显式注入；
+/// 仅在测试或未注入场景走全局 Brain DAL。
 pub async fn rank_related_with_default_dao(
     ctx: &RequestContext,
     anchor: &InboxAnchor,

@@ -116,6 +116,7 @@ dependencies = [
  "base64 0.22.1",
  "bcrypt",
  "bincode",
+ "bonsai-bt",
  "chrono",
  "chrono-tz",
  "common",
@@ -1059,6 +1060,15 @@ dependencies = [
  "quote",
  "rustversion",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "bonsai-bt"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4e1674327521eb98cf7ac79d3b3203929119ec1d3a4aa32ba0077bf5e7f447d5"
+dependencies = [
+ "serde",
 ]
 
 [[package]]

@@ -36,6 +36,7 @@ use crate::service::dal::ontology as ontology_dal;
 use crate::service::dal::ontology::OntologyDal;
 use crate::service::dal::organization as organization_dal;
 use crate::service::dal::organization::OrganizationDal;
+use crate::service::dal::policy::PolicyDal;
 use crate::service::dal::skill as skill_dal;
 use crate::service::dal::skill::SkillDal;
 use crate::service::dal::tool as tool_dal;
@@ -84,6 +85,10 @@ pub fn init() {
         Arc::new(agent_dal::AgentRuntimeDalImpl),
         organization_dal::dal(),
         ontology_dal::dal(),
+        // 用无状态实现（走 ctx.db_pool()）而非全局单例： PolicyDaoSqliteImpl 本身
+        // 无字段，两者行为等价；但 dao() 要求 dao::policy::init() 先行，会让只初始化
+        // 本体/技能链的测试环境无谓崩溃。
+        PolicyDal::new(crate::service::dao::policy::sqlite::new()),
     ));
 }
 
@@ -95,6 +100,7 @@ pub fn new(
     runtime_dal: Arc<dyn AgentRuntimeDal>,
     org_dal: Arc<dyn OrganizationDal + Send + Sync>,
     ontology_dal: Arc<dyn OntologyDal>,
+    policy_dal: PolicyDal,
 ) -> Arc<dyn HrDomain> {
     Arc::new(HrDomainImpl::new(
         agent_dal,
@@ -103,6 +109,7 @@ pub fn new(
         runtime_dal,
         org_dal,
         ontology_dal,
+        policy_dal,
     ))
 }
 
@@ -122,6 +129,8 @@ struct HrDomainImpl {
     org_dal: Arc<dyn OrganizationDal + Send + Sync>,
     /// 本体词表数据通道（词表 CRUD 透传 + 认证 + 看板聚合）
     ontology_dal: Arc<dyn OntologyDal>,
+    /// 策略配置写入口（反射技能联动：domain 按 category 调度此 DAL）
+    policy_dal: PolicyDal,
 }
 
 impl HrDomainImpl {
@@ -133,6 +142,7 @@ impl HrDomainImpl {
         runtime_dal: Arc<dyn AgentRuntimeDal>,
         org_dal: Arc<dyn OrganizationDal + Send + Sync>,
         ontology_dal: Arc<dyn OntologyDal>,
+        policy_dal: PolicyDal,
     ) -> Self {
         Self {
             agent_dal,
@@ -141,6 +151,7 @@ impl HrDomainImpl {
             runtime_dal,
             org_dal,
             ontology_dal,
+            policy_dal,
         }
     }
 

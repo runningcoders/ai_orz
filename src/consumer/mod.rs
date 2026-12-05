@@ -1,6 +1,7 @@
 pub mod a2a_poll;
 pub mod agent_loop_consumer;
 pub mod aop_stats_hook;
+pub mod artifact_event_consumer;
 pub mod email_inbound;
 pub mod federation_directory;
 pub mod federation_inbound_task;
@@ -10,7 +11,9 @@ pub mod lark_inbound;
 pub mod message;
 pub mod message_route_policy;
 pub mod ontology_certify_consumer;
+pub mod policy_exec_stats_consumer;
 pub mod scheduler;
+pub mod skill_event_consumer;
 pub mod task_completion_consumer;
 pub mod task_dispatch_consumer;
 pub mod task_event_consumer;
@@ -148,7 +151,17 @@ pub async fn init() -> Result<()> {
     aop::registry().register_consumer(Arc::new(
         think_round_stats_consumer::ThinkRoundStatsConsumer::new(),
     ))?;
+    // 策略执行裁决 → DuckDB policy_decision_events（命中率 / 归因统计）
+    aop::registry().register_consumer(Arc::new(
+        policy_exec_stats_consumer::PolicyExecStatsConsumer::new(),
+    ))?;
     aop::registry().register_consumer(Arc::new(task_event_consumer::TaskEventConsumer::new()))?;
+    // 标准产物事件 → 按 kind 路由到具体通知（当前：反射产物触发快照重载）
+    aop::registry().register_consumer(Arc::new(
+        artifact_event_consumer::ArtifactEventConsumer::new(),
+    ))?;
+    // 技能变更事件 → 反射协议文件更新时重编译产物（默认同步，写链路内完成）
+    aop::registry().register_consumer(Arc::new(skill_event_consumer::SkillEventConsumer::new()))?;
     // 任务完成交付：Sync 内联落消息（详见 task_completion_consumer 文件头）。
     // ⚠️ 与上面的 Async 消费者订阅同一 topic，职责不重叠：那边只做 DAG 补发。
     aop::registry().register_consumer(Arc::new(

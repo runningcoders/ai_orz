@@ -5,6 +5,7 @@
 
 use crate::models::events::AgentStateEvent;
 use crate::pkg::RequestContext;
+use common::enums::AgentRuntimeMode;
 use common::enums::AgentRuntimeState;
 use common::enums::ThinkingScene;
 use dashmap::DashMap;
@@ -41,6 +42,11 @@ pub enum CerebellumGuardVerdict {
 #[derive(Debug, Clone)]
 pub struct AgentRuntimeInfo {
     pub state: AgentRuntimeState,
+    /// 运行模式（与 state 正交）
+    ///
+    /// ⚠️ `Reflex` 是常驻的：不随 `set_idle` / `set_busy` / `set_resting` 变化，
+    /// 只由 `enter_reflex` / `exit_reflex` 显式切换。Busy + Reflex 合法（边打边想）。
+    pub mode: AgentRuntimeMode,
     /// 当前处理的消息 ID（仅 Busy 时有效）
     pub current_message_id: Option<String>,
     /// 状态开始时间戳（毫秒）
@@ -88,6 +94,7 @@ impl Default for AgentRuntimeInfo {
     fn default() -> Self {
         Self {
             state: AgentRuntimeState::Idle,
+            mode: AgentRuntimeMode::Standard,
             current_message_id: None,
             state_started_at: 0,
             task_id: None,
@@ -525,6 +532,55 @@ impl AgentRuntimeStateManager {
         }
         self.notify_state_change(agent_id, state_str(from_state), "resting", None);
         true
+    }
+
+    /// 进入反射模式（常驻快通道）
+    ///
+    /// 与 [`try_set_busy`](Self::try_set_busy) 的区别：mode 是**正交维度**，不做
+    /// `is_unavailable()` 抢占判定——反射不占用「一次性认知 run」的状态位。
+    /// 因此 Busy + Reflex 是合法组合（慢通道唤醒不打断快通道 tick）。
+    ///
+    /// 返回 true 表示模式确实发生了变化（Standard → Reflex）；已经是 Reflex 时为 false。
+    /// ⚠️ 不触碰 state / think_runtime / 业务上下文字段，也不发 state 变更事件。
+    pub fn enter_reflex(&self, agent_id: &str) -> bool {
+        let mut entry = self.states.entry(agent_id.to_string()).or_default();
+        if entry.mode == AgentRuntimeMode::Reflex {
+            return false;
+        }
+        entry.mode = AgentRuntimeMode::Reflex;
+        true
+    }
+
+    /// 退出反射模式，回到常规模式
+    ///
+    /// 返回 true 表示模式确实发生了变化（Reflex → Standard）。
+    /// ⚠️ 与 `enter_reflex` 对称：不触碰 state，不取消正在跑的慢通道思考。
+    pub fn exit_reflex(&self, agent_id: &str) -> bool {
+        let mut entry = self.states.entry(agent_id.to_string()).or_default();
+        if entry.mode == AgentRuntimeMode::Standard {
+            return false;
+        }
+        entry.mode = AgentRuntimeMode::Standard;
+        true
+    }
+
+    /// 获取 Agent 运行模式（条目不存在时为 Standard）
+    pub fn get_mode(&self, agent_id: &str) -> AgentRuntimeMode {
+        self.states
+            .get(agent_id)
+            .map(|entry| entry.mode)
+            .unwrap_or(AgentRuntimeMode::Standard)
+    }
+
+    /// 列出处于 reflex 模式的 Agent（供会话监督者读期望态）
+    ///
+    /// ⚠️ 只读 id，不克隆运行时快照；不存在的条目天然不在集合内。
+    pub fn list_reflex_agents(&self) -> Vec<String> {
+        self.states
+            .iter()
+            .filter(|entry| entry.value().mode == AgentRuntimeMode::Reflex)
+            .map(|entry| entry.key().clone())
+            .collect()
     }
 
     /// 获取 Agent 运行时信息

@@ -54,6 +54,61 @@ fn decision_class(decision: &str) -> &'static str {
     }
 }
 
+/// 反射决策来源 → 中文文案（未知来源原样透出）
+fn reflex_source_label(source: &str) -> &str {
+    match source {
+        "ruleset" => "规则直判",
+        "cerebellum" => "小脑裁决",
+        "fallback" => "降级回退",
+        "unavailable" => "不可决策",
+        other => other,
+    }
+}
+
+/// 反射 round 的输入/输出详情：摘要平铺，细节折叠。
+///
+/// 规则直判只有摘要；升级小脑才带 request/weights/needs_reflection。
+/// 这里不拆分字段，避免前端为每种场景各写一套渲染又和后端详情漂移。
+#[component]
+fn ReflexRoundDetail(value: serde_json::Value) -> Element {
+    let source = value
+        .get("source")
+        .and_then(|v| v.as_str())
+        .unwrap_or("reflex")
+        .to_string();
+    let needs_reflection = value
+        .pointer("/cerebellum/needs_reflection")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let frame_kind = value
+        .get("kind")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
+    let sampled = frame_kind == "sample";
+    let changed = frame_kind == "change";
+    let detail = serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string());
+    rsx! {
+        div { class: "rounded border border-base-300/70 bg-base-100 p-1.5 space-y-1",
+            div { class: "flex items-center gap-2 flex-wrap",
+                span { class: "badge badge-xs badge-info badge-soft", "{reflex_source_label(&source)}" }
+                if sampled {
+                    span { class: "badge badge-xs badge-ghost", "抽样摘要" }
+                }
+                if changed {
+                    span { class: "badge badge-xs badge-success badge-soft", "明显变化" }
+                }
+                if needs_reflection {
+                    span { class: "badge badge-xs badge-warning badge-soft", "待反思" }
+                }
+            }
+            details {
+                summary { class: "cursor-pointer text-[11px] text-base-content/50", "输入 / 输出详情" }
+                pre { class: "mt-1 whitespace-pre-wrap break-all text-[11px] text-base-content/60", "{detail}" }
+            }
+        }
+    }
+}
+
 /// 工具执行状态 → 中文文案
 fn tool_status_label(status: &str) -> &str {
     match status {
@@ -269,32 +324,47 @@ pub fn ThinkRoundsTimeline(rounds: Vec<ThinkTraceRoundDto>) -> Element {
                             .is_some_and(|t| needs_expand(t, TEXT_PREVIEW_CHARS));
                         let reasoning = r.reasoning.clone();
                         let tools = r.tool_calls.clone();
+                        let reflex = r.reflex.clone();
                         rsx! {
                             div {
                                 key: "{round_no}",
                                 class: "rounded-md border border-base-300 bg-base-200/40 p-2 space-y-1.5",
-                                // 顶行：左侧轮次/裁决 → 中间 token 2×2 → 右侧强度/耗时上下两行
-                                div { class: "flex flex-wrap items-start gap-2",
-                                    // 轮次 + 裁决竖排，撑满两行高度（与右侧 token 网格等高）
-                                    div { class: "flex flex-col items-start justify-center gap-1 shrink-0 self-stretch",
-                                        span { class: "text-sm font-semibold whitespace-nowrap leading-none", "第 {round_no} 轮" }
-                                        if let Some(decision) = decision.clone() {
-                                            span { class: decision_class(&decision), "{decision_label(&decision)}" }
+                                // 顶行：普通图轮次显示 token/强度；反射轮次只有动作与耗时
+                                if let Some(reflex_detail) = reflex.clone() {
+                                    div { class: "flex flex-wrap items-center gap-2",
+                                        div { class: "flex flex-col items-start justify-center gap-1 shrink-0",
+                                            span { class: "text-sm font-semibold whitespace-nowrap leading-none", "第 {round_no} 次操作" }
+                                            if let Some(decision) = decision.clone() {
+                                                span { class: decision_class(&decision), "{decision_label(&decision)}" }
+                                            }
+                                        }
+                                        span {
+                                            class: "ml-auto text-[11px] text-base-content/50 font-mono",
+                                            title: "本次决策耗时",
+                                            "{format_duration(r.duration_ms)}"
                                         }
                                     }
-                                    // token 明细 2×2：与折叠态概览共用同一组件（此处是单轮值）
-                                    TokenBadgeGrid {
-                                        input_tokens: r.input_tokens,
-                                        cached_tokens: r.cached_tokens,
-                                        output_tokens: r.output_tokens,
-                                        reasoning_tokens: r.reasoning_tokens,
-                                    }
-                                    // 右端两行：上强度标签、下耗时（与折叠态概览共用组件）
-                                    IntensityDurationColumn {
-                                        intensity: r.thinking_intensity,
-                                        duration_ms: r.duration_ms,
-                                        scope: "本轮",
-                                        intensity_note: None,
+                                    ReflexRoundDetail { value: reflex_detail }
+                                } else {
+                                    div { class: "flex flex-wrap items-start gap-2",
+                                        div { class: "flex flex-col items-start justify-center gap-1 shrink-0 self-stretch",
+                                            span { class: "text-sm font-semibold whitespace-nowrap leading-none", "第 {round_no} 轮" }
+                                            if let Some(decision) = decision.clone() {
+                                                span { class: decision_class(&decision), "{decision_label(&decision)}" }
+                                            }
+                                        }
+                                        TokenBadgeGrid {
+                                            input_tokens: r.input_tokens,
+                                            cached_tokens: r.cached_tokens,
+                                            output_tokens: r.output_tokens,
+                                            reasoning_tokens: r.reasoning_tokens,
+                                        }
+                                        IntensityDurationColumn {
+                                            intensity: r.thinking_intensity,
+                                            duration_ms: r.duration_ms,
+                                            scope: "本轮",
+                                            intensity_note: None,
+                                        }
                                     }
                                 }
                                 // 推理摘要：先给预览，超长折叠
@@ -417,6 +487,8 @@ pub fn RoundStatsLine(
     finished: bool,
     steps: usize,
     advisor_calls: usize,
+    reflex_total_decisions: Option<usize>,
+    reflex_hit_stats: Option<common::api::ReflexHitStatsDto>,
 ) -> Element {
     let stats = summarize_rounds(&rounds);
     let progress = round_progress_label(&rounds, finished);
@@ -429,6 +501,49 @@ pub fn RoundStatsLine(
             stats.recorded, stats.last_round
         )
     };
+    // 反射会话的 round 是「一次决策」，没有 token/强度，别显示成一片 0。
+    let is_reflex = !rounds.is_empty() && rounds.iter().all(|r| r.reflex.is_some());
+    if is_reflex {
+        return rsx! {
+            div { class: "mt-1.5 flex flex-wrap items-center gap-2",
+                span { class: "badge badge-xs badge-info badge-soft", "反射操作" }
+                // 普通帧抽样后，展开的轮次只是样本；总数以会话收尾事实为准。
+                if let Some(total) = reflex_total_decisions {
+                    span { class: "text-[11px] text-base-content/70",
+                        "共 {total} 次决策 · 展开 {stats.recorded} 帧摘要"
+                    }
+                } else {
+                    span { title: "{progress_title}", "{progress}" }
+                }
+                // 命中快照（会话收尾落盘）：QPS 是会话平均值，命中规则数来自
+                // action_key 去重集合。未抽中帧也计入，所以数字是精确值。
+                if let Some(hit) = reflex_hit_stats {
+                    if let Some(qps) = hit.avg_qps {
+                        span {
+                            class: "text-[11px] text-base-content/60 font-mono",
+                            title: "会话平均 QPS = 决策帧数 / 会话耗时",
+                            "{qps:.1} QPS"
+                        }
+                    }
+                    if !hit.hits.is_empty() {
+                        span {
+                            class: "text-[11px] text-base-content/60",
+                            title: "命中过的规则动作数（action_key 去重）",
+                            "命中 {hit.hits.len()} 类规则"
+                        }
+                    }
+                }
+                if stats.duration_ms > 0 {
+                    span { class: "text-[11px] text-base-content/50 font-mono",
+                        "累计 {format_duration(stats.duration_ms)}"
+                    }
+                }
+                if !finished {
+                    span { class: "text-[11px] text-base-content/50", "会话进行中" }
+                }
+            }
+        };
+    }
     rsx! {
         div { class: "mt-1.5 flex flex-wrap items-start gap-2",
             // 左栏：对应时间线的「第 N 轮 + 裁决」竖排

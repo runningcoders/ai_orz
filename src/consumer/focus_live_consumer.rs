@@ -1,6 +1,6 @@
 //! 专注浮层实时消费者（AOP Sync）
 //!
-//! 把「思考图骨架 / 轮次输出 / 工具开始与结束 / 小脑决策」投影成**客户端可见**
+//! 把「思考图骨架 / 轮次输出 / 工具开始与结束 / 小脑决策 / 反射响应」投影成**客户端可见**
 //! 的最小字段集，再按 `agent_id` 转发到进程内 broadcast，由 SSE handler 推给前端。
 //!
 //! 为什么是 Sync：入队会让实时图慢一拍；这里只做一次 JSON 字符串转发，
@@ -47,6 +47,8 @@ impl Consumer for FocusLiveConsumer {
             Subscription::new(EventTopic::AgentToolExecuted),
             Subscription::new(EventTopic::AgentThinkRound),
             Subscription::new(EventTopic::AgentCerebellumDecided),
+            // 反射快通道响应：同样按 agent_id 路由到专注浮层 SSE
+            Subscription::new(EventTopic::AgentReflexOutput),
         ]
     }
 

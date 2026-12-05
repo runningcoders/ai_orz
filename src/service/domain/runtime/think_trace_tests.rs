@@ -39,6 +39,9 @@ fn entry(run_id: &str, agent_id: &str, created_at: u64) -> ThinkTraceEntry {
         fact: None,
         rounds: Vec::new(),
         partial: false,
+        close_reason: None,
+        reflex_total_decisions: None,
+        reflex_hit_stats: None,
         partial_round_count: 0,
     }
 }
@@ -332,6 +335,7 @@ fn entry_round_trips_round_details() {
         duration_ms: 900,
         decision: Some("continue".to_string()),
         thinking_intensity: Some(ThinkingIntensity::new(42)),
+        reflex: None,
     }];
 
     let json = serde_json::to_string(&trace).unwrap();
@@ -1198,4 +1202,145 @@ fn sidecar_think_rebuilds_corrupted_index() {
     );
     assert_eq!(result.items.len(), 1, "坏行应触发全量重建，不吞记录");
     assert_eq!(result.items[0].run_id, "corrupt-run");
+}
+
+#[test]
+fn reflex_round_detail_survives_jsonl_serde() {
+    let round = ThinkTraceRound {
+        round: 3,
+        decision: Some("game_action_move.up".to_string()),
+        duration_ms: 42,
+        reflex: Some(serde_json::json!({
+            "source": "ruleset",
+            "ruleset": { "ranked_candidates": [["game_action_move.up", 0]] },
+        })),
+        ..Default::default()
+    };
+    let value = serde_json::to_value(&round).expect("serialize reflex round");
+    assert_eq!(value["reflex"]["source"], serde_json::json!("ruleset"));
+    let back: ThinkTraceRound = serde_json::from_value(value).expect("deserialize reflex round");
+    assert_eq!(back.reflex, round.reflex);
+    assert_eq!(back.decision, round.decision);
+}
+
+#[test]
+fn interrupted_close_reason_survives_run_merge() {
+    let base = tempdir().unwrap();
+    let date = today();
+
+    let mut running = entry("interrupted-run", "agent-interrupt", 1_000);
+    running.kind = TraceLineKind::Round;
+    running.partial = true;
+    write_entry(base.path(), "agent-interrupt", &date, &running);
+
+    let mut close = entry("interrupted-run", "agent-interrupt", 1_001);
+    close.kind = TraceLineKind::Close;
+    close.partial = false;
+    close.close_reason =
+        Some("reflex_session_interrupted: tick panicked: boom-from-tick".to_string());
+    write_entry(base.path(), "agent-interrupt", &date, &close);
+
+    let result = query(
+        base.path(),
+        ThinkTraceQuery {
+            agent_id: Some("agent-interrupt".to_string()),
+            run_id: Some("interrupted-run".to_string()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(result.items.len(), 1, "同 run 的多行应合成一条");
+    assert!(!result.items[0].partial, "中断收尾后不应再显示进行中");
+    assert_eq!(
+        result.items[0].close_reason.as_deref(),
+        Some("reflex_session_interrupted: tick panicked: boom-from-tick"),
+        "中断原因必须跨合并保留，否则前端看不到为什么断"
+    );
+}
+
+#[test]
+fn reflex_total_decisions_survives_merge_from_summary_fact() {
+    let mut base = entry("reflex-run", "agent-reflex", 1_000);
+    let summary = ThinkTraceEntry {
+        run_id: "reflex-run".to_string(),
+        agent_id: "agent-reflex".to_string(),
+        scene: "reflex".to_string(),
+        kind: TraceLineKind::Fact,
+        fact: Some("reflex_session_summary".to_string()),
+        reflex_total_decisions: Some(420),
+        created_at: 1_001,
+        ..Default::default()
+    };
+    merge_into(&mut base, summary);
+    assert_eq!(
+        base.reflex_total_decisions,
+        Some(420),
+        "会话总账若被合并丢掉，前端只能把抽样帧数当成决策次数"
+    );
+}
+
+#[test]
+fn reflex_hit_stats_survive_merge_and_keep_hit_counts() {
+    use std::collections::BTreeMap;
+
+    let mut base = entry("reflex-hit-run", "agent-reflex", 1_000);
+    let mut hits = BTreeMap::new();
+    hits.insert("notice#0".to_string(), 7);
+    hits.insert("focus#1".to_string(), 3);
+    let summary = ThinkTraceEntry {
+        run_id: "reflex-hit-run".to_string(),
+        agent_id: "agent-reflex".to_string(),
+        fact: Some("reflex_hit_summary".to_string()),
+        reflex_hit_stats: Some(super::ReflexHitStats {
+            session_id: "sid".to_string(),
+            decisions: 10,
+            elapsed_ms: 2_000,
+            avg_qps: Some(5.0),
+            hits: hits.clone(),
+        }),
+        ..Default::default()
+    };
+    merge_into(&mut base, summary);
+    let stats = base.reflex_hit_stats.expect("命中快照合并后不应丢失");
+    assert_eq!(stats.decisions, 10);
+    assert_eq!(stats.hits, hits, "未抽中帧的命中也应计入");
+    assert_eq!(stats.avg_qps, Some(5.0));
+}
+
+#[test]
+fn size_shards_are_discovered_and_date_filtered_by_prefix() {
+    use crate::pkg::jsonl::sidecar::JsonlSidecar;
+
+    let temp = tempdir().expect("tempdir");
+    let dir = temp.path().join("think_trace");
+    std::fs::create_dir_all(&dir).expect("create trace dir");
+    let date = today();
+    for name in [
+        format!("{date}.jsonl"),
+        format!("{date}-002.jsonl"),
+        format!("{date}-bad.jsonl"),
+        crate::pkg::jsonl::sidecar::INDEX_FILENAME.to_string(),
+    ] {
+        std::fs::write(dir.join(name), "").expect("create shard");
+    }
+
+    let sidecar = JsonlSidecar::<serde_json::Value>::new(dir);
+    assert_eq!(
+        sidecar.data_dates().expect("list shards"),
+        vec![date.clone(), format!("{date}-002")],
+        "按大小滚动出的分片必须可被查询发现，单文件总索引不能被当成数据分片"
+    );
+
+    let now_ms = chrono::Local::now().timestamp_millis().max(0) as u64;
+    assert!(think_trace_sidecar::date_in_range(
+        &format!("{date}-002"),
+        None,
+        Some(now_ms)
+    ));
+    // 明确跨到下一天的下界（+1ms 仍属当日，粗筛本就该放行）
+    let two_days_later = now_ms + 2 * 24 * 60 * 60 * 1_000;
+    assert!(!think_trace_sidecar::date_in_range(
+        &format!("{date}-002"),
+        Some(two_days_later),
+        None
+    ));
 }

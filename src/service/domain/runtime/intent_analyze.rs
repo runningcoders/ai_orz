@@ -13,6 +13,7 @@ use crate::models::message::Message;
 use crate::models::skill::SkillPo;
 use crate::pkg::request_context::RequestContext;
 use crate::service::domain::runtime::RuntimeDomainImpl;
+use crate::service::domain::runtime::RuntimeIntent;
 use common::enums::ThinkingScene;
 use common::error::{Result, err};
 
@@ -24,7 +25,6 @@ use super::think_loop::memory_index_budget_for;
 use super::types::config_resolve;
 use super::types::{IntentAnalysis, ThinkingOptions};
 
-/// 意图识别阶段的可选追加/回写能力
 pub(crate) struct IntentPhaseInput<'a> {
     /// 增量修订入参：上次完整结论 + 新增输入（首次识别为 `None`）
     pub revision: Option<&'a super::inbox::IntentRevision>,
@@ -155,6 +155,7 @@ impl RuntimeDomainImpl {
                     initial_messages,
                     &tool_descriptors,
                 )
+                .with_brain_dal(self.brain_dal_handle())
                 .with_rounds(config_resolve::intent_analyze_max_rounds(agent), 0)
                 .with_monitoring(&think_runtime, &policy),
             )
@@ -184,6 +185,8 @@ impl RuntimeDomainImpl {
         };
 
         // 10. 解析 IntentAnalysis JSON（6 级降级，全部失败则返回 Err，由调用方降级）
+        //     retrieved_context 完全由大脑在本阶段检索后精选产出：系统不再机械追加
+        //     用户认知种子，Phase 2 也不再二次宽召回覆盖它。
         parse_intent_analysis_json(&final_text)
     }
 }
@@ -326,6 +329,7 @@ fn try_lenient_parse(s: &str) -> Option<IntentAnalysis> {
     let key_terms = extract_str_arr("key_terms");
     let resolutions = extract_str_arr("resolutions");
     let retrieved_context = extract_str_arr("retrieved_context");
+    let related_skills = extract_str_arr("related_skills");
     let need_clarification = extract_str_arr("need_clarification");
     let direct_answer = val
         .get("direct_answer")
@@ -350,6 +354,7 @@ fn try_lenient_parse(s: &str) -> Option<IntentAnalysis> {
         key_terms,
         resolutions,
         retrieved_context,
+        related_skills,
         need_clarification,
         direct_answer,
         summary,
@@ -404,4 +409,22 @@ pub fn extract_first_json_object(s: &str) -> Option<&str> {
         i += 1;
     }
     None
+}
+
+#[async_trait::async_trait]
+impl RuntimeIntent for RuntimeDomainImpl {
+    async fn analyze_input_intent_inner(
+        &self,
+        ctx: RequestContext,
+        agent: &Agent,
+        message: &Message,
+        options: &ThinkingOptions,
+        trace_id: &str,
+        extra: IntentPhaseInput<'_>,
+    ) -> Result<IntentAnalysis> {
+        RuntimeDomainImpl::analyze_input_intent_inner(
+            self, ctx, agent, message, options, trace_id, extra,
+        )
+        .await
+    }
 }

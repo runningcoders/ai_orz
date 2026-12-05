@@ -81,6 +81,22 @@ pub enum EventTopic {
     A2aPollRequested,
     /// `memory.terms.written`（记忆沉淀词条落库，供写后认证 + 漂移记账消费）
     MemoryTermsWritten,
+    /// `policy.exec`（策略执行裁决：策略名 / 关键摘要 / 结果，转 DuckDB 统计）
+    PolicyExec,
+    /// `agent.reflex.input`（反射快通道输入，单一输入网关发布）
+    AgentReflexInput,
+    /// `agent.reflex.output`（反射快通道响应，ReflexHost 发布）
+    AgentReflexOutput,
+    /// `artifact.created`（标准产物创建事件，产物提供方发布）
+    ArtifactCreated,
+    /// `artifact.updated`（标准产物更新事件，产物提供方发布）
+    ArtifactUpdated,
+    /// `skill.created`（技能创建，技能域发布）
+    SkillCreated,
+    /// `skill.updated`（技能更新：元数据 / 批量文件 / 单文件，技能域发布）
+    SkillUpdated,
+    /// `skill.deleted`（技能删除，技能域发布）
+    SkillDeleted,
 }
 
 impl EventTopic {
@@ -109,6 +125,14 @@ impl EventTopic {
         EventTopic::FederationInboundOther,
         EventTopic::A2aPollRequested,
         EventTopic::MemoryTermsWritten,
+        EventTopic::PolicyExec,
+        EventTopic::AgentReflexInput,
+        EventTopic::AgentReflexOutput,
+        EventTopic::ArtifactCreated,
+        EventTopic::ArtifactUpdated,
+        EventTopic::SkillCreated,
+        EventTopic::SkillUpdated,
+        EventTopic::SkillDeleted,
     ];
 
     /// 线格式：与历史 `EventKind` 的字符串一致
@@ -140,6 +164,14 @@ impl EventTopic {
             EventTopic::FederationInboundOther => "federation.inbound.other",
             EventTopic::A2aPollRequested => "a2a.poll.requested",
             EventTopic::MemoryTermsWritten => "memory.terms.written",
+            EventTopic::PolicyExec => "policy.exec",
+            EventTopic::AgentReflexInput => "agent.reflex.input",
+            EventTopic::AgentReflexOutput => "agent.reflex.output",
+            EventTopic::ArtifactCreated => "artifact.created",
+            EventTopic::ArtifactUpdated => "artifact.updated",
+            EventTopic::SkillCreated => "skill.created",
+            EventTopic::SkillUpdated => "skill.updated",
+            EventTopic::SkillDeleted => "skill.deleted",
         }
     }
 
@@ -171,6 +203,14 @@ impl EventTopic {
             "federation.inbound.other" => Some(EventTopic::FederationInboundOther),
             "a2a.poll.requested" => Some(EventTopic::A2aPollRequested),
             "memory.terms.written" => Some(EventTopic::MemoryTermsWritten),
+            "policy.exec" => Some(EventTopic::PolicyExec),
+            "agent.reflex.input" => Some(EventTopic::AgentReflexInput),
+            "agent.reflex.output" => Some(EventTopic::AgentReflexOutput),
+            "artifact.created" => Some(EventTopic::ArtifactCreated),
+            "artifact.updated" => Some(EventTopic::ArtifactUpdated),
+            "skill.created" => Some(EventTopic::SkillCreated),
+            "skill.updated" => Some(EventTopic::SkillUpdated),
+            "skill.deleted" => Some(EventTopic::SkillDeleted),
             _ => None,
         }
     }

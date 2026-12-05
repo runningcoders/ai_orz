@@ -154,10 +154,15 @@ impl ThinkNode for IntentNode {
                     prev.direct_answer.clear();
                     prev.need_clarification.clear();
                     prev.retrieved_context.clear();
+                    prev.related_skills.clear();
+                    // 清空后必须留自主检索提示：新输入的知识集合无人预取。
+                    prev.mark_unanalyzed();
                     input.inbox_fallback_revision(batch);
                     (prev, format!("failed: {e}"))
                 } else {
-                    (IntentAnalysis::default(), format!("failed: {e}"))
+                    let mut degraded = IntentAnalysis::default();
+                    degraded.mark_unanalyzed();
+                    (degraded, format!("failed: {e}"))
                 }
             }
         };

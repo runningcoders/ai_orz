@@ -21,6 +21,7 @@
 > - [docs/diagrams/ai-orz-tools.html](docs/diagrams/ai-orz-tools.html) — 工具与技能专题图（三层调用 / 授权 / 技能装配）
 > - [docs/diagrams/ai-orz-tool-context.html](docs/diagrams/ai-orz-tool-context.html) — 工具调用上下文（身份）数据流转专题图（声明 / 解析 / 注入 / 使用四层）
 > - [docs/diagrams/ai-orz-aop.html](docs/diagrams/ai-orz-aop.html) — 异步基建专题图（AOP 生产消费事件中心 · 20 处消费者注册）
+> - [docs/diagrams/ai-orz-reflex.html](docs/diagrams/ai-orz-reflex.html) — 反射模式专题图（五段主链路 / 快慢双环 / 三型关键帧 / 载体分工 / 主动拉取与帧记忆）
 > - [docs/diagrams/ai-orz-org-federation.html](docs/diagrams/ai-orz-org-federation.html) — 组织与权限专题图（含联邦组网）
 > - [docs/diagrams/ai-orz-task-project.html](docs/diagrams/ai-orz-task-project.html) — 任务与项目专题图（六态状态机 / 验收闭环 / DAG 依赖就绪判定 / 制品）
 > - [docs/diagrams/ai-orz-messaging.html](docs/diagrams/ai-orz-messaging.html) — 对话与消息专题图（渠道入站 / 入站过滤 / 消息编排 / SSE）
@@ -307,7 +308,7 @@ data/
 |------|------|------|
 | 轮次编排 | [src/service/domain/runtime/think_loop.rs](src/service/domain/runtime/think_loop.rs) | 851 行；一轮 = 一次完整的「思考 → 动作 → 再思考」循环 |
 | 阶段编排引擎 | [src/pkg/think_path/](src/pkg/think_path/) | 13 个文件 / 2,499 行（engine / arbiter / blueprint / policy / run / strategy） |
-| 落盘出口 | [src/service/domain/runtime/think_trace.rs](src/service/domain/runtime/think_trace.rs) | 855 行（+ 旁车索引 191 行）；轮级 append-only，两段式（partial 增量行 + 收尾全量行）；查询走旁车索引 `.jsonl.idx`（索引过滤 + 按字节偏移 seek 只读命中行） |
+| 落盘出口 | [src/service/domain/runtime/think_trace.rs](src/service/domain/runtime/think_trace.rs) | 轮级 append-only，两段式（partial 增量行 + 收尾全量行）；查询走单文件旁车索引 `index.idx`（记录带分片键，索引过滤 + 按字节偏移 seek 只读命中行） |
 | 查询入口 | [src/handlers/hr/agent/query_think_traces.rs](src/handlers/hr/agent/query_think_traces.rs) | 作用域守门：按 agent / project / task 维度收口 |
 | 统计消费 | [src/consumer/think_round_stats_consumer.rs](src/consumer/think_round_stats_consumer.rs) | 订阅轮次事件做用量统计 |
 | 前端消费 | [frontend/src/utils/think_path_graph.rs](frontend/src/utils/think_path_graph.rs)、`frontend/src/components/chat/` 下的轨迹时间线、轨迹面板与小脑轨迹表 | 五文件合计 4,114 行（886 + 607 + 1,809 + 504 + 308） |
@@ -371,6 +372,8 @@ data/
 | 崩溃恢复 | 服务启动自动从数据库恢复所有 pending 事件 |
 | 优先级排序 | 按 `priority DESC, created_at ASC` 排序，高优先级先出队 |
 | 顺序保证 | 相同 `order_key` 保证顺序处理，不同 `order_key` 可以并行 |
+| 有序队列归属 | Agent 消息整条留在 `gates[agent_id]`，`global` 只放 ungated 事件；worker 只从**空闲 key 的队首**取 |
+| 出队门禁 | 忙碌 / Reflex 下上下文不匹配的消息不出队、不 nack，保持 Pending 安静等待，模式回退后自然被取走 |
 | 并发模型 | Tokio 任务调度，相同 key 顺序锁保证顺序 |
 
 ---

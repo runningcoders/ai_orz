@@ -278,6 +278,49 @@ fn schedule_tools_are_neural_reachable() {
     }
 }
 
+/// 护栏：reflex 自切工具必须对所有 Agent 可达（neural + reflex）。
+///
+/// 它们只挂 `reflex` 时会掉进和日程工具一样的死工具陷阱：
+/// `reflex` 不在 `BASE_AGENT_PACKS` / `installed_tags` ⇒ 工具面里看不到；
+/// 而 `ThinkingScene::Reflex` 白名单也包含 neural，不冲突。
+#[test]
+fn reflex_self_switch_tools_are_reachable() {
+    let registry = crate::pkg::tool_registry::get_registry();
+    for id in ["enter_reflex", "exit_reflex"] {
+        let factory = registry
+            .get_builtin_factory(id)
+            .unwrap_or_else(|| panic!("builtin tool {} not registered", id));
+        let tags = factory.create_po().get_tags();
+        assert!(
+            tags.iter().any(|t| t == "neural") && tags.iter().any(|t| t == "reflex"),
+            "{id} 必须带 neural + reflex tag（否则 Agent 无法自行切换模式）。实际 tags={tags:?}"
+        );
+    }
+}
+
+/// 护栏：Reflex 产物链路的「写索引 + 注册发布」必须对同一批 Agent 可达。
+///
+/// `reflex_tail` 要求先 `fs_write` 落索引、再 `register_artifact_from_path`
+/// 注册触发编译发布。前者只带 `fs`；后者原先只带 `project_management`，
+/// 两个包在预置 Agent 上没有交集 ⇒ 发布步骤全是空引导且不报错（工具不在
+/// 工具面里）。给注册工具同挂 `fs` 后，装了 fs 包的 Agent 同时拿到两端。
+#[test]
+fn reflex_artifact_publish_chain_is_reachable_with_fs_pack() {
+    let registry = crate::pkg::tool_registry::get_registry();
+    // fs_* 由 `pkg::init()` 注册，单测单独跑时不会走初始化；这里显式补齐（幂等）。
+    crate::pkg::tool_registry::builtin::register_all(registry);
+    for id in ["fs_read", "fs_write", "register_artifact_from_path"] {
+        let factory = registry
+            .get_builtin_factory(id)
+            .unwrap_or_else(|| panic!("tool {id} not registered"));
+        let tags = factory.create_po().get_tags();
+        assert!(
+            tags.iter().any(|t| t == "fs"),
+            "{id} 必须带 fs tag（Reflex 产物链路：写文件 + 注册产物同包可达）。实际 tags={tags:?}"
+        );
+    }
+}
+
 #[test]
 fn message_tools_are_neural_reachable() {
     let registry = crate::pkg::tool_registry::get_registry();

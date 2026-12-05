@@ -14,6 +14,7 @@ use super::response::to_detail;
     name = "Get Skill Details",
     description = "Get one skill's full detail by ID, including metadata (name, description, tags, category, status), the main skill.md content, and its file list. Fails with NotFound if the skill does not exist.",
     params = "common::api::GetSkillRequest",
+    neural,
     tags = "skill_management"
 )]
 #[generate_http_handler]

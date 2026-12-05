@@ -23,7 +23,7 @@
 #[path = "think_trace_sidecar.rs"]
 mod think_trace_sidecar;
 
-use crate::pkg::jsonl::writer::DailyJsonlWriter;
+use crate::pkg::jsonl::writer::{DailyJsonlWriter, JsonlShardPolicy};
 use crate::pkg::paths;
 use common::api::{PagedResult, PaginationParams};
 use common::enums::ThinkingIntensity;
@@ -41,6 +41,17 @@ pub const MAX_THINK_TRACE_QUERY_LIMIT: usize = 100;
 
 /// 未显式指定 limit 时的默认页大小
 pub const DEFAULT_THINK_TRACE_QUERY_LIMIT: usize = 20;
+
+/// think trace 按大小滚动的阈值（64 MiB）。
+///
+/// 大脑思考慢，单轮间隔长、每轮体量大；reflex 快通道则相反——单轮小但极高频。
+/// 两者共用同一条落盘出口，因此按大小分片对整条 think trace 生效，而不是只给
+/// reflex 开小灶。滚动只发生在行边界，单轮允许超限（见 `JsonlShardPolicy`）。
+///
+/// 取 64 MiB 是三者的折中：旁车索引约为原文的 3~7%（64 MiB 原文配 2~4 MiB 索引），
+/// 查询整索引读入内存仍可控；坏行重建是目录级全扫，单文件再大会拖慢重建；同时
+/// 分片数比 16 MiB 少 4 倍，降低 inode / 遍历开销。
+pub const THINK_TRACE_SHARD_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
 static BASE_DATA_PATH: OnceLock<PathBuf> = OnceLock::new();
 
@@ -64,7 +75,10 @@ pub fn append(agent_id: &str, entry: &serde_json::Value) -> anyhow::Result<bool>
             serde_json::Value::from(chrono::Utc::now().timestamp_millis().max(0) as u64);
     }
     let trace_dir = paths::agent_think_trace_dir(base, agent_id);
-    let writer = DailyJsonlWriter::new(&trace_dir);
+    let writer = DailyJsonlWriter::with_policy(
+        &trace_dir,
+        JsonlShardPolicy::MaxBytes(THINK_TRACE_SHARD_MAX_BYTES),
+    );
     let sidecar = ThinkSidecar::new(trace_dir);
     // 原文 append + 索引 append 在同一把 APPEND_LOCK 临界区内；索引写失败只告警，
     // 原文已落盘，读路径会补齐。
@@ -403,6 +417,25 @@ impl Drop for TraceFinishGuard {
 
 /// 一次轮级思考循环的轨迹条目
 ///
+/// reflex 会话的规则命中聚合（收尾时随 `reflex_hit_summary` fact 落盘）
+///
+/// `hits` 的 key 是 `action_key`（`RankedHit` 无独立规则 id，重排规则树会改变
+/// priority，故只认稳定的 binding key），值为命中帧数；`decisions` 是参与统计的
+/// 总帧数，`avg_qps` 由耗时换算。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ReflexHitStats {
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub decisions: usize,
+    #[serde(default)]
+    pub elapsed_ms: u64,
+    #[serde(default)]
+    pub avg_qps: Option<f64>,
+    #[serde(default)]
+    pub hits: std::collections::BTreeMap<String, usize>,
+}
+
 /// 字段名与落盘 JSON 一一对应；`#[serde(default)]` 让历史行/字段扩展时仍可读取。
 /// 唯一的例外是 `partial_round_count` —— 它是查询合并期的内部状态，不落盘。
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -477,6 +510,29 @@ pub struct ThinkTraceEntry {
     /// 本字段只回答「查询合并后的结果是否仍是半成品」。
     #[serde(default)]
     pub partial: bool,
+    /// 收尾原因（`kind=close` 行写入）：正常停止 / 异常中断（含原因）。
+    ///
+    /// 异常中断时前缀为 `reflex_session_interrupted`，前端据此标「中断」，
+    /// 不必把整段原因塞进中文文案。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub close_reason: Option<String>,
+    /// reflex 会话总决策数（`kind=fact, fact=reflex_session_summary` 行写入）
+    ///
+    /// 普通帧按间隔抽样后，`rounds` 只是稀疏样本；这个字段给出真实总数，
+    /// 前端不能再用「展开了几轮」冒充「判了几次」。别名对应 fact 平铺字段名。
+    #[serde(
+        default,
+        alias = "total_decisions",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reflex_total_decisions: Option<usize>,
+    /// reflex 规则命中聚合（`kind=fact, fact=reflex_hit_summary` 行写入）
+    ///
+    /// 载荷嵌在 `reflex_hit_stats` 对象下，不与检索事实 `retrieval` 的 `hits`
+    /// 数组撞名。未抽中的普通帧也计入 ⇒ 命中数是精确值，QPS 由
+    /// `decisions / elapsed_ms` 换算。历史数据没有该字段时为 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reflex_hit_stats: Option<ReflexHitStats>,
     /// 查询合并期内部状态：当前片段已累积的逐轮增量 `rounds` 条数（不落盘）
     ///
     /// 一次唤醒内可能因意图修订多次重跑，每个片段各自「N 行增量 + 1 行收尾」。
@@ -488,7 +544,7 @@ pub struct ThinkTraceEntry {
 }
 
 /// 单轮思考明细
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct ThinkTraceRound {
     /// 轮次编号（1-based，跨压缩累计）
     #[serde(default)]
@@ -525,6 +581,12 @@ pub struct ThinkTraceRound {
     /// 未来支持逐轮动态调整时无需改存储结构。
     #[serde(default)]
     pub thinking_intensity: Option<ThinkingIntensity>,
+    /// 反射快通道一轮决策的留痕（规则集摘要 / 小脑详情）
+    ///
+    /// 只有 `scene=reflex` 的轮次有值。普通图轮次不写该字段，前端据此切换
+    /// 「模型思考轮次」与「Agent 操作轮次」两种读法。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reflex: Option<serde_json::Value>,
 }
 
 /// run 内一次小脑调用的决策留痕
@@ -933,11 +995,25 @@ fn merge_into(base: &mut ThinkTraceEntry, next: ThinkTraceEntry) {
     if base.path.is_empty() {
         base.path = next.path;
     }
+    // reflex 会话总账由 fact 行写穿；它可能在 close 前也可能在 close 后到达，
+    // 只做覆盖式合并，不参与轮次/半成品语义。
+    if next.reflex_total_decisions.is_some() {
+        base.reflex_total_decisions = next.reflex_total_decisions;
+    }
+    // 命中聚合同样是覆盖式合并：一行 fact 给全量快照，不参与轮次语义。
+    if next.reflex_hit_stats.is_some() {
+        base.reflex_hit_stats = next.reflex_hit_stats;
+    }
+
     // 半成品标记只由收尾行关闭：写穿的事实行（`kind=fact`）随时可能追加到
     // 收尾行之后（例如 chain_reply 的留痕），它们**不能**把已完成轨迹重新标成
     // 半成品——前端靠这个位判断「还在跑」。
     if final_line {
         base.partial = false;
+        // 收尾原因随 close 行到达；老数据没有该字段时保留已有值。
+        if next.close_reason.is_some() {
+            base.close_reason = next.close_reason;
+        }
     }
 }
 

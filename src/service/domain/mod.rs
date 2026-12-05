@@ -35,8 +35,9 @@ pub fn init_all() {
 ///
 /// 与 `init_all()` 分离开的原因：基础数据通常需要 DB IO（必须 async），
 /// 而 `init_all()` 里有大量静态/单例注册逻辑，测试里常用同步 `Once::call_once` 调用它。
-/// 当前注入两项（均幂等）：
-/// - system：2 条系统级 cron triggers（agent_rest / project_followup）
+/// 当前注入三项（均幂等）：
+/// - system：系统级 cron triggers + 策略配置 seed（只补缺失、不覆盖）
+/// - organization：组织基础数据
 /// - finance：内置工具同步（新工具插入 + 存量记录所有权分界刷新），
 ///   保证版本升级后每次启动内置工具定义自动对齐代码
 pub async fn init_all_base_data() {

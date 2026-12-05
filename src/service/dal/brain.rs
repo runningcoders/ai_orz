@@ -433,6 +433,43 @@ pub(super) fn to_protocol(req: DecisionRequest) -> (Value, BTreeMap<String, Cere
     (req.state, questions)
 }
 
+/// 决策模型不支持视觉时的协议降级：从 content parts 中剔除图像 part，
+/// 并在首个 text part 尾部标注未展示张数（与 Cortex no-vision 降级同口径）。
+///
+/// 只处理数组形态（OpenAI vision content parts）；对象 / 字符串 state 原样返回，
+/// 其它场景的纯文本决策输入不受影响。返回 `(降级后的 state, 丢弃的图片数)`。
+pub(super) fn downgrade_state_without_vision(state: Value) -> (Value, usize) {
+    let Value::Array(parts) = state else {
+        return (state, 0);
+    };
+    let mut kept = Vec::with_capacity(parts.len());
+    let mut dropped = 0usize;
+    for part in parts {
+        if part.get("type").and_then(Value::as_str) == Some("image_url") {
+            dropped += 1;
+        } else {
+            kept.push(part);
+        }
+    }
+    if dropped == 0 {
+        return (Value::Array(kept), 0);
+    }
+    let note = format!("\n\n[图片附件：共 {dropped} 张未展示：当前决策模型不支持视觉输入]");
+    // 极端情况下状态只有图片没有文本：整段降级为一句占位，避免下发空数组。
+    if kept.is_empty() {
+        return (Value::String(note), dropped);
+    }
+    if let Some(part) = kept
+        .iter_mut()
+        .find(|part| part.get("type").and_then(Value::as_str) == Some("text"))
+        && let Some(text) = part.get("text").and_then(Value::as_str)
+    {
+        let text = format!("{text}{note}");
+        part["text"] = Value::String(text);
+    }
+    (Value::Array(kept), dropped)
+}
+
 /// 协议答案 → 引擎结论
 ///
 /// 三个变体一一对应，无损耗。`score` 的 `legend` / `probabilities` 不搬运：
@@ -892,6 +929,11 @@ impl BrainDal for BrainDalImpl {
             return DecisionOutcome::degraded(DegradedReason::NoProvider, elapsed_ms());
         };
 
+        // vision 能力位与 Cortex 共用同一份 provider 配置（缺省 false 保守降级）：
+        // 决策模型不支持图像时，把 state 里的视觉 part 剥掉并留一句占位说明，
+        // 避免直接把 image_url 发给不认它的 System One 端点。
+        let supports_vision = provider.config().supports_vision_or_default();
+
         // 单一超时预算：**场景级覆盖 > provider.config.timeout_ms > 全局缺省**
         // （DEFAULT_CEREBELLUM_TIMEOUT_MS = 3000ms；`chain_reply` 另行声明
         // 5000ms 场景覆盖，用于多读链内上下文）。
@@ -949,7 +991,24 @@ impl BrainDal for BrainDalImpl {
                     );
                     continue;
                 }
+                let scene = req.scene;
                 let (state, questions) = to_protocol(req);
+                let state = if supports_vision {
+                    state
+                } else {
+                    let (state, dropped) = downgrade_state_without_vision(state);
+                    if dropped > 0 {
+                        log_warn!(
+                            ctx,
+                            "brain_decide",
+                            scene = scene,
+                            dropped_images = dropped,
+                            "decision provider has no vision, image parts dropped: provider_id={}",
+                            provider.id
+                        );
+                    }
+                    state
+                };
                 // 容量侧自截**只在装配处做一次**：`cerebellum_context::render_within`
                 // 按比例表（`share::FRAME_BP` / `share::BODY_BP`）把正文裁到容量以内。
                 // 此处曾有一层 `shrink_state_to_capacity` 兜底，但它只认

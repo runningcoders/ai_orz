@@ -17,6 +17,7 @@ pub mod ontology;
 pub mod organization;
 pub mod organization_link;
 pub mod organization_pairing;
+pub mod policy;
 pub mod project;
 pub mod skill;
 pub mod task;
@@ -53,6 +54,7 @@ pub fn init_all() {
     organization::init();
     organization_link::init();
     organization_pairing::init();
+    policy::sqlite::init();
     user::init();
     user_credential::init();
     memory::init();

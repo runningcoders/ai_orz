@@ -562,6 +562,20 @@ fn static_outcome(policy_id: &str) -> AutoReplyRoute {
 /// | Agent 自触发 | `self_trigger` | Discard | 触发器以 Owner Agent 名义发给自己的消息，回给自己会无限自唤醒循环 |
 /// | 知会消息 | `agent_notify` | Discard | 发送方已声明无需回复；仅 Agent 来源生效，用户对话主干不受影响 |
 pub fn judge_static_reply_route(input: RouteInput<'_>) -> Option<AutoReplyRoute> {
+    judge_static_reply_route_with_event(input).0
+}
+
+/// 同 [`judge_static_reply_route`]，额外返回一条 `PolicyExecEvent` 供调用方发布。
+///
+/// 判定仍是同步纯函数（单测面不变），事件只作旁路留痕；async 调用方
+/// publish，命中 / 未命中都发。同步调用方（如 resolve_auto_reply_route）
+/// 保持原函数，不发事件——避免为留痕把同步链改成 async。
+pub fn judge_static_reply_route_with_event(
+    input: RouteInput<'_>,
+) -> (
+    Option<AutoReplyRoute>,
+    crate::models::events::PolicyExecEvent,
+) {
     let metrics = Metrics::new()
         .with(keys::FROM_ROLE, input.from_role.to_i32() as u64)
         .with(keys::FROM_ID, input.from_id)
@@ -570,10 +584,17 @@ pub fn judge_static_reply_route(input: RouteInput<'_>) -> Option<AutoReplyRoute>
         .with(keys::RAW_OUTPUT, input.raw_output);
 
     // Or 组：按声明顺序上浮首个命中（哨兵在前，领域规则按声明序兜底）
-    static_ruleset()
-        .evaluate(&metrics)
-        .first()
-        .map(|id| static_outcome(id))
+    let triggered = static_ruleset().evaluate(&metrics);
+    let event = crate::models::events::PolicyExecEvent::from_policy(
+        static_ruleset(),
+        &metrics,
+        triggered
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "none".to_string()),
+        !triggered.is_empty(),
+    );
+    (triggered.first().map(|id| static_outcome(id)), event)
 }
 
 /// Final 回发路由的协作压力判定段（防乒乓最后防线）

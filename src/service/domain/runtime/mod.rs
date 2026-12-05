@@ -14,10 +14,12 @@ use std::fmt::Debug;
 use std::sync::Arc;
 
 use crate::models::agent::Agent;
+use crate::models::cortex_types::ChatMessage;
 use crate::models::memory::{
     KnowledgePropertyPo, Memory, MemoryCreateParams, MemoryTrace, MemoryTracePosition,
 };
 use crate::models::message::Message;
+use crate::models::prompt_builder::PromptBuilder;
 use crate::pkg::request_context::RequestContext;
 use crate::pkg::tool_tracing::logger::ToolCallLogger;
 use crate::service::dal::agent::{A2aAgentDal, AgentDal, CodexAgentDal};
@@ -29,12 +31,27 @@ use crate::service::dal::ontology::OntologyDal;
 use crate::service::dal::tool::ToolDal;
 use crate::service::dal::user::UserDal;
 use crate::service::dao::memory::{MemoryQuery, MemorySearch};
+use common::enums::AgentRuntimeMode;
 use common::enums::AgentRuntimeState;
 use common::enums::ontology::PropertyTargetType;
 use common::error::Result;
 use common::ontology_property::{PropertyEntry, PropertyFilter, PropertySaveReport};
 
 // ==================== traits 定义 ===================
+
+/// 单个 Agent 运行时状态快照
+///
+/// 解构顺序：(state, mode, current_message_id, task_id, project_id, state_started_at, think_snapshot)
+/// 抽成别名仅为满足 clippy type_complexity，字段语义见 `AgentRuntimeInfo`。
+pub type RuntimeStatusSnapshot = (
+    AgentRuntimeState,
+    AgentRuntimeMode,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    i64,
+    Option<crate::pkg::agent_runtime_state::ThinkRuntimeSnapshot>,
+);
 
 /// Runtime Domain 总 trait
 ///
@@ -64,20 +81,39 @@ pub trait RuntimeDomain: Send + Sync + Debug {
     /// `cancel_thinking` 共用同一个实现，判据只写一遍。
     async fn cancel_thinking(&self, ctx: RequestContext, agent_id: &str) -> Result<CancelOutcome>;
 
+    /// 进入反射模式（翻正交状态位 + 确保会话启动；不抢占 Busy）
+    ///
+    /// 幂等：已经是 Reflex 时返回 `Unchanged(Reflex)`；目标不存在返回 `NotFound`。
+    async fn enter_reflex(
+        &self,
+        ctx: RequestContext,
+        agent_id: &str,
+    ) -> Result<mode::RuntimeModeOutcome>;
+
+    /// 退出反射模式（只清状态位，不取消正在跑的慢通道思考）
+    async fn exit_reflex(
+        &self,
+        ctx: RequestContext,
+        agent_id: &str,
+    ) -> Result<mode::RuntimeModeOutcome>;
+
+    /// 重新编译发布反射产物（工作区暂存 → 任务产物 → 刷新宿主快照）。
+    ///
+    /// 旁路思考中修复技能 `game.protocol.json` 后调用：重算 `protocol.json` 并落
+    /// 任务产物，保证下一步可用的操作集合与执行注册表一致。发布失败只告警，
+    /// 不阻断技能写入链路。
+    async fn republish_reflex_artifacts(
+        &self,
+        ctx: RequestContext,
+        agent_id: &str,
+        project_id: &str,
+        task_id: &str,
+    );
+
     /// 查询 Agent 运行时状态 + 思考运行时快照
     ///
     /// 返回 (state, current_message_id, task_id, project_id, state_started_at, think_runtime_snapshot)
-    fn get_runtime_status(
-        &self,
-        agent_id: &str,
-    ) -> (
-        AgentRuntimeState,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        i64,
-        Option<crate::pkg::agent_runtime_state::ThinkRuntimeSnapshot>,
-    );
+    fn get_runtime_status(&self, agent_id: &str) -> RuntimeStatusSnapshot;
 
     /// 查询运行中 Agent 列表（带过滤参数）
     fn list_runtime_agents(
@@ -379,6 +415,17 @@ pub trait RuntimeToolExecution: Send + Sync {
         args: serde_json::Value,
     ) -> std::result::Result<crate::models::tool::ToolExecutionResult, common::error::Error>;
 
+    /// Execute one tool by its globally unique name.
+    ///
+    /// 与 `call_tool_by_id` 共用后续编排（凭据注入 / 协议路由 / 轻量档打点），
+    /// 只在取工具实例时按 name 解析。产物 / IDL 里写稳定 name 即可，无需回填运行时 id。
+    async fn call_tool_by_name(
+        &self,
+        ctx: RequestContext,
+        tool_name: String,
+        args: serde_json::Value,
+    ) -> std::result::Result<crate::models::tool::ToolExecutionResult, common::error::Error>;
+
     /// Execute one already-loaded tool.
     ///
     /// Callers that already have a `Tool` should use this method to avoid a
@@ -447,6 +494,108 @@ pub trait RuntimeToolExecution: Send + Sync {
     ) -> common::api::RuntimeReady;
 }
 
+/// 记忆上下文 trait
+///
+/// 在基础记忆读写之上，补齐生命周期内部使用的历史 / 索引 / 沉淀参考查询
+/// 与轮次原文记账。继承 `RuntimeMemory`，复用其搜索、图谱、Trace 写入能力。
+#[async_trait]
+pub(crate) trait RuntimeMemoryContext: RuntimeMemory {
+    /// 基础记忆能力句柄（供需要 `&dyn RuntimeMemory` 的 helper 透传）
+    fn memory(&self) -> &dyn RuntimeMemory;
+
+    /// 压缩后下一轮补充的「更早记忆」摘要
+    async fn query_past_memories(
+        &self,
+        ctx: RequestContext,
+        agent_id: &str,
+        exclude_id: Option<&str>,
+    ) -> Vec<String>;
+
+    /// 沉淀 Prompt 的「近期已沉淀记忆」参考
+    async fn query_settled_reference(&self, ctx: RequestContext, agent_id: &str) -> Vec<String>;
+
+    /// 按锚点时间加载短期记忆索引窗口
+    async fn load_memory_index_window(
+        &self,
+        ctx: RequestContext,
+        agent_id: &str,
+        anchor_ts: i64,
+        budget_tokens: usize,
+    ) -> Result<Vec<Memory>>;
+
+    /// 简单轮次原文记账（返回写入的记忆 id）
+    async fn persist_turn_memory(
+        &self,
+        ctx: RequestContext,
+        agent_id: &str,
+        user_message: &str,
+        reply: &str,
+        trace_id: &str,
+        hard_cap: Option<usize>,
+    ) -> Option<String>;
+}
+
+/// Prompt 装配 trait
+///
+/// 按 Agent 类型选择 Local / Cli / Remote 的 PromptBuilder。
+pub(crate) trait RuntimePrompt: Send + Sync {
+    fn prompt_builder(&self, agent: &Agent) -> Box<dyn PromptBuilder>;
+}
+
+/// 轮级思考循环 trait
+///
+/// 只暴露「跑一次思考循环」这一能力；轮级图与工具执行封装在实现内部。
+#[async_trait]
+pub(crate) trait RuntimeThink: Send + Sync {
+    async fn run_think_loop(
+        &self,
+        params: types::ThinkLoopParams<'_>,
+    ) -> Result<types::ThinkLoopResult>;
+}
+
+/// 上下文压缩 trait
+#[async_trait]
+pub(crate) trait RuntimeCompaction: Send + Sync {
+    async fn compact_context(
+        &self,
+        ctx: RequestContext,
+        work_messages: &[ChatMessage],
+        agent: &Agent,
+        parent_trace_id: &str,
+        trace_ids: &[String],
+        mode: compaction::CompactMode,
+    ) -> Result<compaction::CompactOutcome>;
+}
+
+/// 意图分析 trait
+#[async_trait]
+pub(crate) trait RuntimeIntent: Send + Sync {
+    async fn analyze_input_intent_inner(
+        &self,
+        ctx: RequestContext,
+        agent: &Agent,
+        message: &Message,
+        options: &types::ThinkingOptions,
+        trace_id: &str,
+        extra: intent_analyze::IntentPhaseInput<'_>,
+    ) -> Result<types::IntentAnalysis>;
+}
+
+/// 中止收尾 trait
+#[async_trait]
+pub(crate) trait RuntimeAbort: Send + Sync {
+    async fn finalize_abort(
+        &self,
+        params: abort_summary::AbortFinalizeParams<'_>,
+    ) -> abort_summary::AbortOutcome;
+}
+
+impl RuntimePrompt for RuntimeDomainImpl {
+    fn prompt_builder(&self, agent: &Agent) -> Box<dyn PromptBuilder> {
+        RuntimeDomainImpl::prompt_builder(self, agent)
+    }
+}
+
 // ==================== 子模块  ====================
 // 注意：子模块必须在 trait 定义之后导入，这样子模块才能看到这些 trait
 
@@ -491,10 +640,31 @@ mod thinking_strength;
 pub(crate) mod legacy_awaken;
 // 沉淀链路与 awaken 共用同一套图引擎（`pkg::think_path`），单向依赖
 pub(crate) mod legacy_settle;
+// 思考生命周期协议：`AgentLifecycle` 钩子 + `TurnRunner` 模板，标准唤醒 / 反射旁路
+// 作为默认实现接入。上层仍走各自入口，公开签名不变。
+mod lifecycle;
 mod memory;
 mod memory_trace_query;
+// 运行模式切换（正交状态位，不在这里装配常驻反射会话）
+pub mod mode;
 mod relevance_gate;
+// 反射链路 bridge 适配薄壳（实现 pkg::reflex::bridge 由 init 注入 ReflexHost）
+mod reflex_binding;
+mod reflex_brain;
+// 反射产物编译发布：工作区暂存 → 任务产物（权威源）
+pub(crate) mod reflex_publish;
+// 反射上下文装配器：旁路大脑 / 快决策小脑共用的「同上下文」取数口径
+mod reflex_context_pack;
+// Reflex 增量收件箱：以触发消息为锚点、按游标从 messages 表拉增量指导
+mod reflex_decision;
+mod reflex_inbox;
+mod reflex_ruleset;
+// 反射旁路大脑：Reflex 场景的一次唤醒（与 awakening/legacy_settle 平级的编排），
+// 复用同一套思考底座，只换场景词与产物落盘。
+mod reflex_guidance;
 mod think_loop;
+// think_loop 退出裁决的规则集实现（已切生产；老 policy_set! 实现保留为回滚点）
+mod think_loop_policy_rules;
 // 轮级环图：think → dispatch → evaluate，由 think_loop 驱动（单向依赖）
 mod think_round;
 // 思考轨迹的格式与落盘（写穿 `TraceSink` + 查询 + 合并）。归 runtime 而非 `pkg`：
@@ -668,6 +838,14 @@ impl RuntimeDomainImpl {
         &*self.brain_dal
     }
 
+    /// 获取 Brain DAL 的共享句柄
+    ///
+    /// 生命周期 / 思考循环在装配期把数据源显式注入到图与轮级循环，
+    /// 图内节点因此不必再取 `brain::dal()` 全局单例。
+    pub(crate) fn brain_dal_handle(&self) -> Arc<dyn BrainDal> {
+        Arc::clone(&self.brain_dal)
+    }
+
     /// 根据 agent.kind 返回对应的 PromptBuilder
     ///
     /// 工厂方法：awakening 组装 prompt 时调用此方法获取 builder。
@@ -718,29 +896,68 @@ impl RuntimeDomain for RuntimeDomainImpl {
         self.cancel_thinking_impl(ctx, agent_id).await
     }
 
-    fn get_runtime_status(
+    async fn enter_reflex(
         &self,
+        ctx: RequestContext,
         agent_id: &str,
-    ) -> (
-        AgentRuntimeState,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        i64,
-        Option<crate::pkg::agent_runtime_state::ThinkRuntimeSnapshot>,
+    ) -> Result<mode::RuntimeModeOutcome> {
+        self.enter_reflex_impl(ctx, agent_id).await
+    }
+
+    async fn exit_reflex(
+        &self,
+        ctx: RequestContext,
+        agent_id: &str,
+    ) -> Result<mode::RuntimeModeOutcome> {
+        self.exit_reflex_impl(ctx, agent_id).await
+    }
+
+    async fn republish_reflex_artifacts(
+        &self,
+        ctx: RequestContext,
+        agent_id: &str,
+        project_id: &str,
+        task_id: &str,
     ) {
+        // 首次配置还没写索引时没有可发布的产物；部分失败时任务产物可能半更新。
+        // 两种情况都不刷新——刷新失败会给 Agent 发无关的内部提示，半更新内容也不该
+        // 覆盖上一版可用快照。
+        if matches!(
+            reflex_publish::publish_workspace(&ctx, agent_id, project_id, task_id).await,
+            reflex_publish::PublishOutcome::Published
+        ) {
+            let scope = crate::models::reflex_artifact::ReflexArtifactScope {
+                project_id: project_id.to_string(),
+                task_id: task_id.to_string(),
+            };
+            crate::pkg::reflex::ReflexHost::global()
+                .refresh_artifact_scoped(&ctx, agent_id, &scope)
+                .await;
+        }
+    }
+
+    fn get_runtime_status(&self, agent_id: &str) -> RuntimeStatusSnapshot {
         let mgr = crate::pkg::agent_runtime_state::AgentRuntimeStateManager::global();
         let info = mgr.get(agent_id);
         match info {
             Some(info) => (
                 info.state,
+                info.mode,
                 info.current_message_id,
                 info.task_id,
                 info.project_id,
                 info.state_started_at,
                 info.think_runtime.as_ref().map(|tr| tr.snapshot()),
             ),
-            None => (AgentRuntimeState::Idle, None, None, None, 0, None),
+            None => (
+                AgentRuntimeState::Idle,
+                AgentRuntimeMode::Standard,
+                None,
+                None,
+                None,
+                0,
+                None,
+            ),
         }
     }
 
@@ -860,8 +1077,17 @@ pub fn new_with_all(
 
 /// 初始化 Runtime Domain（使用全局单例 DAO）
 pub fn init() {
-    let runtime_domain = RuntimeDomainImpl::new(crate::service::dal::brain::dal());
-    let _ = RUNTIME_DOMAIN.set(Arc::new(runtime_domain));
+    let runtime_domain = Arc::new(RuntimeDomainImpl::new(crate::service::dal::brain::dal()));
+    let _ = RUNTIME_DOMAIN.set(runtime_domain.clone());
+    // 把反射旁路大脑 / 产物仓储经依赖倒置注入 ReflexHost（pkg 不反向依赖 domain）。
+    // 构造时注入具体 impl，bridge 直连 reflex_guidance 实现，不经 RuntimeAwakening 门面。
+    let bridge = Arc::new(reflex_brain::ReflexBridgeImpl::new(runtime_domain.clone()));
+    let decision = Arc::new(reflex_decision::ReflexDecisionImpl::new(runtime_domain));
+    let host = crate::pkg::reflex::ReflexHost::global();
+    host.bind_brain_hook(bridge.clone());
+    host.bind_artifact_store(bridge);
+    host.bind_decision_hook(decision.clone());
+    host.bind_poll_hook(decision);
     // 思考轨迹落盘基址（未显式初始化时写穿静默 no-op，测试不受影响）。
     // 从 `pkg::init_all` 迁来：pkg 是底层，不该反向依赖 domain。
     if let Some(config) = crate::config::try_get() {

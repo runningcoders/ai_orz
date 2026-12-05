@@ -60,6 +60,7 @@ pub async fn runtime_list(
             RuntimeStatusResponse {
                 agent_id,
                 state: state_str.to_string(),
+                mode: info.mode.as_str().to_string(),
                 current_message_id: info.current_message_id,
                 task_id: info.task_id,
                 project_id: info.project_id,

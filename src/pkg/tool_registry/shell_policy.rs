@@ -309,6 +309,7 @@ fn subcommand_matches(command: &str, bin: &str, subs: &[&str]) -> bool {
 }
 
 /// 适配层输入（shell_exec 从 ctx/config 解析后填充）
+#[derive(Clone, Copy)]
 pub struct ShellPolicyInput<'a> {
     /// 原始命令串
     pub command: &'a str,
@@ -335,8 +336,8 @@ pub struct ShellPolicyVerdict {
     pub audits: Vec<(&'static str, &'static str)>,
 }
 
-/// 拦截层入口：构造 Metrics → 引擎评估 → 汇总阻断与审计
-pub fn evaluate(input: ShellPolicyInput<'_>) -> ShellPolicyVerdict {
+/// 输入 → 事实桶（拦截判定与事件留痕共用，保证口径一致）
+fn metrics_of(input: ShellPolicyInput<'_>) -> Metrics {
     let mut metrics = Metrics::new()
         .with(keys::COMMAND, input.command)
         .with(
@@ -354,6 +355,12 @@ pub fn evaluate(input: ShellPolicyInput<'_>) -> ShellPolicyVerdict {
     if let Some(aid) = input.agent_id {
         metrics = metrics.with(keys::AGENT_ID, aid);
     }
+    metrics
+}
+
+/// 拦截层入口：构造 Metrics → 引擎评估 → 汇总阻断与审计
+pub fn evaluate(input: ShellPolicyInput<'_>) -> ShellPolicyVerdict {
+    let metrics = metrics_of(input);
 
     // 引擎 Or 组：按规则表声明顺序上浮首个 Some（阻断规则在前 → 阻断优先）
     let group_action = ruleset().action(&metrics);
@@ -387,6 +394,22 @@ pub fn evaluate(input: ShellPolicyInput<'_>) -> ShellPolicyVerdict {
         blocking_rule,
         audits,
     }
+}
+
+/// Shell 拦截策略的执行留痕事件，供 async 调用方旁路发布。
+/// 与 [`evaluate`] 读同一事实桶；命中 / 未命中都发。
+pub fn exec_event(input: ShellPolicyInput<'_>) -> crate::models::events::PolicyExecEvent {
+    let metrics = metrics_of(input);
+    let triggered = ruleset().evaluate(&metrics);
+    crate::models::events::PolicyExecEvent::from_policy(
+        ruleset(),
+        &metrics,
+        triggered
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "none".to_string()),
+        !triggered.is_empty(),
+    )
 }
 
 /// 按规则 id 查规则定义（授权融合层取幂等属性等）

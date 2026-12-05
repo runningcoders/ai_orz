@@ -33,6 +33,23 @@ impl RuntimeToolExecution for RuntimeDomainImpl {
         self.call_tool(ctx, &tool, args).await
     }
 
+    async fn call_tool_by_name(
+        &self,
+        ctx: RequestContext,
+        tool_name: String,
+        args: Value,
+    ) -> Result<ToolExecutionResult> {
+        let tool = self
+            .tool_dal
+            .get_by_name(ctx.clone(), &tool_name)
+            .await?
+            .ok_or_else(|| {
+                common::error::Error::tool_call_failed(format!("Tool not found: {}", tool_name))
+            })?;
+
+        self.call_tool(ctx, &tool, args).await
+    }
+
     async fn call_tool(
         &self,
         ctx: RequestContext,

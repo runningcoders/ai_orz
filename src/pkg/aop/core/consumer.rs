@@ -1,6 +1,7 @@
 use async_trait::async_trait;
 use common::enums::EventTopic;
 use common::error::Result;
+use serde_json::Value;
 
 use crate::pkg::RequestContext;
 
@@ -163,6 +164,15 @@ pub trait Consumer: Send + Sync {
     /// 处理出错时休眠毫秒数（默认 1000ms，仅 Async 模式生效）
     fn error_retry_sleep_ms(&self) -> u64 {
         1000
+    }
+
+    /// 出队门禁：返回 false 的事件**不出队**，安静留在自己的有序队列里等条件满足。
+    ///
+    /// ⚠️ 这是「暂缓」而不是「失败」：不走 `nack`、不涨 `attempt`、不进退避，
+    /// 因此生产者不会把消息写成 `Processing`。`try_set_busy` 等最终抢占仍留在
+    /// `on_event` 里，防的是出队后状态变化的竞态。
+    fn can_dequeue(&self, _event: &Value) -> bool {
+        true
     }
 
     // ===== 终局判定（「还要不要再投」由消费者回答）=====

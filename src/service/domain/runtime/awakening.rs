@@ -2,10 +2,12 @@
 //!
 //! 本文件只保留 `RuntimeAwakening` trait 的四大入口方法：
 //! - `wake_agent_brain`：装配 Brain
-//! - `awaken`：唤醒并跑完一次思考生命周期（**主体已迁到 `legacy_awaken` 图编排**，
-//!   这里只做入参/返回值转换，见方法注释）
-//! - `settle_pending`：沉睡沉淀记忆（**主体已迁到 `legacy_settle` 图编排**）
-//! - `analyze_input_intent`：意图分析（stats 包裹 + 委托 inner）
+//! - `awaken`：唤醒并跑完一次思考生命周期（**编排在 `lifecycle::standard`，
+//!   图执行仍走 `legacy_awaken`**；这里只做入口转发，见方法注释）
+//! - `settle_pending`：沉睡沉淀记忆（**编排在 `lifecycle::settle`，图执行走
+//!   `legacy_settle`**）
+//! - `analyze_input_intent`：意图分析（**编排在 `lifecycle::intent`**，核心委托
+//!   `intent_analyze`）
 //!
 //! 共享类型在 `types.rs`，think loop 引擎在 `think_loop.rs`，
 //! 意图分析核心 + JSON 解析在 `intent_analyze.rs`，总结退出在 `summary.rs`。
@@ -13,8 +15,7 @@
 use crate::enrich_ctx;
 use crate::models::agent::Agent;
 use crate::models::cortex_types::{ImagePart, ToolDescriptor};
-use crate::models::events::AgentLoopEvent;
-use crate::models::memory::{Memory, MemoryIndexPlan, MemoryTrace};
+use crate::models::memory::{Memory, MemoryIndexPlan};
 use crate::models::message::Message;
 use crate::models::prompt_builder::PromptBuilder;
 use crate::models::skill::SkillPo;
@@ -33,7 +34,9 @@ use std::sync::Arc;
 use super::think_loop::{build_policy_for_scene, memory_index_budget_for};
 
 /// 单条多模态用户消息的视觉 part 上限（锚点 + 本批注入消息共用）
-pub(crate) const MAX_IMAGES_PER_MESSAGE: usize = 4;
+///
+/// 单一事实源在 `common::mime::MAX_VISION_IMAGES`；此别名只为保留既有引用路径。
+pub(crate) const MAX_IMAGES_PER_MESSAGE: usize = common::mime::MAX_VISION_IMAGES;
 
 // ==================== re-export（保持外部引用路径不变）====================
 // pub use 同时完成导入（供本文件内部使用）和 re-export（供外部 awakening::xxx 访问）
@@ -218,7 +221,8 @@ pub(super) async fn mount_ontology_lexicon(
 /// - 旁路文件消息：`content=attachment id` + `file_meta`（delivery.rs 落库口径）；
 /// - Text/Mixed 协议引用：`[文本](attachment:id)` / `[文本](artifact:id)`（extract_refs）。
 ///
-/// 内置上限：单图 ≤10MB、单条 ≤4 张、mime 白名单 image/*；
+/// 内置上限：单图 ≤10MB、单条 ≤4 张、mime 白名单为视觉模型支持集
+/// （png/jpeg/gif/webp，统一取 `common::mime`）；
 /// 超限或非图片 → 降级为文本占位行（不中断）；查询失败 → log_warn 跳过
 /// （优雅降级，与 mount_ontology_lexicon 同构：可选增强不阻断唤醒主流程）。
 ///
@@ -333,18 +337,21 @@ async fn append_attachment_resource(
         }
     };
     let po = &att.po;
-    // 生效 MIME（泛型按文件名补齐）：决定了能否进 `image/*` 视觉白名单，
-    // 历史 octet-stream 附件靠这里自愈，不必重传。
+    // 生效 MIME（泛型按文件名补齐）：校验视觉白名单并归一成规范类型，
+    // 历史 octet-stream / image/jpg 靠这里自愈，不必重传。
     let mime = po.effective_mime_type();
     let size = po.size;
     lines.push(attachment_resource_line_with_label(po, att_id, label));
-    if let Err(reason) = image_part_admission(&mime, size, images.len()) {
-        lines.push(format!("  （{reason}）"));
-        return;
-    }
+    let vision_mime = match image_part_admission(&mime, size, images.len()) {
+        Ok(canonical) => canonical,
+        Err(reason) => {
+            lines.push(format!("  （{reason}）"));
+            return;
+        }
+    };
     match attachment_dal.read_file(&att) {
         Ok(bytes) => images.push(ImagePart {
-            mime_type: mime,
+            mime_type: vision_mime.to_string(),
             data_base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
         }),
         Err(e) => {
@@ -394,20 +401,25 @@ fn prompt_excerpt(text: &str, max_chars: usize) -> String {
     }
 }
 
-/// 图像上限校验（纯函数，供单测）：mime 白名单 image/* + 单图 ≤10MB + 单条 ≤4 张；
-/// 超限返回占位说明（降级文本，不中断）
+/// 图像准入校验（纯函数，供单测）：视觉白名单 + 单图 ≤10MB + 单条 ≤4 张；
+/// 超限返回占位说明（降级文本，不中断）。
+///
+/// 命中时返回**归一后的规范 MIME**（`image/jpg` → `image/jpeg`），调用方必须用它
+/// 构造视觉 part；白名单与上限统一取 `common::mime`，与反射快通道同一事实源。
 fn image_part_admission(
     mime: &str,
     size: i64,
     current_images: usize,
-) -> std::result::Result<(), String> {
-    const MAX_IMAGE_BYTES: i64 = 10 * 1024 * 1024;
-    if !mime.starts_with("image/") {
-        return Err(format!("mime「{mime}」不在 image/* 白名单，未注入视觉输入"));
-    }
-    if size > MAX_IMAGE_BYTES {
+) -> std::result::Result<&'static str, String> {
+    let Some(vision_mime) = common::mime::vision_image_mime(mime) else {
         return Err(format!(
-            "图片 {size} 字节超过单图 {MAX_IMAGE_BYTES} 字节上限，未注入视觉输入"
+            "mime「{mime}」不在视觉模型支持的图像格式白名单（png/jpeg/gif/webp），未注入视觉输入"
+        ));
+    };
+    if size > common::mime::MAX_VISION_IMAGE_BYTES {
+        return Err(format!(
+            "图片 {size} 字节超过单图 {} 字节上限，未注入视觉输入",
+            common::mime::MAX_VISION_IMAGE_BYTES
         ));
     }
     if current_images >= MAX_IMAGES_PER_MESSAGE {
@@ -415,7 +427,7 @@ fn image_part_admission(
             "图像数量已达单条 {MAX_IMAGES_PER_MESSAGE} 张上限，未注入视觉输入"
         ));
     }
-    Ok(())
+    Ok(vision_mime)
 }
 
 // ==================== RuntimeAwakening trait 实现 ====================
@@ -497,13 +509,12 @@ impl RuntimeAwakening for RuntimeDomainImpl {
 
     /// 唤醒 Agent：一次完整思考生命周期的执行入口
     ///
-    /// ⚠️ 主体在 [`legacy_awaken`] 图编排里 —— 忙碌状态 / Trace / 压缩回环 /
-    /// 统计上报 / 异常兜底都在那儿。这里只剩三件事：
-    ///   1. 预生成 `MemoryTrace` 拿到 trace_id（压缩 / 总结 / 兜底存档的
-    ///      trace_ids 依赖列表都以它为锚点，编排内部不再自己造）；
-    ///   2. 把 trait 的借用视角（`&self` / `&Agent` / `&Message`）转成图需要的
-    ///      所有权 —— 节点是 `'static` 的 trait object，拿不到借用；
-    ///   3. 把执行摘要回填成 [`AwakeningResult`]。
+    /// 编排已收敛到 [`lifecycle::standard::StandardLifecycle`]：Trace 准备 / 图依赖
+    /// 装配 / 结果映射都在生命周期钩子里，由 [`TurnRunner`] 保证
+    /// `prepare → execute → finish` 的顺序与「收尾恰好一次」。
+    ///
+    /// ⚠️ 忙碌状态 / 压缩回环 / 统计上报 / 异常兜底仍在 [`legacy_awaken`] 图编排内，
+    /// 这里只做「输入 → 生命周期 → 结果」的转换。
     async fn awaken(
         &self,
         ctx: RequestContext,
@@ -511,109 +522,18 @@ impl RuntimeAwakening for RuntimeDomainImpl {
         message: &Message,
         options: &ThinkingOptions,
     ) -> Result<AwakeningResult> {
-        use common::enums::MemoryRole;
-
-        // 补充 Agent 上下文到 ctx，后续调用链可复用
-        let ctx = enrich_ctx!(&ctx, agent);
-
-        crate::log_info!(
-            &ctx,
-            "awaken",
-            "awaken entered, agent_id={}, message_id={}, max_rounds={:?}, has_project={}, has_task={}, has_profile={}",
-            agent.po.id,
-            message.po.id,
-            options.max_thinking_rounds,
-            options.project.is_some(),
-            options.task.is_some(),
-            options.user_profile.is_some(),
-        );
-
-        // 预先构造 MemoryTrace 拿到 trace_id（input / output 由收尾节点回填）
-        let trace = MemoryTrace::new(
-            agent.po.id.clone(),
-            ctx.log_id.clone(),
-            ctx.uid(),
-            ctx.organization_id.clone().unwrap_or_default(),
-            MemoryRole::System,
-            String::new(),
-            ctx.task_id().cloned(),
-        );
-
-        crate::log_info!(
-            &ctx,
-            "awaken",
-            "trace prepared, agent_id={}, trace_id={}",
-            agent.po.id,
-            trace.id
-        );
-
-        let input = super::legacy_awaken::context::AwakenInput {
-            // 节点要调 impl 级方法（`run_think_loop` / `query_past_memories`），
-            // 必须拿到具体类型；trait 只给了 `&self`，而字段全是 Arc，克隆一份即可。
-            //
-            // ⚠️ 不能退化成取全局单例：`awaken` 跑的必须是**调用方手上那个实例**
-            // 的依赖，否则测试注入的 stub DAL 会被单例顶掉。
-            domain: Arc::new(self.clone()),
-            ctx: ctx.clone(),
-            agent: agent.clone(),
-            message: message.clone(),
-            options: options.clone(),
-            trace,
-            shadow: false, // 非影子：该落库落库、该发事件发事件
-        };
-        let deps = super::legacy_awaken::context::build_deps(input);
-        crate::log_info!(
-            &ctx,
-            "awaken",
-            "deps built, agent_id={}, trace_id={}, tools={}, skills={}",
-            agent.po.id,
-            deps.trace_id,
-            agent.tools().len(),
-            agent.skills().len(),
-        );
-
-        let outcome = super::legacy_awaken::runner::run_legacy_awaken(deps).await;
-        match &outcome {
-            Ok(o) => crate::log_info!(
-                &ctx,
-                "awaken",
-                "graph finished, agent_id={}, fingerprint={}, steps={}, exit={}",
-                agent.po.id,
-                o.fingerprint,
-                o.steps,
-                o.exit
-            ),
-            Err(e) => crate::log_error!(
-                &ctx,
-                "awaken",
-                "graph failed, agent_id={}, error={}",
-                agent.po.id,
-                e
-            ),
-        }
-        let outcome = outcome?;
-
-        // 路径指纹：排查「这次为什么走到这条分支」成本最低的线索。
-        // 一次唤醒可能经历 prepare#1>deliberate#1>compact#1>prepare#2>…，
-        // 单看 exit_reason 看不出回环走了几次。
-        crate::log_info!(
-            &ctx,
-            "awaken",
-            "think path finished: {} steps={} exit={}",
-            outcome.fingerprint,
-            outcome.steps,
-            outcome.exit
-        );
-
-        Ok(AwakeningResult {
-            agent_id: outcome.agent_id,
-            trace_ids: outcome.trace_ids,
-            raw_input: outcome.raw_input,
-            raw_output: outcome.raw_output,
-            injected_ids: outcome.injected_ids,
-            collected: outcome.collected,
-            cancelled: outcome.exit == super::legacy_awaken::nodes::EXIT_CANCELLED,
-        })
+        let turn = super::lifecycle::LifecycleTurn::new(ctx, ThinkingScene::Awaken)
+            .with_agent(agent.clone())
+            .with_message(message.clone())
+            .with_options(options.clone());
+        let mut lifecycle =
+            super::lifecycle::standard::StandardLifecycle::new(Arc::new(self.clone()));
+        super::lifecycle::TurnRunner::new(&mut lifecycle, turn)
+            .run()
+            .await?;
+        lifecycle
+            .take_outcome()
+            .ok_or_else(|| common::error::err!(Internal, "awaken 生命周期未产出结果"))
     }
 
     /// 扫描全部未沉淀短期记忆，按上下文预算分批沉淀（与 awaken 对称）
@@ -633,49 +553,15 @@ impl RuntimeAwakening for RuntimeDomainImpl {
         options: &ThinkingOptions,
         settle_limit: usize,
     ) -> Result<usize> {
-        // 补充 Agent 上下文到 ctx，后续调用链可复用
-        let ctx = enrich_ctx!(&ctx, agent);
-
-        crate::log_info!(
-            &ctx,
-            "settle_pending",
-            "settle entered, agent_id={}, settle_limit={}, has_project={}",
-            agent.po.id,
-            settle_limit,
-            options.project.is_some(),
-        );
-
-        let input = super::legacy_settle::context::SettleInput {
-            // 节点要调 impl 级方法（`run_think_loop` / `query_settled_reference`），
-            // 必须拿到具体类型；trait 只给了 `&self`，字段全是 Arc，克隆一份即可。
-            //
-            // ⚠️ 不能退化成取全局单例：跑的是**调用方手上那个实例**的依赖，
-            // 否则测试注入的 stub DAL 会被单例顶掉。
-            domain: Arc::new(self.clone()),
-            ctx: ctx.clone(),
-            agent: agent.clone(),
-            options: options.clone(),
-            // 独立沉淀无父 trace；每批自己的 trace 在 prepare 节点里创建
-            trace_ids: Vec::new(),
-            settle_limit,
-        };
-        let deps = super::legacy_settle::context::build_deps(input);
-        let outcome = super::legacy_settle::runner::run_legacy_settle(deps).await?;
-
-        crate::log_info!(
-            &ctx,
-            "settle_pending",
-            "settle finished, agent_id={}, fingerprint={}, steps={}, batches={}, attempts={}, settled={}, blocked={:?}",
-            outcome.agent_id,
-            outcome.fingerprint,
-            outcome.steps,
-            outcome.batches,
-            outcome.attempts,
-            outcome.settled_count,
-            outcome.blocked
-        );
-
-        Ok(outcome.settled_count)
+        let turn = super::lifecycle::LifecycleTurn::new(ctx, ThinkingScene::Settle)
+            .with_agent(agent.clone())
+            .with_options(options.clone());
+        let mut lifecycle =
+            super::lifecycle::settle::SettleLifecycle::new(Arc::new(self.clone()), settle_limit);
+        super::lifecycle::TurnRunner::new(&mut lifecycle, turn)
+            .run()
+            .await?;
+        Ok(lifecycle.take_settled_count().unwrap_or_default())
     }
 
     async fn analyze_input_intent(
@@ -685,56 +571,17 @@ impl RuntimeAwakening for RuntimeDomainImpl {
         message: &Message,
         options: &ThinkingOptions,
     ) -> Result<IntentAnalysis> {
-        let start_time = std::time::SystemTime::now();
-        let ctx = enrich_ctx!(&ctx, agent);
-        let trace_id = format!("intent-analyze-{}", ctx.log_id);
-
-        // 发布循环启动事件（与 awaken/sleep_and_settle 对齐，监控可区分 Phase 1）
-        let _ = crate::pkg::aop::publish(
-            &ctx,
-            AgentLoopEvent::started(&agent.po.id, &trace_id, "intent-analyze", None),
-        )
-        .await;
-
-        let result = self
-            .analyze_input_intent_inner(
-                ctx.clone(),
-                agent,
-                message,
-                options,
-                &trace_id,
-                super::intent_analyze::IntentPhaseInput {
-                    revision: None,
-                    seed: None,
-                    extra_attachment_ids: &[],
-                },
-            )
-            .await;
-
-        let duration_ms = start_time
-            .elapsed()
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
-        let status = match &result {
-            Ok(_) => "success".to_string(),
-            Err(e) => format!("failed: {}", e),
-        };
-
-        // 发布循环完成事件（成功/失败均发布，监控可追踪 Phase 1 耗时与状态）
-        let _ = crate::pkg::aop::publish(
-            &ctx,
-            AgentLoopEvent::finished(
-                &agent.po.id,
-                &trace_id,
-                "intent-analyze",
-                &status,
-                duration_ms,
-                None,
-            ),
-        )
-        .await;
-
-        result
+        let turn = super::lifecycle::LifecycleTurn::new(ctx, ThinkingScene::IntentAnalyze)
+            .with_agent(agent.clone())
+            .with_message(message.clone())
+            .with_options(options.clone());
+        let mut lifecycle = super::lifecycle::intent::IntentLifecycle::new(Arc::new(self.clone()));
+        super::lifecycle::TurnRunner::new(&mut lifecycle, turn)
+            .run()
+            .await?;
+        lifecycle
+            .take_result()
+            .ok_or_else(|| common::error::err!(Internal, "intent 生命周期未产出结果"))
     }
 }
 

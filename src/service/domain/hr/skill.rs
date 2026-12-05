@@ -1,9 +1,14 @@
 //! Skill 管理具体方法实现
 
+use crate::models::events::{SkillChange, SkillEvent};
+use crate::models::policy::PolicySetPo;
+use crate::models::reflex_ruleset_source::{ReflexRulesetSource, validate_reflex_ruleset_name};
 use crate::models::skill::{
+    GAME_PROTOCOL_FILE, REFLEX_RULESET_FILE, REFLEX_RULESET_SOURCE_FILE, REFLEX_SKILL_CATEGORY,
     SKILL_MAIN_FILE, Skill, SkillPo, is_main_skill_file, validate_skill_file_target,
 };
 use crate::pkg::RequestContext;
+use crate::pkg::adapter::game::{CompiledGameProtocol, GameProtocol, check_ontology_coverage};
 use crate::service::dao::skill::{SkillQuery, SkillSearch};
 use crate::service::domain::hr::{CreateSkillParams, HrDomainImpl, SkillManage, UpdateSkillParams};
 use common::constants::utils::current_timestamp_ms;
@@ -22,11 +27,232 @@ enum SkillAccessIntent {
     Write,
 }
 
+/// 反射技能联动：这是 domain 作为「抽象业务逻辑层」的核心职责——
+/// 先做基础技能更新（skill DAL），若技能是特殊类型再调度专用 DAL（policy DAL）。
+/// skill DAL 与 policy DAL 互不感知，类型分发只发生在这里。
+impl HrDomainImpl {
+    /// 构造带归属上下文的技能事件（models 不依赖 RequestContext，由域补 scope）。
+    fn skill_event(
+        ctx: &crate::pkg::RequestContext,
+        skill: &crate::models::skill::SkillPo,
+        change: SkillChange,
+        file_name: Option<&str>,
+    ) -> SkillEvent {
+        SkillEvent::new(skill, change, file_name).with_scope(
+            ctx.agent_id().map(ToString::to_string),
+            ctx.project_id.clone(),
+            ctx.task_id.clone(),
+        )
+    }
+
+    /// 导入列表里是否包含指定文件（不读取内容，仅供事件标注「本次改到了哪个文件」）。
+    fn imports_contain(imports: &[crate::models::skill::SkillFileImport], filename: &str) -> bool {
+        imports.iter().any(|import| {
+            import
+                .target_path
+                .as_deref()
+                .or(import.suggested_name.as_deref())
+                .is_some_and(|target| target.eq_ignore_ascii_case(filename))
+        })
+    }
+
+    /// 从导入文件里读出指定声明子文件的文本内容。
+    ///
+    /// 同时支持两种来源：handler 上传走 `source_abs_path`，seed / 内存导入走
+    /// `content_bytes`。规则树本体在策略配置中心三表里，这里只读引用名；
+    /// 协议本体是声明式 JSON，同样只读文本，语义交给专用能力解析。
+    fn reflex_decl_text(
+        imports: &[crate::models::skill::SkillFileImport],
+        filename: &str,
+    ) -> Result<Option<String>> {
+        for import in imports {
+            let target = import
+                .target_path
+                .as_deref()
+                .or(import.suggested_name.as_deref())
+                .unwrap_or_default();
+            if !target.eq_ignore_ascii_case(filename) {
+                continue;
+            }
+            let bytes = match (&import.content_bytes, &import.source_abs_path) {
+                (Some(bytes), _) => bytes.clone(),
+                (None, Some(path)) => std::fs::read(path).map_err(|e| {
+                    err!(
+                        InvalidRequest,
+                        "读取技能声明文件 {} 失败: {}",
+                        path.display(),
+                        e
+                    )
+                })?,
+                (None, None) => bail_err!(InvalidRequest, "技能声明文件没有内容来源"),
+            };
+            let text = String::from_utf8(bytes)
+                .map_err(|e| err!(InvalidRequest, "技能声明文件不是 UTF-8 文本: {}", e))?
+                .trim()
+                .to_string();
+            if text.is_empty() {
+                bail_err!(InvalidRequest, "技能声明文件 {} 内容为空", filename);
+            }
+            return Ok(Some(text));
+        }
+        Ok(None)
+    }
+
+    /// 从导入文件里读出 `reflex.ruleset` 子文件的规则集 name。
+    fn reflex_rule_set_name(
+        imports: &[crate::models::skill::SkillFileImport],
+    ) -> Result<Option<String>> {
+        Self::reflex_decl_text(imports, REFLEX_RULESET_FILE)
+    }
+
+    /// 校验反射技能的输入协议（`game.protocol.json`）。
+    ///
+    /// 这是 domain 调度的「专用能力」：skill DAL 只把子文件当文本落盘，
+    /// 不感知协议语义。协议是可选的——不带则跳过（反射技能可只有规则集）。
+    ///
+    /// ⚠️ 这里只做**形态校验 + 本体覆盖提示**，不写全局注册表：反射从不加载全部
+    /// 技能，注册由产物加载链路（明确 game_id / skills 之后）惰性完成。Agent 在旁路
+    /// 思考中改协议时，更新入口会发布 `skill.updated` 事件，消费者触发一次编译发布，
+    /// 把新协议重算进 `protocol.json` 并刷新注册表。
+    /// 本体可演进（用户拍板）：未覆盖的操作 term 提示为「新认知输入」，但不阻断。
+    async fn load_reflex_protocol(
+        &self,
+        ctx: &RequestContext,
+        game_id: &str,
+        text: &str,
+    ) -> Result<()> {
+        let protocol = GameProtocol::from_json(text)?;
+        // 协议自报的 game_id 与技能归属一致，避免跨游戏协议串台
+        if !protocol.game_id.eq_ignore_ascii_case(game_id) {
+            bail_err!(
+                InvalidRequest,
+                "协议 game_id {} 与技能标识 {} 不一致",
+                protocol.game_id,
+                game_id
+            );
+        }
+        let compiled = CompiledGameProtocol::compile(protocol)?;
+        let lexicon = self.ontology_dal.load_lexicon(ctx.clone()).await?;
+        let coverage = check_ontology_coverage(&compiled, &lexicon);
+        if !coverage.is_fully_covered() {
+            log_warn!(
+                ctx,
+                "reflex_protocol_new_cognition",
+                game_id = %game_id,
+                terms = ?coverage.uncovered_terms,
+                "反射技能协议引用了本体未覆盖的操作，作为新认知输入提示，不阻断注册"
+            );
+        }
+        Ok(())
+    }
+
+    /// 写前的联动校验：反射技能引用的规则集必须在策略配置中心已存在。
+    ///
+    /// 校验前置（在 skill DAL 落库之前），避免规则集不存在时留下孤儿技能。
+    /// 普通类别直接放行，不做任何 policy DAL 调用。
+    ///
+    /// `require_declaration`：create 必须为 true（新反射技能必须带声明）；
+    /// update 传 false——纯元数据更新允许不带声明文件，保持原规则集引用不变。
+    async fn ensure_reflex_policy(
+        &self,
+        ctx: &RequestContext,
+        category: &str,
+        imports: &[crate::models::skill::SkillFileImport],
+        require_declaration: bool,
+    ) -> Result<()> {
+        if category != REFLEX_SKILL_CATEGORY {
+            return Ok(());
+        }
+        let Some(name) = Self::reflex_rule_set_name(imports)? else {
+            if require_declaration {
+                bail_err!(
+                    InvalidRequest,
+                    "反射技能必须提供 {} 子文件声明规则集名",
+                    REFLEX_RULESET_FILE
+                );
+            }
+            return Ok(());
+        };
+        self.ensure_rule_set_exists(ctx, &name).await
+    }
+
+    /// 规则集存在性校验（create/update 的 imports 路径与旁路写文件路径共用）。
+    async fn ensure_rule_set_exists(&self, ctx: &RequestContext, name: &str) -> Result<()> {
+        let exists = self.policy_dal.get_set(ctx.clone(), name).await?.is_some();
+        if !exists {
+            bail_err!(
+                InvalidRequest,
+                "反射技能引用的规则集 {} 不存在，请先在策略配置中心创建",
+                name
+            );
+        }
+        Ok(())
+    }
+
+    /// 反射技能写 `reflex.ruleset.json` 的联动：解析信封 → 校验名 → 落三表 → 同步引用。
+    ///
+    /// 一个工具调用完成「新增 / 更新规则集 + 切换引用」，不留下指向不存在 name 的
+    /// 中间态。`builtin.*` 是全局共享资产，反射写回只能派生自己的具名副本。
+    async fn apply_reflex_ruleset_source(
+        &self,
+        ctx: &RequestContext,
+        po: &SkillPo,
+        content: &str,
+    ) -> Result<()> {
+        let source = ReflexRulesetSource::parse(content)?;
+        // 当前规则集名存在技能的 `reflex.ruleset` 声明文件里（name = envelope.name 缺省时
+        // 的回退），通过 skill DAL 读；SkillPo 只是元数据行，不带子文件内容。
+        let current = self
+            .skill_dal
+            .read_file(po, REFLEX_RULESET_FILE)
+            .unwrap_or_default();
+        let name = source.resolved_name(&current);
+        validate_reflex_ruleset_name(name)?;
+
+        let tree_json = serde_json::to_string(&source.tree)
+            .map_err(|e| err!(InvalidRequest, "规则树序列化失败: {}", e))?;
+        // save_set 内含名字/树形状校验、审计补齐与规则集缓存失效，这里不重复实现。
+        self.policy_dal
+            .save_set(
+                ctx.clone(),
+                &PolicySetPo {
+                    name: name.to_string(),
+                    tree_json,
+                    output_kind: "action".to_string(),
+                    domain_tags: r#"["reflex"]"#.to_string(),
+                    description: format!("反射技能 {} 的规则集", po.name),
+                    status: 1,
+                    version: 1,
+                    ..Default::default()
+                },
+            )
+            .await?;
+        if current.trim() != name {
+            self.skill_dal.write_file(po, REFLEX_RULESET_FILE, name)?;
+        }
+        Ok(())
+    }
+}
+
 #[async_trait::async_trait]
 impl SkillManage for HrDomainImpl {
     // A. 技能基础管理（CRUD）
 
     async fn create_skill(&self, ctx: RequestContext, params: CreateSkillParams<'_>) -> Result<()> {
+        // 抽象业务逻辑（domain）：特殊类型先做联动校验，再走基础技能写入。
+        // 校验失败时技能还没落库，不留「有技能、无规则集」的孤儿。
+        self.ensure_reflex_policy(&ctx, &params.skill.po.category, &params.imports, true)
+            .await?;
+
+        // 协议加载同样是「不能复用的部分」：domain 调度专用能力编译注册，
+        // skill DAL 只把 game.protocol.json 当普通子文件落盘。
+        if params.skill.po.category == REFLEX_SKILL_CATEGORY
+            && let Some(text) = Self::reflex_decl_text(&params.imports, GAME_PROTOCOL_FILE)?
+        {
+            self.load_reflex_protocol(&ctx, params.skill.po.name.as_str(), &text)
+                .await?;
+        }
+
         // 元数据行 + 内容源落盘 + 向量索引一次成型。
         //
         // 顺序契约（行 → 文件 → 向量）定义在 DAL 内部，Domain 不再分两步调用：
@@ -34,12 +260,22 @@ impl SkillManage for HrDomainImpl {
         // 再算一次，第一次纯属浪费且会让 hash 记录短暂对应旧内容。
         self.skill_dal
             .create_with_content(
-                ctx,
+                ctx.clone(),
                 params.skill.po.clone(),
                 &params.imports,
                 params.remote_source,
             )
             .await?;
+
+        // 技能域是唯一生产者：创建成功后发标准事件，消费方按 category / file_name
+        // 自行决定是否跟进（例如反射协议文件创建后重编译产物）。
+        let file_name = Self::imports_contain(&params.imports, GAME_PROTOCOL_FILE)
+            .then_some(GAME_PROTOCOL_FILE);
+        crate::pkg::aop::publish(
+            &ctx,
+            Self::skill_event(&ctx, &params.skill.po, SkillChange::Created, file_name),
+        )
+        .await;
         Ok(())
     }
 
@@ -78,6 +314,19 @@ impl SkillManage for HrDomainImpl {
             );
         }
 
+        // 0.8 反射技能联动校验：带新规则集声明时才校验，纯元数据更新放行。
+        //     抽象业务逻辑由 domain 编排，skill DAL 与 policy DAL 互不感知。
+        self.ensure_reflex_policy(&ctx, &params.skill.po.category, &params.imports, false)
+            .await?;
+
+        // 协议加载：带新协议文件才重新编译注册；纯元数据更新不动运行时协议。
+        if params.skill.po.category == REFLEX_SKILL_CATEGORY
+            && let Some(text) = Self::reflex_decl_text(&params.imports, GAME_PROTOCOL_FILE)?
+        {
+            self.load_reflex_protocol(&ctx, params.skill.po.name.as_str(), &text)
+                .await?;
+        }
+
         // 1. 元数据行 + 内容源落盘 + 文件删除 + 向量索引一次成型。
         //
         // 为什么整体交付给 DAL：正文写盘与向量重算必须相邻（向量读的是磁盘上的
@@ -85,7 +334,7 @@ impl SkillManage for HrDomainImpl {
         // 中间不会出现「按旧正文算过一次向量」的浪费。
         self.skill_dal
             .update_with_content(
-                ctx,
+                ctx.clone(),
                 params.skill.clone(),
                 &params.imports,
                 params.remote_source,
@@ -93,20 +342,38 @@ impl SkillManage for HrDomainImpl {
             )
             .await?;
 
+        // 批量更新带了反射协议文件时，事件标注该文件，消费者据此重编译产物。
+        let file_name = Self::imports_contain(&params.imports, GAME_PROTOCOL_FILE)
+            .then_some(GAME_PROTOCOL_FILE);
+        crate::pkg::aop::publish(
+            &ctx,
+            Self::skill_event(&ctx, &params.skill.po, SkillChange::Updated, file_name),
+        )
+        .await;
+
         Ok(())
     }
 
     async fn delete_skill(&self, ctx: RequestContext, id: &str) -> Result<()> {
         // 先拿到 po 做资源级权限判断（po 不存在则删空操作，无副作用不泄漏）
-        if let Some(po) = self
+        let po = self
             .skill_dal
             .get_po_by_id(ctx.clone(), id.to_string())
-            .await?
-        {
-            self.ensure_skill_access(&ctx, &po, SkillAccessIntent::Write)
+            .await?;
+        if let Some(po) = &po {
+            self.ensure_skill_access(&ctx, po, SkillAccessIntent::Write)
                 .await?;
         }
-        self.skill_dal.delete(ctx, id).await
+        self.skill_dal.delete(ctx.clone(), id).await?;
+        // 删除成功后发事件：反射技能被删时，消费者重编译产物，把旧协议替换为空快照。
+        if let Some(po) = po {
+            crate::pkg::aop::publish(
+                &ctx,
+                Self::skill_event(&ctx, &po, SkillChange::Deleted, None),
+            )
+            .await;
+        }
+        Ok(())
     }
 
     // B. 技能查询与搜索
@@ -543,12 +810,33 @@ impl SkillManage for HrDomainImpl {
         // 校验文件名合法性（复用导入校验逻辑）
         validate_skill_file_target(filename)?;
 
-        // 写入文件内容
+        // 旁路分流（用户拍板）：skill DAL 只做可复用的基础文件写入，不感知技能类型；
+        // 反射技能的声明文件是「不能复用的部分」，由 domain 在写盘前调度专用能力。
+        // 校验前置——避免协议/规则集非法时已经把坏内容写进技能目录。
+        if po.category == REFLEX_SKILL_CATEGORY {
+            if filename.eq_ignore_ascii_case(REFLEX_RULESET_FILE) {
+                let name = content.trim();
+                if name.is_empty() {
+                    bail_err!(InvalidRequest, "反射规则集声明为空");
+                }
+                self.ensure_rule_set_exists(&ctx, name).await?;
+            } else if filename.eq_ignore_ascii_case(REFLEX_RULESET_SOURCE_FILE) {
+                // 规则集内容的唯一 Agent 写入口：联动落三表 + 同步引用声明。
+                self.apply_reflex_ruleset_source(&ctx, &po, content).await?;
+            } else if filename.eq_ignore_ascii_case(GAME_PROTOCOL_FILE) {
+                self.load_reflex_protocol(&ctx, po.name.as_str(), content)
+                    .await?;
+            }
+        }
+
+        // 写入文件内容（通用基础能力，skill DAL 不感知反射语义）
         self.skill_dal.write_file(&po, filename, content)?;
 
         // 更新 skill 元数据
         po.updated_at = current_timestamp_ms();
         po.modifier_id = ctx.caller_id_or_system();
+        // 事件在落库前构造（po 随后被移动进 Skill），落库成功后再发布。
+        let event = Self::skill_event(&ctx, &po, SkillChange::Updated, Some(filename));
         self.skill_dal
             .update(
                 ctx.clone(),
@@ -559,6 +847,7 @@ impl SkillManage for HrDomainImpl {
                 },
             )
             .await?;
+        crate::pkg::aop::publish(&ctx, event).await;
 
         Ok(())
     }

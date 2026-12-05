@@ -20,7 +20,7 @@ pub async fn runtime_status(
     params: RuntimeStatusRequest,
 ) -> Result<RuntimeStatusResponse> {
     let runtime = domain();
-    let (state, current_message_id, task_id, project_id, state_started_at, think_runtime) =
+    let (state, mode, current_message_id, task_id, project_id, state_started_at, think_runtime) =
         runtime.get_runtime_status(&params.id);
 
     let state_str = match state {
@@ -51,14 +51,16 @@ pub async fn runtime_status(
     log_debug!(
         &ctx,
         "runtime_status",
-        "agent_id={}, state={}",
+        "agent_id={}, state={}, mode={}",
         params.id,
-        state_str
+        state_str,
+        mode.as_str()
     );
 
     Ok(RuntimeStatusResponse {
         agent_id: params.id,
         state: state_str.to_string(),
+        mode: mode.as_str().to_string(),
         current_message_id,
         task_id,
         project_id,

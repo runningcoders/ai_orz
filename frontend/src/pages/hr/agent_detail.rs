@@ -23,6 +23,7 @@ use crate::pages::hr::agent_memory_panel::AgentMemoryPanel;
 use crate::pages::hr::knowledge_graph::KnowledgeGraph;
 use crate::pages::hr::onboard_modal::OnboardModal;
 use crate::pages::hr::{PRESET_ROLES, ROLES_HINT, ROLES_LABEL_HINT};
+use crate::store::auth::use_auth_state;
 use crate::store::toast::use_toast;
 use crate::utils::{
     OPTIMISTIC_USER_ID, format_time_hm as format_time, replace_tmp_with_real,
@@ -336,54 +337,50 @@ const LIFECYCLE_STEPS: &[(i32, &str, &str)] = &[
     (5, "✅ 完成离职", "交接完成 Agent 正式下线，此后可安全删除"),
 ];
 
-/// 消息流单页条数（双向查询各取 PAGE_SIZE，合并去重后取最新的 PAGE_SIZE 条）
+/// 消息流单页条数
 const MSG_PAGE_SIZE: usize = 20;
 
-/// 拉取「与指定 Agent 相关」的消息（双向 OR 查询 + 合并去重）
+/// 1v1 私聊的双向参与者参数（与工作台 `private_chat_participants` 同口径）。
 ///
-/// 后端 `/api/v1/finance/messages` 的 `from_id` 与 `to_id` 是 **AND** 关系，
-/// 而「与该 Agent 相关」语义是 `from_id == aid **OR** to_id == aid`，
-/// 因此分两次查询（`from_id=aid` / `to_id=aid`）后按 `message_id` 去重、
-/// 按 `created_at` 升序合并。这样翻页（before_timestamp）也是准确的，
-/// 不像旧实现那样「拉 50 条再客户端过滤」（过滤后可能不足一页，且翻页会漏消息）。
+/// 两侧 ID 都就绪才给出「我,目标 Agent」；任一侧缺失返回 `None` ——
+/// 只带一侧会让 SQL 的双向 AND 把整个流滤空。
+fn dm_participants(aid: &str, user_id: &str) -> Option<String> {
+    if aid.is_empty() || user_id.is_empty() {
+        return None;
+    }
+    Some(format!("{user_id},{aid}"))
+}
+
+/// 拉取「我与指定 Agent 之间」的私聊消息（严格双向，收发双方都在集合内）
+///
+/// 后端 `/api/v1/finance/messages` 的 `participants` 下推为
+/// `from_id IN (...) AND to_id IN (...)`：传入「我,目标 Agent」，
+/// 只有「我→该 Agent」与「该 Agent→我」两个方向命中，
+/// 「别人→该 Agent」「该 Agent→别人」「Agent 间横向派发」都被挡在响应之外。
+/// 与工作台专注模式（`private_chat_participants`）同口径。
+///
+/// ⚠️ 旧实现是 `from_id=aid OR to_id=aid` 两次查询合并（「与该 Agent 相关」），
+/// 会把别人的往来混进 1v1 流里；已按严格双向收窄。
+/// `user_id` 未就绪时宁可不发请求（让 auth 回填后由 effect 重拉），
+/// 也不能只带一侧 ID —— 双向 AND 会把整个流滤空。
 ///
 /// `before` 为 `None` 时取最新一页；否则取早于该时间戳的一页。
 async fn fetch_agent_messages(
     aid: &str,
+    user_id: &str,
     before: Option<i64>,
 ) -> Result<Vec<MessageListItem>, crate::api::ApiError> {
-    let base = ListMessagesRequest {
+    let Some(participants) = dm_participants(aid, user_id) else {
+        return Ok(Vec::new());
+    };
+    Ok(load_older_messages(ListMessagesRequest {
+        participants: Some(participants),
         limit: Some(MSG_PAGE_SIZE),
         before_timestamp: before,
         ..Default::default()
-    };
-
-    let from_req = ListMessagesRequest {
-        from_id: Some(aid.to_string()),
-        ..base.clone()
-    };
-    let to_req = ListMessagesRequest {
-        to_id: Some(aid.to_string()),
-        ..base
-    };
-
-    // 两次查询顺序 await（同一后端，串行开销可接受，避免引入额外并发依赖）
-    let sent = load_older_messages(from_req).await?.messages;
-    let received = load_older_messages(to_req).await?.messages;
-
-    let mut merged: Vec<MessageListItem> = Vec::with_capacity(sent.len() + received.len());
-    let mut seen: HashSet<String> = HashSet::new();
-    for m in sent.into_iter().chain(received) {
-        if seen.insert(m.message_id.clone()) {
-            merged.push(m);
-        }
-    }
-    merged.sort_by_key(|m| m.created_at);
-    // 双向各取 PAGE_SIZE，合并后可能到 2×PAGE_SIZE，只保留最新的 PAGE_SIZE 条
-    if merged.len() > MSG_PAGE_SIZE {
-        merged.drain(..merged.len() - MSG_PAGE_SIZE);
-    }
-    Ok(merged)
+    })
+    .await?
+    .messages)
 }
 
 #[component]
@@ -407,6 +404,8 @@ pub fn HrAgentDetail(id: String) -> Element {
         async move { get_agent(build_agent_stats_request(id, range)).await }
     });
     let mut messages = use_signal(Vec::<MessageListItem>::new);
+    // 消息流按「我↔该 Agent」严格双向过滤，需要当前用户 ID 作为参与者之一
+    let auth = use_auth_state();
     // 消息流分页状态（后端分页拉取，不依赖 SSE）
     let mut msg_loading = use_signal(|| false);
     let mut msg_loading_more = use_signal(|| false);
@@ -523,10 +522,11 @@ pub fn HrAgentDetail(id: String) -> Element {
                 Ok(resp) => skill_tags.set(resp.tags),
                 Err(e) => toast.error(format!("获取技能包标签失败: {}", e)),
             }
-            // 消息流：后端分页拉取，只取与本 Agent 相关的信息流
-            // （from_id=aid OR to_id=aid，见 fetch_agent_messages 的双向查询说明）
+            // 消息流：后端分页拉取，只取「我↔该 Agent」的严格双向私聊
+            // （participants 下推 SQL 双向 AND，见 fetch_agent_messages 说明）
+            let uid = auth.peek().user_id.clone();
             msg_loading.set(true);
-            match fetch_agent_messages(&aid, None).await {
+            match fetch_agent_messages(&aid, &uid, None).await {
                 Ok(page) => {
                     msg_has_more.set(page.len() >= MSG_PAGE_SIZE);
                     messages.set(page);
@@ -577,8 +577,12 @@ pub fn HrAgentDetail(id: String) -> Element {
         });
     };
 
+    let auth_for_msg_effect = auth;
     use_effect(move || {
         let _ = rid();
+        // 首屏 auth 未回填时消息流拉取返回空；user_id 就绪后必须重拉一次，
+        // 否则 1v1 双向流会一直停在空状态。
+        let _ = auth_for_msg_effect.read().user_id.clone();
         load_data();
     });
 
@@ -616,10 +620,11 @@ pub fn HrAgentDetail(id: String) -> Element {
             return;
         }
         let aid = rid();
+        let uid = auth.peek().user_id.clone();
         msg_loading_more.set(true);
         spawn(async move {
             let before = messages.read().first().map(|m| m.created_at);
-            match fetch_agent_messages(&aid, before).await {
+            match fetch_agent_messages(&aid, &uid, before).await {
                 Ok(mut older) => {
                     if older.is_empty() {
                         msg_has_more.set(false);
@@ -639,6 +644,10 @@ pub fn HrAgentDetail(id: String) -> Element {
     // 同 load_more：捕获 `rid` 保持闭包 Copy，供「刷新」按钮与发送后轮询共用。
     let poll_new = move || {
         let aid = rid();
+        let uid = auth.peek().user_id.clone();
+        let Some(participants) = dm_participants(&aid, &uid) else {
+            return;
+        };
         spawn(async move {
             // 游标不能含乐观消息：它的 `created_at` 是本机时钟，比服务端快时会把
             // 游标推到「未来」，Agent 的回复（服务端时间戳略早）就再也拉不到。
@@ -649,25 +658,17 @@ pub fn HrAgentDetail(id: String) -> Element {
                 .filter(|m| m.from_id != OPTIMISTIC_USER_ID)
                 .map(|m| m.created_at)
                 .max();
+            // 严格双向：收发双方都在「我,该 Agent」集合内（与首屏 / 上拉同口径）
             let req = ListMessagesRequest {
+                participants: Some(participants),
                 limit: Some(MSG_PAGE_SIZE),
                 after_timestamp: after,
                 ..Default::default()
             };
-            let from_req = ListMessagesRequest {
-                from_id: Some(aid.clone()),
-                ..req.clone()
+            let mut incoming = match poll_new_messages(req).await {
+                Ok(resp) => resp.messages,
+                Err(_) => return,
             };
-            let to_req = ListMessagesRequest {
-                to_id: Some(aid.clone()),
-                ..req
-            };
-            let mut incoming = Vec::new();
-            for r in [from_req, to_req] {
-                if let Ok(resp) = poll_new_messages(r).await {
-                    incoming.extend(resp.messages);
-                }
-            }
             if incoming.is_empty() {
                 return;
             }
@@ -2764,5 +2765,15 @@ mod no_chat_input_tests {
                 "agent detail must not own a chat input ({needle})"
             );
         }
+    }
+
+    /// 1v1 私聊必须是严格双向：只带「我,目标 Agent」两个参与者，
+    /// 交给后端 `from_id IN (...) AND to_id IN (...)` 挡掉别人的往来。
+    #[test]
+    fn dm_participants_are_strict_bidirectional_pair() {
+        assert_eq!(super::dm_participants("a1", "u1").as_deref(), Some("u1,a1"));
+        // 任一侧未就绪都宁可不发请求，避免只带一侧把双向 AND 滤空
+        assert_eq!(super::dm_participants("a1", ""), None);
+        assert_eq!(super::dm_participants("", "u1"), None);
     }
 }

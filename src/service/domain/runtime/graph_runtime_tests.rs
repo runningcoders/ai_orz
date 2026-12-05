@@ -197,6 +197,8 @@ fn graph_runtime_public_surface_is_registered() {
         "retrieve_search_count",
         "set_queried_terms",
         "set_discovery_rounds",
+        "with_judge_dal",
+        "with_message_dal",
         "set_judge_dal",
         "record_resources",
         "take_collected",

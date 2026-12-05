@@ -56,6 +56,8 @@ pub(crate) struct RoundDeps {
     pub base: WakeUsage,
     /// 图级运行总线实例（`Some` 时轮级图插入 `poll_round`）
     pub runtime: Option<Arc<crate::service::domain::runtime::graph_runtime::GraphRuntime>>,
+    /// Reflex 增量收件箱（`Some` 时每轮 LLM 前按游标查 messages 表拉增量指导）
+    pub reflex_inbox: Option<super::super::reflex_inbox::ReflexInbox>,
     /// 与 `run_think_loop` 共享的轨迹信封（含「是否已收尾」位，供 RAII guard 去重）
     pub trace_sink: crate::service::domain::runtime::think_trace::TraceSink,
 }

@@ -21,9 +21,15 @@
 //! 发给同一 Agent 的消息**压根不出队**（不用失败、不用重试、不用退避），沉淀 `ack`
 //! 之后队列才推进下一条。串行点因此回到队列层——这正是
 //! `MessageCreatedEvent::order_key` 注释里早就写明的设计意图。
+//!
+//! ⚠️ 反射模式的消息正常**不走**这条强队列：写路径判定为反射后直接投递到该 Agent
+//! 的会话队列（best-effort，实时对话语义）；这里只兜底「发送时常态、消费时已切
+//! 反射」的竞态消息。见 `service::dal::message::try_deliver_to_reflex`。
 
 use async_trait::async_trait;
-use common::enums::{CallerType, MessageRole, MessageStatus, MessageType};
+use common::enums::{
+    AgentRuntimeMode, AgentRuntimeState, CallerType, MessageRole, MessageStatus, MessageType,
+};
 use common::error::{Error, ErrorCode, Result};
 use serde_json::Value;
 use std::collections::HashSet;
@@ -32,9 +38,10 @@ use std::sync::Arc;
 use super::message_route_policy::{
     AutoReplyRoute, ReplyObligation, RouteInput, cerebellum_close_route, cerebellum_silent_route,
     chain_close_notice, classify_reply_decision, judge_chain_reply_route, judge_static_reply_route,
+    judge_static_reply_route_with_event,
 };
 use super::wake_gate_policy::{
-    STALE_DEPENDENCY_POLICY_ID, WAKEUP_BUDGET_POLICY_ID, WakeGateInput, judge_wake_gate,
+    STALE_DEPENDENCY_POLICY_ID, WAKEUP_BUDGET_POLICY_ID, WakeGateInput, judge_wake_gate_with_event,
 };
 
 use crate::handlers::hr::agent::settle_memory::{SettleAttempt, settle_agent_exclusive};
@@ -44,6 +51,7 @@ use crate::pkg::RequestContext;
 use crate::pkg::agent_runtime_state::AgentRuntimeStateManager;
 use crate::pkg::aop::{ConsumeMode, Consumer, Subscription};
 use crate::pkg::collaboration_pressure::{ChainHop, ChainPressure, Novelty, PressureConfig};
+use crate::pkg::reflex::ReflexHost;
 use crate::service::dal::agent::AgentFetchOptions;
 use crate::service::domain::hr::{self as hr_domain, HrDomain};
 use crate::service::domain::message::{
@@ -65,7 +73,11 @@ const MAX_CHAIN_TRAVERSAL: usize = 32;
 /// Agent 唤醒消费者
 ///
 /// 订阅 `message.created` 与 `agent.settle.requested`，两者共用一条按 `agent_id`
-/// 分片的队列（见模块文档）。作为 AOP 的 Async 消费者，由 Registry 调度器自动轮询拉取。
+/// 分片的队列（见模块文档）。
+///
+/// ⚠️ 反射模式的消息**正常不在本队列**：写路径判定为反射后直接投快通道（会话队列），
+/// 这里只兜底「发送时常态、消费时已切反射」的竞态消息。
+/// 作为 AOP 的 Async 消费者，由 Registry 调度器自动轮询拉取。
 pub struct MessageConsumer {
     runtime_domain: Arc<dyn RuntimeDomain>,
     message_domain: Arc<dyn MessageDomain>,
@@ -115,6 +127,39 @@ impl MessageConsumer {
                 .notify_producer(),
             Subscription::new(EventTopic::AgentSettleRequested).ordered(),
         ]
+    }
+
+    /// 出队门禁的**纯判据**：与消费者实例、全局 ReflexHost 都解耦，供单测直测。
+    ///
+    /// `binding` 由调用方从 ReflexHost 读取后传入；不在这里访问全局单例。
+    pub(crate) fn can_dequeue_for(
+        agent_id: &str,
+        project_id: Option<&str>,
+        task_id: Option<&str>,
+        states: &AgentRuntimeStateManager,
+        binding: Option<&crate::pkg::reflex::ReflexContext>,
+    ) -> bool {
+        if agent_id.is_empty() {
+            return true;
+        }
+        let in_reflex = states.get_mode(agent_id) == AgentRuntimeMode::Reflex;
+        // Reflex 会话不占 Busy：即使进入前主链还在跑，旁路也照常收消息。
+        // （正常路径下反射消息已在写路径直投快通道；能走到这里是竞态消息。）
+        if !in_reflex && states.is_unavailable(agent_id) {
+            return false;
+        }
+        if !in_reflex {
+            return true;
+        }
+        // 沉淀是一次完整 LLM 会话（Resting），旁路不与它并发：等沉淀结束自然继续。
+        // Busy 不拦 —— 那是设计允许的「边打边想」。
+        if states.get_state(agent_id) == AgentRuntimeState::Resting {
+            return false;
+        }
+        let Some(binding) = binding else {
+            return true;
+        };
+        binding.accepts(project_id, task_id)
     }
 }
 
@@ -177,6 +222,25 @@ impl Consumer for MessageConsumer {
 
     fn error_retry_sleep_ms(&self) -> u64 {
         1000
+    }
+
+    /// 出队门禁：忙碌 Agent / Reflex 下其他上下文的消息**不出队**，
+    /// 安静留在自己的 order_key 队列里，等空闲 / 模式回退后自然被取走。
+    /// 这里不写 Err、不 nack、不涨 attempt，消息始终是 Pending。
+    fn can_dequeue(&self, event: &Value) -> bool {
+        let agent_id = event
+            .get("to_id")
+            .or_else(|| event.get("agent_id"))
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        let binding = ReflexHost::global().context(agent_id);
+        Self::can_dequeue_for(
+            agent_id,
+            event.get("project_id").and_then(|v| v.as_str()),
+            event.get("task_id").and_then(|v| v.as_str()),
+            &AgentRuntimeStateManager::global(),
+            binding.as_ref(),
+        )
     }
 }
 
@@ -523,14 +587,48 @@ impl MessageConsumer {
         }
     }
 
+    /// 反射模式改道：把消息作为「上行指导信号」投进 reflex input topic。
+    ///
+    /// 这是**消费时**的兜底路径：正常情况消息在写路径已直投快通道；只有「发送时还是
+    /// 常态、消费时已切反射」的竞态消息会走到这里。信号构造统一走 pkg 层投递口，
+    /// 避免两处格式漂移。
+    async fn relay_to_reflex(&self, ctx: &RequestContext, message: &Message) -> Result<()> {
+        ReflexHost::global()
+            .relay_message_guidance(
+                ctx,
+                message.to_id(),
+                message.id(),
+                message.from_id(),
+                message.from_role(),
+                message.project_id(),
+                message.task_id(),
+            )
+            .await
+    }
+
     /// Agent 消息处理：调用 RuntimeDomain 唤醒 Agent
     async fn handle_agent_message(&self, ctx: &RequestContext, message: &Message) -> Result<()> {
         // P4：跨组织提及直连路由（agent:<id>@<org_id>），命中即不再唤醒本端 Agent
         if self.try_federated_delegation(ctx, message).await? {
+            // 已转交远端：本端视为处理完成（框架 ack 不再写状态）。
+            self.message_domain
+                .management()
+                .update_status(ctx.clone(), message.id(), MessageStatus::Processed)
+                .await?;
             return Ok(());
         }
 
         let agent_id = &message.po.to_id;
+
+        // ⚠️ 反射模式改道必须早于 try_set_busy：
+        // reflex 消息不进唤醒链，没有 BusyGuard 会清理；若先占 Busy 就永久卡住。
+        // 改道只送达触发信号、不翻终态：消息保持 Pending，等旁路真正消费时由
+        // `handle_guidance` 置 `Processed`。
+        if AgentRuntimeStateManager::global().get_mode(agent_id) == AgentRuntimeMode::Reflex {
+            // 上下文隔离已在 `can_dequeue` 出队门禁完成：能到这里的消息要么
+            // 与会话绑定同上下文，要么是未声明 project/task 的游离消息。
+            return self.relay_to_reflex(ctx, message).await;
+        }
 
         // 原子地占用 Agent（修复 TOCTOU 竞态）
         // 之前 is_unavailable + 后续 awaken 的 set_busy 之间存在窗口，4 个 worker 并发时
@@ -621,7 +719,10 @@ impl MessageConsumer {
         let gate_input = self
             .build_wake_gate_input(&ctx, message, &agent, cached_task.as_ref())
             .await;
-        if let Some(skip) = judge_wake_gate(gate_input) {
+        let (gate_skip, gate_event) = judge_wake_gate_with_event(gate_input);
+        // 门闩策略执行留痕：本分支在 async 上下文且无持锁，命中 / 未命中都发。
+        crate::pkg::aop::publish(&ctx, gate_event).await;
+        if let Some(skip) = gate_skip {
             // 唤醒预算耗尽是「合法停止」，来源方（派发者 Agent 或用户）需要知道
             // 为什么停；其余门闩是「还没轮到 / 已终结」，通知只会制造噪音
             if skip.policy_id == WAKEUP_BUDGET_POLICY_ID {
@@ -946,6 +1047,20 @@ impl MessageConsumer {
                             notify_err
                         );
                     }
+                    // 已告知用户 = 本条消息处理完毕（框架 ack 不再写状态）。
+                    if let Err(status_err) = self
+                        .message_domain
+                        .management()
+                        .update_status(ctx.clone(), message.id(), MessageStatus::Processed)
+                        .await
+                    {
+                        log_warn!(
+                            &ctx,
+                            "handle_agent_message",
+                            "模型错误消息置 Processed 失败: {}",
+                            status_err
+                        );
+                    }
                     return Ok(());
                 }
                 // 其他错误保持原有重试语义（nack 重投）
@@ -961,47 +1076,40 @@ impl MessageConsumer {
             awaken_result.trace_ids
         );
 
-        // 本轮唤醒吸收的其他消息：成功后才提交 `Processed`。
-        // 收集阶段只读，失败时它们仍是 `Pending`，会各自作为独立唤醒处理；
-        // 未提交成功也不会丢消息，只是多跑一次唤醒（幂等守卫兜底）。
-        if !awaken_result.injected_ids.is_empty() {
-            if awaken_result.cancelled {
-                // 用户主动停止：本轮吸收的补充消息没被真正处理完，
-                // 保持 Pending 让它们各自触发后续唤醒，不能静默吞掉。
-                log_info!(
+        // 本轮唤醒真正跑完：触发消息 + 吸收的补充消息一起置 Processed。
+        // 取消的唤醒不提交，保持未消费让它们各自触发后续唤醒。
+        if awaken_result.cancelled {
+            log_info!(
+                &ctx,
+                "handle_agent_message",
+                "wake cancelled, message stays unprocessed: absorbed={}",
+                awaken_result.injected_ids.len()
+            );
+        } else {
+            let mut processed_ids = awaken_result.injected_ids.clone();
+            processed_ids.push(message.po.id.clone());
+            match self
+                .message_domain
+                .management()
+                .update_status_batch(ctx.clone(), &processed_ids, MessageStatus::Processed)
+                .await
+            {
+                Ok(updated) => log_info!(
                     &ctx,
                     "handle_agent_message",
-                    "wake cancelled, absorbed messages stay pending: count={}",
-                    awaken_result.injected_ids.len()
-                );
-            } else {
-                match self
-                    .message_domain
-                    .management()
-                    .update_status_batch(
-                        ctx.clone(),
-                        &awaken_result.injected_ids,
-                        MessageStatus::Processed,
-                    )
-                    .await
-                {
-                    Ok(updated) => log_info!(
-                        &ctx,
-                        "handle_agent_message",
-                        "absorbed messages committed, updated={}, total={}",
-                        updated,
-                        awaken_result.injected_ids.len()
-                    ),
-                    // 整批失败时全部保持 Pending：后续会各自作为独立唤醒处理，
-                    // 未提交成功也不会丢消息，幂等守卫会跳过已处理的消息。
-                    Err(e) => log_warn!(
-                        &ctx,
-                        "handle_agent_message",
-                        "吸收消息批量置 Processed 失败（保持 Pending 交后续唤醒）: count={}, error={}",
-                        awaken_result.injected_ids.len(),
-                        e
-                    ),
-                }
+                    "wake completed, messages committed: updated={}, total={}",
+                    updated,
+                    processed_ids.len()
+                ),
+                // 整批失败时全部保持原状态：后续会各自作为独立唤醒处理，
+                // 未提交成功也不会丢消息，幂等守卫会跳过已处理的消息。
+                Err(e) => log_warn!(
+                    &ctx,
+                    "handle_agent_message",
+                    "唤醒完成消息批量置 Processed 失败: count={}, error={}",
+                    processed_ids.len(),
+                    e
+                ),
             }
         }
 
@@ -1058,6 +1166,23 @@ impl MessageConsumer {
         //     （跨用户通知、任务完成后台推送、跨项目广播等）。
         let raw_output = awaken_result.raw_output.trim();
         if !raw_output.is_empty() {
+            // 静态回发路由策略执行留痕：命中 / 未命中都发，统计口径与 think_loop 一致。
+            // 只取事件、不改路由——判定仍由下面的小脑 / resolve_auto_reply_route 负责。
+            let (_, static_route_event) = judge_static_reply_route_with_event(RouteInput {
+                from_role: message.from_role(),
+                from_id: &message.po.from_id,
+                agent_id,
+                message_type: message.message_type(),
+                raw_output,
+            });
+            crate::pkg::aop::publish(&ctx, static_route_event).await;
+
+            // 协作压力策略执行留痕：命中 / 未命中都发；压力数据缺失时按
+            // resolve_auto_reply_route 的语义放行 Peer，无策略可归因故不发。
+            if let Some(pressure) = chain_pressure.as_ref() {
+                crate::pkg::aop::publish(&ctx, pressure.exec_event()).await;
+            }
+
             let project_id = message.po.project_id.as_deref();
             let task_id = message.po.task_id.as_deref();
             let reply_to_id = Some(message.po.id.as_str());
@@ -1967,7 +2092,7 @@ impl MessageConsumer {
         let result = self
             .message_domain
             .delivery()
-            .deliver_message(ctx, cmd)
+            .deliver_message(ctx.clone(), cmd)
             .await?;
 
         sys_debug!(
@@ -1986,18 +2111,28 @@ impl MessageConsumer {
             )));
         }
 
+        // 投递成功 = 真正处理完成（框架 ack 不再写状态）。
+        self.message_domain
+            .management()
+            .update_status(ctx.clone(), message.id(), MessageStatus::Processed)
+            .await?;
+
         Ok(())
     }
 
     /// System 消息处理：按类型分发
     async fn handle_system_message(&self, ctx: &RequestContext, message: &Message) -> Result<()> {
         match message.message_type() {
-            MessageType::ToolCallRequest => self.handle_tool_call_request(ctx, message).await,
+            MessageType::ToolCallRequest => self.handle_tool_call_request(ctx, message).await?,
             _ => {
                 sys_debug!("system message processed by system module");
-                Ok(())
             }
         }
+        // 系统消息处理完毕 = 真正消费（框架 ack 不再写状态）。
+        self.message_domain
+            .management()
+            .update_status(ctx.clone(), message.id(), MessageStatus::Processed)
+            .await
     }
 
     /// ToolCallRequest 处理：调用 RuntimeDomain 执行工具，MessageDomain 回写结果
@@ -2236,6 +2371,10 @@ fn resolve_profile_user_id(
         .filter(|id| !id.is_empty())
         .map(|id| id.to_string())
 }
+
+#[cfg(test)]
+#[path = "message_can_dequeue_tests.rs"]
+mod can_dequeue_tests;
 
 #[cfg(test)]
 mod tests {

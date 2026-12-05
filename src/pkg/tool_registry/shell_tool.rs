@@ -154,14 +154,18 @@ async fn execute_shell_call(
         .as_ref()
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(&base_root));
-    let verdict = shell_policy::evaluate(ShellPolicyInput {
-        command: &format!("{} {}", config.program, argv.join(" ")),
+    let command = format!("{} {}", config.program, argv.join(" "));
+    let policy_input = ShellPolicyInput {
+        command: &command,
         working_dir: &working_dir,
         base_root: &base_root.to_string_lossy(),
         additional_allowed_paths: &[],
         user_id: ctx.user_id.as_deref(),
         agent_id: ctx.agent_id.as_deref(),
-    });
+    };
+    let verdict = shell_policy::evaluate(policy_input);
+    // Shell 拦截策略执行留痕：与 shell_exec 同口径，命中 / 未命中都发。
+    crate::pkg::aop::publish(ctx, shell_policy::exec_event(policy_input)).await;
     if let Some(blocking) = verdict.blocking {
         let reason = blocking.reason();
         match blocking {

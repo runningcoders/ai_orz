@@ -706,6 +706,15 @@ fn hr_routes() -> Router {
             "/agents/{id}/cancel-thinking",
             post(handlers::hr::agent::cancel_thinking_handler),
         )
+        // 反射模式切换（正交状态位 + ReflexHost 会话启停）
+        .route(
+            "/agents/{id}/enter-reflex",
+            post(handlers::hr::agent::enter_reflex_handler),
+        )
+        .route(
+            "/agents/{id}/exit-reflex",
+            post(handlers::hr::agent::exit_reflex_handler),
+        )
         .route(
             "/agents/{agent_id}/tool-packs",
             get(handlers::hr::agent::list_installed_tool_packs_handler),

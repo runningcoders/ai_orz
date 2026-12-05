@@ -1,0 +1,61 @@
+//! Reflex 会话绑定的任务上下文（纯值对象，pkg 侧可持有）。
+//!
+//! 进入 reflex 模式时由 domain 分配 project_id / task_id 并注入宿主：当指导消息来自
+//! 默认对话（无项目/任务）时，这条会话用它兜底；项目/任务对话框里的消息则自带真实
+//! 上下文、优先使用。pkg 只搬运这些 id，不解释任务语义，也不反向依赖 domain / dal。
+
+/// 一条 reflex 会话的项目 / 任务归属。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReflexContext {
+    /// 产物硬绑定项目（`artifacts.project_id NOT NULL`），必须是真实项目 id，
+    /// 不能用 `__default__` 查询哨兵。
+    pub project_id: String,
+    /// 本次 reflex 会话的宿主任务；旁路大脑可在该项目下为不同游戏再建任务。
+    pub task_id: String,
+    /// 归属用户：产物工具要求 `ctx.uid()` 非空，System 身份的旁路 ctx 从这里补。
+    pub user_id: String,
+}
+
+impl ReflexContext {
+    pub fn new(
+        project_id: impl Into<String>,
+        task_id: impl Into<String>,
+        user_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            project_id: project_id.into(),
+            task_id: task_id.into(),
+            user_id: user_id.into(),
+        }
+    }
+
+    /// 消息是否属于本会话上下文（隔离判据，消费端与增量收件箱共用）。
+    ///
+    /// ⚠️ 只挡「显式声明了别的 project/task」的消息：默认对话落库时这两个字段是
+    /// NULL，属于本会话的游离指导，由绑定兜底。未声明 ≠ 别的上下文。
+    pub fn accepts(&self, project_id: Option<&str>, task_id: Option<&str>) -> bool {
+        Self::accepts_values(
+            Some(&self.project_id),
+            Some(&self.task_id),
+            project_id,
+            task_id,
+        )
+    }
+
+    /// 无绑定对象时的同款判据（增量收件箱从触发信号里拿期望值）。
+    pub fn accepts_values(
+        expected_project: Option<&str>,
+        expected_task: Option<&str>,
+        project_id: Option<&str>,
+        task_id: Option<&str>,
+    ) -> bool {
+        fn matches(expected: Option<&str>, actual: Option<&str>) -> bool {
+            expected.is_none_or(|e| e.is_empty() || actual.is_none_or(|a| a.is_empty() || a == e))
+        }
+        matches(expected_project, project_id) && matches(expected_task, task_id)
+    }
+}
+
+#[cfg(test)]
+#[path = "context_tests.rs"]
+mod tests;

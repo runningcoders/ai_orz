@@ -74,6 +74,7 @@ impl SettleBackend for LegacySettleBackend {
                     input.initial_messages,
                     &input.tools,
                 )
+                .with_brain_dal(Arc::clone(&deps.brain_dal))
                 .with_rounds(input.max_rounds, 0)
                 .with_monitoring(&batch.think_runtime, &batch.policy),
             )

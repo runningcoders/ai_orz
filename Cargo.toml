@@ -42,6 +42,8 @@ jsonwebtoken = "9.3"
 cookie = "0.18"
 uuid = { version = "1.23.0", features = ["v4", "v7", "serde"] }
 dyn-clone = "1.0.14"
+# 反射手册的规则执行引擎（行为树；Behavior 蓝图可 serde，State 游标按 run 隔离）
+bonsai-bt = { version = "0.14", features = ["serde"] }
 futures-util = "0.3.32"
 tokio-stream = { version = "0.1", features = ["sync"] }
 common = { path = "./common", features = ["sqlx", "axum-integration", "bincode-integration", "toml-integration", "reqwest-integration", "tokio-integration"] }

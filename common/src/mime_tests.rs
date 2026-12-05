@@ -1,4 +1,8 @@
-use super::{OCTET_STREAM, infer_mime_type, is_generic, normalize, normalize_or_infer};
+use super::{
+    MAX_VISION_IMAGE_BASE64_LEN, MAX_VISION_IMAGE_BYTES, MAX_VISION_IMAGES, OCTET_STREAM,
+    VISION_IMAGE_MIMES, infer_mime_type, is_generic, normalize, normalize_or_infer,
+    vision_image_mime,
+};
 
 #[test]
 fn infer_common_types() {
@@ -69,4 +73,35 @@ fn real_mime_is_respected() {
         normalize_or_infer("application/x-custom", "cat.png"),
         "application/x-custom"
     );
+}
+
+#[test]
+fn vision_whitelist_normalizes_and_rejects_non_vision_formats() {
+    assert_eq!(vision_image_mime("image/png"), Some("image/png"));
+    assert_eq!(vision_image_mime("IMAGE/JPEG"), Some("image/jpeg"));
+    // 别名归一：发送给模型的必须是规范类型
+    assert_eq!(vision_image_mime("image/jpg"), Some("image/jpeg"));
+    assert_eq!(
+        vision_image_mime("image/webp; charset=binary"),
+        Some("image/webp")
+    );
+    assert_eq!(vision_image_mime("image/gif"), Some("image/gif"));
+    // 非视觉模型支持集：明确拒绝，避免整批请求被端点 400
+    assert_eq!(vision_image_mime("image/svg+xml"), None);
+    assert_eq!(vision_image_mime("image/bmp"), None);
+    assert_eq!(vision_image_mime("image/heic"), None);
+    assert_eq!(vision_image_mime("application/pdf"), None);
+    assert_eq!(vision_image_mime(""), None);
+}
+
+#[test]
+fn vision_limits_are_single_sourced() {
+    assert_eq!(MAX_VISION_IMAGES, 4);
+    assert_eq!(MAX_VISION_IMAGE_BYTES, 10 * 1024 * 1024);
+    // base64 长度上限必须由原图字节上限推导，不能两处各拍一个数
+    assert_eq!(
+        MAX_VISION_IMAGE_BASE64_LEN,
+        (MAX_VISION_IMAGE_BYTES as usize).div_ceil(3) * 4
+    );
+    assert_eq!(VISION_IMAGE_MIMES.len(), 4);
 }

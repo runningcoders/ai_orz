@@ -353,6 +353,12 @@ impl ChainPressure {
             .with(keys::HARD_WINDOW_DEPTH, self.config.hard_window_depth)
     }
 
+    /// 压力策略的执行留痕事件（供 async 调用方旁路发布，不改判定结果）。
+    /// 与 [`Self::judge`] 读同一事实桶，命中 / 未命中都发。
+    pub fn exec_event(&self) -> crate::models::events::PolicyExecEvent {
+        policy::judge_stage_with_event(&self.metrics()).1
+    }
+
     /// 用策略引擎裁决档位，产出「行为动作 + 配套提示词 + 可记录快照」
     pub fn judge(&self) -> PressureDecision {
         let outcome = policy::judge_stage(&self.metrics());

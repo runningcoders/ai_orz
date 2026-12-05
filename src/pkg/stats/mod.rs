@@ -37,6 +37,7 @@ mod default;
 mod erased;
 mod model_call;
 mod ontology_drift;
+mod policy_decision;
 mod project_event;
 pub mod runtime;
 mod task_event;
@@ -49,6 +50,7 @@ pub use self::collector::{AggregationRow, StatAggregation, StatFilter, StatParam
 pub use self::default::{DefaultStatEvent, DefaultStatTable};
 pub use self::model_call::{DECISION_CALL_KIND, ModelCallEvent, ModelCallStatTable};
 pub use self::ontology_drift::{OntologyDriftEvent, OntologyDriftStatTable};
+pub use self::policy_decision::{PolicyDecisionEvent, PolicyDecisionStatTable};
 pub use self::project_event::{ProjectEvent, ProjectStatTable};
 pub use self::task_event::{TaskEvent, TaskStatTable};
 pub use self::tool_call::{ToolCallEvent, ToolCallStatTable};
