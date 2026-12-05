@@ -34,7 +34,9 @@ use std::sync::Arc;
 use super::think_loop::{build_policy_for_scene, memory_index_budget_for};
 
 /// 单条多模态用户消息的视觉 part 上限（锚点 + 本批注入消息共用）
-pub(crate) const MAX_IMAGES_PER_MESSAGE: usize = 4;
+///
+/// 单一事实源在 `common::mime::MAX_VISION_IMAGES`；此别名只为保留既有引用路径。
+pub(crate) const MAX_IMAGES_PER_MESSAGE: usize = common::mime::MAX_VISION_IMAGES;
 
 // ==================== re-export（保持外部引用路径不变）====================
 // pub use 同时完成导入（供本文件内部使用）和 re-export（供外部 awakening::xxx 访问）
@@ -219,7 +221,8 @@ pub(super) async fn mount_ontology_lexicon(
 /// - 旁路文件消息：`content=attachment id` + `file_meta`（delivery.rs 落库口径）；
 /// - Text/Mixed 协议引用：`[文本](attachment:id)` / `[文本](artifact:id)`（extract_refs）。
 ///
-/// 内置上限：单图 ≤10MB、单条 ≤4 张、mime 白名单 image/*；
+/// 内置上限：单图 ≤10MB、单条 ≤4 张、mime 白名单为视觉模型支持集
+/// （png/jpeg/gif/webp，统一取 `common::mime`）；
 /// 超限或非图片 → 降级为文本占位行（不中断）；查询失败 → log_warn 跳过
 /// （优雅降级，与 mount_ontology_lexicon 同构：可选增强不阻断唤醒主流程）。
 ///
@@ -334,18 +337,21 @@ async fn append_attachment_resource(
         }
     };
     let po = &att.po;
-    // 生效 MIME（泛型按文件名补齐）：决定了能否进 `image/*` 视觉白名单，
-    // 历史 octet-stream 附件靠这里自愈，不必重传。
+    // 生效 MIME（泛型按文件名补齐）：校验视觉白名单并归一成规范类型，
+    // 历史 octet-stream / image/jpg 靠这里自愈，不必重传。
     let mime = po.effective_mime_type();
     let size = po.size;
     lines.push(attachment_resource_line_with_label(po, att_id, label));
-    if let Err(reason) = image_part_admission(&mime, size, images.len()) {
-        lines.push(format!("  （{reason}）"));
-        return;
-    }
+    let vision_mime = match image_part_admission(&mime, size, images.len()) {
+        Ok(canonical) => canonical,
+        Err(reason) => {
+            lines.push(format!("  （{reason}）"));
+            return;
+        }
+    };
     match attachment_dal.read_file(&att) {
         Ok(bytes) => images.push(ImagePart {
-            mime_type: mime,
+            mime_type: vision_mime.to_string(),
             data_base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
         }),
         Err(e) => {
@@ -395,20 +401,25 @@ fn prompt_excerpt(text: &str, max_chars: usize) -> String {
     }
 }
 
-/// 图像上限校验（纯函数，供单测）：mime 白名单 image/* + 单图 ≤10MB + 单条 ≤4 张；
-/// 超限返回占位说明（降级文本，不中断）
+/// 图像准入校验（纯函数，供单测）：视觉白名单 + 单图 ≤10MB + 单条 ≤4 张；
+/// 超限返回占位说明（降级文本，不中断）。
+///
+/// 命中时返回**归一后的规范 MIME**（`image/jpg` → `image/jpeg`），调用方必须用它
+/// 构造视觉 part；白名单与上限统一取 `common::mime`，与反射快通道同一事实源。
 fn image_part_admission(
     mime: &str,
     size: i64,
     current_images: usize,
-) -> std::result::Result<(), String> {
-    const MAX_IMAGE_BYTES: i64 = 10 * 1024 * 1024;
-    if !mime.starts_with("image/") {
-        return Err(format!("mime「{mime}」不在 image/* 白名单，未注入视觉输入"));
-    }
-    if size > MAX_IMAGE_BYTES {
+) -> std::result::Result<&'static str, String> {
+    let Some(vision_mime) = common::mime::vision_image_mime(mime) else {
         return Err(format!(
-            "图片 {size} 字节超过单图 {MAX_IMAGE_BYTES} 字节上限，未注入视觉输入"
+            "mime「{mime}」不在视觉模型支持的图像格式白名单（png/jpeg/gif/webp），未注入视觉输入"
+        ));
+    };
+    if size > common::mime::MAX_VISION_IMAGE_BYTES {
+        return Err(format!(
+            "图片 {size} 字节超过单图 {} 字节上限，未注入视觉输入",
+            common::mime::MAX_VISION_IMAGE_BYTES
         ));
     }
     if current_images >= MAX_IMAGES_PER_MESSAGE {
@@ -416,7 +427,7 @@ fn image_part_admission(
             "图像数量已达单条 {MAX_IMAGES_PER_MESSAGE} 张上限，未注入视觉输入"
         ));
     }
-    Ok(())
+    Ok(vision_mime)
 }
 
 // ==================== RuntimeAwakening trait 实现 ====================

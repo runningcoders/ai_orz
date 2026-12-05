@@ -889,15 +889,24 @@ mod vision_resource_tests {
 
     #[test]
     fn image_admission_accepts_within_limits() {
-        assert!(image_part_admission("image/png", 1024, 0).is_ok());
-        assert!(image_part_admission("image/jpeg", 10 * 1024 * 1024, 3).is_ok());
+        // 命中白名单时返回归一后的规范 MIME，发送侧不得再使用别名 / 大写
+        assert_eq!(image_part_admission("image/png", 1024, 0), Ok("image/png"));
+        assert_eq!(
+            image_part_admission("image/jpeg", common::mime::MAX_VISION_IMAGE_BYTES, 3),
+            Ok("image/jpeg")
+        );
+        assert_eq!(image_part_admission("image/jpg", 1024, 0), Ok("image/jpeg"));
     }
 
     #[test]
     fn image_admission_degrades_beyond_limits() {
-        // 非 image/* mime / 超单图 10MB / 超单条 4 张 —— 均降级占位不中断
+        // 非视觉白名单 / 超单图上限 / 超单条上限 —— 均降级占位不中断
         assert!(image_part_admission("application/pdf", 100, 0).is_err());
-        assert!(image_part_admission("image/png", 10 * 1024 * 1024 + 1, 0).is_err());
+        assert!(image_part_admission("image/svg+xml", 100, 0).is_err());
+        assert!(image_part_admission("image/bmp", 100, 0).is_err());
+        assert!(
+            image_part_admission("image/png", common::mime::MAX_VISION_IMAGE_BYTES + 1, 0).is_err()
+        );
         assert!(image_part_admission("image/png", 100, 4).is_err());
     }
 }
