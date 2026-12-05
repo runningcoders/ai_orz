@@ -5,13 +5,15 @@
 //! `ReflexHost::bind_*` 注入。宿主与 executor 只持有 trait object。
 
 use std::fmt::Debug;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 
 use super::decision::{ReflexDecision, ReflexTraceContext};
+use super::frame_buffer::ReflexKeyFrameBuffer;
 use super::signal::SensorSignal;
 use super::stream::{GuidanceItem, SharedGuidanceStream};
-use crate::models::reflex_artifact::{ReflexArtifact, ReflexArtifactScope};
+use crate::models::reflex_artifact::{ReflexArtifact, ReflexArtifactScope, ReflexPollSpec};
 use crate::pkg::RequestContext;
 
 /// 产物仓储契约（domain 实现：按 agent 读锚点文件 + 变更时重载下游）
@@ -48,13 +50,29 @@ pub trait ReflexBrainHook: Send + Sync + Debug {
     ///
     /// `item` 是本次首条指导（已带消息的项目/任务上下文）；`stream` 是同一 Agent
     /// 的流式锚点，思考期间新到的消息由 `run_think` 在下一轮 LLM 前注入。
+    /// `key_frames` 是快通道会话内关键帧（上限 64，含当时决策），供大脑判定拼历史帧区块；
+    /// 退出复盘 / 无会话时传 `None`，不因此创建或复活会话。
     async fn handle_guidance(
         &self,
         ctx: &RequestContext,
         agent_id: &str,
         item: &GuidanceItem,
         stream: &SharedGuidanceStream,
+        key_frames: Option<&Arc<ReflexKeyFrameBuffer>>,
     );
+
+    /// 小脑 poll 调参：由 `GuidanceKind::PollTune` 内部消息触发。
+    ///
+    /// 与 [`Self::handle_guidance`] 分离：调参是同一 Agent 的第二个小脑问题，
+    /// 走独立 worker，不与大脑长思考互相阻塞。默认 no-op（测试替身无需实现）。
+    async fn handle_poll_tune(
+        &self,
+        _ctx: &RequestContext,
+        _agent_id: &str,
+        _item: &GuidanceItem,
+        _trace: &ReflexTraceContext,
+    ) {
+    }
 }
 
 /// 会话关闭语义：正常停机与异常中断必须分开写 trace。
@@ -113,4 +131,24 @@ pub trait ReflexDecisionHook: Send + Sync + Debug {
         _close: ReflexSessionClose,
     ) {
     }
+}
+
+/// 主动拉取契约（domain 实现：按 tool_name 调平台工具读状态 → 包成 `SensorSignal`）。
+///
+/// ⚠️ 与决策 hook 的关键差别：拉取是**周期性探针**，不是对刺激的响应。产出的信号
+/// 由 session 直接投进自己的有界 channel，跟消息直投的信号同构，规则集无感来源。
+/// pkg 不碰工具 / 凭据 / DAL——这些全在 domain 实现里，遵守分层红线。
+#[async_trait]
+pub trait ReflexPollHook: Send + Sync + Debug {
+    /// 拉取一次状态。
+    ///
+    /// `None` = 本次失败 / 无有效载荷（工具不存在、调用失败、pointer 未命中、
+    /// 凭据缺失等），session 跳过这一拍，不产信号、不改会话状态。
+    /// 失败留痕由实现方负责（sys_warn），高频下不刷日志由调用侧 ctx 的轻量档保证。
+    async fn poll(
+        &self,
+        ctx: &RequestContext,
+        agent_id: &str,
+        spec: &ReflexPollSpec,
+    ) -> Option<SensorSignal>;
 }

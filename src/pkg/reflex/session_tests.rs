@@ -6,6 +6,8 @@ use async_trait::async_trait;
 use common::error::Result;
 
 use super::{ReflexExecutor, ReflexSession, ReflexTick};
+use crate::models::reflex_artifact::{ReflexPollSignalSpec, ReflexPollSpec};
+use crate::pkg::reflex::bridge::ReflexPollHook;
 use crate::pkg::reflex::signal::{ReflexSignalChannel, SensorSignal};
 
 #[derive(Debug, Default)]
@@ -170,4 +172,104 @@ fn healthy_poll_does_not_consume_the_exit_report_latch() {
         "健康轮询过也不能吞掉真正的中断上报"
     );
     assert!(!session.should_report_exit(), "上报机会只有一次");
+}
+
+#[derive(Debug)]
+struct FakePollHook {
+    calls: Arc<AtomicUsize>,
+    payload: Option<serde_json::Value>,
+}
+
+#[async_trait]
+impl ReflexPollHook for FakePollHook {
+    async fn poll(
+        &self,
+        _ctx: &crate::pkg::RequestContext,
+        _agent_id: &str,
+        _spec: &ReflexPollSpec,
+    ) -> Option<SensorSignal> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.payload
+            .clone()
+            .map(|payload| SensorSignal::new("game", "state", payload))
+    }
+}
+
+fn poll_spec(enabled: bool) -> ReflexPollSpec {
+    ReflexPollSpec {
+        tool_name: "game_read_state".to_string(),
+        args: serde_json::json!({"game_id": "chess"}),
+        interval_ms: 500,
+        signal: ReflexPollSignalSpec {
+            source: "game".to_string(),
+            kind: "state".to_string(),
+            payload_pointer: None,
+        },
+        enabled,
+    }
+}
+
+/// 产物热启用 poll 后，拉取信号经会话 channel 进入 tick；
+/// 停机后 task 退出，不再拉。
+#[tokio::test]
+async fn poll_task_feeds_signals_and_stops_cleanly() {
+    crate::pkg::storage::test_support::init_for_test().await;
+    let mut session = ReflexSession::with_interval("agent-poll", Duration::from_millis(5));
+    let calls = Arc::new(AtomicUsize::new(0));
+    session.set_poll_hook(Arc::new(FakePollHook {
+        calls: Arc::clone(&calls),
+        payload: Some(serde_json::json!({"turn": 1})),
+    }));
+    session.update_poll_spec(Some(poll_spec(false)));
+    let executor = Arc::new(CountingExecutor::default());
+    assert!(session.start(executor.clone()));
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "产物未启用时不得拉取");
+
+    // 改产物 → notify 立即唤醒，下一拍按新配置拉
+    session.update_poll_spec(Some(poll_spec(true)));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while executor.signals() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("启用后拉取信号应进入会话 channel");
+    assert!(calls.load(Ordering::SeqCst) >= 1);
+
+    let before = calls.load(Ordering::SeqCst);
+    session.stop().await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        before,
+        "停机后拉取 task 应退出"
+    );
+}
+
+/// 拉取失败（hook 返回 None）不产信号，会话照常 tick。
+#[tokio::test]
+async fn poll_failure_produces_no_signal() {
+    crate::pkg::storage::test_support::init_for_test().await;
+    let mut session = ReflexSession::with_interval("agent-poll-fail", Duration::from_millis(5));
+    let calls = Arc::new(AtomicUsize::new(0));
+    session.set_poll_hook(Arc::new(FakePollHook {
+        calls: Arc::clone(&calls),
+        payload: None,
+    }));
+    session.update_poll_spec(Some(poll_spec(true)));
+    let executor = Arc::new(CountingExecutor::default());
+    assert!(session.start(executor.clone()));
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while calls.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("应至少拉取一次");
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(executor.signals(), 0, "拉取无载荷时不得产出信号");
+    session.stop().await;
 }

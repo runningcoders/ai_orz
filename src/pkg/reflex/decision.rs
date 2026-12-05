@@ -9,7 +9,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use super::change_detector::{ReflexChange, ReflexChangeDetector};
+use super::frame_buffer::ReflexKeyFrameBuffer;
 use super::hit_stats::ReflexHitStats;
+use super::poll_tune_clock::ReflexPollTuneClock;
 
 /// 一次反射决策的 trace 定位：会话 ID + 会话内决策轮次。
 ///
@@ -33,6 +35,14 @@ pub struct ReflexTraceContext {
     /// `change` 字段，SSE 分类直接读它。不参与序列化——运行期载体。
     #[serde(skip)]
     pub change_detector: Arc<ReflexChangeDetector>,
+    /// 会话内关键帧缓存（上限 64）：小脑判断拼上下文时读取，形成因果链。
+    /// 不参与序列化——运行期载体，落盘走 TraceSink。
+    #[serde(skip)]
+    pub key_frames: Arc<ReflexKeyFrameBuffer>,
+    /// 会话内小脑 poll 调参节流：仅关键帧触发，1s 最小间隔。
+    /// 不参与序列化——只是运行期判定，domain 每帧 tick 一次。
+    #[serde(skip)]
+    pub poll_tune_clock: Arc<ReflexPollTuneClock>,
 }
 
 /// 决策来源：快判直返 / 小脑裁决 / 小脑降级回退规则集首候选。
@@ -99,6 +109,24 @@ pub fn classify_frame(sample_due: bool, decision: &ReflexDecision) -> Option<Ref
     }
 }
 
+/// 小脑对「读多快 / 要不要停」的建议（只改内存，不写产物文件）。
+///
+/// ⚠️ 与大脑的分工：大脑用 `fs_write` 改 `artifact.json` 的 `poll` 段 → 产物热更新
+/// 覆盖本建议（文件是权威基线）；小脑在关键帧用本值对象经宿主直接改会话内
+/// `PollControl`，响应阶段切换（登录 → 匹配 → 加载 → 对局），不落盘。
+/// 小脑置信度不足时不给 interval（`escalated=true`），交给大脑反思改文件。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReflexPollTune {
+    /// 小脑选中的档位 id（如 `fast` / `pause` / `keep`），供复盘归因
+    pub chosen: String,
+    /// `Some(ms)` = 立即生效的新间隔（0 = 暂停）；`None` = 保持大脑文件基线
+    pub interval_ms: Option<u64>,
+    /// 小脑置信度
+    pub confidence: f32,
+    /// 小脑判断不可置信 / 降级：已打 `needs_reflection`，由大脑改文件兜底
+    pub escalated: bool,
+}
+
 /// 一次实时刺激的最终决策。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReflexDecision {
@@ -116,10 +144,18 @@ pub struct ReflexDecision {
     pub weights: BTreeMap<String, f32>,
     /// 低置信度场景标记：值得后续反思复盘（快通道不因此改变执行）
     pub needs_reflection: bool,
+    /// 小脑判定「这帧不是游戏内动作，需要大脑介入」（开局/匹配/结算等）。
+    /// 宿主据此转大脑指导链路，不当游戏动作下发；`#[serde(default)]` 兼容旧轨迹。
+    #[serde(default)]
+    pub needs_brain: bool,
     /// 本帧相对上一帧的明显变化（domain 判定一次后写入，SSE 分类直接读）：
     /// `kind` 突变 = 重要事件触发，`action_key` 变化 = 运动状态切换。
     #[serde(default)]
     pub change: ReflexChange,
+    /// 关键帧触发的小脑 poll 调参建议：宿主读到后只改会话内存，不写文件。
+    /// 大脑下次发布产物会覆盖它（文件基线优先）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poll_tune: Option<ReflexPollTune>,
 }
 
 impl ReflexDecision {
@@ -134,7 +170,9 @@ impl ReflexDecision {
             confidence: None,
             weights: BTreeMap::new(),
             needs_reflection: false,
+            needs_brain: false,
             change: ReflexChange::default(),
+            poll_tune: None,
         }
     }
 
@@ -149,7 +187,9 @@ impl ReflexDecision {
             confidence: None,
             weights: BTreeMap::new(),
             needs_reflection: true, // 小脑不可用本身就是要复盘的场景
+            needs_brain: false,
             change: ReflexChange::default(),
+            poll_tune: None,
         })
     }
 
@@ -168,13 +208,45 @@ impl ReflexDecision {
             confidence: Some(confidence),
             weights,
             needs_reflection: confidence < REFLECTION_CONFIDENCE_THRESHOLD,
+            needs_brain: false,
             change: ReflexChange::default(),
+            poll_tune: None,
+        }
+    }
+
+    /// 小脑判定需要大脑介入（开局/匹配/结算等非游戏内操作）。
+    ///
+    /// `action_key` 只是**留痕用的哨兵**，不对应任何游戏动作：宿主读 `needs_brain`
+    /// 转大脑指导链路，`execute_action` 查不到协议 binding 天然不执行。
+    pub fn brain_intervene(
+        action_key: impl Into<String>,
+        ranked: Vec<(String, usize)>,
+        confidence: f32,
+        weights: BTreeMap<String, f32>,
+    ) -> Self {
+        Self {
+            action_key: action_key.into(),
+            source: ReflexDecisionSource::Cerebellum,
+            candidates: ranked.iter().map(|(key, _)| key.clone()).collect(),
+            ranked_candidates: ranked,
+            confidence: Some(confidence),
+            weights,
+            needs_reflection: false,
+            needs_brain: true,
+            change: ReflexChange::default(),
+            poll_tune: None,
         }
     }
 
     /// domain 判定完变化后回填到决策值对象（builder 风格，便于在返回前链式调用）。
     pub fn with_change(mut self, change: ReflexChange) -> Self {
         self.change = change;
+        self
+    }
+
+    /// 回填小脑的 poll 调参建议（关键帧才可能产生，默认无）。
+    pub fn with_poll_tune(mut self, tune: ReflexPollTune) -> Self {
+        self.poll_tune = Some(tune);
         self
     }
 }
@@ -280,5 +352,21 @@ mod tests {
             classify_frame(false, &cerebellum),
             Some(ReflexFrameKind::Decision)
         );
+    }
+
+    #[test]
+    fn poll_tune_is_optional_and_survives_roundtrip() {
+        let plain = ReflexDecision::from_ruleset("game_action_wait", vec![]);
+        assert!(plain.poll_tune.is_none());
+
+        let tuned = plain.with_poll_tune(ReflexPollTune {
+            chosen: "fast".to_string(),
+            interval_ms: Some(500),
+            confidence: 0.9,
+            escalated: false,
+        });
+        let json = serde_json::to_string(&tuned).unwrap();
+        let back: ReflexDecision = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.poll_tune, tuned.poll_tune);
     }
 }

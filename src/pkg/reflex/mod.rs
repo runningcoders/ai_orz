@@ -33,22 +33,30 @@ pub mod bridge;
 pub mod change_detector;
 pub mod context;
 pub mod decision;
+pub mod frame_buffer;
 pub mod hit_stats;
 pub mod host;
+pub mod poll_control;
+pub mod poll_tune_clock;
 pub mod route;
 pub mod sample_clock;
 pub mod session;
 pub mod signal;
 pub mod stream;
 
-pub use bridge::{ReflexArtifactStore, ReflexBrainHook, ReflexDecisionHook};
+pub use bridge::{ReflexArtifactStore, ReflexBrainHook, ReflexDecisionHook, ReflexPollHook};
 pub use change_detector::{ReflexChange, ReflexChangeDetector};
 pub use context::ReflexContext;
 pub use decision::{
     ReflexDecision, ReflexDecisionSource, ReflexFrameKind, ReflexTraceContext, classify_frame,
 };
+pub use frame_buffer::{
+    KEY_FRAME_LIMIT, RECENT_FRAME_LIMIT, RECENT_FRAME_WINDOW_MS, ReflexKeyFrame,
+    ReflexKeyFrameBuffer, ReflexRecentFrame, ReflexRecentFrameBuffer,
+};
 pub use hit_stats::ReflexHitStats;
 pub use host::ReflexHost;
+pub use poll_tune_clock::ReflexPollTuneClock;
 pub use route::{ReflexRoute, route_signal};
 pub use session::{NoopReflexExecutor, ReflexExecutor, ReflexSession, ReflexTick};
 pub use signal::{DEFAULT_SIGNAL_CAPACITY, ReflexSignalSender, SensorSignal};

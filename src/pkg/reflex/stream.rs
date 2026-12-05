@@ -15,11 +15,23 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use super::signal::SensorSignal;
+
 /// 增量查库游标：已消费到的最后一条消息（created_at + id 做同毫秒 tie-break）。
 pub type GuidanceCursor = (i64, String);
 
+/// 内部消息类型：统一入同一个锚点，由类型决定唤醒大脑还是小脑。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GuidanceKind {
+    /// 旁路大脑：指导 / 退出复盘（正文来自消息或 inline）。
+    #[default]
+    Brain,
+    /// 小脑：poll 调参（第二个问题，不阻塞动作链路）。
+    PollTune,
+}
+
 /// 一条旁路触发：正文在库里按 `message_id` 取；内部指令（退出复盘）不走库。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct GuidanceItem {
     /// 触发消息 id（已落库）。为空表示纯内部指令。
     pub message_id: String,
@@ -27,8 +39,18 @@ pub struct GuidanceItem {
     pub project_id: String,
     /// 消息自带的任务上下文（优先于会话绑定）。
     pub task_id: String,
-    /// 不落库的内部指令正文（退出复盘）。有值时直接用，不查库、不进游标。
+    /// 不落库的内部指令正文（退出复盘 / 调参升级）。有值时直接用，不查库、不进游标。
     pub inline: Option<String>,
+    /// 内部指令的场景词；`None` = 按旧口径（inline → Review，否则 Guidance）。
+    pub scene: Option<crate::models::prompt_builder::ReflexPromptScene>,
+    /// 消息类型：路由到大脑还是小脑。
+    pub kind: GuidanceKind,
+    /// 小脑 poll 调参用的当帧刺激（仅 `PollTune`）。
+    pub signal: Option<SensorSignal>,
+    /// 小脑 poll 调参用的变化原因（仅 `PollTune`）。
+    pub change_reason: Option<String>,
+    /// 触发本轮的视觉输入（游戏画面等）：随内部消息一起给大脑/小脑。
+    pub images: Vec<crate::models::cortex_types::ImagePart>,
 }
 
 impl GuidanceItem {
@@ -43,6 +65,11 @@ impl GuidanceItem {
             project_id: project_id.into(),
             task_id: task_id.into(),
             inline: None,
+            scene: None,
+            kind: GuidanceKind::Brain,
+            signal: None,
+            change_reason: None,
+            images: Vec::new(),
         }
     }
 
@@ -57,7 +84,46 @@ impl GuidanceItem {
             project_id: project_id.into(),
             task_id: task_id.into(),
             inline: Some(content.into()),
+            scene: None,
+            kind: GuidanceKind::Brain,
+            signal: None,
+            change_reason: None,
+            images: Vec::new(),
         }
+    }
+
+    /// 小脑 poll 调参：一种特殊内部消息，统一走锚点，由小脑 worker 消费。
+    ///
+    /// 只带当帧刺激与变化原因；产物快照由宿主按 agent 缓存提供。
+    pub fn poll_tune(
+        signal: SensorSignal,
+        change_reason: impl Into<String>,
+        project_id: impl Into<String>,
+        task_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            message_id: String::new(),
+            project_id: project_id.into(),
+            task_id: task_id.into(),
+            inline: None,
+            scene: None,
+            kind: GuidanceKind::PollTune,
+            signal: Some(signal),
+            change_reason: Some(change_reason.into()),
+            images: Vec::new(),
+        }
+    }
+
+    /// 指定场景词（内部指令用）：过程中调参升级走 Guidance，退出复盘走 Review。
+    pub fn with_scene(mut self, scene: crate::models::prompt_builder::ReflexPromptScene) -> Self {
+        self.scene = Some(scene);
+        self
+    }
+
+    /// 携带视觉输入（小脑介入 / 调参带当帧画面；退出复盘无图）。
+    pub fn with_images(mut self, images: Vec<crate::models::cortex_types::ImagePart>) -> Self {
+        self.images = images;
+        self
     }
 
     /// 是否是不落库的内部指令。
@@ -70,8 +136,12 @@ impl GuidanceItem {
 #[derive(Debug, Default)]
 pub struct GuidanceStream {
     pending: Mutex<VecDeque<GuidanceItem>>,
+    /// 小脑调参消息：只保留最新一条（调参是建议性的，旧帧没有价值）。
+    tune_pending: Mutex<Option<GuidanceItem>>,
     /// CAS 单飞标志：false→true 成功者获得启动 worker 的权利。
     running: AtomicBool,
+    /// 小脑调参 worker 的单飞标志（与大脑互不阻塞）。
+    tune_running: AtomicBool,
     /// 增量查库游标：跨轮、跨 worker 接力单调推进。
     cursor: Mutex<GuidanceCursor>,
 }
@@ -81,8 +151,12 @@ impl GuidanceStream {
         Self::default()
     }
 
-    /// 追加一条触发信号。入队与 worker 调度解耦：调用方 push 后自行尝试 [`Self::try_start`]。
+    /// 追加一条触发信号。按类型路由：大脑进队列，小脑只保留最新一条。
     pub fn push(&self, item: GuidanceItem) {
+        if item.kind == GuidanceKind::PollTune {
+            *self.tune_pending.lock().unwrap_or_else(|e| e.into_inner()) = Some(item);
+            return;
+        }
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         pending.push_back(item);
     }
@@ -95,6 +169,14 @@ impl GuidanceStream {
             .pop_front()
     }
 
+    /// 取走最新一条小脑调参消息。
+    pub fn drain_tune(&self) -> Option<GuidanceItem> {
+        self.tune_pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+
     /// 队列是否尚有未启动思考的触发信号（决定 worker 结束后是否接力）。
     pub fn has_pending(&self) -> bool {
         !self
@@ -102,6 +184,14 @@ impl GuidanceStream {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .is_empty()
+    }
+
+    /// 是否尚有未消费的小脑调参消息。
+    pub fn has_pending_tune(&self) -> bool {
+        self.tune_pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
     }
 
     /// 抢占 worker 权：已有 worker 在跑时返回 false（新信号只入队）。
@@ -112,6 +202,16 @@ impl GuidanceStream {
     /// worker 自然结束：释放单飞标志，让后续新信号能再起一轮。
     pub fn finish(&self) {
         self.running.store(false, Ordering::Release);
+    }
+
+    /// 抢占小脑调参 worker 权（与大脑单飞互不影响）。
+    pub fn try_start_tune(&self) -> bool {
+        !self.tune_running.swap(true, Ordering::AcqRel)
+    }
+
+    /// 小脑调参 worker 自然结束。
+    pub fn finish_tune(&self) {
+        self.tune_running.store(false, Ordering::Release);
     }
 
     #[cfg(test)]

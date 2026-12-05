@@ -216,6 +216,7 @@ impl ReflexBrainHook for RecordingBrain {
         _agent_id: &str,
         item: &GuidanceItem,
         stream: &SharedGuidanceStream,
+        _key_frames: Option<&Arc<crate::pkg::reflex::frame_buffer::ReflexKeyFrameBuffer>>,
     ) {
         *self.calls.lock().unwrap_or_else(|e| e.into_inner()) += 1;
         let mut got = vec![item.inline.clone().unwrap_or_default()];
@@ -294,6 +295,18 @@ async fn enqueue_after_idle_starts_a_new_worker() {
 ///
 /// 留空会让 `ReflexContext::accepts_values` 的期望值变成 None（= 接受所有上下文），
 /// 把别的 project/task 的消息也拉进本轮思考，破坏会话隔离。
+#[test]
+fn brain_intervene_cooldown_blocks_repeated_frames() {
+    // 从未介入 ⇒ 首帧放行
+    assert!(super::brain_intervene_due(0, 10_000));
+    // 冷却窗口内（结算画面连续帧）⇒ 拦截
+    assert!(!super::brain_intervene_due(10_000, 11_000));
+    assert!(!super::brain_intervene_due(10_000, 12_999));
+    // 窗口外 ⇒ 放行；时钟回拨（now < last）也安全拦截，不重复唤醒。
+    assert!(super::brain_intervene_due(10_000, 13_000));
+    assert!(!super::brain_intervene_due(10_000, 9_000));
+}
+
 #[test]
 fn signal_context_falls_back_to_session_binding() {
     assert_eq!(
