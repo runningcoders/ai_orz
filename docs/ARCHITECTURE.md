@@ -21,7 +21,7 @@
 > - [docs/diagrams/ai-orz-tools.html](docs/diagrams/ai-orz-tools.html) — 工具与技能专题图（三层调用 / 授权 / 技能装配）
 > - [docs/diagrams/ai-orz-tool-context.html](docs/diagrams/ai-orz-tool-context.html) — 工具调用上下文（身份）数据流转专题图（声明 / 解析 / 注入 / 使用四层）
 > - [docs/diagrams/ai-orz-aop.html](docs/diagrams/ai-orz-aop.html) — 异步基建专题图（AOP 生产消费事件中心 · 20 处消费者注册）
-> - [docs/diagrams/ai-orz-reflex.html](docs/diagrams/ai-orz-reflex.html) — 反射模式专题图（五段主链路 / 快慢双环 / 三型关键帧 / 载体分工）
+> - [docs/diagrams/ai-orz-reflex.html](docs/diagrams/ai-orz-reflex.html) — 反射模式专题图（五段主链路 / 快慢双环 / 三型关键帧 / 载体分工 / 主动拉取与帧记忆）
 > - [docs/diagrams/ai-orz-org-federation.html](docs/diagrams/ai-orz-org-federation.html) — 组织与权限专题图（含联邦组网）
 > - [docs/diagrams/ai-orz-task-project.html](docs/diagrams/ai-orz-task-project.html) — 任务与项目专题图（六态状态机 / 验收闭环 / DAG 依赖就绪判定 / 制品）
 > - [docs/diagrams/ai-orz-messaging.html](docs/diagrams/ai-orz-messaging.html) — 对话与消息专题图（渠道入站 / 入站过滤 / 消息编排 / SSE）

@@ -1284,3 +1284,44 @@ frontend 几何：`properCrossings=0 / resolvedCrossovers=1 / maxBends=3 / route
 **门禁**：两张 `finalize`（validate + deliver + check + browser-check）**四道全 pass、`diagnostics=0`**，`--out-dir` 各用独立 `review-reflex` / `review-frontend` 目录（未复用已绑定 browser 证据的旧目录）。产物：reflex 863,860 B / `038a65e1`、frontend 868,382 B / `203e2464`。
 
 **全量基线（19 张现测，本轮后）**：`resolvedCrossovers` **19/19 全为 0**；`bends≤2` 者 **15** 张，`bends=3` 者 **4** 张（frontend / reflex / data-model / schedule，均 `over=1`；`schedule` 的 `stretch=1.34` 亦为既有基线）。
+
+### 2026-12-05 增量同步（1 张重渲染，revision → `dc1b190d`）
+
+**本批主题**：反射快通道的「自己动起来」——主动拉取状态 + 会话内帧记忆 + 小脑调参 + 交给大脑介入（5 笔提交，`82f42abc` → `dc1b190d`）。这批补的都是运行期载体，不是新页面也不是新接口。
+
+**判图基数（当场实测）**：`git diff --name-only origin/main...HEAD | wc -l` = **248** 条（PR 全量，非本批路径）。19 张图从各自 `archify-source-evidence-data` 的 `nodes{}` 展开路径集与之求交。
+
+全部 19 张逐图判定（`PR touched` / `本批命中` / 档位 / 理由）：
+
+| 图 | PR touched | 本批命中 | 档位 | 理由 |
+|---|---|---|---|---|
+| **reflex** | 20 | **11** | **真需刷** | 命中 `pkg/reflex/{host,session,signal,stream,bridge,decision}.rs` 与 `domain/runtime/reflex_decision.rs` 等**主语组件本体**；本批在该链路里新增了主动拉取、帧记忆、调参三条机制，不是调用签名变化 |
+| architecture | 10 | 1 | 不刷（机械适配） | 唯一命中 `runtime/awakening.rs`：视觉白名单收敛到 `common::mime`，唤醒主流程与分层结构零变更 |
+| tools | 5 | 1 | 不刷（机械适配） | 唯一命中 `runtime/tool_execution.rs` 新增 `call_tool_by_name`：只是取实例方式多一条入口，工具注册/凭据/协议路由未变 |
+| tool-context | 3 | 1 | 不刷（机械适配） | 同上；`CallProfile::Lightweight` 与上下文隔离语义未变 |
+| messaging | 4 | 2 | 不刷（抽象层不符） | 命中 `common/mime.rs`（视觉白名单，属附件/视觉域）与 `awakening.rs` 附件解析；消息路由与投递链零变更 |
+| think-path | 17 | 3 | 不刷（机械适配） | 命中 `builder/default.rs`（旁路提示词补 poll 口径）、`awakening.rs`、`tool_execution.rs`；思考轮次与轨迹结构未变 |
+| aop | 3 | 0 | 不刷 | 本批零命中 AOP 文件；`pkg/reflex` 的新队列都在会话内，不进 AOP |
+| frontend | 4 | 0 | 不刷 | 本批前端改动只落在 `pages/finance/model_provider*.rs`（vision 开关），不在该图 6 张卡的主语上 |
+| infra / memory / ontology / org-federation / schedule / search / stats / task-project / testing / a2a / data-model | 0~4 | **0** | 不刷 | 本批无一命中其 evidence 路径；迁移、JSONL、图谱、检索、统计链路均未触碰 |
+
+**reflex 图改了什么（只加语义，不动画布）**：
+- **恢复上一轮重排坐标**：r45 母本 JSON 里存的仍是重排**前**的坐标（`bends=4 / over=9`），而仓里已交付的产物是重排**后**的（`bends=3 / over=1`）。本轮从产物 SVG 取回重排坐标写回候选稿——这是本轮必须做的一步，否则一重渲染就把上一轮的几何成果冲掉。
+- **既有腐坏顺手修正**：`toolexec` 副标 `call_tool_by_id` → `call_tool_by_name`（本批把工具解析改成按 name）。
+- **新增 4 张卡片**：主动拉取（产物声明 / name 解析 / 间隔钳制 / 失败只告警）、会话内帧记忆（两队列两套淘汰口径 / 关键帧带当时决策 / 四档预算 / 普通帧等距抽样）、调参谁改内存谁改文件（文件是权威基线 / 1s 节流 / 30s 升级冷却 / 独立单飞 worker）、交给大脑介入（`brain_intervene` 一等选项 / 3s 冷却 / 协议过滤）。
+- **新增 1 个视图**：`⑤ 主动拉取与帧记忆`（focus: artifact / decision / session / signal / route / brain）。
+- **`meta.subtitle`** 补两套机制；`components` / `connections` **零变更**（16 / 15，与上一轮同）。
+
+**为什么不再往画布上加组件**：试过加 `poll` 与 `frames` 两个节点，几何从 `X=0 / bends=3 / over=1` 劣化到 `bends=4 / over=8~9`（网格重排 + 新增长边）。按 SOP「门禁表达画布容不下这个粒度就降粒度、不放宽阈值」，改为**不新增画布组件**，语义全部由卡片与视图承接——宁可图上没有名字，也不拿主线可读性换。
+
+**门禁（`finalize` 四道 + `check`）**：`validate` / `deliver` / `check` / `browser-check` **全 pass，`diagnostics=0`**；`--out-dir` 用独立 `out5/delivery`（未复用已绑定 browser 证据的旧目录）。产物 **868,004 B / sha256 `a11ccc4f63335fd4…`**。
+
+**几何（与上一轮基线逐项相同）**：`properCrossings=0` / `maxBends=3` / `routesOverSuggestedBends=1` / `maxStretch=1.164` / `minSegmentPx=24` / `desktopReadabilityIssues=0` / `ambiguousCorridors=0`。**本批语义变更零几何代价**。
+
+**语义变更自证（r45 → r46 逐字段比对）**：组件 `label` / `type` / `sources` **逐条全同**；`sublabel` 只 `toolexec` 一处（腐坏修正）；`connections`（id/from/to/label）**逐条全同**；`cards` 8 → 12（全部为本批新增）；`views` 4 → 5；`pos` 变更 = 恢复上一轮重排坐标（非本轮新决策）。
+
+**入口三处已同步**：`docs/index.html` 卡片 desc、`docs/ARCHITECTURE.md` 导航行、本节。
+
+**存活体检（不可省）**：19 张图 evidence 路径 **299 条**全部命中，`MISSING_TOTAL = 0`。
+
+**未做人眼视觉复核**：只跑自动化四道门禁 + 回读 composition 信号。几何与上一轮已人眼确认过的基线逐项相同，但本轮未在浏览器目视确认新增 4 张卡片的排版观感。
