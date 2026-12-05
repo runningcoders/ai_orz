@@ -40,7 +40,7 @@ const GAME_ACTION_PREFIX: &str = "game_action_";
 
 /// 游戏输入目标前缀：真实交付走平台工具体系（HTTP / CLI / MCP 都是工具）。
 ///
-/// `target = "tool:<tool_id>"` 表示该步骤是一次工具调用，执行器按 id 取工具，
+/// `target = "tool:<tool_name>"` 表示该步骤是一次工具调用，执行器按全局唯一 name 取工具，
 /// 入参取 [`GameInput::args`]。不带该前缀的 target 仍是按键/手柄等 opaque 语义，
 /// 留给未来直连执行器（如流式 WS 后端），本层不解释。
 const TOOL_TARGET_PREFIX: &str = "tool:";
@@ -63,24 +63,24 @@ pub struct GameInput {
 }
 
 impl GameInput {
-    /// 构造一次工具调用步骤。`id` 是平台工具 ID，`args` 是工具入参。
-    pub fn tool(id: impl Into<String>, args: serde_json::Value) -> Self {
+    /// 构造一次工具调用步骤。`name` 是平台工具全局唯一 name，`args` 是工具入参。
+    pub fn tool(name: impl Into<String>, args: serde_json::Value) -> Self {
         Self {
-            target: format!("{TOOL_TARGET_PREFIX}{}", id.into()),
+            target: format!("{TOOL_TARGET_PREFIX}{}", name.into()),
             hold_ms: 0,
             args: Some(args),
         }
     }
 
-    /// 该步骤是否是工具调用，并取出工具 ID。
-    pub fn tool_id(&self) -> Option<&str> {
+    /// 该步骤是否是工具调用，并取出工具 name。
+    pub fn tool_name(&self) -> Option<&str> {
         self.target
             .strip_prefix(TOOL_TARGET_PREFIX)
             .filter(|id| !id.trim().is_empty())
     }
 
     pub fn is_tool_call(&self) -> bool {
-        self.tool_id().is_some()
+        self.tool_name().is_some()
     }
 }
 
@@ -142,10 +142,10 @@ impl CompiledGameProtocol {
                     ));
                 }
                 // `tool:` 前缀是工具调用：ID 不能空；args 允许缺省（工具无入参）。
-                if step.target.starts_with(TOOL_TARGET_PREFIX) && step.tool_id().is_none() {
+                if step.target.starts_with(TOOL_TARGET_PREFIX) && step.tool_name().is_none() {
                     return Err(err!(
                         InvalidRequest,
-                        "游戏协议 {} 的动作 {} 声明了空工具 ID",
+                        "游戏协议 {} 的动作 {} 声明了空工具 name",
                         protocol.game_id,
                         key
                     ));
@@ -415,7 +415,7 @@ mod tests {
     fn tool_call_step_parses_and_round_trips() {
         let step = GameInput::tool("game_move", serde_json::json!({"direction": "up"}));
         assert_eq!(step.target, "tool:game_move");
-        assert_eq!(step.tool_id(), Some("game_move"));
+        assert_eq!(step.tool_name(), Some("game_move"));
         assert!(step.is_tool_call());
         assert_eq!(step.args, Some(serde_json::json!({"direction": "up"})));
 
@@ -426,7 +426,7 @@ mod tests {
             args: None,
         };
         assert!(!key.is_tool_call());
-        assert_eq!(key.tool_id(), None);
+        assert_eq!(key.tool_name(), None);
 
         // serde 往返：无 args 的旧 IDL 仍可反序列化
         let legacy: GameInput = serde_json::from_str(r#"{"target":"Space","hold_ms":0}"#).unwrap();
@@ -435,9 +435,9 @@ mod tests {
         assert_eq!(serde_json::from_str::<GameInput>(&json).unwrap(), step);
     }
 
-    /// 空工具 ID 必须在编译期 fail fast，不让运行期静默找不到工具。
+    /// 空工具 name 必须在编译期 fail fast，不让运行期静默找不到工具。
     #[test]
-    fn rejects_empty_tool_id() {
+    fn rejects_empty_tool_name() {
         let mut p = protocol();
         p.bindings.insert(
             "game_action_charge".to_string(),

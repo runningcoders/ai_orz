@@ -415,6 +415,17 @@ pub trait RuntimeToolExecution: Send + Sync {
         args: serde_json::Value,
     ) -> std::result::Result<crate::models::tool::ToolExecutionResult, common::error::Error>;
 
+    /// Execute one tool by its globally unique name.
+    ///
+    /// 与 `call_tool_by_id` 共用后续编排（凭据注入 / 协议路由 / 轻量档打点），
+    /// 只在取工具实例时按 name 解析。产物 / IDL 里写稳定 name 即可，无需回填运行时 id。
+    async fn call_tool_by_name(
+        &self,
+        ctx: RequestContext,
+        tool_name: String,
+        args: serde_json::Value,
+    ) -> std::result::Result<crate::models::tool::ToolExecutionResult, common::error::Error>;
+
     /// Execute one already-loaded tool.
     ///
     /// Callers that already have a `Tool` should use this method to avoid a
@@ -1075,7 +1086,8 @@ pub fn init() {
     let host = crate::pkg::reflex::ReflexHost::global();
     host.bind_brain_hook(bridge.clone());
     host.bind_artifact_store(bridge);
-    host.bind_decision_hook(decision);
+    host.bind_decision_hook(decision.clone());
+    host.bind_poll_hook(decision);
     // 思考轨迹落盘基址（未显式初始化时写穿静默 no-op，测试不受影响）。
     // 从 `pkg::init_all` 迁来：pkg 是底层，不该反向依赖 domain。
     if let Some(config) = crate::config::try_get() {

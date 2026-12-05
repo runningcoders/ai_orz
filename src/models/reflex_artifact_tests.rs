@@ -1,7 +1,30 @@
 use super::{
-    REFLEX_COMPILED_RULESET_FILE, REFLEX_GAME_MANUAL_FILE, REFLEX_MANUAL_FILE, RulesetChange,
-    RulesetSuggestion, RulesetTarget, compiled_fs_path, compute_build,
+    REFLEX_COMPILED_RULESET_FILE, REFLEX_GAME_MANUAL_FILE, REFLEX_MANUAL_FILE, ReflexPollSpec,
+    RulesetChange, RulesetSuggestion, RulesetTarget, compiled_fs_path, compute_build,
 };
+
+#[test]
+fn poll_spec_defaults_args_to_empty_object_and_clamps_interval() {
+    let spec: ReflexPollSpec = serde_json::from_str(
+        r#"{"tool_name":"game_read_state","interval_ms":50,
+            "signal":{"source":"game","kind":"state","payload_pointer":"/body/state"},
+            "enabled":true}"#,
+    )
+    .expect("缺省 args 应可解析");
+    assert_eq!(
+        spec.args,
+        serde_json::json!({}),
+        "缺省入参应是空对象，不是 null"
+    );
+    assert_eq!(spec.effective_interval_ms(), 500, "低于下限钳到 500ms");
+    assert!(spec.is_actionable());
+
+    let disabled = ReflexPollSpec {
+        enabled: false,
+        ..spec
+    };
+    assert!(!disabled.is_actionable(), "关闭后不启动 poll task");
+}
 
 #[test]
 fn ruleset_suggestion_needs_name_and_payload_unless_removing() {

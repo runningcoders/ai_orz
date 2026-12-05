@@ -51,9 +51,32 @@ fn priority_gap_uses_branch_declaration_distance() {
 }
 
 #[test]
-fn all_action_options_cover_full_action_ir() {
-    let options = all_action_options();
-    assert_eq!(options.len(), all_actions().len());
+fn binary_payload_is_redacted_from_text_decision() {
+    let payload = serde_json::json!({
+        "hp": 3,
+        "screenshot": format!("data:image/png;base64,{}", "A".repeat(5000)),
+        "nested": { "frame": "B".repeat(5000) },
+    });
+    let text = sanitized_payload_text(&payload);
+    assert!(text.contains("\"hp\":3"), "普通判据应保留");
+    assert!(
+        !text.contains(&"A".repeat(100)),
+        "data URL 不应进入文本上下文"
+    );
+    assert!(
+        !text.contains(&"B".repeat(100)),
+        "裸 base64 不应进入文本上下文"
+    );
+    assert_eq!(text.matches("二进制图像已省略").count(), 2);
+}
+
+#[test]
+fn all_action_options_cover_full_action_ir_without_protocol() {
+    // 协议未编译 / 旧产物：保持全集兼容。
+    let artifact = ReflexArtifact::default();
+    let options = all_action_options(&artifact);
+    // 全部游戏动作 + 一个「交给大脑」选项
+    assert_eq!(options.len(), all_actions().len() + 1);
     assert!(options.contains_key(GameAction::Wait.action_key()));
     assert!(options.contains_key(GameAction::Move(Direction::Left).action_key()));
     assert!(
@@ -61,6 +84,82 @@ fn all_action_options_cover_full_action_ir() {
             .get(GameAction::Interact.action_key())
             .is_some_and(|text| !text.is_empty())
     );
+    assert!(
+        options
+            .get(BRAIN_INTERVENE_ACTION_KEY)
+            .is_some_and(|text| text.contains("大脑")),
+        "小脑必须有「交给大脑」的一等选项"
+    );
+}
+
+#[test]
+fn action_options_follow_current_game_protocol() {
+    // 有协议快照时只给游戏支持的动作，避免小脑选出无法翻译的动作。
+    let artifact = ReflexArtifact {
+        game_id: "bomberman".to_string(),
+        protocol_actions: vec![
+            "game_action_move.up".to_string(),
+            "game_action_wait".to_string(),
+        ],
+        ..Default::default()
+    };
+    let options = all_action_options(&artifact);
+    assert!(options.contains_key("game_action_move.up"));
+    assert!(options.contains_key("game_action_wait"));
+    assert!(!options.contains_key("game_action_move.down"));
+    assert!(options.contains_key(BRAIN_INTERVENE_ACTION_KEY));
+    assert!(!all_action_keys(&artifact).contains(&"game_action_interact".to_string()));
+}
+
+#[test]
+fn action_options_fall_back_when_protocol_has_only_custom_keys() {
+    // 协议只声明自定义键（不含本体通用动作）时不把选项清空，保留全集兼容。
+    let artifact = ReflexArtifact {
+        protocol_actions: vec!["game_action_chess_move.e4".to_string()],
+        ..Default::default()
+    };
+    let options = all_action_options(&artifact);
+    assert_eq!(options.len(), all_actions().len() + 1);
+}
+
+#[test]
+fn brain_intervene_decision_never_tunes_poll() {
+    let decision = ReflexDecision::brain_intervene(
+        BRAIN_INTERVENE_ACTION_KEY,
+        vec![("game_action_wait".to_string(), 0)],
+        0.9,
+        BTreeMap::new(),
+    );
+    assert!(decision.needs_brain, "介入决策带标记");
+    assert_eq!(decision.source, ReflexDecisionSource::Cerebellum);
+    assert!(
+        !decision.needs_reflection,
+        "介入不是反思，不重复唤醒大脑复盘"
+    );
+    assert!(!should_tune_poll(&decision), "非游戏内操作不参与 poll 调参");
+    // 哨兵 action_key 不在协议 binding 表内，execute_action 天然查不到、不误执行。
+    assert!(
+        !all_action_keys(&ReflexArtifact::default())
+            .iter()
+            .any(|k| k.starts_with("game_action_") && k == &decision.action_key)
+    );
+}
+
+#[test]
+fn brain_intervene_flag_survives_serde_roundtrip_and_defaults_absent() {
+    let decision =
+        ReflexDecision::brain_intervene(BRAIN_INTERVENE_ACTION_KEY, vec![], 0.8, BTreeMap::new());
+    let json = serde_json::to_string(&decision).unwrap();
+    assert!(json.contains("\"needs_brain\":true"));
+    let back: ReflexDecision = serde_json::from_str(&json).unwrap();
+    assert!(back.needs_brain);
+
+    // 老轨迹序列化文本没有该字段 → 默认 false，兼容历史。
+    let plain = ReflexDecision::from_ruleset("game_action_wait", vec![]);
+    let mut value = serde_json::to_value(plain).unwrap();
+    value.as_object_mut().unwrap().remove("needs_brain");
+    let legacy: ReflexDecision = serde_json::from_value(value).unwrap();
+    assert!(!legacy.needs_brain);
 }
 
 #[test]
@@ -138,6 +237,8 @@ fn track_change_advances_baseline_and_attaches_result() {
         hit_stats: Arc::new(crate::pkg::reflex::ReflexHitStats::new()),
         sample_due: false,
         change_detector: detector.clone(),
+        key_frames: Arc::new(crate::pkg::reflex::ReflexKeyFrameBuffer::new()),
+        poll_tune_clock: Arc::new(crate::pkg::reflex::ReflexPollTuneClock::new()),
     };
     let signal = SensorSignal::new("screen", "frame", json!({}));
 
@@ -203,5 +304,123 @@ fn resolve_action_tool_calls_reads_idl_bindings() {
     assert!(
         resolve_action_tool_calls("unknown-game", "game_action_move.up").is_empty(),
         "未注册游戏不猜工具"
+    );
+}
+
+#[test]
+fn poll_tune_choices_cover_all_options_and_keep_means_no_change() {
+    for id in poll_tune_options().keys() {
+        assert!(
+            parse_poll_tune_choice(id).is_some(),
+            "每个给小脑的选项都必须能解析，否则模型选了却静默"
+        );
+    }
+    assert_eq!(
+        parse_poll_tune_choice("keep"),
+        Some(None),
+        "保持 = 不改内存"
+    );
+    assert_eq!(parse_poll_tune_choice("pause"), Some(Some(0)));
+    assert_eq!(parse_poll_tune_choice("fast"), Some(Some(500)));
+    assert_eq!(parse_poll_tune_choice("bogus"), None);
+}
+
+#[test]
+fn sample_frames_never_tune_poll() {
+    let ranked = vec![("game_action_wait".to_string(), 0usize)];
+    let sample = ReflexDecision::from_ruleset("game_action_wait", ranked.clone());
+    assert!(!should_tune_poll(&sample), "抽样帧只是心跳，不问小脑");
+
+    let changed = sample
+        .clone()
+        .with_change(crate::pkg::reflex::ReflexChange {
+            kind_changed: true,
+            action_changed: false,
+        });
+    assert!(should_tune_poll(&changed), "变化帧驱动调参");
+
+    let cerebellum =
+        ReflexDecision::from_cerebellum("game_action_wait", ranked.clone(), 0.9, BTreeMap::new());
+    assert!(should_tune_poll(&cerebellum), "判定帧驱动调参");
+    assert!(
+        should_tune_poll(&ReflexDecision::fallback(&ranked).unwrap()),
+        "降级判定帧驱动调参"
+    );
+
+    let mut reflecting = sample;
+    reflecting.needs_reflection = true;
+    assert!(should_tune_poll(&reflecting), "待反思标记也是判定帧");
+}
+
+#[test]
+fn reflex_inputs_are_capped_by_model_capacity_share() {
+    let manual = "中".repeat(1000);
+    assert_eq!(
+        within_budget(&manual, None, share::REFLEX_MANUAL_BP),
+        manual,
+        "容量未配 ⇒ 不猜、不截"
+    );
+
+    let small = within_budget(&manual, Some(4_000), share::REFLEX_MANUAL_BP);
+    let large = within_budget(&manual, Some(200_000), share::REFLEX_MANUAL_BP);
+    assert!(small.ends_with('…'));
+    assert!(
+        crate::pkg::tokens::estimate_tokens(&small) <= 800,
+        "4000 token × 20% 份额 = 800，不按写死字符截"
+    );
+    assert_eq!(large, manual, "大容量手册装得下就整段保留");
+
+    let line = format!("- signal=screen/frame payload={}", "中".repeat(200));
+    let clipped = budget_lines(&[line], Some(4_000), share::REFLEX_KEY_FRAME_BP);
+    assert!(
+        clipped[0].starts_with("- signal=screen/frame"),
+        "结构化前缀不能在截断中丢失"
+    );
+    assert!(
+        crate::pkg::tokens::estimate_tokens(&clipped[0])
+            <= crate::pkg::text_budget::tokens_of(Some(4_000), share::REFLEX_KEY_FRAME_BP)
+                .unwrap_or(usize::MAX),
+        "按份额换算的 token 预算截断，不写死字符数"
+    );
+}
+
+fn image_part(seed: char) -> ImagePart {
+    ImagePart {
+        mime_type: "image/png".to_string(),
+        data_base64: seed.to_string().repeat(128),
+    }
+}
+
+#[test]
+fn decision_state_without_images_keeps_single_key_object() {
+    let state = decision_state("当前态势", &[]);
+    assert_eq!(state, json!({ "context": "当前态势" }));
+}
+
+#[test]
+fn decision_state_with_images_uses_openai_vision_parts() {
+    let images = vec![image_part('A')];
+    let state = decision_state("当前态势", &images);
+    let parts = state
+        .as_array()
+        .expect("有图时 state 应是 content parts 数组");
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts[0], json!({"type": "text", "text": "当前态势"}));
+    assert_eq!(parts[1]["type"], json!("image_url"));
+    assert_eq!(
+        parts[1]["image_url"]["url"],
+        json!(format!("data:image/png;base64,{}", "A".repeat(128)))
+    );
+}
+
+#[test]
+fn trace_state_records_image_count_without_payload() {
+    let state = trace_state("当前态势", &[image_part('A'), image_part('B')]);
+    assert_eq!(state["context"], json!("当前态势"));
+    assert_eq!(state["images"], json!(2));
+    let text = serde_json::to_string(&state).unwrap();
+    assert!(
+        !text.contains(&"A".repeat(64)),
+        "trace 只记图片数量，绝不写 base64"
     );
 }

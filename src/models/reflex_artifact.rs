@@ -133,6 +133,10 @@ pub struct ReflexArtifact {
     /// 规则集调整建议（复盘前**不写入**策略配置中心三表）
     #[serde(default)]
     pub ruleset_suggestions: Vec<RulesetSuggestion>,
+    /// 主动拉取状态的配置（对局中定时调工具读状态；旁路大脑可随时改间隔，热更新）。
+    /// 低频场景（私信 / 游戏内消息）不填，靠消息直投快通道即可。
+    #[serde(default)]
+    pub poll: Option<ReflexPollSpec>,
     /// 索引写入时间（毫秒）
     #[serde(default = "current_timestamp_ms")]
     pub updated_at: i64,
@@ -208,6 +212,57 @@ impl RulesetSuggestion {
     }
 }
 
+/// 主动拉取状态的配置（产物字段，旁路大脑用 fs_write 改 artifact.json 即热更新）。
+///
+/// ⚠️ 这是「读状态」工具的调度声明，不是动作本身：poll task 定时调 `tool_name`
+/// 指向的平台工具，把响应按 `payload_pointer` 抠出载荷包成 `SensorSignal`，
+/// 交回规则集快判。开局前后都是同一套机制，只是间隔由大脑按游戏节奏调整
+/// （象棋 5s、即时对战 100ms 都可行）。真实 HTTP 协议在工具层，这里只认工具名。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReflexPollSpec {
+    /// 拉取状态的平台工具名（`ToolDal::get_by_name` 解析，随工具配置变更生效）
+    pub tool_name: String,
+    /// 工具入参（如 `{"game_id":"chess"}`；空对象也合法）
+    #[serde(default = "default_poll_args")]
+    pub args: serde_json::Value,
+    /// 拉取间隔毫秒（下限 500ms，防 Agent 写出 10ms 打爆工具）
+    pub interval_ms: u64,
+    /// 产出信号的形状：`source` / `kind` 交给规则集做事实键，payload 由响应抠取
+    pub signal: ReflexPollSignalSpec,
+    /// 是否启用。false = 会话内不启动 poll task（低频场景 / 暂停监听）
+    #[serde(default)]
+    pub enabled: bool,
+}
+
+impl ReflexPollSpec {
+    /// 有效间隔：钳到 [500ms, 60s]。上限防止配置失误让会话静默假死。
+    pub fn effective_interval_ms(&self) -> u64 {
+        self.interval_ms.clamp(500, 60_000)
+    }
+
+    /// 配置可用：启用 + 工具名非空 + 间隔 > 0。
+    pub fn is_actionable(&self) -> bool {
+        self.enabled && !self.tool_name.trim().is_empty() && self.interval_ms > 0
+    }
+}
+
+/// poll 工具入参缺省值：空对象而不是 `null`，工具层按「无入参」统一处理。
+fn default_poll_args() -> serde_json::Value {
+    serde_json::json!({})
+}
+
+/// poll 产出 `SensorSignal` 的形状约定。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReflexPollSignalSpec {
+    /// 信号来源（规则集事实键 `source`，如 `game`）
+    pub source: String,
+    /// 信号类型（规则集事实键 `kind`，如 `state`）
+    pub kind: String,
+    /// 响应载荷的 JSON pointer（如 `/body/state`）；缺省取整个工具结果
+    #[serde(default)]
+    pub payload_pointer: Option<String>,
+}
+
 fn default_schema_version() -> u32 {
     3
 }
@@ -222,6 +277,7 @@ impl Default for ReflexArtifact {
             reflection: String::new(),
             manual_draft: String::new(),
             ruleset_suggestions: Vec::new(),
+            poll: None,
             updated_at: current_timestamp_ms(),
             build: String::new(),
             manual: String::new(),
