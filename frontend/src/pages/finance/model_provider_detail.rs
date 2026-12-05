@@ -767,10 +767,11 @@ pub fn FinanceModelProviderDetail(id: String) -> Element {
                                     recommended_context_length: Some(rec_ctx),
                                     // 访问模式：Update 恒传当前选值（T2 §4.2/S3，无 None 分支）
                                     access_mode: Some(access_mode),
-                                    // 批5-P2：vision 开关随保存上送，仅对话模型生效；
-                                    // 非对话模型（Embedding/Decision）隐藏该开关，保守上送 false 防隐藏态残留
+                                    // 批5-P2：vision 开关随保存上送；对话模型与决策模型（小脑）
+                                    // 都可能接收图像，Embedding 不参与视觉输入，隐藏并保守上送 false
                                     supports_vision: Some(
-                                        editing_is_agent && edit_supports_vision(),
+                                        (editing_is_agent || editing_is_decision)
+                                            && edit_supports_vision(),
                                     ),
                                     // 协议口味只对对话模型有意义：Embedding 走 /embeddings、Decision 走小脑链路，
                                     // 非 Agent 传 None（不落盘），避免把无关配置写进 config 后被误读
@@ -881,8 +882,10 @@ pub fn FinanceModelProviderDetail(id: String) -> Element {
                             on_toggle: move |v| edit_thinking_intensity_enabled.set(v),
                             on_score: move |v| edit_thinking_intensity.set(v),
                         }
-                        // 批5-P2：vision 能力开关（仅对话模型显示；Embedding/Decision 隐藏；
-                        // 显示条件沿 editing_is_agent 派生——编辑 Modal 不在 p 作用域）
+                    }
+                    // vision 能力位：对话模型与决策模型（小脑）都可能接收图像；
+                    // Embedding 不参与视觉输入。Decision 的开关由小脑链路消费。
+                    if editing_is_agent || editing_is_decision {
                         label { class: "flex cursor-pointer select-none items-center gap-2",
                             input {
                                 class: "checkbox checkbox-sm checkbox-primary",
@@ -1017,9 +1020,20 @@ mod batch5_p2_tests {
                 .count(),
             1
         );
-        // 保存仅对话模型落盘（非 Agent → None）
+        // 保存：对话模型与决策模型都可落盘，Embedding 隐藏并保守上送 false
         assert_eq!(
-            code.matches("editing_is_agent && edit_supports_vision()")
+            code.matches("(editing_is_agent || editing_is_decision)")
+                .count(),
+            1
+        );
+        assert_eq!(
+            code.matches("edit_supports_vision()").count(),
+            2,
+            "回显 checked + 保存取值各一处"
+        );
+        // 复选框对编辑中的决策模型也可见
+        assert_eq!(
+            code.matches("if editing_is_agent || editing_is_decision {")
                 .count(),
             1
         );
