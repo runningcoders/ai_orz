@@ -29,6 +29,7 @@ use crate::models::reflex_ruleset_source::ReflexRulesetSource;
 use crate::pkg::RequestContext;
 use crate::pkg::adapter::game::GameProtocol;
 use crate::pkg::reflex::bridge::{ReflexArtifactStore, ReflexBrainHook};
+use crate::pkg::reflex::frame_buffer::ReflexKeyFrameBuffer;
 use crate::pkg::reflex::stream::{GuidanceItem, SharedGuidanceStream};
 use crate::service::dal::artifact::ArtifactQuery;
 use crate::service::domain::runtime::RuntimeDomainImpl;
@@ -389,15 +390,19 @@ impl ReflexBrainHook for ReflexBridgeImpl {
         agent_id: &str,
         item: &GuidanceItem,
         stream: &SharedGuidanceStream,
+        key_frames: Option<&Arc<ReflexKeyFrameBuffer>>,
     ) {
         // 正文唯一源头是 messages 表：signal 只带 message_id，worker 按 id 读出
         // 首条并把游标立在它上面；内部指令（退出复盘）不落库，直给 inline 正文。
-        let (guidance, inbox, scene, trigger_id) = if let Some(inline) = &item.inline {
+        let (guidance, inbox, scene, trigger_id, images) = if let Some(inline) = &item.inline {
             (
                 inline.clone(),
                 None,
-                crate::models::prompt_builder::ReflexPromptScene::Review,
+                // 内部指令默认是退出复盘；调参升级等「过程中」内部指令显式带 Guidance。
+                item.scene
+                    .unwrap_or(crate::models::prompt_builder::ReflexPromptScene::Review),
                 None,
+                item.images.clone(),
             )
         } else {
             let Some(msg) = crate::service::dal::message::dal()
@@ -427,11 +432,31 @@ impl ReflexBrainHook for ReflexBridgeImpl {
                 stream,
             );
             inbox.seed_cursor(&msg.po);
+            // 触发消息自带的图片（用户发截图等）：复用正常唤醒同一套附件解析，
+            // 与内部消息携带的画面合并，共享单次 4 张上限。
+            let mut images = item.images.clone();
+            if msg.from_role() == common::enums::MessageRole::User {
+                let (attached, _) =
+                    super::awakening::resolve_injected_images(ctx, &msg.attachment_ref_ids()).await;
+                for image in attached {
+                    if images.len() >= super::awakening::MAX_IMAGES_PER_MESSAGE {
+                        break;
+                    }
+                    if !images
+                        .iter()
+                        .any(|existing| existing.data_base64 == image.data_base64)
+                    {
+                        images.push(image);
+                    }
+                }
+            }
             (
                 msg.content().to_string(),
                 Some(inbox),
-                crate::models::prompt_builder::ReflexPromptScene::Guidance,
+                item.scene
+                    .unwrap_or(crate::models::prompt_builder::ReflexPromptScene::Guidance),
                 Some(msg.po.id.clone()),
+                images,
             )
         };
         if guidance.trim().is_empty() {
@@ -474,6 +499,8 @@ impl ReflexBrainHook for ReflexBridgeImpl {
                     inbox: inbox.as_ref(),
                     scene,
                     run_id: &run_id,
+                    key_frames: key_frames.cloned(),
+                    images: &images,
                 },
             )
             .await
@@ -486,5 +513,27 @@ impl ReflexBrainHook for ReflexBridgeImpl {
                 "旁路大脑反思失败（工具调用可能已部分落盘，Final 报告未产出）"
             );
         }
+    }
+
+    async fn handle_poll_tune(
+        &self,
+        ctx: &RequestContext,
+        agent_id: &str,
+        item: &GuidanceItem,
+        trace: &crate::pkg::reflex::decision::ReflexTraceContext,
+    ) {
+        // 特殊内部消息只带当帧刺激与变化原因；产物用宿主缓存的同一份快照，
+        // 避免高频调参重复读盘 / 查库。
+        let (Some(signal), Some(change_reason)) =
+            (item.signal.as_ref(), item.change_reason.as_deref())
+        else {
+            return;
+        };
+        let Some(artifact) = crate::pkg::reflex::ReflexHost::global().artifact(agent_id) else {
+            return;
+        };
+        super::reflex_decision::ReflexDecisionImpl::new(Arc::clone(&self.domain))
+            .tune_poll(ctx, agent_id, &artifact, signal, trace, change_reason)
+            .await;
     }
 }

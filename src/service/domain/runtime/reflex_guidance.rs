@@ -26,6 +26,7 @@ use std::sync::Arc;
 
 use crate::models::prompt_builder::ReflexPromptScene;
 use crate::pkg::RequestContext;
+use crate::pkg::reflex::frame_buffer::ReflexKeyFrameBuffer;
 use crate::service::domain::runtime::RuntimeDomainImpl;
 use crate::service::domain::runtime::lifecycle;
 use crate::service::domain::runtime::lifecycle::reflex::ReflexLifecycle;
@@ -48,6 +49,10 @@ pub(crate) struct ReflexGuidanceInput<'a> {
     /// ⚠️ 必须每次唯一：轨迹查询按 `(agent_id, run_id, scene)` 合并，用常量会把
     /// 同一个 Agent 的历次指导并成一条 run，轮次无限累加。
     pub run_id: &'a str,
+    /// 快通道会话内关键帧（上限 64，含当时决策）：大脑判定拼「历史关键帧」区块用。
+    pub key_frames: Option<Arc<ReflexKeyFrameBuffer>>,
+    /// 当帧视觉输入（游戏画面等）：作为多模态 part 注入当前消息。
+    pub images: &'a [crate::models::cortex_types::ImagePart],
 }
 
 impl RuntimeDomainImpl {
@@ -68,6 +73,8 @@ impl RuntimeDomainImpl {
             inbox,
             scene,
             run_id,
+            key_frames,
+            images,
         } = input;
         let guidance: String = guidance.chars().take(MAX_GUIDANCE_CHARS).collect();
         if guidance.trim().is_empty() {
@@ -85,6 +92,8 @@ impl RuntimeDomainImpl {
             task_id.to_string(),
             inbox.cloned(),
             scene,
+            key_frames,
+            images.to_vec(),
         );
         lifecycle::TurnRunner::new(&mut lifecycle, turn).run().await
     }

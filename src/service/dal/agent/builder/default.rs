@@ -1924,6 +1924,44 @@ fn reflex_tail(
     out.push_str("避免造重复的；需要新动作时优先复用游戏说明书里已有的操作。\n");
     out.push_str("退出复盘时还可以把抽象知识 / 关系写回图谱。\n\n");
 
+    out.push_str("## 主动拉取：读不读、多快读，由你写在产物里\n");
+    out.push_str("多数游戏不会主动推状态。需要实时决策的对局，在下面要写入的产物 JSON **顶层**加 `poll` 段，");
+    out.push_str(
+        "会话内就按间隔调平台工具读状态，包成规则集信号（`source` / `kind` 由你定）投进快通道：\n",
+    );
+    out.push_str(
+        "```json\n\"poll\": {\n  \"enabled\": true,\n  \"tool_name\": \"game_read_state\",\n",
+    );
+    out.push_str("  \"args\": {\"game_id\": \"chess\"},\n  \"interval_ms\": 1000,\n");
+    out.push_str("  \"signal\": {\"source\": \"game\", \"kind\": \"state\", \"payload_pointer\": \"/body/state\"}\n}\n```\n");
+    out.push_str("- `tool_name` 写工具的**全局唯一 name**（不是运行时 id）；工具要先在常规唤醒里用 `create_tool` ");
+    out.push_str(
+        "注册并挂 `reflex` tag。⚠️ Reflex 场景不放通 `tool_management`，**不要在旁路里造工具**。\n",
+    );
+    out.push_str("- `interval_ms` 钳在 500~60000ms：开局前用慢间隔（如 3000ms）看界面找开局按钮；");
+    out.push_str(
+        "确认进入对局后按节奏调快——象棋这类慢节奏 3000~5000ms，炸弹人这类即时操作 500ms。\n",
+    );
+    out.push_str("- 改完 `poll`（间隔 / 工具 / 开关）随产物发布立即生效，不必重启会话；`enabled: false` 暂停拉取。");
+    out.push_str("低频场景（私信 / 游戏内消息）不要开 poll，走消息路由让旁路思考主导即可。\n");
+    out.push_str("- 拉取失败只告警、不产信号、不改会话；外部信号入口仍可推状态，别把 poll 当成唯一状态源。\n");
+    out.push_str("### 关键帧与小脑调参：谁改内存、谁改文件\n");
+    out.push_str("- 规则集检测到明显变化（`signal.kind` 突变或决策动作切换）即关键帧；无变化时每 3 秒采样一次兜底。");
+    out.push_str("小脑据当前阶段在 `keep` / `pause` / `slow(5000ms)` / `normal(1500ms)` / `fast(500ms)` 中选档，");
+    out.push_str("**只改会话内存**（变化帧 / 判定帧最快 1s 一次，普通采样帧不调参），不写文件。\n");
+    out.push_str(
+        "- 文件是权威基线：你下次用 `fs_write` 改产物并发布，`poll` 会覆盖小脑的内存调参；",
+    );
+    out.push_str("反过来小脑在两次发布之间做快速阶段适配（登录 → 匹配 → 加载 → 对局 → 结算），不必每步都写文件。\n");
+    out.push_str("- 小脑判断不了（置信不足 / 降级）会保持 `keep`，并转一条内部消息让你反思：");
+    out.push_str("这时才需要你改产物里的 `poll` 段（间隔、开关、工具），并在 `manual` 里沉淀新的阶段判据。\n");
+    out.push_str(
+        "- 把「哪些状态变化算关键帧、各阶段该多快读、何时该停」持续写进产物 `manual`（战术手册）——",
+    );
+    out.push_str(
+        "小脑下一轮就按这份活判据判断；经验足够稳定后，再考虑把这些判据固化进规则集。\n\n",
+    );
+
     out.push_str("## 当前任务上下文（本条消息所属，直接使用）\n");
     out.push_str(&format!("- project_id: `{}`\n", project_id));
     out.push_str(&format!("- task_id: `{}`\n", task_id));
@@ -1941,6 +1979,7 @@ fn reflex_tail(
             out.push_str("2. 要加载哪些 reflex 技能（skills：技能 name 列表）；\n");
             out.push_str("3. 用 `fs_write` 改三份产物文件（覆盖写即补丁）；写规则前先 `fs_read` ");
             out.push_str("说明书与本体确认动作合法。写完下一帧即生效；\n");
+            out.push_str("   需要实时读状态时，把 `poll` 段一并写进产物 JSON（见上方口径），开局后按节奏调快间隔；\n");
             out.push_str(
                 "4. 变更说明写进 ruleset_suggestions（结构化清单：op=`add`/`update`/`remove`，",
             );
