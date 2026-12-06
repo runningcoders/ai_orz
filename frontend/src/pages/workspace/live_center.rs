@@ -1054,7 +1054,7 @@ impl LiveState {
         {
             let mut item = self.feed.remove(pos);
             item.at = now;
-            item.delta_ms = (now - self.last_at).max(0);
+            item.delta_ms = feed_delta_ms(now, self.last_at);
             item.kind = kind;
             item.title = title;
             item.detail = detail;
@@ -1085,7 +1085,7 @@ impl LiveState {
 
         self.seq += 1;
         let id = self.seq;
-        let delta_ms = (now - self.last_at).max(0);
+        let delta_ms = feed_delta_ms(now, self.last_at);
         self.last_at = now;
         self.feed.push(FeedItem {
             id,
@@ -2078,6 +2078,19 @@ fn feed_dot(kind: FeedKind) -> &'static str {
     }
 }
 
+/// 相对上一条事件的间隔（毫秒）。
+///
+/// ⚠️ `last_at <= 0` 是哨兵：`LiveState::default()` 初值为 0，重进页面 / 换 Agent
+/// 后首条事件若直接 `now - 0`，会把当前 Unix 时间戳当成毫秒差（实测显示
+/// `+499048h 13m`）。首条事件没有「相对上一条」的语义，一律返回 0 → 渲染 `·`。
+fn feed_delta_ms(now: i64, last_at: i64) -> i64 {
+    if last_at <= 0 {
+        0
+    } else {
+        (now - last_at).max(0)
+    }
+}
+
 /// 相对上一条事件的间隔（`+` 前缀 + 最佳单位时长；`·` = 无间隔）
 fn delta_label(delta_ms: i64) -> String {
     if delta_ms <= 0 {
@@ -2125,7 +2138,18 @@ fn entry_payload(entry: &ToolEntryWire) -> serde_json::Value {
 
 #[cfg(test)]
 mod context_usage_wire_tests {
-    use super::{ThinkRoundWire, accumulate_token_usage};
+    use super::{ThinkRoundWire, accumulate_token_usage, feed_delta_ms};
+
+    #[test]
+    fn first_event_after_reentry_has_zero_delta() {
+        // 重进页面 / 换 Agent 后 last_at 是 Default 的 0：首条事件不能把当前
+        // Unix 时间戳（~1.7e12 ms）当成间隔，否则显示 +499048h 这种荒谬值。
+        assert_eq!(feed_delta_ms(1_765_000_000_000, 0), 0);
+        assert_eq!(feed_delta_ms(1_765_000_000_000, -1), 0);
+        // 正常后续事件仍按真实间隔算，时钟回拨夹到 0。
+        assert_eq!(feed_delta_ms(1_765_000_000_126, 1_765_000_000_000), 126);
+        assert_eq!(feed_delta_ms(1_764_999_999_900, 1_765_000_000_000), 0);
+    }
 
     #[test]
     fn wire_reads_threshold_and_defaults_to_zero() {
