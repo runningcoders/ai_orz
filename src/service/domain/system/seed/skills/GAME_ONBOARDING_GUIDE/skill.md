@@ -93,6 +93,7 @@
 - 产物树**禁用 `Ref`**（运行时索引为空，直接报 MissingRef）、**禁用 `{"Action":...}`**（那是引擎 serde 格式）。
 - `Check`：字符串 `"dx"` 是 bool 事实简写；对象 `{"fact":"dx","op":{"Gte":1}}` 是完整比较。算子只有 `Bool / Eq / Gte / Lt / In / GteField / LtField`。
 - `Act` 取 `GameAction` serde 名：`"Wait"` / `"Interact"` / `{"Move":"Left"}`（方向 `Up/Down/Left/Right`），**不是** `game_action_*` 协议键。`Acts` 是同形态数组，一轮命中产出多个动作，按声明顺序整体下发。
+- ⚠️ **历史按动作组记录，不是单动作**：`hist_repeat_n` / `hist_oscillating` 比较的「动作」是整组 `action_keys` 拼成的字符串。`Acts` 下 `["left","right"]` 与 `["left","up"]` 是两条不同的历史条目；「连续 4 帧同动作」指连续 4 帧发**完全相同的组**，不是某一成员相同。单 `Act` 才等价于单动作比较。
 - `*Field` 的阈值从 init facts 取；用它前先 `{"Check":{"fact":"cfg.x","op":{"Gte":1}}}` 守卫，否则阈值为 0 会恒命中。
 
 #### 3.2.1 三层策略语言（规则直出 → 问小脑 → 问大脑改策略）
@@ -113,12 +114,16 @@
 
 | fact | 含义 |
 |---|---|
-| `hist_repeat_n` | 末尾连续相同动作的帧数（4 = 连续 4 帧发同一个动作） |
+| `hist_repeat_n` | 末尾连续相同**动作组**的帧数（含本帧；4 = 连续 4 帧发完全相同的组） |
 | `hist_oscillating` | 最近 4 帧呈 `A→B→A→B` 来回重试时为 1 |
-| `hist_revisit_n` | 当前场景在最近 16 帧窗口内出现次数 |
+| `hist_revisit_n` | 当前场景在最近 128 帧窗口内出现次数（含本帧） |
 | `hist_scene_cerebellum_n` | **当前场景**累计的小脑判定次数（每次升级小脑 +1，`AskBrain` 后清零） |
 
 ⚠️ 场景键 = `signal.kind`（一次 Reflex 会话内 game_id 固定）。所以「同场景」= 同一类刺激。历史 facts 在决策前注入；payload 平铺在前、这里覆盖，避免与游戏字段撞名用 `hist_` 前缀。
+
+⚠️ **两个易踩的语义边界**：
+- **元动作本身也进历史窗口**：`AskCerebellum` / `AskBrain` / 小脑的 `brain_intervene` 都会作为一条历史条目记下（键是 `reflex.ask_*` / `brain_intervene`）。它们会打断「连续同动作」计数——所以写 `hist_repeat_n Gte 4` 时，中间只要升过一次小脑就归零重数。这是阈值下限的来源：卡住判据不要用「连续 N 帧同动作」去等一个已被元动作打断的序列，要用 `hist_oscillating` / `hist_scene_cerebellum_n`。
+- **单一 `signal.kind` 时 `hist_revisit_n` 是常量**：绝大多数游戏只有一个 kind（如 `state`/`frame`），此时窗口内每帧都是同场景，`hist_revisit_n` 恒等于「已记帧数」(上限 128)，**它不携带任何卡住信息**。别把它写进绕圈判据；只有在游戏会产出多种 kind（如 `frame` 与 `enemy_near` 交替）时它才有区分度。
 
 **守护写法示例**（顺序放进 `Select`，声明顺序即优先级）：
 

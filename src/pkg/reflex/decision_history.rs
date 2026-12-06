@@ -22,8 +22,10 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
-/// 滚动窗口上限：够覆盖 ABAB（4 帧）与短周期重试，不无限增长。
-pub const HISTORY_WINDOW: usize = 16;
+/// 滚动窗口上限：128 帧（150ms 快节奏 poll 约覆盖 19 秒，慢节奏更久）。
+/// 每帧只存 `(scene_key, action_group)` 两个短字符串，长窗口的内存与遍历开销可忽略；
+/// 窗口越长越能覆盖长周期重试（如 A→B→C→A→B→C），但闭环仍不无限增长。
+pub const HISTORY_WINDOW: usize = 128;
 
 /// 一帧历史聚合量：全部是规则集 `Check` 可读的顶层标量。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
