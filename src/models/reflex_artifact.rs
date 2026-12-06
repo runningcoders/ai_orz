@@ -142,6 +142,12 @@ pub struct ReflexArtifact {
     /// 低频场景（私信 / 游戏内消息）不填，靠消息直投快通道即可。
     #[serde(default)]
     pub poll: Option<ReflexPollSpec>,
+    /// 历史决策窗口时长（毫秒）：规则集 `hist_*` facts 覆盖的「前 N 秒」。
+    /// 大脑按场景需要改它（更多上下文→调大），`fs_write` artifact.json 即热更新；
+    /// 缺省 30 秒（常量在 `pkg::reflex`），运行时钳到 [1s, 5min]。
+    /// ⚠️ 与 poll 间隔解耦：按时间而非帧数淘汰，调参后时间跨度不漂移。
+    #[serde(default)]
+    pub history_window_ms: Option<i64>,
     /// 索引写入时间（毫秒）
     #[serde(default = "current_timestamp_ms")]
     pub updated_at: i64,
@@ -286,6 +292,7 @@ impl Default for ReflexArtifact {
             manual_draft: String::new(),
             ruleset_suggestions: Vec::new(),
             poll: None,
+            history_window_ms: None,
             updated_at: current_timestamp_ms(),
             build: String::new(),
             manual: String::new(),

@@ -235,6 +235,13 @@ impl ReflexSession {
         Arc::clone(&self.decision_history)
     }
 
+    /// 产物变更时应用历史窗口时长：大脑改 `history_window_ms` 后下一帧生效。
+    /// `None` = 回退默认 30 秒（句柄内部钳到 [1s, 5min]）。
+    pub(crate) fn apply_history_window(&self, window_ms: Option<i64>) {
+        let ms = window_ms.unwrap_or(super::decision_history::DEFAULT_HISTORY_WINDOW_MS);
+        self.decision_history.set_window_ms(ms);
+    }
+
     /// 与 executor 共享的关键帧缓存句柄（上限 64，供小脑拼上下文）。
     pub(crate) fn key_frames(&self) -> Arc<ReflexKeyFrameBuffer> {
         Arc::clone(&self.key_frames)

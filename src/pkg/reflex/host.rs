@@ -204,6 +204,14 @@ impl ReflexHost {
         }
 
         let mut session = ReflexSession::new(agent_id);
+        // 历史窗口时长与 pull 间隔同在产物里：冷启动取初值，缺省 30 秒。
+        let initial_history_window_ms = self
+            .artifacts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(agent_id)
+            .and_then(|artifact| artifact.history_window_ms);
+        session.apply_history_window(initial_history_window_ms);
         // 拉取 hook 与初始配置在 start 前注入；产物尚未加载时为空，等刷新事件补上。
         if let Some(hook) = self
             .poll_hook
@@ -657,11 +665,13 @@ impl ReflexHost {
             .insert(agent_id.to_string(), artifact.clone());
 
         // 产物改了拉取间隔 / 工具 / 开关 → 运行中的 poll task 下一拍就按新配置跑。
+        // 历史窗口时长同理：大脑改 artifact.json 的 history_window_ms 后下一帧生效。
         // 没有会话时只更新缓存，等 ensure_started 启动时从缓存取初值。
         {
             let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(session) = sessions.get_mut(agent_id) {
                 session.update_poll_spec(artifact.poll.clone());
+                session.apply_history_window(artifact.history_window_ms);
             }
         }
 

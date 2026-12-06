@@ -508,7 +508,10 @@ impl ReflexDecisionImpl {
         // 历史决策聚合：规则集据此写守护分支（连续同动作 / 振荡 / 同场景小脑次数）。
         // ⚠️ 场景键 = signal.kind；此刻本帧动作还没产出，不能依赖 action_key。
         let scene_key = signal.kind.clone();
-        inject_history_facts(&mut facts, trace.decision_history.snapshot(&scene_key));
+        inject_history_facts(
+            &mut facts,
+            trace.decision_history.snapshot(&scene_key, signal.at_ms),
+        );
         let judgement: Arc<dyn crate::pkg::policy::rule_set::Judgement> = Arc::new(NoopJudgement);
         let mut hits: Vec<Candidate> = Vec::new();
         let mut manuals: Vec<String> = Vec::new();
@@ -675,7 +678,7 @@ impl ReflexDecisionImpl {
 
         // 3.5 元动作升级（大脑写的守护分支）：压过「意见明确」直返。
         // AskBrain → 策略卡住，直接转大脑；AskCerebellum → 强制落入下方小脑段。
-        let history_snapshot = trace.decision_history.snapshot(&scene_key);
+        let history_snapshot = trace.decision_history.snapshot(&scene_key, signal.at_ms);
         if let Some(meta) = &meta_escalation
             && *meta == GameAction::AskBrain
         {
@@ -1459,7 +1462,9 @@ fn track_change(
     let change = trace.change_detector.observe(&signal.kind, &action_group);
     // 历史决策窗口同步写回本帧（规则集下一帧读 hist_* facts 的唯一来源）。
     // 与各决策路径共用收口点，保证「每一帧」都记，不漏判定帧/降级帧。
-    trace.decision_history.observe(&signal.kind, &action_group);
+    trace
+        .decision_history
+        .observe(&signal.kind, &action_group, signal.at_ms);
     decision.with_change(change)
 }
 

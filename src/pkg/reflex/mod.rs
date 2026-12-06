@@ -52,7 +52,10 @@ pub use decision::{
     BrainInterveneReason, ReflexDecision, ReflexDecisionSource, ReflexFrameKind,
     ReflexTraceContext, classify_frame,
 };
-pub use decision_history::{HISTORY_WINDOW, HistoryFacts, ReflexDecisionHistory};
+pub use decision_history::{
+    DEFAULT_HISTORY_WINDOW_MS, HistoryFacts, MAX_HISTORY_FRAMES, MAX_HISTORY_WINDOW_MS,
+    MIN_HISTORY_WINDOW_MS, ReflexDecisionHistory,
+};
 pub use frame_buffer::{
     KEY_FRAME_LIMIT, RECENT_FRAME_LIMIT, RECENT_FRAME_WINDOW_MS, ReflexKeyFrame,
     ReflexKeyFrameBuffer, ReflexRecentFrame, ReflexRecentFrameBuffer,

@@ -116,14 +116,17 @@
 |---|---|
 | `hist_repeat_n` | 末尾连续相同**动作组**的帧数（含本帧；4 = 连续 4 帧发完全相同的组） |
 | `hist_oscillating` | 最近 4 帧呈 `A→B→A→B` 来回重试时为 1 |
-| `hist_revisit_n` | 当前场景在最近 128 帧窗口内出现次数（含本帧） |
+| `hist_revisit_n` | 当前场景在历史窗口（默认前 30 秒）内出现次数（含本帧） |
 | `hist_scene_cerebellum_n` | **当前场景**累计的小脑判定次数（每次升级小脑 +1，`AskBrain` 后清零） |
 
 ⚠️ 场景键 = `signal.kind`（一次 Reflex 会话内 game_id 固定）。所以「同场景」= 同一类刺激。历史 facts 在决策前注入；payload 平铺在前、这里覆盖，避免与游戏字段撞名用 `hist_` 前缀。
 
-⚠️ **两个易踩的语义边界**：
+⚠️ **历史窗口按时间滚动，大脑可调**：窗口时长是 `artifact.json` 的 `history_window_ms`（毫秒，缺省 30000 = 前 30 秒，钳在 [1000, 300000]）。`fs_write` 改这个字段即热更新、下一帧生效——觉得当前场景需要更长上下文（如棋盘类慢决策）就调大，高频快反就调小。⚠️ 与 `poll.interval_ms` 解耦：按时间戳淘汰而非固定帧数，小脑调 poll 间隔不会让「前 30 秒」漂移；帧数上限 512 只是防信号风暴的兜底。
+
+⚠️ **三个易踩的语义边界**：
+- **历史按动作组记录，不是单动作**：见 §3.2；`hist_repeat_n` 比较的是整组动作键序列。
 - **元动作本身也进历史窗口**：`AskCerebellum` / `AskBrain` / 小脑的 `brain_intervene` 都会作为一条历史条目记下（键是 `reflex.ask_*` / `brain_intervene`）。它们会打断「连续同动作」计数——所以写 `hist_repeat_n Gte 4` 时，中间只要升过一次小脑就归零重数。这是阈值下限的来源：卡住判据不要用「连续 N 帧同动作」去等一个已被元动作打断的序列，要用 `hist_oscillating` / `hist_scene_cerebellum_n`。
-- **单一 `signal.kind` 时 `hist_revisit_n` 是常量**：绝大多数游戏只有一个 kind（如 `state`/`frame`），此时窗口内每帧都是同场景，`hist_revisit_n` 恒等于「已记帧数」(上限 128)，**它不携带任何卡住信息**。别把它写进绕圈判据；只有在游戏会产出多种 kind（如 `frame` 与 `enemy_near` 交替）时它才有区分度。
+- **单一 `signal.kind` 时 `hist_revisit_n` 是常量**：绝大多数游戏只有一个 kind（如 `state`/`frame`），此时窗口内每帧都是同场景，`hist_revisit_n` 恒等于「窗口内已记帧数」，**它不携带任何卡住信息**。别把它写进绕圈判据；只有在游戏会产出多种 kind（如 `frame` 与 `enemy_near` 交替）时它才有区分度。
 
 **守护写法示例**（顺序放进 `Select`，声明顺序即优先级）：
 
@@ -157,6 +160,7 @@
   "game_id": "<game_id>",
   "game_name": "<游戏显示名>",
   "skills": ["<game_id>-reflex"],
+  "history_window_ms": 30000,
   "poll": {
     "tool_name": "<取数工具全局名>",
     "args": { "<平台参数名>": "<平台定义的值>" },
@@ -173,6 +177,7 @@
 - `reflection` / `manual_draft` / `ruleset_suggestions` 只供复盘参考，**不参与快判**。
 - `build` 与三份正文是宿主内存字段，不写进 JSON。
 - `poll` 可选：低频场景（私信 / 游戏内消息）不填，靠消息投递驱动。
+- `history_window_ms` 可选：历史决策窗口时长（默认 30000 = 前 30 秒，钳在 `[1000, 300000]`）。需要更长上下文时 `fs_write` 调大即热更新，下一帧生效；它是时间跨度、不随 `poll.interval_ms` 变化。
 
 ### 3.4 poll 与 facts
 
