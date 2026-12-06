@@ -235,11 +235,19 @@ impl ReflexSession {
         Arc::clone(&self.decision_history)
     }
 
-    /// 产物变更时应用历史窗口时长：大脑改 `history_window_ms` 后下一帧生效。
+    /// 产物变更时应用历史容量参数：大脑改 `history_window_ms` 后下一帧生效。
     /// `None` = 回退默认 30 秒（句柄内部钳到 [1s, 5min]）。
-    pub(crate) fn apply_history_window(&self, window_ms: Option<i64>) {
+    /// 帧间隔取自 artifact 的 poll spec（与 `update_poll_spec` 同源）——历史容量 =
+    /// `window_ms ÷ interval_ms`，两者一起注入才不会算错。
+    pub(crate) fn apply_history_window(
+        &self,
+        window_ms: Option<i64>,
+        frame_interval_ms: Option<i64>,
+    ) {
         let ms = window_ms.unwrap_or(super::decision_history::DEFAULT_HISTORY_WINDOW_MS);
         self.decision_history.set_window_ms(ms);
+        self.decision_history
+            .set_frame_interval_ms(frame_interval_ms);
     }
 
     /// 与 executor 共享的关键帧缓存句柄（上限 64，供小脑拼上下文）。
@@ -272,6 +280,13 @@ impl ReflexSession {
             .unwrap_or(0);
         *self.poll_spec.lock().unwrap_or_else(|e| e.into_inner()) = spec;
         self.poll_ctl.update_interval(interval);
+        // 与 apply_poll_interval 同口径：帧率变了就重算历史容量。
+        self.decision_history
+            .set_frame_interval_ms(if interval > 0 {
+                Some(interval as i64)
+            } else {
+                None
+            });
     }
 
     /// 小脑异步调参落地：只改当前会话内存间隔，不碰产物文件。
@@ -291,6 +306,13 @@ impl ReflexSession {
             }
         };
         self.poll_ctl.update_interval(effective);
+        // 历史容量 = window_ms ÷ 帧率；小脑改了帧率就重算容量（0 = 暂停时回退缺省间隔）。
+        self.decision_history
+            .set_frame_interval_ms(if effective > 0 {
+                Some(effective as i64)
+            } else {
+                None
+            });
     }
 
     /// 启动常驻循环。重复启动返回 false（首期不支持 stop 后重启）。

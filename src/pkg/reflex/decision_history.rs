@@ -4,19 +4,17 @@
 //! 整体覆盖，规则集**只看当前帧**。`A→B→A→B` 这类来回重试在每帧都是「明确命中」，
 //! 现有 `ChangeDetector` 只比上一帧，反而把它当变化帧落盘，没人报警。
 //!
-//! 本模块把最近 N 帧的 `(scene_key, action_key)` 在**会话内**滚动保存，聚合出一组
+//! 本模块把最近若干帧的 `(scene_key, action_key)` 在**会话内**滚动保存，聚合出一组
 //! 顶层标量 facts（`hist_*`），由 domain 在决策前注入规则集黑板。规则就能写
 //! 「连续同动作 4 次 → 问小脑」「同场景小脑判定 ≥ 3 次 → 问大脑」这类守护分支。
 //!
-//! ⚠️ 选帧是**时间 + 数量双重策略**：优先取 `window_ms`（默认 30 秒）内的帧；
-//! 若时间窗口内不足 `MIN_HISTORY_FRAMES` 帧（如决策后停顿、poll 间隔被调大），
-//! 就往前补足到该帧数。停顿时「前 30 秒」可能只有两三帧，`hist_oscillating`
-//! 这类判据会失灵——补帧保证最小上下文。大脑改 `artifact.json` 的
-//! `history_window_ms` 即热更新（与 poll 间隔同一套机制）。
-//! 存储层**只按时间淘汰**：新帧进来，队头帧龄 > `window_ms` 即出队，
-//! 但至少保留 `MIN_HISTORY_FRAMES` 帧（停顿时窗口内可能只剩几帧，保底供补帧）。
-//! 保留帧数 = `window_ms ÷ 实际帧间隔`，高频几千帧、低频几帧，自然算出，
-//! 不设拍脑袋的帧数上限。
+//! ⚠️ 容量 = `window_ms ÷ frame_interval_ms`（秒数 × 帧率），**算出来的，不是拍的常量**：
+//! 大脑改 `artifact.json` 的 `history_window_ms` 定时间跨度，poll 的 `interval_ms` 定帧率，
+//! 两者热更新时一起注入、重算容量。30 秒 @ 150ms = 200 帧，@ 100ms = 300 帧。
+//!
+//! ⚠️ 淘汰**只按数量，不按时间**：帧数没超过容量就一帧不踢；偶尔卡顿导致帧数变少
+//! （低于容量）也全部保留——容量按配置的帧率算，不因实际卡顿而缩水。
+//! 因此存帧**不带时间戳**，`snapshot` 也不按时间过滤，看的是全部已存帧。
 //!
 //! ⚠️ 边界：
 //! - 只做**判定**，不做执行、不落盘；结果随 `ReflexTraceContext` 会话内传递，
@@ -38,13 +36,9 @@ pub const DEFAULT_HISTORY_WINDOW_MS: i64 = 30_000;
 pub const MIN_HISTORY_WINDOW_MS: i64 = 1_000;
 /// 窗口时长上限：超过 5 分钟内存与遍历开销不可控。
 pub const MAX_HISTORY_WINDOW_MS: i64 = 300_000;
-/// 最小历史帧数：时间窗口内不足这些帧时，从更早的帧补足。
-/// 覆盖 ABAB（4 帧）加数轮重试；停顿或 poll 调稀时保证判据仍有足够上下文。
-pub const MIN_HISTORY_FRAMES: usize = 16;
-// 无帧数硬上限：保留多少帧由 `window_ms ÷ 实际帧间隔` 自然算出。
-// 高频（10ms）30 秒窗口留 3000 帧，低频（1000ms）只留 30 帧，
-// 既不拍魔法数字，也不会让帧数提前截断时间窗口。
-// 内存有界由时间窗口 + 保底帧数共同保证。
+/// 缺省帧间隔（毫秒）：与 `ReflexPollSpec::effective_interval_ms` 的下限一致。
+/// 无 poll（低频场景）时用它推导容量；有 poll 时一律用实际 `interval_ms`。
+pub const DEFAULT_FRAME_INTERVAL_MS: i64 = 100;
 
 /// 一帧历史聚合量：全部是规则集 `Check` 可读的顶层标量。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,16 +47,15 @@ pub struct HistoryFacts {
     pub repeat_n: i64,
     /// 最近 4 帧呈现 `A→B→A→B` 且 A≠B 时为 1
     pub oscillating: i64,
-    /// 当前场景在选帧范围（时间窗口优先，不足则补更早帧）内的出现次数（含最新一帧）
+    /// 当前场景在已存历史帧中的出现次数（含最新一帧）
     pub revisit_n: i64,
     /// 当前场景累计的小脑判定次数
     pub scene_cerebellum_n: i64,
 }
 
-/// 一帧历史：时间 + 场景 + 动作组（动作键）。
+/// 一帧历史：场景 + 动作组（动作键）。无时间戳——淘汰只看数量。
 #[derive(Debug)]
 struct HistoryFrame {
-    at_ms: i64,
     scene: String,
     action: String,
 }
@@ -70,9 +63,21 @@ struct HistoryFrame {
 #[derive(Debug)]
 struct HistoryState {
     frames: VecDeque<HistoryFrame>,
-    /// 窗口时长（毫秒），运行时可改（大脑改 artifact.json 热更新）。
+    /// 时间跨度（毫秒），大脑经 artifact 调。
     window_ms: i64,
+    /// 帧间隔（毫秒），来自 poll spec；与 window_ms 一起算出容量。
+    frame_interval_ms: i64,
     cerebellum_by_scene: HashMap<String, i64>,
+}
+
+impl HistoryState {
+    /// 容量 = ceil(window_ms / interval_ms)，至少 1 帧。
+    /// 纯计算：秒数 × 帧率，无魔法帧数常量；参数已分别钳过，这里只防 0。
+    fn capacity(&self) -> usize {
+        let interval = self.frame_interval_ms.max(1);
+        let window = self.window_ms.max(interval);
+        ((window + interval - 1) / interval) as usize
+    }
 }
 
 impl Default for HistoryState {
@@ -80,6 +85,7 @@ impl Default for HistoryState {
         Self {
             frames: VecDeque::new(),
             window_ms: DEFAULT_HISTORY_WINDOW_MS,
+            frame_interval_ms: DEFAULT_FRAME_INTERVAL_MS,
             cerebellum_by_scene: HashMap::new(),
         }
     }
@@ -97,14 +103,24 @@ impl ReflexDecisionHistory {
     }
 
     /// 运行时调整窗口时长（大脑改产物热更新）：钳到 `[1s, 5min]`。
-    ///
-    /// ⚠️ 调小立即生效（snapshot 按新时长过滤）；调大后已被时间淘汰的旧帧
-    /// 不会回来（存储层按时间删帧），只影响后续新帧。
+    /// 容量随 `window_ms ÷ frame_interval_ms` 重算；容量缩小时多出的旧帧在下次
+    /// `observe` 时挤出（不在读路径改状态，保持 `snapshot` 纯读）。
     pub fn set_window_ms(&self, window_ms: i64) {
         let Ok(mut state) = self.inner.lock() else {
             return;
         };
         state.window_ms = window_ms.clamp(MIN_HISTORY_WINDOW_MS, MAX_HISTORY_WINDOW_MS);
+    }
+
+    /// 运行时调整帧间隔（来自 poll spec，`None` = 回退缺省间隔）。
+    /// 与 `set_window_ms` 一样只改参数、重算容量，不在读路径淘汰。
+    pub fn set_frame_interval_ms(&self, interval_ms: Option<i64>) {
+        let Ok(mut state) = self.inner.lock() else {
+            return;
+        };
+        state.frame_interval_ms = interval_ms
+            .unwrap_or(DEFAULT_FRAME_INTERVAL_MS)
+            .clamp(1, MAX_HISTORY_WINDOW_MS);
     }
 
     /// 当前窗口时长（毫秒），供 trace / 诊断读取。
@@ -115,27 +131,25 @@ impl ReflexDecisionHistory {
             .unwrap_or(DEFAULT_HISTORY_WINDOW_MS)
     }
 
-    /// 决策产出后调用：把 `(at_ms, scene_key, action_group)` 记入滚动窗口。
+    /// 当前容量（帧数 = 秒数 × 帧率），供 trace / 诊断读取。
+    pub fn capacity(&self) -> usize {
+        self.inner.lock().map(|state| state.capacity()).unwrap_or(1)
+    }
+
+    /// 决策产出后调用：把 `(scene_key, action_group)` 记入滚动窗口。
     ///
-    /// 淘汰按时间：队头帧龄 > `window_ms` 即出队，**但至少留 `MIN_HISTORY_FRAMES`
-    /// 帧**（停顿时窗口内可能只剩几帧，保底作补帧来源）。保留帧数因此 =
-    /// `window_ms ÷ 实际帧间隔`，高频自然几千帧、低频几帧，不由魔法数字截断。
-    pub fn observe(&self, scene_key: &str, action_key: &str, at_ms: i64) {
+    /// 淘汰**只按数量**：`len > 容量` 即从队头挤出。帧数低于容量（卡顿、低频）
+    /// 时一帧不踢，全部保留——容量按配置帧率算，不因实际帧少而缩水。
+    pub fn observe(&self, scene_key: &str, action_key: &str) {
         let Ok(mut state) = self.inner.lock() else {
             return;
         };
         state.frames.push_back(HistoryFrame {
-            at_ms,
             scene: scene_key.to_string(),
             action: action_key.to_string(),
         });
-        let window_ms = state.window_ms;
-        while state.frames.len() > MIN_HISTORY_FRAMES
-            && state
-                .frames
-                .front()
-                .is_some_and(|f| at_ms.saturating_sub(f.at_ms) > window_ms)
-        {
+        let capacity = state.capacity();
+        while state.frames.len() > capacity {
             state.frames.pop_front();
         }
     }
@@ -161,10 +175,8 @@ impl ReflexDecisionHistory {
 
     /// 决策前调用：算出当前场景的聚合 facts（纯读，不改写窗口）。
     ///
-    /// 选帧是**时间 + 数量双重策略**：先数窗口内（帧龄 ≤ `window_ms`）的帧数，
-    /// 少于 `MIN_HISTORY_FRAMES` 就从更早的帧补足到该帧数（保底帧由 `observe` 保留）。
-    /// 停顿时窗口内可能只有两三帧，补帧保证判据有最小上下文。
-    pub fn snapshot(&self, scene_key: &str, now_ms: i64) -> HistoryFacts {
+    /// 看的是**全部已存帧**（数量已被 `observe` 限制在容量内，不按时间过滤）。
+    pub fn snapshot(&self, scene_key: &str) -> HistoryFacts {
         let Ok(state) = self.inner.lock() else {
             return HistoryFacts::default();
         };
@@ -176,28 +188,21 @@ impl ReflexDecisionHistory {
                 .unwrap_or(0),
             ..Default::default()
         };
-        let window_ms = state.window_ms;
-        let recent_n = state
-            .frames
-            .iter()
-            .filter(|f| now_ms.saturating_sub(f.at_ms) <= window_ms)
-            .count();
-        let take_n = recent_n.max(MIN_HISTORY_FRAMES).min(state.frames.len());
-        let skip = state.frames.len() - take_n;
-        let frames: Vec<&HistoryFrame> = state.frames.iter().skip(skip).collect();
-        let Some(last) = frames.last() else {
+        let Some(last) = state.frames.back() else {
             return out;
         };
         // 末尾连续同动作数：从后往前数相同 action_key。
-        out.repeat_n = frames
+        out.repeat_n = state
+            .frames
             .iter()
             .rev()
             .take_while(|f| f.action == last.action)
             .count() as i64;
-        // 当前场景重访数：窗口内同场景帧数（末帧是刚观察的本场景，计入重访语义）。
-        out.revisit_n = frames.iter().filter(|f| f.scene == scene_key).count() as i64;
+        // 当前场景重访数：已存帧内同场景帧数（末帧是刚观察的本场景，计入重访语义）。
+        out.revisit_n = state.frames.iter().filter(|f| f.scene == scene_key).count() as i64;
         // ABAB 振荡：最近 4 帧严格交替且两动作不同。
-        let tail: Vec<&str> = frames
+        let tail: Vec<&str> = state
+            .frames
             .iter()
             .rev()
             .take(4)
@@ -226,31 +231,31 @@ mod tests {
     #[test]
     fn empty_history_is_all_zero() {
         let h = ReflexDecisionHistory::new();
-        assert_eq!(h.snapshot("frame", 1000), HistoryFacts::default());
+        assert_eq!(h.snapshot("frame"), HistoryFacts::default());
     }
 
     #[test]
     fn repeat_counts_trailing_same_actions_only() {
         let h = ReflexDecisionHistory::new();
-        h.observe("frame", "left", 1000);
-        h.observe("frame", "left", 1100);
-        h.observe("frame", "right", 1200);
-        let facts = h.snapshot("frame", 1200);
+        h.observe("frame", "left");
+        h.observe("frame", "left");
+        h.observe("frame", "right");
+        let facts = h.snapshot("frame");
         assert_eq!(facts.repeat_n, 1, "只有末帧 right 连续");
         assert_eq!(facts.revisit_n, 3);
-        h.observe("frame", "right", 1300);
-        assert_eq!(h.snapshot("frame", 1300).repeat_n, 2);
+        h.observe("frame", "right");
+        assert_eq!(h.snapshot("frame").repeat_n, 2);
     }
 
     #[test]
     fn abab_is_oscillating() {
         let h = ReflexDecisionHistory::new();
-        for (i, action) in ["left", "right", "left", "right"].into_iter().enumerate() {
-            h.observe("frame", action, 1000 + i as i64 * 100);
+        for action in ["left", "right", "left", "right"] {
+            h.observe("frame", action);
         }
-        assert_eq!(h.snapshot("frame", 1300).oscillating, 1);
-        h.observe("frame", "right", 1400);
-        assert_eq!(h.snapshot("frame", 1400).oscillating, 0, "ABABB 不再交替");
+        assert_eq!(h.snapshot("frame").oscillating, 1);
+        h.observe("frame", "right");
+        assert_eq!(h.snapshot("frame").oscillating, 0, "ABABB 不再交替");
     }
 
     #[test]
@@ -259,56 +264,54 @@ mod tests {
         h.note_cerebellum("frame");
         h.note_cerebellum("frame");
         h.note_cerebellum("enemy_near");
-        assert_eq!(h.snapshot("frame", 1000).scene_cerebellum_n, 2);
-        assert_eq!(h.snapshot("enemy_near", 1000).scene_cerebellum_n, 1);
+        assert_eq!(h.snapshot("frame").scene_cerebellum_n, 2);
+        assert_eq!(h.snapshot("enemy_near").scene_cerebellum_n, 1);
         h.clear_scene("frame");
-        assert_eq!(h.snapshot("frame", 1000).scene_cerebellum_n, 0);
-        assert_eq!(h.snapshot("enemy_near", 1000).scene_cerebellum_n, 1);
+        assert_eq!(h.snapshot("frame").scene_cerebellum_n, 0);
+        assert_eq!(h.snapshot("enemy_near").scene_cerebellum_n, 1);
     }
 
     #[test]
-    fn short_window_backfills_older_frames_up_to_minimum() {
+    fn capacity_is_window_divided_by_interval() {
         let h = ReflexDecisionHistory::new();
         h.set_window_ms(1_000);
-        h.observe("frame", "left", 1000);
-        h.observe("frame", "left", 1500);
-        h.observe("frame", "right", 2100);
-        // 窗口内只剩 1500/2100 两帧，不足 MIN_HISTORY_FRAMES → 补上 1000ms 那帧。
-        let facts = h.snapshot("frame", 2100);
-        assert_eq!(facts.revisit_n, 3);
-        assert_eq!(facts.repeat_n, 1);
-        // 3 帧少于保底 16，未被时间淘汰：调大窗口后仍参与。
-        h.set_window_ms(3_000);
-        assert_eq!(h.snapshot("frame", 2100).revisit_n, 3);
+        h.set_frame_interval_ms(Some(100));
+        assert_eq!(h.capacity(), 10);
+        h.set_frame_interval_ms(Some(300));
+        assert_eq!(h.capacity(), 4, "ceil(1000/300) = 4");
+        h.set_window_ms(30_000);
+        h.set_frame_interval_ms(Some(150));
+        assert_eq!(h.capacity(), 200);
     }
 
     #[test]
-    fn enough_recent_frames_do_not_pull_older_ones() {
+    fn eviction_is_by_count_only_not_time() {
         let h = ReflexDecisionHistory::new();
         h.set_window_ms(1_000);
-        // 窗口外 20 帧是别的场景；窗口内 20 帧是 frame。
-        for i in 0..20 {
-            h.observe("other", "left", 1_000 + i as i64 * 100);
+        h.set_frame_interval_ms(Some(100)); // 容量 10
+        // 帧间隔极大（每帧 10s，远超窗口）：只要没超容量，全部保留，不按时间淘汰。
+        for i in 0..10 {
+            h.observe("frame", "left");
+            let _ = i;
         }
-        for i in 0..20 {
-            h.observe("frame", "right", 3_000 + i as i64 * 50);
-        }
-        // 窗口内 20 帧 ≥ MIN_HISTORY_FRAMES → 不补更早帧，恰好取 20 帧。
-        let facts = h.snapshot("frame", 3_950);
-        assert_eq!(facts.revisit_n, 20);
-        assert_eq!(facts.repeat_n, 20);
+        assert_eq!(h.snapshot("frame").revisit_n, 10);
+        // 第 11 帧才挤出最早一帧，仍留 10 帧。
+        h.observe("frame", "left");
+        assert_eq!(h.snapshot("frame").revisit_n, 10);
     }
 
     #[test]
-    fn paced_abab_still_oscillates_via_backfill() {
+    fn sparse_frames_are_kept_when_under_capacity() {
         let h = ReflexDecisionHistory::new();
-        h.set_window_ms(500);
-        // ABAB 四帧每帧间隔 10 秒（走一步停一会儿）：窗口内只有末帧，
-        // 补帧后仍能识别来回重试。
-        for (i, action) in ["left", "right", "left", "right"].into_iter().enumerate() {
-            h.observe("frame", action, 1_000 + i as i64 * 10_000);
+        h.set_window_ms(30_000);
+        h.set_frame_interval_ms(Some(100)); // 容量 300
+        // 卡顿：只来了 4 帧，远低于容量 → 一帧不丢，ABAB 仍能识别。
+        for action in ["left", "right", "left", "right"] {
+            h.observe("frame", action);
         }
-        assert_eq!(h.snapshot("frame", 31_000).oscillating, 1);
+        let facts = h.snapshot("frame");
+        assert_eq!(facts.revisit_n, 4);
+        assert_eq!(facts.oscillating, 1);
     }
 
     #[test]
@@ -324,41 +327,12 @@ mod tests {
     }
 
     #[test]
-    fn high_frequency_keeps_all_frames_in_window() {
-        let h = ReflexDecisionHistory::new();
-        // 10ms 一帧、窗口 1s → 100 帧全留，不被任何魔法数字截断。
-        h.set_window_ms(1_000);
-        for i in 0..100 {
-            h.observe("frame", "left", 1_000 + i as i64 * 10);
-        }
-        let facts = h.snapshot("frame", 1_990);
-        assert_eq!(facts.revisit_n, 100);
-        assert_eq!(facts.repeat_n, 100);
-    }
-
-    #[test]
-    fn time_eviction_keeps_minimum_frames_as_backfill_source() {
-        let h = ReflexDecisionHistory::new();
-        h.set_window_ms(1_000);
-        // 每帧间隔 10s，远超窗口；但保底帧数不被删，作为补帧来源。
-        for i in 0..MIN_HISTORY_FRAMES + 8 {
-            h.observe("frame", "left", 1_000 + i as i64 * 10_000);
-        }
-        let now = 1_000 + (MIN_HISTORY_FRAMES + 7) as i64 * 10_000;
-        // 存储层保底留 MIN_HISTORY_FRAMES 帧，snapshot 全部取用。
-        assert_eq!(
-            h.snapshot("frame", now).revisit_n,
-            MIN_HISTORY_FRAMES as i64
-        );
-    }
-
-    #[test]
     fn cloned_handles_share_state() {
         let h = ReflexDecisionHistory::new();
         let clone = h.clone();
-        h.observe("frame", "left", 1000);
+        h.observe("frame", "left");
         assert_eq!(h, clone);
-        assert_eq!(clone.snapshot("frame", 1000).repeat_n, 1);
+        assert_eq!(clone.snapshot("frame").repeat_n, 1);
         clone.set_window_ms(2_000);
         assert_eq!(h.window_ms(), 2_000);
     }

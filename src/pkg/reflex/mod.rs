@@ -53,7 +53,7 @@ pub use decision::{
     ReflexTraceContext, classify_frame,
 };
 pub use decision_history::{
-    DEFAULT_HISTORY_WINDOW_MS, HistoryFacts, MAX_HISTORY_WINDOW_MS, MIN_HISTORY_FRAMES,
+    DEFAULT_FRAME_INTERVAL_MS, DEFAULT_HISTORY_WINDOW_MS, HistoryFacts, MAX_HISTORY_WINDOW_MS,
     MIN_HISTORY_WINDOW_MS, ReflexDecisionHistory,
 };
 pub use frame_buffer::{

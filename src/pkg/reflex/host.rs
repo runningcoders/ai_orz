@@ -204,14 +204,20 @@ impl ReflexHost {
         }
 
         let mut session = ReflexSession::new(agent_id);
-        // 历史窗口时长与 pull 间隔同在产物里：冷启动取初值，缺省 30 秒。
-        let initial_history_window_ms = self
+        // 历史容量 = 时间窗口 ÷ 帧率，两者同在产物里：冷启动取初值，缺省 30 秒。
+        let initial_artifact = self
             .artifacts
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(agent_id)
-            .and_then(|artifact| artifact.history_window_ms);
-        session.apply_history_window(initial_history_window_ms);
+            .cloned();
+        session.apply_history_window(
+            initial_artifact.as_ref().and_then(|a| a.history_window_ms),
+            initial_artifact
+                .as_ref()
+                .and_then(|a| a.poll.as_ref())
+                .map(|p| p.effective_interval_ms() as i64),
+        );
         // 拉取 hook 与初始配置在 start 前注入；产物尚未加载时为空，等刷新事件补上。
         if let Some(hook) = self
             .poll_hook
@@ -671,7 +677,13 @@ impl ReflexHost {
             let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(session) = sessions.get_mut(agent_id) {
                 session.update_poll_spec(artifact.poll.clone());
-                session.apply_history_window(artifact.history_window_ms);
+                session.apply_history_window(
+                    artifact.history_window_ms,
+                    artifact
+                        .poll
+                        .as_ref()
+                        .map(|p| p.effective_interval_ms() as i64),
+                );
             }
         }
 
