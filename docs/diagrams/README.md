@@ -1325,3 +1325,53 @@ frontend 几何：`properCrossings=0 / resolvedCrossovers=1 / maxBends=3 / route
 **存活体检（不可省）**：19 张图 evidence 路径 **299 条**全部命中，`MISSING_TOTAL = 0`。
 
 **未做人眼视觉复核**：只跑自动化四道门禁 + 回读 composition 信号。几何与上一轮已人眼确认过的基线逐项相同，但本轮未在浏览器目视确认新增 4 张卡片的排版观感。
+
+### 2026-12-07 增量同步（3 张重渲染，revision → `4e0313eb`）
+
+判图基数取 **PR 全量路径**（`git diff --no-renames --name-status origin/main...HEAD` = **278 条**），不是本批 77 条。求交用各图内嵌 `archify-source-evidence-data` 的 `nodes{}`（`{node_id: [{path}]}` 形态，**不是** `sources[]`）展开后与全量集合做交集。全部 19 张每轮重判，不继承上一轮结论。
+
+全部 19 张逐图判定（`PR touched` / `本批命中` / 档位 / 理由）：
+
+| 图 | PR touched | 本批命中 | 档位 | 理由 |
+|---|---|---|---|---|
+| **reflex** | 20 | **11** | **真需刷** | 命中 `host` / `session` / `bridge` / `ruleset` / `decision` / `lifecycle` / `brain` / `mode` / `artifact` / `protocol` / `toolexec` 共 11 个**主语组件本体**；本批在这些组件里新增了会话内历史聚合、动作组与元动作、帧记忆容量算法化三条机制，不是调用签名变化 |
+| **messaging** | 4 | **1** | **真需刷** | 命中 `route`（`message_route_policy.rs`）——该组件正是「回复仲裁 / 路由策略」的主语；本批把「无需回复」哨兵词表与判定**整体下沉** `common::constants::reply` 并与 Reflex 旁路共用，属口径变更（协议单一事实源），非机械搬运；另 `send_message_to_agent.rs` 新增正文 `@` 绑定会话上下文 |
+| **frontend** | 5 | **2** | **真需刷** | 命中 `workbench`（`pages/workspace/mod.rs`）与 `boot`（`frontend/src/main.rs`）——本批把进入反射的入口从「各点各自调 `enter_reflex`」改为**统一投递全局弹窗**，并新增 450 行 `reflex_launch_modal.rs`；这是能力入口变更，不是页面注册级路径 |
+| architecture | 11 | 1 | 不刷（机械适配） | 唯一本批命中 `spa`（`frontend/src/main.rs`）：只在 App 根多挂一个 `ReflexLaunchModal` 兄弟节点，分层与路由骨架零变更 |
+| infra | 4 | 1 | 不刷（机械适配） | 唯一本批命中 `paths`（`src/pkg/paths.rs`）：拆出 `user_agent_data_dir` 供产物锚点相对根解析，路径层级与 JSONL 拓扑未变 |
+| memory | 4 | 2 | 不刷（机械适配） | 命中 `prompt`（`prompt_builder.rs` 只改注释）与 `jsonl`（同 paths）——四层记忆与 JSONL 双流结构零变更 |
+| schedule | 2 | 1 | 不刷（机械适配） | 命中 `scheduler`（`src/consumer/scheduler.rs` +14/−1）：反射项目豁免定时催办巡检，属巡检过滤条件，调度四组参数与展开计算未变 |
+| task-project | 5 | 2 | 不刷（抽象层不符） | 命中 `board`（`pages/workspace/mod.rs`）与 `cron`（`scheduler.rs`）：项目/任务域自身的六态状态机与 DAG 唤醒零变更，命中项属前端壳与巡检域 |
+| testing | 2 | 1 | 不刷（机械适配） | 命中 `fe`（`frontend/src/components/mod.rs`）仅模块注册行 +1 |
+| think-path | 18 | 2 | 不刷（抽象层不符） | 命中 `awakening`（`builder/default.rs` 旁路提示词补口径）与 `jsonl`（paths 拆分）：思考轮次与轨迹结构未变 |
+| aop | 3 | 0 | 不刷 | 本批零命中 AOP 文件；reflex 新队列都在会话内，不进 AOP |
+| ontology / org-federation / search / stats / tool-context / tools / a2a / data-model | 0~5 | **0** | 不刷 | 本批无一命中其 evidence 路径；图谱、检索、统计、工具三层调用、协议入口与表形均未触碰 |
+
+**三张图各改了什么（只加语义，不动画布）**：
+
+- **reflex**：卡片 12 → **14**。① 改 `会话内帧记忆` 卡的口径（容量改「窗口 ÷ 帧率」算出、淘汰只按数量不按时间）；② 新增 `会话内历史聚合：规则集终于能「读历史」`（`repeat_n` / `oscillating` / `revisit_n` / `scene_cerebellum_n` 四个顶层标量 facts、容量算法、淘汰口径、计数清零时机）；③ 新增 `动作组与元动作`（`Acts(Vec<A>)` 批量下发、`RankedHit` 双口径、`reflex.ask_cerebellum` / `reflex.ask_brain` 元动作由决策层拦截）；④ `meta.subtitle` 补三项新机制；⑤ 视图 ⑤ note 跟上。`components` / `connections` **零变更**（16 / 15）。
+- **messaging**：卡片 10 → **11**。① `回复仲裁与协作压力` 卡补「哨兵词表与判定已下沉 `common::constants::reply`，常规路由与 Reflex 旁路共用同一份协议，禁止任何一侧私扩词表」；② 新增 `正文 @ 即指定会话上下文` 卡（仅两端皆空生效 / 已有上下文绝不覆盖 / 空串折叠 None / 按正文顺序取第一个 Task/Project / 任务查不到静默降级）。`components` / `connections` **零变更**（19 / 18）。
+- **frontend**：卡片 8 → **9**。新增 `反射入口收敛为全局单弹窗`（各入口只投递 `ReflexLaunchRequest`、App 根唯一 `ReflexLaunchModal`、已在反射的状态说明、`preset` 成对契约、切换只有「退出 → 重进」绝不静默重绑、根节点无法 `use_navigator()` 故用 `pushState` + `popstate`）。`meta.subtitle` 补一句。`components` / `connections` **零变更**（17 / 18）。
+
+**为什么都不往画布上加组件**：三张图的语义增量全部落在既有组件的**行为与协议**上（历史聚合是会话内载体、元动作是既有决策层的拦截分支、@ 绑定是既有路由 handler 的入参归一化、入口弹窗是既有 workbench 的入口收敛），没有任何新增跨层依赖或新增组件边界。按 SOP「组件也是粒度、门禁表达画布容不下这个粒度就降粒度」，语义由卡片承接 —— 结果是几何零代价（下表逐项等于基线）。
+
+**几何（与各图上一轮基线逐项完全相同）**：
+| 图 | properCrossings | maxBends | routesOverSuggestedBends | maxStretch | minSegmentPx | ambiguousCorridors | desktopReadabilityIssues |
+|---|---|---|---|---|---|---|---|
+| reflex | 0 | 3 | 1 | 1.164 | 24 | 0 | 0 |
+| messaging | 0 | 2 | 0 | 1.0 | 55 | 0 | 0 |
+| frontend | 0 | 3 | 1 | 1.128 | 16 | 0 | 0 |
+
+**门禁（`finalize` 四道）**：三张 `validate` / `deliver` / `check` / `browser-check` **全 pass，`diagnostics=0`**；各自独立 `--out-dir`（`finalize-run1` / `finalize-msg` / `finalize-fe`），未复用已绑定 browser 证据的旧目录。
+
+**产物**：`reflex` 870,733 B / sha256 `90e84866ee6d3009…`；`messaging` 875,800 B / sha256 `3546c48be1bb3923…`；`frontend` 869,892 B / sha256 `28317e069e367a82…`。
+
+**母本对齐前置（本轮做过，不可省）**：三张图的母本（`diagrams-sync-r46/reflex`、`r44/messaging`、`r46/frontend`）与仓内已交付产物逐节点比对 SVG `rect` —— **GEOM MISMATCH = 0**，母本未落后于产物，可直接改字段。
+
+**语义变更自证**：三张图的 `components[].sources`、`connections`（id/from/to/label）、`pos` / `size` **逐条全同**；差异只在 `meta.repository.revision`（→ `4e0313eb`）、`meta.subtitle`（三张均有补）、`cards`（12→14 / 10→11 / 8→9）、`views[].note`（仅 reflex 视图 ⑤）。
+
+**入口三处已同步**：`docs/index.html` 三张卡 desc、`docs/ARCHITECTURE.md` 导航行 3 条 + 图清单表 2 行、本节。
+
+**存活体检（不可省）**：19 张图 evidence 路径 **333 条**全部命中，`MISSING_TOTAL = 0`。
+
+**未做人眼视觉复核**：只跑自动化四道门禁 + 回读 composition 信号。几何与各图已人眼确认过的基线逐项相同，但本轮未在浏览器目视确认新增/改写共 4 张卡片的排版观感。

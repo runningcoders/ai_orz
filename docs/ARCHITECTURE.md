@@ -21,15 +21,15 @@
 > - [docs/diagrams/ai-orz-tools.html](docs/diagrams/ai-orz-tools.html) — 工具与技能专题图（三层调用 / 授权 / 技能装配）
 > - [docs/diagrams/ai-orz-tool-context.html](docs/diagrams/ai-orz-tool-context.html) — 工具调用上下文（身份）数据流转专题图（声明 / 解析 / 注入 / 使用四层）
 > - [docs/diagrams/ai-orz-aop.html](docs/diagrams/ai-orz-aop.html) — 异步基建专题图（AOP 生产消费事件中心 · 20 处消费者注册）
-> - [docs/diagrams/ai-orz-reflex.html](docs/diagrams/ai-orz-reflex.html) — 反射模式专题图（五段主链路 / 快慢双环 / 三型关键帧 / 载体分工 / 主动拉取与帧记忆）
+> - [docs/diagrams/ai-orz-reflex.html](docs/diagrams/ai-orz-reflex.html) — 反射模式专题图（五段主链路 / 快慢双环 / 三型关键帧 / 载体分工 / 主动拉取与帧记忆 / 会话内历史聚合 / 动作组与元动作）
 > - [docs/diagrams/ai-orz-org-federation.html](docs/diagrams/ai-orz-org-federation.html) — 组织与权限专题图（含联邦组网）
 > - [docs/diagrams/ai-orz-task-project.html](docs/diagrams/ai-orz-task-project.html) — 任务与项目专题图（六态状态机 / 验收闭环 / DAG 依赖就绪判定 / 制品）
-> - [docs/diagrams/ai-orz-messaging.html](docs/diagrams/ai-orz-messaging.html) — 对话与消息专题图（渠道入站 / 入站过滤 / 消息编排 / SSE）
+> - [docs/diagrams/ai-orz-messaging.html](docs/diagrams/ai-orz-messaging.html) — 对话与消息专题图（渠道入站 / 入站过滤 / 消息编排 / SSE / @ 绑定上下文 / 哨兵单点判定）
 > - [docs/diagrams/ai-orz-a2a.html](docs/diagrams/ai-orz-a2a.html) — 外部 Agent 接入专题图（A2A JSON-RPC / 轮询兜底 / 联邦签名）
 > - [docs/diagrams/ai-orz-search.html](docs/diagrams/ai-orz-search.html) — 搜索专题图（三路召回 / 属性过滤 / 存储面）
 > - [docs/diagrams/ai-orz-stats.html](docs/diagrams/ai-orz-stats.html) — 统计与监控专题图（事件采集 / 聚合 / 看板）
 > - [docs/diagrams/ai-orz-schedule.html](docs/diagrams/ai-orz-schedule.html) — 日程与定时调度专题图（四组参数 / occurrence 展开 / 事件驱动派发 / 执行留痕）
-> - [docs/diagrams/ai-orz-frontend.html](docs/diagrams/ai-orz-frontend.html) — 前端应用专题图（Dioxus WASM / 页面 / API 客户端）
+> - [docs/diagrams/ai-orz-frontend.html](docs/diagrams/ai-orz-frontend.html) — 前端应用专题图（Dioxus WASM / 页面 / API 客户端 / 反射统一入口弹窗）
 > - [docs/diagrams/ai-orz-infra.html](docs/diagrams/ai-orz-infra.html) — 基础设施与部署专题图（启动装配 / 存储 / 发布）
 > - [docs/diagrams/ai-orz-data-model.html](docs/diagrams/ai-orz-data-model.html) — 数据模型 ER 图（三族九表 / 字段来自现网 schema）
 > - [docs/diagrams/ai-orz-testing.html](docs/diagrams/ai-orz-testing.html) — 测试与门禁专题图（五道关 / 测试分层 / 文档机检）
@@ -348,12 +348,12 @@ data/
 | [docs/diagrams/ai-orz-aop.html](docs/diagrams/ai-orz-aop.html) | 异步基建：pkg/aop 六 Trait + Registry + 14 类消费者（20 处注册 / 10 Sync + 10 Async）+ 3 生产者 | 一次事件流转 / 启动顺序 / 生产者与兜底 |
 | [docs/diagrams/ai-orz-org-federation.html](docs/diagrams/ai-orz-org-federation.html) | 组织与权限：多级组织 + 角色继承 + 双模式认证 + 联邦组网 | 组织与角色 / 认证与凭证 / 联邦组网 |
 | [docs/diagrams/ai-orz-task-project.html](docs/diagrams/ai-orz-task-project.html) | 任务与项目：六态状态机（含 PendingReview）+ 验收闭环 + DAG 唤醒（依赖就绪判定下沉 project domain，创建/门闩/补发共用同一口径）+ 制品聚合；看板/工作台落 `pages/workspace/`（三栏 + 固定席位场） | 任务状态机 / DAG 与唤醒 / 项目聚合 |
-| [docs/diagrams/ai-orz-messaging.html](docs/diagrams/ai-orz-messaging.html) | 对话与消息：渠道入站归一化 + 路由策略 + 入站过滤（规则门 + 小脑相关性门）+ MessageDomain（builder / 出站媒体分类 + delivery）+ 附件字节流与正文引用 + SSE；读侧两条收窄下推 SQL——默认会话按归属用户（同组织他人的无项目消息不再混入）、1v1 私聊按「收发双方都在参与者集合内」 | 入站与路由 / 编排与投递 / 存储与唤醒 |
+| [docs/diagrams/ai-orz-messaging.html](docs/diagrams/ai-orz-messaging.html) | 对话与消息：渠道入站归一化 + 路由策略 + 入站过滤（规则门 + 小脑相关性门）+ MessageDomain（builder / 出站媒体分类 + delivery）+ 附件字节流与正文引用 + SSE；读侧两条收窄下推 SQL——默认会话按归属用户（同组织他人的无项目消息不再混入）、1v1 私聊按「收发双方都在参与者集合内」；正文 `@任务`/`@项目` 仅在 project/task 皆空时绑定会话上下文（已有上下文绝不覆盖、空串折叠 None、查不到静默降级）；「无需回复」哨兵词表与判定下沉 `common::constants::reply`，常规路由与 Reflex 旁路共用同一份协议 | 入站与路由 / 编排与投递 / 存储与唤醒 |
 | [docs/diagrams/ai-orz-a2a.html](docs/diagrams/ai-orz-a2a.html) | 外部 Agent：Agent Card + JSON-RPC 四方法 + 协议映射与回调 + 30s 轮询兜底 | 协议入口 / 结果与兜底 / 联邦与长连接 |
 | [docs/diagrams/ai-orz-search.html](docs/diagrams/ai-orz-search.html) | 搜索：FTS5 + 向量 + 图谱三路召回 + 属性精确过滤 + 融合排序（fused_score 唯一入口）与种子推荐 | 工具入口 / 三路召回 / 存储面 |
 | [docs/diagrams/ai-orz-stats.html](docs/diagrams/ai-orz-stats.html) | 统计与监控：事件采集（采集器落 pkg/stats/runtime，全局单例）→ AOP 消费 → 四类指标落库 → 监控 API | 采集 / 聚合 / 读取与看板 |
 | [docs/diagrams/ai-orz-schedule.html](docs/diagrams/ai-orz-schedule.html) | 日程与定时调度：`cron_triggers` 四组顶层参数（When / Who / What / How）+ `common/schedule/` 纯计算展开（cron > interval > run_at）→ `CronDispatchQueue` 事件驱动派发（`schedule.changed` 即时入队 + 1s tick + 60s 兜底）→ Scheduler Consumer 租约领取后三分派（SyncMaintenance / AsyncNotify / AsyncAgentWakeup）→ `TriggerExecEvent` 落 DuckDB 执行留痕 → 管理端列表（筛选与分页下沉数据端）与详情页（按需展开编辑） | 配置写入 / 触发与留痕 / 管理端回读 |
-| [docs/diagrams/ai-orz-frontend.html](docs/diagrams/ai-orz-frontend.html) | 前端应用：Dioxus WASM 入口 / 路由（46 条）/ 页面模块（75 个 .rs）/ HUD / API 客户端 + 聊天输入区单一实现（ChatInputArea，页面壳只建信号不读，订阅边界下沉）+ 气泡身份视角四档（视角恒为当前用户：左右只看是否我发的；我=彩色、目标 Agent=暗色、系统=蓝、其余=弱化，1v1 首屏/上拉/轮询三条取数链路同口径按「我↔目标 Agent」双向收窄）+ 工作台现场化（workspace/ 十一模块）+ 缓存管理页 + 专注浮层（一轮思考跟真实轮次走、结果不被过程覆盖、标题行带思考强度、上下文水位改事件驱动（agent.think.round 带出压缩阈值，事件 15s 内有效、过期回落轮询）；专注浮层累计用量改事件账本（四项 usage 逐轮相加、无 TTL，只有从未收到事件才回落 60min 窗口；换 Agent 清账并丢弃错代事件）；文本渲染边界：思考正文/意图走 Markdown，工具详情保原文）+ build.rs | 应用骨架 / 页面与组件 / 数据与产物 |
+| [docs/diagrams/ai-orz-frontend.html](docs/diagrams/ai-orz-frontend.html) | 前端应用：Dioxus WASM 入口 / 路由（46 条）/ 页面模块（75 个 .rs）/ HUD / API 客户端 + 聊天输入区单一实现（ChatInputArea，页面壳只建信号不读，订阅边界下沉）+ 气泡身份视角四档（视角恒为当前用户：左右只看是否我发的；我=彩色、目标 Agent=暗色、系统=蓝、其余=弱化，1v1 首屏/上拉/轮询三条取数链路同口径按「我↔目标 Agent」双向收窄）+ 工作台现场化（workspace/ 十一模块）+ 缓存管理页 + 专注浮层（一轮思考跟真实轮次走、结果不被过程覆盖、标题行带思考强度、上下文水位改事件驱动（agent.think.round 带出压缩阈值，事件 15s 内有效、过期回落轮询）；专注浮层累计用量改事件账本（四项 usage 逐轮相加、无 TTL，只有从未收到事件才回落 60min 窗口；换 Agent 清账并丢弃错代事件）；文本渲染边界：思考正文/意图走 Markdown，工具详情保原文）+ 反射入口收敛为全局单弹窗（各入口只投递 ReflexLaunchRequest，App 根统一处理：状态说明 / 任务预选 / 「退出→重进」唯一切换路径，绝不静默重绑）+ build.rs | 应用骨架 / 页面与组件 / 数据与产物 |
 | [docs/diagrams/ai-orz-infra.html](docs/diagrams/ai-orz-infra.html) | 基础设施：配置 → 连接池与迁移 → 路径与 JSONL → 后台任务 → 发布；Cron 纯计算住在 common/schedule（前后端共用，含失控扫描护栏） | 启动与配置 / 运行期资源 / 构建与发布 |
 | [docs/diagrams/ai-orz-data-model.html](docs/diagrams/ai-orz-data-model.html) | 数据模型（ER 图）：三族九表，字段取自现网 SQLite schema | 身份与组织 / 任务与消息 / 知识图谱三件套 |
 | [docs/diagrams/ai-orz-testing.html](docs/diagrams/ai-orz-testing.html) | 测试与门禁：fmt / clippy / test / docs_lint / inline-lint 五道关 | 门禁组合 / 测试分层 / 文档与索引 |
