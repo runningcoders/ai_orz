@@ -344,6 +344,7 @@ mod tests {
             game_id: game_id.to_string(),
             version: 1,
             bindings: HashMap::new(),
+            batch: None,
         }
     }
 

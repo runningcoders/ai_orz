@@ -124,7 +124,10 @@ fn rule_set_dal() -> &'static RuleSetDal<GameAction> {
 /// 一条规则集命中：技能声明序 + 规则内分支声明序，共同决定优先级。
 #[derive(Clone, Debug, PartialEq)]
 struct Candidate {
+    /// 主动作（兼容既有排序/去重口径）
     action: GameAction,
+    /// 该分支的完整动作组；单动作节点也归一为 1 元素
+    actions: Vec<GameAction>,
     skill_rank: usize,
     branch_priority: usize,
 }
@@ -207,19 +210,19 @@ impl ReflexDecisionHook for ReflexDecisionImpl {
 }
 
 impl ReflexDecisionImpl {
-    /// 把一次决策的 `action_key` 按游戏协议翻译成工具调用并执行。
+    /// 把一次决策的动作组按游戏协议翻译成工具调用并执行。
     ///
     /// 协议注册表只放无状态编译产物（`pkg::adapter::game::registry`），加载侧在
-    /// 产物就绪时已 upsert；这里纯查表，零 I/O。非 `tool:` 前缀的步骤是按键/手柄
-    /// 等直连语义，普通游戏链路（HTTP/CLI 工具）暂不处理，留给后续流式后端。
+    /// 产物就绪时已 upsert；这里纯查表，零 I/O。动作组优先走协议 `batch` 声明的
+    /// 工具一次提交；协议未声明批量（或动作无法展开）时按 bindings 逐条单发。
+    /// 非 `tool:` 前缀的步骤是按键/手柄等直连语义，普通游戏链路暂不处理。
     async fn execute_action(
         &self,
         ctx: &RequestContext,
         artifact: &ReflexArtifact,
         decision: &ReflexDecision,
     ) {
-        for (tool_name, args) in resolve_action_tool_calls(&artifact.game_id, &decision.action_key)
-        {
+        for (tool_name, args) in resolve_group_tool_calls(&artifact.game_id, decision) {
             let tool_ctx = ctx
                 .to_builder()
                 .call_profile(crate::pkg::request_context::CallProfile::Lightweight)
@@ -517,7 +520,8 @@ impl ReflexDecisionImpl {
             for hit in rule_set.decide_all(Facts::new(), facts.clone(), 0.0, Arc::clone(&judgement))
             {
                 hits.push(Candidate {
-                    action: hit.action,
+                    action: hit.action.clone(),
+                    actions: hit.actions,
                     skill_rank: 0,
                     branch_priority: hit.priority,
                 });
@@ -578,7 +582,8 @@ impl ReflexDecisionImpl {
                     rule_set.decide_all(Facts::new(), facts.clone(), 0.0, Arc::clone(&judgement))
                 {
                     hits.push(Candidate {
-                        action: hit.action,
+                        action: hit.action.clone(),
+                        actions: hit.actions,
                         skill_rank,
                         branch_priority: hit.priority,
                     });
@@ -608,8 +613,9 @@ impl ReflexDecisionImpl {
             .as_ref()
             .map(|set| {
                 hits.iter()
-                    .filter(|c| !set.contains(c.action.action_key()))
-                    .map(|c| c.action.action_key().to_string())
+                    .flat_map(|c| c.actions.iter())
+                    .filter(|action| !set.contains(action.action_key()))
+                    .map(|action| action.action_key().to_string())
                     .collect()
             })
             .unwrap_or_default();
@@ -617,13 +623,32 @@ impl ReflexDecisionImpl {
         let ranked: Vec<(String, usize)> = hits
             .iter()
             .filter(|c| {
-                supported
-                    .as_ref()
-                    .is_none_or(|set| set.contains(c.action.action_key()))
+                supported.as_ref().is_none_or(|set| {
+                    c.actions
+                        .iter()
+                        .all(|action| set.contains(action.action_key()))
+                })
             })
             .filter(|c| seen.insert(c.action.action_key().to_string(), ()).is_none())
             .map(|c| (c.action.action_key().to_string(), c.branch_priority))
             .collect();
+        // 主动作 key → 该分支完整动作组；同 key 只保留最高优先级那条，
+        // 与 ranked 的去重口径一致，避免低优先级分支覆盖动作组。
+        let mut action_groups: HashMap<String, Vec<String>> = HashMap::new();
+        for candidate in &hits {
+            let key = candidate.action.action_key().to_string();
+            if action_groups.contains_key(&key) {
+                continue;
+            }
+            action_groups.insert(
+                key,
+                candidate
+                    .actions
+                    .iter()
+                    .map(|action| action.action_key().to_string())
+                    .collect(),
+            );
+        }
 
         // 命中聚合：普通帧每 20 次才写一条 trace，但**每一帧**都在这里记命中，
         // 只在内存累加；收尾 fact 一次性落盘，所以「某规则命中几次」是精确值。
@@ -641,10 +666,13 @@ impl ReflexDecisionImpl {
                 .first()
                 .map(|(key, _)| key.clone())
                 .unwrap_or_else(|| GameAction::Wait.action_key().to_string());
+            let action_keys = action_groups
+                .remove(&action_key)
+                .unwrap_or_else(|| vec![action_key.clone()]);
             let decision = track_change(
                 trace,
                 signal,
-                ReflexDecision::from_ruleset(action_key, ranked),
+                ReflexDecision::from_action_group(action_key, action_keys, ranked),
             );
             // 抽样帧只留轻量证据；变化帧不受 3 秒窗口限制，额外带刺激原文供复盘。
             if trace.sample_due || decision.change.is_change() {
@@ -653,6 +681,7 @@ impl ReflexDecisionImpl {
                     "kind": if decision.change.is_change() { "change" } else { "sample" },
                     "change": decision.change.reason(),
                     "action": &decision.action_key,
+                    "action_keys": &decision.action_keys,
                     "signal": format!("{}/{}", signal.source, signal.kind),
                     "candidates": decision.candidates.len(),
                     "sample_interval_secs": REFLEX_SUMMARY_EVERY_SECS,
@@ -1280,6 +1309,23 @@ fn resolve_action_tool_calls(game_id: &str, action_key: &str) -> Vec<(String, se
         .collect()
 }
 
+/// 动作组 → 工具调用序列（纯查表，零 I/O）。
+///
+/// 优先按协议 `batch` 声明合成**一次**批量调用；未声明批量 / 动作无法展开时，
+/// 逐条按 bindings 翻译单发（调用方无需知道工具是否支持批量）。
+fn resolve_group_tool_calls(
+    game_id: &str,
+    decision: &ReflexDecision,
+) -> Vec<(String, serde_json::Value)> {
+    let keys = decision.execution_keys();
+    if let Some(call) = crate::pkg::adapter::game::batch_call(game_id, &keys) {
+        return vec![call];
+    }
+    keys.iter()
+        .flat_map(|key| resolve_action_tool_calls(game_id, key))
+        .collect()
+}
+
 /// 把开放结构的刺激摊平成规则集事实：`source` / `kind` 是两个固定键，
 /// payload 的字段平铺覆盖同名键（上层约定，pkg 不解释语义）。
 ///
@@ -1320,9 +1366,10 @@ fn track_change(
     signal: &SensorSignal,
     decision: ReflexDecision,
 ) -> ReflexDecision {
+    // 变化判定按完整动作组：单动作历史口径不变，动作组内容变化也能被识别。
     let change = trace
         .change_detector
-        .observe(&signal.kind, &decision.action_key);
+        .observe(&signal.kind, &decision.execution_keys().join(","));
     decision.with_change(change)
 }
 
@@ -1350,7 +1397,7 @@ fn poll_tune_options() -> BTreeMap<String, String> {
         ("normal".to_string(), "1500ms：常规对局节奏".to_string()),
         (
             "fast".to_string(),
-            "500ms：即时操作 / 明显变化后的短时加速".to_string(),
+            "150ms：实时帧游戏 / 明显变化后的短时加速".to_string(),
         ),
     ])
 }
@@ -1362,7 +1409,7 @@ fn parse_poll_tune_choice(chosen: &str) -> Option<Option<u64>> {
         "pause" => Some(Some(0)),
         "slow" => Some(Some(5_000)),
         "normal" => Some(Some(1_500)),
-        "fast" => Some(Some(500)),
+        "fast" => Some(Some(150)),
         _ => None,
     }
 }

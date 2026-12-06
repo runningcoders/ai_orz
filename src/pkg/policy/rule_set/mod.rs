@@ -88,12 +88,14 @@ pub enum CheckSpec {
 ///
 /// - `Check(spec)`：读黑板事实并比较（轻量条件）
 /// - `Policy(id)`：交给 [`Judgement`] 查现有策略集（复杂条件复用）
-/// - `Act(a)`：只产出决策，不执行动作
+/// - `Act(a)`：只产出单个决策，不执行动作
+/// - `Acts(Vec<A>)`：一次命中产出**一组动作**，按声明顺序整体下发
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum RuleNode<A> {
     Check(CheckSpec),
     Policy(String),
     Act(A),
+    Acts(Vec<A>),
 }
 
 /// 条件判定器：让规则集的 `Policy(id)` 节点复用现有策略集
@@ -142,8 +144,10 @@ impl Judgement for PolicyJudgement {
 pub struct RankedHit<A> {
     /// 顶层 `Select` 中的声明位置（0 = 最高优先级）
     pub priority: usize,
-    /// 该分支产出的动作
+    /// 该分支的主动作（兼容单动作口径，等于 `actions.first()`）
     pub action: A,
+    /// 该分支产出的完整动作组（单动作节点也归一为 1 元素）
+    pub actions: Vec<A>,
 }
 
 /// 静态规则集蓝图（一份手册，跨多次 run 共享）
@@ -193,6 +197,12 @@ impl<A: RuleOutput> RuleSet<A> {
     /// 一次性判断层入口（无初始事实）：只输出结构化决策 `A`，动作层自行派发。
     pub fn decide(&self, facts: Facts, dt: f64, judgement: Arc<dyn Judgement>) -> Option<A> {
         self.new_execution(Facts::new(), judgement).tick(facts, dt)
+    }
+
+    /// 动作组入口：返回本帧命中产出的**全部**动作（按声明顺序），兼容单动作节点。
+    pub fn decide_group(&self, facts: Facts, dt: f64, judgement: Arc<dyn Judgement>) -> Vec<A> {
+        self.new_execution(Facts::new(), judgement)
+            .tick_group(facts, dt)
     }
 
     /// 一次性判断层入口（带初始事实）。
@@ -247,8 +257,13 @@ impl<A: RuleOutput> RuleSet<A> {
         for (priority, branch) in branches.into_iter().enumerate() {
             let mut execution =
                 RuleExecution::new(Arc::new(branch), init.clone(), Arc::clone(&judgement));
-            if let Some(action) = execution.tick(facts.clone(), dt) {
-                hits.push(RankedHit { priority, action });
+            let actions = execution.tick_group(facts.clone(), dt);
+            if let Some(action) = actions.first().cloned() {
+                hits.push(RankedHit {
+                    priority,
+                    action,
+                    actions,
+                });
             }
         }
         hits
@@ -278,8 +293,13 @@ impl<A: RuleOutput> RuleExecution<A> {
         }
     }
 
-    /// 推进一帧：init 事实打底 + 运行时事实覆盖后 tick，返回本帧产出。
+    /// 推进一帧：只取本帧主动作（兼容旧调用方）。
     pub fn tick(&mut self, facts: Facts, dt: f64) -> Option<A> {
+        self.tick_group(facts, dt).into_iter().next()
+    }
+
+    /// 推进一帧并收集**全部**产出：`Act` 追加 1 个，`Acts` 按声明顺序追加一组。
+    pub fn tick_group(&mut self, facts: Facts, dt: f64) -> Vec<A> {
         let mut merged = self.init_facts.clone();
         merged.extend(facts);
         *self.bt.blackboard_mut() = merged;
@@ -298,7 +318,7 @@ impl<A: RuleOutput> RuleExecution<A> {
         } = self;
         let judgement = Arc::clone(judgement);
         reads.clear();
-        let mut emitted = None;
+        let mut emitted = Vec::new();
         let event: Event = UpdateArgs { dt }.into();
         let _ = bt.tick(&event, &mut |args: ActionArgs<'_, Event, RuleNode<A>>,
                                       bb| {
@@ -309,7 +329,11 @@ impl<A: RuleOutput> RuleExecution<A> {
                     status_of(judgement.judge(id, bb))
                 }
                 RuleNode::Act(action) => {
-                    emitted = Some(action.clone());
+                    emitted.push(action.clone());
+                    (Status::Success, args.dt)
+                }
+                RuleNode::Acts(actions) => {
+                    emitted.extend(actions.iter().cloned());
                     (Status::Success, args.dt)
                 }
             }

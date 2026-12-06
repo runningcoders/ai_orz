@@ -290,3 +290,45 @@ fn decide_all_treats_non_select_root_as_single_branch() {
     assert_eq!(hits[0].priority, 0);
     assert_eq!(hits[0].action, GameAction::Wait);
 }
+
+#[test]
+fn action_group_emits_all_actions_in_order() {
+    let rule_set = RuleSet::<GameAction>::from_json(
+        r#"{"Action":{"Acts":[{"Move":"Right"},{"Move":"Right"},{"Move":"Up"}]}}"#,
+    )
+    .expect("动作组应能反序列化");
+    let expected = vec![
+        GameAction::Move(Direction::Right),
+        GameAction::Move(Direction::Right),
+        GameAction::Move(Direction::Up),
+    ];
+    assert_eq!(rule_set.decide_group(Facts::new(), 0.0, noop()), expected);
+    // 单动作 API 仍取主动作，旧调用方无需改。
+    assert_eq!(
+        rule_set.decide(Facts::new(), 0.0, noop()),
+        Some(GameAction::Move(Direction::Right))
+    );
+    let hits = rule_set.decide_all(Facts::new(), Facts::new(), 0.0, noop());
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].action, GameAction::Move(Direction::Right));
+    assert_eq!(hits[0].actions, expected);
+}
+
+#[test]
+fn loader_expands_acts_and_rejects_empty_group() {
+    let tree = serde_json::json!({
+        "Acts": [{"Move": "Left"}, {"Move": "Left"}]
+    });
+    let behavior = loader::expand_inline::<GameAction>("demo", &tree).unwrap();
+    let rule_set = RuleSet::new(behavior);
+    assert_eq!(
+        rule_set.decide_group(Facts::new(), 0.0, noop()),
+        vec![
+            GameAction::Move(Direction::Left),
+            GameAction::Move(Direction::Left),
+        ]
+    );
+
+    let empty = serde_json::json!({"Acts": []});
+    assert!(loader::expand_inline::<GameAction>("demo", &empty).is_err());
+}

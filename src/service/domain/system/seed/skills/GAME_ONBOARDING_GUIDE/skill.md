@@ -66,6 +66,13 @@
     "game_action_move.up": [
       { "target": "tool:<工具全局名>", "hold_ms": 0, "args": { "<平台参数名>": "<平台定义的值>" } }
     ]
+  },
+  "batch": {
+    "tool": "<支持批量提交的工具全局名>",
+    "op_template": "<平台批量 op，如 act:batch:{actions}>",
+    "separator": ",",
+    "max_actions": 8,
+    "hint": "动作组优先一次提交；工具不支持批量则按 bindings 逐条单发。"
   }
 }
 ```
@@ -76,15 +83,16 @@
 - ⚠️ 内部动作是**封闭 IR**：绑定可以随外部游戏增删（`version` 递增），但 key 不能超出这 6 个；要新增内部动作必须先改代码（`GameAction` / `action_key` / serde），只改协议 JSON 不会让规则集产出它。
 - 值是一串 `GameInput`；**空数组 = 有意不输入**，与未声明不同。
 - `GameInput` 只有 `target` / `hold_ms` / `args`；只有 `target: "tool:<name>"` 才是工具调用，其余留给未来直连后端，本系统不解释。
+- **动作组怎么下发由协议 `batch` 决定**：声明了就走该工具一次提交（动作名从单动作 binding 的 `args.op` 推导，`{actions}` 用 `separator` 拼接）；没声明就按 bindings 逐条单发。协议必须写清楚用哪个工具批量提交，别让执行层猜。
 
 ### 3.2 规则集（源与运行时树同一格式）
 
 - 信封 `{"name":"<规则集名>","tree":<根树>}`；名字非空、不得以 `builtin.` 开头。
-- 叶子：`{"Check":...}` / `{"Act":...}`；`{"Policy":"<id>"}` 需要引擎注册 judgement——**产物树运行时是 NoopJudgement、恒 false，接入时不要用**。
+- 叶子：`{"Check":...}` / `{"Act":...}` / `{"Acts":[...]}`（动作组）；`{"Policy":"<id>"}` 需要引擎注册 judgement——**产物树运行时是 NoopJudgement、恒 false，接入时不要用**。
 - 组合：`Select`（声明顺序即优先级）/ `Sequence` / `While`（`[条件, 循环体]`）/ `Timeout`（`[秒数, 子树]`）。
 - 产物树**禁用 `Ref`**（运行时索引为空，直接报 MissingRef）、**禁用 `{"Action":...}`**（那是引擎 serde 格式）。
 - `Check`：字符串 `"dx"` 是 bool 事实简写；对象 `{"fact":"dx","op":{"Gte":1}}` 是完整比较。算子只有 `Bool / Eq / Gte / Lt / In / GteField / LtField`。
-- `Act` 取 `GameAction` serde 名：`"Wait"` / `"Interact"` / `{"Move":"Left"}`（方向 `Up/Down/Left/Right`），**不是** `game_action_*` 协议键。
+- `Act` 取 `GameAction` serde 名：`"Wait"` / `"Interact"` / `{"Move":"Left"}`（方向 `Up/Down/Left/Right`），**不是** `game_action_*` 协议键。`Acts` 是同形态数组，一轮命中产出多个动作，按声明顺序整体下发。
 - `*Field` 的阈值从 init facts 取；用它前先 `{"Check":{"fact":"cfg.x","op":{"Gte":1}}}` 守卫，否则阈值为 0 会恒命中。
 
 ### 3.3 `artifact.json`
@@ -115,13 +123,13 @@
 ### 3.4 poll 与 facts
 
 - `tool_name` 写工具**全局唯一 name**（不是运行时 id）；`args` 缺省 `{}`。
-- `interval_ms` 钳在 `[500, 60000]`；`enabled:false` 暂停。
+- `interval_ms` 钳在 `[100, 60000]`；`enabled:false` 暂停。实时帧游戏按游戏给出的 `recommended_poll_ms` 取（可低于 500ms），回合制 1000ms 足够。
 - `signal.source` / `signal.kind` 会成为规则集事实键；`payload_pointer` 是 **JSON Pointer**（如 `/body/state`），缺省取整个结果。
 - ⚠️ **Shell、MCP 这类返回 `{"stdout":"<JSON>"}` 的工具必须省略 pointer**，由 runtime 解析 `stdout` 后平铺。写 `/stdout` 抠出字符串，`Check` 只能读到 `source` / `kind`，等于整段状态被跳过——这是样例误导，不是「pointer 未命中」。
 - **pointer 未命中 → 跳过本拍、不产信号**；工具失败只告警、不产信号。外部信号入口仍可推状态，poll 不是唯一状态源。
 - facts = `source` / `kind` / `game_id` + payload **顶层标量**（整值拷贝、不递归）+ 若 `stdout` 是 JSON 对象再平铺一层（内层优先）。**只有顶层标量能进 `Check`；对象字段一律读不到**，需先在工具侧扁平化，或用 pointer 抠到标量。这条直接决定「能不能自动寻路」——对象里的位置 / 目标读不进规则集，就不要按可自动寻路设计。
 - **邻接 / 可达性也必须扁平成标量**：若策略要判断「当前位置上下左右能不能走」「前方是不是墙 / 边界 / 障碍」，必须在取数时确认这类信息已经是顶层标量（如四个方向各一个 0/1）。棋盘 / 地图数组、坐标对象、嵌套的可见格列表都进不了 `Check`；取数没给就要求工具侧或游戏侧派生，否则只能按「不能自动寻路 / 只能走固定路线」设计，别写依赖它的规则。
-- **先分清节拍：回合制 vs 实时帧驱动**。回合制游戏只有 `act:*` 推进，读状态是纯读；实时游戏按自己的时钟自动推进，读状态拿到的就是当前时刻，动作与推进解耦——不操作会落后甚至失败。接入前先确认是哪一类：实时游戏必须把**提前量**做成顶层标量（例如「目标会落到哪一列 / 还有几帧到达」「哪些方向当前可行 / 还有多紧迫」），只追当前坐标几乎必然反应不过来；棋盘数组依旧只给大脑看。不需要推流，用 poll 读状态即可，但 `interval_ms` 要明显快于游戏可容忍的反应窗口（下限 500ms）。
+- **先分清节拍：回合制 vs 实时帧驱动**。回合制游戏只有 `act:*` 推进，读状态是纯读；实时游戏按自己的时钟自动推进，读状态拿到的就是当前时刻，动作与推进解耦——不操作会落后甚至失败。接入前先确认是哪一类：实时游戏必须把**提前量**做成顶层标量（例如「目标会落到哪一列 / 还有几帧到达」「哪些方向当前可行 / 还有多紧迫」），只追当前坐标几乎必然反应不过来；棋盘数组依旧只给大脑看。不需要推流，用 poll 读状态即可。让游戏在状态里给出**当前帧数 / 每帧时长 / 推荐 poll 间隔**（顶层标量，如 `frame` / `tick_ms` / `recommended_poll_ms`），Agent 依此定 `interval_ms`，并以相邻两拍的帧数增量自检跳帧；不要写死 500ms。
 
 ### 3.5 视觉输入
 
@@ -239,7 +247,7 @@ Reflex 场景不暴露 `tool_management`：**工具必须在进入 Reflex 前由
 - ❌ `*Field` 无前置守卫 → 阈值为 0 恒命中。
 - ❌ 工具缺失还继续写产物 / 用 `shell` 绕过 → 应立即停，按第 5 节一次性发清引导。
 - ❌ Shell / MCP 的 `stdout` 写 `payload_pointer` → 抠出字符串、facts 整段平铺被跳过；省略 pointer 让 runtime 自己解一层。
-- ❌ pointer 指向嵌套对象 / interval < 500ms → 读不到事实 / 被钳制。
+- ❌ pointer 指向嵌套对象 / interval < 100ms → 读不到事实 / 被钳制；实时游戏也别写死 500ms，按 `recommended_poll_ms` 来。
 - ❌ 把某平台的命令 / 环境变量 / 目录写进本指南或跨游戏产物 → 平台细节只进该平台自己的操作手册，由用户或平台文档提供；本指南只规定取数方式与内部格式。
 - ❌ 调研期用隔离 HOME 的 shell 执行就下结论 → 注册成标准 Shell 工具后 HOME 不再被覆盖，两边数据可能不同；调研时先对齐父进程真实 HOME（§4）。
 

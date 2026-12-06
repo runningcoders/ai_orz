@@ -240,9 +240,12 @@ pub struct ReflexPollSpec {
 }
 
 impl ReflexPollSpec {
-    /// 有效间隔：钳到 [500ms, 60s]。上限防止配置失误让会话静默假死。
+    /// 有效间隔：钳到 [100ms, 60s]。
+    ///
+    /// 下限从 500ms 放开是为了实时帧游戏：游戏给出 `recommended_poll_ms`
+    /// （如 150ms/帧）时必须能一帧一读；上限防止配置失误让会话静默假死。
     pub fn effective_interval_ms(&self) -> u64 {
-        self.interval_ms.clamp(500, 60_000)
+        self.interval_ms.clamp(100, 60_000)
     }
 
     /// 配置可用：启用 + 工具名非空 + 间隔 > 0。

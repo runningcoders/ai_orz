@@ -84,6 +84,32 @@ impl GameInput {
     }
 }
 
+/// 批量提交声明：动作组优先走这个工具，一次调用下发多个动作。
+///
+/// `{actions}` 占位符由 `separator` 连接的动作名替换（动作名取自单动作 binding
+/// 的 `args.op` 里 `act:` 后面的部分）。工具没有批量接口时**不声明本字段**，
+/// 调用方按 `bindings` 逐条单发——协议显式写清楚走哪条路，不靠猜。
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct GameBatchSpec {
+    /// 批量工具 name（与 `tool:` 前缀后的 id 同口径），必须非空
+    pub tool: String,
+    /// op 模板，必须含 `{actions}` 占位符，如 `act:batch:{actions}`
+    pub op_template: String,
+    /// 动作名连接符，默认逗号
+    #[serde(default = "default_separator")]
+    pub separator: String,
+    /// 单次动作数软上限；0 = 不限制
+    #[serde(default)]
+    pub max_actions: usize,
+    /// 给大脑/小脑的提示（批量优先、无批量则逐条单发）
+    #[serde(default)]
+    pub hint: String,
+}
+
+fn default_separator() -> String {
+    ",".to_string()
+}
+
 /// 声明式游戏输入协议（IDL 源数据，可直接落为 JSON 文件）。
 ///
 /// `bindings` 的 key 是 [`crate::pkg::policy::rule_set::game::GameAction::action_key`]
@@ -98,6 +124,9 @@ pub struct GameProtocol {
     /// 动作键 → 输入步骤序列（空序列表示「有意不输入」，与未声明不同）
     #[serde(default)]
     pub bindings: HashMap<String, Vec<GameInput>>,
+    /// 批量提交声明；缺省 = 工具不支持批量，走逐条单发回退
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch: Option<GameBatchSpec>,
 }
 
 impl GameProtocol {
@@ -116,6 +145,7 @@ pub struct CompiledGameProtocol {
     game_id: String,
     version: u32,
     bindings: HashMap<String, Arc<[GameInput]>>,
+    batch: Option<GameBatchSpec>,
 }
 
 impl CompiledGameProtocol {
@@ -153,10 +183,25 @@ impl CompiledGameProtocol {
             }
             bindings.insert(key, Arc::from(steps.into_boxed_slice()));
         }
+        if let Some(batch) = &protocol.batch {
+            if batch.tool.trim().is_empty() {
+                return Err(err!(InvalidRequest, "游戏协议批量工具 name 不能为空"));
+            }
+            if !batch.op_template.contains("{actions}") {
+                return Err(err!(
+                    InvalidRequest,
+                    "游戏协议批量 op_template 必须含 {{actions}} 占位符"
+                ));
+            }
+            if batch.separator.trim().is_empty() {
+                return Err(err!(InvalidRequest, "游戏协议批量 separator 不能为空"));
+            }
+        }
         Ok(Self {
             game_id: protocol.game_id,
             version: protocol.version,
             bindings,
+            batch: protocol.batch,
         })
     }
 
@@ -179,6 +224,45 @@ impl CompiledGameProtocol {
     /// 协议声明的动作键（用于校验规则集引用、看板展示）
     pub fn action_keys(&self) -> impl Iterator<Item = &str> {
         self.bindings.keys().map(String::as_str)
+    }
+
+    /// 是否声明了批量提交工具。
+    pub fn supports_batch(&self) -> bool {
+        self.batch.is_some()
+    }
+
+    /// 把一次动作组编译成**一次**批量工具调用；不支持批量 / 动作无法展开时返回 `None`，
+    /// 由调用方回退到逐条 `translate` 单发。
+    ///
+    /// 动作名取自单动作 binding 的 `args.op`（`act:left` → `left`），因此新增批量 op
+    /// 不需要另写一份动作映射；批量与单发共用同一份 bindings 白名单。
+    pub fn batch_tool_call(&self, action_keys: &[&str]) -> Option<(String, serde_json::Value)> {
+        let batch = self.batch.as_ref()?;
+        // 单个动作走原 binding，避免为了 1 个动作多绕一次批量 op。
+        if action_keys.len() < 2 || (batch.max_actions > 0 && action_keys.len() > batch.max_actions)
+        {
+            return None;
+        }
+        let mut names = Vec::with_capacity(action_keys.len());
+        for key in action_keys {
+            let steps = self.bindings.get(*key)?;
+            if steps.len() != 1 {
+                return None;
+            }
+            let step = &steps[0];
+            if step.tool_name() != Some(batch.tool.as_str()) {
+                return None;
+            }
+            let op = step.args.as_ref()?.get("op")?.as_str()?;
+            let name = op.strip_prefix("act:")?;
+            if name.is_empty() {
+                return None;
+            }
+            names.push(name);
+        }
+        let joined = names.join(&batch.separator);
+        let op = batch.op_template.replace("{actions}", &joined);
+        Some((batch.tool.clone(), serde_json::json!({"op": op})))
     }
 }
 
@@ -355,200 +439,14 @@ pub fn translate(game_id: &str, action_key: &str) -> Option<Vec<GameInput>> {
         .map(<[GameInput]>::to_vec)
 }
 
-// ==================== 测试 ====================
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn protocol() -> GameProtocol {
-        GameProtocol {
-            game_id: "bomberman".to_string(),
-            version: 1,
-            bindings: HashMap::from([
-                (
-                    "game_action_move.up".to_string(),
-                    vec![GameInput {
-                        target: "ArrowUp".to_string(),
-                        hold_ms: 80,
-                        args: None,
-                    }],
-                ),
-                (
-                    "game_action_interact".to_string(),
-                    vec![GameInput {
-                        target: "Space".to_string(),
-                        hold_ms: 0,
-                        args: None,
-                    }],
-                ),
-                (
-                    "game_action_wait".to_string(),
-                    vec![], // 有意不输入
-                ),
-            ]),
-        }
-    }
-
-    #[test]
-    fn compile_and_translate() {
-        let compiled = CompiledGameProtocol::compile(protocol()).unwrap();
-        assert_eq!(compiled.game_id(), "bomberman");
-        assert_eq!(compiled.version(), 1);
-        assert_eq!(
-            compiled.translate("game_action_move.up"),
-            Some(
-                &[GameInput {
-                    target: "ArrowUp".to_string(),
-                    hold_ms: 80,
-                    args: None,
-                }][..]
-            )
-        );
-        // 有意空序列与未声明必须可区分
-        assert_eq!(compiled.translate("game_action_wait"), Some(&[][..]));
-        assert_eq!(compiled.translate("game_action_move.down"), None);
-    }
-
-    /// 工具后端：target = tool:<id>，args 是工具入参（真实协议在工具层）。
-    #[test]
-    fn tool_call_step_parses_and_round_trips() {
-        let step = GameInput::tool("game_move", serde_json::json!({"direction": "up"}));
-        assert_eq!(step.target, "tool:game_move");
-        assert_eq!(step.tool_name(), Some("game_move"));
-        assert!(step.is_tool_call());
-        assert_eq!(step.args, Some(serde_json::json!({"direction": "up"})));
-
-        // 普通按键步骤不算工具调用
-        let key = GameInput {
-            target: "ArrowUp".to_string(),
-            hold_ms: 0,
-            args: None,
-        };
-        assert!(!key.is_tool_call());
-        assert_eq!(key.tool_name(), None);
-
-        // serde 往返：无 args 的旧 IDL 仍可反序列化
-        let legacy: GameInput = serde_json::from_str(r#"{"target":"Space","hold_ms":0}"#).unwrap();
-        assert_eq!(legacy.args, None);
-        let json = serde_json::to_string(&step).unwrap();
-        assert_eq!(serde_json::from_str::<GameInput>(&json).unwrap(), step);
-    }
-
-    /// 空工具 name 必须在编译期 fail fast，不让运行期静默找不到工具。
-    #[test]
-    fn rejects_empty_tool_name() {
-        let mut p = protocol();
-        p.bindings.insert(
-            "game_action_charge".to_string(),
-            vec![GameInput {
-                target: "tool:".to_string(),
-                hold_ms: 0,
-                args: None,
-            }],
-        );
-        assert!(CompiledGameProtocol::compile(p).is_err());
-    }
-
-    #[test]
-    fn rejects_malformed_action_key() {
-        let mut p = protocol();
-        p.bindings.insert(
-            "place_bomb".to_string(), // 缺 game_action_ 前缀
-            vec![GameInput {
-                target: "Space".to_string(),
-                hold_ms: 0,
-                args: None,
-            }],
-        );
-        assert!(CompiledGameProtocol::compile(p).is_err());
-    }
-
-    /// 本体尚未收录的新操作是「新认知输入」：编译期只校验形态，放行。
-    #[test]
-    fn new_term_compiles_without_ontology() {
-        let mut p = protocol();
-        p.bindings.insert(
-            "game_action_charge".to_string(),
-            vec![GameInput {
-                target: "KeyC".to_string(),
-                hold_ms: 300,
-                args: None,
-            }],
-        );
-        let compiled = CompiledGameProtocol::compile(p).unwrap();
-        assert!(compiled.translate("game_action_charge").is_some());
-    }
-
-    #[test]
-    fn rejects_empty_input_target() {
-        let mut p = protocol();
-        p.bindings.insert(
-            "game_action_move.down".to_string(),
-            vec![GameInput {
-                target: " ".to_string(),
-                hold_ms: 0,
-                args: None,
-            }],
-        );
-        assert!(CompiledGameProtocol::compile(p).is_err());
-    }
-
-    #[test]
-    fn registry_rejects_duplicate_game_id() {
-        let reg = GameProtocolRegistry::new();
-        reg.register(CompiledGameProtocol::compile(protocol()).unwrap())
-            .unwrap();
-        assert!(
-            reg.register(CompiledGameProtocol::compile(protocol()).unwrap())
-                .is_err()
-        );
-        assert!(
-            reg.replace(CompiledGameProtocol::compile(protocol()).unwrap())
-                .is_ok()
-        );
-        // upsert 是加载语义：已存在的 game_id 覆盖成功
-        assert!(
-            reg.upsert(CompiledGameProtocol::compile(protocol()).unwrap())
-                .is_ok()
-        );
-    }
-
-    #[test]
-    fn idl_json_round_trip() {
-        let json = serde_json::to_string(&protocol()).unwrap();
-        assert_eq!(GameProtocol::from_json(&json).unwrap(), protocol());
-    }
-
-    /// 本体覆盖比对：已收录的 term 归 covered，新 term 归 uncovered（新认知输入）。
-    #[test]
-    fn ontology_coverage_splits_new_cognition() {
-        use common::ontology::OntologyLexicon;
-
-        let lexicon = OntologyLexicon {
-            class_keys: [
-                "game_action_move",
-                "game_action_interact",
-                "game_action_wait",
-            ]
-            .into_iter()
-            .map(|s| s.to_string())
-            .collect(),
-            ..Default::default()
-        };
-        let mut p = protocol();
-        p.bindings.insert(
-            "game_action_charge".to_string(),
-            vec![GameInput {
-                target: "KeyC".to_string(),
-                hold_ms: 0,
-                args: None,
-            }],
-        );
-        let compiled = CompiledGameProtocol::compile(p).unwrap();
-        let report = check_ontology_coverage(&compiled, &lexicon);
-        assert_eq!(report.covered_terms.len(), 3);
-        assert_eq!(report.uncovered_terms, vec!["game_action_charge"]);
-        assert!(!report.is_fully_covered());
-    }
+/// 便捷入口：把一组动作键编译成一次批量工具调用。
+///
+/// 未注册游戏 / 未声明批量 / 动作无法展开都返回 `None`，调用方按 bindings 逐条单发。
+pub fn batch_call(game_id: &str, action_keys: &[&str]) -> Option<(String, serde_json::Value)> {
+    registry().get(game_id)?.batch_tool_call(action_keys)
 }
+
+// ==================== 测试 ====================
+#[cfg(test)]
+#[path = "game_tests.rs"]
+mod tests;

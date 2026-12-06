@@ -17,7 +17,7 @@ fn poll_spec_defaults_args_to_empty_object_and_clamps_interval() {
         serde_json::json!({}),
         "缺省入参应是空对象，不是 null"
     );
-    assert_eq!(spec.effective_interval_ms(), 500, "低于下限钳到 500ms");
+    assert_eq!(spec.effective_interval_ms(), 100, "低于下限钳到 100ms");
     assert!(spec.is_actionable());
 
     let disabled = ReflexPollSpec {

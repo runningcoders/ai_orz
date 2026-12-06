@@ -1941,9 +1941,9 @@ fn reflex_tail(
     out.push_str(
         "- 工具不存在 / 未绑定 / 未挂 `reflex` tag 时**立即停**：用 `send_message` 给发起用户发一条完整清单（工具名、协议、配置、参数 schema、tag `reflex`、绑定到本 Agent），等用户回复「已创建并绑定」后再继续；不要用 shell/browser 绕过，不要循环重试或伪造 binding。拿不到 user_id 就把同一段作为本轮最终答复。\n",
     );
-    out.push_str("- `interval_ms` 钳在 500~60000ms：开局前用慢间隔（如 3000ms）看界面找开局按钮；");
+    out.push_str("- `interval_ms` 钳在 100~60000ms：开局前用慢间隔（如 3000ms）看界面找开局按钮；");
     out.push_str(
-        "确认进入对局后按节奏调快——象棋这类慢节奏 3000~5000ms，炸弹人这类即时操作 500ms。\n",
+        "确认进入对局后按游戏给出的节奏调——象棋这类慢节奏 3000~5000ms，实时帧游戏读状态里的 `recommended_poll_ms`（如 150ms/帧）并按 `frame` 增量自检跳帧，别写死 500ms。\n",
     );
     out.push_str("- 改完 `poll`（间隔 / 工具 / 开关）随产物发布立即生效，不必重启会话；`enabled: false` 暂停拉取。");
     out.push_str("低频场景（私信 / 游戏内消息）不要开 poll，走消息路由让旁路思考主导即可。\n");

@@ -309,6 +309,7 @@ fn resolve_action_tool_calls_reads_idl_bindings() {
     let protocol = GameProtocol {
         game_id: game_id.to_string(),
         version: 1,
+        batch: None,
         bindings: [(
             "game_action_move.up".to_string(),
             vec![
@@ -342,6 +343,94 @@ fn resolve_action_tool_calls_reads_idl_bindings() {
     );
 }
 
+/// 动作组：协议声明 batch 时一次提交；未声明则逐条单发。
+#[test]
+fn resolve_group_tool_calls_prefers_batch_then_falls_back() {
+    use crate::pkg::adapter::game::{GameBatchSpec, GameInput, GameProtocol, registry};
+
+    let game_id = "batch-backend-test";
+    let protocol = GameProtocol {
+        game_id: game_id.to_string(),
+        version: 1,
+        batch: Some(GameBatchSpec {
+            tool: "game_batch".to_string(),
+            op_template: "act:batch:{actions}".to_string(),
+            separator: ",".to_string(),
+            max_actions: 8,
+            hint: String::new(),
+        }),
+        bindings: [
+            (
+                "game_action_move.up".to_string(),
+                vec![GameInput::tool("game_batch", json!({"op": "act:up"}))],
+            ),
+            (
+                "game_action_move.right".to_string(),
+                vec![GameInput::tool("game_batch", json!({"op": "act:right"}))],
+            ),
+        ]
+        .into_iter()
+        .collect(),
+    };
+    registry()
+        .upsert(crate::pkg::adapter::game::CompiledGameProtocol::compile(protocol).unwrap())
+        .unwrap();
+
+    let decision = ReflexDecision::from_action_group(
+        "game_action_move.up",
+        vec![
+            "game_action_move.up".to_string(),
+            "game_action_move.right".to_string(),
+        ],
+        vec![],
+    );
+    assert_eq!(
+        resolve_group_tool_calls(game_id, &decision),
+        vec![(
+            "game_batch".to_string(),
+            json!({"op": "act:batch:up,right"})
+        )],
+        "支持批量的协议只发一次工具调用"
+    );
+
+    let single = ReflexDecision::from_ruleset("game_action_move.up", vec![]);
+    assert_eq!(
+        resolve_group_tool_calls(game_id, &single),
+        vec![("game_batch".to_string(), json!({"op": "act:up"}))],
+        "单动作仍走原 binding，不套批量"
+    );
+
+    let no_batch_id = "no-batch-backend-test";
+    let no_batch = GameProtocol {
+        game_id: no_batch_id.to_string(),
+        version: 1,
+        batch: None,
+        bindings: [
+            (
+                "game_action_move.up".to_string(),
+                vec![GameInput::tool("game_move", json!({"op": "act:up"}))],
+            ),
+            (
+                "game_action_move.right".to_string(),
+                vec![GameInput::tool("game_move", json!({"op": "act:right"}))],
+            ),
+        ]
+        .into_iter()
+        .collect(),
+    };
+    registry()
+        .upsert(crate::pkg::adapter::game::CompiledGameProtocol::compile(no_batch).unwrap())
+        .unwrap();
+    assert_eq!(
+        resolve_group_tool_calls(no_batch_id, &decision),
+        vec![
+            ("game_move".to_string(), json!({"op": "act:up"})),
+            ("game_move".to_string(), json!({"op": "act:right"})),
+        ],
+        "无批量声明时按 bindings 逐条单发"
+    );
+}
+
 #[test]
 fn poll_tune_choices_cover_all_options_and_keep_means_no_change() {
     for id in poll_tune_options().keys() {
@@ -356,7 +445,7 @@ fn poll_tune_choices_cover_all_options_and_keep_means_no_change() {
         "保持 = 不改内存"
     );
     assert_eq!(parse_poll_tune_choice("pause"), Some(Some(0)));
-    assert_eq!(parse_poll_tune_choice("fast"), Some(Some(500)));
+    assert_eq!(parse_poll_tune_choice("fast"), Some(Some(150)));
     assert_eq!(parse_poll_tune_choice("bogus"), None);
 }
 

@@ -7,7 +7,7 @@
 //! - 指向策略定义 → 展开成 `Check` 节点（算子判定）
 //! - 指向片段/策略集 → 递归展开成子树
 //!
-//! 展开后交给引擎的树只有 `Check / Policy / Act`，运行时零 I/O。
+//! 展开后交给引擎的树只有 `Check / Policy / Act / Acts`，运行时零 I/O。
 
 use super::{CheckSpec, Comparison, RuleNode, RuleOutput};
 use bonsai_bt::Behavior;
@@ -192,6 +192,21 @@ fn expand_value<A: RuleOutput>(
                     }
                 })?;
                 return Ok(Behavior::Action(RuleNode::Act(action)));
+            }
+            "Acts" => {
+                let actions = serde_json::from_value::<Vec<A>>(value.clone()).map_err(|e| {
+                    ExpandError::InvalidJson {
+                        name: key.clone(),
+                        reason: e.to_string(),
+                    }
+                })?;
+                if actions.is_empty() {
+                    return Err(ExpandError::InvalidJson {
+                        name: key.clone(),
+                        reason: "Acts 不能为空".to_string(),
+                    });
+                }
+                return Ok(Behavior::Action(RuleNode::Acts(actions)));
             }
             _ => {}
         }

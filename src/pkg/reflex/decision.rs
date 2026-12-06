@@ -130,8 +130,12 @@ pub struct ReflexPollTune {
 /// 一次实时刺激的最终决策。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReflexDecision {
-    /// 协议 binding key（如 `game_action_move.up`）
+    /// 协议 binding key（如 `game_action_move.up`）；始终是主动作，供 trace / SSE 兼容
     pub action_key: String,
+    /// 本帧实际下发的**完整动作组**（动作键序列）；单动作时 1 元素。
+    /// `#[serde(default)]` 兼容旧轨迹。
+    #[serde(default)]
+    pub action_keys: Vec<String>,
     /// 产生该动作的路径
     pub source: ReflexDecisionSource,
     /// 规则集给出的全部命中候选（去重后按优先级从高到低）
@@ -161,9 +165,20 @@ pub struct ReflexDecision {
 impl ReflexDecision {
     /// 规则集快判直返：最高优先级动作 + 全部命中候选（按优先级升序）。
     pub fn from_ruleset(action_key: impl Into<String>, ranked: Vec<(String, usize)>) -> Self {
+        let action_key = action_key.into();
+        Self::from_action_group(action_key.clone(), vec![action_key], ranked)
+    }
+
+    /// 规则集动作组直返：主动作 + 完整下发序列 + 全部命中候选。
+    pub fn from_action_group(
+        action_key: impl Into<String>,
+        action_keys: Vec<String>,
+        ranked: Vec<(String, usize)>,
+    ) -> Self {
         let candidates = ranked.iter().map(|(key, _)| key.clone()).collect();
         Self {
             action_key: action_key.into(),
+            action_keys,
             source: ReflexDecisionSource::Ruleset,
             candidates,
             ranked_candidates: ranked,
@@ -176,11 +191,21 @@ impl ReflexDecision {
         }
     }
 
+    /// 本帧实际下发的动作键序列；旧轨迹没有 `action_keys` 时回退到主动作。
+    pub fn execution_keys(&self) -> Vec<&str> {
+        if self.action_keys.is_empty() {
+            vec![self.action_key.as_str()]
+        } else {
+            self.action_keys.iter().map(String::as_str).collect()
+        }
+    }
+
     /// 小脑降级：规则集给了候选但小脑不可用，用第一个候选兜底。
     pub fn fallback(ranked: &[(String, usize)]) -> Option<Self> {
         let (action_key, _) = ranked.first()?;
         Some(Self {
             action_key: action_key.clone(),
+            action_keys: vec![action_key.clone()],
             source: ReflexDecisionSource::Fallback,
             candidates: ranked.iter().map(|(key, _)| key.clone()).collect(),
             ranked_candidates: ranked.to_vec(),
@@ -200,8 +225,10 @@ impl ReflexDecision {
         confidence: f32,
         weights: BTreeMap<String, f32>,
     ) -> Self {
+        let action_key = action_key.into();
         Self {
-            action_key: action_key.into(),
+            action_key: action_key.clone(),
+            action_keys: vec![action_key],
             source: ReflexDecisionSource::Cerebellum,
             candidates: ranked.iter().map(|(key, _)| key.clone()).collect(),
             ranked_candidates: ranked,
@@ -224,8 +251,10 @@ impl ReflexDecision {
         confidence: f32,
         weights: BTreeMap<String, f32>,
     ) -> Self {
+        let action_key = action_key.into();
         Self {
-            action_key: action_key.into(),
+            action_key: action_key.clone(),
+            action_keys: vec![action_key],
             source: ReflexDecisionSource::Cerebellum,
             candidates: ranked.iter().map(|(key, _)| key.clone()).collect(),
             ranked_candidates: ranked,
