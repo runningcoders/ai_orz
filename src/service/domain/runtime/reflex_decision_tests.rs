@@ -1,4 +1,6 @@
 use super::*;
+use crate::pkg::policy::rule_set::game::TERM_ASK_BRAIN;
+use crate::pkg::reflex::BrainInterveneReason;
 use crate::pkg::reflex::ReflexDecisionSource;
 use crate::pkg::reflex::decision::REFLECTION_CONFIDENCE_THRESHOLD;
 use serde_json::json;
@@ -272,6 +274,7 @@ fn track_change_advances_baseline_and_attaches_result() {
         hit_stats: Arc::new(crate::pkg::reflex::ReflexHitStats::new()),
         sample_due: false,
         change_detector: detector.clone(),
+        decision_history: Arc::new(crate::pkg::reflex::ReflexDecisionHistory::new()),
         key_frames: Arc::new(crate::pkg::reflex::ReflexKeyFrameBuffer::new()),
         poll_tune_clock: Arc::new(crate::pkg::reflex::ReflexPollTuneClock::new()),
     };
@@ -547,4 +550,92 @@ fn trace_state_records_image_count_without_payload() {
         !text.contains(&"A".repeat(64)),
         "trace 只记图片数量，绝不写 base64"
     );
+}
+
+#[test]
+fn history_facts_are_top_level_scalars() {
+    let mut facts = Facts::new();
+    inject_history_facts(
+        &mut facts,
+        HistoryFacts {
+            repeat_n: 4,
+            oscillating: 1,
+            revisit_n: 3,
+            scene_cerebellum_n: 2,
+        },
+    );
+    assert_eq!(facts["hist_repeat_n"], json!(4));
+    assert_eq!(facts["hist_oscillating"], json!(1));
+    assert_eq!(facts["hist_revisit_n"], json!(3));
+    assert_eq!(facts["hist_scene_cerebellum_n"], json!(2));
+}
+
+#[test]
+fn meta_action_keys_are_never_translated_to_tools() {
+    for key in [GameAction::AskCerebellum, GameAction::AskBrain] {
+        assert!(is_meta_action_key(key.action_key()));
+        assert!(
+            resolve_action_tool_calls("bomberman", key.action_key()).is_empty(),
+            "元动作不进协议 binding"
+        );
+    }
+    assert!(!is_meta_action_key(GameAction::Wait.action_key()));
+}
+
+#[test]
+fn meta_action_keys_are_filtered_out_of_action_groups() {
+    use crate::pkg::adapter::game::{
+        CompiledGameProtocol, GameBatchSpec, GameInput, GameProtocol, registry,
+    };
+
+    let game_id = "meta-action-filter-test";
+    let protocol = GameProtocol {
+        game_id: game_id.to_string(),
+        version: 1,
+        batch: Some(GameBatchSpec {
+            tool: "game_batch".to_string(),
+            op_template: "act:batch:{actions}".to_string(),
+            separator: ",".to_string(),
+            max_actions: 8,
+            hint: String::new(),
+        }),
+        bindings: [(
+            "game_action_move.up".to_string(),
+            vec![GameInput {
+                target: "tool:game_batch".to_string(),
+                hold_ms: 0,
+                args: Some(json!({"op": "act:up"})),
+            }],
+        )]
+        .into_iter()
+        .collect(),
+    };
+    registry()
+        .upsert(CompiledGameProtocol::compile(protocol).unwrap())
+        .unwrap();
+    let decision = ReflexDecision::from_action_group(
+        "game_action_move.up",
+        vec![
+            "game_action_move.up".to_string(),
+            TERM_ASK_BRAIN.to_string(),
+        ],
+        vec![],
+    );
+    let calls = resolve_group_tool_calls(game_id, &decision);
+    let serialized = serde_json::to_string(&calls).unwrap();
+    assert!(
+        !serialized.contains(TERM_ASK_BRAIN),
+        "元动作 key 不得出现在任何工具调用参数里（批量展开也算）"
+    );
+    assert_eq!(calls.len(), 1, "剩余游戏动作仍走批量（过滤不影响正常出招）");
+}
+
+#[test]
+fn strategy_stuck_decision_carries_scene_context() {
+    let decision = ReflexDecision::strategy_stuck("frame", 3, vec![]);
+    assert!(decision.needs_brain);
+    assert_eq!(decision.brain_reason, BrainInterveneReason::StrategyStuck);
+    assert_eq!(decision.brain_scene.as_deref(), Some("frame"));
+    assert_eq!(decision.brain_cerebellum_n, 3);
+    assert_eq!(decision.action_key, TERM_ASK_BRAIN);
 }

@@ -36,7 +36,9 @@ use crate::pkg::reflex::bridge::{
 };
 use crate::pkg::reflex::change_detector::ReflexChangeDetector;
 use crate::pkg::reflex::context::ReflexContext;
-use crate::pkg::reflex::decision::{ReflexFrameKind, ReflexTraceContext, classify_frame};
+use crate::pkg::reflex::decision::{
+    BrainInterveneReason, ReflexFrameKind, ReflexTraceContext, classify_frame,
+};
 use crate::pkg::reflex::frame_buffer::{ReflexKeyFrame, ReflexKeyFrameBuffer, ReflexRecentFrame};
 use crate::pkg::reflex::poll_tune_clock::ReflexPollTuneClock;
 use crate::pkg::reflex::route::{ReflexRoute, route_signal};
@@ -54,6 +56,32 @@ const BRAIN_INTERVENE_COOLDOWN_MS: i64 = 3_000;
 /// 冷却判断纯函数：`last == 0`（从未介入）或距上次 ≥ 冷却窗口才放行。
 fn brain_intervene_due(last_ms: i64, now_ms: i64) -> bool {
     last_ms == 0 || now_ms.saturating_sub(last_ms) >= BRAIN_INTERVENE_COOLDOWN_MS
+}
+
+/// 大脑介入提示词引导语：按理由区分「流程操作」与「策略卡住」。
+/// 策略卡住时明确要求大脑读产物、改规则树并重新发布，闭环由大脑自己完成。
+fn brain_intervene_lead(
+    reason: BrainInterveneReason,
+    scene: Option<&str>,
+    cerebellum_count: i64,
+) -> String {
+    match reason {
+        BrainInterveneReason::StrategyStuck => format!(
+            "【反射快通道 · 策略卡住，规则集请求大脑重写策略】\n\
+             规则里的守护分支判定：当前场景已反复升级小脑（{} 次）仍无改善，\
+             说明现有规则在此场景失效。请先 `fs_read` 产物手册与 `ruleset.json`，\
+             再用 `fs_write` 改写规则树：针对场景 {} 增加/调整 `Check` 分支\
+             （可读 hist_repeat_n / hist_oscillating / hist_revisit_n / hist_scene_cerebellum_n），\
+             让下一帧起改走合理动作；改完写回 artifact.json 触发编译发布。\n",
+            cerebellum_count,
+            scene.unwrap_or("当前场景"),
+        ),
+        BrainInterveneReason::FlowOperation => "【反射快通道 · 小脑请求大脑介入】\n\
+             小脑判定当前不是对局内的移动/交互，而是需要理解画面后再操作的低频流程动作，\
+             只有你能主动调用工具。请结合当前态势与战术手册，判断这是开局、匹配、加载、\
+             结算还是其它流程节点，调用合适的工具完成；必要时按产物流程更新手册。\n"
+            .to_string(),
+    }
 }
 
 /// 反射宿主：进程内唯一，但会话表是它的**私有字段**，不是静态总线。
@@ -205,6 +233,7 @@ impl ReflexHost {
             hit_stats: session.hit_stats(),
             sample_clock: session.sample_clock(),
             change_detector: session.change_detector(),
+            decision_history: session.decision_history(),
             key_frames: session.key_frames(),
             poll_tune_clock: session.poll_tune_clock(),
             brain_intervene_at: AtomicI64::new(0),
@@ -329,6 +358,7 @@ impl ReflexHost {
                 hit_stats: session.hit_stats(),
                 sample_due: false,
                 change_detector: session.change_detector(),
+                decision_history: Arc::new(super::decision_history::ReflexDecisionHistory::new()),
                 key_frames: session.key_frames(),
                 // 停机收尾不查小脑，专用空时钟即可。
                 poll_tune_clock: Arc::new(ReflexPollTuneClock::new()),
@@ -386,6 +416,7 @@ impl ReflexHost {
                 hit_stats: session.hit_stats(),
                 sample_due: false,
                 change_detector: session.change_detector(),
+                decision_history: Arc::new(super::decision_history::ReflexDecisionHistory::new()),
                 key_frames: session.key_frames(),
                 // 停机收尾不查小脑，专用空时钟即可。
                 poll_tune_clock: Arc::new(ReflexPollTuneClock::new()),
@@ -501,6 +532,9 @@ impl ReflexHost {
                         hit_stats,
                         sample_due: false,
                         change_detector,
+                        decision_history: Arc::new(
+                            super::decision_history::ReflexDecisionHistory::new(),
+                        ),
                         key_frames,
                         poll_tune_clock: Arc::new(ReflexPollTuneClock::new()),
                     };
@@ -850,6 +884,8 @@ struct ReflexBridgeExecutor {
     sample_clock: Arc<super::sample_clock::ReflexSampleClock>,
     /// 与会话共享的变化检测基线：domain 判定后随 `ReflexDecision.change` 带回。
     change_detector: Arc<ReflexChangeDetector>,
+    /// 与会话共享的历史决策句柄：domain 决策前读 facts、决策后写回本帧。
+    decision_history: Arc<super::decision_history::ReflexDecisionHistory>,
     /// 与会话共享的关键帧缓存：classify 后写入，供下一帧小脑拼上下文。
     key_frames: Arc<ReflexKeyFrameBuffer>,
     /// 与会话共享的小脑 poll 调参节流时钟。
@@ -877,6 +913,7 @@ impl ReflexBridgeExecutor {
         event.output_kind = ReflexFrameKind::Decision.as_str().to_string();
         event.payload["frame_kind"] = serde_json::json!(ReflexFrameKind::Decision.as_str());
         event.payload["needs_brain"] = serde_json::json!(true);
+        event.payload["brain_reason"] = serde_json::json!(decision.brain_reason);
         event.payload["action_key"] = serde_json::json!(decision.action_key);
 
         let now = signal.at_ms;
@@ -895,19 +932,21 @@ impl ReflexBridgeExecutor {
         let project_id = binding.map(|b| b.project_id.as_str()).unwrap_or("");
         let task_id = binding.map(|b| b.task_id.as_str()).unwrap_or("");
         let payload = crate::pkg::reflex::signal::sanitized_payload_text(&signal.payload);
+        let lead = brain_intervene_lead(
+            decision.brain_reason,
+            decision.brain_scene.as_deref(),
+            decision.brain_cerebellum_n,
+        );
         let content = format!(
-            "【反射快通道 · 小脑请求大脑介入】\n\
-             小脑判定当前不是对局内的移动/交互，而是需要理解画面后再操作的低频流程动作，\
-             只有你能主动调用工具。请结合当前态势与战术手册，判断这是开局、匹配、加载、\
-             结算还是其它流程节点，调用合适的工具完成；必要时按产物流程更新手册。\n\
-             game_id={} game_name={}\n\
+            "{lead}game_id={} game_name={}\n\
              当前刺激：{}/{} payload={}\n\
-             小脑置信度：{:?} 规则集命中：{}",
+             大脑介入理由：{:?} 小脑置信度：{:?} 规则集命中：{}",
             artifact.game_id,
             artifact.game_name,
             signal.source,
             signal.kind,
             crate::pkg::tokens::truncate_to_tokens(&payload, 512, "…"),
+            decision.brain_reason,
             decision.confidence,
             decision.ranked_candidates.len(),
         );
@@ -1046,6 +1085,7 @@ impl ReflexExecutor for ReflexBridgeExecutor {
                                 // 会话级 3 秒节流：判定一次，trace 落盘与 SSE 共用。
                                 sample_due: self.sample_clock.tick(),
                                 change_detector: Arc::clone(&self.change_detector),
+                                decision_history: Arc::clone(&self.decision_history),
                                 key_frames: Arc::clone(&self.key_frames),
                                 poll_tune_clock: Arc::clone(&self.poll_tune_clock),
                             };

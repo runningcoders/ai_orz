@@ -95,6 +95,55 @@
 - `Act` 取 `GameAction` serde 名：`"Wait"` / `"Interact"` / `{"Move":"Left"}`（方向 `Up/Down/Left/Right`），**不是** `game_action_*` 协议键。`Acts` 是同形态数组，一轮命中产出多个动作，按声明顺序整体下发。
 - `*Field` 的阈值从 init facts 取；用它前先 `{"Check":{"fact":"cfg.x","op":{"Gte":1}}}` 守卫，否则阈值为 0 会恒命中。
 
+#### 3.2.1 三层策略语言（规则直出 → 问小脑 → 问大脑改策略）
+
+规则集不只是「命中即出招」的查表器，它是**可由大脑编写、能自我调整的策略语言**。同一棵规则树里能表达三层判断：
+
+| 层 | 动作 | 谁决策 | 典型场景 |
+|---|---|---|---|
+| ① 实打实命中 | `Act` / `Acts`（游戏动作） | 规则集直返，零 LLM | 下意识反应：有敌人在左就往右 |
+| ② 见招拆招 | `"AskCerebellum"`（元动作） | 规则集写守护条件，命中后强制升级小脑 | 历史显示卡住/振荡/撞墙，规则本身拿不准 |
+| ③ 调整策略 | `"AskBrain"`（元动作） | 同场景反复升级小脑仍无改善 → 大脑重写规则 | 策略本身有问题，需要改规则树 |
+
+**元动作**（serde 形态为字符串，不是 `game_action_*` 协议键）：
+- `{"Act":"AskCerebellum"}` — 本帧强制走小脑裁决，**压过「规则意见明确」直返**；不翻译协议、不下发工具。
+- `{"Act":"AskBrain"}` — 产出 `needs_brain`（理由 `StrategyStuck`），宿主转大脑重写策略；当前场景的小脑计数清零重计。
+
+**历史 facts**（`Check` 可直接读的顶层标量，由运行时从会话内历史决策窗口注入）：
+
+| fact | 含义 |
+|---|---|
+| `hist_repeat_n` | 末尾连续相同动作的帧数（4 = 连续 4 帧发同一个动作） |
+| `hist_oscillating` | 最近 4 帧呈 `A→B→A→B` 来回重试时为 1 |
+| `hist_revisit_n` | 当前场景在最近 16 帧窗口内出现次数 |
+| `hist_scene_cerebellum_n` | **当前场景**累计的小脑判定次数（每次升级小脑 +1，`AskBrain` 后清零） |
+
+⚠️ 场景键 = `signal.kind`（一次 Reflex 会话内 game_id 固定）。所以「同场景」= 同一类刺激。历史 facts 在决策前注入；payload 平铺在前、这里覆盖，避免与游戏字段撞名用 `hist_` 前缀。
+
+**守护写法示例**（顺序放进 `Select`，声明顺序即优先级）：
+
+```json
+{"Select": [
+  {"Sequence": [
+    {"Check": {"fact": "hist_scene_cerebellum_n", "op": {"Gte": 3}}},
+    {"Act": "AskBrain"}
+  ]},
+  {"Sequence": [
+    {"Check": {"fact": "hist_oscillating", "op": {"Gte": 1}}},
+    {"Act": "AskCerebellum"}
+  ]},
+  {"Sequence": [
+    {"Check": {"fact": "can_right", "op": {"Gte": 1}}},
+    {"Act": {"Move": "Right"}}
+  ]},
+  {"Act": "Wait"}
+]}
+```
+
+这段的意思：同场景问小脑已 ≥3 次 → 请大脑重写策略；否则出现 A→B→A→B 振荡 → 交给小脑见招拆招；否则走正常游戏动作。阈值（3 次、4 帧振荡）**由大脑写进规则里**，不在代码里写死——大脑发现策略失效时自己 `fs_write` 改 `ruleset.json` 调阈值或加分支，下一帧生效。
+
+⚠️ 元动作不参与协议绑定，`bindings` 里**不要**给 `reflex.ask_*` 写映射；它们由决策层拦截，不会变成工具调用。元动作命中时不再被当作「协议未声明的非法动作」剔除。
+
 ### 3.3 `artifact.json`
 
 ```json
@@ -213,8 +262,8 @@ Reflex 场景不暴露 `tool_management`：**工具必须在进入 Reflex 前由
 
 ## 6. 运行期主循环
 
-- 决策顺序：规则集直返 → 差距小 / 零命中升级小脑 → 小脑失败 / 低置信度回退第一候选或 `Wait`。
-- 开局 / 匹配 / 结算等非游戏内操作不进 `GameAction`：小脑返回 `needs_brain`，由大脑理解画面后调工具（3s 冷却）。
+- 决策顺序（见 §3.2.1）：元动作 `AskBrain` → 规则集直返 → `AskCerebellum` 或「差距小 / 零命中」升级小脑 → 小脑失败 / 低置信度回退第一候选或 `Wait`。元动作命中时**压过直返**，因此每帧决策前都先扫最高优先级命中是否为元动作。
+- 开局 / 匹配 / 结算等非游戏内操作不进 `GameAction`：小脑返回 `needs_brain`（理由 `FlowOperation`），由大脑理解画面后调工具（3s 冷却）；规则命中 `AskBrain` 则是 `StrategyStuck`，提示大脑 `fs_write` 改规则树（同样 3s 冷却）。
 - 关键值：优先级差距 ≥2 直返、0/1 升级小脑；置信度 <0.6 标 `needs_reflection`；决策超时 1500ms 降级；`needs_brain` 转大脑介入（3s 冷却）。
 - **动作一旦确定立即下发返回**；poll 调参作为特殊内部消息异步跑（1s 节流，`keep / pause / slow(5000) / normal(1500) / fast(500)`），不挡下一拍。
 - 大脑指导 / 复盘走同一 `GuidanceStream`；改产物后**必须重新注册索引**才进入下一帧。

@@ -323,3 +323,22 @@ fn signal_context_falls_back_to_session_binding() {
     );
     assert_eq!(super::non_empty_or_binding(None, None), "");
 }
+
+#[test]
+fn brain_intervene_lead_distinguishes_strategy_stuck_from_flow() {
+    use crate::pkg::reflex::BrainInterveneReason;
+
+    let stuck = super::brain_intervene_lead(BrainInterveneReason::StrategyStuck, Some("frame"), 3);
+    assert!(stuck.contains("策略卡住"), "策略卡住要有明确标题");
+    assert!(stuck.contains("fs_write"), "策略卡住必须引导大脑改规则");
+    assert!(stuck.contains("ruleset.json"));
+    assert!(stuck.contains("hist_scene_cerebellum_n"));
+    assert!(
+        stuck.contains("frame") && stuck.contains("3 次"),
+        "带上场景与计数"
+    );
+
+    let flow = super::brain_intervene_lead(BrainInterveneReason::FlowOperation, None, 0);
+    assert!(flow.contains("流程动作"), "流程介入保持原提示");
+    assert!(!flow.contains("fs_write"), "流程介入不该要求改规则");
+}

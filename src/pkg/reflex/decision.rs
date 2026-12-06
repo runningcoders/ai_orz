@@ -8,7 +8,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use crate::pkg::policy::rule_set::game::TERM_ASK_BRAIN;
+
 use super::change_detector::{ReflexChange, ReflexChangeDetector};
+use super::decision_history::ReflexDecisionHistory;
 use super::frame_buffer::ReflexKeyFrameBuffer;
 use super::hit_stats::ReflexHitStats;
 use super::poll_tune_clock::ReflexPollTuneClock;
@@ -35,6 +38,10 @@ pub struct ReflexTraceContext {
     /// `change` 字段，SSE 分类直接读它。不参与序列化——运行期载体。
     #[serde(skip)]
     pub change_detector: Arc<ReflexChangeDetector>,
+    /// 会话内历史决策窗口 + 场景小脑计数：domain 在决策前读聚合量注入 facts，
+    /// 决策后写回本帧 (scene, action)。不参与序列化——运行期载体。
+    #[serde(skip)]
+    pub decision_history: Arc<ReflexDecisionHistory>,
     /// 会话内关键帧缓存（上限 64）：小脑判断拼上下文时读取，形成因果链。
     /// 不参与序列化——运行期载体，落盘走 TraceSink。
     #[serde(skip)]
@@ -127,6 +134,16 @@ pub struct ReflexPollTune {
     pub escalated: bool,
 }
 
+/// 大脑介入理由：`needs_brain` 的两类来源，决定宿主给大脑的提示词。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BrainInterveneReason {
+    /// 小脑选了 `brain_intervene`：开局/匹配/结算等非游戏内流程操作。
+    #[default]
+    FlowOperation,
+    /// 规则命中 `reflex.ask_brain`：同场景反复升级小脑，策略本身需要大脑重写。
+    StrategyStuck,
+}
+
 /// 一次实时刺激的最终决策。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReflexDecision {
@@ -152,6 +169,14 @@ pub struct ReflexDecision {
     /// 宿主据此转大脑指导链路，不当游戏动作下发；`#[serde(default)]` 兼容旧轨迹。
     #[serde(default)]
     pub needs_brain: bool,
+    /// 大脑介入理由：仅 `needs_brain=true` 时有意义；旧轨迹默认 FlowOperation。
+    #[serde(default)]
+    pub brain_reason: BrainInterveneReason,
+    /// 策略卡住时的场景键 + 该场景累计小脑判定次数（仅 StrategyStuck 有意义）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brain_scene: Option<String>,
+    #[serde(default)]
+    pub brain_cerebellum_n: i64,
     /// 本帧相对上一帧的明显变化（domain 判定一次后写入，SSE 分类直接读）：
     /// `kind` 突变 = 重要事件触发，`action_key` 变化 = 运动状态切换。
     #[serde(default)]
@@ -186,6 +211,9 @@ impl ReflexDecision {
             weights: BTreeMap::new(),
             needs_reflection: false,
             needs_brain: false,
+            brain_reason: BrainInterveneReason::default(),
+            brain_scene: None,
+            brain_cerebellum_n: 0,
             change: ReflexChange::default(),
             poll_tune: None,
         }
@@ -213,6 +241,9 @@ impl ReflexDecision {
             weights: BTreeMap::new(),
             needs_reflection: true, // 小脑不可用本身就是要复盘的场景
             needs_brain: false,
+            brain_reason: BrainInterveneReason::default(),
+            brain_scene: None,
+            brain_cerebellum_n: 0,
             change: ReflexChange::default(),
             poll_tune: None,
         })
@@ -236,6 +267,9 @@ impl ReflexDecision {
             weights,
             needs_reflection: confidence < REFLECTION_CONFIDENCE_THRESHOLD,
             needs_brain: false,
+            brain_reason: BrainInterveneReason::default(),
+            brain_scene: None,
+            brain_cerebellum_n: 0,
             change: ReflexChange::default(),
             poll_tune: None,
         }
@@ -262,6 +296,35 @@ impl ReflexDecision {
             weights,
             needs_reflection: false,
             needs_brain: true,
+            brain_reason: BrainInterveneReason::FlowOperation,
+            brain_scene: None,
+            brain_cerebellum_n: 0,
+            change: ReflexChange::default(),
+            poll_tune: None,
+        }
+    }
+
+    /// 规则命中 `reflex.ask_brain`：同场景反复升级小脑仍无改善，策略本身要重写。
+    /// `source` 记为 Ruleset（升级由规则发起，非小脑裁决），`needs_brain` 转大脑链路。
+    pub fn strategy_stuck(
+        scene_key: &str,
+        cerebellum_count: i64,
+        ranked: Vec<(String, usize)>,
+    ) -> Self {
+        let action_key = TERM_ASK_BRAIN.to_string();
+        Self {
+            action_key: action_key.clone(),
+            action_keys: vec![action_key],
+            source: ReflexDecisionSource::Ruleset,
+            candidates: ranked.iter().map(|(key, _)| key.clone()).collect(),
+            ranked_candidates: ranked,
+            confidence: None,
+            weights: BTreeMap::new(),
+            needs_reflection: false,
+            needs_brain: true,
+            brain_reason: BrainInterveneReason::StrategyStuck,
+            brain_scene: Some(scene_key.to_string()),
+            brain_cerebellum_n: cerebellum_count,
             change: ReflexChange::default(),
             poll_tune: None,
         }

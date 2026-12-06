@@ -145,6 +145,8 @@ pub struct ReflexSession {
     /// 会话内「明显变化」检测基线（上一帧 kind / action）：与 executor 共享，
     /// domain 每帧判一次并随决策带回，trace 落盘与 SSE 共用。
     change_detector: Arc<super::change_detector::ReflexChangeDetector>,
+    /// 会话内历史决策窗口 + 场景小脑计数：规则集读 `hist_*` facts 的唯一来源。
+    decision_history: Arc<super::decision_history::ReflexDecisionHistory>,
     /// 会话内关键帧缓存（上限 64）：小脑判断拼上下文时读，定长环形、不落全局表。
     key_frames: Arc<ReflexKeyFrameBuffer>,
     /// domain 注入的主动拉取实现（未注入时不启动 poll task）。
@@ -181,6 +183,7 @@ impl ReflexSession {
             hit_stats: Arc::new(super::hit_stats::ReflexHitStats::new()),
             sample_clock: Arc::new(super::sample_clock::ReflexSampleClock::new()),
             change_detector: Arc::new(super::change_detector::ReflexChangeDetector::new()),
+            decision_history: Arc::new(super::decision_history::ReflexDecisionHistory::new()),
             key_frames: Arc::new(ReflexKeyFrameBuffer::new()),
             poll_hook: Arc::new(Mutex::new(None)),
             poll_ctl: Arc::new(PollControl::new()),
@@ -225,6 +228,11 @@ impl ReflexSession {
     /// 与 executor 共享的变化检测句柄（上一帧基线只随会话存活）。
     pub(crate) fn change_detector(&self) -> Arc<super::change_detector::ReflexChangeDetector> {
         Arc::clone(&self.change_detector)
+    }
+
+    /// 与 executor / hook 共享的历史决策句柄（规则集读 `hist_*` facts）。
+    pub(crate) fn decision_history(&self) -> Arc<super::decision_history::ReflexDecisionHistory> {
+        Arc::clone(&self.decision_history)
     }
 
     /// 与 executor 共享的关键帧缓存句柄（上限 64，供小脑拼上下文）。

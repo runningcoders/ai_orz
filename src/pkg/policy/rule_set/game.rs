@@ -16,6 +16,10 @@ use serde::{Deserialize, Serialize};
 pub const TERM_MOVE: &str = "game_action_move";
 pub const TERM_INTERACT: &str = "game_action_interact";
 pub const TERM_WAIT: &str = "game_action_wait";
+/// 元动作：规则命中后升级到小脑裁决（不进协议 binding，由决策层拦截）。
+pub const TERM_ASK_CEREBELLUM: &str = "reflex.ask_cerebellum";
+/// 元动作：规则命中后升级到大脑改策略（不进协议 binding，由决策层拦截）。
+pub const TERM_ASK_BRAIN: &str = "reflex.ask_brain";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GameAction {
@@ -25,6 +29,12 @@ pub enum GameAction {
     Interact,
     /// 原地等待
     Wait,
+    /// 元动作：历史事实触发守护条件时，把本帧升级给小脑裁决。
+    /// ⚠️ 不是游戏操作，不翻译协议、不下发工具；只作为升级信号。
+    AskCerebellum,
+    /// 元动作：同场景反复升级小脑仍无改善时，交大脑重写规则集。
+    /// ⚠️ 不是游戏操作，不翻译协议、不下发工具；只作为升级信号。
+    AskBrain,
 }
 
 impl GameAction {
@@ -36,7 +46,14 @@ impl GameAction {
             Self::Move(_) => TERM_MOVE,
             Self::Interact => TERM_INTERACT,
             Self::Wait => TERM_WAIT,
+            Self::AskCerebellum => TERM_ASK_CEREBELLUM,
+            Self::AskBrain => TERM_ASK_BRAIN,
         }
+    }
+
+    /// 元动作判定：升级信号不是游戏操作，决策层据此拦截、不下发工具。
+    pub fn is_meta(&self) -> bool {
+        matches!(self, Self::AskCerebellum | Self::AskBrain)
     }
 
     /// 协议 binding key（IDL 翻译用）：本体 term_key + 实例参数
@@ -51,6 +68,8 @@ impl GameAction {
             Self::Move(Direction::Right) => "game_action_move.right",
             Self::Interact => TERM_INTERACT,
             Self::Wait => TERM_WAIT,
+            Self::AskCerebellum => TERM_ASK_CEREBELLUM,
+            Self::AskBrain => TERM_ASK_BRAIN,
         }
     }
 }
@@ -99,8 +118,23 @@ mod tests {
             GameAction::Move(Direction::Down),
             GameAction::Interact,
             GameAction::Wait,
+            GameAction::AskCerebellum,
+            GameAction::AskBrain,
         ] {
             assert_eq!(HitId::id(&action), action.action_key());
         }
+    }
+
+    #[test]
+    fn meta_actions_have_reserved_keys_and_are_flagged() {
+        assert_eq!(GameAction::AskCerebellum.action_key(), TERM_ASK_CEREBELLUM);
+        assert_eq!(GameAction::AskBrain.action_key(), TERM_ASK_BRAIN);
+        assert!(GameAction::AskCerebellum.is_meta());
+        assert!(GameAction::AskBrain.is_meta());
+        assert!(!GameAction::Wait.is_meta());
+        assert_eq!(
+            serde_json::to_string(&GameAction::AskCerebellum).unwrap(),
+            "\"AskCerebellum\""
+        );
     }
 }

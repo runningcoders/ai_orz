@@ -33,6 +33,7 @@ pub mod bridge;
 pub mod change_detector;
 pub mod context;
 pub mod decision;
+pub mod decision_history;
 pub mod frame_buffer;
 pub mod hit_stats;
 pub mod host;
@@ -48,8 +49,10 @@ pub use bridge::{ReflexArtifactStore, ReflexBrainHook, ReflexDecisionHook, Refle
 pub use change_detector::{ReflexChange, ReflexChangeDetector};
 pub use context::ReflexContext;
 pub use decision::{
-    ReflexDecision, ReflexDecisionSource, ReflexFrameKind, ReflexTraceContext, classify_frame,
+    BrainInterveneReason, ReflexDecision, ReflexDecisionSource, ReflexFrameKind,
+    ReflexTraceContext, classify_frame,
 };
+pub use decision_history::{HISTORY_WINDOW, HistoryFacts, ReflexDecisionHistory};
 pub use frame_buffer::{
     KEY_FRAME_LIMIT, RECENT_FRAME_LIMIT, RECENT_FRAME_WINDOW_MS, ReflexKeyFrame,
     ReflexKeyFrameBuffer, ReflexRecentFrame, ReflexRecentFrameBuffer,

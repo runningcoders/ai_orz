@@ -33,6 +33,7 @@ use crate::pkg::reflex::decision::{
     REFLECTION_CONFIDENCE_THRESHOLD, ReflexDecision, ReflexDecisionSource, ReflexPollTune,
     ReflexTraceContext,
 };
+use crate::pkg::reflex::decision_history::HistoryFacts;
 use crate::pkg::reflex::signal::{SensorSignal, redact_binary, sanitized_payload_text};
 use crate::service::dal::policy::RuleSetDal;
 use crate::service::domain::runtime::cerebellum_context::{ContextBundle, share};
@@ -504,6 +505,10 @@ impl ReflexDecisionImpl {
         // 产物里的 game_id 是权威上下文，放在 payload 之后写入以免被单帧覆盖。
         let mut facts = signal_facts(signal);
         facts.insert("game_id".to_string(), serde_json::json!(artifact.game_id));
+        // 历史决策聚合：规则集据此写守护分支（连续同动作 / 振荡 / 同场景小脑次数）。
+        // ⚠️ 场景键 = signal.kind；此刻本帧动作还没产出，不能依赖 action_key。
+        let scene_key = signal.kind.clone();
+        inject_history_facts(&mut facts, trace.decision_history.snapshot(&scene_key));
         let judgement: Arc<dyn crate::pkg::policy::rule_set::Judgement> = Arc::new(NoopJudgement);
         let mut hits: Vec<Candidate> = Vec::new();
         let mut manuals: Vec<String> = Vec::new();
@@ -596,6 +601,12 @@ impl ReflexDecisionImpl {
         // （各技能都认为自己的第 0 条最优）会被技能下标隔开，`priority_gap` 只看到
         // 同技能的下一条，从而误判为「意见明确」，违背「跨技能同级视为并列」的语义。
         hits.sort_by_key(|c| (c.branch_priority, c.skill_rank));
+        // 元动作（reflex.ask_*）是升级信号，不是游戏操作：不进协议过滤、
+        // 不算 unsupported，且在「意见明确」之前判定——让大脑写的守护分支能压过直返。
+        let meta_escalation = hits
+            .iter()
+            .find(|c| c.action.is_meta())
+            .map(|c| c.action.clone());
         // 协议声明的动作集合：规则集直返的动作必须能被当前游戏翻译，否则会静默不发。
         // 协议为空（未编译 / 旧产物）时不做过滤，保持兼容。
         let supported: Option<HashSet<&str>> = if artifact.protocol_actions.is_empty() {
@@ -614,7 +625,7 @@ impl ReflexDecisionImpl {
             .map(|set| {
                 hits.iter()
                     .flat_map(|c| c.actions.iter())
-                    .filter(|action| !set.contains(action.action_key()))
+                    .filter(|action| !action.is_meta() && !set.contains(action.action_key()))
                     .map(|action| action.action_key().to_string())
                     .collect()
             })
@@ -622,6 +633,7 @@ impl ReflexDecisionImpl {
         let mut seen = BTreeMap::new();
         let ranked: Vec<(String, usize)> = hits
             .iter()
+            .filter(|c| !c.action.is_meta())
             .filter(|c| {
                 supported.as_ref().is_none_or(|set| {
                     c.actions
@@ -656,11 +668,45 @@ impl ReflexDecisionImpl {
             .hit_stats
             .record(ranked.iter().map(|(key, _)| key.clone()));
 
+        // 3.5 元动作升级（大脑写的守护分支）：压过「意见明确」直返。
+        // AskBrain → 策略卡住，直接转大脑；AskCerebellum → 强制落入下方小脑段。
+        let history_snapshot = trace.decision_history.snapshot(&scene_key);
+        if let Some(meta) = &meta_escalation
+            && *meta == GameAction::AskBrain
+        {
+            let decision = track_change(
+                trace,
+                signal,
+                ReflexDecision::strategy_stuck(
+                    &scene_key,
+                    history_snapshot.scene_cerebellum_n,
+                    ranked,
+                ),
+            );
+            trace.decision_history.clear_scene(&scene_key);
+            self.write_round(
+                &sink,
+                trace,
+                &decision.action_key,
+                started,
+                serde_json::json!({
+                    "source": "ruleset_meta",
+                    "escalation": "ask_brain",
+                    "scene": scene_key,
+                    "scene_cerebellum_n": history_snapshot.scene_cerebellum_n,
+                    "history": history_snapshot,
+                }),
+            );
+            return Some(decision);
+        }
+
         // 4. 优先级差距够大（或只有一个候选）→ 规则集意见明确，直返最优。
         // 零命中不在此分支，交给小脑从全集里选。
+        // ⚠️ AskCerebellum 元Action 命中时强制降级为「意见不明确」，落入小脑段。
         let gap = priority_gap(&ranked);
-        let opinions_clear = ranked.len() == 1
-            || (ranked.len() > 1 && gap.is_some_and(|gap| gap >= PRIORITY_GAP_THRESHOLD));
+        let opinions_clear = meta_escalation.is_none()
+            && (ranked.len() == 1
+                || (ranked.len() > 1 && gap.is_some_and(|gap| gap >= PRIORITY_GAP_THRESHOLD)));
         if opinions_clear {
             let action_key = ranked
                 .first()
@@ -726,6 +772,9 @@ impl ReflexDecisionImpl {
         });
 
         // 5. 升级小脑：全部可行操作作选项，活手册作判据，state 明确区分两类来源。
+        // 每次真正问小脑都给当前场景 +1，规则里的 `hist_scene_cerebellum_n Gte N`
+        // 才能在反复升级后触发 AskBrain（大脑据此重写策略）。
+        trace.decision_history.note_cerebellum(&scene_key);
         let ruleset_hits = ranked
             .iter()
             .map(|(key, priority)| format!("{key}(priority={priority})"))
@@ -1290,6 +1339,12 @@ impl ReflexPollHook for ReflexDecisionImpl {
     }
 }
 
+/// 元动作 key（`reflex.ask_*`）不是游戏操作：绝不翻译成工具调用。
+/// 用 GameAction 的权威常量判定，避免散落的裸字符串。
+fn is_meta_action_key(key: &str) -> bool {
+    key == GameAction::AskCerebellum.action_key() || key == GameAction::AskBrain.action_key()
+}
+
 /// 按游戏协议把 `action_key` 解析为工具调用序列（纯查表，零 I/O）。
 ///
 /// `tool:` 步骤才产出调用；按键/手柄等 opaque target 留给后续直连后端。
@@ -1317,13 +1372,41 @@ fn resolve_group_tool_calls(
     game_id: &str,
     decision: &ReflexDecision,
 ) -> Vec<(String, serde_json::Value)> {
-    let keys = decision.execution_keys();
+    let keys: Vec<&str> = decision
+        .execution_keys()
+        .into_iter()
+        .filter(|key| !is_meta_action_key(key))
+        .collect();
+    if keys.is_empty() {
+        return Vec::new();
+    }
     if let Some(call) = crate::pkg::adapter::game::batch_call(game_id, &keys) {
         return vec![call];
     }
     keys.iter()
         .flat_map(|key| resolve_action_tool_calls(game_id, key))
         .collect()
+}
+
+/// 历史决策聚合量写成顶层标量 facts，供规则集 `Check` 节点读。
+/// 键名统一 `hist_*` 前缀，避免与游戏状态字段撞名（payload 平铺在前，这里覆盖）。
+fn inject_history_facts(facts: &mut Facts, history: HistoryFacts) {
+    facts.insert(
+        "hist_repeat_n".to_string(),
+        serde_json::json!(history.repeat_n),
+    );
+    facts.insert(
+        "hist_oscillating".to_string(),
+        serde_json::json!(history.oscillating),
+    );
+    facts.insert(
+        "hist_revisit_n".to_string(),
+        serde_json::json!(history.revisit_n),
+    );
+    facts.insert(
+        "hist_scene_cerebellum_n".to_string(),
+        serde_json::json!(history.scene_cerebellum_n),
+    );
 }
 
 /// 把开放结构的刺激摊平成规则集事实：`source` / `kind` 是两个固定键，
@@ -1367,9 +1450,11 @@ fn track_change(
     decision: ReflexDecision,
 ) -> ReflexDecision {
     // 变化判定按完整动作组：单动作历史口径不变，动作组内容变化也能被识别。
-    let change = trace
-        .change_detector
-        .observe(&signal.kind, &decision.execution_keys().join(","));
+    let action_group = decision.execution_keys().join(",");
+    let change = trace.change_detector.observe(&signal.kind, &action_group);
+    // 历史决策窗口同步写回本帧（规则集下一帧读 hist_* facts 的唯一来源）。
+    // 与各决策路径共用收口点，保证「每一帧」都记，不漏判定帧/降级帧。
+    trace.decision_history.observe(&signal.kind, &action_group);
     decision.with_change(change)
 }
 
@@ -1523,6 +1608,8 @@ fn describe_action(action: &GameAction) -> String {
         GameAction::Move(Direction::Right) => "向右移动".to_string(),
         GameAction::Interact => "与对象交互 / 确认".to_string(),
         GameAction::Wait => "原地等待".to_string(),
+        GameAction::AskCerebellum => "升级小脑裁决（元动作）".to_string(),
+        GameAction::AskBrain => "升级大脑改策略（元动作）".to_string(),
     }
 }
 

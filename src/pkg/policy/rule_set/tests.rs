@@ -332,3 +332,42 @@ fn loader_expands_acts_and_rejects_empty_group() {
     let empty = serde_json::json!({"Acts": []});
     assert!(loader::expand_inline::<GameAction>("demo", &empty).is_err());
 }
+
+/// 引导技能里的三层守护示例必须能被 loader 原样展开并产出元动作。
+#[test]
+fn loader_supports_history_guards_with_meta_actions() {
+    let tree = serde_json::json!({
+        "Select": [
+            {"Sequence": [
+                {"Check": {"fact": "hist_scene_cerebellum_n", "op": {"Gte": 3}}},
+                {"Act": "AskBrain"}
+            ]},
+            {"Sequence": [
+                {"Check": {"fact": "hist_oscillating", "op": {"Gte": 1}}},
+                {"Act": "AskCerebellum"}
+            ]},
+            {"Act": "Wait"}
+        ]
+    });
+    let behavior = loader::expand_inline::<GameAction>("guard-demo", &tree).unwrap();
+    let rule_set = RuleSet::new(behavior);
+
+    let mut stuck = Facts::new();
+    stuck.insert("hist_scene_cerebellum_n".into(), serde_json::json!(3));
+    assert_eq!(
+        rule_set.decide_with_init(Facts::new(), stuck, 0.0, noop()),
+        Some(GameAction::AskBrain)
+    );
+
+    let mut oscillating = Facts::new();
+    oscillating.insert("hist_oscillating".into(), serde_json::json!(1));
+    assert_eq!(
+        rule_set.decide_with_init(Facts::new(), oscillating, 0.0, noop()),
+        Some(GameAction::AskCerebellum)
+    );
+
+    assert_eq!(
+        rule_set.decide_with_init(Facts::new(), Facts::new(), 0.0, noop()),
+        Some(GameAction::Wait)
+    );
+}
