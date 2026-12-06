@@ -216,6 +216,7 @@ impl ReflexHost {
             initial_artifact
                 .as_ref()
                 .and_then(|a| a.poll.as_ref())
+                .filter(|p| p.is_actionable())
                 .map(|p| p.effective_interval_ms() as i64),
         );
         // 拉取 hook 与初始配置在 start 前注入；产物尚未加载时为空，等刷新事件补上。
@@ -682,6 +683,7 @@ impl ReflexHost {
                     artifact
                         .poll
                         .as_ref()
+                        .filter(|p| p.is_actionable())
                         .map(|p| p.effective_interval_ms() as i64),
                 );
             }
