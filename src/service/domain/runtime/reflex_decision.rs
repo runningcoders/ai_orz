@@ -630,8 +630,11 @@ impl ReflexDecisionImpl {
                     .collect()
             })
             .unwrap_or_default();
+        // ⚠️ ranked 与 action_groups 必须共用同一份过滤+去重结果：否则含协议外动作
+        // （或元动作）的高优先级分支虽被 ranked 剔除，却仍占住 action_key 对应的动作组，
+        // 直返时会取到它、把协议不支持的动作下发。
         let mut seen = BTreeMap::new();
-        let ranked: Vec<(String, usize)> = hits
+        let eligible: Vec<&Candidate> = hits
             .iter()
             .filter(|c| !c.action.is_meta())
             .filter(|c| {
@@ -642,12 +645,14 @@ impl ReflexDecisionImpl {
                 })
             })
             .filter(|c| seen.insert(c.action.action_key().to_string(), ()).is_none())
+            .collect();
+        let ranked: Vec<(String, usize)> = eligible
+            .iter()
             .map(|c| (c.action.action_key().to_string(), c.branch_priority))
             .collect();
-        // 主动作 key → 该分支完整动作组；同 key 只保留最高优先级那条，
-        // 与 ranked 的去重口径一致，避免低优先级分支覆盖动作组。
+        // 主动作 key → 该分支完整动作组；同 key 只保留最高优先级那条。
         let mut action_groups: HashMap<String, Vec<String>> = HashMap::new();
-        for candidate in &hits {
+        for candidate in eligible {
             let key = candidate.action.action_key().to_string();
             if action_groups.contains_key(&key) {
                 continue;

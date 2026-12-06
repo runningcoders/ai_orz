@@ -32,7 +32,7 @@ pub struct HistoryFacts {
     pub repeat_n: i64,
     /// 最近 4 帧呈现 `A→B→A→B` 且 A≠B 时为 1
     pub oscillating: i64,
-    /// 当前场景在窗口内出现的次数（不含最新一帧）
+    /// 当前场景在窗口内出现的次数（含最新一帧）
     pub revisit_n: i64,
     /// 当前场景累计的小脑判定次数
     pub scene_cerebellum_n: i64,
