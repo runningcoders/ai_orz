@@ -13,7 +13,7 @@ use common::api::{
     RuntimeStatusResponse,
 };
 
-use crate::api::hr::{enter_reflex, exit_reflex, get_agent, get_runtime_status};
+use crate::api::hr::{exit_reflex, get_agent, get_runtime_status};
 use crate::api::project::{get_project, get_task};
 use crate::components::avatar_bubble::collapse_avatar_bubble;
 use crate::components::chat::{
@@ -29,6 +29,7 @@ use crate::pages::workspace::live_center::{
     AgentLiveCenter, ContextUsageUpdate, LiveDetail, LiveDetailText, TokenUsageTotals,
 };
 use crate::store::directory::use_directory;
+use crate::store::reflex_launch::{ReflexLaunchRequest, use_reflex_launch};
 use crate::store::toast::use_toast;
 use crate::utils::{
     avatar_initials,
@@ -674,6 +675,7 @@ fn FocusScenePanel(
         project: focus_project,
     } = scene;
     let toast = use_toast();
+    let mut reflex_launch = use_reflex_launch();
     let mut switching_mode = use_signal(|| false);
     let mut active_agent = use_signal(|| Option::<String>::None);
     // 轮次事件带出的上下文快照（事件源）。与 profile 轮询值分开存，
@@ -836,8 +838,7 @@ fn FocusScenePanel(
         }
     });
 
-    // 运行模式切换：与控制面 RuntimePanel 同一套 API，专注页就地提供紧凑入口。
-    // 后端同步翻状态位并启停常驻会话；成功后立即回显，不等下一轮 5s 轮询。
+    // 运行模式切换：进入统一投递全局反射入口弹窗；退出本地即时切换。
     let on_toggle_mode = move |_| {
         let Some(aid) = active_agent.peek().clone() else {
             return;
@@ -846,15 +847,18 @@ fn FocusScenePanel(
             .peek()
             .as_ref()
             .is_none_or(|r| r.mode != "reflex");
+        if target_reflex {
+            reflex_launch.set(Some(ReflexLaunchRequest::new(aid)));
+            return;
+        }
         switching_mode.set(true);
         spawn(async move {
-            let req = RuntimeModeRequest { id: aid.clone() };
-            let result = if target_reflex {
-                enter_reflex(req).await
-            } else {
-                exit_reflex(req).await
-            };
-            match result {
+            match exit_reflex(RuntimeModeRequest {
+                id: aid.clone(),
+                ..Default::default()
+            })
+            .await
+            {
                 Ok(resp) => {
                     toast.success(&resp.message);
                     if let Some(s) = focus_runtime.write().as_mut() {
@@ -862,9 +866,7 @@ fn FocusScenePanel(
                     }
                     // 切回常规：通知页面壳把 reflex 深链改成 agent:<id>，
                     // 否则刷新时入口 effect 会把刚退出的模式又切回来。
-                    if !target_reflex {
-                        on_exited_reflex.call(aid);
-                    }
+                    on_exited_reflex.call(aid);
                 }
                 Err(e) => toast.error(format!("切换运行模式失败: {}", e)),
             }

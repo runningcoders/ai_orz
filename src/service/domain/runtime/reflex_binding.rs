@@ -22,6 +22,7 @@ impl RuntimeDomainImpl {
         &self,
         ctx: &RequestContext,
         agent_id: &str,
+        task_title: Option<&str>,
     ) -> Result<ReflexContext> {
         let user_id = ctx
             .user_id()
@@ -34,7 +35,7 @@ impl RuntimeDomainImpl {
         let task_id = common::new_id!(Task);
         let task = Task::new(
             task_id.clone(),
-            format!("Reflex 会话 {}", current_timestamp_ms()),
+            host_task_title(task_title),
             format!(
                 "Agent {} 的 reflex 模式会话宿主任务：旁路大脑在本项目下管理游戏任务，并把产物归档到本任务",
                 agent_id
@@ -93,5 +94,41 @@ impl RuntimeDomainImpl {
         );
         dal.create(ctx.clone(), &project).await?;
         Ok(project)
+    }
+}
+
+/// 宿主任务标题：用户显式命名优先，否则用本地日期时间，避免一长串毫秒时间戳。
+///
+/// 与前端 `format_datetime`（`YYYY-MM-DD HH:MM`）同口径；同一分钟开多局时任务名
+/// 可能重复，但任务 ID 唯一，不影响产物归属与会话隔离。
+fn host_task_title(custom: Option<&str>) -> String {
+    custom
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            format!(
+                "Reflex 会话 {}",
+                chrono::Local::now().format("%Y-%m-%d %H:%M")
+            )
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::host_task_title;
+
+    #[test]
+    fn custom_title_is_trimmed_and_preferred() {
+        assert_eq!(host_task_title(Some("  新对局  ")), "新对局".to_string());
+        assert!(host_task_title(Some("   ")).contains("Reflex 会话"));
+    }
+
+    #[test]
+    fn default_title_uses_local_date_time() {
+        let title = host_task_title(None);
+        assert!(title.starts_with("Reflex 会话 20"), "实际: {title}");
+        assert!(title.contains('-') && title.contains(':'), "实际: {title}");
+        assert_eq!(title.len(), "Reflex 会话 2026-12-06 10:29".len());
     }
 }

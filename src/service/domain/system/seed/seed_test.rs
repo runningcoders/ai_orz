@@ -353,9 +353,10 @@ mod tests {
         assert_eq!(snapshot.model_providers.len(), 2);
         // 预置 3 个基础员工：前台接待 / 招聘官 / 图谱专家
         assert_eq!(snapshot.agents.len(), 3);
-        // 预置 13 个技能（8 个 neural + 1 个 project_management + 1 个 git_branch_workflow
-        // + 1 个 agent_recruitment + 1 个 user_reception + 1 个 thinking_method）
-        assert_eq!(snapshot.skills.len(), 13);
+        // 预置 14 个技能（8 个 neural + 1 个 project_management + 1 个 git_branch_workflow
+        // + 1 个 agent_recruitment + 1 个 user_reception + 1 个 thinking_method
+        // + 1 个 skill/game 的 GAME_ONBOARDING_GUIDE 元技能）
+        assert_eq!(snapshot.skills.len(), 14);
         assert_eq!(
             snapshot.agents[0].model_provider_id,
             "TEMPLATE_CHAT_PROVIDER"
@@ -463,6 +464,32 @@ mod tests {
         }
     }
 
+    /// 预置 Agent 必须默认装 `browser` 工具包。
+    ///
+    /// 背景：Agent 默认拥有浏览器观察能力——Reflex 旁路大脑接管开局/匹配/结算等
+    /// 非游戏内操作时需要看浏览器/桌面画面才能理解并调用工具。工具面 =
+    /// `neural ∪ (tool.tags ∩ installed_tags)`，browser/desktop 工具带 `browser` tag，
+    /// 不装包则场景白名单放行了也拿不到工具；这条断言防止同步预置 Agent 时回退。
+    #[test]
+    fn test_preset_agents_have_browser_pack_by_default() {
+        let snapshot = crate::service::domain::system::seed::default::embedded_default_snapshot();
+        for agent in &snapshot.agents {
+            let cfg: serde_json::Value = serde_json::from_str(&agent.runtime_config)
+                .unwrap_or_else(|e| {
+                    panic!("预置 Agent {} 的 runtime_config 非法 JSON: {e}", agent.id)
+                });
+            let tags = cfg
+                .get("installed_tags")
+                .and_then(|v| v.as_array())
+                .unwrap_or_else(|| panic!("预置 Agent {} 缺少 installed_tags", agent.id));
+            assert!(
+                tags.iter().any(|t| t.as_str() == Some("browser")),
+                "预置 Agent {} 缺少 browser 工具包：默认浏览器观察能力会失效",
+                agent.id
+            );
+        }
+    }
+
     /// 预置 Agent 的 id 必须是 `TEMPLATE_*` 规范 id。
     ///
     /// **本护栏防的回归**：seed 与运行库的匹配键是 **id**（见 `sync_preset_agents`
@@ -535,6 +562,7 @@ mod tests {
         // 思维方法元技能（category=thinking_method，检索侧按该 tag 召回，设计 §3.6）
         assert!(ids.contains(&"TEMPLATE_PROBLEM_SOLVING"));
         assert!(ids.contains(&"TEMPLATE_SCHEDULE_MANAGEMENT"));
+        assert!(ids.contains(&"GAME_ONBOARDING_GUIDE"));
 
         // 下列神经技能必须包含 neural tag（含日程管理：工具侧 neural 保证可达，
         // 技能侧 neural 保证出生自带，两侧缺一不可）

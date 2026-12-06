@@ -375,6 +375,42 @@ pub fn extract_mentions(text: &str) -> Vec<MentionRef> {
         .collect()
 }
 
+/// 可作为消息上下文的提及目标（只含 Task / Project）。
+///
+/// 直接对话无上下文时，正文里 `@任务` / `@项目` 相当于指定会话上下文：
+/// - Task → 用该任务及其所属项目填充；
+/// - Project → 用该项目填充。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContextMention {
+    /// 提及任务：`id` 为任务 ID，所属项目由上层查库补齐。
+    Task {
+        /// 任务 ID
+        id: String,
+    },
+    /// 提及项目：`id` 为项目 ID，可直接作为上下文 project_id。
+    Project {
+        /// 项目 ID
+        id: String,
+    },
+}
+
+/// 从提及列表里取第一个可绑定的上下文目标。
+///
+/// 规则（用户拍板）：
+/// - 只认 Task / Project；Agent mention 与上下文无关，直接忽略；
+/// - 按正文出现顺序取**第一个**可绑定目标，其余一律忽略——「@ 多个对象
+///   不冲突就绑第一个」即此语义，不做跨目标一致性比对；
+/// - 空 id 视为无效，跳过。
+pub fn first_context_mention(mentions: &[MentionRef]) -> Option<ContextMention> {
+    mentions.iter().find_map(|m| match m.kind {
+        MentionKind::Task if !m.id.is_empty() => Some(ContextMention::Task { id: m.id.clone() }),
+        MentionKind::Project if !m.id.is_empty() => {
+            Some(ContextMention::Project { id: m.id.clone() })
+        }
+        _ => None,
+    })
+}
+
 /// chip 展示名：实时名优先，回退到文本里的快照名
 ///
 /// `agents` 为 id → 展示名的映射（前端传 Directory 目录，后端传 Agent 表查询结果）。

@@ -46,10 +46,11 @@ use dioxus_router::use_navigator;
 
 use crate::Route;
 use common::api::{
-    GetReceptionAgentResponse, GetWorkspaceMetricsRequest, WorkspaceMetricsResponse,
+    GetReceptionAgentResponse, GetWorkspaceMetricsRequest, RuntimeStatusRequest,
+    WorkspaceMetricsResponse,
 };
 
-use crate::api::hr::{enter_reflex, get_reception_agent};
+use crate::api::hr::{get_reception_agent, get_runtime_status};
 use crate::api::message::{load_latest_messages, load_older_messages, send_message_to_agent};
 use crate::api::project::{list_project_tasks, query_tasks};
 use crate::api::system::get_workspace_metrics;
@@ -59,14 +60,14 @@ use crate::hooks::use_attachments::{compose_outbound_content, use_attachment_com
 use crate::hooks::use_workspace_data::use_workspace_data;
 use crate::layouts::app_layout::AppLayout;
 use crate::store::auth::use_auth_state;
+use crate::store::reflex_launch::{ReflexLaunchRequest, use_reflex_launch};
 use crate::store::toast::use_toast;
 use crate::utils::mention::MentionKind;
 use crate::utils::{
     HISTORY_PAGE_SIZE, HISTORY_SCAN_MAX_PAGES, build_optimistic_user_msg, request_scope,
 };
 use common::api::{
-    AgentListItem, MessageListItem, PaginationParams, RuntimeModeRequest, SendMessageToAgentParams,
-    TaskQueryRequest,
+    AgentListItem, MessageListItem, PaginationParams, SendMessageToAgentParams, TaskQueryRequest,
 };
 use common::api::{PresenceDims, SceneAttention, SceneEntity, SceneEntityKind};
 use wasm_bindgen::{JsCast, closure::Closure};
@@ -127,20 +128,28 @@ pub fn Workspace(view: Option<String>) -> Element {
     // 附件上传：与对话页共用同一套状态机（回形针 / 粘贴 / 拖放）
     let attachments = use_attachment_composer(toast);
 
-    // 反射模式紧凑入口（?view=reflex:<id>）：进入时确保 Agent 状态位为 reflex。
-    // 视图层完全复用专注模式（reflex: 解码为 AgentDetail），这里只补状态切换。
-    // enter_reflex 幂等，重复进入 / 刷新都安全。
+    // 反射模式紧凑入口（?view=reflex:<id>）：投递启动请求，但已在反射时跳过。
+    // ⚠️ 深链 ?view= 本质是「视图状态」（刷新/分享恢复），不是「主动进入反射」的动作。
+    // 弹窗进入成功后会 navigate 到 reflex: 深链，若这里无条件弹窗，就会出现
+    // 「刚进入反射 → 跳转 → 又弹一个『正在反射模式中，请先退出』」的重复弹窗。
+    // 因此先查 get_runtime_status：已在 Reflex 就直接展示视图，不再投递；只有
+    // 尚未进入时才弹启动窗（锁项目 / 选任务 / 留空新建）。
+    // 主动入口（任务卡片 ⚡ / runtime_panel / dock）各自投递，不依赖本 effect。
     // reflex_entry 记住「当前 URL 是不是 reflex 深链」：专注页切回常规时据此把
-    // URL 改写为 agent:<id>，否则刷新又会被本 effect 切回反射。
+    // URL 改写为 agent:<id>，否则刷新又会被本 effect 弹窗。
     let mut reflex_entry = use_signal(|| reflex_target_from_query(&view));
+    let mut reflex_launch = use_reflex_launch();
     use_effect(use_reactive!(|view| {
         let target = reflex_target_from_query(&view);
         reflex_entry.set(target.clone());
         if let Some(aid) = target {
             spawn(async move {
-                match enter_reflex(RuntimeModeRequest { id: aid }).await {
-                    Ok(resp) => toast.success(&resp.message),
-                    Err(e) => toast.error(format!("进入反射模式失败: {}", e)),
+                let already = get_runtime_status(RuntimeStatusRequest { id: aid.clone() })
+                    .await
+                    .map(|s| s.mode == "reflex")
+                    .unwrap_or(false);
+                if !already {
+                    reflex_launch.set(Some(ReflexLaunchRequest::new(aid)));
                 }
             });
         }

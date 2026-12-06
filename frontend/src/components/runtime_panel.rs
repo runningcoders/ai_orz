@@ -7,9 +7,10 @@
 //!
 //! 轮询策略：Busy 时 3 秒，Idle/Resting 时 30 秒降频。
 
-use crate::api::hr::{cancel_thinking, enter_reflex, exit_reflex, get_runtime_status};
+use crate::api::hr::{cancel_thinking, exit_reflex, get_runtime_status};
 use crate::components::confirm_dialog::ConfirmDialog;
 use crate::components::hud::{HudPanel, HudProgress};
+use crate::store::reflex_launch::{ReflexLaunchRequest, use_reflex_launch};
 use crate::store::toast::use_toast;
 use crate::utils::number::format_compact_count;
 use common::api::{
@@ -31,6 +32,7 @@ pub struct RuntimePanelProps {
 #[component]
 pub fn RuntimePanel(props: RuntimePanelProps) -> Element {
     let toast = use_toast();
+    let mut reflex_launch = use_reflex_launch();
     let mut status = use_signal(|| Option::<RuntimeStatusResponse>::None);
     let mut loading = use_signal(|| true);
     let mut show_cancel_confirm = use_signal(|| false);
@@ -93,7 +95,8 @@ pub fn RuntimePanel(props: RuntimePanelProps) -> Element {
         });
     };
 
-    // 运行模式切换：后端同步翻状态位并启停常驻会话
+    // 运行模式切换：进入统一走全局入口弹窗（按当前模式展示退出确认 / 开启选择）；
+    // 退出保持本地即时切换。
     let agent_id_for_mode = props.agent_id.clone();
     let on_toggle_mode = move |_| {
         let target_reflex = status()
@@ -101,14 +104,18 @@ pub fn RuntimePanel(props: RuntimePanelProps) -> Element {
             .map(|s| s.mode != "reflex")
             .unwrap_or(true);
         let aid = agent_id_for_mode.clone();
+        if target_reflex {
+            reflex_launch.set(Some(ReflexLaunchRequest::new(aid)));
+            return;
+        }
         switching_mode.set(true);
         spawn(async move {
-            let result = if target_reflex {
-                enter_reflex(RuntimeModeRequest { id: aid }).await
-            } else {
-                exit_reflex(RuntimeModeRequest { id: aid }).await
-            };
-            match result {
+            match exit_reflex(RuntimeModeRequest {
+                id: aid,
+                ..Default::default()
+            })
+            .await
+            {
                 Ok(resp) => {
                     toast.success(&resp.message);
                     // 立即回显，不等下一次轮询（idle 时轮询间隔 30s）

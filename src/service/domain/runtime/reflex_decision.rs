@@ -1282,6 +1282,12 @@ fn resolve_action_tool_calls(game_id: &str, action_key: &str) -> Vec<(String, se
 
 /// 把开放结构的刺激摊平成规则集事实：`source` / `kind` 是两个固定键，
 /// payload 的字段平铺覆盖同名键（上层约定，pkg 不解释语义）。
+///
+/// ⚠️ Shell 工具结果形如 `{success, exit_code, stdout: "<JSON 文本>", ...}`，
+/// `payload_pointer=/stdout` 抠出的是字符串，直接摊平规则集读不到游戏状态。
+/// 这里在对象字段平铺之后追加一步：若存在 `stdout` 字符串且能解析为 JSON **对象**，
+/// 把其字段再平铺一层（键冲突时内层优先，CLI 的 compact 状态即由此进入 facts）。
+/// 不是 Shell 结果 / stdout 非 JSON 对象时行为与原来一致，不猜不报错。
 fn signal_facts(signal: &SensorSignal) -> Facts {
     let mut facts = Facts::new();
     facts.insert("source".to_string(), serde_json::json!(signal.source));
@@ -1289,6 +1295,14 @@ fn signal_facts(signal: &SensorSignal) -> Facts {
     if let Some(obj) = signal.payload.as_object() {
         for (key, value) in obj {
             facts.insert(key.clone(), value.clone());
+        }
+        if let Some(stdout) = obj.get("stdout").and_then(|value| value.as_str())
+            && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(stdout)
+            && let Some(inner) = parsed.as_object()
+        {
+            for (key, value) in inner {
+                facts.insert(key.clone(), value.clone());
+            }
         }
     }
     facts

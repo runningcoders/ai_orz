@@ -91,11 +91,52 @@ pub struct RuntimeModeRequest {
     /// Agent ID
     #[param(source = "path")]
     pub id: String,
+    /// 进入反射模式时绑定的项目 ID（可选，query 参数）
+    ///
+    /// 从任务卡片快捷进入时携带，让会话复用已有任务上下文而非新建宿主任务。
+    /// 两个上下文字段须成对出现；只给其一按「未指定」处理。exit-reflex 忽略此字段。
+    #[param(source = "query")]
+    pub project_id: Option<String>,
+    /// 进入反射模式时绑定的任务 ID（可选，query 参数）
+    ///
+    /// 语义同 [`Self::project_id`]，须与之成对出现。
+    #[param(source = "query")]
+    pub task_id: Option<String>,
+    /// 新建宿主任务时的自定义标题（可选，query 参数）
+    ///
+    /// 仅在未指定 task_id、由后端新建宿主任务时生效；留空则按本地日期时间
+    /// （`YYYY-MM-DD HH:MM`）生成默认标题。复用已有任务时被忽略。
+    #[param(source = "query")]
+    pub task_title: Option<String>,
 }
 
 /// Agent 工具面自切运行模式的请求（无参数：目标恒为调用 Agent 自身）
 #[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema, Params)]
 pub struct SelfRuntimeModeRequest {}
+
+/// 已在反射模式、显式请求切换任务时的冲突详情
+///
+/// 前端据此弹窗展示「旧会话是什么」，让用户选「取消」或「退出」。后端本次不做任何
+/// 状态变更——切换流程目前只有「退出 → 重进」一条，静默重绑会丢旧会话的关键帧与产物快照。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ReflexSwitchInfo {
+    /// 当前反射会话绑定的项目 ID（无会话 / 未绑定时为 None）
+    pub bound_project_id: Option<String>,
+    /// 当前反射会话绑定的任务 ID
+    pub bound_task_id: Option<String>,
+    /// 当前 Agent 运行时状态（idle / busy / resting）
+    pub runtime_state: String,
+    /// 当前正在处理的消息 ID（仅 Busy 时有值）
+    pub current_message_id: Option<String>,
+    /// 运行时关联的任务 ID（慢通道上下文，可能与会话绑定不同）
+    pub runtime_task_id: Option<String>,
+    /// 运行时关联的项目 ID
+    pub runtime_project_id: Option<String>,
+    /// 请求切换到的目标项目 ID
+    pub target_project_id: String,
+    /// 请求切换到的目标任务 ID
+    pub target_task_id: String,
+}
 
 /// 运行模式切换响应
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -106,6 +147,12 @@ pub struct RuntimeModeResponse {
     pub mode: String,
     /// 描述信息（幂等重复切换也会明确回显）
     pub message: String,
+    /// 切换冲突详情（仅 enter-reflex 遇到「已在 Reflex + 显式不同任务」时有值）
+    ///
+    /// 有值时 `mode` 仍是 `reflex`，表示本次**没有**切换成功；前端必须先让用户退出
+    /// 旧会话，再带原参数重新点击重进。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub switch_required: Option<ReflexSwitchInfo>,
 }
 
 /// GET /agents/runtime-list 请求参数（全部 query 参数）

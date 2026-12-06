@@ -89,7 +89,7 @@ async fn supervisor_recovers_crashed_session_only_while_mode_is_reflex() {
     host.start_supervisor();
 
     let agent_id = "agent-supervisor-test";
-    AgentRuntimeStateManager::global().enter_reflex(agent_id);
+    AgentRuntimeStateManager::global().enter_reflex(agent_id, None, None);
     tokio::time::sleep(Duration::from_millis(700)).await;
     assert!(
         host.has_session(agent_id),
@@ -112,7 +112,7 @@ async fn supervisor_recovers_crashed_session_only_while_mode_is_reflex() {
     );
 
     host.stop_supervisor().await;
-    AgentRuntimeStateManager::global().enter_reflex(agent_id);
+    AgentRuntimeStateManager::global().enter_reflex(agent_id, None, None);
     tokio::time::sleep(Duration::from_millis(700)).await;
     assert!(
         !host.has_session(agent_id),
@@ -129,7 +129,7 @@ struct StubArtifactStore {
 
 #[async_trait]
 impl ReflexArtifactStore for StubArtifactStore {
-    async fn load(&self, _agent_id: &str) -> Result<ReflexArtifact, String> {
+    async fn load(&self, _ctx: &RequestContext, _agent_id: &str) -> Result<ReflexArtifact, String> {
         self.current
             .lock()
             .unwrap_or_else(|e| e.into_inner())

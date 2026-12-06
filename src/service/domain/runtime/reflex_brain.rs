@@ -17,7 +17,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use common::api::PaginationParams;
-use common::enums::ArtifactSourceType;
+use common::enums::{ArtifactSourceType, MessageRole, MessageType};
 
 use crate::models::artifact::Artifact;
 use crate::models::reflex_artifact::{
@@ -31,8 +31,11 @@ use crate::pkg::adapter::game::GameProtocol;
 use crate::pkg::reflex::bridge::{ReflexArtifactStore, ReflexBrainHook};
 use crate::pkg::reflex::frame_buffer::ReflexKeyFrameBuffer;
 use crate::pkg::reflex::stream::{GuidanceItem, SharedGuidanceStream};
+use crate::service::dal::agent::AgentFetchOptions;
 use crate::service::dal::artifact::ArtifactQuery;
+use crate::service::domain::message::{SendToAgentCommand, SendToUserCommand};
 use crate::service::domain::runtime::RuntimeDomainImpl;
+use crate::service::domain::runtime::reflex_guidance::ReflexReplyTarget;
 
 #[derive(Debug)]
 pub struct ReflexBridgeImpl {
@@ -43,12 +46,92 @@ impl ReflexBridgeImpl {
     pub(crate) fn new(domain: Arc<RuntimeDomainImpl>) -> Self {
         Self { domain }
     }
+
+    /// 把 Reflex Final 回写给触发者。
+    ///
+    /// 与常规 Consumer 的 Final 处理同语义：**Final 正文即答复**，框架不改写一个字；
+    /// `NO_REPLY` 哨兵、系统来源、自触发、知会类消息都不回发。内部指令（退出复盘 /
+    /// 调参）没有来源消息（`target = None`），Final 只做面板展示。
+    async fn reply_final(
+        &self,
+        ctx: &RequestContext,
+        agent_id: &str,
+        project_id: &str,
+        task_id: &str,
+        target: Option<&ReflexReplyTarget>,
+        final_content: Option<String>,
+    ) {
+        let (Some(target), Some(content)) = (target, final_content) else {
+            return;
+        };
+        let content = content.trim();
+        if !target.needs_reply(content, agent_id) {
+            return;
+        }
+        // 先绑定 Arc 再取 delivery：直接链式调用会让临时 Arc 在 await 前被 drop。
+        let message_domain = crate::service::domain::message::domain();
+        let result = match target.from_role {
+            MessageRole::User => message_domain
+                .delivery()
+                .send_to_user(
+                    ctx.clone(),
+                    SendToUserCommand {
+                        from_agent_id: agent_id,
+                        to_user_id: &target.from_id,
+                        content,
+                        project_id: Some(project_id),
+                        task_id: Some(task_id),
+                        reply_to_id: Some(&target.reply_to_id),
+                    },
+                )
+                .await
+                .map(|_| ()),
+            MessageRole::Agent => message_domain
+                .delivery()
+                .send_to_agent(
+                    ctx.clone(),
+                    SendToAgentCommand {
+                        from_id: agent_id,
+                        from_role: MessageRole::Agent,
+                        to_agent_id: &target.from_id,
+                        content,
+                        project_id: Some(project_id),
+                        task_id: Some(task_id),
+                        reply_to_id: Some(&target.reply_to_id),
+                        external: Default::default(),
+                        attachment_ids: None,
+                        message_type: MessageType::Text,
+                    },
+                )
+                .await
+                .map(|_| ()),
+            MessageRole::System => Ok(()),
+        };
+        match result {
+            Ok(()) => crate::sys_info!(
+                ctx,
+                "reflex_final_replied",
+                agent_id = %agent_id,
+                to_id = %target.from_id,
+                reply_to_id = %target.reply_to_id,
+                "Reflex Final 已自动回写触发者"
+            ),
+            Err(e) => crate::sys_warn!(
+                ctx,
+                "reflex_final_reply_failed",
+                agent_id = %agent_id,
+                to_id = %target.from_id,
+                err = %e,
+                "Reflex Final 回写失败（思考已完成，工具副作用不受影响）"
+            ),
+        }
+    }
 }
 
 #[async_trait]
 impl ReflexArtifactStore for ReflexBridgeImpl {
-    async fn load(&self, agent_id: &str) -> Result<ReflexArtifact, String> {
-        load_workspace(agent_id).await
+    async fn load(&self, ctx: &RequestContext, agent_id: &str) -> Result<ReflexArtifact, String> {
+        load_workspace(&ctx.uid(), agent_id).await
     }
 
     async fn load_scoped(
@@ -145,7 +228,7 @@ pub(crate) async fn load_from_task(
     let Some(index_artifact) = find(REFLEX_ARTIFACT_NAME) else {
         // 新任务尚未发布过产物：回退工作区暂存。一旦索引注册进任务，
         // 后续一律以任务产物为准，避免工作区残留覆盖权威内容。
-        return load_workspace(agent_id).await;
+        return load_workspace(&ctx.uid(), agent_id).await;
     };
 
     let base = crate::config::get().base_data_path();
@@ -184,9 +267,14 @@ pub(crate) async fn load_from_task(
 /// 仅用于：① 新任务尚未发布产物的首次加载兜底；② 未绑定任务上下文的模式入口。
 /// 任何一步解析/读取失败都返回 `Err(原因)`——宿主据此**保留上一版快照**，绝不拿
 /// 半份或坏内容覆盖运行中的产物，并把原因发回 Agent 修正。
-pub(crate) async fn load_workspace(agent_id: &str) -> Result<ReflexArtifact, String> {
+pub(crate) async fn load_workspace(
+    user_id: &str,
+    agent_id: &str,
+) -> Result<ReflexArtifact, String> {
     let base = crate::config::get().base_data_path();
-    let index_path = artifact_path(&base, agent_id);
+    // ⚠️ FS 工具把产物写在用户维度私有工作区 `users/{uid}/agents/{aid}/work/reflex/`；
+    // 这里必须同口径，否则索引永远读到系统维度的旧路径（生产已实测分裂）。
+    let index_path = artifact_path(&base, user_id, agent_id);
     let text = match tokio::fs::read_to_string(&index_path).await {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -210,7 +298,7 @@ pub(crate) async fn load_workspace(agent_id: &str) -> Result<ReflexArtifact, Str
     // 则拒绝替换。
     let mut bodies: Vec<String> = Vec::with_capacity(COMPILED_FILES.len());
     for filename in COMPILED_FILES {
-        let path = compiled_path(&base, agent_id, filename);
+        let path = compiled_path(&base, user_id, agent_id, filename);
         match tokio::fs::read_to_string(&path).await {
             Ok(body) => bodies.push(body),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => bodies.push(String::new()),
@@ -220,10 +308,14 @@ pub(crate) async fn load_workspace(agent_id: &str) -> Result<ReflexArtifact, Str
         }
     }
     // 协议快照是框架编译产物，缺失/非法只降级为空操作集，不阻断产物加载。
-    let protocol_text =
-        tokio::fs::read_to_string(compiled_path(&base, agent_id, REFLEX_PROTOCOL_FILE))
-            .await
-            .unwrap_or_default();
+    let protocol_text = tokio::fs::read_to_string(compiled_path(
+        &base,
+        user_id,
+        agent_id,
+        REFLEX_PROTOCOL_FILE,
+    ))
+    .await
+    .unwrap_or_default();
 
     finalize_artifact(
         artifact,
@@ -284,6 +376,23 @@ async fn read_task_text(artifact: &Artifact, base: &Path, label: &str) -> Result
 ///
 /// 返回通过形态校验、且 `game_id` 与技能名一致的原始协议；调用方负责编译注册
 /// （`on_changed`）或序列化为快照（编译发布）。
+/// 读取技能附件文本。
+///
+/// ⚠️ DAO 扫盘只预读主文件 `skill.md` 的 `content`，其余附件 `content` 恒为 None
+/// （契约见 `service/domain/hr/skill_attachment_test.rs`）。所以附件必须按扫盘给出的
+/// `abs_path` 读盘，绝不能用 `Skill::file_content()`——那会静默拿到 None。
+async fn read_skill_attachment_text(
+    files: &[crate::models::skill::SkillFile],
+    filename: &str,
+) -> Result<String, String> {
+    let Some(file) = files.iter().find(|f| f.filename == filename) else {
+        return Err(format!("技能缺少附件 {filename}"));
+    };
+    tokio::fs::read_to_string(&file.abs_path)
+        .await
+        .map_err(|e| format!("读取附件 {} 失败: {e}", file.abs_path.display()))
+}
+
 pub(crate) async fn load_game_protocols(
     ctx: &RequestContext,
     agent_id: &str,
@@ -339,13 +448,26 @@ pub(crate) async fn load_game_protocols(
         let Some(skill) = page.items.iter().find(|skill| skill.name() == name) else {
             continue;
         };
-        let Some(text) = skill
-            .file_content(GAME_PROTOCOL_FILE)
-            .map(str::trim)
-            .filter(|text| !text.is_empty())
-        else {
-            continue;
+        // ⚠️ 协议是技能附件，content 恒为 None——必须走 abs_path 读盘（见
+        // read_skill_attachment_text）。用 file_content() 会静默拿到 None，
+        // 发布出 bindings={} 的空协议，游戏永远命中兜底 Wait（2026-12-06 实证）。
+        let text = match read_skill_attachment_text(&skill.files, GAME_PROTOCOL_FILE).await {
+            Ok(text) => text,
+            Err(e) => {
+                crate::sys_warn!(
+                    ctx,
+                    "reflex_protocol_file_unreadable",
+                    skill = %name,
+                    err = %e,
+                    "反射技能协议附件不可读，跳过协议注册"
+                );
+                continue;
+            }
         };
+        let text = text.trim();
+        if text.is_empty() {
+            continue;
+        }
         let protocol = match GameProtocol::from_json(text) {
             Ok(protocol) => protocol,
             Err(e) => {
@@ -394,7 +516,10 @@ impl ReflexBrainHook for ReflexBridgeImpl {
     ) {
         // 正文唯一源头是 messages 表：signal 只带 message_id，worker 按 id 读出
         // 首条并把游标立在它上面；内部指令（退出复盘）不落库，直给 inline 正文。
-        let (guidance, inbox, scene, trigger_id, images) = if let Some(inline) = &item.inline {
+        // 第六项是 Final 回写所需的来源身份：内部指令没有来源消息，不回发。
+        let (guidance, inbox, scene, trigger_id, images, reply_target) = if let Some(inline) =
+            &item.inline
+        {
             (
                 inline.clone(),
                 None,
@@ -403,6 +528,7 @@ impl ReflexBrainHook for ReflexBridgeImpl {
                     .unwrap_or(crate::models::prompt_builder::ReflexPromptScene::Review),
                 None,
                 item.images.clone(),
+                None,
             )
         } else {
             let Some(msg) = crate::service::dal::message::dal()
@@ -450,6 +576,12 @@ impl ReflexBrainHook for ReflexBridgeImpl {
                     }
                 }
             }
+            let reply_target = ReflexReplyTarget {
+                from_id: msg.po.from_id.clone(),
+                from_role: msg.from_role(),
+                message_type: msg.po.message_type,
+                reply_to_id: msg.po.id.clone(),
+            };
             (
                 msg.content().to_string(),
                 Some(inbox),
@@ -457,15 +589,54 @@ impl ReflexBrainHook for ReflexBridgeImpl {
                     .unwrap_or(crate::models::prompt_builder::ReflexPromptScene::Guidance),
                 Some(msg.po.id.clone()),
                 images,
+                Some(reply_target),
             )
         };
         if guidance.trim().is_empty() {
             return;
         }
+        // ⚠️ Agent 装配必须走 HR domain：DAL 的 get_agent 不处理
+        // `with_tools/with_skills`，会让 Reflex 大脑拿到 0 工具，模型只能把工具调用
+        // 写成纯文本（生产实测 tool_count=0）。装配结果由调用方作为参数传入，
+        // 遵守「域之间只通过参数交互」。
+        let agent = match crate::service::domain::hr::domain()
+            .agent_manage()
+            .get_agent(
+                ctx.clone(),
+                agent_id,
+                AgentFetchOptions {
+                    with_tools: Some(true),
+                    with_skills: Some(true),
+                    ..Default::default()
+                },
+            )
+            .await
+        {
+            Ok(Some(agent)) => agent,
+            Ok(None) => {
+                crate::sys_warn!(
+                    ctx,
+                    "reflex_brain_agent_missing",
+                    agent_id = %agent_id,
+                    "Reflex Agent 不存在，跳过本轮"
+                );
+                return;
+            }
+            Err(e) => {
+                crate::sys_warn!(
+                    ctx,
+                    "reflex_brain_agent_load_failed",
+                    agent_id = %agent_id,
+                    err = %e,
+                    "HR domain 装配 Reflex Agent 失败，跳过本轮"
+                );
+                return;
+            }
+        };
         // 进入循环 = 真正开始消费，此时才翻终态（投递时不翻，保证循环兜底能拉到）。
-        if let Some(id) = trigger_id
+        if let Some(id) = &trigger_id
             && let Err(e) = crate::service::dal::message::dal()
-                .update_status(ctx.clone(), &id, common::enums::MessageStatus::Processed)
+                .update_status(ctx.clone(), id, common::enums::MessageStatus::Processed)
                 .await
         {
             crate::sys_warn!(
@@ -487,13 +658,14 @@ impl ReflexBrainHook for ReflexBridgeImpl {
         };
         // 上层已分发完毕，这里只落一次实现调用，不再经 RuntimeAwakening 门面。
         // inbox 透传给思考循环：每轮 LLM 前按游标查库，把思考期间新到的消息追加进对话。
-        if let Err(e) = self
+        match self
             .domain
             .run_reflex_guidance_impl(
                 ctx.clone(),
                 agent_id,
                 super::reflex_guidance::ReflexGuidanceInput {
                     guidance: &guidance,
+                    agent,
                     project_id: &item.project_id,
                     task_id: &item.task_id,
                     inbox: inbox.as_ref(),
@@ -501,17 +673,31 @@ impl ReflexBrainHook for ReflexBridgeImpl {
                     run_id: &run_id,
                     key_frames: key_frames.cloned(),
                     images: &images,
+                    busy_message_id: trigger_id.as_deref(),
                 },
             )
             .await
         {
-            crate::sys_warn!(
+            Ok(final_content) => {
+                // Final 正文即答复：与常规 Consumer 同语义（NO_REPLY 不回发），
+                // 发不出去只告警，不影响本轮思考已完成的工具副作用。
+                self.reply_final(
+                    ctx,
+                    agent_id,
+                    &item.project_id,
+                    &item.task_id,
+                    reply_target.as_ref(),
+                    final_content,
+                )
+                .await;
+            }
+            Err(e) => crate::sys_warn!(
                 ctx,
                 "reflex_brain_failed",
                 agent_id = %agent_id,
                 err = %e,
                 "旁路大脑反思失败（工具调用可能已部分落盘，Final 报告未产出）"
-            );
+            ),
         }
     }
 
@@ -537,3 +723,7 @@ impl ReflexBrainHook for ReflexBridgeImpl {
             .await;
     }
 }
+
+#[cfg(test)]
+#[path = "reflex_brain_tests.rs"]
+mod tests;

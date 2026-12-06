@@ -83,11 +83,19 @@ pub trait RuntimeDomain: Send + Sync + Debug {
 
     /// 进入反射模式（翻正交状态位 + 确保会话启动；不抢占 Busy）
     ///
-    /// 幂等：已经是 Reflex 时返回 `Unchanged(Reflex)`；目标不存在返回 `NotFound`。
+    /// 幂等：已是 Reflex 且未显式换任务时返回 `Unchanged(Reflex)`；目标不存在返回 `NotFound`。
+    ///
+    /// `project_id`/`task_id` 可选：成对传入时未在 Reflex 则复用该任务上下文（不新建
+    /// 宿主任务）；**已在 Reflex 且目标不同时返回 `SwitchRequired`，不做任何重绑**——
+    /// 切换流程是「先退出旧会话、再带上下文重进」，静默重绑会丢旧会话的关键帧与产物快照。
+    /// 不传时保持原语义（首次新建、重复进入幂等不重绑）。
     async fn enter_reflex(
         &self,
         ctx: RequestContext,
         agent_id: &str,
+        project_id: Option<&str>,
+        task_id: Option<&str>,
+        task_title: Option<&str>,
     ) -> Result<mode::RuntimeModeOutcome>;
 
     /// 退出反射模式（只清状态位，不取消正在跑的慢通道思考）
@@ -900,8 +908,12 @@ impl RuntimeDomain for RuntimeDomainImpl {
         &self,
         ctx: RequestContext,
         agent_id: &str,
+        project_id: Option<&str>,
+        task_id: Option<&str>,
+        task_title: Option<&str>,
     ) -> Result<mode::RuntimeModeOutcome> {
-        self.enter_reflex_impl(ctx, agent_id).await
+        self.enter_reflex_impl(ctx, agent_id, project_id, task_id, task_title)
+            .await
     }
 
     async fn exit_reflex(

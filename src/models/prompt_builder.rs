@@ -500,8 +500,9 @@ pub trait PromptBuilder: Send + Sync {
     ///
     /// `guidance` 是触发本次旁路思考的用户指导正文（已由调用方脱敏 / 截断）；
     /// `fs_path` 是 `fs_write.path`（相对 agent workspace），`source_path` 是
-    /// `register_artifact_from_path.source_path`（相对 agent 数据目录）——同一个
-    /// 固定锚点的两种相对写法，提示 Agent 用工具写文件并注册为任务产物。
+    /// `register_artifact_from_path.source_path`（相对用户维度 agent 根
+    /// `users/{uid}/agents/{agent_id}`，带 `work/` 前缀）——同一个固定锚点的
+    /// 两种相对写法，提示 Agent 用工具写文件并注册为任务产物。
     /// `project_id` / `task_id` 是进入 reflex 时绑定的会话上下文，直接给产物工具用，
     /// 不必让模型自己找项目。与意图分析同构：公共 System 逐字节复用
     /// `awaken_system_part`，场景指令只追加在 User，保证前缀缓存命中。

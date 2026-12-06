@@ -1938,6 +1938,9 @@ fn reflex_tail(
     out.push_str(
         "注册并挂 `reflex` tag。⚠️ Reflex 场景不放通 `tool_management`，**不要在旁路里造工具**。\n",
     );
+    out.push_str(
+        "- 工具不存在 / 未绑定 / 未挂 `reflex` tag 时**立即停**：用 `send_message` 给发起用户发一条完整清单（工具名、协议、配置、参数 schema、tag `reflex`、绑定到本 Agent），等用户回复「已创建并绑定」后再继续；不要用 shell/browser 绕过，不要循环重试或伪造 binding。拿不到 user_id 就把同一段作为本轮最终答复。\n",
+    );
     out.push_str("- `interval_ms` 钳在 500~60000ms：开局前用慢间隔（如 3000ms）看界面找开局按钮；");
     out.push_str(
         "确认进入对局后按节奏调快——象棋这类慢节奏 3000~5000ms，炸弹人这类即时操作 500ms。\n",
@@ -1986,7 +1989,13 @@ fn reflex_tail(
             out.push_str("target=`definition`/`fragment`/`set`，name=配置名，payload=载荷）与 ");
             out.push_str("reflection（结论）。这两项**不参与快判**，只供退出复盘时参考。\n");
             out.push_str("5. 最终回答给用户一份简短说明：本次改了哪些产物、下一帧按什么执行；");
-            out.push_str("**不要在最终回答里重复输出索引 JSON**——它已由上面的 fs_write 落盘。\n\n");
+            out.push_str("**不要在最终回答里重复输出索引 JSON**——它已由上面的 fs_write 落盘。\n");
+            out.push_str("## 给用户答复的方式（二选一）\n");
+            out.push_str(
+                "- 方式一：思考中用 `send_to_user`（Send Chat Message 工具）主动把话发给用户；\n",
+            );
+            out.push_str("- 方式二：直接把要保留 / 发给用户的话写清楚在最终响应里，框架会像常规流程的 final 一样，把 Final 正文自动回一条消息给本条消息的发送者。\n");
+            out.push_str("⚠️ 两种方式不要重复投递同一份内容。确实无需回复时，最终响应恰好只输出 `NO_REPLY`（独占全文、不加标点或解释），框架不会回发。\n\n");
         }
         crate::models::prompt_builder::ReflexPromptScene::Review => {
             out.push_str("## 本次任务：复盘总结与沉淀\n");
@@ -2008,7 +2017,8 @@ fn reflex_tail(
             out.push_str("规则集名不能以 `builtin.` 开头，拿不到 expected_updated_at 传 null。\n");
             out.push_str("3. 最终回答给用户一份**复盘报告**：本次改了哪些产物 / 动作 / 战术、");
             out.push_str("总结了哪些规律、沉淀了哪些知识与技能，让用户据此确认；");
-            out.push_str("**不要在最终回答里重复输出索引 JSON**——它已由上面的 fs_write 落盘。\n\n");
+            out.push_str("**不要在最终回答里重复输出索引 JSON**——它已由上面的 fs_write 落盘。\n");
+            out.push_str("⚠️ 复盘由内部指令触发、没有对话发送者：Final 只在面板展示，**不会**自动回消息；确需告知用户时用 `send_to_user` 主动发。\n\n");
         }
     }
 

@@ -16,8 +16,18 @@ pub struct CreateToolRequest {
     /// Tool protocol type
     pub protocol: ToolProtocol,
     /// Protocol configuration JSON
+    ///
+    /// ⚠️ 必须是 JSON 对象，**不是** JSON 字符串。模型常把整个 config
+    /// 序列化成转义字符串，Shell 工具随后在 `shell_tool.rs` 反序列化时失败；
+    /// create/update 入口用 `normalize_tool_config` 兜底解析为对象。
+    #[schemars(with = "Option<serde_json::Map<String, serde_json::Value>>")]
     pub config: Option<serde_json::Value>,
     /// Parameters JSON Schema (required for dynamic tools, optional for built-in tools)
+    ///
+    /// ⚠️ 必须是 JSON 对象且根部 `type: "object"`，**不是** JSON 字符串；
+    /// create/update 入口共用 `validate_tool_parameters_schema` 对字符串直接拒绝。
+    /// 无参工具写 `{"type":"object","properties":{}}`。
+    #[schemars(with = "Option<serde_json::Map<String, serde_json::Value>>")]
     pub parameters_schema: Option<serde_json::Value>,
     /// Tags list for capability matching and filtering
     pub tags: Option<Vec<String>>,
@@ -367,8 +377,12 @@ pub struct UpdateToolRequest {
     /// New control mode: auto (rig native) / manual (custom pipeline)
     pub control_mode: Option<ControlMode>,
     /// New protocol configuration JSON
+    ///
+    /// ⚠️ 必须是 JSON 对象，不是 JSON 字符串（同 create）；入口兜底解析转义字符串。
+    #[schemars(with = "Option<serde_json::Map<String, serde_json::Value>>")]
     pub config: Option<serde_json::Value>,
-    /// New parameters JSON Schema
+    /// New parameters JSON Schema — 必须是 JSON 对象（根部 `type: "object"`），不是 JSON 字符串
+    #[schemars(with = "Option<serde_json::Map<String, serde_json::Value>>")]
     pub parameters_schema: Option<serde_json::Value>,
     /// New tags list
     pub tags: Option<Vec<String>>,

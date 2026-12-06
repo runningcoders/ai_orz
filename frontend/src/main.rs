@@ -16,8 +16,10 @@ use wasm_bindgen::JsCast;
 #[allow(unused_imports)]
 use store::auth::AuthState;
 use store::directory::use_provide_directory;
+use store::reflex_launch::use_provide_reflex_launch;
 use store::toast::use_provide_toast;
 
+use crate::components::reflex_launch_modal::ReflexLaunchModal;
 use crate::components::toast::ToastContainer;
 use crate::hooks::{use_login_liveness, use_provide_theme};
 use crate::pages::Route;
@@ -33,6 +35,8 @@ fn App() -> Element {
     let _theme_ctrl = use_provide_theme();
     // 全局名称目录（Agent 名 / 用户名）：供消息气泡渲染发送者真实名字，一次加载全站共享
     let _directory = use_provide_directory();
+    // 反射模式启动弹窗：所有入口只投递请求，由全局弹窗统一锁定项目 / 选任务 / 拦截切换
+    let _reflex_launch = use_provide_reflex_launch();
 
     // 全生命周期登录态探活（切 tab 回来 / 最小化恢复 / 10 分钟发呆都会自检，
     // 假登录态不必等到切路由或用户点击才被发现；未登录时零请求开销）。
@@ -59,6 +63,7 @@ fn App() -> Element {
     rsx! {
         document::Title { "AI Orz - AI 代理执行框架" }
         Router::<Route> {}
+        ReflexLaunchModal {}
         ToastContainer {}
     }
 }

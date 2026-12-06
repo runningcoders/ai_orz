@@ -1,6 +1,7 @@
 use super::{
     REFLEX_COMPILED_RULESET_FILE, REFLEX_GAME_MANUAL_FILE, REFLEX_MANUAL_FILE, ReflexPollSpec,
-    RulesetChange, RulesetSuggestion, RulesetTarget, compiled_fs_path, compute_build,
+    RulesetChange, RulesetSuggestion, RulesetTarget, artifact_path, compiled_fs_path,
+    compiled_path, compute_build,
 };
 
 #[test]
@@ -146,4 +147,24 @@ fn build_changes_with_any_compiled_body_and_is_stable() {
     assert_ne!(b, compute_build("m1", "g2", "r1"));
     assert_ne!(b, compute_build("m1", "g1", "r2"));
     assert!(b.starts_with('b'));
+}
+
+/// 产物锚点必须与 fs_write / 产物注册同口径（用户维度私有工作区），
+/// 否则大脑读不到索引、编译发布也读不到暂存正文。
+#[test]
+fn compiled_paths_anchor_to_user_private_workspace() {
+    let base = std::path::Path::new("/data/.ai_orz");
+    let index = artifact_path(base, "user-7", "agent-9");
+    assert_eq!(
+        index,
+        std::path::PathBuf::from(
+            "/data/.ai_orz/users/user-7/agents/agent-9/work/reflex/artifact.json"
+        )
+    );
+    assert_eq!(
+        compiled_path(base, "user-7", "agent-9", "manual.md"),
+        std::path::PathBuf::from("/data/.ai_orz/users/user-7/agents/agent-9/work/reflex/manual.md")
+    );
+    // 不同用户同 id 的 Agent 必须落在不同根，杜绝跨用户读到产物。
+    assert_ne!(index, artifact_path(base, "user-8", "agent-9"));
 }

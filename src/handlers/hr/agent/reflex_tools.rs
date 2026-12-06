@@ -24,7 +24,7 @@ fn outcome_response(outcome: RuntimeModeOutcome, agent_id: String) -> RuntimeMod
     RuntimeModeResponse {
         agent_id,
         mode: outcome.mode().as_str().to_string(),
-        message: match outcome {
+        message: match &outcome {
             RuntimeModeOutcome::Entered => "已进入反射模式（快通道会话已启动）".to_string(),
             RuntimeModeOutcome::Exited => "已退出反射模式，回到常规模式".to_string(),
             RuntimeModeOutcome::Unchanged(mode) => {
@@ -35,7 +35,12 @@ fn outcome_response(outcome: RuntimeModeOutcome, agent_id: String) -> RuntimeMod
                 };
                 format!("Agent 已处于{label}")
             }
+            // 工具自切不带显式上下文，不会产生该分支；兜底文案保持与 REST 一致。
+            RuntimeModeOutcome::SwitchRequired(_) => {
+                "Agent 已处于反射模式：请先退出当前会话，再重新进入目标任务".to_string()
+            }
         },
+        switch_required: None,
     }
 }
 
@@ -57,7 +62,10 @@ mod enter {
         _params: SelfRuntimeModeRequest,
     ) -> Result<RuntimeModeResponse> {
         let agent_id = self_agent_id(&ctx)?;
-        let outcome = domain().enter_reflex(ctx, &agent_id).await?;
+        // 工具自切不带上下文：沿用「首次新建、重复幂等」语义。
+        let outcome = domain()
+            .enter_reflex(ctx, &agent_id, None, None, None)
+            .await?;
         Ok(outcome_response(outcome, agent_id))
     }
 }

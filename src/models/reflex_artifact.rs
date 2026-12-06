@@ -17,7 +17,7 @@
 //! 优先级 / 置信度），那些已经写进 trace 与决策 DTO。
 //!
 //! ⚠️ **生效语义（工作区暂存 → 编译发布 → 任务产物权威）**：Agent 在
-//! `{agent}/work/reflex/` 自由编辑（暂存），注册索引 `artifact.json` 即触发编译发布：
+//! `users/{uid}/agents/{agent}/work/reflex/` 自由编辑（暂存），注册索引 `artifact.json` 即触发编译发布：
 //! 框架把三份正文与从技能协议编译出的 `protocol.json` 按名称约定 upsert 到**任务产物**，
 //! 之后宿主只从任务产物加载（`ReflexHost::refresh_artifact_scoped`）。任一产物变更即换
 //! 整份快照 + 失效规则集缓存；坏规则树保留上一版，不打断快通道。宿主不轮询文件 mtime。
@@ -78,14 +78,18 @@ pub const COMPILED_FILES: [&str; 3] = [
     REFLEX_COMPILED_RULESET_FILE,
 ];
 
-/// 产物锚点绝对路径：`{base}/agents/{agent_id}/work/reflex/artifact.json`
-pub fn artifact_path(base: &Path, agent_id: &str) -> PathBuf {
-    compiled_path(base, agent_id, REFLEX_ARTIFACT_FILE)
+/// 产物锚点绝对路径：`{base}/users/{uid}/agents/{agent_id}/work/reflex/artifact.json`
+///
+/// ⚠️ 必须与 `fs_write` / `register_artifact_from_path` 的**用户维度私有根**同口径：
+/// 旧实现落系统维度 `{base}/agents/{aid}/work/...`，与 Agent 实际写入路径分裂，
+/// 加载侧永远读不到索引（生产已实测）。
+pub fn artifact_path(base: &Path, user_id: &str, agent_id: &str) -> PathBuf {
+    compiled_path(base, user_id, agent_id, REFLEX_ARTIFACT_FILE)
 }
 
-/// 任一份编译产物的绝对路径。
-pub fn compiled_path(base: &Path, agent_id: &str, filename: &str) -> PathBuf {
-    crate::pkg::paths::agent_workspace(base, agent_id)
+/// 任一份编译产物的绝对路径（用户维度私有工作区）。
+pub fn compiled_path(base: &Path, user_id: &str, agent_id: &str, filename: &str) -> PathBuf {
+    crate::pkg::paths::user_agent_workspace(base, user_id, agent_id)
         .join(REFLEX_ARTIFACT_DIR)
         .join(filename)
 }
@@ -93,7 +97,8 @@ pub fn compiled_path(base: &Path, agent_id: &str, filename: &str) -> PathBuf {
 /// 产物锚点的 `fs_read` / `fs_write` 路径（相对 agent workspace）。
 pub const REFLEX_ARTIFACT_FS_PATH: &str = "reflex/artifact.json";
 
-/// 产物锚点的 `register_artifact_from_path.source_path`（相对 agent 数据目录）。
+/// 产物锚点的 `register_artifact_from_path.source_path`（相对用户维度 agent 根
+/// `users/{uid}/agents/{agent_id}`，保留 `work/` 前缀，与 fs_write 的落点对齐）。
 pub const REFLEX_ARTIFACT_SOURCE_PATH: &str = "work/reflex/artifact.json";
 
 /// 三份编译产物的 `fs_read` / `fs_write` 路径（相对 agent workspace）。
@@ -101,7 +106,7 @@ pub fn compiled_fs_path(filename: &str) -> String {
     format!("{REFLEX_ARTIFACT_DIR}/{filename}")
 }
 
-/// 三份编译产物注册任务产物时的 source_path（相对 agent 数据目录）。
+/// 三份编译产物注册任务产物时的 source_path（相对用户维度 agent 根，带 `work/` 前缀）。
 pub fn compiled_source_path(filename: &str) -> String {
     format!("work/{REFLEX_ARTIFACT_DIR}/{filename}")
 }

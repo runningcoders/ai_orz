@@ -592,7 +592,7 @@ impl ReflexHost {
         };
         let loaded = match scope {
             Some(scope) => store.load_scoped(ctx, agent_id, scope).await,
-            None => store.load(agent_id).await,
+            None => store.load(ctx, agent_id).await,
         };
         let artifact = match loaded {
             Ok(artifact) => artifact,
@@ -1080,7 +1080,8 @@ impl ReflexExecutor for ReflexBridgeExecutor {
                                     } else {
                                         match classify_frame(trace.sample_due, &decision) {
                                             Some(kind) => {
-                                                // 三类关键帧都入会话缓存（最多 5 帧）：
+                                                // 三类关键帧都入会话缓存（上限 KEY_FRAME_LIMIT，
+                                                // 进 prompt 时再按容量预算分档裁剪）：
                                                 // 下一帧小脑判断据此看到动作切换与调参的因果链。
                                                 self.key_frames.observe(ReflexKeyFrame::new(
                                                     trace.round,

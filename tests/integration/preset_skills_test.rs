@@ -115,6 +115,10 @@ async fn test_initialize_system_imports_preset_skills(pool: SqlitePool) {
         skill_ids.contains(&"TEMPLATE_PROJECT_CONTEXT_COGNITION"),
         "缺少预置技能：项目上下文认知"
     );
+    assert!(
+        skill_ids.contains(&"GAME_ONBOARDING_GUIDE"),
+        "缺少预置技能：游戏接入指南"
+    );
 
     // 验证 author_id 被替换为实际 owner（B 方案）
     let tool_skill = skills
@@ -237,15 +241,15 @@ async fn test_preset_skill_files_written(pool: SqlitePool) {
         memory_md.content.as_ref().unwrap().contains("# 记忆认知"),
         "记忆认知内容不正确"
     );
-    // 记忆认知应含「用户偏好沉淀」专节（组织级共享画像约定）
+    // 记忆认知应含「用户认知沉淀」专节（组织级共享画像约定；原「用户偏好沉淀」已扩维更名）
     let memory_content = memory_md.content.as_ref().unwrap();
     assert!(
-        memory_content.contains("用户偏好沉淀"),
-        "记忆认知应含用户偏好沉淀专节"
+        memory_content.contains("用户认知沉淀"),
+        "记忆认知应含用户认知沉淀专节"
     );
     assert!(
         memory_content.contains("user_preference"),
-        "用户偏好沉淀应约定 user_preference tag（tag 只表种类）"
+        "用户认知沉淀应约定 user_preference 偏好维度 tag（tag 只表种类）"
     );
 
     // 验证协作沟通
@@ -263,10 +267,10 @@ async fn test_preset_skill_files_written(pool: SqlitePool) {
         comm_md.content.as_ref().unwrap().contains("# 协作沟通"),
         "协作沟通内容不正确"
     );
-    // 协作沟通行为准则应含「留意用户偏好」条目
+    // 协作沟通行为准则应含「留意用户认知」条目（原「留意用户偏好」已随认知扩维更名）
     assert!(
-        comm_md.content.as_ref().unwrap().contains("留意用户偏好"),
-        "协作沟通行为准则应含留意用户偏好条目"
+        comm_md.content.as_ref().unwrap().contains("留意用户认知"),
+        "协作沟通行为准则应含留意用户认知条目"
     );
 }
 

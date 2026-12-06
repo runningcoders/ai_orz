@@ -35,9 +35,12 @@ use crate::service::domain::runtime::types::{ThinkLoopParams, ThinkLoopResult, T
 use common::enums::{MessageRole, MessageType, ThinkingScene};
 use common::error::{Result, err};
 
-/// 复盘期间占用 Busy 时使用的占位消息 ID（`current_message_id` 必须有值）。
-/// 仅用于「取消/撤回按消息反查」，不会与真实消息 ID 冲突。
+/// 内部旁路思考占用 Busy 时的占位消息 ID（`current_message_id` 必须有值）。
+///
+/// 外部指导走真实触发消息 ID（撤回可按消息反查到 Agent）；只有无来源的内部
+/// 复盘才用占位值。两个值都不会与真实消息 ID 冲突。
 const REFLEX_REVIEW_BUSY_ID: &str = "reflex-review";
+const REFLEX_GUIDANCE_BUSY_ID: &str = "reflex-guidance";
 
 /// Reflex 场景一次唤醒的生命周期实现
 pub(crate) struct ReflexLifecycle {
@@ -52,13 +55,18 @@ pub(crate) struct ReflexLifecycle {
     key_frames: Option<Arc<ReflexKeyFrameBuffer>>,
     /// 当帧视觉输入（游戏画面等），注入当前消息的多模态 part。
     images: Vec<crate::models::cortex_types::ImagePart>,
-    /// 复盘期间占用 Busy（drop 时释放）
-    review_busy: Option<BusyGuard>,
+    /// 外部指导的真实触发消息 ID：登记 Busy 时写入 `current_message_id`，
+    /// 撤回该消息可反查到正在思考的 Agent；内部复盘为 None。
+    busy_message_id: Option<String>,
+    /// 本次旁路大脑思考占用 Busy（drop 时释放）
+    scene_busy: Option<BusyGuard>,
     /// prepare 阶段装配好的初始消息 / 工具 / 运行时 / 策略
     initial_messages: Vec<ChatMessage>,
     tool_descriptors: Vec<ToolDescriptor>,
     think_runtime: Option<Arc<AgentThinkRuntime>>,
     policy: Option<Arc<dyn Policy>>,
+    /// execute 产出的 Final 正文：由调用方取走回写触发者，生命周期不负责投递。
+    final_content: Option<String>,
 }
 
 impl ReflexLifecycle {
@@ -73,6 +81,7 @@ impl ReflexLifecycle {
         scene: ReflexPromptScene,
         key_frames: Option<Arc<ReflexKeyFrameBuffer>>,
         images: Vec<crate::models::cortex_types::ImagePart>,
+        busy_message_id: Option<String>,
     ) -> Self {
         Self {
             domain,
@@ -84,12 +93,19 @@ impl ReflexLifecycle {
             scene,
             key_frames,
             images,
-            review_busy: None,
+            busy_message_id,
+            scene_busy: None,
             initial_messages: Vec::new(),
             tool_descriptors: Vec::new(),
             think_runtime: None,
             policy: None,
+            final_content: None,
         }
+    }
+
+    /// 取走 Final 正文（只取一次）：由调用方 bridge 回写触发者。
+    pub(crate) fn take_final_content(&mut self) -> Option<String> {
+        self.final_content.take()
     }
 }
 
@@ -106,31 +122,42 @@ impl AgentLifecycle for ReflexLifecycle {
     }
 
     async fn prepare(&mut self, turn: &mut LifecycleTurn) -> Result<()> {
-        // 复盘在「已退出反射模式」后运行，会和常规唤醒争同一个 Agent 的思考资源。
-        // 复盘期间占用 Busy：常规唤醒的 try_set_busy 会被拒、消息留在队列等复盘结束；
-        // 循环退出（含 ? 提前返回 / panic）时 guard drop → 清 think_runtime 并置 Idle。
-        // 已在 Busy / Resting 时不抢占：状态由原持有者收尾，复盘仍照常跑（退出不打断）。
-        self.review_busy = (self.scene == ReflexPromptScene::Review
-            && AgentRuntimeStateManager::global().try_set_busy(
+        // ⚠️ 反射模式是正交状态位，表达的是「常驻快通道」，不等于「正在思考」。
+        // 用户消息触发的旁路大脑是一次完整 LLM run：必须显式占用 Busy，前端
+        // runtime-status / 工作台才能即时显示忙碌；否则消息直投快通道时绕过了
+        // consumer 的 try_set_busy，Agent 会一直显示 Idle（2026-12-06 实测）。
+        //
+        // 复盘同样占用 Busy（它和常规唤醒争同一个 Agent 的思考资源）。循环退出
+        // （含 ? 提前返回 / panic）时 guard drop → 清 think_runtime 并置 Idle。
+        // 已在 Busy / Resting 时不抢占：状态由原持有者收尾，思考仍照常跑（退出不打断）。
+        // 反射模式下 busy_context 会用进入时锁定的 project/task，不被消息空值抹掉。
+        let busy_message_id = self.busy_message_id.clone().unwrap_or_else(|| {
+            match self.scene {
+                ReflexPromptScene::Review => REFLEX_REVIEW_BUSY_ID,
+                ReflexPromptScene::Guidance => REFLEX_GUIDANCE_BUSY_ID,
+            }
+            .to_string()
+        });
+        self.scene_busy = AgentRuntimeStateManager::global()
+            .try_set_busy(
                 &self.agent_id,
-                REFLEX_REVIEW_BUSY_ID,
+                &busy_message_id,
                 Some(&self.task_id),
                 Some(&self.project_id),
-            ))
-        .then(|| BusyGuard::new(self.agent_id.clone()));
+            )
+            .then(|| BusyGuard::new(self.agent_id.clone()));
 
-        // 1. 加载 Agent（含工具 + 技能）；场景白名单放通 FS / 产物 / 项目任务 / 神经工具
-        let fetch = crate::service::dal::agent::AgentFetchOptions {
-            with_tools: Some(true),
-            with_skills: Some(true),
-            ..Default::default()
-        };
-        let mut agent = self
-            .domain
-            .agent_dal
-            .get_agent(turn.ctx.clone(), &self.agent_id, fetch)
-            .await?
-            .ok_or_else(|| err!(NotFound, "reflex brain: agent {} not found", self.agent_id))?;
+        // 1. Agent 由上层经 HR domain 装配（tools + skills）后随 turn 传入。
+        //    ⚠️ 绝不退回 `RuntimeDomainImpl.agent_dal`：DAL 的 `get_agent` 忽略
+        //    `with_tools/with_skills`，会静默产出 0 工具的 Agent，模型只能把工具调用
+        //    写成纯文本（生产实测 Reflex tool_count=0）。场景白名单放通 FS / 产物 /
+        //    项目任务 / 神经工具，由 `build_scene_tool_descriptors` 统一收敛。
+        let mut agent = turn.agent.take().ok_or_else(|| {
+            err!(
+                Internal,
+                "reflex brain: agent 未由上层装配（必须通过 HR domain）"
+            )
+        })?;
 
         // 2. 装配 Brain（内部解析 ModelProvider），并把补充后的 ctx 写回通用上下文
         turn.ctx = self
@@ -306,12 +333,17 @@ impl AgentLifecycle for ReflexLifecycle {
         if let Some(inbox) = &self.inbox {
             params = params.with_reflex_inbox(inbox);
         }
-        // Final 是给用户看的报告（复盘报告 / 本次改动说明），由 run_think 内的
-        // `publish_think_output` 事件展示。产物落地全靠思考循环里的工具调用完成：
-        // `fs_write` 写三份正文 + 索引、`register_artifact_from_path` 注册。
-        // ⚠️ 框架不从 Final 解析 JSON、不做任何兜底写入——避免替 Agent 包揽输出后的事。
+        // Final 是给用户看的报告（复盘报告 / 本次改动说明），同时是**给触发者的
+        // 答复正文**：由 `publish_think_output` 事件展示，并由调用方 bridge 按来源
+        // 回写一条消息（等价于常规 Consumer 的 Final 处理）。产物落地全靠思考循环
+        // 里的工具调用完成：`fs_write` 写三份正文 + 索引、`register_artifact_from_path`
+        // 注册。⚠️ 框架不从 Final 解析 JSON、不做任何兜底写入——避免替 Agent 包揽
+        // 输出后的事；回写只发原文，不改写一个字。
         match self.domain.run_think_loop(params).await? {
-            ThinkLoopResult::Final { .. } => Ok(()),
+            ThinkLoopResult::Final { content, .. } => {
+                self.final_content = Some(content);
+                Ok(())
+            }
             _ => Err(err!(Internal, "reflex brain 未产出 Final")),
         }
     }

@@ -46,7 +46,9 @@ pub(crate) async fn publish_workspace(
     task_id: &str,
 ) -> PublishOutcome {
     let base = crate::config::get().base_data_path();
-    let index_path = artifact_path(&base, agent_id);
+    // ⚠️ 工作区锚点是用户维度私有根，与 fs_write / 产物注册同口径。
+    let user_id = ctx.uid();
+    let index_path = artifact_path(&base, &user_id, agent_id);
     let index_text = match tokio::fs::read_to_string(&index_path).await {
         Ok(text) => text,
         Err(e) => {
@@ -76,7 +78,7 @@ pub(crate) async fn publish_workspace(
 
     let mut bodies: Vec<String> = Vec::with_capacity(COMPILED_FILES.len());
     for filename in COMPILED_FILES {
-        let path = compiled_path(&base, agent_id, filename);
+        let path = compiled_path(&base, &user_id, agent_id, filename);
         match tokio::fs::read_to_string(&path).await {
             Ok(body) => bodies.push(body),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => bodies.push(String::new()),
@@ -113,7 +115,7 @@ pub(crate) async fn publish_workspace(
     let protocol_text = serde_json::to_string_pretty(&snapshot).unwrap_or_default();
 
     // 工作区留一份可读副本（Prompt 只给路径），Agent 可 fs_read 但不该手改。
-    let protocol_path = compiled_path(&base, agent_id, REFLEX_PROTOCOL_FILE);
+    let protocol_path = compiled_path(&base, &user_id, agent_id, REFLEX_PROTOCOL_FILE);
     if let Some(parent) = protocol_path.parent()
         && let Err(e) = tokio::fs::create_dir_all(parent).await
     {

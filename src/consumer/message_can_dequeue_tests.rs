@@ -49,7 +49,7 @@ fn reflex_ignores_busy_state() {
     let id = agent("reflex_busy");
     cleanup(&id);
     AgentRuntimeStateManager::global().set_busy(&id, "m1", None, None);
-    AgentRuntimeStateManager::global().enter_reflex(&id);
+    AgentRuntimeStateManager::global().enter_reflex(&id, None, None);
     assert!(MessageConsumer::can_dequeue_for(
         &id,
         None,
@@ -64,7 +64,7 @@ fn reflex_ignores_busy_state() {
 fn reflex_rejects_explicit_foreign_context() {
     let id = agent("reflex_foreign");
     cleanup(&id);
-    AgentRuntimeStateManager::global().enter_reflex(&id);
+    AgentRuntimeStateManager::global().enter_reflex(&id, None, None);
     let binding = ReflexContext::new("p1", "t1", "u1");
 
     assert!(!MessageConsumer::can_dequeue_for(
@@ -88,7 +88,7 @@ fn reflex_rejects_explicit_foreign_context() {
 fn reflex_allows_same_and_unspecified_context() {
     let id = agent("reflex_same");
     cleanup(&id);
-    AgentRuntimeStateManager::global().enter_reflex(&id);
+    AgentRuntimeStateManager::global().enter_reflex(&id, None, None);
     let binding = ReflexContext::new("p1", "t1", "u1");
 
     // 显式同上下文、NULL（游离消息由绑定兜底）、空串都放行。
@@ -108,7 +108,7 @@ fn reflex_allows_same_and_unspecified_context() {
 fn reflex_blocks_while_settling() {
     let id = agent("reflex_resting");
     cleanup(&id);
-    AgentRuntimeStateManager::global().enter_reflex(&id);
+    AgentRuntimeStateManager::global().enter_reflex(&id, None, None);
     AgentRuntimeStateManager::global().set_resting(&id);
     let binding = ReflexContext::new("p1", "t1", "u1");
 

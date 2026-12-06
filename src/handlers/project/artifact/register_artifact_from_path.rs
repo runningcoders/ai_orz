@@ -20,7 +20,7 @@ use common::error::{Result, bail_err, err};
 #[register_handler_tool(
     id = "register_artifact_from_path",
     name = "Register Local File as Artifact",
-    description = "Register a file that already exists in the calling agent's data directory as a project artifact: source_path is relative to the agent's directory and the file is copied into artifact storage while the original stays in place. Idempotent: if an artifact with the same name and file name already exists in the same project/task, its stored content is replaced instead of creating a duplicate. Returns the artifact detail, whose ID can be referenced in messages as [name](artifact:id). Requires an agent context; missing files or paths escaping the agent directory are rejected.",
+    description = "Register a file that already exists in the calling agent's private workspace as a project artifact: source_path is relative to users/<uid>/agents/<agent_id> and keeps the work/ prefix (e.g. work/reflex/artifact.json, the same file fs_write writes as reflex/artifact.json). The file is copied into artifact storage while the original stays in place. Idempotent: if an artifact with the same name and file name already exists in the same project/task, its stored content is replaced instead of creating a duplicate. Returns the artifact detail, whose ID can be referenced in messages as [name](artifact:id). Requires an agent and user context; missing files or paths escaping the agent's private directory are rejected.",
     params = "common::api::RegisterArtifactFromPathParams",
     // Reflex 产物发布链路：先 fs_write 落索引、再本工具注册触发编译发布。
     // 只挂 project_management 时与 fs_read/fs_write 的 `fs` 包在预置 Agent 上没有交集
@@ -53,12 +53,14 @@ pub async fn register_artifact_from_path(
         bail_err!(InvalidRequest, "source_path不能为空");
     }
 
-    // Compute source file absolute path
+    // 根对齐 fs_write：写侧落 users/{uid}/agents/{aid}/work/reflex/artifact.json，
+    // 对应 source_path=work/reflex/artifact.json（相对 users/{uid}/agents/{aid}）。
+    // 历史实现拿系统维度的 agents/{aid} 作根，与写侧分裂，文件明明存在却报「源文件不存在」。
     let base = crate::config::get().base_data_path();
-    let agent_dir = paths::agent_data_dir(&base, agent_id);
+    let agent_dir = paths::user_agent_data_dir(&base, &current_user_id, agent_id);
     let source_path = agent_dir.join(&params.source_path);
 
-    // Security: source path must be under agent's directory (prevent traversal)
+    // Security: source path must be under agent's private directory (prevent traversal)
     let source_canonical = source_path.canonicalize().map_err(|_| {
         err!(
             InvalidRequest,
@@ -68,9 +70,12 @@ pub async fn register_artifact_from_path(
     })?;
     let agent_dir_canonical = agent_dir
         .canonicalize()
-        .map_err(|_| err!(Internal, "Agent directory not accessible"))?;
+        .map_err(|_| err!(Internal, "Agent private directory not accessible"))?;
     if !source_canonical.starts_with(&agent_dir_canonical) {
-        bail_err!(InvalidRequest, "source_path 越界：必须在 agent 目录之下");
+        bail_err!(
+            InvalidRequest,
+            "source_path 越界：必须在 agent 私有目录之下"
+        );
     }
 
     // Validate source file exists and is a file

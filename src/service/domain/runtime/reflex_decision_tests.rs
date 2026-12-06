@@ -21,6 +21,41 @@ fn signal_facts_payload_can_override_fixed_keys() {
 }
 
 #[test]
+fn signal_facts_unwraps_shell_stdout_json_object() {
+    // Shell 工具结果是 {success, stdout: "<JSON 文本>"}，compact 状态在 stdout 里；
+    // poll 省略 pointer 时 payload 是这整个对象，signal_facts 再解一层 stdout JSON 平铺。
+    // ⚠️ 若写 pointer=/stdout，payload 变成字符串，facts 不会解这一层——不要照那个写法。
+    let compact = json!({
+        "status": "playing",
+        "distance_to_goal": 10,
+        "player": {"x": 1, "y": 1}
+    });
+    let signal = SensorSignal::new(
+        "game",
+        "state",
+        json!({
+            "success": true,
+            "exit_code": 0,
+            "stdout": compact.to_string()
+        }),
+    );
+    let facts = signal_facts(&signal);
+    assert_eq!(facts["status"], json!("playing"));
+    assert_eq!(facts["distance_to_goal"], json!(10));
+    assert_eq!(facts["player"], json!({"x": 1, "y": 1}));
+    assert_eq!(facts["success"], json!(true));
+    assert_eq!(facts["source"], json!("game"));
+}
+
+#[test]
+fn signal_facts_ignores_non_json_stdout() {
+    let signal = SensorSignal::new("screen", "frame", json!({"stdout": "not json"}));
+    let facts = signal_facts(&signal);
+    assert_eq!(facts["stdout"], json!("not json"));
+    assert_eq!(facts.len(), 3); // source / kind / stdout，不因坏 stdout 报错
+}
+
+#[test]
 fn priority_gap_uses_branch_declaration_distance() {
     // 同分支序号（跨技能并列）→ 差距 0，需要小脑裁决
     assert_eq!(

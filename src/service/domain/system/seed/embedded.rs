@@ -68,6 +68,10 @@ static EMBEDDED_SKILL_FILES: &[(&str, &str)] = &[
         "skills/TEMPLATE_SCHEDULE_MANAGEMENT/skill.md",
         include_str!("skills/TEMPLATE_SCHEDULE_MANAGEMENT/skill.md"),
     ),
+    (
+        "skills/GAME_ONBOARDING_GUIDE/skill.md",
+        include_str!("skills/GAME_ONBOARDING_GUIDE/skill.md"),
+    ),
 ];
 
 /// 全部内嵌技能文件条目（`(相对路径, 文件内容)`）
@@ -103,6 +107,7 @@ mod tests {
             ("TEMPLATE_PROJECT_CONTEXT_COGNITION", Some("项目上下文认知")),
             ("TEMPLATE_PROBLEM_SOLVING", Some("问题求解策略")),
             ("TEMPLATE_SCHEDULE_MANAGEMENT", Some("日程管理")),
+            ("GAME_ONBOARDING_GUIDE", Some("游戏接入指南")),
         ];
 
         for (skill_id, marker) in markers {

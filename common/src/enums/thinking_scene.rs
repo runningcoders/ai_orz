@@ -121,7 +121,9 @@ impl ThinkingScene {
     /// - Summary 场景：允许 neural / memory / messaging / project_management
     /// - IntentAnalyze 场景：允许 tags 包含 neural/memory/query/search/analyze（理解类工具）
     /// - Reflex 场景：允许 reflex / fs / artifact / project_management / neural /
-    ///   ontology（读图谱 + 读本体提升认知）/ self_evolution（复盘写回技能）；
+    ///   ontology（读图谱 + 读本体提升认知）/ self_evolution（复盘写回技能）/
+    ///   browser + desktop + shell（旁路大脑接管开局/匹配/结算等非游戏内操作时，
+    ///   需要看浏览器/桌面画面、跑 CLI 才能理解并执行）；
     ///   不放通整个 skill_management 与 messaging 等破坏性面，也不放通纯
     ///   ontology_management 写治理面（本体 class/property/relation 的增删改）。
     ///
@@ -160,6 +162,9 @@ impl ThinkingScene {
                     || t == "neural"
                     || t == "ontology"
                     || t == "self_evolution"
+                    || t == "browser"
+                    || t == "desktop"
+                    || t == "shell"
             }),
         }
     }
@@ -249,12 +254,15 @@ mod tests {
     }
 
     /// Reflex 旁路大脑要用 FS 写锚点、用产物工具注册任务产物、用项目任务工具取上下文，
-    /// 思考过程中要用 ontology 读图谱 / 读本体提升认知，复盘确认后还要写回技能，
+    /// 思考过程中要用 ontology 读图谱 / 读本体提升认知，复盘确认后还要写回技能；
+    /// 接管开局/匹配/结算等非游戏内操作时要看浏览器/桌面画面、跑 CLI，
     /// 因此放行 reflex / fs / artifact / project_management / neural / ontology /
-    /// self_evolution；但全量 skill_management / 消息发送类工具即便绑定也不得进入
-    /// 旁路 Prompt（后者含删除 / 卸载等不可逆动作）。
+    /// self_evolution / browser / desktop / shell；但全量 skill_management /
+    /// 消息发送类工具即便绑定也不得进入旁路 Prompt（后者含删除 / 卸载等不可逆动作）。
+    /// ⚠️ 这里只放场景白名单；工具本身能否进 Agent 工具面仍取决于 installed_tags
+    /// （browser/desktop/shell 三个内置工具需预置 Agent 装包才真正可用）。
     #[test]
-    fn reflex_allows_work_artifact_cognition_and_self_evolution_tools() {
+    fn reflex_allows_work_artifact_cognition_self_evolution_and_observation_tools() {
         let scene = ThinkingScene::Reflex;
         for tag in [
             "reflex",
@@ -264,6 +272,9 @@ mod tests {
             "neural",
             "ontology",
             "self_evolution",
+            "browser",
+            "desktop",
+            "shell",
         ] {
             assert!(
                 scene.is_tool_allowed(&[tag.to_string()]),

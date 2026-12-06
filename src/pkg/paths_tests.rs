@@ -48,6 +48,24 @@ fn user_agent_workspace_nests_user_and_agent() {
     );
 }
 
+/// `work/...` 形态的产物锚点必须相对用户维度 Agent 根解析：
+/// 与 fs_write 的落点 `user_agent_workspace` 只差一层 `work/`，
+/// 不能落到系统维度的 `agents/{aid}/`（历史上产物注册走错过这里）。
+#[test]
+fn user_agent_data_dir_aligns_work_prefixed_source_paths_with_fs_write() {
+    let base = Path::new("/data/.ai_orz");
+    let root = user_agent_data_dir(base, "user-001", "agent-007");
+    assert_eq!(
+        root,
+        PathBuf::from("/data/.ai_orz/users/user-001/agents/agent-007")
+    );
+    assert_eq!(
+        root.join("work/reflex/artifact.json"),
+        user_agent_workspace(base, "user-001", "agent-007").join("reflex/artifact.json")
+    );
+    assert_ne!(root, agent_data_dir(base, "agent-007"));
+}
+
 #[test]
 fn users_root_dir_is_users_under_base() {
     assert_eq!(

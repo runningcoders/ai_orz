@@ -186,7 +186,7 @@ Completed     → Archived
 ### 工具速览
 
 - **`create_text_artifact`**：`task_id` 不传 = 项目级产物；适用报告、方案、设计文档、代码片段（≤1MB）。
-- **`register_artifact_from_path`**：工作目录文件**复制**注册为产物，源文件保留；`source_path` 必须在自己工作目录 `agents/{agent_id}/` 之下（穿越拒绝），失败自动回滚产物记录。
+- **`register_artifact_from_path`**：工作目录文件**复制**注册为产物，源文件保留；`source_path` 相对自己私有根 `users/{uid}/agents/{agent_id}/`（保留 `work/` 前缀，如 `work/reflex/artifact.json` 对应 `fs_write` 的 `reflex/artifact.json`），越界拒绝，失败自动回滚产物记录。
 - **`create_artifact`**：Attachment 模式**仅建立引用关系不复制内容**（存储仍在附件模块）。
 - **`update_artifact`**：`content` 仅 GeneratedContent 可用；`expected_updated_at` 乐观锁不匹配返回 409，重新加载后再试。
 - **`query_artifacts`**：创建产物前先查重，避免重复产出。

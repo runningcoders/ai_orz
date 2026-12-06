@@ -375,3 +375,62 @@ fn resolved_mention_kind_label() {
         "任务"
     );
 }
+
+// ---- @ 指定会话上下文：first_context_mention ----
+
+fn mref(kind: MentionKind, id: &str) -> MentionRef {
+    MentionRef {
+        kind,
+        id: id.into(),
+        org: None,
+    }
+}
+
+#[test]
+fn first_context_mention_ignores_agent_and_takes_first_task_or_project() {
+    // Agent mention 与上下文无关，必须跳过；取第一个 Task/Project。
+    let mentions = vec![
+        mref(MentionKind::Agent, "agt_1"),
+        mref(MentionKind::Task, "tsk_a"),
+        mref(MentionKind::Project, "prj_b"),
+    ];
+    assert_eq!(
+        first_context_mention(&mentions),
+        Some(ContextMention::Task { id: "tsk_a".into() })
+    );
+}
+
+#[test]
+fn first_context_mention_project_when_no_task() {
+    let mentions = vec![
+        mref(MentionKind::Agent, "agt_1"),
+        mref(MentionKind::Project, "prj_1"),
+    ];
+    assert_eq!(
+        first_context_mention(&mentions),
+        Some(ContextMention::Project { id: "prj_1".into() })
+    );
+}
+
+#[test]
+fn first_context_mention_skips_empty_id() {
+    let mentions = vec![
+        mref(MentionKind::Task, ""),
+        mref(MentionKind::Project, "prj_ok"),
+    ];
+    assert_eq!(
+        first_context_mention(&mentions),
+        Some(ContextMention::Project {
+            id: "prj_ok".into()
+        })
+    );
+}
+
+#[test]
+fn first_context_mention_none_when_only_agent_or_empty() {
+    assert_eq!(
+        first_context_mention(&[mref(MentionKind::Agent, "agt_1")]),
+        None
+    );
+    assert_eq!(first_context_mention(&[]), None);
+}
