@@ -6,6 +6,7 @@
 //! 前端项目/任务对话框带来的消息自带真实上下文、优先使用；只有游离消息才落回这里。
 //! 「玩某个游戏」等具体事情由旁路大脑在项目下再建任务。
 
+use common::constants::reflex::{REFLEX_PROJECT_TAG, reflex_project_name};
 use common::constants::utils::current_timestamp_ms;
 use common::enums::AssigneeType;
 use common::error::Result;
@@ -41,7 +42,7 @@ impl RuntimeDomainImpl {
                 agent_id
             ),
             0,
-            vec!["reflex".to_string()],
+            vec![REFLEX_PROJECT_TAG.to_string()],
             None,
             None,
             None,
@@ -67,7 +68,7 @@ impl RuntimeDomainImpl {
         agent_id: &str,
     ) -> Result<Project> {
         let dal = crate::service::dal::project::dal();
-        let name = format!("Reflex · {}", agent_id);
+        let name = reflex_project_name(agent_id);
         if let Some(project) = dal
             .list_by_root_user(ctx.clone(), user_id, Some(200))
             .await?
@@ -84,7 +85,7 @@ impl RuntimeDomainImpl {
             None,
             None,
             0,
-            vec!["reflex".to_string()],
+            vec![REFLEX_PROJECT_TAG.to_string()],
             user_id.to_string(),
             Some(agent_id.to_string()),
             Some(current_timestamp_ms()),

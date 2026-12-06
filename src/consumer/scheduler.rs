@@ -562,7 +562,8 @@ impl CronTriggerConsumer {
     /// owner_agent_id 非空的项目，向 Owner Agent 发送 ProjectFollowupNotification
     /// 消息，驱动其检查项目进度并处理阻塞任务。
     ///
-    /// 三道关（循环内按代价从低到高，全部是**确定性判据**）：
+    /// 判据（循环内按代价从低到高，全部是**确定性判据**）：
+    /// ⓪ Reflex 工作区项目豁免（由反射 poll 自驱动，催办只会打断会话）；
     /// ① status InProgress 且有 owner（候选查询已保证）；
     /// ② 距上次跟进 < `min_followup_interval` 则跳过（节流）；
     /// ③ 该项目已有 Pending 跟进通知则跳过（一次批量查询，循环内只查 HashSet）；
@@ -634,6 +635,17 @@ impl CronTriggerConsumer {
                 Some(id) => id,
                 None => continue,
             };
+
+            // ⓪ Reflex 工作区豁免：这类项目由反射 poll 循环自驱动（游戏任务/产物快照），
+            // 判定「停滞」是误判——它没有常规协作活动，也不该被催办消息打断会话。
+            // 判据与前端同源（名字前缀或 tag），兼容早期未打 tag 的存量项目。
+            if common::constants::reflex::is_reflex_project(
+                &project.po.name,
+                &project.po.get_tags(),
+            ) {
+                sys_info!("Reflex 工作区项目 {} 跳过停滞巡检催办", project.po.id);
+                continue;
+            }
 
             // 不再判「项目内有没有 Agent 在忙」「Owner 是否 Busy/Resting」：
             // 巡检与任务完成通知同属**机械性兜底**，用一个「可能有人处理过」的猜测

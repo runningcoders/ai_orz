@@ -46,14 +46,14 @@ fn navigate_workspace(view: &str) {
     }
 }
 
-/// 反射项目名（与后端 `ensure_reflex_project` 同源，判据必须一致）。
+/// 反射项目名（判据与后端同源，统一在 `common::constants::reflex`）。
 pub fn reflex_project_name(agent_id: &str) -> String {
-    format!("Reflex · {agent_id}")
+    common::constants::reflex::reflex_project_name(agent_id)
 }
 
 /// 是否反射项目（供任务卡片入口限定与图标展示）。
 pub fn is_reflex_project(name: &str, tags: &[String]) -> bool {
-    name.starts_with("Reflex · ") || tags.iter().any(|t| t == "reflex")
+    common::constants::reflex::is_reflex_project(name, tags)
 }
 
 #[component]
