@@ -113,7 +113,7 @@
 - 值是一串 `GameInput`；**空数组 = 有意不输入**，与未声明不同。
 - `GameInput` 只有 `target` / `hold_ms` / `args`；只有 `target: "tool:<name>"` 才是工具调用。
 - **动作组怎么下发由协议 `batch` 决定**：声明了就走该工具一次提交；没声明就按 bindings 逐条单发。
-- ⚠️ `state` 段现在**不是脚本主路径的必需项**：脚本拿到的是游戏原始 `payload`，自己解析。旧规则集 / 大脑现场需要投影时才声明 `state`；不写不影响脚本。
+- `state` 段声明游戏输出的重点字段与语义（`root_pointer` / `fields[].path`、`volatile`）。框架只把它作为 `context.protocol.state` 交给脚本参考，**不替脚本解析 `payload`**；不写也不影响脚本读原始载荷。
 
 ### 3.2 决策脚本 `script.rhai`（主路径）
 
@@ -123,29 +123,36 @@
 fn decide(input) -> Map
 ```
 
-输入（框架固定，不解析、不截断 `payload`）：
+输入（框架固定，**批量**：一拍攒到的帧整批交给脚本，只调用一次 `decide`；不解析、不截断 `payload`）：
 
 ```rhai
 input = #{
-  signal: #{
-    source: "game",           // 信号来源
-    kind: "state",            // 刺激类型
-    at_ms: 1730000000000,     // 产生时间
-    payload: #{ ... }         // 游戏原始输出，脚本自己解析
-  },
+  signals: [                // 一拍积压的全部帧，按到达顺序旧→新
+    #{ source: "game", kind: "state", at_ms: 1730000000000, payload: #{ ... } },
+    #{ source: "game", kind: "state", at_ms: 1730000000100, payload: #{ ... } }
+  ],
+  signal: #{ ... },         // 最新一帧（signals[-1]）的便捷别名，不代表逐帧调用
   context: #{
     game_id: "bomberman",
     game_name: "炸弹人",
     build: "b...",            // 产物内容摘要
-    round: 42,                // 会话内第几次判定
+    round: 42,                // 会话内第几批判定（一批 = 一个 round）
     session_id: "...",
     protocol_actions: ["game_action_move.up", "..."],
-    poll_interval_ms: 150     // 当前基线（可空）
+    poll_interval_ms: 150,    // 当前基线（可空）
+    batch_size: 2,            // 本批帧数
+    protocol: #{              // game.protocol.json 的声明；无协议时为 null
+      version: 1,
+      state: #{ root_pointer: "/stdout", fields: [ /* name/path/label/semantic/volatile */ ] },
+      batch: #{ tool: "...", op_template: "act:batch:{actions}", separator: ",", max_actions: 8 }
+    }
   },
   actions: [ "..." ],         // 协议允许的动作键，等价于 context.protocol_actions
-  brain: null                 // 首轮恒为 null；小脑答完后重放时为 #{ pick, confidence }
+  brain: null                 // 首轮恒为 null；小脑答完后**带同一批帧**重放时为 #{ pick, confidence }
 }
 ```
+
+⚠️ **framework ↔ script 是批量接口**：`signals` 是完整输入，`signal` 只是最新帧别名；小脑介入时回滚 `mem_*` 后重放的是**同一批帧**，不是只重放最新一帧。输出 `actions` 是**列表**，由协议 `batch` 决定一次提交还是按 `bindings` 逐条单发。`context.protocol.state` 里的字段路径相对 `payload`（或 `root_pointer` 指向的位置），脚本按声明取字段，不靠猜信封结构；`volatile` 字段仍可进 `mem_*`，但不要拿来做场景键。
 
 输出（字段均可选，除 `route` 与 `act` 的 `actions`）：
 
@@ -167,9 +174,11 @@ input = #{
 
 | 脚本侧 | 对齐到 | 硬约束 |
 |---|---|---|
+| `input.signals[]` / `input.signal` | 一拍积压的全部帧（旧→新）/ 最新帧别名 | 一次 `decide` 看完整批；小脑重放也是同一批；不要假设逐帧调用 |
 | `context.game_id` | 技能 name / `game.protocol.json.game_id` | 大小写不敏感相等；不一致协议会被跳过 |
+| `context.protocol.state` / `batch` | `game.protocol.json` 的 `state` / `batch` 段 | 字段路径与批量提交约定由协议声明，框架不替脚本解析 payload |
 | `context.protocol_actions` / 顶层 `actions` | `game.protocol.json.bindings` 的 key | 动作白名单的唯一来源，脚本不要自己造 key |
-| `output.actions` / `output.action` | 同上动作键 | 每帧校验；协议外 key、元动作哨兵一律拒绝并上报大脑 |
+| `output.actions` / `output.action` | 同上动作键 | 每批校验；协议外 key、元动作哨兵一律拒绝并上报大脑 |
 | `output.ask` / `options` / `confidence` | 小脑（`route=cerebellum`） | `ask` 写清要判什么 + 你已解析出的关键上下文，不要再让框架猜 payload 字段 |
 | `output.scene` / `brain_reason` | 大脑去重（`route=brain`） | `flow`=开局/匹配/结算，`strategy`=策略失效 |
 | `output.poll_interval_ms` | `artifact.json.poll.interval_ms`（初始基线） | 运行期覆盖基线；`0`=暂停；下限 100ms |
@@ -393,7 +402,7 @@ if frame_lib::seen_before("last_frame") {
 
 1. **读介绍，用本体归类**：规则（`game_rule`）、可观测量（`game_state`）、目标（`game_goal`）、动作（`game_action_*`）。先查本体词表与知识图谱，别凭字面造 term_key。
 2. **抽动作表**：把游戏操作映射到 `GameAction` IR；复杂操作（放炸弹 / 开门 / 对话）收敛到 `Interact`，方向走 `Move`。
-3. **读外部协议，定取数方式**：先读游戏自带 skill / 官方文档，搞清它实际输出什么（裸 JSON / Shell 信封 / 别的格式）、哪些字段是策略重点。这些结构只写进**脚本**，不再强制写进协议 `state`。
+3. **读外部协议，定取数方式**：先读游戏自带 skill / 官方文档，搞清它实际输出什么（裸 JSON / Shell 信封 / 别的格式）、哪些字段是策略重点；把重点字段与语义按需写进协议 `state`（`root_pointer` / `fields[].path`），脚本从 `context.protocol.state` 读声明、从 `input.signals[].payload` 取原始值。
 4. **写协议 IDL**：为 6 个 action_key 写工具调用序列（`bindings`），并按需写 `batch`；`game_id` 用技能 name。
 5. **写决策脚本**：先 `list_policy_fragments` 查共享库（帧解析 / 缓存去重 / 网格判定有没有现成的），命中的 `get_policy_fragment` 看签名直接 `ns::fn()` 用；然后在 `work/reflex/script.rhai` 写 `fn decide(input)`，先读 `manual.md` / `game_manual.md`，脚本里的动作只用协议 key。可复用的解析 / 判定抽成脚本内函数，跨游戏通用的提取成片段（§2），跨对局复用的按 §3.3 从技能 `reflex.script.rhai` 取用；所有分支都显式返回 `route`。
 6. **建技能（三步）**：脚本是唯一决策入口；不能一步建完。可复制顺序：
@@ -464,10 +473,10 @@ Reflex 场景不暴露 `tool_management`：**工具必须在进入 Reflex 前由
 
 ## 6. 运行期主循环
 
-- 每帧：游戏原始输出 → 脚本 `decide(input)` → 结构化决策。
-- `route=act`：校验动作 binding 后直接下发；脚本可同时返回 `poll_interval_ms` 调节奏。
+- 每拍：积压的游戏帧整批进 `input.signals[]` → 脚本 `decide(input)` 调一次 → 动作列表。
+- `route=act`：校验动作 binding 后按协议 `batch` 一次提交或逐条单发；脚本可同时返回 `poll_interval_ms` 调节奏。
 - `route=cerebellum`：脚本问小脑一个问题（`ask` + `options` + 兜底 `actions`），答案回填
-  `input.brain` 后**带同一帧重跑** `decide`，由脚本自己消费结论；超时 / 不可用 / 同场景已问够 2 次，
+  `input.brain` 后**带同一批帧重跑** `decide`，由脚本自己消费结论；超时 / 不可用 / 同场景已问够 2 次，
   就直接执行兜底动作，**不升级大脑**。
 - `route=brain`：转大脑，`actions` 作为兜底动作在大脑思考期间照常下发。`flow` = 开局/匹配/结算等
   流程操作；`strategy` = 策略反复失效。`ask` 写具体问题与诉求（大脑据此改脚本）。

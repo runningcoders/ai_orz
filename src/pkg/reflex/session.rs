@@ -164,6 +164,9 @@ pub struct ReflexSession {
     poll_ctl: Arc<PollControl>,
     /// 当前生效的拉取配置（产物变更时整体替换，task 每拍重读）。
     poll_spec: Arc<Mutex<Option<ReflexPollSpec>>>,
+    /// 策略是否已编译就绪：未就绪时 tick 仍接收指导信号，但**不启动游戏帧拉取**。
+    /// 避免新会话空转出没脚本可判的帧；产物刷新后由宿主置位，无需重建会话。
+    strategy_ready: Arc<AtomicBool>,
     /// 宿主共享的会话上下文表：poll 工具调用需要 project/task/user 归属，
     /// 与 tick 内的执行器读同一份，避免快通道状态读取脱离任务上下文。
     poll_contexts: SharedPollContexts,
@@ -196,6 +199,7 @@ impl ReflexSession {
             poll_hook: Arc::new(Mutex::new(None)),
             poll_ctl: Arc::new(PollControl::new()),
             poll_spec: Arc::new(Mutex::new(None)),
+            strategy_ready: Arc::new(AtomicBool::new(false)),
             poll_contexts: Mutex::new(None),
             poll_handle: Mutex::new(None),
             channel: ReflexSignalChannel::new(),
@@ -271,6 +275,15 @@ impl ReflexSession {
         *self.poll_contexts.lock().unwrap_or_else(|e| e.into_inner()) = Some(contexts);
     }
 
+    /// 策略编译就绪后置位：poll task 从下一拍起开始拉游戏帧。
+    /// 置 false 只适用于产物回退到无脚本状态（正常路径不会），同样下一拍生效。
+    pub(crate) fn set_strategy_ready(&self, ready: bool) {
+        self.strategy_ready.store(ready, Ordering::Release);
+        if ready {
+            self.poll_ctl.wake();
+        }
+    }
+
     /// 产物变更时替换拉取配置并唤醒节拍：
     /// 新间隔下一拍生效，无需重建会话或等旧间隔睡完。
     pub(crate) fn update_poll_spec(&self, spec: Option<ReflexPollSpec>) {
@@ -326,6 +339,7 @@ impl ReflexSession {
         if let Some(poll_hook) = poll_hook {
             let poll_ctl = Arc::clone(&self.poll_ctl);
             let poll_spec = Arc::clone(&self.poll_spec);
+            let strategy_ready = Arc::clone(&self.strategy_ready);
             let poll_sender = self.sender();
             let poll_agent_id = self.agent_id.clone();
             let poll_contexts = self
@@ -339,6 +353,11 @@ impl ReflexSession {
                         // 每拍重读配置：Agent 改产物（间隔 / 工具 / 开关）立即生效。
                         if !poll_ctl.sleep().await {
                             break;
+                        }
+                        // 策略脚本编译就绪前不拉游戏帧：新会话先让大脑写完产物，
+                        // 指导信号仍走 tick，不会被这里挡住（不会死锁）。
+                        if !strategy_ready.load(Ordering::Acquire) {
+                            continue;
                         }
                         let Some(spec) =
                             poll_spec.lock().unwrap_or_else(|e| e.into_inner()).clone()

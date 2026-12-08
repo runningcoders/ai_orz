@@ -1880,16 +1880,16 @@ fn reflex_tail(
     out.push_str("【当前 Reflex 编译产物索引】只给了 build 号、平台侧基础操作与文件相对路径。");
     out.push_str("**不要把产物正文当成上下文**——需要时用 `fs_read` 读对应文件，");
     out.push_str("改完 `fs_write` 覆盖写回即贴补丁：\n");
-    out.push_str("- `reflex/script.rhai`：**动态决策脚本（主路径，必须写）**。运行时把游戏原始输出原样交给它，");
-    out.push_str("由脚本自己解析并返回结构化决策；框架不再替游戏解析字段。契约见 GAME_ONBOARDING_GUIDE §3.2：");
+    out.push_str("- `reflex/script.rhai`：**动态决策脚本（主路径，必须写）**。运行时把一拍积压的游戏帧整批放进 `input.signals[]` 原样交给它，");
+    out.push_str("由脚本自己解析并返回**动作列表**；框架不再替游戏解析字段。契约见 GAME_ONBOARDING_GUIDE §3.2：");
     out.push_str("`fn decide(input) -> #{ route, actions, ... }`，`route` 取 act / cerebellum / brain / wait；");
     out.push_str(
         "`cerebellum` 是**问一个问题**：给 `ask`（问题 + 关键上下文）+ `actions`（兜底动作），\
-         答案回填 `input.brain` 后框架带同一帧重跑 `decide`，由脚本自己消费结论；\
+         答案回填 `input.brain` 后框架带**同一批帧**重跑 `decide`，由脚本自己消费结论；\
          `timeout_ms` 按游戏节奏声明（800~5000，实时游戏调低）。",
     );
     out.push_str(
-        "宿主函数 `mem_*` 保存跨帧观察；所有判断都显式写在脚本里，不要依赖任何隐式兜底。\n",
+        "宿主函数 `mem_*` 保存跨批观察；所有判断都显式写在脚本里，不要依赖任何隐式兜底。\n",
     );
     out.push_str("- `reflex/manual.md`：**战术手册**（理念 / 打法思路），写脚本前先读它；\n");
     out.push_str("- `reflex/game_manual.md`：**游戏说明书**，列出这款游戏的**全部操作**，");

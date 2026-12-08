@@ -35,6 +35,74 @@ fn act_route_returns_action_group() {
 }
 
 #[test]
+fn build_input_exposes_batch_and_protocol_declaration() {
+    use crate::models::reflex_artifact::ReflexArtifact;
+    use crate::pkg::adapter::game::{
+        GameBatchSpec, GameProtocol, GameStateField, GameStateProtocol,
+    };
+    use crate::pkg::reflex::signal::SensorSignal;
+
+    let artifact = ReflexArtifact {
+        game_id: "g".into(),
+        protocol: Some(GameProtocol {
+            game_id: "g".into(),
+            version: 3,
+            state: Some(GameStateProtocol {
+                root_pointer: Some("/stdout".into()),
+                fields: vec![GameStateField {
+                    name: "hp".into(),
+                    path: "/hp".into(),
+                    label: "血量".into(),
+                    semantic: "越低越急".into(),
+                    volatile: false,
+                }],
+            }),
+            batch: Some(GameBatchSpec {
+                tool: "batch_tool".into(),
+                op_template: "act:batch:{actions}".into(),
+                max_actions: 8,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let signals = vec![
+        SensorSignal {
+            source: "game".into(),
+            kind: "state".into(),
+            payload: json!({"step": 1}),
+            at_ms: 1,
+        },
+        SensorSignal {
+            source: "game".into(),
+            kind: "state".into(),
+            payload: json!({"step": 2}),
+            at_ms: 2,
+        },
+    ];
+
+    let input = super::build_input(&signals, &artifact, "s1", 7, None);
+
+    let frames = input["signals"].as_array().expect("批量帧数组");
+    assert_eq!(frames.len(), 2);
+    assert_eq!(frames[0]["payload"]["step"], 1, "帧按到达顺序旧→新");
+    assert_eq!(input["signal"]["payload"]["step"], 2, "signal 是最新帧别名");
+    assert_eq!(input["context"]["batch_size"], 2);
+    assert_eq!(input["context"]["protocol"]["version"], 3);
+    assert_eq!(
+        input["context"]["protocol"]["state"]["root_pointer"],
+        "/stdout"
+    );
+    assert_eq!(
+        input["context"]["protocol"]["state"]["fields"][0]["name"],
+        "hp"
+    );
+    assert_eq!(input["context"]["protocol"]["batch"]["tool"], "batch_tool");
+    assert!(input["brain"].is_null(), "首轮 brain 为 null");
+}
+
+#[test]
 fn memory_persists_between_frames() {
     let source = r#"
         fn decide(input) {

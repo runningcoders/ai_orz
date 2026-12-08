@@ -50,6 +50,11 @@ impl PollControl {
         self.wake.notify_one();
     }
 
+    /// 只唤醒休眠中的 task，不改间隔。策略就绪等外部条件变化时用。
+    pub fn wake(&self) {
+        self.wake.notify_one();
+    }
+
     /// 是否已停机。
     pub fn is_stopped(&self) -> bool {
         self.stopped.load(Ordering::Acquire)

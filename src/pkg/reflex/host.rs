@@ -211,13 +211,16 @@ impl ReflexHost {
         }
         // poll 工具调用与 tick 内执行器共用同一份会话上下文（project/task/user）。
         session.set_poll_contexts(Arc::clone(&self.contexts));
-        let initial_poll = self
+        let initial = self
             .artifacts
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(agent_id)
-            .and_then(|artifact| artifact.poll.clone());
-        session.update_poll_spec(initial_poll);
+            .cloned();
+        session.update_poll_spec(initial.as_ref().and_then(|artifact| artifact.poll.clone()));
+        // 已有编译快照才放行游戏帧拉取；新会话先等大脑写策略，避免空转帧。
+        session
+            .set_strategy_ready(initial.is_some_and(|artifact| artifact.has_compiled_snapshot()));
         let executor = Arc::new(ReflexBridgeExecutor {
             output_sink: Arc::clone(&self.output_sink),
             brain_hook: Arc::clone(&self.brain_hook),
@@ -678,6 +681,7 @@ impl ReflexHost {
             let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(session) = sessions.get_mut(agent_id) {
                 session.update_poll_spec(artifact.poll.clone());
+                session.set_strategy_ready(artifact.has_compiled_snapshot());
             }
         }
 
@@ -1140,179 +1144,181 @@ impl ReflexExecutor for ReflexBridgeExecutor {
             .get(&tick.agent_id)
             .cloned();
         let session_id = tick.session_id.clone();
+
+        // 一拍里先按来源分流：指导消息走大脑锚点（低频、逐条），
+        // 实时刺激攒成**一批**，整批只调用一次脚本，不逐帧回调。
+        let mut game_signals = Vec::with_capacity(tick.signals.len());
         for signal in tick.signals {
             let route = route_signal(&signal);
             let mut event = ReflexOutputEvent::observed(&tick.agent_id, &signal);
             event.payload["route"] = serde_json::json!(route.as_str());
-            // 只对脚本决策帧收窄：Brain 指导信号是低频回执，不属于决策帧。
-            // 普通直返且未命中抽样时不下发，避免高频刺激灌满 SSE。
-            let mut emit_frame = true;
-
-            match route {
-                ReflexRoute::Brain => {
-                    // 指导信号：入流式锚点，单 worker 追加式处理，tick 不等待。
-                    // 连发的多条消息只抢一次 worker，其余在同一轮思考的下一帧 LLM 注入，
-                    // 不再各起一个独立思考并发写同一份产物。
-                    let hook_ctx = system_ctx_for_agent(&tick.agent_id, binding.as_ref());
-                    // 只取触发定位字段；正文留在 messages 表按 message_id + 游标查。
-                    let message_id = signal
-                        .payload
-                        .get("message_id")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    // 消息未声明上下文（默认对话为 NULL）时用会话绑定兜底。
-                    // ⚠️ 不能留空：`ReflexInbox` 的期望值为空会变成「接受所有上下文」，
-                    // 把别的项目/任务的消息也拉进本轮思考，破坏会话隔离。
-                    let project_id = non_empty_or_binding(
-                        signal.payload.get("project_id").and_then(|v| v.as_str()),
-                        binding.as_ref().map(|b| b.project_id.as_str()),
-                    );
-                    let task_id = non_empty_or_binding(
-                        signal.payload.get("task_id").and_then(|v| v.as_str()),
-                        binding.as_ref().map(|b| b.task_id.as_str()),
-                    );
-                    if !message_id.trim().is_empty() {
-                        let item = GuidanceItem::from_message(message_id, project_id, task_id);
-                        let hook = self
-                            .brain_hook
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .clone();
-                        let spawned = enqueue_guidance_impl(
-                            &self.guidance,
-                            hook,
-                            &hook_ctx,
-                            &tick.agent_id,
-                            item,
-                        );
-                        event.payload["brain"] = serde_json::json!({
-                            "mode": "inbox",
-                            "worker": if spawned { "started" } else { "appended" },
-                        });
-                    } else {
-                        event.payload["brain"] = serde_json::json!("empty_guidance");
-                    }
-                }
-                ReflexRoute::Ruleset => {
-                    // 游戏实时刺激：先确认产物已加载，再同步等 domain 裁决。
-                    let artifact = self
-                        .artifacts
+            if route == ReflexRoute::Brain {
+                // 指导信号：入流式锚点，单 worker 追加式处理，tick 不等待。
+                // 连发的多条消息只抢一次 worker，其余在同一轮思考的下一帧 LLM 注入。
+                let hook_ctx = system_ctx_for_agent(&tick.agent_id, binding.as_ref());
+                let message_id = signal
+                    .payload
+                    .get("message_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                // 消息未声明上下文时用会话绑定兜底；不能留空，否则 ReflexInbox
+                // 的期望值为空会变成「接受所有上下文」，破坏会话隔离。
+                let project_id = non_empty_or_binding(
+                    signal.payload.get("project_id").and_then(|v| v.as_str()),
+                    binding.as_ref().map(|b| b.project_id.as_str()),
+                );
+                let task_id = non_empty_or_binding(
+                    signal.payload.get("task_id").and_then(|v| v.as_str()),
+                    binding.as_ref().map(|b| b.task_id.as_str()),
+                );
+                if !message_id.trim().is_empty() {
+                    let item = GuidanceItem::from_message(message_id, project_id, task_id);
+                    let hook = self
+                        .brain_hook
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .get(&tick.agent_id)
-                        .cloned();
-                    match artifact {
-                        Some(a) if a.has_loadable_content() => {
-                            event.payload["load_state"] = serde_json::json!("ready");
-                            event.payload["game_id"] = serde_json::json!(a.game_id);
-                            event.payload["skills"] = serde_json::json!(a.skills);
-                            let hook = self
-                                .decision_hook
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .clone();
-                            let run_id = format!(
-                                "{}_{}",
-                                session_id,
-                                self.strategy_round.load(Ordering::Relaxed)
+                        .clone();
+                    let spawned = enqueue_guidance_impl(
+                        &self.guidance,
+                        hook,
+                        &hook_ctx,
+                        &tick.agent_id,
+                        item,
+                    );
+                    event.payload["brain"] = serde_json::json!({
+                        "mode": "inbox",
+                        "worker": if spawned { "started" } else { "appended" },
+                    });
+                } else {
+                    event.payload["brain"] = serde_json::json!("empty_guidance");
+                }
+                sink.emit(&ctx, event).await?;
+            } else {
+                game_signals.push(signal);
+            }
+        }
+
+        if game_signals.is_empty() {
+            return Ok(());
+        }
+        // 事件取代表帧（最新一帧）做时间线展示，另带批量跨度；
+        // 决策本身看整批 signals，不会被这里截断。
+        let newest = game_signals.last().expect("non-empty batch");
+        let mut event = ReflexOutputEvent::observed(&tick.agent_id, newest);
+        event.payload["route"] = serde_json::json!(ReflexRoute::Ruleset.as_str());
+        event.payload["batch_size"] = serde_json::json!(game_signals.len());
+        event.payload["batch_at_ms"] = serde_json::json!({
+            "from": game_signals.first().map(|signal| signal.at_ms),
+            "to": newest.at_ms,
+        });
+        // 普通直返且未命中抽样时不下发，避免高频刺激灌满 SSE。
+        let mut emit_frame = true;
+
+        // 游戏实时刺激：先确认脚本编译快照就绪，再同步等 domain 对整批裁决。
+        let artifact = self
+            .artifacts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&tick.agent_id)
+            .cloned();
+        match artifact {
+            Some(a) if a.has_compiled_snapshot() => {
+                event.payload["load_state"] = serde_json::json!("ready");
+                event.payload["game_id"] = serde_json::json!(a.game_id);
+                event.payload["skills"] = serde_json::json!(a.skills);
+                let hook = self
+                    .decision_hook
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                let run_id = format!(
+                    "{}_{}",
+                    session_id,
+                    self.strategy_round.load(Ordering::Relaxed)
+                );
+                // 一批 = 一个 trace round：round 计数按批推进，不再逐帧递增。
+                let trace = ReflexTraceContext {
+                    session_id: session_id.clone(),
+                    run_id: run_id.clone(),
+                    round: self.decision_round.fetch_add(1, Ordering::Relaxed) + 1,
+                    hit_stats: Arc::clone(&self.hit_stats),
+                    sample_due: self.sample_clock.tick(),
+                    change_detector: Arc::clone(&self.change_detector),
+                    decision_history: Arc::clone(&self.decision_history),
+                    brain_report: Arc::clone(&self.brain_report),
+                };
+                event.payload["trace_run_id"] = serde_json::json!(run_id);
+                event.payload["trace_round"] = serde_json::json!(trace.round);
+                let decision = match hook {
+                    Some(hook) => {
+                        let decision_ctx = system_ctx_for_agent(&tick.agent_id, binding.as_ref());
+                        hook.decide(&decision_ctx, &tick.agent_id, &a, &game_signals, &trace)
+                            .await
+                    }
+                    None => None,
+                };
+                // 拉取节奏由脚本在 `decide` 里用 `poll_interval_ms` 直接改会话内存，
+                // 不在这里改、也不在返回值里携带；这里只负责动作结果与帧记录。
+                match decision {
+                    Some(decision) => {
+                        if decision.needs_brain {
+                            // 非游戏内流程操作 / 策略失效：转大脑指导链路，
+                            // 由大脑主动调工具或改脚本。判重键用「场景 + 本批动作组」。
+                            let action_fp = decision.execution_keys().join(",");
+                            self.dispatch_brain_intervene(
+                                &tick.agent_id,
+                                &a,
+                                newest,
+                                &decision,
+                                &action_fp,
+                                &mut event,
                             );
-                            let trace = ReflexTraceContext {
-                                session_id: session_id.clone(),
-                                run_id: run_id.clone(),
-                                round: self.decision_round.fetch_add(1, Ordering::Relaxed) + 1,
-                                hit_stats: Arc::clone(&self.hit_stats),
-                                // 会话级 3 秒节流：判定一次，trace 落盘与 SSE 共用。
-                                sample_due: self.sample_clock.tick(),
-                                change_detector: Arc::clone(&self.change_detector),
-                                decision_history: Arc::clone(&self.decision_history),
-                                brain_report: Arc::clone(&self.brain_report),
-                            };
-                            event.payload["trace_run_id"] = serde_json::json!(run_id);
-                            event.payload["trace_round"] = serde_json::json!(trace.round);
-                            let decision = match hook {
-                                Some(hook) => {
-                                    let decision_ctx =
-                                        system_ctx_for_agent(&tick.agent_id, binding.as_ref());
-                                    hook.decide(&decision_ctx, &tick.agent_id, &a, &signal, &trace)
-                                        .await
-                                }
-                                None => None,
-                            };
-                            // 拉取节奏由脚本在 `decide` 里用 `poll_interval_ms` 直接改会话内存，
-                            // 不在这里改、也不在返回值里携带；这里只负责动作结果与帧记录。
-                            match decision {
-                                Some(decision) => {
-                                    if decision.needs_brain {
-                                        // 非游戏内流程操作 / 策略失效：转大脑指导链路，
-                                        // 由大脑主动调工具或改脚本。快通道不当游戏动作下发
-                                        // （只有元动作哨兵时），哨兵 `action_key` 只留痕。
-                                        // 判重键用「场景 + 本帧动作组」：脚本给的兜底动作
-                                        // 就是当时唯一稳定的行为指纹；没有兜底则为空串。
-                                        let action_fp = decision.execution_keys().join(",");
-                                        self.dispatch_brain_intervene(
-                                            &tick.agent_id,
-                                            &a,
-                                            &signal,
-                                            &decision,
-                                            &action_fp,
-                                            &mut event,
-                                        );
-                                    } else {
-                                        match classify_frame(trace.sample_due, &decision) {
-                                            Some(kind) => {
-                                                event.output_kind = kind.as_str().to_string();
-                                                event.action_key =
-                                                    Some(decision.action_key.clone());
-                                                event.payload["frame_kind"] =
-                                                    serde_json::json!(kind.as_str());
-                                                event.payload["action_key"] =
-                                                    serde_json::json!(decision.action_key);
-                                                event.payload["decision"] = serde_json::json!({
-                                                    "source": decision.source.as_str(),
-                                                    "candidates": decision.candidates,
-                                                    "ranked_candidates": decision.ranked_candidates,
-                                                    "confidence": decision.confidence,
-                                                    "weights": decision.weights,
-                                                    "needs_reflection": decision.needs_reflection,
-                                                });
-                                                if kind == ReflexFrameKind::Change {
-                                                    event.payload["change"] = serde_json::json!({
-                                                        "reason": decision.change.reason(),
-                                                        "kind_changed": decision.change.kind_changed,
-                                                        "action_changed": decision.change.action_changed,
-                                                    });
-                                                }
-                                            }
-                                            None => {
-                                                // 普通帧不推 SSE：关键帧由脚本用
-                                                // `needs_reflection` 自己标，框架只做统计。
-                                                emit_frame = false;
-                                            }
-                                        }
-                                    } // end else (needs_brain == false)
+                        } else {
+                            match classify_frame(trace.sample_due, &decision) {
+                                Some(kind) => {
+                                    event.output_kind = kind.as_str().to_string();
+                                    event.action_key = Some(decision.action_key.clone());
+                                    event.payload["frame_kind"] = serde_json::json!(kind.as_str());
+                                    event.payload["action_key"] =
+                                        serde_json::json!(decision.action_key);
+                                    event.payload["decision"] = serde_json::json!({
+                                        "source": decision.source.as_str(),
+                                        "actions": decision.action_keys,
+                                        "needs_reflection": decision.needs_reflection,
+                                    });
+                                    if kind == ReflexFrameKind::Change {
+                                        event.payload["change"] = serde_json::json!({
+                                            "reason": decision.change.reason(),
+                                            "kind_changed": decision.change.kind_changed,
+                                            "action_changed": decision.change.action_changed,
+                                        });
+                                    }
                                 }
                                 None => {
-                                    // 小脑不可用 / 无候选：判定帧照推，但按 decision 型标记。
-                                    event.output_kind =
-                                        ReflexFrameKind::Decision.as_str().to_string();
-                                    event.payload["frame_kind"] =
-                                        serde_json::json!(ReflexFrameKind::Decision.as_str());
-                                    event.payload["action_key"] = serde_json::json!(null);
-                                    event.payload["decision"] = serde_json::json!("unavailable");
+                                    // 普通帧不推 SSE：关键帧由脚本用
+                                    // `needs_reflection` 自己标，框架只做统计。
+                                    emit_frame = false;
                                 }
                             }
                         }
-                        _ => {
-                            event.payload["load_state"] = serde_json::json!("not_loaded");
-                            event.payload["hint"] =
-                                serde_json::json!("当前没有加载技能，无法操作，请先通过大脑加载");
-                        }
+                    }
+                    None => {
+                        // 决策不可用：判定帧照推，但按 decision 型标记。
+                        event.output_kind = ReflexFrameKind::Decision.as_str().to_string();
+                        event.payload["frame_kind"] =
+                            serde_json::json!(ReflexFrameKind::Decision.as_str());
+                        event.payload["action_key"] = serde_json::json!(null);
+                        event.payload["decision"] = serde_json::json!("unavailable");
                     }
                 }
             }
-            if emit_frame {
-                sink.emit(&ctx, event).await?;
+            _ => {
+                event.payload["load_state"] = serde_json::json!("not_loaded");
+                event.payload["hint"] = serde_json::json!("策略脚本尚未就绪，等待大脑写入产物");
             }
+        }
+        if emit_frame {
+            sink.emit(&ctx, event).await?;
         }
         Ok(())
     }

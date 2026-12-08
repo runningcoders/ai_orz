@@ -247,6 +247,8 @@ async fn poll_task_feeds_signals_and_stops_cleanly() {
     session.update_poll_spec(Some(poll_spec(false)));
     let executor = Arc::new(CountingExecutor::default());
     assert!(session.start(executor.clone()));
+    // 测试模拟已有策略产物的会话：门禁通过后才拉帧；enabled=false 仍由 poll_spec 拦住。
+    session.set_strategy_ready(true);
 
     tokio::time::sleep(Duration::from_millis(120)).await;
     assert_eq!(calls.load(Ordering::SeqCst), 0, "产物未启用时不得拉取");
@@ -285,6 +287,7 @@ async fn poll_failure_produces_no_signal() {
     session.update_poll_spec(Some(poll_spec(true)));
     let executor = Arc::new(CountingExecutor::default());
     assert!(session.start(executor.clone()));
+    session.set_strategy_ready(true);
 
     tokio::time::timeout(Duration::from_secs(2), async {
         while calls.load(Ordering::SeqCst) == 0 {

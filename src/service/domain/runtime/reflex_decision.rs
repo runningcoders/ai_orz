@@ -1,7 +1,8 @@
 //! 反射快通道决策（domain 实现，经 trait 注入 ReflexHost）。
 //!
-//! 决策只有一条主路径：产物内联的决策脚本（`script.rhai`）。运行时把原始刺激
-//! 交给脚本，由脚本自己解析并给出 `route`（act / cerebellum / brain / wait），
+//! 决策只有一条主路径：产物内联的决策脚本（`script.rhai`）。运行时把一拍里的
+//! **整批**原始刺激交给脚本（framework ↔ script 是批量，不逐帧调用），由脚本自己
+//! 解析并给出 `route`（act / cerebellum / brain / wait）与**动作列表**，
 //! 运行时只做校验、路由与留痕。
 //!
 //! ⚠️ 没有脚本的旧产物不再走规则集 / 小脑兼容链：直接拦截并交给大脑，提示用户
@@ -93,11 +94,11 @@ impl ReflexDecisionHook for ReflexDecisionImpl {
         ctx: &RequestContext,
         agent_id: &str,
         artifact: &ReflexArtifact,
-        signal: &SensorSignal,
+        signals: &[SensorSignal],
         trace: &ReflexTraceContext,
     ) -> Option<ReflexDecision> {
         let decision = self
-            .decide_inner(ctx, agent_id, artifact, signal, trace)
+            .decide_inner(ctx, agent_id, artifact, signals, trace)
             .await?;
         // 需要大脑介入的决策是「非游戏内流程操作」：不当游戏动作执行，
         // 宿主读 needs_brain 转大脑指导链路，由大脑主动调工具完成开局/匹配/结算。
@@ -174,9 +175,11 @@ impl ReflexDecisionImpl {
         ctx: &RequestContext,
         agent_id: &str,
         artifact: &ReflexArtifact,
-        signal: &SensorSignal,
+        signals: &[SensorSignal],
         trace: &ReflexTraceContext,
     ) -> Option<ReflexDecision> {
+        // 宿主保证非空；防御式空批直接不决策，避免后面 last() 解包。
+        let signal = signals.last()?;
         let started = Instant::now();
         let sink = self.trace_sink(ctx, agent_id, trace);
         if !artifact.has_loadable_content() {
@@ -204,34 +207,36 @@ impl ReflexDecisionImpl {
                     "source": "legacy_artifact",
                     "action": &decision.action_key,
                     "error": HINT,
+                    "batch_size": signals.len(),
                 }),
             );
             return Some(decision);
         };
-        self.decide_by_script(ctx, agent_id, artifact, signal, trace, program)
+        self.decide_by_script(ctx, agent_id, artifact, signals, trace, program)
             .await
     }
 
-    /// 脚本主路径：原始信号 → 脚本 → 结构化决策。
+    /// 脚本主路径：一批原始信号 → 一次脚本执行 → 动作列表。
     ///
     /// 运行时不解析 `payload`、不做协议投影、不维护帧数缓存；脚本自己解析并
-    /// 通过 `mem_*` 保存跨帧观察。脚本抛错 / 输出非法说明脚本本身有问题，
-    /// **直接上报大脑**，不再拿规则集接盘把错误藏起来。
+    /// 通过 `mem_*` 保存跨批观察。小脑介入时回滚 `mem_*` 快照、带同一批帧重放。
+    /// 脚本抛错 / 输出非法说明脚本本身有问题，**直接上报大脑**，不再拿规则集接盘。
     async fn decide_by_script(
         &self,
         ctx: &RequestContext,
         agent_id: &str,
         artifact: &ReflexArtifact,
-        signal: &SensorSignal,
+        signals: &[SensorSignal],
         trace: &ReflexTraceContext,
         program: &ScriptProgram,
     ) -> Option<ReflexDecision> {
         let started = Instant::now();
         let sink = self.trace_sink(ctx, agent_id, trace);
+        let signal = signals.last().expect("non-empty batch");
         let memory = memory_handle(&trace.session_id, &artifact.build);
         // 快照要在第一次执行**之前**：脚本一跑就可能写 `mem_*`，重放前得能撤销。
         let snapshot = memory_snapshot(&memory);
-        let input = build_input(signal, artifact, &trace.session_id, trace.round, None);
+        let input = build_input(signals, artifact, &trace.session_id, trace.round, None);
 
         let mut output = match program.run(input, Arc::clone(&memory)) {
             Ok(output) => output,
@@ -250,12 +255,13 @@ impl ReflexDecisionImpl {
                     "",
                     &memory_snapshot(&memory),
                     Some(&error.to_string()),
+                    signals.len(),
                 );
                 return Some(decision);
             }
         };
 
-        // 脚本请求小脑：问 → 回滚记忆 → 带着结论重跑**同一帧**，结论由脚本自己消费。
+        // 脚本请求小脑：问 → 回滚记忆 → 带着结论重跑**同一批帧**，结论由脚本自己消费。
         //
         // ⚠️ 只重放一次。重跑后仍在请求说明脚本没消费 `input.brain`，属契约问题，
         // 用脚本自己给的兜底动作收尾，绝不在这里循环问模型。
@@ -267,7 +273,7 @@ impl ReflexDecisionImpl {
                 Some(answer) => {
                     restore_memory(&memory, &snapshot);
                     let replay = build_input(
-                        signal,
+                        signals,
                         artifact,
                         &trace.session_id,
                         trace.round,
@@ -333,6 +339,7 @@ impl ReflexDecisionImpl {
             &output.reason,
             &memory_snapshot(&memory),
             None,
+            signals.len(),
         );
         Some(decision)
     }
@@ -446,7 +453,9 @@ impl ReflexDecisionImpl {
         error || sample_due || decision.change.is_change() || decision.needs_reflection
     }
 
-    /// 脚本决策留痕：route、动作、判据（脚本 reason）、记忆快照一次写全。
+    /// 脚本决策留痕：route、动作列表、判据（脚本 reason）、记忆快照一次写全。
+    /// 一批 = 一个 round，`batch_size` 记录本批帧数，前端不会把「一批一次决策」
+    /// 误读成「只处理了一帧」。
     #[allow(clippy::too_many_arguments)]
     fn write_script_round(
         &self,
@@ -458,6 +467,7 @@ impl ReflexDecisionImpl {
         reason: &str,
         memory: &serde_json::Value,
         error: Option<&str>,
+        batch_size: usize,
     ) {
         if !Self::should_write_script_round(trace.sample_due, decision, error.is_some()) {
             return;
@@ -466,9 +476,10 @@ impl ReflexDecisionImpl {
             "source": "script",
             "route": route.as_str(),
             "action": &decision.action_key,
-            "action_keys": &decision.action_keys,
+            "actions": &decision.action_keys,
             "reason": reason,
             "needs_reflection": decision.needs_reflection,
+            "batch_size": batch_size,
             "memory": memory,
         });
         if let Some(error) = error {

@@ -5,27 +5,41 @@
 //! ```text
 //! fn decide(input) -> Map
 //! input = {
-//!   signal:  { source, kind, at_ms, payload },   // payload 是游戏原始输出，运行时不解析
-//!   context: { game_id, game_name, build, round, session_id, protocol_actions },
+//!   signals: [ { source, kind, at_ms, payload }, ... ], // 一拍的全部帧，旧→新
+//!   signal:  { ... },                    // 最新一帧（signals[-1]），便捷别名
+//!   context: {
+//!     game_id, game_name, build, round, session_id,
+//!     protocol_actions, poll_interval_ms, batch_size,
+//!     protocol: { version, state: { root_pointer, fields: [
+//!                   { name, path, label, semantic, volatile } ] },
+//!                 batch: { tool, op_template, separator, max_actions } },
+//!   },
 //!   actions: [ ...协议声明的动作键... ],
+//!   brain: (),                           // 首轮；小脑答完后重放为 #{ pick, confidence }
 //! }
 //! output = {
 //!   route: "act" | "cerebellum" | "brain" | "wait",  // 缺省 act
-//!   actions: ["game_action_move.up"],
+//!   actions: ["game_action_move.up", "game_action_move.right"], // 动作**列表**
 //!   action:  "game_action_wait",       // actions 的单值简写
 //!   reason:  "...",                    // 进 trace
-//!   hint:    "...",                    // route=cerebellum 时给小脑的关键信息
+//!   ask:     "...",                    // 问小脑/大脑的问题 + 关键上下文
 //!   options: ["..."],                  // route=cerebellum 的候选；缺省用协议动作全集
+//!   timeout_ms: 1200,                  // 等小脑（800~5000，缺省 3000）
 //!   confidence: 0.8,
 //!   brain_reason: "flow" | "strategy",
-//!   scene: "...",                      // route=brain 的去重场景
+//!   scene: "...",                      // 小脑计数键 + 大脑去重场景
 //!   poll_interval_ms: 150,             // 直接改会话拉取节奏（0 = 暂停）
-//!   needs_reflection: false,
+//!   needs_reflection: false,           // 标记本帧值得复盘
 //! }
 //! ```
 //!
+//! **framework ↔ script 是批量**：一拍里积压的帧一次性给 `signals`，只调用一次
+//! `decide`；输出 `actions` 是列表，按协议 `batch` 声明决定一次提交还是逐条单发。
+//! `signal` 只是最新帧的便捷别名，不代表逐帧调用。
+//!
 //! 朝向游戏的那一面由脚本自己维护：payload 长什么样、取哪些字段、怎么判，
-//! 统统在脚本里；框架只负责把原始输入递进去、把结构化输出拿回来。
+//! 统统在脚本里；`context.protocol.state` 只提供 `game.protocol.json` 声明的
+//! 字段路径与语义，框架不替脚本解析。
 //!
 //! 宿主函数：
 //! - `mem_get / mem_set / mem_exists / mem_incr / mem_push_bounded / mem_clear`：

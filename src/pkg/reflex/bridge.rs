@@ -86,21 +86,26 @@ impl ReflexSessionClose {
 
 /// 快通道决策契约（domain 实现：脚本解码并出招，必要时把小脑当子调用问一次）。
 ///
+/// ⚠️ **framework ↔ script 是批量**：一拍里积压的实时刺激整批交给脚本，只调用一次
+/// `decide`；返回的是动作列表（由游戏协议的 batch 声明决定一次提交或逐条单发）。
+/// 指导类信号（user/agent/system）不进这里，走 `ReflexBrainHook` 的流式锚点。
+///
 /// ⚠️ 与 `ReflexBrainHook` 的关键差别：本方法**同步等待**结果（快通道本身就是
 /// 人对游戏突发情况的反应时间）；脚本声明的 `timeout_ms` 到期就按兜底动作继续，
 /// 绝不让 tick 挂着。
 #[async_trait]
 pub trait ReflexDecisionHook: Send + Sync + Debug {
-    /// 对一条实时刺激裁决出一个动作；`None` = 没有可加载技能 / 决策不可用。
+    /// 对一批实时刺激裁决出**动作列表**；`None` = 没有可加载技能 / 决策不可用。
     ///
-    /// `trace` 由会话宿主给出（session_id + 会话内决策轮次），实现方据此把每次
+    /// `signals` 按到达顺序（旧→新），非空；脚本一次看完整批，不做逐帧回调。
+    /// `trace` 由会话宿主给出（session_id + 会话内批次轮次），实现方据此把每次
     /// 决策写成同一条 trace 的一个 round；pkg 不依赖 trace 落盘模块。
     async fn decide(
         &self,
         ctx: &RequestContext,
         agent_id: &str,
         artifact: &ReflexArtifact,
-        signal: &SensorSignal,
+        signals: &[SensorSignal],
         trace: &ReflexTraceContext,
     ) -> Option<ReflexDecision>;
 
