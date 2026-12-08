@@ -365,6 +365,19 @@ fn reflex_tail_splits_guidance_and_review_scenes() {
             !text.contains("并用下面两个锚点包裹"),
             "Final 不该再输出 JSON 锚点: {text}"
         );
+        // 脚本契约：cerebellum 是「问一个问题」，答案回填 `input.brain` 后同帧重放。
+        assert!(text.contains("input.brain"), "{text}");
+        assert!(text.contains("`ask`"), "{text}");
+        assert!(text.contains("timeout_ms"), "{text}");
+        assert!(text.contains("兜底动作"), "{text}");
+        assert!(
+            !text.contains("不再做动作兜底"),
+            "小脑不可用已改为按兜底动作继续，旧表述会让脚本盲目升大脑: {text}"
+        );
+        assert!(
+            !text.contains("写进 `hint`"),
+            "`hint` 已更名 `ask`，旧表述会让脚本写错字段: {text}"
+        );
     }
 
     // 过程中：只讲即时贴补丁，不讲复盘沉淀

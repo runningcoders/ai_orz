@@ -216,7 +216,6 @@ impl ReflexBrainHook for RecordingBrain {
         _agent_id: &str,
         item: &GuidanceItem,
         stream: &SharedGuidanceStream,
-        _key_frames: Option<&Arc<crate::pkg::reflex::frame_buffer::ReflexKeyFrameBuffer>>,
     ) {
         *self.calls.lock().unwrap_or_else(|e| e.into_inner()) += 1;
         let mut got = vec![item.inline.clone().unwrap_or_default()];
@@ -312,6 +311,8 @@ async fn failed_brain_thought_clears_reported_scenes() {
         key: key.clone(),
         reason: "StrategyStuck".to_string(),
         summary: "请大脑改规则树".to_string(),
+        failed_at_ms: None,
+        attempts: 0,
     };
     assert!(
         report

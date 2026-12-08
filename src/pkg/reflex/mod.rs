@@ -35,7 +35,6 @@ pub mod change_detector;
 pub mod context;
 pub mod decision;
 pub mod decision_history;
-pub mod frame_buffer;
 pub mod hit_stats;
 pub mod host;
 pub mod poll_control;
@@ -63,10 +62,6 @@ pub use decision::{
 pub use decision_history::{
     DEFAULT_FRAME_INTERVAL_MS, DEFAULT_HISTORY_WINDOW_MS, HistoryFacts, MAX_HISTORY_WINDOW_MS,
     MIN_HISTORY_WINDOW_MS, ReflexDecisionHistory,
-};
-pub use frame_buffer::{
-    KEY_FRAME_LIMIT, RECENT_FRAME_LIMIT, RECENT_FRAME_WINDOW_MS, ReflexKeyFrame,
-    ReflexKeyFrameBuffer, ReflexRecentFrame, ReflexRecentFrameBuffer,
 };
 pub use hit_stats::ReflexHitStats;
 pub use host::ReflexHost;

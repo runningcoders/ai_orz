@@ -3,7 +3,7 @@
   "schema": 1,
   "note": "机器可读知识库索引，由 `make wiki-index` 重建，请勿手工编辑。path 相对 docs/modules/；status 只从文档显式信号推导，未标注表示需人工确认。",
   "total": 684,
-  "total_bytes": 14498073,
+  "total_bytes": 14498119,
   "modules": [
     {
       "id": "00-总览与架构",
@@ -952,7 +952,7 @@
           "path": "02-Agent运行时/B-落地方案/Reflex 测试游戏包设计：CLI 网格游戏经 MCP 端到端验证.md",
           "name": "Reflex 测试游戏包设计：CLI 网格游戏经 MCP 端到端验证",
           "title": "Reflex 测试游戏包设计：CLI 网格游戏经 MCP 端到端验证",
-          "bytes": 9888,
+          "bytes": 9934,
           "status": "进行中",
           "scope": [],
           "related": []

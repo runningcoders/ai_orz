@@ -142,7 +142,8 @@ input = #{
     protocol_actions: ["game_action_move.up", "..."],
     poll_interval_ms: 150     // 当前基线（可空）
   },
-  actions: [ "..." ]          // 协议允许的动作键，等价于 context.protocol_actions
+  actions: [ "..." ],         // 协议允许的动作键，等价于 context.protocol_actions
+  brain: null                 // 首轮恒为 null；小脑答完后重放时为 #{ pick, confidence }
 }
 ```
 
@@ -151,15 +152,16 @@ input = #{
 | 字段 | 含义 |
 |---|---|
 | `route` | `act`（缺省）/ `cerebellum` / `brain` / `wait` |
-| `actions` / `action` | 动作组（协议 action_key）；`route=act` 必填 |
+| `actions` / `action` | 动作组（协议 action_key）。`route=act` 必填；`cerebellum` / `brain` 时是**兜底动作**（超时 / 不可用 / 超上限就执行它） |
 | `reason` | 本次判据，写入 trace |
-| `hint` | `cerebellum` / `brain` 时给模型的关键信息（你自己解析出来的局面） |
+| `ask` | 你要问模型的问题 + 回答它所需的**关键上下文**。`cerebellum` / `brain` 时使用，长度由你自己控（框架只拼玩法手册和 game_id） |
+| `timeout_ms` | 等小脑多久（毫秒）。缺省 3000，钳在 800~5000。实时游戏调低、回合制调高；低于 800 的请求会大面积作废 |
 | `options` | `cerebellum` 的候选动作键；空 = 协议动作全集 |
 | `confidence` | 小脑/大脑介入的置信度（0~1） |
 | `brain_reason` | `flow`（流程操作）或 `strategy`（策略失效） |
-| `scene` | 大脑去重场景；空 = `source:kind` |
+| `scene` | 同一场景的小脑调用计数键 + 大脑去重键；空 = `source:kind` |
 | `poll_interval_ms` | 直接改会话拉取节奏；`0` = 暂停 |
-| `needs_reflection` | 标记本帧值得复盘 |
+| `needs_reflection` | 标记本帧是关键帧（值得复盘）；框架只按它做统计 |
 
 **输入输出必须对齐的字段（写脚本前逐项核对）**：
 
@@ -168,7 +170,7 @@ input = #{
 | `context.game_id` | 技能 name / `game.protocol.json.game_id` | 大小写不敏感相等；不一致协议会被跳过 |
 | `context.protocol_actions` / 顶层 `actions` | `game.protocol.json.bindings` 的 key | 动作白名单的唯一来源，脚本不要自己造 key |
 | `output.actions` / `output.action` | 同上动作键 | 每帧校验；协议外 key、元动作哨兵一律拒绝并上报大脑 |
-| `output.hint` / `options` / `confidence` | 小脑（`route=cerebellum`） | `hint` 写脚本解析后的局面，不要再让框架猜 payload 字段 |
+| `output.ask` / `options` / `confidence` | 小脑（`route=cerebellum`） | `ask` 写清要判什么 + 你已解析出的关键上下文，不要再让框架猜 payload 字段 |
 | `output.scene` / `brain_reason` | 大脑去重（`route=brain`） | `flow`=开局/匹配/结算，`strategy`=策略失效 |
 | `output.poll_interval_ms` | `artifact.json.poll.interval_ms`（初始基线） | 运行期覆盖基线；`0`=暂停；下限 100ms |
 | `output.reason` / `note()` | trace | 只留痕，不参与路由 |
@@ -177,10 +179,17 @@ input = #{
 路由语义：
 
 - `act`：直接下发动作组。框架校验每个 key 都在当前协议 `bindings` 内；不在则降级。
-- `cerebellum`：脚本只给 `hint` + `options`，由小脑在候选里选；小脑仍可选 `brain_intervene` /
-  `update_strategy`。小脑不可用时**直接上报大脑**，不做动作兜底。
-- `brain`：直接交大脑。流程操作（开局/匹配/结算）用 `brain_reason: "flow"`；策略反复失效用
-  `"strategy"`。`hint` 就是大脑看到的现场，不要再让框架猜字段。
+- `cerebellum`：**问小脑一个判断，答案回到脚本继续处理**。它是脚本的一个函数调用，
+  不是把决策权交出去：
+  - 首轮返回 `route: "cerebellum"` + `ask`（问题与关键上下文）+ `actions`（兜底动作）；
+  - 框架拼上玩法手册后问小脑，拿到 `#{ pick, confidence }` 回填进 `input.brain`，
+    **带同一帧的原始输入重跑 `decide`**；第二次执行看到 `input.brain` 有值就走另一条分支。
+  - 超时 / 模型不可用 / 同场景问够 2 次：**直接用你给的 `actions` 继续跑**，
+    不阻塞、不升级大脑。所以 `actions` 必须给，而且应当是可接受的保守动作。
+  - 重放前框架会回滚 `mem_*`，脚本副作用（`mem_incr` 等）不会被记两次。
+- `brain`：交大脑改策略。`flow` = 开局/匹配/结算等流程操作，`strategy` = 策略反复失效。
+  `ask` 写清**具体问题和场景诉求**（大脑据此改脚本 / 补片段）。`actions` 同样作为兜底动作
+  在它思考期间照常执行——大脑一次要几十秒，这期间不能站着不动。
 - 脚本抛错 / 输出违反协议：说明脚本本身有问题，**直接上报大脑**，不再用任何规则集接盘。
 - `wait`：原地等待。
 
@@ -201,10 +210,21 @@ input = #{
 ```rhai
 fn decide(input) {
     let s = input.signal.payload;
-    // 脚本自己认字段：这里假设游戏输出 #{ player: #{x, y}, goal: #{x, y}, phase } 
+    // 脚本自己认字段：这里假设游戏输出 #{ player: #{x, y}, goal: #{x, y}, phase, zone }
     let phase = s.phase;
     if phase == "menu" {
-        return #{ route: "brain", brain_reason: "flow", hint: "停在主菜单，需要点击开始" };
+        // 流程操作交大脑。兜底动作让它在思考的几十秒里不至于站着不动。
+        return #{ route: "brain", brain_reason: "flow",
+                  ask: "停在主菜单，需要点击开始按钮",
+                  actions: ["game_action_wait"] };
+    }
+
+    // 小脑答完后框架会带答案重跑本帧：这一支就是「拿到结论之后」。
+    if input.brain != () {
+        if input.brain.pick == "game_action_interact" && s.door_unlocked {
+            return #{ route: "act", actions: ["game_action_move.up", "game_action_interact"],
+                      reason: "小脑确认门已解锁" };
+        }
     }
 
     let dx = s.goal.x - s.player.x;
@@ -216,12 +236,23 @@ fn decide(input) {
     if dy < 0 { actions.push("game_action_move.up"); }
     if actions.is_empty() { actions.push("game_action_interact"); }
 
-    // 同一动作连续太多次 → 换招或交给小脑
+    // 重复 8 帧：这是脚本自己能判断的事，自己换招，不要问模型。
     let repeats = mem_incr("repeat", 1);
     if repeats > 8 {
         mem_set("repeat", 0);
-        return #{ route: "cerebellum", hint: "原地重复 8 帧，目标位置与可走性见 payload", confidence: 0.7 };
+        return #{ route: "act", actions: ["game_action_move.left"], reason: "原地卡住，换方向探路" };
     }
+
+    // 只有「脚本逻辑里没有的新模式」才问小脑：问题 + 关键上下文 + 兜底动作，缺一不可。
+    if s.zone != mem_get("known_zone") && !mem_exists("asked_new_zone") {
+        mem_set("asked_new_zone", true);
+        return #{ route: "cerebellum",
+                  ask: "首次进入 " + s.zone.to_string() + "，目标是 " + s.goal.name.to_string(),
+                  actions: actions,             // 小脑超时 / 不可用就用它
+                  scene: "new_zone:" + s.zone.to_string(),  // 同场景最多问 2 次
+                  timeout_ms: 1200 };           // 实时游戏别等太久
+    }
+
     #{ route: "act", actions: actions, reason: "朝目标移动", poll_interval_ms: 150 }
 }
 ```
@@ -277,7 +308,7 @@ if actions.is_empty() { /* ... */ }
 
 // 分支 / 循环
 if s.phase == "menu" {
-    return #{ route: "brain", brain_reason: "flow", hint: "主菜单" };
+    return #{ route: "brain", brain_reason: "flow", ask: "主菜单没有已知按钮，需要更新脚本", actions: ["game_action_wait"] };
 } else if s.phase == "play" {
     for a in actions { note(a); }
 }
@@ -435,13 +466,15 @@ Reflex 场景不暴露 `tool_management`：**工具必须在进入 Reflex 前由
 
 - 每帧：游戏原始输出 → 脚本 `decide(input)` → 结构化决策。
 - `route=act`：校验动作 binding 后直接下发；脚本可同时返回 `poll_interval_ms` 调节奏。
-- `route=cerebellum`：脚本只把关键信息和候选交给小脑；小脑仍可选 `brain_intervene` /
-  `update_strategy`。小脑不可用时**直接上报大脑**。
-- `route=brain`：直接转大脑。`flow` = 开局/匹配/结算等流程操作；`strategy` = 策略反复失效。
+- `route=cerebellum`：脚本问小脑一个问题（`ask` + `options` + 兜底 `actions`），答案回填
+  `input.brain` 后**带同一帧重跑** `decide`，由脚本自己消费结论；超时 / 不可用 / 同场景已问够 2 次，
+  就直接执行兜底动作，**不升级大脑**。
+- `route=brain`：转大脑，`actions` 作为兜底动作在大脑思考期间照常下发。`flow` = 开局/匹配/结算等
+  流程操作；`strategy` = 策略反复失效。`ask` 写具体问题与诉求（大脑据此改脚本）。
   去重键 = (产物 build, `scene` 或 `source:kind`, 上次真实动作)；同一版本同一情况只通知一次。
 - 脚本抛错 / 输出非法：说明脚本本身有问题，**直接上报大脑**，并在 trace 记录错误与记忆快照。
-- 关键值：小脑置信度 <0.6 标 `needs_reflection`；决策超时 5000ms 降级；动作未绑定协议直接拒绝。
-- 留痕：每轮 trace 记录 route / 动作 / 脚本 reason / 记忆快照；关键帧（小脑 / 大脑 / 降级）照常推 SSE。
+- 关键值：小脑置信度 <0.6 标 `needs_reflection`；`timeout_ms` 钳在 800~5000ms；动作未绑定协议直接拒绝。
+- 留痕：每轮 trace 记录 route / 动作 / 脚本 reason / 记忆快照；`needs_reflection` 标记的帧推 SSE。
 - 大脑指导 / 复盘走同一 `GuidanceStream`；改脚本后**必须重新注册索引**才进入下一帧。
 
 ## 7. 诊断矩阵
@@ -480,7 +513,7 @@ Reflex 场景不暴露 `tool_management`：**工具必须在进入 Reflex 前由
 - ❌ 直接改已有片段的函数签名 → rhai 编译期不查命名空间，改签名只有运行期才炸；换新 name 再迁调用方。
 - ❌ 用 `raw.trim().len` / `map.len` / 把 `try/catch` 当表达式 → Rhai 里 `trim` 原地改、Map 无 `len`、catch 不透传，见 §3.2.1 的坑表。
 - ❌ 重写 `builtin_*` 里已有的取值 / 文本 / 网格 / 缓存工具 → 先 `list_policy_fragments` 看基础库，重复实现只会多一份要同步维护的代码。
-- ❌ 把大数组 / 全量日志塞进 `hint` → 小脑/大脑上下文会被撑爆；只给决策真正需要的字段。
+- ❌ 把大数组 / 全量日志塞进 `ask` → 小脑/大脑上下文会被撑爆；只给决策真正需要的字段。
 - ❌ 工具缺失还继续写产物 / 用 `shell` 绕过 → 应立即停，按第 5 节一次性发清引导。
 - ❌ 把某平台的命令 / 环境变量 / 目录写进本指南或跨游戏产物 → 平台细节只进该平台自己的操作手册。
 

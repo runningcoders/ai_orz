@@ -7,6 +7,7 @@ use common::error::Result;
 
 use super::{ReflexExecutor, ReflexSession, ReflexTick};
 use crate::models::reflex_artifact::{ReflexPollSignalSpec, ReflexPollSpec};
+use crate::pkg::reflex::DEFAULT_SIGNAL_CAPACITY;
 use crate::pkg::reflex::bridge::ReflexPollHook;
 use crate::pkg::reflex::signal::{ReflexSignalChannel, SensorSignal};
 
@@ -57,22 +58,39 @@ async fn signal_channel_preserves_order_and_reports_closed_receiver() {
         );
     }
 
-    let mut rx = channel.rx.take().expect("receiver exists before start");
-    for i in 0..3 {
-        let got = rx.recv().await.expect("signal in channel");
-        assert_eq!(got.payload, serde_json::json!(i));
+    let queue = channel.take().expect("receiver exists before start");
+    let drained = queue.drain(10);
+    assert_eq!(drained.len(), 3, "一次 drain 取走全部已到帧");
+    for (i, got) in drained.into_iter().enumerate() {
+        assert_eq!(got.payload, serde_json::json!(i), "drain 保持时间正序");
     }
 
-    drop(rx);
-    drop(channel);
+    channel.close();
     assert!(
         !tx.publish(SensorSignal::new(
             "manual",
             "probe",
             serde_json::Value::Null
         ))
-        .await
+        .await,
+        "会话停止后生产者应拿到 false"
     );
+}
+
+#[tokio::test]
+async fn queue_drops_oldest_when_full() {
+    let mut channel = ReflexSignalChannel::new();
+    let tx = channel.sender();
+    // 容量外多投一帧：必须丢最旧，保住最新。
+    for i in 0..(DEFAULT_SIGNAL_CAPACITY + 10) {
+        assert!(tx.try_publish(SensorSignal::new("manual", "probe", serde_json::json!(i))));
+    }
+    let drained = channel.take().expect("receiver").drain(usize::MAX);
+    assert_eq!(drained.len(), DEFAULT_SIGNAL_CAPACITY);
+    let first = drained.first().expect("非空").payload.as_i64().unwrap();
+    let last = drained.last().expect("非空").payload.as_i64().unwrap();
+    assert_eq!(last, DEFAULT_SIGNAL_CAPACITY as i64 + 9, "最新帧必须保住");
+    assert_eq!(first, 10, "被丢掉的应是最旧的 10 帧");
 }
 
 #[tokio::test]
@@ -130,6 +148,12 @@ impl ReflexExecutor for PanicExecutor {
 #[tokio::test]
 async fn panic_exit_records_reason_and_is_reported_once() {
     let mut session = ReflexSession::with_interval("agent-panic", Duration::from_millis(1_000));
+    let tx = session.sender();
+    // 队列空时 tick 会休眠到下一拍，所以先投一帧让首轮立即执行、当场 panic。
+    assert!(
+        tx.publish(SensorSignal::new("manual", "probe", serde_json::json!({})))
+            .await
+    );
     assert!(session.start(Arc::new(PanicExecutor)));
 
     for _ in 0..50 {

@@ -21,7 +21,6 @@ use crate::models::reflex_artifact::{
 };
 use crate::models::skill::{Skill, SkillPo};
 use crate::pkg::agent_runtime_state::{AgentRuntimeStateManager, AgentThinkRuntime};
-use crate::pkg::reflex::frame_buffer::ReflexKeyFrameBuffer;
 use crate::service::domain::runtime::RuntimeAwakening;
 use crate::service::domain::runtime::RuntimeDomainImpl;
 use crate::service::domain::runtime::awakening::{
@@ -50,8 +49,6 @@ pub(crate) struct ReflexLifecycle {
     task_id: String,
     inbox: Option<ReflexInbox>,
     scene: ReflexPromptScene,
-    /// 快通道会话内关键帧（上限 64，含当时决策），拼「历史关键帧」提示词区块。
-    key_frames: Option<Arc<ReflexKeyFrameBuffer>>,
     /// 当帧视觉输入（游戏画面等），注入当前消息的多模态 part。
     images: Vec<crate::models::cortex_types::ImagePart>,
     /// 外部指导的真实触发消息 ID：登记 Busy 时写入 `current_message_id`，
@@ -77,7 +74,6 @@ impl ReflexLifecycle {
         task_id: String,
         inbox: Option<ReflexInbox>,
         scene: ReflexPromptScene,
-        key_frames: Option<Arc<ReflexKeyFrameBuffer>>,
         images: Vec<crate::models::cortex_types::ImagePart>,
         busy_message_id: Option<String>,
     ) -> Self {
@@ -89,7 +85,6 @@ impl ReflexLifecycle {
             task_id,
             inbox,
             scene,
-            key_frames,
             images,
             busy_message_id,
             scene_busy: None,
@@ -252,29 +247,9 @@ impl AgentLifecycle for ReflexLifecycle {
         )
         .await;
 
-        let mut context_lines = pack.render_lines();
-        // 历史帧专块：与小脑同口径——按模型推荐容量切 token 份额，关键帧由近到远
-        // 分四档（骨架恒在、载荷递减），每行带当时的决策来源 / 候选 / 置信度；
-        // 引导语明确「历史」，不当成当前指令。
-        if let Some(frames) = self.key_frames.as_ref() {
-            let capacity =
-                crate::service::domain::runtime::compaction::context_capacity_of(turn.agent()?);
-            use crate::service::domain::runtime::cerebellum_context::share;
-            if !frames.is_empty() {
-                let key_budget =
-                    crate::pkg::text_budget::tokens_of(capacity, share::REFLEX_KEY_FRAME_BP);
-                context_lines.push_str("\n\n## 历史关键帧（时间正序，越近越清晰）\n");
-                context_lines.push_str(&frames.render_block(key_budget));
-            }
-            // 最近 5 秒普通帧流水：关键帧之间「怎么打的」过程，只留输入 → 输出，
-            // 与关键帧叠加还原这段时间的完整节奏。两块各自判空，互不依赖。
-            if !frames.recent_frames().is_empty() {
-                let recent_budget =
-                    crate::pkg::text_budget::tokens_of(capacity, share::REFLEX_RECENT_FRAME_BP);
-                context_lines.push_str("\n\n## 最近 5 秒普通帧流水（输入→输出）\n");
-                context_lines.push_str(&frames.render_recent_block(recent_budget));
-            }
-        }
+        // 历史帧不再自动拼进大脑上下文：脚本用 `needs_reflection` 自己标关键帧，
+        // 框架只按标注计数，上下文由脚本按需写进 `ask`。
+        let context_lines = pack.render_lines();
         let initial_messages = builder.build_reflex_initial_messages(ReflexPromptInput {
             scene: self.scene,
             guidance: &self.guidance,

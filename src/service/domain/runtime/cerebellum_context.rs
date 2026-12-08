@@ -104,28 +104,9 @@ pub(crate) mod share {
         + INBOUND_RECENT_MEMORY_BP
         + INBOUND_CURRENT_BP;
 
-    // Reflex 快通道的两处小脑判断（动作裁决 / poll 调参）同用本组份额。
-    // 与 `INBOUND_*` 一样是正文池的**子分配**，不进 `TOTAL_BP`：
-    // 数值一律按模型推荐容量换算成 token，禁止再写死字符上限（会漏掉关键判据）。
-    /// Reflex 当前态势（刺激载荷 + 变化判据）
-    pub(crate) const REFLEX_SITUATION_BP: u32 = 1_500;
+    // Reflex 小脑请求：局面与关键上下文由脚本自己给（`ask`），框架只拼通用部分。
     /// Reflex 战术手册（活判据，按模型容量给足）
     pub(crate) const REFLEX_MANUAL_BP: u32 = 2_000;
-    /// Reflex 游戏说明书（操作语义 / 规则约束，只取摘要）
-    pub(crate) const REFLEX_GAME_MANUAL_BP: u32 = 800;
-    /// Reflex 近期关键帧单行（缓冲上限 64 帧，按预算裁剪）
-    pub(crate) const REFLEX_KEY_FRAME_BP: u32 = 400;
-    /// Reflex 最近 5 秒普通帧流水（等价空间的短行，等距抽样）
-    pub(crate) const REFLEX_RECENT_FRAME_BP: u32 = 300;
-    /// Reflex 检索片段单行（最近消息 / 短期记忆 / 知识）
-    pub(crate) const REFLEX_SNIPPET_BP: u32 = 300;
-    /// Reflex 子分配总和（必须 ≤ 正文池 `BODY_BP`）
-    pub(crate) const REFLEX_TOTAL_BP: u32 = REFLEX_SITUATION_BP
-        + REFLEX_MANUAL_BP
-        + REFLEX_GAME_MANUAL_BP
-        + REFLEX_KEY_FRAME_BP
-        + REFLEX_RECENT_FRAME_BP
-        + REFLEX_SNIPPET_BP;
 
     /// 基准：10_000 bp = 100%
     pub(crate) const BASIS: u32 = 10_000;
@@ -136,7 +117,6 @@ pub(crate) mod share {
 // 入站判定 / Reflex 判据都是正文池的**子分配**，不得越过 `BODY_BP`
 // （否则会挤占判据骨架）
 const _: () = assert!(share::INBOUND_TOTAL_BP <= share::BODY_BP);
-const _: () = assert!(share::REFLEX_TOTAL_BP <= share::BODY_BP);
 
 // 骨架预留不再有绝对上限：AMan 2026-11-11 终裁删掉 500。骨架 = 输入 × `share::FRAME_BP`
 // 纯比例 —— 输入大时随容量线性增长（比例分账的本意就是「不超过最大长度即可」，

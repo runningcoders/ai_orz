@@ -9,6 +9,7 @@
 //! 绝不拿规则集或兜底动作接盘。
 
 use async_trait::async_trait;
+use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Instant;
@@ -20,8 +21,10 @@ use crate::pkg::policy::decision::{DecisionRequest, DecisionValue, QuestionSpec}
 use crate::pkg::policy::rule_set::game::{Direction, GameAction};
 use crate::pkg::reflex::bridge::{ReflexDecisionHook, ReflexPollHook, ReflexSessionClose};
 use crate::pkg::reflex::decision::{ReflexDecision, ReflexTraceContext};
+use crate::pkg::reflex::decision_history::STRATEGY_STUCK_CEREBELLUM_N;
 use crate::pkg::reflex::script::{
-    ScriptOutput, ScriptProgram, ScriptRoute, build_input, memory_handle, memory_snapshot,
+    DEFAULT_ASK_TIMEOUT_MS, ScriptOutput, ScriptProgram, ScriptRoute, build_input, memory_handle,
+    memory_snapshot, restore_memory,
 };
 use crate::pkg::reflex::signal::SensorSignal;
 use crate::service::domain::runtime::cerebellum_context::share;
@@ -40,13 +43,6 @@ const DECISION_SCENE: &str = "reflex_decision";
 /// 规则集输入输出通常与相邻帧高度重复。关键帧（升级小脑 / 降级 / 不可用）
 /// 不参与抽样，一律全量落盘——它们才是事后复盘的原料。
 const REFLEX_SUMMARY_EVERY_SECS: u64 = 3;
-/// 同步等待小脑的上限：人玩游戏对突发情况也有反应时间，超时即降级。
-///
-/// 实测小脑（deepseek-v4.1-flash）单次决策稳定落在 1.42–1.50s，1500ms 正好卡在
-/// 分布中线上，约六成请求被误判超时。AMan 2026-12-07 定谳「5 秒也能接受，统一都调到
-/// 5 秒」，故与 `DEFAULT_CEREBELLUM_TIMEOUT_MS = 5000ms` 对齐；正常情况下调用仍会
-/// 在 1.5s 左右返回，5s 只是上限，不放慢快通道。
-const DECISION_TIMEOUT_MS: u64 = 5_000;
 /// 小脑专用「交给大脑」选项：开局 / 匹配 / 结算等非游戏内的低频操作，
 /// 需要理解画面再点击，只有大脑能主动调工具——快通道不硬塞成游戏动作。
 ///
@@ -105,7 +101,18 @@ impl ReflexDecisionHook for ReflexDecisionImpl {
             .await?;
         // 需要大脑介入的决策是「非游戏内流程操作」：不当游戏动作执行，
         // 宿主读 needs_brain 转大脑指导链路，由大脑主动调工具完成开局/匹配/结算。
+        //
+        // ⚠️ 但脚本可以同时给兜底动作：大脑要思考几十秒，这期间不能站着不动。
+        // 只有动作组全是元动作哨兵（brain_intervene / update_strategy）时才是纯转大脑。
         if decision.needs_brain {
+            if decision
+                .action_keys
+                .iter()
+                .all(|key| is_meta_action_key(key))
+            {
+                return Some(decision);
+            }
+            self.execute_action(ctx, artifact, &decision).await;
             return Some(decision);
         }
         // 动作一旦确定就立即下发并返回，不做任何额外 LLM 等待。
@@ -222,9 +229,11 @@ impl ReflexDecisionImpl {
         let started = Instant::now();
         let sink = self.trace_sink(ctx, agent_id, trace);
         let memory = memory_handle(&trace.session_id, &artifact.build);
-        let input = build_input(signal, artifact, &trace.session_id, trace.round);
+        // 快照要在第一次执行**之前**：脚本一跑就可能写 `mem_*`，重放前得能撤销。
+        let snapshot = memory_snapshot(&memory);
+        let input = build_input(signal, artifact, &trace.session_id, trace.round, None);
 
-        let output = match program.run(input, Arc::clone(&memory)) {
+        let mut output = match program.run(input, Arc::clone(&memory)) {
             Ok(output) => output,
             Err(error) => {
                 let decision = track_change_script(
@@ -246,6 +255,45 @@ impl ReflexDecisionImpl {
             }
         };
 
+        // 脚本请求小脑：问 → 回滚记忆 → 带着结论重跑**同一帧**，结论由脚本自己消费。
+        //
+        // ⚠️ 只重放一次。重跑后仍在请求说明脚本没消费 `input.brain`，属契约问题，
+        // 用脚本自己给的兜底动作收尾，绝不在这里循环问模型。
+        if output.route == ScriptRoute::Cerebellum {
+            match self
+                .ask_cerebellum(ctx, agent_id, artifact, signal, trace, &output)
+                .await
+            {
+                Some(answer) => {
+                    restore_memory(&memory, &snapshot);
+                    let replay = build_input(
+                        signal,
+                        artifact,
+                        &trace.session_id,
+                        trace.round,
+                        Some(&answer),
+                    );
+                    match program.run(replay, Arc::clone(&memory)) {
+                        Ok(replayed) if replayed.route != ScriptRoute::Cerebellum => {
+                            output = replayed;
+                        }
+                        Ok(_) => {
+                            output.route = fallback_route(&output.actions);
+                            output.reason = "重放后仍在请求小脑：已用兜底动作收尾".to_string();
+                        }
+                        Err(error) => {
+                            output.route = fallback_route(&output.actions);
+                            output.reason = format!("重放失败：{error}");
+                        }
+                    }
+                }
+                // 超时 / 不可用 / 超场景上限：不阻塞、不升级大脑，直接执行兜底动作。
+                None => {
+                    output.route = fallback_route(&output.actions);
+                }
+            }
+        }
+
         // 脚本是唯一有资格决定「读多快」的地方：它直接改会话内存节拍，
         // 不再走旧的 poll_tune 场景表 / 小脑调参。
         if let Some(interval_ms) = output.poll_interval_ms {
@@ -266,10 +314,11 @@ impl ReflexDecisionImpl {
                 output.needs_reflection,
             ),
             ScriptRoute::Brain => script_brain_decision(signal, &output),
-            ScriptRoute::Cerebellum => {
-                self.script_cerebellum_decision(ctx, agent_id, artifact, signal, trace, &output)
-                    .await
-            }
+            // 重放没能替换掉请求（脚本没消费 `input.brain`）：兜底动作收尾，不再问一次模型。
+            ScriptRoute::Cerebellum => ReflexDecision::from_script(
+                fallback_actions(&output.actions),
+                output.needs_reflection,
+            ),
         };
         let decision = track_change_script(trace, signal, decision);
         trace
@@ -288,8 +337,14 @@ impl ReflexDecisionImpl {
         Some(decision)
     }
 
-    /// 脚本请求小脑：脚本只给关键信息 + 候选，运行时用最少的固定上下文拉起小脑。
-    async fn script_cerebellum_decision(
+    /// 脚本请求小脑：问一个问题，拿回一个结论。
+    ///
+    /// 上下文由脚本给（`ask`），框架只在前面拼通用信息（game_id / 战术手册）；
+    /// 结论回灌脚本、由脚本自己消费——小脑不再是「决策终点」。
+    ///
+    /// `None` = 这次没拿到结论（超时 / 不可用 / 超场景上限）：调用方直接用
+    /// 脚本给的兜底动作，**不阻塞、也不升级大脑**。
+    async fn ask_cerebellum(
         &self,
         ctx: &RequestContext,
         agent_id: &str,
@@ -297,19 +352,29 @@ impl ReflexDecisionImpl {
         signal: &SensorSignal,
         trace: &ReflexTraceContext,
         output: &ScriptOutput,
-    ) -> ReflexDecision {
+    ) -> Option<Value> {
+        let scene = script_scene(signal, output);
+        // 硬上限：同场景连续问够次数就不再问，避免脚本退化成「拿不准就问」的定时器。
+        if trace.decision_history.snapshot(&scene).scene_cerebellum_n >= STRATEGY_STUCK_CEREBELLUM_N
+        {
+            return None;
+        }
+        trace.decision_history.note_cerebellum(&scene);
+
         let options = script_cerebellum_options(artifact, output);
         let capacity = crate::service::dal::brain::cerebellum_context_capacity(ctx).await;
-        let scene = script_scene(signal, output);
 
         let mut state_text = String::new();
-        if !output.hint.trim().is_empty() {
-            state_text.push_str(&format!("脚本提示：{}\n", output.hint.trim()));
+        if !output.ask.trim().is_empty() {
+            state_text.push_str(&format!("脚本请求：{}\n", output.ask.trim()));
         }
         state_text.push_str(&format!(
             "game_id={} game_name={}\nsignal={}/{}\nround={}\n",
             artifact.game_id, artifact.game_name, signal.source, signal.kind, trace.round,
         ));
+        if let Some(hint) = cerebellum_hold_hint(&output.actions) {
+            state_text.push_str(&hint);
+        }
         if !artifact.manual.trim().is_empty() {
             state_text.push_str("战术手册（脚本/产物维护）：\n");
             state_text.push_str(&within_budget(
@@ -325,17 +390,19 @@ impl ReflexDecisionImpl {
             questions: BTreeMap::from([(
                 QUESTION_ID.to_string(),
                 QuestionSpec::Pick {
-                    instructions: "局面说明由决策脚本给出（它已经解析过游戏输出）。请结合战术手册，\
-                                   从候选动作中选择当前最优的一个。判断不了就选 keep 以外的保守动作；\
+                    instructions:
+                        "决策脚本已解析过游戏输出并给出倾向动作。结合战术手册确认它是否可行：\
+                                   可行就选它，不可行则从候选中选一个更保守的；\
                                    只有确定需要大脑介入时才选 brain_intervene / update_strategy。"
-                        .to_string(),
-                    options: options.clone(),
+                            .to_string(),
+                    options,
                 },
             )]),
-            timeout_ms: Some(DECISION_TIMEOUT_MS),
+            // 实时性优先：等多久由脚本声明（已在解析时钳到 [800ms, 5s]）。
+            timeout_ms: Some(output.timeout_ms.unwrap_or(DEFAULT_ASK_TIMEOUT_MS)),
         };
 
-        let mut agent = match self
+        let mut agent = self
             .domain
             .agent_dal
             .get_agent(
@@ -348,69 +415,36 @@ impl ReflexDecisionImpl {
                 },
             )
             .await
-        {
-            Ok(Some(agent)) => agent,
-            _ => {
-                return script_brain_fallback(Some(output), "agent_unavailable");
-            }
-        };
-        let brain_ctx = match self.domain.wake_agent_brain(ctx.clone(), &mut agent).await {
-            Ok(brain_ctx) => brain_ctx,
-            Err(_) => {
-                return script_brain_fallback(Some(output), "brain_unavailable");
-            }
-        };
-        let Some(brain) = agent.brain.as_ref().cloned() else {
-            return script_brain_fallback(Some(output), "brain_unavailable");
-        };
+            .ok()
+            .flatten()?;
+        let brain_ctx = self
+            .domain
+            .wake_agent_brain(ctx.clone(), &mut agent)
+            .await
+            .ok()?;
+        let brain = agent.brain.as_ref().cloned()?;
         let outcome = self
             .domain
             .brain_dal()
             .decide(brain_ctx, &brain, vec![request])
             .await;
-        match outcome.answers.get(QUESTION_ID) {
-            Some(DecisionValue::Pick {
-                chosen,
-                confidence,
-                weights,
-            }) if chosen == BRAIN_INTERVENE_ACTION_KEY => {
-                let mut decision = ReflexDecision::brain_intervene(
-                    chosen.clone(),
-                    Vec::new(),
-                    *confidence,
-                    weights.clone(),
-                );
-                decision.brain_scene = Some(scene);
-                decision.with_brain_hint(output.hint.clone())
-            }
-            Some(DecisionValue::Pick {
-                chosen,
-                confidence,
-                weights,
-            }) if chosen == STRATEGY_UPDATE_ACTION_KEY => {
-                let mut decision = ReflexDecision::strategy_stuck_by_cerebellum(
-                    chosen.clone(),
-                    &scene,
-                    trace.decision_history.snapshot(&scene).scene_cerebellum_n,
-                    Vec::new(),
-                    *confidence,
-                    weights.clone(),
-                );
-                decision.brain_scene = Some(scene);
-                decision.with_brain_hint(output.hint.clone())
-            }
-            Some(DecisionValue::Pick {
-                chosen,
-                confidence,
-                weights,
-            }) if options.contains_key(chosen) => ReflexDecision::from_cerebellum(
-                chosen.clone(),
-                Vec::new(),
-                *confidence,
-                weights.clone(),
-            ),
-            _ => script_brain_fallback(Some(output), "cerebellum_unavailable"),
-        }
+        let Some(DecisionValue::Pick {
+            chosen, confidence, ..
+        }) = outcome.answers.get(QUESTION_ID)
+        else {
+            return None;
+        };
+        Some(serde_json::json!({ "pick": chosen, "confidence": confidence }))
+    }
+
+    /// 脚本帧是否值得写一份完整 round：普通帧随 3 秒抽样窗口，关键帧
+    /// （脚本标 `needs_reflection` / 明显变化 / 决策错误）不受抽样限制。
+    ///
+    /// ⚠️ 与 SSE 的 `classify_frame` 共用 `sample_due` 与 `change`，但推帧与
+    /// 落盘口径不同：这里只控 JSONL 写入密度。10 帧/秒的局若每帧都带记忆
+    /// 快照写盘，几分钟就能把一轮 trace 撑到数 MB。
+    fn should_write_script_round(sample_due: bool, decision: &ReflexDecision, error: bool) -> bool {
+        error || sample_due || decision.change.is_change() || decision.needs_reflection
     }
 
     /// 脚本决策留痕：route、动作、判据（脚本 reason）、记忆快照一次写全。
@@ -426,6 +460,9 @@ impl ReflexDecisionImpl {
         memory: &serde_json::Value,
         error: Option<&str>,
     ) {
+        if !Self::should_write_script_round(trace.sample_due, decision, error.is_some()) {
+            return;
+        }
         let mut detail = serde_json::json!({
             "source": "script",
             "route": route.as_str(),
@@ -692,8 +729,8 @@ fn script_brain_fallback(output: Option<&ScriptOutput>, reason: &str) -> ReflexD
         .map(ToString::to_string)
         .unwrap_or_else(|| "script_fallback".to_string());
     let hint = match output {
-        Some(output) if !output.hint.trim().is_empty() => {
-            format!("{}（脚本降级：{reason}）", output.hint.trim())
+        Some(output) if !output.ask.trim().is_empty() => {
+            format!("{}（脚本降级：{reason}）", output.ask.trim())
         }
         _ => format!("决策脚本降级（{reason}），请接管本帧；修正后可重新发布脚本。"),
     };
@@ -729,7 +766,44 @@ fn script_brain_decision(signal: &SensorSignal, output: &ScriptOutput) -> Reflex
         )
     };
     decision.brain_scene = Some(scene);
-    decision.with_brain_hint(output.hint.clone())
+    // 脚本给了兜底动作就一起带上：`needs_brain` 只负责转大脑，动作仍照常下发。
+    if !output.actions.is_empty() {
+        decision.action_key = output.actions[0].clone();
+        decision.action_keys = output.actions.clone();
+    }
+    decision.with_brain_hint(output.ask.clone())
+}
+
+/// 没拿到小脑结论时的去向：脚本给了兜底动作就执行它，否则等待。
+fn fallback_route(actions: &[String]) -> ScriptRoute {
+    if actions.is_empty() {
+        ScriptRoute::Wait
+    } else {
+        ScriptRoute::Act
+    }
+}
+
+/// 兜底动作组：空则退回 `wait`，不留空帧。
+fn fallback_actions(actions: &[String]) -> Vec<String> {
+    if actions.is_empty() {
+        vec![GameAction::Wait.action_key().to_string()]
+    } else {
+        actions.to_vec()
+    }
+}
+
+/// 把小脑要审的「脚本倾向」写进请求：它据此判断「确认」还是「换更保守的」。
+fn cerebellum_hold_hint(actions: &[String]) -> Option<String> {
+    let keys = actions
+        .iter()
+        .map(|action| action.trim())
+        .filter(|action| !action.is_empty())
+        .collect::<Vec<_>>();
+    if keys.is_empty() {
+        None
+    } else {
+        Some(format!("脚本倾向的动作：{}\n", keys.join(", ")))
+    }
 }
 
 /// 脚本交给大脑时的去重场景：脚本没给就退回刺激类型，不再按协议投影。

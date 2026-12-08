@@ -6,11 +6,12 @@ fn script_output(route: ScriptRoute) -> ScriptOutput {
         route,
         actions: Vec::new(),
         reason: String::new(),
-        hint: String::new(),
+        ask: String::new(),
         options: Vec::new(),
         confidence: None,
         strategy_stuck: false,
         scene: String::new(),
+        timeout_ms: None,
         poll_interval_ms: None,
         needs_reflection: false,
     }
@@ -95,7 +96,7 @@ fn script_brain_decision_maps_strategy_stuck() {
     let signal = SensorSignal::new("screen", "frame", json!({}));
     let mut output = script_output(ScriptRoute::Brain);
     output.scene = "boss".to_string();
-    output.hint = "打不过".to_string();
+    output.ask = "打不过".to_string();
 
     let flow = script_brain_decision(&signal, &output);
     assert!(flow.needs_brain);
@@ -467,4 +468,34 @@ fn meta_action_keys_are_filtered_out_of_action_groups() {
         "元动作 key 不得出现在任何工具调用参数里（批量展开也算）"
     );
     assert_eq!(calls.len(), 1, "剩余游戏动作仍走批量（过滤不影响正常出招）");
+}
+
+/// 高频帧的 trace 只能按抽样写盘；脚本标记的关键帧、变化帧和错误帧例外。
+/// 回归护栏：曾经每帧都带记忆快照同步落盘，10 帧/秒几分钟就撑爆 JSONL。
+#[test]
+fn script_round_trace_is_sampled_except_for_key_frames() {
+    let ordinary = ReflexDecision::from_script(vec!["game_action_wait".to_string()], false);
+    assert!(!ReflexDecisionImpl::should_write_script_round(
+        false, &ordinary, false
+    ));
+    assert!(ReflexDecisionImpl::should_write_script_round(
+        true, &ordinary, false
+    ));
+    assert!(ReflexDecisionImpl::should_write_script_round(
+        false, &ordinary, true
+    ));
+
+    let reflected = ReflexDecision::from_script(vec!["game_action_wait".to_string()], true);
+    assert!(ReflexDecisionImpl::should_write_script_round(
+        false, &reflected, false
+    ));
+
+    let changed = ReflexDecision::from_script(vec!["game_action_wait".to_string()], false)
+        .with_change(crate::pkg::reflex::ReflexChange {
+            action_changed: true,
+            ..Default::default()
+        });
+    assert!(ReflexDecisionImpl::should_write_script_round(
+        false, &changed, false
+    ));
 }

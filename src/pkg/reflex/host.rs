@@ -40,7 +40,6 @@ use crate::pkg::reflex::context::ReflexContext;
 use crate::pkg::reflex::decision::{
     BrainInterveneReason, ReflexFrameKind, ReflexTraceContext, classify_frame,
 };
-use crate::pkg::reflex::frame_buffer::{ReflexKeyFrame, ReflexKeyFrameBuffer, ReflexRecentFrame};
 use crate::pkg::reflex::poll_tune_clock::ReflexPollTuneClock;
 use crate::pkg::reflex::route::{ReflexRoute, route_signal};
 use crate::pkg::reflex::session::{ReflexExecutor, ReflexSession, ReflexTick};
@@ -248,7 +247,6 @@ impl ReflexHost {
             sample_clock: session.sample_clock(),
             change_detector: session.change_detector(),
             decision_history: session.decision_history(),
-            key_frames: session.key_frames(),
             poll_tune_clock: session.poll_tune_clock(),
             brain_report: session.brain_report(),
         });
@@ -291,6 +289,10 @@ impl ReflexHost {
 
     /// 大脑思考失败时清掉本策略版本已反馈记录：这次没产出新策略，
     /// 同一情况必须还能再唤醒一次，否则会卡在「已反馈」上永不重试。
+    ///
+    /// ⚠️ 这是**整表**清空，只用于显式重置；单次思考失败走
+    /// [`Self::mark_brain_report_failed`] 的退避，不要用它——失败清空等于
+    /// 放开永久重试，下一帧同场景会立刻再入队。
     pub fn clear_brain_report(&self, agent_id: &str) {
         let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(session) = sessions.get(agent_id)
@@ -300,13 +302,26 @@ impl ReflexHost {
         }
     }
 
-    /// 只回滚一条判重键：大脑失败时避免把同版本其他场景的记录一并清掉。
-    pub fn clear_brain_report_key(&self, agent_id: &str, key: &str) {
+    /// 一次思考失败：保留判重键、累加失败次数并进入冷却退避。
+    ///
+    /// 只影响这一条，不误伤同版本其他场景；冷却期内同场景维持兜底（不进队列），
+    /// 冷却结束后自动放行重试——**不用删记录**，删了就是无退避的重试风暴。
+    pub fn mark_brain_report_failed(&self, agent_id: &str, key: &str) {
         let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(session) = sessions.get(agent_id)
             && let Ok(mut report) = session.brain_report().lock()
         {
-            report.remove(key);
+            report.mark_failed(key, common::constants::utils::current_timestamp_ms());
+        }
+    }
+
+    /// 一次思考成功：该情况已被处理过，同键不再唤醒（直到策略版本变化）。
+    pub fn mark_brain_report_succeeded(&self, agent_id: &str, key: &str) {
+        let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(session) = sessions.get(agent_id)
+            && let Ok(mut report) = session.brain_report().lock()
+        {
+            report.mark_succeeded(key);
         }
     }
 
@@ -317,25 +332,13 @@ impl ReflexHost {
         agent_id: &str,
         item: GuidanceItem,
     ) -> bool {
-        self.enqueue_guidance_with_frames(ctx, agent_id, item, None)
-    }
-
-    /// 带会话关键帧的指导入队：退出复盘在 `stop` 前取快照，让大脑看到本次对局
-    /// 的关键帧与最近 5 秒流水（与实时指导同口径），而不是只拿到一段复盘指令。
-    pub fn enqueue_guidance_with_frames(
-        &self,
-        ctx: &RequestContext,
-        agent_id: &str,
-        item: GuidanceItem,
-        key_frames: Option<Arc<ReflexKeyFrameBuffer>>,
-    ) -> bool {
         let guidance = Arc::clone(&self.guidance);
         let hook = self
             .brain_hook
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        enqueue_guidance_impl(&guidance, hook, ctx, agent_id, item, key_frames)
+        enqueue_guidance_impl(&guidance, hook, ctx, agent_id, item)
     }
 
     /// 小脑调参消息入队：与大脑共用同一份内部消息锚点，但走独立单飞 worker。
@@ -365,12 +368,6 @@ impl ReflexHost {
             .unwrap_or_else(|e| e.into_inner())
             .get(agent_id)
             .cloned()
-    }
-
-    /// 取会话内关键帧句柄（供退出复盘在 stop 前取快照）；无会话返回 `None`。
-    pub fn key_frames(&self, agent_id: &str) -> Option<Arc<ReflexKeyFrameBuffer>> {
-        let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        sessions.get(agent_id).map(|session| session.key_frames())
     }
 
     /// 小脑异步调参落地入口：只改会话内存节拍，不阻塞决策线程。
@@ -416,7 +413,6 @@ impl ReflexHost {
                 sample_due: false,
                 change_detector: session.change_detector(),
                 decision_history: Arc::new(super::decision_history::ReflexDecisionHistory::new()),
-                key_frames: session.key_frames(),
                 // 停机收尾不查小脑，专用空时钟即可。
                 poll_tune_clock: Arc::new(ReflexPollTuneClock::new()),
                 brain_report: Arc::new(Mutex::new(crate::pkg::reflex::BrainReportState::default())),
@@ -476,7 +472,6 @@ impl ReflexHost {
                 sample_due: false,
                 change_detector: session.change_detector(),
                 decision_history: Arc::new(super::decision_history::ReflexDecisionHistory::new()),
-                key_frames: session.key_frames(),
                 // 停机收尾不查小脑，专用空时钟即可。
                 poll_tune_clock: Arc::new(ReflexPollTuneClock::new()),
                 brain_report: Arc::new(Mutex::new(crate::pkg::reflex::BrainReportState::default())),
@@ -569,15 +564,7 @@ impl ReflexHost {
                 .get(&agent_id)
                 .is_some_and(|session| session.should_report_exit());
             if interrupted {
-                let (
-                    session_id,
-                    run_id,
-                    reason,
-                    total_decisions,
-                    hit_stats,
-                    change_detector,
-                    key_frames,
-                ) = {
+                let (session_id, run_id, reason, total_decisions, hit_stats, change_detector) = {
                     let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
                     sessions
                         .get(&agent_id)
@@ -589,7 +576,6 @@ impl ReflexHost {
                                 session.total_decisions(),
                                 session.hit_stats(),
                                 session.change_detector(),
-                                session.key_frames(),
                             )
                         })
                         .unwrap_or_default()
@@ -605,7 +591,6 @@ impl ReflexHost {
                         decision_history: Arc::new(
                             super::decision_history::ReflexDecisionHistory::new(),
                         ),
-                        key_frames,
                         poll_tune_clock: Arc::new(ReflexPollTuneClock::new()),
                         brain_report: Arc::new(Mutex::new(
                             crate::pkg::reflex::BrainReportState::default(),
@@ -971,8 +956,6 @@ struct ReflexBridgeExecutor {
     change_detector: Arc<ReflexChangeDetector>,
     /// 与会话共享的历史决策句柄：domain 决策前读 facts、决策后写回本帧。
     decision_history: Arc<super::decision_history::ReflexDecisionHistory>,
-    /// 与会话共享的关键帧缓存：classify 后写入，供下一帧小脑拼上下文。
-    key_frames: Arc<ReflexKeyFrameBuffer>,
     /// 与会话共享的小脑 poll 调参节流时钟。
     poll_tune_clock: Arc<ReflexPollTuneClock>,
     /// 本策略版本已反馈大脑的情况：机械判重命中直接跳过，未命中才记录并入队。
@@ -1155,8 +1138,6 @@ impl ReflexBridgeExecutor {
                 .with_images(signal.images())
                 // 思考失败时按这个键精确回滚，不误清其他场景。
                 .with_report_key(key.clone()),
-            // 大脑判定时带上快通道历史帧（关键帧 + 5 秒流水），与消息指导同口径。
-            Some(Arc::clone(&self.key_frames)),
         );
         // 入队成功后才记录“已反馈”：同时清掉该场景的重复计数——新策略要重新
         // 累计，不能一发布就带着旧计数再升级。
@@ -1169,6 +1150,8 @@ impl ReflexBridgeExecutor {
                     key,
                     reason: format!("{:?}", decision.brain_reason),
                     summary,
+                    failed_at_ms: None,
+                    attempts: 0,
                 },
             );
         }
@@ -1254,8 +1237,6 @@ impl ReflexExecutor for ReflexBridgeExecutor {
                             &hook_ctx,
                             &tick.agent_id,
                             item,
-                            // 大脑判定时要看到快通道关键帧及其当时决策。
-                            Some(Arc::clone(&self.key_frames)),
                         );
                         event.payload["brain"] = serde_json::json!({
                             "mode": "inbox",
@@ -1297,7 +1278,6 @@ impl ReflexExecutor for ReflexBridgeExecutor {
                                 sample_due: self.sample_clock.tick(),
                                 change_detector: Arc::clone(&self.change_detector),
                                 decision_history: Arc::clone(&self.decision_history),
-                                key_frames: Arc::clone(&self.key_frames),
                                 poll_tune_clock: Arc::clone(&self.poll_tune_clock),
                                 brain_report: Arc::clone(&self.brain_report),
                             };
@@ -1338,15 +1318,6 @@ impl ReflexExecutor for ReflexBridgeExecutor {
                                     } else {
                                         match classify_frame(trace.sample_due, &decision) {
                                             Some(kind) => {
-                                                // 三类关键帧都入会话缓存（上限 KEY_FRAME_LIMIT，
-                                                // 进 prompt 时再按容量预算分档裁剪）：
-                                                // 下一帧小脑判断据此看到动作切换与调参的因果链。
-                                                self.key_frames.observe(ReflexKeyFrame::new(
-                                                    trace.round,
-                                                    kind,
-                                                    &signal,
-                                                    &decision,
-                                                ));
                                                 event.output_kind = kind.as_str().to_string();
                                                 event.action_key =
                                                     Some(decision.action_key.clone());
@@ -1371,15 +1342,8 @@ impl ReflexExecutor for ReflexBridgeExecutor {
                                                 }
                                             }
                                             None => {
-                                                // 普通帧不推 SSE，但入 5 秒流水：只留输入类型与
-                                                // 输出动作，与关键帧配合还原这段时间的完整节奏。
-                                                self.key_frames.observe_recent(
-                                                    ReflexRecentFrame::new(
-                                                        trace.round,
-                                                        &signal,
-                                                        &decision.action_key,
-                                                    ),
-                                                );
+                                                // 普通帧不推 SSE：关键帧由脚本用
+                                                // `needs_reflection` 自己标，框架只做统计。
                                                 emit_frame = false;
                                             }
                                         }
@@ -1387,8 +1351,6 @@ impl ReflexExecutor for ReflexBridgeExecutor {
                                 }
                                 None => {
                                     // 小脑不可用 / 无候选：判定帧照推，但按 decision 型标记。
-                                    self.key_frames
-                                        .observe(ReflexKeyFrame::unavailable(trace.round, &signal));
                                     event.output_kind =
                                         ReflexFrameKind::Decision.as_str().to_string();
                                     event.payload["frame_kind"] =
@@ -1438,7 +1400,6 @@ fn enqueue_guidance_impl(
     ctx: &RequestContext,
     agent_id: &str,
     item: GuidanceItem,
-    key_frames: Option<Arc<ReflexKeyFrameBuffer>>,
 ) -> bool {
     let stream = stream_for(guidance, agent_id);
     stream.push(item);
@@ -1463,14 +1424,8 @@ fn enqueue_guidance_impl(
                 }
                 break;
             };
-            hook.handle_guidance(
-                &worker_ctx,
-                &worker_agent,
-                &item,
-                &worker_stream,
-                key_frames.as_ref(),
-            )
-            .await;
+            hook.handle_guidance(&worker_ctx, &worker_agent, &item, &worker_stream)
+                .await;
         }
     });
     true

@@ -243,15 +243,13 @@ impl RuntimeDomainImpl {
         let changed = AgentRuntimeStateManager::global().exit_reflex(agent_id);
         // 会话绑定的 project/task 在 stop 里会被清除：先取出来给退出复盘锚定归属。
         let binding = ReflexHost::global().context(agent_id);
-        // 关键帧句柄也必须在 stop 前取：停机后会话被移除，复盘就看不到本次对局历史。
-        let key_frames = ReflexHost::global().key_frames(agent_id);
         let stopped = ReflexHost::global().stop(agent_id).await;
         // 退出复盘：给异步大脑发一条用户消息，写明要它做的事（把本次经验整体
         // 复盘、写回技能与知识图谱）。走与实时指导同一个流式锚点——已在跑的思考
         // 会把这条追加进下一轮，没在跑就起一个 worker；退出状态不打断已启动思考。
         if changed {
             let review_ctx = review_ctx_for_agent(agent_id, binding.as_ref());
-            ReflexHost::global().enqueue_guidance_with_frames(
+            ReflexHost::global().enqueue_guidance(
                 &review_ctx,
                 agent_id,
                 crate::pkg::reflex::GuidanceItem::inline(
@@ -262,7 +260,6 @@ impl RuntimeDomainImpl {
                         .unwrap_or(""),
                     binding.as_ref().map(|b| b.task_id.as_str()).unwrap_or(""),
                 ),
-                key_frames,
             );
         }
         log_info!(

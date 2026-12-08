@@ -4,13 +4,10 @@
 //! （domain）、产物重载要调 DAL，这些都只能由 domain 实现本 trait 后经
 //! `ReflexHost::bind_*` 注入。宿主与 executor 只持有 trait object。
 
-use std::fmt::Debug;
-use std::sync::Arc;
-
 use async_trait::async_trait;
+use std::fmt::Debug;
 
 use super::decision::{ReflexDecision, ReflexTraceContext};
-use super::frame_buffer::ReflexKeyFrameBuffer;
 use super::signal::SensorSignal;
 use super::stream::{GuidanceItem, SharedGuidanceStream};
 use crate::models::reflex_artifact::{ReflexArtifact, ReflexArtifactScope, ReflexPollSpec};
@@ -53,15 +50,12 @@ pub trait ReflexBrainHook: Send + Sync + Debug {
     ///
     /// `item` 是本次首条指导（已带消息的项目/任务上下文）；`stream` 是同一 Agent
     /// 的流式锚点，思考期间新到的消息由 `run_think` 在下一轮 LLM 前注入。
-    /// `key_frames` 是快通道会话内关键帧（上限 64，含当时决策），供大脑判定拼历史帧区块；
-    /// 退出复盘 / 无会话时传 `None`，不因此创建或复活会话。
     async fn handle_guidance(
         &self,
         ctx: &RequestContext,
         agent_id: &str,
         item: &GuidanceItem,
         stream: &SharedGuidanceStream,
-        key_frames: Option<&Arc<ReflexKeyFrameBuffer>>,
     );
 
     /// 小脑 poll 调参：由 `GuidanceKind::PollTune` 内部消息触发。

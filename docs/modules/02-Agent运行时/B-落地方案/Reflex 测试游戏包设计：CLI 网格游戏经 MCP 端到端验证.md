@@ -154,7 +154,7 @@ if __name__ == "__main__":
 | 3 | 决策脚本命中协议键，`grid_move` 真实被调用，玩家位置朝目标变化 | 状态 JSON + SSE decision 帧 |
 | 4 | 状态突变（如胜负）触发 change 帧，不触发多余 poll 调参 | SSE change/decision 计数 |
 | 5 | 胜负结算时小脑选 `brain_intervene`，宿主入队大脑指导、不下发游戏动作 | `needs_brain` 标记 + 事件 payload |
-| 6 | 历史帧（关键帧 64 环形 + 普通帧 5s 流水）出现在小脑/大脑上下文 | trace 区块 / 提示词快照 |
+| 6 | 脚本用 `needs_reflection` 标的关键帧与脚本自写的 `ask` 出现在小脑/大脑上下文；框架不再自动拼历史帧 | trace 区块 / 提示词快照 |
 
 ## 六、边界与待办
 

@@ -80,12 +80,22 @@ impl std::fmt::Display for ScriptError {
 
 impl std::error::Error for ScriptError {}
 
+/// 脚本请求小脑时的默认等待上限（毫秒）。
+///
+/// 实时性优先：等太久不如直接执行脚本给的兜底动作，所以缺省比硬顶短。
+pub const DEFAULT_ASK_TIMEOUT_MS: u64 = 3_000;
+/// 等待下限（毫秒）：低于小脑一次正常判定的耗时，请求会大面积超时作废，
+/// 既白花调用费又拿不到结论。
+pub const MIN_ASK_TIMEOUT_MS: u64 = 800;
+/// 等待硬顶（毫秒）：再长就不如让大脑改脚本，而不是在一帧里堵着。
+pub const MAX_ASK_TIMEOUT_MS: u64 = 5_000;
+
 /// 决策去向：脚本通过 `route` 决定这一帧交给谁。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScriptRoute {
     /// 直接下发动作组（快通道）。
     Act,
-    /// 请小脑在脚本给的候选里裁决。
+    /// 请小脑回答脚本提出的问题；结论回灌脚本后重跑本帧。
     Cerebellum,
     /// 交大脑（流程操作 / 策略失效）。
     Brain,
@@ -120,18 +130,30 @@ impl ScriptRoute {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScriptOutput {
     pub route: ScriptRoute,
-    /// 动作组；`route=act` 时必填。
+    /// 动作组。
+    ///
+    /// - `route=act`：必填，直接下发；
+    /// - `route=cerebellum` / `brain`：可选，作为等待期的**兜底动作**——
+    ///   超时 / 模型不可用 / 超场景上限时照常下发，不留空帧，也不因此升级大脑。
     pub actions: Vec<String>,
     pub reason: String,
-    /// `route=cerebellum` 时给小脑的关键信息（脚本自己解析出来的）。
-    pub hint: String,
-    /// `route=cerebellum` 的候选动作键；空 = 用协议动作全集。
+    /// 脚本提出的请求：要模型回答的问题 + 回答它所需的**关键上下文**。
+    ///
+    /// 内容与长度都由脚本控制（脚本已经解析过游戏输出），框架只在前面拼接
+    /// 通用信息（玩法手册 / game_id），不再猜该带多少历史帧。
+    pub ask: String,
+    /// `route=cerebellum` 的答案约束；空 = 用协议动作全集。
     pub options: Vec<String>,
     pub confidence: Option<f32>,
     /// `route=brain` 的理由：true = 策略失效，false = 流程操作。
     pub strategy_stuck: bool,
     /// `route=brain` 的去重场景；空 = 由宿主按刺激类型兜底。
     pub scene: String,
+    /// 等待小脑回答的上限；`None` = [`DEFAULT_ASK_TIMEOUT_MS`]。
+    ///
+    /// 回合制游戏可以放宽（至多 [`MAX_ASK_TIMEOUT_MS`]），实时游戏应压低——
+    /// 等不如直接执行兜底动作。低于 [`MIN_ASK_TIMEOUT_MS`] 的请求会大面积作废。
+    pub timeout_ms: Option<u64>,
     /// 直接改会话拉取节奏；`Some(0)` = 暂停。
     pub poll_interval_ms: Option<u64>,
     pub needs_reflection: bool,
@@ -174,15 +196,27 @@ impl ScriptOutput {
                 .as_str(),
             "strategy" | "stuck" | "strategy_stuck"
         );
+        // `ask` 是唯一请求字段；`hint` 是它的历史名字，保留兼容但不新写。
+        let ask = string_field(&map, "ask")
+            .filter(|value| !value.trim().is_empty())
+            .or_else(|| string_field(&map, "hint"))
+            .unwrap_or_default();
+        // 超时按脚本意愿钳制：低于下限的请求多半作废，高于硬顶不如让大脑改脚本。
+        let timeout_ms = map
+            .get("timeout_ms")
+            .and_then(Value::as_i64)
+            .filter(|value| *value > 0)
+            .map(|value| (value as u64).clamp(MIN_ASK_TIMEOUT_MS, MAX_ASK_TIMEOUT_MS));
         let mut output = Self {
             route,
             actions,
             reason: string_field(&map, "reason").unwrap_or_default(),
-            hint: string_field(&map, "hint").unwrap_or_default(),
+            ask,
             options: string_array(&map, "options"),
             confidence,
             strategy_stuck,
             scene: string_field(&map, "scene").unwrap_or_default(),
+            timeout_ms,
             poll_interval_ms,
             needs_reflection: map
                 .get("needs_reflection")
@@ -467,4 +501,15 @@ fn string_array(map: &serde_json::Map<String, Value>, key: &str) -> Vec<String> 
 /// 记忆快照：脚本运行后进 trace，复盘能看到它当时记了什么。
 pub fn memory_snapshot(memory: &Arc<Mutex<ScriptMemory>>) -> Value {
     memory.lock().unwrap_or_else(|e| e.into_inner()).snapshot()
+}
+
+/// 把脚本记忆回滚到快照（`decide` 同帧重放用）。
+///
+/// 重放时脚本会带着小脑结论再执行一遍，第一次执行写入的 `mem_*` 必须撤销，
+/// 否则计数类状态（`mem_incr`）会被同一帧记两次。
+pub fn restore_memory(memory: &Arc<Mutex<ScriptMemory>>, snapshot: &Value) {
+    memory
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .restore(snapshot);
 }

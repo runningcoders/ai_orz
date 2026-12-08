@@ -88,6 +88,21 @@ impl ScriptMemory {
     pub fn snapshot(&self) -> Value {
         serde_json::to_value(&self.values).unwrap_or(Value::Null)
     }
+
+    /// 回滚到快照：`decide` 同帧重放前用它撤销第一次执行留下的副作用。
+    ///
+    /// 只认对象形态（[`Self::snapshot`] 的产物）；其它形态按**空记忆**处理——
+    /// 宁可少状态，也不要把脏形态灌进脚本。
+    pub fn restore(&mut self, snapshot: &Value) {
+        self.values = snapshot
+            .as_object()
+            .map(|map| {
+                map.iter()
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+    }
 }
 
 type SessionMemories = Mutex<BTreeMap<String, Arc<Mutex<ScriptMemory>>>>;

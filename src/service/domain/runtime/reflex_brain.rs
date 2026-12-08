@@ -29,7 +29,6 @@ use crate::pkg::RequestContext;
 use crate::pkg::adapter::game::GameProtocol;
 use crate::pkg::policy::script_registry;
 use crate::pkg::reflex::bridge::{ReflexArtifactStore, ReflexBrainHook};
-use crate::pkg::reflex::frame_buffer::ReflexKeyFrameBuffer;
 use crate::pkg::reflex::script::ScriptProgram;
 use crate::pkg::reflex::stream::{GuidanceItem, SharedGuidanceStream};
 use crate::service::dal::agent::AgentFetchOptions;
@@ -590,7 +589,6 @@ impl ReflexBrainHook for ReflexBridgeImpl {
         agent_id: &str,
         item: &GuidanceItem,
         stream: &SharedGuidanceStream,
-        key_frames: Option<&Arc<ReflexKeyFrameBuffer>>,
     ) {
         // 正文唯一源头是 messages 表：signal 只带 message_id，worker 按 id 读出
         // 首条并把游标立在它上面；内部指令（退出复盘）不落库，直给 inline 正文。
@@ -764,7 +762,6 @@ impl ReflexBrainHook for ReflexBridgeImpl {
                     inbox: inbox.as_ref(),
                     scene,
                     run_id: &run_id,
-                    key_frames: key_frames.cloned(),
                     images: &images,
                     busy_message_id: trigger_id.as_deref(),
                 },
@@ -803,7 +800,8 @@ impl ReflexBrainHook for ReflexBridgeImpl {
                 // 回滚这条判重键：这次思考没完成，策略也没改，下一帧同场景必须还能
                 // 再唤醒一次；没有 report_key 的内部指令没进判重表，不要误清其他场景。
                 if let Some(key) = item.report_key.as_deref() {
-                    crate::pkg::reflex::ReflexHost::global().clear_brain_report_key(agent_id, key);
+                    crate::pkg::reflex::ReflexHost::global()
+                        .mark_brain_report_failed(agent_id, key);
                 }
                 crate::sys_warn!(
                     ctx,

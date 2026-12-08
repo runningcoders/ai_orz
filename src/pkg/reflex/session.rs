@@ -21,7 +21,6 @@ use futures::FutureExt;
 use super::brain_report::BrainReportState;
 use super::bridge::ReflexPollHook;
 use super::context::ReflexContext;
-use super::frame_buffer::ReflexKeyFrameBuffer;
 use super::poll_control::PollControl;
 use super::poll_tune_clock::ReflexPollTuneClock;
 use super::signal::{ReflexSignalChannel, ReflexSignalSender, SensorSignal};
@@ -31,8 +30,11 @@ use crate::pkg::aop::ProducerLoop;
 /// 默认 tick 间隔（毫秒）：骨架期只用于证明循环活着，不代表生产节拍。
 pub const DEFAULT_TICK_MS: u64 = 50;
 
-/// 单 tick 最多搬运的信号数，防止信号风暴让一轮 tick 无限长。
-const MAX_SIGNALS_PER_TICK: usize = 64;
+/// 单 tick 最多搬运的信号数：只防信号风暴让一轮 tick 无限长，不用于控速。
+///
+/// 脚本单帧是毫秒级，正常积压（几十帧）远低于此；取太小会让积压被切成好几轮、
+/// 每轮都要重新入队一次节拍，反而更慢。
+const MAX_SIGNALS_PER_TICK: usize = 512;
 
 /// 停机等待 poll 在途工具的上限：超时 abort，避免长超时工具拖住会话退出。
 const POLL_STOP_TIMEOUT: Duration = Duration::from_secs(2);
@@ -157,8 +159,6 @@ pub struct ReflexSession {
     change_detector: Arc<super::change_detector::ReflexChangeDetector>,
     /// 会话内历史决策窗口 + 场景小脑计数：规则集读 `hist_*` facts 的唯一来源。
     decision_history: Arc<super::decision_history::ReflexDecisionHistory>,
-    /// 会话内关键帧缓存（上限 64）：小脑判断拼上下文时读，定长环形、不落全局表。
-    key_frames: Arc<ReflexKeyFrameBuffer>,
     /// domain 注入的主动拉取实现（未注入时不启动 poll task）。
     poll_hook: Arc<Mutex<Option<Arc<dyn ReflexPollHook>>>>,
     /// 主动拉取节拍：产物改了间隔就 update，当前 sleep 立即唤醒按新间隔跑。
@@ -196,7 +196,6 @@ impl ReflexSession {
             sample_clock: Arc::new(super::sample_clock::ReflexSampleClock::new()),
             change_detector: Arc::new(super::change_detector::ReflexChangeDetector::new()),
             decision_history: Arc::new(super::decision_history::ReflexDecisionHistory::new()),
-            key_frames: Arc::new(ReflexKeyFrameBuffer::new()),
             poll_hook: Arc::new(Mutex::new(None)),
             poll_ctl: Arc::new(PollControl::new()),
             poll_tune_clock: Arc::new(ReflexPollTuneClock::new()),
@@ -281,11 +280,6 @@ impl ReflexSession {
             .set_frame_interval_ms(frame_interval_ms);
     }
 
-    /// 与 executor 共享的关键帧缓存句柄（上限 64，供小脑拼上下文）。
-    pub(crate) fn key_frames(&self) -> Arc<ReflexKeyFrameBuffer> {
-        Arc::clone(&self.key_frames)
-    }
-
     /// 与 executor 共享的小脑 poll 调参节流时钟。
     pub(crate) fn poll_tune_clock(&self) -> Arc<ReflexPollTuneClock> {
         Arc::clone(&self.poll_tune_clock)
@@ -349,11 +343,11 @@ impl ReflexSession {
     /// 启动常驻循环。重复启动返回 false（首期不支持 stop 后重启）。
     pub fn start(&mut self, executor: Arc<dyn ReflexExecutor>) -> bool {
         let mut handle = self.handle.lock().unwrap_or_else(|e| e.into_inner());
-        if handle.is_some() || self.channel.rx.is_none() {
+        if handle.is_some() || self.channel.is_taken() {
             return false;
         }
 
-        let mut rx = self.channel.rx.take().expect("receiver checked above");
+        let queue = self.channel.take().expect("receiver checked above");
         let agent_id = self.agent_id.clone();
         let session_id = self.session_id.clone();
         let interval = self.interval;
@@ -418,14 +412,15 @@ impl ReflexSession {
             // 泛化的 JoinError，trace 就失去「为什么断在这里」的原因。
             let outcome = AssertUnwindSafe(async {
                 loop {
-                    // 先搬信号再执行：下一期把这里换成「感知 → 裁决 → 动作」链路即可，
-                    // 生命周期骨架（节拍 + 可中断休眠 + 停机自检）不用改。
-                    let mut signals = Vec::with_capacity(MAX_SIGNALS_PER_TICK);
-                    while signals.len() < MAX_SIGNALS_PER_TICK {
-                        match rx.try_recv() {
-                            Ok(signal) => signals.push(signal),
-                            Err(_) => break,
-                        }
+                    // 一次取走当前所有已到帧：上一轮（可能卡在小脑上）结束后，
+                    // 积压的帧在这一轮按序全部消化，不再被单轮上限切成好几轮。
+                    let signals = queue.drain(MAX_SIGNALS_PER_TICK);
+                    // 队列空才回到固定节拍；有积压就连续处理，尽快追上实时。
+                    if signals.is_empty() && !loop_ctl.sleep(interval).await {
+                        break;
+                    }
+                    if signals.is_empty() {
+                        continue;
                     }
 
                     let tick = ReflexTick {
@@ -435,10 +430,6 @@ impl ReflexSession {
                     };
                     if let Err(e) = executor.execute(tick).await {
                         sys_error!("[reflex] tick failed: agent_id={}, err={}", agent_id, e);
-                    }
-
-                    if !loop_ctl.sleep(interval).await {
-                        break;
                     }
                 }
             })
@@ -468,6 +459,8 @@ impl ReflexSession {
     pub(crate) async fn stop(&self) -> Option<SessionExit> {
         self.loop_ctl.stop();
         self.poll_ctl.stop();
+        // 停机后生产者再投递会拿到 `false`，不必等队列被 drop 才发现。
+        self.channel.close();
 
         let poll_handle = self
             .poll_handle

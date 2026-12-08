@@ -1884,6 +1884,11 @@ fn reflex_tail(
     out.push_str("由脚本自己解析并返回结构化决策；框架不再替游戏解析字段。契约见 GAME_ONBOARDING_GUIDE §3.2：");
     out.push_str("`fn decide(input) -> #{ route, actions, ... }`，`route` 取 act / cerebellum / brain / wait；");
     out.push_str(
+        "`cerebellum` 是**问一个问题**：给 `ask`（问题 + 关键上下文）+ `actions`（兜底动作），\
+         答案回填 `input.brain` 后框架带同一帧重跑 `decide`，由脚本自己消费结论；\
+         `timeout_ms` 按游戏节奏声明（800~5000，实时游戏调低）。",
+    );
+    out.push_str(
         "宿主函数 `mem_*` 保存跨帧观察；所有判断都显式写在脚本里，不要依赖任何隐式兜底。\n",
     );
     out.push_str("- `reflex/manual.md`：**战术手册**（理念 / 打法思路），写脚本前先读它；\n");
@@ -1951,10 +1956,18 @@ fn reflex_tail(
     out.push_str(
         "用 `mem_*` 记住当前阶段，脚本自己决定下一段读多快（登录 → 匹配 → 加载 → 对局 → 结算）。\n",
     );
-    out.push_str("- 需要停下来等大脑处理流程操作时，脚本返回 `route: \"brain\"`；");
-    out.push_str("策略本身失效（反复绕圈、动作都试过）时返回 `route: \"brain\"` + `brain_reason: \"strategy\"`，");
-    out.push_str("并把关键局面写进 `hint`——大脑看到的就是脚本解析后的现场，不再靠框架猜字段。");
-    out.push_str("脚本要小脑帮忙但小脑不可用时，直接上报大脑（不再做动作兜底）。\n\n");
+    out.push_str(
+        "- 需要停下来等大脑处理流程操作时返回 `route: \"brain\"`，**同时给 `actions` 兜底动作**：",
+    );
+    out.push_str(
+        "大脑思考期间框架照常下发它们，场面不会停住；确实什么都不该动，就往 `actions` 里放 wait 类元动作。\n",
+    );
+    out.push_str("- 策略本身失效（反复绕圈、动作都试过）时返回 `route: \"brain\"` + `brain_reason: \"strategy\"`，");
+    out.push_str("并把**具体问题与场景诉求**写进 `ask`——大脑只需拿着你的结论和诉求去改脚本，不再靠框架猜字段；");
+    out.push_str("策略更新完成即推进策略轮次。\n");
+    out.push_str(
+        "- 小脑不可用（超时 / 未绑定）时框架直接按你给的 `actions` 继续，**不会**升级大脑。\n\n",
+    );
 
     out.push_str("## 当前任务上下文（本条消息所属，直接使用）\n");
     out.push_str(&format!("- project_id: `{}`\n", project_id));

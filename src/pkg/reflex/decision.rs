@@ -13,7 +13,6 @@ use crate::pkg::policy::rule_set::game::TERM_ASK_BRAIN;
 use super::brain_report::BrainReportState;
 use super::change_detector::{ReflexChange, ReflexChangeDetector};
 use super::decision_history::ReflexDecisionHistory;
-use super::frame_buffer::ReflexKeyFrameBuffer;
 use super::hit_stats::ReflexHitStats;
 use super::poll_tune_clock::ReflexPollTuneClock;
 
@@ -50,10 +49,6 @@ pub struct ReflexTraceContext {
     /// 决策后写回本帧 (scene, action)。不参与序列化——运行期载体。
     #[serde(skip)]
     pub decision_history: Arc<ReflexDecisionHistory>,
-    /// 会话内关键帧缓存（上限 64）：小脑判断拼上下文时读取，形成因果链。
-    /// 不参与序列化——运行期载体，落盘走 TraceSink。
-    #[serde(skip)]
-    pub key_frames: Arc<ReflexKeyFrameBuffer>,
     /// 会话内小脑 poll 调参节流：仅关键帧触发，1min 最小间隔。
     /// 不参与序列化——只是运行期判定，domain 每帧 tick 一次。
     #[serde(skip)]
@@ -74,7 +69,6 @@ impl PartialEq for ReflexTraceContext {
             && self.sample_due == other.sample_due
             && self.change_detector == other.change_detector
             && self.decision_history == other.decision_history
-            && self.key_frames == other.key_frames
             && self.poll_tune_clock == other.poll_tune_clock
     }
 }

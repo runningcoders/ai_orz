@@ -2,7 +2,9 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::json;
 
-use super::engine::{ScriptError, ScriptProgram, ScriptRoute};
+use super::engine::{
+    MAX_ASK_TIMEOUT_MS, MIN_ASK_TIMEOUT_MS, ScriptError, ScriptProgram, ScriptRoute,
+};
 use super::memory::ScriptMemory;
 
 fn memory() -> Arc<Mutex<ScriptMemory>> {
@@ -53,7 +55,7 @@ fn memory_persists_between_frames() {
 }
 
 #[test]
-fn brain_route_carries_hint_and_reason() {
+fn brain_route_carries_ask_and_reason() {
     let output = run(
         r#"
         fn decide(input) {
@@ -65,8 +67,56 @@ fn brain_route_carries_hint_and_reason() {
     .unwrap();
     assert_eq!(output.route, ScriptRoute::Brain);
     assert!(output.strategy_stuck);
-    assert_eq!(output.hint, "血量 1，所有动作都试过");
+    // `hint` 是 `ask` 的历史名字：老脚本不用改也能被读到。
+    assert_eq!(output.ask, "血量 1，所有动作都试过");
     assert_eq!(output.scene, "s1");
+}
+
+#[test]
+fn replay_input_carries_brain_answer_and_unit_on_first_pass() {
+    // 文档示例依赖这两条：首轮 `input.brain` 是 unit，重放时是 `#{ pick }`。
+    let source = r#"
+        fn decide(input) {
+            if input.brain == () {
+                return #{ route: "cerebellum", ask: "q", actions: ["act"], scene: "s" };
+            }
+            #{ route: "act", actions: ["a"], reason: input.brain.pick }
+        }
+    "#;
+    let program = ScriptProgram::compile(source).expect("编译");
+    let mem = memory();
+    let first = program
+        .run(json!({ "brain": null }), Arc::clone(&mem))
+        .expect("首轮");
+    assert_eq!(first.route, ScriptRoute::Cerebellum);
+    assert_eq!(first.ask, "q");
+    assert_eq!(first.actions, vec!["act".to_string()], "兜底动作随请求带出");
+
+    let second = program
+        .run(
+            json!({ "brain": { "pick": "left", "confidence": 0.9 } }),
+            Arc::clone(&mem),
+        )
+        .expect("重放");
+    assert_eq!(second.route, ScriptRoute::Act);
+    assert_eq!(second.reason, "left", "结论要能被脚本读到");
+}
+
+#[test]
+fn ask_timeout_is_clamped_to_sane_range() {
+    let cases = [
+        ("timeout_ms: 50", Some(MIN_ASK_TIMEOUT_MS)),
+        ("timeout_ms: 900", Some(900)),
+        ("timeout_ms: 60_000", Some(MAX_ASK_TIMEOUT_MS)),
+        ("timeout_ms: 0", None),
+    ];
+    for (field, expected) in cases {
+        let source = format!(
+            r#"fn decide(input) {{ #{{ route: "cerebellum", actions: ["game_action_wait"], ask: "x", {field} }} }}"#
+        );
+        let output = run(&source, json!({})).unwrap();
+        assert_eq!(output.timeout_ms, expected, "{field}");
+    }
 }
 
 #[test]

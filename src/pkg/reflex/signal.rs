@@ -6,7 +6,6 @@
 
 use common::constants::utils::current_timestamp_ms;
 use serde::{Deserialize, Serialize};
-use tokio::sync::mpsc;
 
 use crate::models::cortex_types::ImagePart;
 
@@ -208,36 +207,113 @@ pub(crate) fn redact_binary(value: &serde_json::Value) -> serde_json::Value {
     }
 }
 
-/// 会话持有者分给生产者的发送端（可克隆，跨 task 传递）
-#[derive(Debug, Clone)]
-pub struct ReflexSignalSender(mpsc::Sender<SensorSignal>);
+/// 有界刺激队列：满时**丢最旧**。
+///
+/// 快通道积压几乎只发生在小脑阻塞期间。此时「保新」比「全保」更重要——动作是
+/// 基于当前画面发的，拿着几百帧前的局势做判断比丢帧更糟；而且旧帧即使留下，
+/// 依赖它的后续帧也早已过期。`closed` 只用于让生产方知道会话已停。
+#[derive(Debug)]
+pub(crate) struct SignalQueue {
+    slots: std::sync::Mutex<std::collections::VecDeque<SensorSignal>>,
+    capacity: usize,
+    closed: std::sync::atomic::AtomicBool,
+}
 
-impl ReflexSignalSender {
-    /// 异步投递；接收端（`ReflexSession`）已停止时返回 `false`
-    pub async fn publish(&self, signal: SensorSignal) -> bool {
-        self.0.send(signal).await.is_ok()
+impl SignalQueue {
+    fn new(capacity: usize) -> Self {
+        Self {
+            slots: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            capacity: capacity.max(1),
+            closed: std::sync::atomic::AtomicBool::new(false),
+        }
     }
 
-    /// 非阻塞投递；通道满或接收端已停止时返回 `false`
-    pub fn try_publish(&self, signal: SensorSignal) -> bool {
-        self.0.try_send(signal).is_ok()
+    /// 入队；满了丢最旧。返回本帧是否发生了丢弃（供诊断）。
+    fn push(&self, signal: SensorSignal) -> bool {
+        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        let mut dropped = false;
+        while slots.len() >= self.capacity {
+            slots.pop_front();
+            dropped = true;
+        }
+        slots.push_back(signal);
+        dropped
+    }
+
+    /// 取走当前已到帧（时间正序），最多 `max` 条。
+    ///
+    /// 上限只为防极端积压让单轮跑太久；正常积压量级（几十帧）远低于它。
+    pub(crate) fn drain(&self, max: usize) -> Vec<SensorSignal> {
+        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        let take = slots.len().min(max);
+        slots.drain(..take).collect()
+    }
+
+    fn close(&self) {
+        self.closed
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
-/// 有界通道：session 持 receiver，调用方持有若干 sender
+/// 会话持有者分给生产者的发送端（可克隆，跨 task 传递）
+#[derive(Debug, Clone)]
+pub struct ReflexSignalSender(std::sync::Arc<SignalQueue>);
+
+impl ReflexSignalSender {
+    /// 投递；会话已停止时返回 `false`。队列满不失败——自己丢最旧。
+    pub async fn publish(&self, signal: SensorSignal) -> bool {
+        self.try_publish(signal)
+    }
+
+    /// 非阻塞投递；语义与 [`Self::publish`] 相同（队列从不阻塞生产者）。
+    pub fn try_publish(&self, signal: SensorSignal) -> bool {
+        if self.0.is_closed() {
+            return false;
+        }
+        self.0.push(signal);
+        true
+    }
+}
+
+/// 有界通道：session 持有接收端，调用方持有若干 sender
+#[derive(Debug)]
 pub(crate) struct ReflexSignalChannel {
-    pub(crate) tx: mpsc::Sender<SensorSignal>,
-    pub(crate) rx: Option<mpsc::Receiver<SensorSignal>>,
+    queue: std::sync::Arc<SignalQueue>,
+    taken: bool,
 }
 
 impl ReflexSignalChannel {
     pub(crate) fn new() -> Self {
-        let (tx, rx) = mpsc::channel(DEFAULT_SIGNAL_CAPACITY);
-        Self { tx, rx: Some(rx) }
+        Self {
+            queue: std::sync::Arc::new(SignalQueue::new(DEFAULT_SIGNAL_CAPACITY)),
+            taken: false,
+        }
     }
 
     pub(crate) fn sender(&self) -> ReflexSignalSender {
-        ReflexSignalSender(self.tx.clone())
+        ReflexSignalSender(std::sync::Arc::clone(&self.queue))
+    }
+
+    /// 把接收端交给 tick 循环；重复取返回 `None`（一个会话只有一个循环）。
+    pub(crate) fn take(&mut self) -> Option<std::sync::Arc<SignalQueue>> {
+        if self.taken {
+            return None;
+        }
+        self.taken = true;
+        Some(std::sync::Arc::clone(&self.queue))
+    }
+
+    pub(crate) fn is_taken(&self) -> bool {
+        self.taken
+    }
+
+    /// 会话停止后不再接收：生产者拿到的 `publish` 会返回 `false`。
+    pub(crate) fn close(&self) {
+        self.queue.close();
     }
 }
 

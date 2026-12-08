@@ -1,10 +1,15 @@
-use super::{BrainReportEntry, BrainReportState, MAX_BRAIN_REPORT_ENTRIES};
+use super::{
+    BrainReportEntry, BrainReportState, MAX_BRAIN_REPORT_ENTRIES, MAX_RETRY_BACKOFF_MS,
+    RETRY_BACKOFF_MS,
+};
 
 fn entry(key: &str) -> BrainReportEntry {
     BrainReportEntry {
         key: key.to_string(),
         reason: "StrategyStuck".to_string(),
         summary: "请大脑改规则树".to_string(),
+        failed_at_ms: None,
+        attempts: 0,
     }
 }
 
@@ -45,13 +50,79 @@ fn build_change_clears_reported_scenes() {
 }
 
 #[test]
-fn record_auto_syncs_build_and_failure_clear_reopens_retry() {
+fn failure_enters_backoff_instead_of_reopening_immediately() {
     let mut state = BrainReportState::default();
     let key = BrainReportState::fingerprint("s1", "left");
     assert!(state.record("b1", entry(&key)));
-    assert_eq!(state.build(), "b1");
-    state.clear();
-    assert!(!state.contains(&key), "大脑失败后同情况可重试");
+    // 成功处理过 = 永久拦（同版本同情况不再唤醒）。
+    assert!(state.should_block(&key, 1_000));
+
+    // 思考失败：不清键，进入退避。
+    assert!(state.mark_failed(&key, 10_000));
+    assert!(state.contains(&key), "失败不能删条目，否则等于放开永久重试");
+    assert!(state.should_block(&key, 10_000 + 1), "冷却期内拦下");
+    assert!(
+        !state.should_block(&key, 10_000 + RETRY_BACKOFF_MS),
+        "冷却结束后允许重试"
+    );
+
+    // 第二轮放行并再次失败：失败次数保留，退避翻倍。
+    state.record("b1", entry(&key));
+    assert!(
+        state.should_block(&key, 20_000),
+        "重新入队后处于处理中，仍要拦住重复唤醒"
+    );
+    state.mark_failed(&key, 20_000);
+    assert!(state.should_block(&key, 20_000 + RETRY_BACKOFF_MS));
+    assert!(
+        !state.should_block(&key, 20_000 + RETRY_BACKOFF_MS * 2),
+        "第二次失败要等更久"
+    );
+}
+
+#[test]
+fn backoff_is_capped() {
+    for attempts in 1..=6u32 {
+        let backoff = BrainReportState::retry_backoff_ms(attempts);
+        assert!(
+            backoff >= RETRY_BACKOFF_MS,
+            "{attempts} 次失败间隔不得小于首档"
+        );
+        assert!(backoff <= MAX_RETRY_BACKOFF_MS, "{attempts} 次失败超过上限");
+    }
+    assert_eq!(BrainReportState::retry_backoff_ms(99), MAX_RETRY_BACKOFF_MS);
+}
+
+#[test]
+fn success_after_failure_blocks_again() {
+    let mut state = BrainReportState::default();
+    let key = BrainReportState::fingerprint("s1", "left");
+    state.record("b1", entry(&key));
+    state.mark_failed(&key, 10_000);
+    state.mark_succeeded(&key);
+    assert!(
+        state.should_block(&key, 10_000),
+        "成功后再出现同情况不再唤醒"
+    );
+}
+
+#[test]
+fn hot_entries_survive_cold_eviction() {
+    let mut state = BrainReportState::default();
+    let hot = BrainReportState::fingerprint("hot", "left");
+    state.record("b1", entry(&hot));
+    // 反复命中热场景：LRU 应该把它移到队尾。
+    for i in 0..MAX_BRAIN_REPORT_ENTRIES + 5 {
+        state.record(
+            "b1",
+            entry(&BrainReportState::fingerprint(&format!("s{i}"), "left")),
+        );
+        assert!(state.should_block(&hot, 1_000));
+    }
+    assert!(
+        state.contains(&hot),
+        "命中即置新：热场景不该被后来的一次性场景挤掉"
+    );
 }
 
 #[test]
@@ -71,19 +142,6 @@ fn entries_are_bounded_and_lines_keep_order() {
         "最早条目被挤掉，剩余按时间正序"
     );
     assert!(lines.last().unwrap().contains("StrategyStuck"));
-}
-
-#[test]
-fn remove_clears_one_key_without_touching_others() {
-    let mut state = BrainReportState::default();
-    let a = BrainReportState::fingerprint("s1", "left");
-    let b = BrainReportState::fingerprint("s2", "right");
-    assert!(state.record("b1", entry(&a)));
-    assert!(state.record("b1", entry(&b)));
-    assert!(state.remove(&a));
-    assert!(!state.contains(&a));
-    assert!(state.contains(&b), "失败只回滚当前场景，别的场景不受影响");
-    assert!(!state.remove(&a), "重复删除返回 false");
 }
 
 #[test]
