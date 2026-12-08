@@ -40,7 +40,6 @@ use crate::pkg::reflex::context::ReflexContext;
 use crate::pkg::reflex::decision::{
     BrainInterveneReason, ReflexFrameKind, ReflexTraceContext, classify_frame,
 };
-use crate::pkg::reflex::poll_tune_clock::ReflexPollTuneClock;
 use crate::pkg::reflex::route::{ReflexRoute, route_signal};
 use crate::pkg::reflex::session::{ReflexExecutor, ReflexSession, ReflexTick};
 use crate::pkg::reflex::signal::SensorSignal;
@@ -93,7 +92,7 @@ pub struct ReflexHost {
     output_sink: Arc<Mutex<Option<EventSink>>>,
     /// domain 注入的旁路大脑（未注入时 Brain 信号只回显、不触发思考）
     brain_hook: Arc<Mutex<Option<Arc<dyn ReflexBrainHook>>>>,
-    /// domain 注入的快决策（未注入时 Ruleset 信号只回显、不裁决）
+    /// domain 注入的快决策（未注入时实时刺激只回显、不裁决）
     decision_hook: Arc<Mutex<Option<Arc<dyn ReflexDecisionHook>>>>,
     /// domain 注入的主动拉取实现（未注入时会话不启动 poll task）
     poll_hook: Arc<Mutex<Option<Arc<dyn ReflexPollHook>>>>,
@@ -201,21 +200,6 @@ impl ReflexHost {
         }
 
         let mut session = ReflexSession::new(agent_id);
-        // 历史容量 = 时间窗口 ÷ 帧率，两者同在产物里：冷启动取初值，缺省 30 秒。
-        let initial_artifact = self
-            .artifacts
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(agent_id)
-            .cloned();
-        session.apply_history_window(
-            initial_artifact.as_ref().and_then(|a| a.history_window_ms),
-            initial_artifact
-                .as_ref()
-                .and_then(|a| a.poll.as_ref())
-                .filter(|p| p.is_actionable())
-                .map(|p| p.effective_interval_ms() as i64),
-        );
         // 拉取 hook 与初始配置在 start 前注入；产物尚未加载时为空，等刷新事件补上。
         if let Some(hook) = self
             .poll_hook
@@ -247,7 +231,6 @@ impl ReflexHost {
             sample_clock: session.sample_clock(),
             change_detector: session.change_detector(),
             decision_history: session.decision_history(),
-            poll_tune_clock: session.poll_tune_clock(),
             brain_report: session.brain_report(),
         });
         if !session.start(executor) {
@@ -341,27 +324,7 @@ impl ReflexHost {
         enqueue_guidance_impl(&guidance, hook, ctx, agent_id, item)
     }
 
-    /// 小脑调参消息入队：与大脑共用同一份内部消息锚点，但走独立单飞 worker。
-    ///
-    /// 这是「特殊内部消息」的调度入口——不额外起定时器，消息到达即触发小脑思考；
-    /// 同类型消息只保留最新一条，旧帧调参没有价值。
-    pub fn enqueue_poll_tune(
-        &self,
-        ctx: &RequestContext,
-        agent_id: &str,
-        item: GuidanceItem,
-        trace: &ReflexTraceContext,
-    ) -> bool {
-        let guidance = Arc::clone(&self.guidance);
-        let hook = self
-            .brain_hook
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        enqueue_poll_tune_impl(&guidance, hook, ctx, agent_id, item, trace)
-    }
-
-    /// 当前 Agent 的产物快照（小脑调参不重复读盘 / 查库）。
+    /// 当前 Agent 的产物快照（产物刷新不重复读盘 / 查库）。
     pub fn artifact(&self, agent_id: &str) -> Option<ReflexArtifact> {
         self.artifacts
             .lock()
@@ -370,11 +333,11 @@ impl ReflexHost {
             .cloned()
     }
 
-    /// 小脑异步调参落地入口：只改会话内存节拍，不阻塞决策线程。
+    /// 脚本 `poll_interval_ms` 落地入口：只改会话内存节拍，不碰产物文件。
     ///
     /// 用 `session_id` 防串场：调参任务异步执行，期间会话可能已重建，旧任务不得
     /// 改写新会话的节拍。会话已停 / 不匹配时静默丢弃。
-    pub fn apply_poll_tune(&self, agent_id: &str, session_id: &str, interval_ms: u64) {
+    pub fn apply_poll_interval(&self, agent_id: &str, session_id: &str, interval_ms: u64) {
         let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(session) = sessions.get(agent_id)
             && session.session_id() == session_id
@@ -413,8 +376,6 @@ impl ReflexHost {
                 sample_due: false,
                 change_detector: session.change_detector(),
                 decision_history: Arc::new(super::decision_history::ReflexDecisionHistory::new()),
-                // 停机收尾不查小脑，专用空时钟即可。
-                poll_tune_clock: Arc::new(ReflexPollTuneClock::new()),
                 brain_report: Arc::new(Mutex::new(crate::pkg::reflex::BrainReportState::default())),
             };
             let close = exit
@@ -472,8 +433,6 @@ impl ReflexHost {
                 sample_due: false,
                 change_detector: session.change_detector(),
                 decision_history: Arc::new(super::decision_history::ReflexDecisionHistory::new()),
-                // 停机收尾不查小脑，专用空时钟即可。
-                poll_tune_clock: Arc::new(ReflexPollTuneClock::new()),
                 brain_report: Arc::new(Mutex::new(crate::pkg::reflex::BrainReportState::default())),
             };
             let close = exit
@@ -591,7 +550,6 @@ impl ReflexHost {
                         decision_history: Arc::new(
                             super::decision_history::ReflexDecisionHistory::new(),
                         ),
-                        poll_tune_clock: Arc::new(ReflexPollTuneClock::new()),
                         brain_report: Arc::new(Mutex::new(
                             crate::pkg::reflex::BrainReportState::default(),
                         )),
@@ -715,20 +673,11 @@ impl ReflexHost {
             .insert(agent_id.to_string(), artifact.clone());
 
         // 产物改了拉取间隔 / 工具 / 开关 → 运行中的 poll task 下一拍就按新配置跑。
-        // 历史窗口时长同理：大脑改 artifact.json 的 history_window_ms 后下一帧生效。
         // 没有会话时只更新缓存，等 ensure_started 启动时从缓存取初值。
         {
             let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(session) = sessions.get_mut(agent_id) {
                 session.update_poll_spec(artifact.poll.clone());
-                session.apply_history_window(
-                    artifact.history_window_ms,
-                    artifact
-                        .poll
-                        .as_ref()
-                        .filter(|p| p.is_actionable())
-                        .map(|p| p.effective_interval_ms() as i64),
-                );
             }
         }
 
@@ -934,7 +883,7 @@ impl ReflexHost {
     }
 }
 
-/// executor：按 route 分流到旁路大脑（异步）/ 规则集快判（同步等决策）。
+/// executor：按 route 分流到旁路大脑（异步）/ 脚本快判（同步等决策）。
 struct ReflexBridgeExecutor {
     output_sink: Arc<Mutex<Option<EventSink>>>,
     brain_hook: Arc<Mutex<Option<Arc<dyn ReflexBrainHook>>>>,
@@ -954,10 +903,8 @@ struct ReflexBridgeExecutor {
     sample_clock: Arc<super::sample_clock::ReflexSampleClock>,
     /// 与会话共享的变化检测基线：domain 判定后随 `ReflexDecision.change` 带回。
     change_detector: Arc<ReflexChangeDetector>,
-    /// 与会话共享的历史决策句柄：domain 决策前读 facts、决策后写回本帧。
+    /// 与会话共享的场景计数句柄：domain 读它决定同场景是否已经问够小脑。
     decision_history: Arc<super::decision_history::ReflexDecisionHistory>,
-    /// 与会话共享的小脑 poll 调参节流时钟。
-    poll_tune_clock: Arc<ReflexPollTuneClock>,
     /// 本策略版本已反馈大脑的情况：机械判重命中直接跳过，未命中才记录并入队。
     brain_report: Arc<Mutex<BrainReportState>>,
 }
@@ -1088,7 +1035,7 @@ impl ReflexBridgeExecutor {
         let content = format!(
             "{lead}game_id={} game_name={}\n\
              当前刺激：{}/{}\n{}\n\
-             大脑介入理由：{:?} 小脑置信度：{:?} 规则集命中：{}",
+             大脑介入理由：{:?} 脚本置信度：{:?} 本帧兜底动作：{}",
             artifact.game_id,
             artifact.game_name,
             signal.source,
@@ -1096,7 +1043,7 @@ impl ReflexBridgeExecutor {
             situation,
             decision.brain_reason,
             decision.confidence,
-            decision.ranked_candidates.len(),
+            decision.execution_keys().join(","),
         );
         // 先确认大脑 hook 存在：没有 hook 时消息只会滞留队列，不能把“已反馈”
         // 记进判重表，否则这个场景会被永久拦住、再也唤不醒大脑。
@@ -1197,7 +1144,7 @@ impl ReflexExecutor for ReflexBridgeExecutor {
             let route = route_signal(&signal);
             let mut event = ReflexOutputEvent::observed(&tick.agent_id, &signal);
             event.payload["route"] = serde_json::json!(route.as_str());
-            // 只对规则集决策帧收窄：Brain 指导信号是低频回执，不属于决策帧。
+            // 只对脚本决策帧收窄：Brain 指导信号是低频回执，不属于决策帧。
             // 普通直返且未命中抽样时不下发，避免高频刺激灌满 SSE。
             let mut emit_frame = true;
 
@@ -1278,7 +1225,6 @@ impl ReflexExecutor for ReflexBridgeExecutor {
                                 sample_due: self.sample_clock.tick(),
                                 change_detector: Arc::clone(&self.change_detector),
                                 decision_history: Arc::clone(&self.decision_history),
-                                poll_tune_clock: Arc::clone(&self.poll_tune_clock),
                                 brain_report: Arc::clone(&self.brain_report),
                             };
                             event.payload["trace_run_id"] = serde_json::json!(run_id);
@@ -1292,21 +1238,17 @@ impl ReflexExecutor for ReflexBridgeExecutor {
                                 }
                                 None => None,
                             };
-                            // 关键帧小脑调参已改为异步：domain 侧算完直接经
-                            // `apply_poll_tune` 改会话内存，不阻塞本 tick，也不在
-                            // 决策返回值里携带。这里只负责动作结果与帧记录。
+                            // 拉取节奏由脚本在 `decide` 里用 `poll_interval_ms` 直接改会话内存，
+                            // 不在这里改、也不在返回值里携带；这里只负责动作结果与帧记录。
                             match decision {
                                 Some(decision) => {
                                     if decision.needs_brain {
-                                        // 小脑判定「非游戏内流程操作」：转大脑指导链路，
-                                        // 由大脑主动调工具执行开局/匹配/结算。快通道不当
-                                        // 游戏动作下发（sentinel action_key 只留痕）。
-                                        // 判重键用「场景 + 上次真实动作」：哨兵动作键
-                                        // （brain_intervene / update_strategy）不能当行为指纹。
-                                        let action_fp = trace
-                                            .decision_history
-                                            .last_cerebellum_action()
-                                            .unwrap_or_default();
+                                        // 非游戏内流程操作 / 策略失效：转大脑指导链路，
+                                        // 由大脑主动调工具或改脚本。快通道不当游戏动作下发
+                                        // （只有元动作哨兵时），哨兵 `action_key` 只留痕。
+                                        // 判重键用「场景 + 本帧动作组」：脚本给的兜底动作
+                                        // 就是当时唯一稳定的行为指纹；没有兜底则为空串。
+                                        let action_fp = decision.execution_keys().join(",");
                                         self.dispatch_brain_intervene(
                                             &tick.agent_id,
                                             &a,
@@ -1426,45 +1368,6 @@ fn enqueue_guidance_impl(
             };
             hook.handle_guidance(&worker_ctx, &worker_agent, &item, &worker_stream)
                 .await;
-        }
-    });
-    true
-}
-
-/// 小脑调参内部消息的 worker：与大脑共用锚点，独立单飞，避免互相阻塞。
-fn enqueue_poll_tune_impl(
-    guidance: &Arc<Mutex<HashMap<String, SharedGuidanceStream>>>,
-    hook: Option<Arc<dyn ReflexBrainHook>>,
-    ctx: &RequestContext,
-    agent_id: &str,
-    item: GuidanceItem,
-    trace: &ReflexTraceContext,
-) -> bool {
-    let stream = stream_for(guidance, agent_id);
-    stream.push(item);
-    if !stream.try_start_tune() {
-        return false;
-    }
-    let Some(hook) = hook else {
-        stream.finish_tune();
-        return false;
-    };
-    let worker_ctx = ctx.clone();
-    let worker_agent = agent_id.to_string();
-    let worker_trace = trace.clone();
-    let worker_stream = Arc::clone(&stream);
-    tokio::spawn(async move {
-        loop {
-            while let Some(item) = worker_stream.drain_tune() {
-                hook.handle_poll_tune(&worker_ctx, &worker_agent, &item, &worker_trace)
-                    .await;
-            }
-            worker_stream.finish_tune();
-            // 空窗后再确认一次：期间若又有调参消息，重新抢单飞接力。
-            if worker_stream.has_pending_tune() && worker_stream.try_start_tune() {
-                continue;
-            }
-            break;
         }
     });
     true

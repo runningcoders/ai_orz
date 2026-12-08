@@ -1,40 +1,5 @@
 use super::{GuidanceItem, GuidanceStream};
 use crate::models::prompt_builder::ReflexPromptScene;
-use crate::pkg::reflex::signal::SensorSignal;
-
-#[test]
-fn poll_tune_is_coalesced_and_independent_from_brain_queue() {
-    let stream = GuidanceStream::new();
-    stream.push(GuidanceItem::from_message("m1", "p1", "t1"));
-    stream.push(GuidanceItem::poll_tune(
-        SensorSignal::new("game", "state", serde_json::json!({"frame": 1})),
-        "change",
-        "p1",
-        "t1",
-    ));
-    stream.push(GuidanceItem::poll_tune(
-        SensorSignal::new("game", "state", serde_json::json!({"frame": 2})),
-        "change-2",
-        "p1",
-        "t1",
-    ));
-
-    // 两类消息互不占位：大脑队列仍有消息，小脑只保留最新一条。
-    assert!(stream.has_pending());
-    assert!(stream.has_pending_tune());
-    assert!(stream.try_start_tune(), "小脑 worker 可独立启动");
-    let tune = stream.drain_tune().expect("应有一条调参消息");
-    assert_eq!(tune.change_reason.as_deref(), Some("change-2"));
-    assert_eq!(
-        tune.signal.as_ref().unwrap().payload,
-        serde_json::json!({"frame": 2})
-    );
-    assert!(!stream.has_pending_tune(), "旧调参消息已被最新一条覆盖");
-    assert_eq!(
-        stream.drain_one().expect("大脑消息不受影响").message_id,
-        "m1"
-    );
-}
 
 #[test]
 fn internal_guidance_can_override_scene() {
@@ -43,9 +8,9 @@ fn internal_guidance_can_override_scene() {
     assert!(exit.scene.is_none());
     assert!(exit.inline.is_some());
 
-    // 过程中调参升级：显式走 Guidance，不要套用退出复盘的场景词
-    let tune = GuidanceItem::inline("调参", "p1", "t1").with_scene(ReflexPromptScene::Guidance);
-    assert_eq!(tune.scene, Some(ReflexPromptScene::Guidance));
+    // 过程中指导：显式走 Guidance，不要套用退出复盘的场景词
+    let guidance = GuidanceItem::inline("指导", "p1", "t1").with_scene(ReflexPromptScene::Guidance);
+    assert_eq!(guidance.scene, Some(ReflexPromptScene::Guidance));
 }
 
 #[test]

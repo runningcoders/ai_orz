@@ -1,8 +1,8 @@
 //! 反射上行的来源分流：只回答「去哪」，不回答「怎么处理」。
 //!
 //! ⚠️ 这里刻意保持纯函数：`SensorSignal.source` 是开放字符串，不绑定 `MessageRole`
-//! 或任何上层类型。游戏/设备实时刺激走规则集快反射；用户/Agent/系统的指导消息
-//! 走旁路大脑（独立 prompt + 工具加载）。规则集裁决与旁路大脑本体留下一期。
+//! 或任何上层类型。游戏/设备实时刺激走决策脚本快反射；用户/Agent/系统的指导消息
+//! 走旁路大脑（独立 prompt + 工具加载）。
 
 use super::signal::SensorSignal;
 
@@ -17,7 +17,7 @@ pub const SOURCE_GAME: &str = "game";
 /// 上行处理路径
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReflexRoute {
-    /// 来自游戏/屏幕/设备的实时刺激 → 规则集快反射
+    /// 来自游戏/屏幕/设备的实时刺激 → 脚本快反射（wire 名沿用 `ruleset`）
     Ruleset,
     /// 来自用户/Agent/系统的指导消息 → 旁路大脑
     Brain,
@@ -33,7 +33,7 @@ impl ReflexRoute {
     }
 }
 
-/// 单一分流判据：指导类 source 走大脑，其余（含 screen/keyboard/game）走规则集。
+/// 单一分流判据：指导类 source 走大脑，其余（含 screen/keyboard/game）走脚本快反射。
 pub fn route_signal(signal: &SensorSignal) -> ReflexRoute {
     match signal.source.as_str() {
         SOURCE_USER | SOURCE_AGENT | SOURCE_SYSTEM => ReflexRoute::Brain,

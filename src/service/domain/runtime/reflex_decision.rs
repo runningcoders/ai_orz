@@ -5,8 +5,8 @@
 //! 运行时只做校验、路由与留痕。
 //!
 //! ⚠️ 没有脚本的旧产物不再走规则集 / 小脑兼容链：直接拦截并交给大脑，提示用户
-//! 把产物更新到新版后重新发布。脚本抛错 / 输出非法 / 依赖能力缺失同样只走大脑，
-//! 绝不拿规则集或兜底动作接盘。
+//! 把产物更新到新版后重新发布。脚本抛错 / 输出非法同样只上报大脑；但小脑超时 /
+//! 不可用不是脚本错误——按脚本自己给的兜底动作继续，既不阻塞也不升级大脑。
 
 use async_trait::async_trait;
 use serde_json::Value;
@@ -40,8 +40,8 @@ const DECISION_SCENE: &str = "reflex_decision";
 /// 普通直返帧摘要的抽样写盘间隔：与 SSE 抽样共用会话时钟的 3 秒窗口。
 ///
 /// 高频屏幕帧下「每帧一份 trace」会把 JSONL 撑到每分钟数 MB，而这些帧的
-/// 规则集输入输出通常与相邻帧高度重复。关键帧（升级小脑 / 降级 / 不可用）
-/// 不参与抽样，一律全量落盘——它们才是事后复盘的原料。
+/// 脚本输入输出通常与相邻帧高度重复。关键帧（脚本标 `needs_reflection` /
+/// 明显变化 / 错误）不参与抽样，一律落盘——它们才是事后复盘的原料。
 const REFLEX_SUMMARY_EVERY_SECS: u64 = 3;
 /// 小脑专用「交给大脑」选项：开局 / 匹配 / 结算等非游戏内的低频操作，
 /// 需要理解画面再点击，只有大脑能主动调工具——快通道不硬塞成游戏动作。
@@ -297,7 +297,7 @@ impl ReflexDecisionImpl {
         // 脚本是唯一有资格决定「读多快」的地方：它直接改会话内存节拍，
         // 不再走旧的 poll_tune 场景表 / 小脑调参。
         if let Some(interval_ms) = output.poll_interval_ms {
-            crate::pkg::reflex::ReflexHost::global().apply_poll_tune(
+            crate::pkg::reflex::ReflexHost::global().apply_poll_interval(
                 agent_id,
                 &trace.session_id,
                 interval_ms,
@@ -355,8 +355,7 @@ impl ReflexDecisionImpl {
     ) -> Option<Value> {
         let scene = script_scene(signal, output);
         // 硬上限：同场景连续问够次数就不再问，避免脚本退化成「拿不准就问」的定时器。
-        if trace.decision_history.snapshot(&scene).scene_cerebellum_n >= STRATEGY_STUCK_CEREBELLUM_N
-        {
+        if trace.decision_history.scene_cerebellum_count(&scene) >= STRATEGY_STUCK_CEREBELLUM_N {
             return None;
         }
         trace.decision_history.note_cerebellum(&scene);
@@ -718,10 +717,11 @@ fn validate_script_actions(
     Ok(validated)
 }
 
-/// 脚本执行 / 输出非法 / 依赖能力不可用时：**直接上报大脑**。
+/// 脚本执行错误 / 输出违反协议时：**直接上报大脑**。
 ///
-/// 脚本执行错误或输出违反协议，说明脚本 / 策略本身有问题；拿规则集或兜底动作接盘
-/// 只会把错误藏起来。让大脑看到脚本给出的 hint 与失败原因，重写脚本后再发布。
+/// 这类失败说明脚本 / 策略本身有问题，拿别的动作接盘只会把错误藏起来；让大脑
+/// 看到脚本给出的 `ask` 与失败原因，重写脚本后再发布。小脑超时 / 不可用走另一条
+/// 路：那不是脚本错误，按脚本给的兜底动作继续（见 `decide_by_script`）。
 fn script_brain_fallback(output: Option<&ScriptOutput>, reason: &str) -> ReflexDecision {
     let scene = output
         .map(|output| output.scene.trim())
@@ -865,7 +865,8 @@ fn describe_key(key: &str) -> Option<String> {
         .map(|action| describe_action(&action))
 }
 
-/// 脚本帧的变化检测：只推进会话基线，不写 `hist_*` / 不做场景投影。
+/// 脚本帧的变化检测：只推进会话基线（上一帧 kind / 动作组），不做场景投影、
+/// 不写任何历史帧集合；脚本跨帧观察一律用 `mem_*`。
 fn track_change_script(
     trace: &ReflexTraceContext,
     signal: &SensorSignal,

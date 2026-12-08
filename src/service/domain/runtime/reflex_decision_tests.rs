@@ -304,13 +304,12 @@ fn resolve_group_tool_calls_prefers_batch_then_falls_back() {
         .upsert(crate::pkg::adapter::game::CompiledGameProtocol::compile(protocol).unwrap())
         .unwrap();
 
-    let decision = ReflexDecision::from_action_group(
-        "game_action_move.up",
+    let decision = ReflexDecision::from_script(
         vec![
             "game_action_move.up".to_string(),
             "game_action_move.right".to_string(),
         ],
-        vec![],
+        false,
     );
     assert_eq!(
         resolve_group_tool_calls(game_id, &decision),
@@ -453,13 +452,12 @@ fn meta_action_keys_are_filtered_out_of_action_groups() {
     registry()
         .upsert(CompiledGameProtocol::compile(protocol).unwrap())
         .unwrap();
-    let decision = ReflexDecision::from_action_group(
-        "game_action_move.up",
+    let decision = ReflexDecision::from_script(
         vec![
             "game_action_move.up".to_string(),
             TERM_ASK_BRAIN.to_string(),
         ],
-        vec![],
+        false,
     );
     let calls = resolve_group_tool_calls(game_id, &decision);
     let serialized = serde_json::to_string(&calls).unwrap();

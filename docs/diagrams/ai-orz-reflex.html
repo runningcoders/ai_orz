@@ -5196,7 +5196,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
         <div class="pulse-dot"></div>
         <h1>AI Orz 反射模式（Reflex）· 组件级</h1>
       </div>
-      <p class="subtitle">五段主链路：上行刺激 → 来源分流 → 常驻会话 → 决策 → 协议翻译执行；快慢双环 + 三型关键帧 + 载体分工；本批补会话内历史聚合（hist_* 守护事实）、动作组批量下发与元动作升级、帧记忆容量按「窗口÷帧率」算出</p>
+      <p class="subtitle">五段主链路：上行刺激 → 来源分流 → 常驻会话 → 决策 → 协议翻译执行；快慢双环 + 三型关键帧 + 载体分工；脚本是每帧唯一决策者，小脑只是脚本的子调用，大脑只做非实时策略迭代；trace 按 3 秒抽样，关键帧由脚本自标</p>
     </div>
 
     <script id="archify-source-evidence-data" type="application/json">{"schemaVersion":1,"verified":true,"repository":{"url":"git@github.com:runningcoders/ai_orz","revision":"4e0313eb2621b42e183f5961a80a0b1dbf4e26b7","shortRevision":"4e0313e","label":"runningcoders/ai_orz","linkMode":"local-only"},"referenceCount":21,"nodes":{"signal":[{"path":"src/pkg/reflex/signal.rs"}],"route":[{"path":"src/pkg/reflex/route.rs"}],"host":[{"path":"src/pkg/reflex/host.rs"}],"session":[{"path":"src/pkg/reflex/session.rs"}],"aop":[{"path":"src/producer/reflex.rs"},{"path":"src/consumer/focus_live_consumer.rs"}],"bridge":[{"path":"src/pkg/reflex/bridge.rs"}],"ruleset":[{"path":"src/pkg/policy/rule_set/loader.rs"},{"path":"src/pkg/policy/rule_set/mod.rs"}],"decision":[{"path":"src/service/domain/runtime/reflex_decision.rs"}],"lifecycle":[{"path":"src/service/domain/runtime/lifecycle/reflex.rs"},{"path":"src/service/domain/runtime/lifecycle/mod.rs"}],"brain":[{"path":"src/service/domain/runtime/reflex_brain.rs"}],"mode":[{"path":"src/service/domain/runtime/mode.rs"}],"artifact":[{"path":"src/models/reflex_artifact.rs"}],"context":[{"path":"src/pkg/reflex/context.rs"}],"stream":[{"path":"src/pkg/reflex/stream.rs"}],"protocol":[{"path":"src/pkg/adapter/game.rs"}],"toolexec":[{"path":"src/service/domain/runtime/reflex_decision.rs"},{"path":"src/service/dao/tool_call/impl.rs"},{"path":"src/pkg/request_context.rs"}]}}</script>
@@ -5206,7 +5206,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
          data-preset-badge-editorial-plate="ARCHIFY / 图版 04">
       <svg viewBox="0 0 1470 556" role="img" lang="zh-CN" aria-labelledby="archify-diagram-title archify-diagram-description" data-animation="trace" data-preset="classic" data-quality-profile="showcase" data-node-ui="" data-reader-fit="intrinsic-height" data-reader-min-text="7.5" data-reader-primary-text="14">
         <title id="archify-diagram-title">AI Orz 反射模式（Reflex）· 组件级</title>
-        <desc id="archify-diagram-description">五段主链路：上行刺激 → 来源分流 → 常驻会话 → 决策 → 协议翻译执行；快慢双环 + 三型关键帧 + 载体分工；本批补会话内历史聚合（hist_* 守护事实）、动作组批量下发与元动作升级、帧记忆容量按「窗口÷帧率」算出</desc>
+        <desc id="archify-diagram-description">五段主链路：上行刺激 → 来源分流 → 常驻会话 → 决策 → 协议翻译执行；快慢双环 + 三型关键帧 + 载体分工；脚本是每帧唯一决策者，小脑只是脚本的子调用，大脑只做非实时策略迭代；trace 按 3 秒抽样，关键帧由脚本自标</desc>
         <!-- Definitions -->
         <defs>
           <marker id="arrowhead" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
@@ -5386,15 +5386,15 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
         <text data-detail="context" x="349" y="446" class="t-muted" font-size="9" text-anchor="middle">三 trait 解耦</text>
         </g>
 
-        <g id="node-ruleset" data-node-id="ruleset" data-node-label="策略规则集中心" tabindex="0" role="button" aria-label="聚焦策略规则集中心，三层 + 装载期展开, 架构组件" aria-pressed="false" data-node-kind="backend" data-node-sublabel="三层 + 装载期展开" data-node-context="架构组件">
-          <title>策略规则集中心 · 三层 + 装载期展开 · 架构组件</title>
+        <g id="node-ruleset" data-node-id="ruleset" data-node-label="决策脚本中心" tabindex="0" role="button" aria-label="聚焦决策脚本中心，每帧唯一决策者, 架构组件" aria-pressed="false" data-node-kind="backend" data-node-sublabel="每帧唯一决策者" data-node-context="架构组件">
+          <title>决策脚本中心 · 每帧唯一决策者 · 架构组件</title>
           <rect x="752" y="240" width="170" height="64" rx="8" class="c-mask"/>
           <rect x="752" y="240" width="170" height="64" rx="8" class="c-backend" data-animate="node" style="--step:5" stroke-width="1.5"/>
           <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(758 246) scale(0.6875)">
             <path d="M6 3 3 8l3 5M10 3l3 5-3 5"/>
           </g>
-          <text data-node-label="" data-detail-anchor="" x="837" y="270" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">策略规则集中心</text>
-        <text data-detail="context" x="837" y="286" class="t-muted" font-size="9" text-anchor="middle">三层 + 装载期展开</text>
+          <text data-node-label="" data-detail-anchor="" x="837" y="270" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">决策脚本中心</text>
+        <text data-detail="context" x="837" y="286" class="t-muted" font-size="9" text-anchor="middle">每帧唯一决策者</text>
         </g>
 
         <g id="node-decision" data-node-id="decision" data-node-label="决策六步" tabindex="0" role="button" aria-label="聚焦决策六步，gap≥2 直返 · 否则升级, 架构组件" aria-pressed="false" data-node-kind="backend" data-node-sublabel="gap≥2 直返 · 否则升级" data-node-context="架构组件">
@@ -5762,7 +5762,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
         </div>
         <ul>
           <li>固定三来源（用户 / Agent / 系统）→ 旁路大脑，走慢通道深思</li>
-          <li>其余来源（游戏、屏幕、键盘及未来任何新开放值）→ 规则集，走快反射</li>
+          <li>其余来源（游戏、屏幕、键盘及未来任何新开放值）→ 决策脚本，走快反射</li>
           <li>判据是「未知来源宁快勿慢」：把新来源默认塞进深思，等于让实时链路等 LLM</li>
         </ul>
       </div>
@@ -5770,12 +5770,12 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
       <div class="card">
         <div class="card-header">
           <div class="card-dot violet"></div>
-          <h3>决策六步与升级闸</h3>
+          <h3>脚本主路径与两级补位</h3>
         </div>
         <ul>
-          <li>命中分支全量收集后按「分支优先级 → 技能序」全局排序并去重；分支序必须是第一键，否则跨技能同级会被技能下标隔开而误判「意见明确」</li>
-          <li>领先 gap ≥ 2 或只剩单候选 ⇒ 规则集直返；否则升级小脑，把全部可行操作作选项、战术手册作判据</li>
-          <li>降级三档（Agent 不可用 / 大脑不可用 / 无可用答案）一律回退第一候选并标待反思；零命中且降级 ⇒ 安全等待</li>
+          <li>每帧把原始刺激交给 `script.rhai`，脚本自己解析并直接返回 `route` / `actions`（协议 action_key）；框架不替游戏猜字段</li>
+          <li>`route=cerebellum` 是脚本的一个子调用：带 `ask` + 兜底 `actions` + `timeout_ms`，答案回填 `input.brain` 后回滚 mem 快照、带同一帧重放 `decide`</li>
+          <li>小脑超时 / 不可用 / 同场景问够 2 次 ⇒ 直接执行兜底动作，不升大脑；`route=brain` 同样可带兜底动作，大脑只做非实时策略迭代</li>
         </ul>
       </div>
 
@@ -5797,11 +5797,11 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
           <h3>载体分工：谁存什么</h3>
         </div>
         <ul>
-          <li>pkg/policy 是引擎：只认识已展开的执行树与算子，不感知配置来源</li>
-          <li>规则集是配置中心：三层存储 + 装载期展开引用 + 装载期校验；改配置需重载，运行中改库不改变已装载的树</li>
+          <li>反射产物（script.rhai / protocol.json / 手册）以任务产物为权威源，宿主持有内存快照；改完覆盖写回即热更新</li>
+          <li>规则片段是跨技能共享的纯函数库（`rule_fragments.kind='script'`），脚本以 `ns::fn()` 引用；编译期不解析命名空间，停用片段要先改调用方</li>
           <li>反射产物以任务产物为权威源：产物正文按需读，给大脑的只有地址与索引</li>
           <li>事件与统计只做旁路留痕，不参与裁决</li>
-          <li>规则命中聚合与决策计数一样是「调用方持有的会话内载体」：每帧只改内存，收尾（含异常中断）一次性落盘——抽帧省的是 IO，不是计数精度</li>
+          <li>命中聚合与决策计数一样是「调用方持有的会话内载体」：每帧只改内存，收尾（含异常中断）一次性落盘——抽帧省的是 IO，不是计数精度</li>
         </ul>
       </div>
 
@@ -5836,7 +5836,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
           <h3>动作怎么落地：协议查表 + 轻量工具链路（本批新增）</h3>
         </div>
         <ul>
-          <li>规则集只产出内部动作语义（game_action_* IR），具体输入由每个游戏的声明式协议翻译；新游戏 = 写一份 IDL + 注册，引擎零改动</li>
+          <li>脚本只产出协议 action_key（如 `game_action_move.up`），具体输入由每个游戏的声明式协议翻译；新游戏 = 写一份 IDL + 注册，引擎零改动</li>
           <li>协议编译期只校验形态，不查本体是否收录：未收录的操作是「新认知输入」，提示而非拒绝（本体是可演进骨架，不是封闭白名单）</li>
           <li>工具调用走 Lightweight 档：跳过 AOP 打点与失败 trace_ref（没落盘就不挂悬空引用），entry 仍完整返回；该档位随单次调用链透传，不进上下文载体，否则下游 Agent 会被静默降级</li>
           <li>执行失败只告警、不改决策：吞掉决策会让前端拿不到判定帧，掩盖「判对了但没发出去」</li>
@@ -5859,13 +5859,12 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
       <div class="card">
         <div class="card-header">
           <div class="card-dot violet"></div>
-          <h3>会话内帧记忆：两队列、两套淘汰口径（本批容量算法化）</h3>
+          <h3>帧记录：抽样 trace + 脚本自标关键帧</h3>
         </div>
         <ul>
-          <li>关键帧与普通帧流水刻意分开：前者是最近若干个重要时刻，后者是这几秒到底怎么打的，单看一个都会漏</li>
-          <li>关键帧存当时的决策（来源 / 候选 / 置信度 / 调参结论）：只有动作 key 没有候选与置信度，复盘会把规则集明确误读成小脑拍板</li>
-          <li>进 prompt 按容量分四档（Full/Detail/Brief/Skeleton，权重 4:3:2:1）：骨架（轮次/时间戳/帧型/来源/动作/变化/反思）恒保留，只裁载荷；缓存上限不等于进 prompt 条数</li>
-          <li>普通帧只存输入类型到输出动作：这些帧之所以普通正是因为载荷没有判据价值；预算不足时等距抽样覆盖整个窗口，不退化成只看最后 0.5 秒</li>
+          <li>不再有「关键帧环形 + 普通帧流水」双队列：跨帧观察由脚本用 `mem_*` 自己维护，框架不缓存历史帧、也不把历史帧拼进 LLM 上下文</li>
+          <li>普通帧按 3 秒抽样写一份 trace（route / 动作 / 脚本 reason / memory 快照）；变化帧（框架自动比 `signal.kind` 与动作组）、脚本自标 `needs_reflection` 的帧、错误帧不受抽样限制</li>
+          <li>SSE 关键帧与 trace 落盘共用同一次判定：`needs_reflection` → Decision，变化 → Change，抽样 → Sample，三者互斥；❌ 禁每帧带记忆快照写穿 JSONL</li>
         </ul>
       </div>
 
@@ -5888,24 +5887,22 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
           <h3>交给大脑介入：快通道不硬塞流程操作</h3>
         </div>
         <ul>
-          <li>开局 / 匹配 / 加载 / 结算这类需要理解画面再点击的低频操作，小脑选 game_action_* 只会查不到协议 binding 静默不发；本批给一等选项 brain_intervene</li>
-          <li>宿主读到 needs_brain 转大脑指导链路（带当帧画面 + 历史帧），只有大脑能主动调工具；action_key 只是留痕哨兵，执行侧天然不认它</li>
-          <li>3 秒冷却：结算画面往往连续几十帧，每帧唤醒一次大脑会打爆思考链路；冷却内重复同态画面静默，仍按判定帧留痕</li>
-          <li>规则集命中的动作先用当前游戏协议声明过滤（协议为空保持全集兼容）：选游戏翻译不了的动作等于没决策</li>
+          <li>开局 / 匹配 / 加载 / 结算这类需要理解画面再点击的低频操作，脚本返回 `route=brain` + `ask`（具体问题）转大脑；可同时给兜底动作，思考期间照常下发</li>
+          <li>宿主读到 needs_brain 转大脑指导链路（带当帧画面），只有大脑能主动调工具；纯元动作哨兵不进协议 binding，执行侧天然不认它</li>
+          <li>大脑判重按 `(build, scene, 本帧动作组)`：同版本同情况只唤醒一次，失败走指数退避；成功推进策略轮次后重新接受判定</li>
+          <li>脚本给出的动作先用当前游戏协议声明过滤（协议为空保持全集兼容）：选游戏翻译不了的动作等于没决策</li>
         </ul>
       </div>
 
       <div class="card">
         <div class="card-header">
           <div class="card-dot violet"></div>
-          <h3>会话内历史聚合：规则集终于能「读历史」（本批新增）</h3>
+          <h3>会话内只保留一个计数：同场景问小脑几次</h3>
         </div>
         <ul>
-          <li>规则集每帧只看当前帧：`A→B→A→B` 来回重试在每帧都是「明确命中」，变化检测只比上一帧，反而把它当变化帧落盘，没人报警</li>
-          <li>本批把最近若干帧的 `(场景键, 动作键)` 在会话内滚动保存，聚合出 `repeat_n`（末尾连续同动作）/ `oscillating`（最近 4 帧 ABAB）/ `revisit_n`（同场景重访）/ `scene_cerebellum_n`（同场景升级小脑次数）四个顶层标量 facts，决策前注入规则集黑板</li>
-          <li>容量 = `window_ms ÷ frame_interval_ms`（秒数 × 帧率），**算出来的不是拍的常量**：大脑改产物 `history_window_ms` 定时间跨度，poll 的 `interval_ms` 定帧率，两者热更新时一起重算 —— 30 秒 @150ms = 200 帧，@100ms = 300 帧</li>
-          <li>淘汰**只按数量、不按时间**：帧数未超容量就一帧不踢；卡顿导致帧数变少（低于容量）也全部保留 —— 容量按配置帧率算，不因实际卡顿缩水。因此存帧不带时间戳，`snapshot` 是纯读</li>
-          <li>小脑计数在**升级小脑时** +1，`AskBrain` 触发后由调用方 `clear_scene` 重计，避免大脑改完规则后旧计数立刻再次触发；句柄 Clone 共享同一份内存，与变化检测器同款语义</li>
+          <li>重复 / 振荡 / 场景重访一律交给脚本用 `mem_*` 自己判；框架不再滚动保存 `(场景键, 动作键)` 帧窗口，也不注入 `hist_*` facts</li>
+          <li>唯一保留的是「当前场景连续请求小脑次数」：到达 2 次就停止问、直接执行脚本兜底动作，防止脚本退化成「拿不准就问模型」的定时器</li>
+          <li>场景切走即清零重计；大脑介入后由宿主 `clear_scene` 清掉，避免新策略刚发布就被旧计数再次拦住</li>
         </ul>
       </div>
 
@@ -5918,7 +5915,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
           <li>`Act` 只产出单个决策；新增 `Acts(Vec&lt;A&gt;)` 让一次命中按声明顺序产出**一组动作**，整体批量下发 —— 连招/组合键这类「必须一起发」的操作才有地方表达</li>
           <li>`RankedHit` 同时携带主动作与完整动作组：单动作节点也归一为 1 元素，旧调用方读 `action` 不变，新调用方读 `actions` 拿全量，不产生两套排序口径</li>
           <li>新增两个**元动作** `reflex.ask_cerebellum` / `reflex.ask_brain`：不是游戏操作，`is_meta()` 为真时决策层拦截，不翻译协议、不下发工具，只作升级信号</li>
-          <li>元动作让「读历史」闭环：`repeat_n` 超阈值 ⇒ 问小脑；同场景小脑判定 ≥ N 次仍无改善 ⇒ 问大脑重写规则集 —— 守护条件写在规则里，不写进 Rust</li>
+          <li>动作组归一为 `action_keys` 一次下发（单动作也是 1 元素）；`needs_brain` 只负责转大脑，只有动作组全是元动作哨兵时才不下发游戏动作</li>
         </ul>
       </div>
     </div>

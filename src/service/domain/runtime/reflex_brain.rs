@@ -4,10 +4,10 @@
 //! domain 实现上：
 //! - `ReflexBrainHook` → 直连 `reflex_guidance::run_reflex_guidance_impl`（一次
 //!   Reflex 场景的唤醒），**不经过 `RuntimeAwakening` trait 门面**——上层
-//!   `ReflexHost` 已完成 Brain/Ruleset 分发与流式锚点单飞调度，这里只跑一次思考；
+//!   `ReflexHost` 已完成 Brain/脚本快判分发与流式锚点单飞调度，这里只跑一次思考；
 //!   思考期间新到的指导由 `run_think` 每轮从锚点 drain 注入，不在此重复读信号；
 //! - `ReflexArtifactStore` → 从**任务产物**加载权威快照（工作区仅是编译前暂存），
-//!   产物变更时失效规则集缓存并刷新协议注册表。
+//!   产物变更时刷新脚本注册表与协议注册表。
 //!
 //! ⚠️ 构造时注入具体 `Arc<RuntimeDomainImpl>`（注入优于全局拉取）；不新增
 //! `domain_impl()` 之类的具体类型全局单例出口。

@@ -1,7 +1,7 @@
 //! 反射通道的入站刺激：刻意不走 `messages` 表，也不要求自然语言。
 //!
 //! `SensorSignal` 是**开放结构**（source/kind 都是字符串，payload 是 JSON）：
-//! 屏幕帧、键鼠事件、外部设备、手工注入都共用一种形状，协议语义留给下层规则集/IDL，
+//! 屏幕帧、键鼠事件、外部设备、手工注入都共用一种形状，协议语义留给决策脚本/IDL，
 //! pkg 层不替业务枚举「什么叫一次按键」。
 
 use common::constants::utils::current_timestamp_ms;
@@ -20,7 +20,7 @@ pub const MAX_IMAGES_PER_SIGNAL: usize = common::mime::MAX_VISION_IMAGES;
 pub struct SensorSignal {
     /// 来源标识：`screen` / `keyboard` / `manual` / 业务自定义
     pub source: String,
-    /// 刺激类型：开放字符串，由规则集事实键或 IDL 约定解释
+    /// 刺激类型：开放字符串，由游戏协议 / IDL 约定解释
     pub kind: String,
     /// 原始载荷（框架不解释）
     pub payload: serde_json::Value,

@@ -139,16 +139,6 @@ pub struct ReflexArtifact {
     /// 低频场景（私信 / 游戏内消息）不填，靠消息直投快通道即可。
     #[serde(default)]
     pub poll: Option<ReflexPollSpec>,
-    /// poll 调参策略：开关 + 固定场景表 + 范围约束 + 最小判断间隔。
-    /// 缺省 `None` = 不主动调参（旧产物行为：完全靠 `poll.interval_ms` 基线）。
-    #[serde(default)]
-    pub poll_tune: Option<crate::pkg::reflex::PollTuneSpec>,
-    /// 历史决策窗口时长（毫秒）：脚本 `hist_*` 记忆覆盖的「前 N 秒」。
-    /// 大脑按场景需要改它（更多上下文→调大），`fs_write` artifact.json 即热更新；
-    /// 缺省 30 秒（常量在 `pkg::reflex`），运行时钳到 [1s, 5min]。
-    /// ⚠️ 与 poll 间隔解耦：按时间而非帧数淘汰，调参后时间跨度不漂移。
-    #[serde(default)]
-    pub history_window_ms: Option<i64>,
     /// 索引写入时间（毫秒）
     #[serde(default = "current_timestamp_ms")]
     pub updated_at: i64,
@@ -161,7 +151,7 @@ pub struct ReflexArtifact {
     /// `manual.md` 全文（战术理念，小脑裁决时按需取）
     #[serde(skip)]
     pub manual: String,
-    /// `game_manual.md` 全文（操作全集，Agent 写规则时按需读）
+    /// `game_manual.md` 全文（操作全集，Agent 写脚本时按需读）
     #[serde(skip)]
     pub game_manual: String,
     /// `script.rhai` 全文：动态决策脚本源（只能来自任务产物 / 工作区，不进索引）
@@ -249,8 +239,6 @@ impl Default for ReflexArtifact {
             reflection: String::new(),
             manual_draft: String::new(),
             poll: None,
-            poll_tune: None,
-            history_window_ms: None,
             updated_at: current_timestamp_ms(),
             build: String::new(),
             manual: String::new(),

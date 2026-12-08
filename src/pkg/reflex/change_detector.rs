@@ -2,7 +2,7 @@
 //!
 //! 高频刺激下绝大多数帧的 `kind` 与决策动作都和上一帧相同，这类帧不值得单独
 //! 落盘/推送。检测器在会话内持有上一帧的 `(kind, action_key)` 基线：任一改变
-//! 即判为 change 帧，作为独立的关键帧类型推 SSE 并全量落盘。
+//! 即判为 change 帧，作为独立的关键帧类型推 SSE 并写一份 trace（不受 3 秒抽样窗口限制）。
 //!
 //! ⚠️ 判定必须在 domain 产出 action_key 之后、写 trace 之前完成一次，结果随
 //! [`crate::pkg::reflex::decision::ReflexTraceContext`] 下传给 SSE 分类，避免两边

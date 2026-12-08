@@ -1,8 +1,8 @@
-//! 常驻反射会话（骨架）：只负责节拍、信号搬运与生命周期，不负责业务决策。
+//! 常驻反射会话：只负责节拍、信号搬运与生命周期，不负责业务决策。
 //!
-//! ⚠️ 生产 executor 由 `ReflexHost` 注入（`ReflexBridgeExecutor`，当前只做通道自检），
-//! `NoopReflexExecutor` 仅作占位/测试；「感知 → 规则集 → IDL 翻译 → 执行器」留到下一期。
-//! session 的生命周期只经宿主管理，不散落成全局总线。
+//! 生产 executor 由 `ReflexHost` 注入（`ReflexBridgeExecutor`），它把一批信号逐帧交给
+//! domain 的决策脚本；`NoopReflexExecutor` 仅作测试替身。session 生命周期只经宿主管理，
+//! 不散落成全局总线。
 
 use std::any::Any;
 use std::collections::HashMap;
@@ -22,7 +22,6 @@ use super::brain_report::BrainReportState;
 use super::bridge::ReflexPollHook;
 use super::context::ReflexContext;
 use super::poll_control::PollControl;
-use super::poll_tune_clock::ReflexPollTuneClock;
 use super::signal::{ReflexSignalChannel, ReflexSignalSender, SensorSignal};
 use crate::models::reflex_artifact::ReflexPollSpec;
 use crate::pkg::aop::ProducerLoop;
@@ -51,7 +50,7 @@ pub struct ReflexTick {
     pub signals: Vec<SensorSignal>,
 }
 
-/// 反射动作执行点。下一期在这里接规则集与 IDL；本期只有空实现。
+/// 反射动作执行点：生产实现由宿主注入，逐帧调用 domain 决策 hook。
 #[async_trait]
 pub trait ReflexExecutor: Send + Sync + Debug {
     async fn execute(&self, tick: ReflexTick) -> Result<()>;
@@ -157,14 +156,12 @@ pub struct ReflexSession {
     /// 会话内「明显变化」检测基线（上一帧 kind / action）：与 executor 共享，
     /// domain 每帧判一次并随决策带回，trace 落盘与 SSE 共用。
     change_detector: Arc<super::change_detector::ReflexChangeDetector>,
-    /// 会话内历史决策窗口 + 场景小脑计数：规则集读 `hist_*` facts 的唯一来源。
+    /// 会话内「同场景连续问小脑」计数：达到上限就走脚本兜底动作。
     decision_history: Arc<super::decision_history::ReflexDecisionHistory>,
     /// domain 注入的主动拉取实现（未注入时不启动 poll task）。
     poll_hook: Arc<Mutex<Option<Arc<dyn ReflexPollHook>>>>,
     /// 主动拉取节拍：产物改了间隔就 update，当前 sleep 立即唤醒按新间隔跑。
     poll_ctl: Arc<PollControl>,
-    /// 小脑 poll 调参节流：仅关键帧（变化 / 判定）最快 1s 一次；普通采样帧不调参。
-    poll_tune_clock: Arc<ReflexPollTuneClock>,
     /// 当前生效的拉取配置（产物变更时整体替换，task 每拍重读）。
     poll_spec: Arc<Mutex<Option<ReflexPollSpec>>>,
     /// 宿主共享的会话上下文表：poll 工具调用需要 project/task/user 归属，
@@ -198,7 +195,6 @@ impl ReflexSession {
             decision_history: Arc::new(super::decision_history::ReflexDecisionHistory::new()),
             poll_hook: Arc::new(Mutex::new(None)),
             poll_ctl: Arc::new(PollControl::new()),
-            poll_tune_clock: Arc::new(ReflexPollTuneClock::new()),
             poll_spec: Arc::new(Mutex::new(None)),
             poll_contexts: Mutex::new(None),
             poll_handle: Mutex::new(None),
@@ -260,29 +256,9 @@ impl ReflexSession {
         Arc::clone(&self.change_detector)
     }
 
-    /// 与 executor / hook 共享的历史决策句柄（规则集读 `hist_*` facts）。
+    /// 与 executor / hook 共享的场景计数句柄（同场景连续问小脑几次）。
     pub(crate) fn decision_history(&self) -> Arc<super::decision_history::ReflexDecisionHistory> {
         Arc::clone(&self.decision_history)
-    }
-
-    /// 产物变更时应用历史容量参数：大脑改 `history_window_ms` 后下一帧生效。
-    /// `None` = 回退默认 30 秒（句柄内部钳到 [1s, 5min]）。
-    /// 帧间隔取自 artifact 的 poll spec（与 `update_poll_spec` 同源）——历史容量 =
-    /// `window_ms ÷ interval_ms`，两者一起注入才不会算错。
-    pub(crate) fn apply_history_window(
-        &self,
-        window_ms: Option<i64>,
-        frame_interval_ms: Option<i64>,
-    ) {
-        let ms = window_ms.unwrap_or(super::decision_history::DEFAULT_HISTORY_WINDOW_MS);
-        self.decision_history.set_window_ms(ms);
-        self.decision_history
-            .set_frame_interval_ms(frame_interval_ms);
-    }
-
-    /// 与 executor 共享的小脑 poll 调参节流时钟。
-    pub(crate) fn poll_tune_clock(&self) -> Arc<ReflexPollTuneClock> {
-        Arc::clone(&self.poll_tune_clock)
     }
 
     /// 注入拉取实现；须在 `start` 前调用，之后只经 `update_poll_spec` 改配置。
@@ -305,16 +281,9 @@ impl ReflexSession {
             .unwrap_or(0);
         *self.poll_spec.lock().unwrap_or_else(|e| e.into_inner()) = spec;
         self.poll_ctl.update_interval(interval);
-        // 与 apply_poll_interval 同口径：帧率变了就重算历史容量。
-        self.decision_history
-            .set_frame_interval_ms(if interval > 0 {
-                Some(interval as i64)
-            } else {
-                None
-            });
     }
 
-    /// 小脑异步调参落地：只改当前会话内存间隔，不碰产物文件。
+    /// 脚本声明的调参落地：只改当前会话内存间隔，不碰产物文件。
     ///
     /// 与 [`Self::update_poll_spec`] 同口径（0 = 暂停），但保留工具/入参等其余配置。
     pub(crate) fn apply_poll_interval(&self, interval_ms: u64) {
@@ -331,13 +300,6 @@ impl ReflexSession {
             }
         };
         self.poll_ctl.update_interval(effective);
-        // 历史容量 = window_ms ÷ 帧率；小脑改了帧率就重算容量（0 = 暂停时回退缺省间隔）。
-        self.decision_history
-            .set_frame_interval_ms(if effective > 0 {
-                Some(effective as i64)
-            } else {
-                None
-            });
     }
 
     /// 启动常驻循环。重复启动返回 false（首期不支持 stop 后重启）。
@@ -355,7 +317,7 @@ impl ReflexSession {
         let exit = Arc::clone(&self.exit);
 
         // 主动拉取 task：与 tick 循环同生共死，配置随产物热更新。
-        // 产出的信号直接投进本会话的 channel——与消息直投同构，规则集无感来源。
+        // 产出的信号直接投进本会话的 channel——与消息直投同构，决策脚本无感来源。
         let poll_hook = self
             .poll_hook
             .lock()

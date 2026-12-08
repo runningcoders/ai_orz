@@ -37,7 +37,7 @@ pub trait ReflexArtifactStore: Send + Sync + Debug {
         self.load(ctx, agent_id).await
     }
 
-    /// 产物变更后重载技能 / 协议 / 规则集。失败只告警，不阻断快通道。
+    /// 产物变更后重载技能 / 协议 / 决策脚本。失败只告警，不阻断快通道。
     async fn on_changed(&self, ctx: &RequestContext, agent_id: &str, artifact: &ReflexArtifact);
 }
 
@@ -57,19 +57,6 @@ pub trait ReflexBrainHook: Send + Sync + Debug {
         item: &GuidanceItem,
         stream: &SharedGuidanceStream,
     );
-
-    /// 小脑 poll 调参：由 `GuidanceKind::PollTune` 内部消息触发。
-    ///
-    /// 与 [`Self::handle_guidance`] 分离：调参是同一 Agent 的第二个小脑问题，
-    /// 走独立 worker，不与大脑长思考互相阻塞。默认 no-op（测试替身无需实现）。
-    async fn handle_poll_tune(
-        &self,
-        _ctx: &RequestContext,
-        _agent_id: &str,
-        _item: &GuidanceItem,
-        _trace: &ReflexTraceContext,
-    ) {
-    }
 }
 
 /// 会话关闭语义：正常停机与异常中断必须分开写 trace。
@@ -97,10 +84,11 @@ impl ReflexSessionClose {
     }
 }
 
-/// 快通道决策契约（domain 实现：规则集快判 + 冲突/零命中升级小脑）。
+/// 快通道决策契约（domain 实现：脚本解码并出招，必要时把小脑当子调用问一次）。
 ///
 /// ⚠️ 与 `ReflexBrainHook` 的关键差别：本方法**同步等待**结果（快通道本身就是
-/// 人对游戏突发情况的反应时间），实现内部负责小脑超时降级，绝不让 tick 挂着。
+/// 人对游戏突发情况的反应时间）；脚本声明的 `timeout_ms` 到期就按兜底动作继续，
+/// 绝不让 tick 挂着。
 #[async_trait]
 pub trait ReflexDecisionHook: Send + Sync + Debug {
     /// 对一条实时刺激裁决出一个动作；`None` = 没有可加载技能 / 决策不可用。
@@ -133,7 +121,7 @@ pub trait ReflexDecisionHook: Send + Sync + Debug {
 /// 主动拉取契约（domain 实现：按 tool_name 调平台工具读状态 → 包成 `SensorSignal`）。
 ///
 /// ⚠️ 与决策 hook 的关键差别：拉取是**周期性探针**，不是对刺激的响应。产出的信号
-/// 由 session 直接投进自己的有界 channel，跟消息直投的信号同构，规则集无感来源。
+/// 由 session 直接投进自己的有界 channel，跟消息直投的信号同构，决策脚本无感来源。
 /// pkg 不碰工具 / 凭据 / DAL——这些全在 domain 实现里，遵守分层红线。
 #[async_trait]
 pub trait ReflexPollHook: Send + Sync + Debug {
