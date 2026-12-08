@@ -99,3 +99,38 @@ fn final_recipient_prefers_source_then_owner() {
         "系统来源不回发"
     );
 }
+
+#[test]
+fn internal_final_recipient_falls_back_to_request_user() {
+    use super::{FinalRecipient, internal_final_recipient};
+
+    assert_eq!(
+        internal_final_recipient(Some("task-owner".into()), Some("ctx-user")),
+        Some(FinalRecipient::User {
+            id: "task-owner".into(),
+            reply_to_id: None,
+        }),
+        "有任务 owner 时优先回 owner"
+    );
+    assert_eq!(
+        internal_final_recipient(None, Some("ctx-user")),
+        Some(FinalRecipient::User {
+            id: "ctx-user".into(),
+            reply_to_id: None,
+        }),
+        "默认对话无 task → 用发起请求上下文的 user_id 兜底"
+    );
+    assert_eq!(
+        internal_final_recipient(Some("  ".into()), Some("ctx-user")),
+        Some(FinalRecipient::User {
+            id: "ctx-user".into(),
+            reply_to_id: None,
+        }),
+        "owner 查到空白也算无归属，继续兜底"
+    );
+    assert_eq!(
+        internal_final_recipient(None, None),
+        None,
+        "两侧都无归属才真的跳过回写"
+    );
+}

@@ -54,8 +54,9 @@ impl ReflexBridgeImpl {
     ///
     /// 收件人（按优先级）：
     /// - 有来源消息（`target = Some`）→ 按来源角色发给 `from_id`（用户 / Agent）；
-    /// - 无来源消息（内部指令：退出复盘 / 调参升级）→ 发给任务的 `root_user_id`，
-    ///   即开启该 task 的 owner。「大脑每完成一次思考就回一条」在这条路径上不能再丢。
+    /// - 无来源消息（内部指令：退出复盘 / 调参升级）→ 先找任务 `root_user_id`；
+    ///   无 task 绑定时回退会话绑定的 `ctx.user_id()`（进入反射时从请求上下文取的
+    ///   `root_user_id`）。默认对话本来就没有 task，不能因此把复盘总结整个吞掉。
     ///   `NO_REPLY` 仍由模型显式控制是否吞掉。
     async fn reply_final(
         &self,
@@ -74,25 +75,26 @@ impl ReflexBridgeImpl {
             return;
         }
 
-        // 收件人：来源消息优先；无来源（内部指令）时回任务 owner。
+        // 收件人：来源消息优先；无来源（内部指令）时回任务 owner，
+        // 无 task 绑定时回退发起请求的上下文用户（会话 binding.user_id）。
         let recipient = match target {
             Some(target) if !target.needs_reply(content, agent_id) => return,
             Some(target) => FinalRecipient::from_target(target),
             None => {
-                let Some(owner) = task_owner_user_id(ctx, task_id).await else {
+                let owner = task_owner_user_id(ctx, task_id).await;
+                let Some(recipient) =
+                    internal_final_recipient(owner, ctx.user_id().map(String::as_str))
+                else {
                     crate::sys_warn!(
                         ctx,
                         "reflex_final_owner_missing",
                         agent_id = %agent_id,
                         task_id = %task_id,
-                        "内部指令触发的 Reflex Final 找不到任务 owner，跳过回写"
+                        "内部指令触发的 Reflex Final 既找不到任务 owner，上下文也无 user_id，跳过回写"
                     );
                     return;
                 };
-                FinalRecipient::User {
-                    id: owner,
-                    reply_to_id: None,
-                }
+                recipient
             }
         };
 
@@ -191,6 +193,26 @@ impl FinalRecipient {
             Self::None => "",
         }
     }
+}
+
+/// 内部指令（无来源消息）的 Final 收件人：任务 owner 优先，缺省回退发起用户。
+///
+/// 退出复盘是 `GuidanceItem::inline`，天然没有来源消息；默认对话进入的反射也没有
+/// task，此时 `ctx.user_id()`（进入时由会话 binding.user_id 注入，口径同请求
+/// `root_user_id`）是唯一可靠的发起者身份。两者皆空才真的无处回写。
+fn internal_final_recipient(
+    owner: Option<String>,
+    ctx_user_id: Option<&str>,
+) -> Option<FinalRecipient> {
+    let id = owner.filter(|id| !id.trim().is_empty()).or_else(|| {
+        ctx_user_id
+            .filter(|id| !id.trim().is_empty())
+            .map(str::to_string)
+    })?;
+    Some(FinalRecipient::User {
+        id,
+        reply_to_id: None,
+    })
 }
 
 /// 内部指令触发的 Final：回任务 `root_user_id`（创建该 task 的归属用户）。
@@ -593,7 +615,7 @@ impl ReflexBrainHook for ReflexBridgeImpl {
         // 正文唯一源头是 messages 表：signal 只带 message_id，worker 按 id 读出
         // 首条并把游标立在它上面；内部指令（退出复盘）不落库，直给 inline 正文。
         // 第六项是 Final 回写所需的来源身份：有来源消息回发送者；内部指令没有
-        // 来源消息，Final 回任务 owner（无 task 时只留在面板，不硬造接收人）。
+        // 来源消息，Final 回任务 owner，无 task 时回退上下文发起用户（见 reply_final）。
         let (guidance, inbox, scene, trigger_id, images, reply_target) = if let Some(inline) =
             &item.inline
         {
