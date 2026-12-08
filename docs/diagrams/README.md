@@ -18,7 +18,7 @@
 |---|---|---|---|---|
 | [ai-orz-architecture.html](./ai-orz-architecture.html) | 容器级总图 | 三级 workspace、四层单向调用、存储与外部系统、认知架构分层 | 主请求路径 / 异步与 Agent 运行时 / 持久化 | 00-总览与架构 |
 | [ai-orz-think-path.html](./ai-orz-think-path.html) | 组件级 | 两阶段唤醒 → 小脑决策契约（entry_gate / entry_pool / chain_reply, close_default）→ 思考中注入新输入（两层判据：结构同上下文 + 小脑 Choice 多选相关性 → 再小脑 Pick 二选一判意图偏移 reinterpret/supplement；无时间窗、双向缓存、降级放行；循环分批 + token 预算总账）→ 三层预算循环（跨周期 RoundCollected 收集）→ 七相位图引擎 → 两段式落盘（增量 + 收尾，TraceFinishGuard 五条退出路径兜底 close 行）→ 前端时间线 → 专注浮层实时（RunObserver 骨架事件经 FocusLiveConsumer 出 SSE）；轨迹查询走 `.jsonl.idx` 旁车索引（索引过滤 + seek 命中行），返回契约为 PagedResult（items + total，total 取自索引命中数），作用域新增 `without_project` 无项目口径（带 ctx.project_id 时拒绝）；含思考强度判相对偏移、先验与兜底分离；小脑判定在每个出口写穿思考轨迹（七类出口、detail 承接场景上下文）| 一轮思考 / 两阶段唤醒 / 轨迹链路 / 认知分层 | 02-Agent运行时 |
-| [ai-orz-tools.html](./ai-orz-tools.html) | 组件级 | CoreTool 三协议路由（Builtin / HTTP / MCP）+ 工具级凭据契约与身份注入 + 策略拦截与六态授权 + 技能包装配 | 三层调用 / 策略与授权 / 注册与装配 | 06-工具与技能 |
+| [ai-orz-tools.html](./ai-orz-tools.html) | 组件级 | CoreTool 三协议路由（Builtin / HTTP / MCP）+ 工具级凭据契约与身份注入 + 策略判定（脚本注册表：`policy_sets` / `rule_fragments` 双 `kind='script'`，进程级注册表，无静态兜底）与六态授权 + 技能包装配 | 三层调用 / 策略与授权 / 注册与装配 | 06-工具与技能 |
 | [ai-orz-tool-context.html](./ai-orz-tool-context.html) | 组件级 | 工具调用中的上下文（身份）数据流转：声明（`CredentialKind` 的 `UserInfo` / `AgentInfo` 两个非凭据变体 + `field` 白名单 + `binding` 四注入点）→ 解析（`is_identity` 二元分派 + 未命中按来源分叉）→ 注入（`check` 注入 + `base_env` 九键末位硬 insert）→ 使用（git 子进程 4 个 `GIT_*` / commit-msg hook） | 四层主链路 / 失败语义分叉 / 注入与优先级 / 落点实证 | 06-工具与技能 |
 | [ai-orz-aop.html](./ai-orz-aop.html) | 组件级 | pkg/aop 六 Trait + Registry 单例 + 14 类业务消费者（20 处注册 / 10 Sync + 10 Async）+ 3 类 tick 生产者 + context_carrier 贯穿 | 一次事件流转 / 启动顺序 / 生产者与兜底 | 10-异步基建(AOP) |
 | [ai-orz-reflex.html](./ai-orz-reflex.html) | 组件级 | 反射模式：上行刺激（有界 512、满则丢最旧的开放结构）→ 来源分流纯函数（三来源→旁路大脑，其余→脚本快反射）→ 常驻 tick 会话（一轮 drain 一批积压帧、单帧异常隔离）→ 动态脚本 `decide` **每批唯一决策**（一拍积压帧整批输入、动作列表输出；必要时把小脑当子调用问一次：答案回填同批重放、超时走兜底动作）→ 协议查表把 `action_key` 翻译成输入步骤（声明式 IDL，新游戏零代码）→ 工具执行（Lightweight 档：跳 AOP 打点与失败 trace_ref，不改决策）→ Reflex 生命周期（prepare → execute → finish，与标准唤醒共用同一套规格与通用上下文）；trace 按 3 秒抽样，变化帧 / 脚本自标 `needs_reflection` / 错误帧额外落盘并推 SSE；三条硬前提：input topic 同步不排队不重试、会话表封在宿主私有字段、监督者以模式位为唯一期望态只补不复活 | 五段主链路 / 脚本+小脑+大脑三层 / 三型关键帧 / 载体分工 | 02-Agent运行时 |
@@ -1375,3 +1375,46 @@ frontend 几何：`properCrossings=0 / resolvedCrossovers=1 / maxBends=3 / route
 **存活体检（不可省）**：19 张图 evidence 路径 **333 条**全部命中，`MISSING_TOTAL = 0`。
 
 **未做人眼视觉复核**：只跑自动化四道门禁 + 回读 composition 信号。几何与各图已人眼确认过的基线逐项相同，但本轮未在浏览器目视确认新增/改写共 4 张卡片的排版观感。
+
+---
+
+### 2026-12-09 增量同步（2 张重渲染，revision → `76593ed8`）
+
+**本批主题**：策略全面脚本化（`7df2466c`…`b9058254`…`aad5037a`）+ 反射链路的批量帧协议与游戏状态声明（`986e2351` / `0a3dfafc` / `08267f0b`）。规则集作为判定载体被整体替换为 Rhai 动态脚本：`policy_sets.kind='script'` 是可独立 `evaluate` 的根，`rule_fragments.kind='script'` 是可复用函数库（编译成静态模块后 `ns::fn()` 调用）；`tree_json` 列中性化为 `body`。反射侧则把「小脑逐帧判定 / 帧缓存 / 历史聚合 facts」整条链路换成「一拍一批进脚本、脚本是每帧唯一决策者、小脑降为脚本发起的子调用」。
+
+**求交基数与来源命令**：`git diff --no-renames --name-only origin/main...HEAD | wc -l` = **340**（PR 全量）；本批代码笔基数 `git diff --no-renames --name-only 22b5e8db..HEAD | wc -l` = **162**。图内路径集从每张 HTML 的 `archify-source-evidence-data` 的 `nodes{}` 展开（不是 `sources[]`）。防假 0 自检：reflex 图 `touched=20`、tools 图 `touched=8`，均 > 0。
+
+| 图 | 全量 touched | 本批 touched | 档位 | 一句话理由 |
+|---|---|---|---|---|
+| **reflex** | 20 | **13** | **真需刷** | 该图 16 个组件里 13 个被本批重写：`decision`（`reflex_decision.rs` +1583/−…，决策六步整条路径换成脚本执行器）、`ruleset`（`rule_set/loader.rs` 退居手册引擎，判定载体改为 `pkg/reflex/script/*`）、`session`/`host`（拍内整批 drain）、`protocol`（新增 `state` 声明段）、`artifact`、`signal`、`route`、`stream`、`mode`、`lifecycle`、`bridge`、`brain`、`toolexec` |
+| **tools** | 8 | **5** | **真需刷** | 命中组件 `policy`（`pkg/policy/mod.rs` + `script.rs` + `script_registry.rs`）正是该图「策略引擎」节点本体，本批把它的判定载体从代码常量/规则表整体换成「脚本注册表 + DB 唯一权威」，属口径变更而非调用签名适配 |
+| think-path | 19 | 5 | 不刷 | 命中 `think_loop`（退出裁决改脚本，但该图卡片只讲**三层预算与运行总线**，退出 id 的来源不在主轴）+ `cerebellum` / `awakening` / `graph_runtime` 的机械适配；本批未改思考轮次主轴 |
+| architecture | 11 | 2 | 不刷 | `router.rs`（新增 policy 片段路由）与 `awakening.rs` 的注册级适配；总图 `domain` 副标已写「7 域 · 策略配置中心」，本批未改域划分 |
+| messaging | 4 | 2 | 不刷 | `message_route_policy.rs` 早已是脚本承载（`builtin.message_route.script`），本批只改片段可复用与分页；`route` 组件的三身份语义未变 |
+| task-project | 5 | 3 | 不刷 | `wake_gate_policy.rs` 同理早已脚本化；`gate` 组件的门闩语义（跳过不是丢弃）未变 |
+| memory | 4 | 2 | 不刷 | 命中 `prompt_builder.rs` / `think_loop.rs`；四层记忆与两条 JSONL 的主轴未动（压缩引擎的判定脚本化属实现细节，卡片已写「压缩不重拼 Prompt」） |
+| frontend / infra / aop / schedule / stats / ontology / org-federation / tool-context / testing / search / a2a / data-model | 5/4/3/2/1/2/2/3/2/1/0/0 | 0~1 | 不刷 | 逐图为零命中或注册/签名级命中（`router.rs`、`mod.rs`、`builtin_tests.rs`）；`a2a` 与 `data-model` 本批零命中 |
+
+**本批改了什么（按图）**
+
+- **reflex（16 组件 / 15 连线 / 14 卡片 / 5 视图，几何 `0 / 3 / 1 / 1.164 / 24 / 0 / 0`）**：组件副标重写 16 处（`ruleset`→「决策脚本中心 · 每帧唯一决策者」、`decision`→「校验 · 路由 · 留痕」、`protocol`→「action_key → 输入步骤 · 声明 state」、`signal`→「有界 256 · 满则丢最旧」）；连线 label 5 处收敛（`脚本快反射` / `一次决策` / `脚本判定` / `转大脑` / `查表翻译`）；卡片按**当前产物语义全量对齐**（AMan 在 `08267f0b` 已手改 5 张：`脚本主路径与两级补位`、`帧记录：抽样 trace + 脚本自标关键帧`、`会话内只保留一个计数`、`载体分工` 与两处行为删除），并顺手合并「载体分工」里一条重复 bullet（5→4 items）；视图 5 条 note 全部重写，去掉已退场的 `hist_*` 事实与帧双队列。
+- **tools（16 组件 / 16 连线 / **7** 卡片 / 3 视图，几何 `0 / 2 / 0 / 1.0 / 24 / 0 / 0`）**：`policy` 节点 `Policy • PolicyGroup` → **`策略引擎（脚本）· 脚本注册表 · 判定外置`**，sources 收到 3 条上限内（`mod.rs` / `script.rs` / `script_registry.rs`）；新增卡片「策略判定只剩脚本：Rust 只做 I/O 与翻译」承接五引擎共面（shell 拦截 / 唤醒门闩 / Final 回发路由 / 记忆分流 / 协作压力）、沙箱约束（无 IO / 网络 / 时间 / 随机 + 操作数上限）、失败语义（shell fail-closed，其余放行告警）、`builtin.` 前缀护栏与 `builtin_` 片段前缀差异；`meta.subtitle` 同步为「策略拦截（脚本判定）与六态授权」。
+
+**门禁（串行单进程，全部现测）**
+
+| 图 | validate | finalize（deliver / check / browser-check） | diagnostics | 产物 | sha256 前 16 |
+|---|---|---|---|---|---|
+| reflex | pass | pass / pass / pass | 0 | 870,024 B | `6c3ff077771a104c` |
+| tools | pass | pass / pass / pass | 0 | 865,327 B | `f9a161d6c8a571dc` |
+
+`--out-dir` 各独立（`fin-reflex2` / `fin-reflex3` / `fin-tools`），未复用已绑定 browser 证据的旧目录。几何与已交付基线逐项相等：reflex `0 / 3 / 1 / 1.164 / 24 / 0 / 0`（与 2026-12-07 基线相同）；tools `0 / 2 / 0 / 1.0 / 24 / 0 / 0`。首轮 reflex 曾出现 `routesOverSuggestedBends=2` / `maxStretch=1.282`（连线 label 写长所致），按「门禁红/advisory 劣化时降粒度」的纪律**收敛 label 文案**（缩短 5 条边标注，未放宽阈值、未扩画布），复测回到基线。
+
+**母本对齐（4.0 前置）**：reflex 母本目录 `diagrams-sync-r47` 是 2026-12-07 那轮写的，落后于 `08267f0b` 里 AMan 的手改产物。按 SOP「母本新 ≠ 内容新」，本轮**没有直接拿 r47 改字段**，而是先从 `git show HEAD:docs/diagrams/ai-orz-reflex.html` 反向提取当前产物的 14 张卡片全文与 subtitle 作为语义基线，再写进新母本 `diagrams-sync-r48/reflex`；几何坐标沿用 r47（未重排，本轮零几何变更）。tools 母本 `diagrams-sync-r45` 与产物一致，直接在其上增量。
+
+**入口三处已同步**：`docs/index.html` 两处 desc（reflex 卡去掉已退场的「会话内历史聚合（hist_* 守护事实）」、tools 卡补「策略判定（脚本注册表）」）、`docs/ARCHITECTURE.md` 导航 2 行 + 图清单表 1 行、本节；`docs/diagrams/README.md` 清单 tools 行同步。
+
+**存活体检（不可省）**：19 张图 evidence 路径 **299 条**全部命中（`MISSING_TOTAL = 0`）；`docs/diagrams/*.json` 收据 = **0**。
+
+**既有腐坏登记（本轮未刷的图）**：无新增。上一轮已登记的 `reflex` 图 `ruleset` 节点证据（`rule_set/loader.rs`）本轮已随重刷保留——该模块未删除，仍是反射手册的通用行为树引擎；真正删除的是 `src/pkg/reflex/frame_buffer.rs`、`poll_tune_clock.rs`、`src/models/reflex_ruleset_source.rs`、`src/service/domain/runtime/reflex_ruleset.rs`，这四处**从未进入任何图的 evidence 清单**（19 张图 MISSING=0 即证明），故不构成腐坏。
+
+**未做人眼视觉复核**：只跑自动化四道门禁 + 回读 composition 信号；本轮 reflex 卡片文案变动较大（14 张里 5 张重写 + 1 张去重），未在浏览器目视确认排版观感。

@@ -70,7 +70,7 @@
       <h3>工具与技能 · 组件级</h3>
       <p class="q">Agent 怎么「动手」：三层调用（think_loop → domain 编排 → DAL → Builtin / HTTP / MCP）+ 凭据编排 + 策略拦截与六态授权 + 技能包装配</p>
       <ul>
-        <li><a href="./diagrams/ai-orz-tools.html">打开专题子图</a><span class="desc">三层调用 · 策略与授权 · 注册与装配</span></li>
+        <li><a href="./diagrams/ai-orz-tools.html">打开专题子图</a><span class="desc">三层调用 · 策略判定（脚本注册表）与授权 · 注册与装配</span></li>
       </ul>
     </section>
 
@@ -94,7 +94,7 @@
       <h3>反射模式（Reflex） · 组件级</h3>
       <p class="q">快慢双环：三来源（用户 / Agent / 系统）走旁路大脑深思，其余开放来源走规则集快反射；上行刺激 → 纯函数分流 → 常驻 tick 会话 → 决策（gap 够大直返，否则升级小脑）→ 协议翻译成输入步骤 → 工具执行；关键帧只推三型（判定 > 变化 > 3 秒抽样）；三条硬前提：input 同步不排队不重试、会话表封在宿主私有字段、500ms 监督者只补状态不补历史</p>
       <ul>
-        <li><a href="./diagrams/ai-orz-reflex.html">打开专题子图</a><span class="desc">五段主链路 · 快慢双环 · 三型关键帧 · 载体分工 · 主动拉取与帧记忆 · 会话内历史聚合（hist_* 守护事实）· 动作组与元动作</span></li>
+        <li><a href="./diagrams/ai-orz-reflex.html">打开专题子图</a><span class="desc">五段主链路 · 脚本主路径（小脑是子调用）· 批量帧协议 · 三型关键帧 · 载体分工 · 主动拉取 · 动作组与元动作</span></li>
       </ul>
     </section>
 
