@@ -21,6 +21,7 @@
 //! 包内依赖——合并成子模块后对外路径仍是 `pkg::policy::{DecisionRequest, Metrics}`。
 
 pub mod builtin;
+pub mod builtin_fragments;
 pub mod builtin_scripts;
 pub mod config_validate;
 pub mod decision;

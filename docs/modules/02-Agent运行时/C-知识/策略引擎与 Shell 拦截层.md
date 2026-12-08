@@ -69,6 +69,10 @@
 
 片段可调用 `mem_*`（宿主函数在运行期引擎上全局注册，静态模块内按全局作用域解析；`shared_module_can_call_host_memory` 覆盖），所以缓存 / 去重类公共库可行；但**除 `mem_*` 外不依赖宿主状态**，也不得引用其他片段命名空间——否则注册顺序就成了隐式依赖。
 
+**基础库为什么不用官方 package**：`Engine::new()` 已内置 StandardPackage（数组 `map/filter/reduce/sort`、字符串 `split/contains/to_upper`、数学 `abs/min/max/sign`、`parse_int`、Map `keys/values`）；外部 package（`rhai-fs` / `rhai-rand` / `rhai-chrono` 等）要么需要 IO / 随机 / 时间、与沙箱冲突，要么引入新 crate 与构建期拉取。真正的缺口只有「安全取值 / 路径下钻 / 文本清洗 / 网格几何 / `mem_*` 包装」，因此做成 4 个内置片段（`src/pkg/policy/builtin_fragments.rs` → seed），而不是加依赖。行为由 `builtin_fragments_tests` 逐函数钉死，改实现必须先过这张契约表。
+
+⚠️ 片段名就是 rhai 命名空间，**不能带点**：`builtin_value::dig(...)` 合法，`builtin.value::dig(...)` 会直接语法错误（点被当成属性访问）。所以策略资产用 `builtin.`、脚本片段用 `builtin_`，`validate_fragment_namespace` 两种前缀都拒写。
+
 > ⚠️ rhai **不在编译期解析命名空间**：引用未注册（或已停用）的片段能编译通过，运行期才报 `Module not found` 并降级。因此「停用片段」与「改引用它的脚本」有顺序要求。
 
 
@@ -80,6 +84,7 @@ PolicyAction 三值枚举（Deny/Confirm/Audit）仍是引擎动作词汇；Poli
 pkg/policy/
 ├── mod.rs            Policy trait + PolicyAction + PolicyGroup + PolicyBuilder + policy_set! 宏 + DecisionPolicy
 ├── builtin_scripts.rs 6 份内置策略脚本源码（builtin.*.script）—— seed 初始版本的唯一代码副本
+├── builtin_fragments.rs 内置脚本片段 = 脚本基础库（builtin_value / builtin_text / builtin_grid / builtin_cache）
 ├── script_registry.rs 进程级脚本注册表（编译缓存 / 按名取用 / 全量重载）
 ├── script.rs         ScriptPolicy：把脚本接回 Policy，负责 Facts 注入与输出翻译
 ├── builtin.rs        内置策略构造器（think_loop 的判据适配 / 通用阈值与字段全等）
@@ -118,7 +123,8 @@ src/service/domain/system/
 | script_registry | src/pkg/policy/script_registry.rs | 进程级注册表：`install_source` / `get` / `replace_from_sources(sets, fragments)` / `shared_modules()`；引擎按名 `evaluate(name, facts)`，未装载直接报错，不内置静态兜底 |
 | policy_sets（DB） | 策略配置中心 | 唯一权威：`kind='script'` + `body` 存脚本源码；`PolicyDal::seed_builtin` 启动补缺失并升级未手改的系统脚本；save / disable 后 `reload_script_registry` 全量重载 |
 | 脚本片段（DB） | `rule_fragments.kind='script'` | 可复用纯函数库；`compile_module` → `register_static_module` 挂成命名空间，脚本写 `ns::fn()`；与脚本同批装载，停用即从注册表移除 |
-| 片段工具 | src/handlers/system/policy/ | `save_policy_fragment` / `list_policy_fragments` / `get_policy_fragment` / `disable_policy_fragment`；命名空间须合法标识符，`builtin.` 只读 |
+| 内置基础库 | src/pkg/policy/builtin_fragments.rs | 4 个只读系统片段（`builtin_value` / `builtin_text` / `builtin_grid` / `builtin_cache`）：安全取值与路径下钻、文本切分、网格几何、`mem_*` 缓存包装；seed 下发，未手改的随版本升级 |
+| 片段工具 | src/handlers/system/policy/ | `save_policy_fragment` / `list_policy_fragments` / `get_policy_fragment` / `disable_policy_fragment`；命名空间须合法标识符，`builtin.` / `builtin_` 只读 |
 | ShellRulePolicy | src/pkg/tool_registry/shell_policy.rs | 仅保留规则幂等元数据（`RULE_META`：rule id + idempotent），供授权融合层读取；判定逻辑全部在脚本里 |
 | 脚本事实预计算 | src/pkg/tool_registry/shell_policy.rs | `facts_of` 把路径边界 / 正则（灾难级 fs、破坏性 fs）/ git 子命令扫描预计算成 bool（`shell.*`），脚本只做优先级裁决 |
 | shell_policy::evaluate | src/pkg/tool_registry/shell_policy.rs | 适配层入口：`facts_of` → `script_registry::evaluate("builtin.shell_policy.script", facts)` → 阻断短路 + 放行场景收集 Audit；脚本缺失 / 运行错误 / 非法 action 一律 fail-closed（Deny） |

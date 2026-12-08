@@ -67,8 +67,19 @@
 - **`description` 当代码注释写**（它是唯一的检索面）：一行用途 + 导出函数签名（含返回）+ 关键假设 + 检索关键词（中英文别名都要有）。例：`"帧信封解析与去重缓存：parse_envelope(payload)->Map 把 <平台信封> 拆成状态；seen_before(key)->bool 基于 mem_* 的 N 帧去重。关键词：frame, envelope, payload, cache, dedupe, 帧解析, 去重"`
 - **只收平台无关的纯函数**：帧解析、缓存/去重、网格与坐标、动作组拼装、振荡检测等；具体玩法规则留在该游戏脚本里。片段自包含——**不引用其他片段命名空间**（注册顺序会变成隐式依赖），除 `mem_*` 外不依赖宿主状态。
 - **演进是共享契约**：优先**只加函数**，不改已有签名（rhai 编译期不查，改签名只有运行期才炸）；确需改就换新 name，改完调用方再 `disable_policy_fragment` 旧片段。停用后引用它的脚本下次运行才失败，顺序不能反。
-- **命名约束**：合法标识符（字母 / 下划线开头，只含字母数字下划线），`builtin.` 是系统保留前缀、工具写不进；列表 / 详情里的 `builtin: true` 表示系统资产，只读可直接用。
+- **命名约束**：合法标识符（字母 / 下划线开头，只含字母数字下划线），`builtin.` / `builtin_` 都是系统保留前缀、工具写不进；列表 / 详情里的 `builtin: true` 表示系统资产，只读可直接用。
 - **Reflex 内即可用**：这 4 个工具带 `policy` tag，反射场景放通；复盘时直接沉淀，不用退出反射去建。
+
+**内置基础库（`builtin_*`，随 seed 下发、只读）**：写脚本先看这些，别重复造。签名以 `list_policy_fragments` / `get_policy_fragment` 返回的 description 为准（它就是文档）。
+
+| 命名空间 | 用途 | 常用函数 |
+|---|---|---|
+| `builtin_value` | 取值 / 类型兜底 | `get_or(map,key,fallback)`、`dig(root,"a.b.0",fallback)`（按路径安全下钻）、`pick(map,keys)`（投影子集）、`num_or(v,fallback)`、`list_or(v,fallback)` |
+| `builtin_text` | 文本处理 | `tokens(s,sep)`（切分 + trim + 去空项）、`contains_any(s,needles)`、`int_or(s,fallback)` |
+| `builtin_grid` | 网格几何（平台无关） | `dirs4()/dirs8()`、`step(x,y,dir)`、`neighbors4(x,y)`、`manhattan/chebyshev(x1,y1,x2,y2)`、`in_bounds(x,y,w,h)`、`clamp(v,lo,hi)` |
+| `builtin_cache` | 会话缓存（`mem_*` 包装） | `first_time(key)`、`bump(key)`、`load/store`、`log(key,item,max)`、`clear(key)` |
+
+> 这些是系统资产：**不能改、不能覆盖**。缺功能就新建自己的片段名（如 `frame_lib`），不要复制一份 `builtin_*` 的实现来改。
 
 > 路径口径：`fs_write` 用 `reflex/script.rhai` 这类**相对工作目录**（`users/{uid}/agents/{agent_id}/work/`）的路径；`register_artifact_from_path` 的 `source_path` 相对其上一级私有根 `users/{uid}/agents/{agent_id}/`，因此要带 `work/` 前缀：`work/reflex/artifact.json` 正是 `fs_write` 写下的 `reflex/artifact.json`。两者必须同属该 Agent 私有目录，越界会被拒。
 
@@ -239,10 +250,19 @@ fn decide(input) {
 
 ⚠️ **本沙箱与标准 Rhai 的差异**（以本节为准，文档里能用的不代表这里能用）：
 
-- 关闭：`eval` / `import` / `export` / `print` / `debug` / `sleep`；没有 IO、网络、时间、随机数、正则。
+- 关闭：`eval` / `import` / `export` / `print` / `debug` / `sleep`；没有 IO、网络、随机数、正则。
 - 只额外提供 §3.2 列出的宿主函数：`mem_get` / `mem_set` / `mem_exists` / `mem_incr` / `mem_push_bounded` / `mem_clear` / `note`。
 - 有操作数、递归深度、字符串 / 数组 / Map 大小上限；死循环会被截断并降级。
 - `payload` 是普通 Map / Array / 标量，按 Rhai 的值语义读写；不存在「JS 对象方法」那套 API。
+- 时间只有 `timestamp()`（单调时钟，可相减测耗时）；**决策不要依赖绝对时间**，需要节奏就用 `mem_*` 记帧数或 `poll_interval_ms`。
+
+⚠️ **三个和各语言都不一样、实测必踩的坑**：
+
+| 写法 | 结果 | 正确写法 |
+|---|---|---|
+| `raw.trim().len` | 报「Unknown property 'len'」 | `trim()` / `to_upper()` / `to_lower()` 等字符串方法是**原地修改、返回 unit**：`let s = raw; s.trim(); s.len` |
+| `map.len` | 返回 unit（Map 没有 `len`） | `map.keys().len` |
+| `try { a } catch (e) { b }` 当函数最后一句 | 函数返回 unit（catch 分支的值不透传） | 两侧都显式 `return`：`try { return a; } catch (e) { return b; }` |
 
 最小语法速查（都是本系统脚本里实际会用的形态）：
 
@@ -458,6 +478,8 @@ Reflex 场景不暴露 `tool_management`：**工具必须在进入 Reflex 前由
 - ❌ 片段 `description` 只写「工具函数」这类空话 → 它是唯一的检索面（`keyword` 只匹配 name / description），要写清用途、导出签名与中英文关键词。
 - ❌ 在片段里引用另一个片段的命名空间 → 注册顺序变成隐式依赖；片段必须自包含。
 - ❌ 直接改已有片段的函数签名 → rhai 编译期不查命名空间，改签名只有运行期才炸；换新 name 再迁调用方。
+- ❌ 用 `raw.trim().len` / `map.len` / 把 `try/catch` 当表达式 → Rhai 里 `trim` 原地改、Map 无 `len`、catch 不透传，见 §3.2.1 的坑表。
+- ❌ 重写 `builtin_*` 里已有的取值 / 文本 / 网格 / 缓存工具 → 先 `list_policy_fragments` 看基础库，重复实现只会多一份要同步维护的代码。
 - ❌ 把大数组 / 全量日志塞进 `hint` → 小脑/大脑上下文会被撑爆；只给决策真正需要的字段。
 - ❌ 工具缺失还继续写产物 / 用 `shell` 绕过 → 应立即停，按第 5 节一次性发清引导。
 - ❌ 把某平台的命令 / 环境变量 / 目录写进本指南或跨游戏产物 → 平台细节只进该平台自己的操作手册。
@@ -471,5 +493,6 @@ Reflex 场景不暴露 `tool_management`：**工具必须在进入 Reflex 前由
 - 产物结构与字段：`src/models/reflex_artifact.rs`
 - 决策脚本契约 / 沙箱 / 宿主函数：`src/pkg/reflex/script/`
 - 可复用片段（工具 / DTO / 装载）：`src/handlers/system/policy/{save,list,get,disable}_policy_fragment*.rs` · `common/src/api/policy.rs` · `src/pkg/policy/script_registry.rs`
+- 内置基础库（`builtin_*` 源码 / seed）：`src/pkg/policy/builtin_fragments.rs` · `src/service/dao/policy/seed.rs`
 - 运行时决策 / 执行 / 降级：`src/service/domain/runtime/reflex_decision.rs`
 - 旁路提示词（发布步骤）：`src/service/dal/agent/builder/default.rs`

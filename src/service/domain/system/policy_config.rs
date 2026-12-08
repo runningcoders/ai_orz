@@ -10,8 +10,9 @@
 //! 归属 system domain：策略是全局系统配置（与 cron triggers、内置工具 seed 同类），
 //! runtime 只是按名消费的那一侧。
 //!
-//! ⚠️ 当前**没有 HTTP handler / 配置页**：外部可见面只有启动 seed、重载注册表、
-//! 反射技能写脚本三条写路径；`list_snapshot` 只供装载器与重载使用。
+//! ⚠️ 可见面：启动 seed、重载注册表、反射技能写脚本，以及 4 个片段工具
+//! （`save/list/get/disable_policy_fragment`，tag `skill_management` + `policy`）。
+//! 前端策略配置页尚未实现；`list_snapshot` 仍只供装载器与重载使用。
 
 use crate::models::policy::{PolicyDefinitionPo, PolicySetPo, RuleFragmentPo};
 use crate::pkg::RequestContext;
@@ -224,9 +225,7 @@ impl PolicyConfigManager for PolicyConfigServiceImpl {
             .filter(|fragment| fragment.kind == "script")
             .ok_or_else(|| Error::not_found(format!("脚本片段不存在或已停用: {name}")))?;
         Ok(PolicyFragmentDetail {
-            builtin: po
-                .name
-                .starts_with(common::api::policy::POLICY_BUILTIN_PREFIX),
+            builtin: common::api::policy::is_builtin_asset(&po.name),
             name: po.name,
             body: po.body,
             description: po.description,
@@ -286,9 +285,7 @@ impl PolicyConfigManager for PolicyConfigServiceImpl {
 /// 片段 PO → 列表项（不带正文，避免列表一次拉全量源码）。
 fn fragment_summary(row: &PolicyFragmentRow) -> PolicyFragmentSummary {
     PolicyFragmentSummary {
-        builtin: row
-            .name
-            .starts_with(common::api::policy::POLICY_BUILTIN_PREFIX),
+        builtin: common::api::policy::is_builtin_asset(&row.name),
         name: row.name.clone(),
         description: row.description.clone(),
         domain_tags: parse_tags(&row.domain_tags),

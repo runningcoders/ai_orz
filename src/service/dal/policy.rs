@@ -45,6 +45,19 @@ fn normalize_kind(kind: &str) -> &str {
     }
 }
 
+/// 系统内置资产（脚本 / 片段）是否该随版本升级。
+///
+/// 只升级「系统写入且从未被改过」的行；用户 / Agent 改过（`updated_by` 非空）
+/// 或正文没变的一律不碰——DB 是运行期权威，手改必须保留。
+fn should_upgrade_system_asset(
+    created_by: Option<&str>,
+    updated_by: Option<&str>,
+    existing_body: &str,
+    seed_body: &str,
+) -> bool {
+    created_by == Some("system") && updated_by.is_none() && existing_body != seed_body
+}
+
 /// 缓存代际：每次失效递增。
 ///
 /// ⚠️ 防 check-then-act 竞态：`get()` 先读缓存未命中，再查库+展开，最后写回。
@@ -145,11 +158,11 @@ impl PolicyDal {
         self.dao.get_set(ctx, name).await
     }
 
-    /// 启动时同步内置策略资产：补缺失；**未手改的系统脚本**随版本升级，返回变更条数。
+    /// 启动时同步内置策略资产：补缺失；**未手改的系统脚本 / 片段**随版本升级，返回变更条数。
     ///
     /// - 记录不存在：插入；
     /// - 系统写入且从未被编辑（`updated_by IS NULL`）：源码变化时更新；
-    /// - 用户 / Agent 改过（`updated_by` 非空）或已停用（`status=0`，`get_set` 不可见）：
+    /// - 用户 / Agent 改过（`updated_by` 非空）或已停用（`status=0`，`get_*` 不可见）：
     ///   一律保留，绝不覆盖。
     pub async fn seed_builtin(&self, ctx: RequestContext) -> Result<usize> {
         let snapshot = crate::service::dao::policy::seed::builtin_policies();
@@ -163,9 +176,12 @@ impl PolicyDal {
                 // 不存在（已插入）或已停用：都无需升级。
                 continue;
             };
-            let untouched_system_row =
-                existing.created_by.as_deref() == Some("system") && existing.updated_by.is_none();
-            if !untouched_system_row || existing.body == seed.body {
+            if !should_upgrade_system_asset(
+                existing.created_by.as_deref(),
+                existing.updated_by.as_deref(),
+                &existing.body,
+                &seed.body,
+            ) {
                 continue;
             }
             existing.body = seed.body.clone();
@@ -178,8 +194,35 @@ impl PolicyDal {
             invalidate_rule_set_cache(&existing.name);
             upgraded += 1;
         }
+        for seed in &snapshot.fragments {
+            if !is_script(&seed.kind) {
+                continue;
+            }
+            let Some(mut existing) = self.get_fragment(ctx.clone(), &seed.name).await? else {
+                continue;
+            };
+            if !should_upgrade_system_asset(
+                existing.created_by.as_deref(),
+                existing.updated_by.as_deref(),
+                &existing.body,
+                &seed.body,
+            ) {
+                continue;
+            }
+            existing.body = seed.body.clone();
+            existing.required_facts = seed.required_facts.clone();
+            existing.domain_tags = seed.domain_tags.clone();
+            existing.description = seed.description.clone();
+            existing.updated_at = common::constants::utils::current_timestamp_ms();
+            self.dao.upsert_fragment(ctx.clone(), &existing).await?;
+            upgraded += 1;
+        }
         if upgraded > 0 {
-            sys_info!("内置策略脚本升级 {:?} 条（仅未手改的系统资产）", upgraded);
+            invalidate_all_rule_set_caches();
+            sys_info!(
+                "内置策略脚本 / 片段升级 {:?} 条（仅未手改的系统资产）",
+                upgraded
+            );
         }
         Ok(inserted + upgraded)
     }

@@ -163,6 +163,7 @@ async fn save_rejects_before_touching_registry(pool: SqlitePool) -> Result<()> {
     let c = ctx(pool);
     for (name, body) in [
         ("builtin.frame", "fn f() { 1 }"),
+        ("builtin_value", "fn f() { 1 }"),
         ("frame.lib", "fn f() { 1 }"),
         ("frame_lib", "fn f( {"),
     ] {
@@ -182,5 +183,37 @@ async fn save_rejects_before_touching_registry(pool: SqlitePool) -> Result<()> {
             "{err}"
         );
     }
+    Ok(())
+}
+
+/// 内置片段是系统资产：列表 / 详情要标 `builtin: true`（前端只读），
+/// 且不受 `save_script_fragment` 改写。
+#[sqlx::test]
+async fn builtin_fragments_are_flagged_read_only(pool: SqlitePool) -> Result<()> {
+    let c = ctx(pool);
+    let dal = PolicyDal::new(crate::service::dao::policy::sqlite::new());
+    let snapshot = crate::service::dao::policy::seed::builtin_policies();
+    for po in &snapshot.fragments {
+        dal.save_fragment(c.clone(), po).await?;
+    }
+    let manager = new(dal);
+
+    let page = manager
+        .list_script_fragments(
+            c.clone(),
+            ListPolicyFragmentsRequest {
+                keyword: Some("网格".into()),
+                pagination: Default::default(),
+            },
+        )
+        .await?;
+    assert_eq!(page.total, 1, "keyword 应能按 description 命中");
+    let grid = &page.items[0];
+    assert_eq!(grid.name, "builtin_grid");
+    assert!(grid.builtin, "系统片段必须标 builtin");
+    assert!(grid.description.contains("关键词"), "说明要能当检索面");
+
+    let detail = manager.get_script_fragment(c, "builtin_grid").await?;
+    assert!(detail.builtin);
     Ok(())
 }

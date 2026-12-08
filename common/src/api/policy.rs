@@ -15,7 +15,19 @@ use serde::{Deserialize, Serialize};
 use crate::api::PaginationParams;
 
 /// 系统保留命名空间前缀：内置策略脚本与内置片段都归 seed 所有。
+///
+/// 策略资产（`policy_sets`）用 `builtin.xxx.script`；脚本片段（`rule_fragments`）则用
+/// [`POLICY_BUILTIN_FRAGMENT_PREFIX`]——片段名同时是 rhai 命名空间，而 `ns::fn` 的
+/// 命名空间**不能带点**（点会被解析成属性访问，`builtin.x::f()` 直接语法错误）。
 pub const POLICY_BUILTIN_PREFIX: &str = "builtin.";
+
+/// 内置脚本片段的命名空间前缀（片段名即命名空间，只能用下划线）。
+pub const POLICY_BUILTIN_FRAGMENT_PREFIX: &str = "builtin_";
+
+/// 是否系统内置资产（两种载体各自的前缀）。
+pub fn is_builtin_asset(name: &str) -> bool {
+    name.starts_with(POLICY_BUILTIN_PREFIX) || name.starts_with(POLICY_BUILTIN_FRAGMENT_PREFIX)
+}
 
 /// 保存（新建或覆盖）脚本片段。
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, Params)]
@@ -126,6 +138,11 @@ pub fn validate_fragment_namespace(name: &str) -> Result<(), String> {
     if name.starts_with(POLICY_BUILTIN_PREFIX) {
         return Err(format!(
             "`{POLICY_BUILTIN_PREFIX}` 是系统保留前缀，脚本片段不能占用：{name}"
+        ));
+    }
+    if name.starts_with(POLICY_BUILTIN_FRAGMENT_PREFIX) {
+        return Err(format!(
+            "`{POLICY_BUILTIN_FRAGMENT_PREFIX}` 是系统内置片段命名空间，不能覆盖：{name}"
         ));
     }
     let mut chars = name.chars();

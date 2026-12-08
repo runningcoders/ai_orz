@@ -214,13 +214,12 @@ async fn operator_save_clears_all_cached_blueprints(pool: SqlitePool) -> Result<
 async fn seed_builtin_is_insert_only_and_keeps_manual_edits(pool: SqlitePool) -> Result<()> {
     let ctx = new_test_ctx("system", pool);
     let manager = PolicyDal::new(crate::service::dao::policy::sqlite::new());
+    let snapshot = crate::service::dao::policy::seed::builtin_policies();
 
     assert_eq!(
         manager.seed_builtin(ctx.clone()).await?,
-        crate::service::dao::policy::seed::builtin_policies()
-            .sets
-            .len(),
-        "首次 seed 插入全部内置脚本"
+        snapshot.sets.len() + snapshot.fragments.len(),
+        "首次 seed 插入全部内置脚本与基础库片段"
     );
     assert_eq!(
         manager.seed_builtin(ctx.clone()).await?,
@@ -235,6 +234,14 @@ async fn seed_builtin_is_insert_only_and_keeps_manual_edits(pool: SqlitePool) ->
     assert_eq!(po.kind, "script", "seed 的退出脚本必须是脚本资产");
     assert!(po.body.contains("fn evaluate"), "body 应存脚本源码");
 
+    // 内置片段同样入表，且是可直接 `ns::fn()` 调用的脚本片段
+    let grid = manager
+        .get_fragment(ctx.clone(), "builtin_grid")
+        .await?
+        .expect("基础库片段应按 seed 写入");
+    assert_eq!(grid.kind, "script");
+    assert!(grid.description.contains("关键词"), "说明要能当检索面");
+
     // 用户 / Agent 手改脚本：DB 是源头，seed 不得覆盖
     po.body = r#"fn evaluate(m) { "user_cancel" }"#.to_string();
     manager.save_set(ctx.clone(), &po).await?;
@@ -244,6 +251,20 @@ async fn seed_builtin_is_insert_only_and_keeps_manual_edits(pool: SqlitePool) ->
         .await?
         .unwrap();
     assert_eq!(stored.body, r#"fn evaluate(m) { "user_cancel" }"#);
+
+    // 片段同理：手改后不再随版本升级
+    let mut edited = grid;
+    edited.body = "fn tokens(t, sep) { [t] }".to_string();
+    manager.save_fragment(ctx.clone(), &edited).await?;
+    assert_eq!(manager.seed_builtin(ctx.clone()).await?, 0);
+    assert_eq!(
+        manager
+            .get_fragment(ctx.clone(), "builtin_grid")
+            .await?
+            .unwrap()
+            .body,
+        "fn tokens(t, sep) { [t] }"
+    );
 
     // 停用后 seed 也不会复活（INSERT OR IGNORE 按 name 判重）
     assert!(
@@ -272,11 +293,10 @@ async fn seed_uses_new_script_id_and_keeps_legacy_ruleset(pool: SqlitePool) -> R
     manager.save_set(ctx.clone(), &legacy).await?;
 
     // 新 seed 必须能插入独立脚本 ID，而不是被老规则集行挡住
+    let snapshot = crate::service::dao::policy::seed::builtin_policies();
     assert_eq!(
         manager.seed_builtin(ctx.clone()).await?,
-        crate::service::dao::policy::seed::builtin_policies()
-            .sets
-            .len()
+        snapshot.sets.len() + snapshot.fragments.len()
     );
     let script = manager
         .get_set(ctx.clone(), "builtin.think_exit.script")
@@ -317,6 +337,42 @@ async fn seed_upgrades_untouched_system_script(pool: SqlitePool) -> Result<()> {
     assert_eq!(
         stored.body,
         crate::pkg::policy::builtin_scripts::SHELL_POLICY_SCRIPT
+    );
+    Ok(())
+}
+
+#[sqlx::test]
+async fn seed_upgrades_untouched_system_fragment(pool: SqlitePool) -> Result<()> {
+    let ctx = new_test_ctx("system", pool);
+    let base = crate::service::dao::policy::sqlite::new();
+    let manager = PolicyDal::new(Arc::clone(&base));
+    let stale = RuleFragmentPo {
+        id: "stale-system-grid".into(),
+        name: "builtin_grid".into(),
+        kind: "script".into(),
+        body: "fn clamp(v, lo, hi) { lo }".into(),
+        description: "旧版基础库".into(),
+        domain_tags: r#"["shared"]"#.into(),
+        version: 1,
+        status: 1,
+        created_by: Some("system".into()),
+        updated_by: None,
+        ..Default::default()
+    };
+    base.upsert_fragment(ctx.clone(), &stale).await?;
+
+    assert!(
+        manager.seed_builtin(ctx.clone()).await? >= 1,
+        "未手改的系统片段应随 seed 升级"
+    );
+    let stored = manager
+        .get_fragment(ctx, "builtin_grid")
+        .await?
+        .expect("片段仍在");
+    assert!(
+        stored.body.contains("fn neighbors4"),
+        "应升级为最新基础库正文：{}",
+        stored.body
     );
     Ok(())
 }

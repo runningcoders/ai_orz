@@ -9,12 +9,14 @@
 //! 编排在 domain 的 `init_base_data()`。脚本资产落在 `policy_sets`（`kind='script'`），
 //! `body` 直接存脚本源码；运行时按名读取，不在代码里保留运行时副本。
 
-use crate::models::policy::PolicySetPo;
+use crate::models::policy::{PolicySetPo, RuleFragmentPo};
+use crate::pkg::policy::builtin_fragments as fragments;
 use crate::pkg::policy::builtin_scripts as scripts;
 use crate::service::dao::policy::PolicyConfigSnapshot;
 
 const SEED_OWNER: &str = "system";
 const RUNTIME_DOMAIN: &str = r#"["runtime"]"#;
+const SHARED_DOMAIN: &str = r#"["shared"]"#;
 
 fn seed_ts() -> i64 {
     common::constants::utils::current_timestamp_ms()
@@ -40,7 +42,26 @@ fn script_set(name: &str, source: &str, output_kind: &str, description: &str) ->
     }
 }
 
-/// 内置策略资产快照：全部策略引擎的初始脚本。
+/// 一条内置脚本片段的 PO 快照（`rule_fragments.kind='script'`）。
+fn shared_fragment(name: &str, source: &str, description: &str) -> RuleFragmentPo {
+    RuleFragmentPo {
+        id: format!("seed-fragment-{name}"),
+        name: name.to_string(),
+        kind: "script".to_string(),
+        body: source.to_string(),
+        required_facts: "[]".to_string(),
+        domain_tags: SHARED_DOMAIN.to_string(),
+        description: description.to_string(),
+        version: 1,
+        status: 1,
+        created_at: seed_ts(),
+        updated_at: seed_ts(),
+        created_by: Some(SEED_OWNER.to_string()),
+        updated_by: None,
+    }
+}
+
+/// 内置策略资产快照：全部策略引擎的初始脚本 + 脚本基础库片段。
 ///
 /// ⚠️ 名字必须是新 ID：老版本 seed 已用 `think_exit` / 各静态规则集的名字
 /// 写入过行，`seed_if_absent` 按 name 判重，同名会被老行挡住、脚本永远插不进去。
@@ -48,7 +69,10 @@ fn script_set(name: &str, source: &str, output_kind: &str, description: &str) ->
 pub fn builtin_policies() -> PolicyConfigSnapshot {
     PolicyConfigSnapshot {
         definitions: Vec::new(),
-        fragments: Vec::new(),
+        fragments: fragments::BUILTIN_FRAGMENTS
+            .iter()
+            .map(|fragment| shared_fragment(fragment.name, fragment.body, fragment.description))
+            .collect(),
         sets: vec![
             script_set(
                 scripts::THINK_EXIT_SCRIPT_NAME,
