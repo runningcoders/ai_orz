@@ -3,7 +3,7 @@
   "schema": 1,
   "note": "机器可读知识库索引，由 `make wiki-index` 重建，请勿手工编辑。path 相对 docs/modules/；status 只从文档显式信号推导，未标注表示需人工确认。",
   "total": 684,
-  "total_bytes": 14495347,
+  "total_bytes": 14496655,
   "modules": [
     {
       "id": "00-总览与架构",
@@ -1180,7 +1180,7 @@
           "path": "02-Agent运行时/C-知识/策略引擎与 Shell 拦截层.md",
           "name": "策略引擎与 Shell 拦截层",
           "title": "策略引擎与 Shell 拦截层",
-          "bytes": 39393
+          "bytes": 40701
         },
         {
           "tier": "C-知识",

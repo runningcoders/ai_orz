@@ -225,8 +225,9 @@ impl ScriptProgram {
 
     /// 带共享片段编译：片段先在引擎上注册为静态模块，脚本可写 `ns::fn(...)`。
     ///
-    /// 片段在编译期解析（引用了不存在的模块 / 函数会直接编译失败），运行期
-    /// [`Self::call_json`] 会重新注册同一批模块，两侧必须一致。
+    /// ⚠️ 注册 ≠ 编译期解析：rhai 不在编译期检查命名空间，引用未注册 / 已停用的
+    /// 片段能编译通过，运行期才报 `Module not found`（见 `unknown_namespace_fails_at_runtime`）。
+    /// 运行期 [`Self::call_json`] 会重新注册同一批模块，两侧必须一致。
     pub fn compile_with_shared(source: &str, shared: &[SharedModule]) -> Result<Self, ScriptError> {
         let mut engine = base_engine();
         register_shared(&mut engine, shared);
@@ -299,7 +300,7 @@ fn base_engine() -> Engine {
 /// 把片段源码编译成可注册的静态模块。
 ///
 /// 片段是**纯函数库**：编译 / 运行都在同一沙箱里，命名空间隔离，同名函数不冲突。
-/// 模块在脚本编译期参与函数解析——引用不存在的片段命名空间会直接编译失败。
+/// 编译只做语法检查——rhai 不在此解析命名空间，引用未注册的片段要等运行期才报错。
 pub fn compile_module(source: &str) -> Result<Arc<Module>, ScriptError> {
     let engine = base_engine();
     let ast = engine

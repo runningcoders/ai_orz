@@ -19,6 +19,8 @@ use common::error::Result;
 /// - `builtin.` is reserved for system assets and cannot be written.
 /// - The body is compiled before saving; a syntax error returns InvalidRequest.
 /// - A fragment is self-contained: it must not call another fragment's namespace.
+/// - The body may call `mem_*` host functions (session-scoped, reset by build), which is
+///   what makes cache / dedupe helpers work; nothing else from the host is available.
 /// - Save is an upsert by name; existing enabled fragments with that name are overwritten.
 ///
 /// Effect: the fragment becomes callable immediately (the script registry reloads), so a
@@ -27,7 +29,7 @@ use common::error::Result;
 #[register_handler_tool(
     id = "save_policy_fragment",
     name = "Save Policy Script Fragment",
-    description = "Create or overwrite a reusable Rhai script fragment (pure function library) in the policy center. Scripts call it as namespace::fn(...). Name must be a plain identifier; builtin.* is reserved and rejected. Body is compiled before saving, and the fragment becomes callable immediately.",
+    description = "Create or overwrite a reusable Rhai script fragment (pure function library) in the policy center. Scripts call it as namespace::fn(...). Name must be a plain identifier; builtin.* is reserved and rejected. Body is compiled before saving, and the fragment becomes callable immediately; it may call mem_* host functions (session-scoped). Reusing a name that already holds a different asset type is rejected with Conflict — pick another name.",
     params = "common::api::policy::SavePolicyFragmentRequest",
     tags = "skill_management,policy"
 )]

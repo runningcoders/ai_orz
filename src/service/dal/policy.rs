@@ -22,8 +22,8 @@ use crate::pkg::policy::rule_set::loader::{ConfigSnapshot, DefinitionConfig, Tre
 use crate::pkg::policy::rule_set::{CheckSpec, Comparison, Condition, RuleOutput, RuleSet};
 use crate::pkg::policy::script_registry;
 use crate::pkg::reflex::script::ScriptProgram;
-use crate::service::dao::policy::PolicyConfigSnapshot;
-use crate::service::dao::policy::PolicyDefDao;
+use crate::service::dao::policy::{PolicyConfigSnapshot, PolicyDefDao, PolicyFragmentRow};
+use common::api::{PagedResult, PaginationParams};
 use common::error::{Error, Result};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -201,14 +201,30 @@ impl PolicyDal {
         Ok(())
     }
 
+    /// 保存片段（按 name 幂等 upsert）。
+    ///
+    /// ⚠️ **类型冲突直接拒**：同名记录 `kind` 与本次不同即 `Conflict`，调用方换名字。
+    /// 否则 `ON CONFLICT(name)` 会把规则树片段静默改写成脚本（或反之），引用方
+    /// 按旧类型解析会得到完全不同的结果 —— 这种错很难从日志里看出来。
     pub async fn save_fragment(&self, ctx: RequestContext, po: &RuleFragmentPo) -> Result<()> {
         validate_name(&po.name, "规则片段")?;
         validate_save_status(po.status, "规则片段")?;
         let mut po = po.clone();
         po.kind = normalize_kind(&po.kind).to_string();
+        if let Some(old) = self.dao.find_fragment(ctx.clone(), &po.name).await? {
+            let old_kind = normalize_kind(&old.kind);
+            if old_kind != po.kind.as_str() {
+                return Err(Error::conflict(format!(
+                    "片段 {} 已存在且类型为 {}，不能改写成 {}；请换一个名字",
+                    po.name, old_kind, po.kind
+                )));
+            }
+        }
         if is_script(&po.kind) {
-            ScriptProgram::compile(&po.body)
-                .map_err(|e| Error::internal(format!("规则片段 {} 脚本编译失败：{e}", po.name)))?;
+            // 与上层校验同口径：内容不合法属于请求问题（400），不是服务内部错误。
+            ScriptProgram::compile(&po.body).map_err(|e| {
+                Error::bad_request(format!("规则片段 {} 脚本编译失败：{e}", po.name))
+            })?;
         } else {
             validate_tree_json(&po.body, "规则片段")?;
         }
@@ -216,6 +232,21 @@ impl PolicyDal {
         self.dao.upsert_fragment(ctx, &po).await?;
         invalidate_all_rule_set_caches();
         Ok(())
+    }
+
+    /// 按 kind 分页查询启用中的片段（列表字段，不含源码）。
+    ///
+    /// 分页在 DAO SQL 里做（`LIMIT/OFFSET` + `COUNT`），不再「全量快照 + 内存切片」。
+    pub async fn query_fragments(
+        &self,
+        ctx: RequestContext,
+        kind: &str,
+        keyword: Option<&str>,
+        pagination: PaginationParams,
+    ) -> Result<PagedResult<PolicyFragmentRow>> {
+        self.dao
+            .query_fragments(ctx, normalize_kind(kind), keyword, pagination)
+            .await
     }
 
     pub async fn save_set(&self, ctx: RequestContext, po: &PolicySetPo) -> Result<()> {
@@ -227,7 +258,7 @@ impl PolicyDal {
             // 脚本资产的合法性 = 能编译；不是 JSON 规则树，不能走 validate_tree_json。
             // 带片段模块校验：脚本可以 `ns::fn()` 引用已启用的片段。
             ScriptProgram::compile_with_shared(&po.body, &script_registry::shared_modules())
-                .map_err(|e| Error::internal(format!("策略集 {} 脚本编译失败：{e}", po.name)))?;
+                .map_err(|e| Error::bad_request(format!("策略集 {} 脚本编译失败：{e}", po.name)))?;
         } else {
             validate_tree_json(&po.body, "策略集")?;
         }
@@ -298,7 +329,9 @@ impl PolicyDal {
         ctx: &RequestContext,
         po: &mut RuleFragmentPo,
     ) -> Result<()> {
-        if let Some(old) = self.dao.get_fragment(ctx.clone(), &po.name).await? {
+        // 用 find_fragment（含停用）：重新保存已停用片段时不能把它当新记录，
+        // 否则 created_at / created_by 被重置，审计链断掉。
+        if let Some(old) = self.dao.find_fragment(ctx.clone(), &po.name).await? {
             po.id = old.id;
             po.created_at = old.created_at;
             po.created_by = old.created_by;

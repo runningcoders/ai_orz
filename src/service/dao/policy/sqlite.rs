@@ -4,10 +4,11 @@ use std::sync::{Arc, OnceLock};
 
 use crate::models::policy::{PolicyDefinitionPo, PolicySetPo, RuleFragmentPo};
 use crate::pkg::RequestContext;
-use crate::service::dao::policy::{PolicyConfigSnapshot, PolicyDefDao};
+use crate::service::dao::policy::{PolicyConfigSnapshot, PolicyDefDao, PolicyFragmentRow};
 use async_trait::async_trait;
+use common::api::{PagedResult, PaginationParams};
 use common::error::Result;
-use sqlx::Row;
+use sqlx::{QueryBuilder, Row, Sqlite};
 
 static POLICY_DAO: OnceLock<Arc<dyn PolicyDefDao + Send + Sync>> = OnceLock::new();
 
@@ -164,21 +165,59 @@ impl PolicyDefDao for PolicyDaoSqliteImpl {
                 .bind(name)
                 .fetch_optional(pool)
                 .await?;
-        Ok(row.map(|r| RuleFragmentPo {
-            id: r.get("id"),
-            name: r.get("name"),
-            kind: r.get("kind"),
-            body: r.get("body"),
-            required_facts: r.get("required_facts"),
-            domain_tags: r.get("domain_tags"),
-            description: r.get("description"),
-            version: r.get("version"),
-            status: r.get("status"),
-            created_at: r.get("created_at"),
-            updated_at: r.get("updated_at"),
-            created_by: r.get("created_by"),
-            updated_by: r.get("updated_by"),
-        }))
+        Ok(row.as_ref().map(fragment_po))
+    }
+
+    async fn find_fragment(
+        &self,
+        ctx: RequestContext,
+        name: &str,
+    ) -> Result<Option<RuleFragmentPo>> {
+        let pool = ctx.db_pool();
+        let row = sqlx::query(r#"SELECT * FROM rule_fragments WHERE name = ? LIMIT 1"#)
+            .bind(name)
+            .fetch_optional(pool)
+            .await?;
+        Ok(row.as_ref().map(fragment_po))
+    }
+
+    async fn query_fragments(
+        &self,
+        ctx: RequestContext,
+        kind: &str,
+        keyword: Option<&str>,
+        pagination: PaginationParams,
+    ) -> Result<PagedResult<PolicyFragmentRow>> {
+        let pool = ctx.db_pool();
+        // 关键词统一转小写子串；COUNT 与 LIST 共用同一过滤构造，避免总数与页内容不一致。
+        let pattern = keyword
+            .map(str::trim)
+            .filter(|keyword| !keyword.is_empty())
+            .map(str::to_lowercase);
+        let total: i64 = {
+            let mut builder = QueryBuilder::new("SELECT COUNT(*) FROM rule_fragments");
+            push_fragment_filters(&mut builder, kind, pattern.as_deref());
+            builder.build_query_scalar().fetch_one(pool).await?
+        };
+        // 缺省 50：与其余列表 DAO 同口径（`limit.unwrap_or(50)`），不返回无限集
+        let limit_i64 = pagination.limit.unwrap_or(50) as i64;
+        let offset_i64 = pagination.offset.unwrap_or(0) as i64;
+        let mut builder = QueryBuilder::new(
+            r#"SELECT name, description, domain_tags, status, version, updated_at FROM rule_fragments"#,
+        );
+        push_fragment_filters(&mut builder, kind, pattern.as_deref());
+        builder.push(" ORDER BY name ASC LIMIT ");
+        builder.push_bind(limit_i64);
+        builder.push(" OFFSET ");
+        builder.push_bind(offset_i64);
+        let items = builder
+            .build_query_as::<PolicyFragmentRow>()
+            .fetch_all(pool)
+            .await?;
+        Ok(PagedResult {
+            items,
+            total: total as usize,
+        })
     }
 
     async fn disable_fragment(
@@ -307,24 +346,7 @@ impl PolicyDefDao for PolicyDaoSqliteImpl {
         let frag_rows = sqlx::query(r#"SELECT * FROM rule_fragments WHERE status = 1"#)
             .fetch_all(pool)
             .await?;
-        let fragments = frag_rows
-            .iter()
-            .map(|r| RuleFragmentPo {
-                id: r.get("id"),
-                name: r.get("name"),
-                kind: r.get("kind"),
-                body: r.get("body"),
-                required_facts: r.get("required_facts"),
-                domain_tags: r.get("domain_tags"),
-                description: r.get("description"),
-                version: r.get("version"),
-                status: r.get("status"),
-                created_at: r.get("created_at"),
-                updated_at: r.get("updated_at"),
-                created_by: r.get("created_by"),
-                updated_by: r.get("updated_by"),
-            })
-            .collect();
+        let fragments = frag_rows.iter().map(fragment_po).collect();
 
         let set_rows = sqlx::query(r#"SELECT * FROM policy_sets WHERE status = 1"#)
             .fetch_all(pool)
@@ -452,5 +474,45 @@ impl PolicyDefDao for PolicyDaoSqliteImpl {
         }
 
         Ok(inserted)
+    }
+}
+
+/// 行 → PO：`SELECT *` 的三处映射共用一份，避免列名改动时漏改。
+fn fragment_po(row: &sqlx::sqlite::SqliteRow) -> RuleFragmentPo {
+    RuleFragmentPo {
+        id: row.get("id"),
+        name: row.get("name"),
+        kind: row.get("kind"),
+        body: row.get("body"),
+        required_facts: row.get("required_facts"),
+        domain_tags: row.get("domain_tags"),
+        description: row.get("description"),
+        version: row.get("version"),
+        status: row.get("status"),
+        created_at: row.get("created_at"),
+        updated_at: row.get("updated_at"),
+        created_by: row.get("created_by"),
+        updated_by: row.get("updated_by"),
+    }
+}
+
+/// 片段列表的过滤条件：COUNT 与 LIST 必须共用，否则总数与页内容会打架。
+fn push_fragment_filters(
+    builder: &mut QueryBuilder<'_, Sqlite>,
+    kind: &str,
+    pattern: Option<&str>,
+) {
+    builder
+        .push(" WHERE status = 1 AND kind = ")
+        .push_bind(kind.to_string());
+    if let Some(pattern) = pattern {
+        // SQLite `LIKE` 对 ASCII 已大小写不敏感；pattern 先转小写，保证与
+        // 原先「两边 to_lowercase 再 contains」的匹配口径一致。
+        builder
+            .push(" AND (name LIKE ")
+            .push_bind(format!("%{pattern}%"))
+            .push(" OR description LIKE ")
+            .push_bind(format!("%{pattern}%"))
+            .push(")");
     }
 }

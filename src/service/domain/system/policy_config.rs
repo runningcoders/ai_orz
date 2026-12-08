@@ -15,9 +15,8 @@
 
 use crate::models::policy::{PolicyDefinitionPo, PolicySetPo, RuleFragmentPo};
 use crate::pkg::RequestContext;
-use crate::pkg::reflex::script::ScriptProgram;
 use crate::service::dal::policy::PolicyDal;
-use crate::service::dao::policy::PolicyConfigSnapshot;
+use crate::service::dao::policy::{PolicyConfigSnapshot, PolicyFragmentRow};
 use async_trait::async_trait;
 use common::api::policy::{
     DisablePolicyFragmentResponse, ListPolicyFragmentsRequest, ListPolicyFragmentsResponse,
@@ -202,33 +201,14 @@ impl PolicyConfigManager for PolicyConfigServiceImpl {
         ctx: RequestContext,
         params: ListPolicyFragmentsRequest,
     ) -> Result<ListPolicyFragmentsResponse> {
-        let snapshot = self.dal.list_snapshot(ctx).await?;
-        let keyword = params
-            .keyword
-            .as_deref()
-            .map(str::trim)
-            .filter(|keyword| !keyword.is_empty())
-            .map(str::to_lowercase);
-        let mut items = snapshot
-            .fragments
-            .iter()
-            .filter(|fragment| fragment.kind == "script")
-            .filter(|fragment| match keyword.as_deref() {
-                Some(keyword) => {
-                    fragment.name.to_lowercase().contains(keyword)
-                        || fragment.description.to_lowercase().contains(keyword)
-                }
-                None => true,
-            })
-            .map(fragment_summary)
-            .collect::<Vec<_>>();
-        items.sort_by(|a, b| a.name.cmp(&b.name));
-        let total = items.len();
-        let offset = params.pagination.offset.unwrap_or(0);
-        let limit = params.pagination.limit.unwrap_or(50);
+        // 真分页在 DAO：SQL 里按 kind 过滤 + COUNT + LIMIT/OFFSET，不再全量拉源码。
+        let page = self
+            .dal
+            .query_fragments(ctx, "script", params.keyword.as_deref(), params.pagination)
+            .await?;
         Ok(ListPolicyFragmentsResponse {
-            items: items.into_iter().skip(offset).take(limit).collect(),
-            total,
+            items: page.items.iter().map(fragment_summary).collect(),
+            total: page.total,
         })
     }
 
@@ -262,10 +242,9 @@ impl PolicyConfigManager for PolicyConfigServiceImpl {
         ctx: RequestContext,
         params: SavePolicyFragmentRequest,
     ) -> Result<SavePolicyFragmentResponse> {
+        // 命名空间属于接口契约（工具入参），在门面挡；脚本编译与类型冲突由 DAL 统一校验
+        // （所有写路径同口径、同错误码），这里不再重复编译一遍。
         validate_fragment_namespace(&params.name).map_err(Error::bad_request)?;
-        // 片段自包含：用空共享表编译，禁止片段之间互相引用（避免隐式顺序依赖）。
-        ScriptProgram::compile(&params.body)
-            .map_err(|e| Error::bad_request(format!("脚本片段 {} 编译失败：{e}", params.name)))?;
         let tags = params.domain_tags.unwrap_or_default();
         let po = RuleFragmentPo {
             name: params.name.clone(),
@@ -305,17 +284,17 @@ impl PolicyConfigManager for PolicyConfigServiceImpl {
 }
 
 /// 片段 PO → 列表项（不带正文，避免列表一次拉全量源码）。
-fn fragment_summary(po: &RuleFragmentPo) -> PolicyFragmentSummary {
+fn fragment_summary(row: &PolicyFragmentRow) -> PolicyFragmentSummary {
     PolicyFragmentSummary {
-        builtin: po
+        builtin: row
             .name
             .starts_with(common::api::policy::POLICY_BUILTIN_PREFIX),
-        name: po.name.clone(),
-        description: po.description.clone(),
-        domain_tags: parse_tags(&po.domain_tags),
-        status: po.status,
-        version: po.version,
-        updated_at: po.updated_at,
+        name: row.name.clone(),
+        description: row.description.clone(),
+        domain_tags: parse_tags(&row.domain_tags),
+        status: row.status,
+        version: row.version,
+        updated_at: row.updated_at,
     }
 }
 

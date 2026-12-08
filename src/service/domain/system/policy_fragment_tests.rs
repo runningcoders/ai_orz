@@ -63,6 +63,101 @@ async fn list_and_get_script_fragment(pool: SqlitePool) -> Result<()> {
 }
 
 #[sqlx::test]
+async fn list_paginates_in_sql_and_counts_after_filter(pool: SqlitePool) -> Result<()> {
+    let c = ctx(pool);
+    let dal = PolicyDal::new(crate::service::dao::policy::sqlite::new());
+    for i in 0..5 {
+        let mut item = fragment("fn parse(raw) { raw }");
+        item.name = format!("lib_{i}");
+        dal.save_fragment(c.clone(), &item).await?;
+    }
+    let manager = new(dal);
+    let page = manager
+        .list_script_fragments(
+            c.clone(),
+            ListPolicyFragmentsRequest {
+                keyword: None,
+                pagination: common::api::PaginationParams {
+                    limit: Some(2),
+                    offset: Some(1),
+                },
+            },
+        )
+        .await?;
+    // total = 过滤后总数（与分页无关）；items = 按 name 升序的第 2、3 条
+    assert_eq!(page.total, 5, "total 必须是全量命中数");
+    let names: Vec<&str> = page.items.iter().map(|it| it.name.as_str()).collect();
+    assert_eq!(names, vec!["lib_1", "lib_2"], "LIMIT/OFFSET 应在 SQL 生效");
+
+    let filtered = manager
+        .list_script_fragments(
+            c,
+            ListPolicyFragmentsRequest {
+                keyword: Some("lib_3".into()),
+                pagination: Default::default(),
+            },
+        )
+        .await?;
+    assert_eq!(filtered.total, 1, "COUNT 与 LIST 共用同一 WHERE");
+    assert_eq!(filtered.items[0].name, "lib_3");
+    Ok(())
+}
+
+/// 同名不同类型必须拒绝：`ON CONFLICT(name)` 会把规则树片段静默改写成脚本，
+/// 引用方按旧类型解析会得到完全不同的结果。
+#[sqlx::test]
+async fn kind_conflict_is_rejected_instead_of_silently_rewritten(pool: SqlitePool) -> Result<()> {
+    let c = ctx(pool);
+    let dal = PolicyDal::new(crate::service::dao::policy::sqlite::new());
+    let mut tree = fragment(r#"{"Select":[]}"#);
+    tree.name = "shared_lib".into();
+    tree.kind = String::new(); // 空 kind 归一为 ruleset
+    dal.save_fragment(c.clone(), &tree).await?;
+
+    let manager = new(dal);
+    let err = manager
+        .save_script_fragment(
+            c,
+            SavePolicyFragmentRequest {
+                name: "shared_lib".into(),
+                body: "fn f() { 1 }".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("同名规则树片段不能被改写成脚本");
+    assert!(err.to_string().contains("已存在且类型为"), "{err}");
+    Ok(())
+}
+
+/// 重新保存已停用片段不能重置审计：`get_fragment` 看不到 status=0，
+/// 改用 `find_fragment` 才能保住 `created_at` / `created_by`。
+#[sqlx::test]
+async fn resaving_disabled_fragment_keeps_audit(pool: SqlitePool) -> Result<()> {
+    let c = ctx(pool);
+    let dal = PolicyDal::new(crate::service::dao::policy::sqlite::new());
+    dal.save_fragment(c.clone(), &fragment("fn parse(raw) { raw + 1 }"))
+        .await?;
+    // 人为钉一个可识别的创建时间，避免同毫秒写入导致断言失效
+    sqlx::query("UPDATE rule_fragments SET created_at = 1000, created_by = 'seed' WHERE name = ?")
+        .bind("frame_lib")
+        .execute(c.db_pool())
+        .await?;
+    assert!(dal.disable_fragment(c.clone(), "frame_lib").await?);
+
+    dal.save_fragment(c.clone(), &fragment("fn parse(raw) { raw + 2 }"))
+        .await?;
+    let saved = dal
+        .get_fragment(c, "frame_lib")
+        .await?
+        .expect("重新保存后应恢复为启用");
+    assert_eq!(saved.status, 1, "重存应重新启用");
+    assert_eq!(saved.created_at, 1000, "不能把停用行当新记录");
+    assert_eq!(saved.created_by.as_deref(), Some("seed"));
+    Ok(())
+}
+
+#[sqlx::test]
 async fn save_rejects_before_touching_registry(pool: SqlitePool) -> Result<()> {
     let manager = new(PolicyDal::new(crate::service::dao::policy::sqlite::new()));
     let c = ctx(pool);

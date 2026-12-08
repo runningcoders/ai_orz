@@ -381,6 +381,10 @@ fn reflex_tail_splits_guidance_and_review_scenes() {
     assert!(review.contains("fs_write"), "{review}");
     assert!(review.contains("update_skill_file_content"), "{review}");
     assert!(review.contains("复盘报告"), "{review}");
+    // 公共库：写脚本前查片段、复盘时把通用函数沉淀成片段（两条路径都要有，否则能力只有读过技能才会被想起）
+    assert!(guidance.contains("list_policy_fragments"), "{guidance}");
+    assert!(review.contains("list_policy_fragments"), "{review}");
+    assert!(review.contains("save_policy_fragment"), "{review}");
     assert!(!review.contains("本次任务：判断并即时落地"), "{review}");
     assert!(guidance != review, "两套场景词不应相同");
 }

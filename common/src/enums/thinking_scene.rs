@@ -122,6 +122,8 @@ impl ThinkingScene {
     /// - IntentAnalyze 场景：允许 tags 包含 neural/memory/query/search/analyze（理解类工具）
     /// - Reflex 场景：允许 reflex / fs / artifact / project_management / neural /
     ///   ontology（读图谱 + 读本体提升认知）/ self_evolution（复盘写回技能）/
+    ///   policy（复盘时把通用解析/判定沉淀成可复用脚本片段，供多个脚本
+    ///   `namespace::fn` 调用，而不是每局复制一份）/
     ///   browser + desktop + shell（旁路大脑接管开局/匹配/结算等非游戏内操作时，
     ///   需要看浏览器/桌面画面、跑 CLI 才能理解并执行）；
     ///   不放通整个 skill_management 与 messaging 等破坏性面，也不放通纯
@@ -162,6 +164,10 @@ impl ThinkingScene {
                     || t == "neural"
                     || t == "ontology"
                     || t == "self_evolution"
+                    // 策略脚本片段：复盘期沉淀可复用函数库（save/list/get/disable）。
+                    // 用独立 tag 而不是复用 self_evolution：后者是 Reflex 写回技能的
+                    // 最小集，片段是**跨技能共享的资产**，权限粒度不同，需可分别演进。
+                    || t == "policy"
                     || t == "browser"
                     || t == "desktop"
                     || t == "shell"

@@ -129,3 +129,37 @@ fn unknown_namespace_fails_at_runtime() {
     let err = program.run(json!({}), memory()).unwrap_err();
     assert!(matches!(err, ScriptError::Runtime(_)), "{err}");
 }
+
+/// 片段可以用 `mem_*`：宿主函数在运行期引擎上全局注册，静态模块里的函数调用时
+/// 按全局作用域解析。缓存 / 去重类公共库（`seen_before` 之类）依赖这一点。
+#[test]
+fn shared_module_can_call_host_memory() {
+    let module = super::compile_module(
+        r#"
+        fn seen_before(key) {
+            let hit = mem_exists(key);
+            mem_set(key, 1);
+            hit
+        }
+        "#,
+    )
+    .expect("片段应可编译");
+    let shared = vec![("cache_lib".to_string(), module)];
+    let program = ScriptProgram::compile_with_shared(
+        r#"
+        fn decide(input) {
+            #{ route: "act", actions: ["game_action_wait"], reason: cache_lib::seen_before("k").to_string() }
+        }
+        "#,
+        &shared,
+    )
+    .expect("脚本应可编译");
+
+    let mem = memory();
+    let first = program.run(json!({}), Arc::clone(&mem)).expect("首次执行");
+    assert_eq!(first.reason, "false");
+    let second = program
+        .run(json!({}), Arc::clone(&mem))
+        .expect("第二次执行");
+    assert_eq!(second.reason, "true", "同一会话内应命中片段里的缓存");
+}

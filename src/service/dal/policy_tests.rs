@@ -72,6 +72,26 @@ impl PolicyDefDao for CountingDao {
     ) -> Result<Option<RuleFragmentPo>> {
         self.inner.get_fragment(ctx, name).await
     }
+
+    async fn find_fragment(
+        &self,
+        ctx: RequestContext,
+        name: &str,
+    ) -> Result<Option<RuleFragmentPo>> {
+        self.inner.find_fragment(ctx, name).await
+    }
+
+    async fn query_fragments(
+        &self,
+        ctx: RequestContext,
+        kind: &str,
+        keyword: Option<&str>,
+        pagination: common::api::PaginationParams,
+    ) -> Result<common::api::PagedResult<crate::service::dao::policy::PolicyFragmentRow>> {
+        self.inner
+            .query_fragments(ctx, kind, keyword, pagination)
+            .await
+    }
     async fn disable_fragment(
         &self,
         ctx: RequestContext,

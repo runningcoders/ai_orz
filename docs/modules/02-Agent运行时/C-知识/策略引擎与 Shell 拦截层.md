@@ -61,7 +61,13 @@
 
 内部策略判定已全部脚本化：策略配置中心 `policy_sets`（`kind='script'`，`body` 存源码）是唯一权威，`src/pkg/policy/builtin_scripts.rs` 只是 seed 初始版本的唯一代码副本。启动时 `PolicyDal::seed_builtin` 补缺失、升级未手改的系统脚本，随后 `reload_script_registry` 全量编译进注册表；配置 save / disable 后立即重载。引擎运行期只按脚本名取用，**不存在静态规则表 / 代码常量兜底，也没有旧规则集兼容路径**。
 
-**可复用脚本片段**（`rule_fragments.kind='script'`，2026-12-08）：片段是纯函数库，`pkg/reflex/script::compile_module` 把它编译成 rhai 静态模块，再以 `register_static_module` 挂成命名空间，脚本里写 `命名空间::函数(...)` 调用。编译期与运行期都注册同一批模块（`ScriptProgram` 持有 `shared` 字段），所以片段表与脚本表必须同批装载（`script_registry::replace_from_sources(sets, fragments)`）。写入面是 4 个工具 `save_policy_fragment` / `list_policy_fragments` / `get_policy_fragment` / `disable_policy_fragment`（tags 含 `skill_management`，反射 Agent 可达）；命名空间必须是合法 rhai 标识符，`builtin.` 前缀系统保留、工具侧只读。
+**可复用脚本片段**（`rule_fragments.kind='script'`，2026-12-08）：片段是纯函数库，`pkg/reflex/script::compile_module` 把它编译成 rhai 静态模块，再以 `register_static_module` 挂成命名空间，脚本里写 `命名空间::函数(...)` 调用。编译期与运行期都注册同一批模块（`ScriptProgram` 持有 `shared` 字段），所以片段表与脚本表必须同批装载（`script_registry::replace_from_sources(sets, fragments)`）。写入面是 4 个工具 `save_policy_fragment` / `list_policy_fragments` / `get_policy_fragment` / `disable_policy_fragment`（tags = `skill_management` + `policy`：前者进工具面，后者进 Reflex 场景白名单 ⇒ 复盘期可沉淀片段）；命名空间必须是合法 rhai 标识符，`builtin.` 前缀系统保留、工具侧只读。
+
+两条写侧约定：**列表走真分页**（`PolicyDefDao::query_fragments`，SQL 里按 `kind` + 关键词过滤、`COUNT` 与 `LIST` 共用同一 WHERE，缺省 50 条）；**同名不同类型直接拒**（`Conflict`，DAL 用 `find_fragment` 含停用行比对 `kind`，不再让 `ON CONFLICT(name)` 把规则树片段静默改写成脚本）。`find_fragment` 同时服务审计回填——重新保存已停用片段不会重置 `created_at` / `created_by`。
+
+`description` 是 Agent 唯一的检索面（`keyword` 只匹配 name / description 两列，没有语义检索），因此按「用途一句话 + 导出函数签名 + 中英文关键词」写，等价于可搜索的代码注释；片段约定是**只加函数、不改已签名**（rhai 编译期不解析命名空间，改签名只会在运行期炸），必须改就换新 name 再迁调用方、最后停用旧片段。
+
+片段可调用 `mem_*`（宿主函数在运行期引擎上全局注册，静态模块内按全局作用域解析；`shared_module_can_call_host_memory` 覆盖），所以缓存 / 去重类公共库可行；但**除 `mem_*` 外不依赖宿主状态**，也不得引用其他片段命名空间——否则注册顺序就成了隐式依赖。
 
 > ⚠️ rhai **不在编译期解析命名空间**：引用未注册（或已停用）的片段能编译通过，运行期才报 `Module not found` 并降级。因此「停用片段」与「改引用它的脚本」有顺序要求。
 

@@ -19,6 +19,7 @@
 | 7 | 单局 | 一个 Agent 同时只服务一款游戏 | 后一次产物覆盖前一次；换游戏先退出 Reflex |
 | 8 | 开局能力 | 非对局操作（开局、匹配、结算确认）由脚本 `route: "brain"` 交给大脑调工具完成 | 脚本只会输出协议动作；没人开局就永远空转，别把 `start` 写进 binding |
 | 9 | CLI 取数一致 | 调研期用 `shell_exec` 跑命令会改写 HOME；注册成标准 Shell 工具后不再覆盖，调研必须显式对齐沙箱外父进程的真实 HOME（HTTP 工具无此问题） | 按另一套配置/数据调研，产物基于错误事实生成 |
+| 10 | 共享库先查 | 写脚本前 `list_policy_fragments` 查现成片段；可复用的通用函数**提取成片段**，不要复制进每个脚本（见 §2 末、§3.3） | 每个游戏各自维护同一份解析/缓存，改一处漏一片 |
 
 > `game` tag 只影响检索；加载只看 `category` + 名称 + 可见性。
 
@@ -58,13 +59,16 @@
 - **当前运行态**：`work/reflex/script.rhai`（随任务产物 `reflex-script` 落库，可会话内随时改、立即生效，**调试期不写 DB**）。只有在「退出 Reflex / 用户要求总结」时才把定稿脚本用 `update_skill_file_content` 写回技能长期源。
 - 下一局复用：先读技能 `reflex.script.rhai`，再 `fs_write` 到 `work/reflex/script.rhai`，重新注册索引即可。
 
-⚠️ **跨游戏复用：脚本片段（不是复制粘贴）**：多个游戏的脚本常共用同一段帧解析 / 判定函数，这部分存策略配置中心的可复用片段，不要抄进每个脚本。
+⚠️ **跨游戏复用：脚本片段 = 平台内置的共享基础库**：多个脚本常共用同一段帧解析 / 缓存去重 / 网格判定，这部分存策略配置中心的**可复用片段**，不要抄进每个脚本。片段是长期积累的公共库——每次写新脚本先来这儿找，找不到再把通用函数提出来。
 
-- 存：`save_policy_fragment(name="frame_lib", body=<rhai 纯函数库>, description="<它能干什么>")`，按 name 幂等 upsert。
-- 用：脚本里写 `frame_lib::parse(input.signal.payload)`（`命名空间::函数`），编译期不校验命名空间，写错只会在运行期报错。
-- 先查再写：`list_policy_fragments` 看有没有现成的，`get_policy_fragment` 读函数签名；不要重复造一个功能相同的片段。
-- 命名约束：合法标识符（字母 / 下划线开头，只含字母数字下划线），`builtin.` 是系统保留前缀，工具写不进。
-- 片段是**纯函数库、自包含**：不引用其他片段命名空间，也不依赖 `mem_*` 以外的宿主状态；停用用 `disable_policy_fragment`，停用后引用它的脚本下次运行才会失败，先改脚本再停。
+- **先查**（写新脚本第一步）：`list_policy_fragments(keyword="<你要干的事>")` → 命中就 `get_policy_fragment(name)` 看清函数签名再用。列表的 `keyword` 同时匹配 **name 和 description**，description 写得好不好直接决定它能不能被搜到。
+- **再复用**：脚本里写 `frame_lib::parse(input.signal.payload)`（`命名空间::函数`）。编译期**不校验命名空间**，拼错/片段不存在只会在运行期报 `Module not found` 并降级。
+- **后沉淀**（确实没有现成的才做）：`save_policy_fragment(name="frame_lib", body=<纯函数库>, description=<见下>)`，按 name 幂等 upsert，保存后立即可用。旧游戏脚本里的通用函数也是候选——提取成片段，再让新脚本引用它，而不是跨技能复制。
+- **`description` 当代码注释写**（它是唯一的检索面）：一行用途 + 导出函数签名（含返回）+ 关键假设 + 检索关键词（中英文别名都要有）。例：`"帧信封解析与去重缓存：parse_envelope(payload)->Map 把 <平台信封> 拆成状态；seen_before(key)->bool 基于 mem_* 的 N 帧去重。关键词：frame, envelope, payload, cache, dedupe, 帧解析, 去重"`
+- **只收平台无关的纯函数**：帧解析、缓存/去重、网格与坐标、动作组拼装、振荡检测等；具体玩法规则留在该游戏脚本里。片段自包含——**不引用其他片段命名空间**（注册顺序会变成隐式依赖），除 `mem_*` 外不依赖宿主状态。
+- **演进是共享契约**：优先**只加函数**，不改已有签名（rhai 编译期不查，改签名只有运行期才炸）；确需改就换新 name，改完调用方再 `disable_policy_fragment` 旧片段。停用后引用它的脚本下次运行才失败，顺序不能反。
+- **命名约束**：合法标识符（字母 / 下划线开头，只含字母数字下划线），`builtin.` 是系统保留前缀、工具写不进；列表 / 详情里的 `builtin: true` 表示系统资产，只读可直接用。
+- **Reflex 内即可用**：这 4 个工具带 `policy` tag，反射场景放通；复盘时直接沉淀，不用退出反射去建。
 
 > 路径口径：`fs_write` 用 `reflex/script.rhai` 这类**相对工作目录**（`users/{uid}/agents/{agent_id}/work/`）的路径；`register_artifact_from_path` 的 `source_path` 相对其上一级私有根 `users/{uid}/agents/{agent_id}/`，因此要带 `work/` 前缀：`work/reflex/artifact.json` 正是 `fs_write` 写下的 `reflex/artifact.json`。两者必须同属该 Agent 私有目录，越界会被拒。
 
@@ -267,14 +271,37 @@ return #{ route: "wait", reason: "状态未知" };
 
 ### 3.3 脚本复用（替代旧规则集）
 
-可复用的判断不再写成规则树，统一沉淀为**脚本资产**：
+可复用的判断不再写成规则树，统一沉淀为**脚本资产**（从公共到专有、从长期到临时）：
 
-1. **技能长期源**：`reflex.script.rhai` → 框架编译落库为 `<game_id>.script`（`kind='script'`），技能 `reflex.script` 只记 id。
-2. **当前运行态**：`work/reflex/script.rhai`，随任务产物生效，调试期直接改、不写 DB。
-3. **跨对局复用**：读技能 `reflex.script.rhai` → `fs_write` 到 `work/reflex/script.rhai` → 重新注册索引；按游戏派生新脚本时沿用同一份函数与 `mem_*` 约定。
-4. **脚本内组织**：把可复用的解析 / 判定抽成 Rhai `fn`（如 `parse_state`、`choose_action`），`decide` 只做编排；跨游戏差异用参数或分支隔离，不要把平台细节写死进公共函数。
-5. **状态自持**：历史、重复、振荡一律用 `mem_*` 自己维护；框架不注入 `hist_*`，也不提供任何隐式规则集兜底。
-6. **显式降级**：所有异常分支都要 `return` 明确的 `route`（`cerebellum` / `brain` / `wait`），不要指望框架拿别的策略接盘。
+1. **跨游戏公共库（片段）**：先 `list_policy_fragments(keyword=...)` 找现成的帧解析 / 缓存去重 / 网格判定；命中就 `get_policy_fragment` 看签名后 `ns::fn()` 直接调。没有现成的，才把通用函数提取成片段（§2）——**先查共享库，再写新代码**。
+2. **技能长期源**：`reflex.script.rhai` → 框架编译落库为 `<game_id>.script`（`kind='script'`），技能 `reflex.script` 只记 id。
+3. **当前运行态**：`work/reflex/script.rhai`，随任务产物生效，调试期直接改、不写 DB。
+4. **跨对局复用**：读技能 `reflex.script.rhai` → `fs_write` 到 `work/reflex/script.rhai` → 重新注册索引；按游戏派生新脚本时沿用同一份函数与 `mem_*` 约定。
+5. **脚本内组织**：把可复用的解析 / 判定抽成 Rhai `fn`（如 `parse_state`、`choose_action`），`decide` 只做编排；**平台无关的**顺手沉到片段，脚本里只留本游戏的规则与编排，跨游戏差异用参数或分支隔离，不要把平台细节写死进公共函数。
+6. **状态自持**：历史、重复、振荡一律用 `mem_*` 自己维护；框架不注入 `hist_*`，也不提供任何隐式规则集兜底。
+7. **显式降级**：所有异常分支都要 `return` 明确的 `route`（`cerebellum` / `brain` / `wait`），不要指望框架拿别的策略接盘。
+
+片段形态（注册名 `frame_lib`，脚本侧 `frame_lib::` 调用）：
+
+```rhai
+// 只放平台无关的纯函数：不碰具体玩法规则，不引用其他片段
+fn parse_envelope(payload) {
+    if "result" in payload { payload.result } else { payload }
+}
+fn seen_before(key) {              // 基于 mem_* 的帧去重；mem_* 按会话隔离
+    let hit = mem_exists(key);
+    mem_set(key, 1);
+    hit
+}
+```
+
+```rhai
+// 游戏脚本里：先取信封，再做去重判断
+let s = frame_lib::parse_envelope(input.signal.payload);
+if frame_lib::seen_before("last_frame") {
+    return #{ route: "wait", reason: "重复帧" };
+}
+```
 
 > 规则集已完全移除：存量技能若还带 `reflex.ruleset` / `reflex.ruleset.json`，必须先把逻辑迁移进 `reflex.script.rhai` 并删除旧声明；新建技能只能写脚本。
 
@@ -317,7 +344,7 @@ return #{ route: "wait", reason: "状态未知" };
 2. **抽动作表**：把游戏操作映射到 `GameAction` IR；复杂操作（放炸弹 / 开门 / 对话）收敛到 `Interact`，方向走 `Move`。
 3. **读外部协议，定取数方式**：先读游戏自带 skill / 官方文档，搞清它实际输出什么（裸 JSON / Shell 信封 / 别的格式）、哪些字段是策略重点。这些结构只写进**脚本**，不再强制写进协议 `state`。
 4. **写协议 IDL**：为 6 个 action_key 写工具调用序列（`bindings`），并按需写 `batch`；`game_id` 用技能 name。
-5. **写决策脚本**：在 `work/reflex/script.rhai` 写 `fn decide(input)`；先读 `manual.md` / `game_manual.md`，脚本里的动作只用协议 key。可复用的解析 / 判定抽成脚本内函数，需要跨对局复用时按 §3.3 从技能 `reflex.script.rhai` 取用；所有分支都显式返回 `route`。
+5. **写决策脚本**：先 `list_policy_fragments` 查共享库（帧解析 / 缓存去重 / 网格判定有没有现成的），命中的 `get_policy_fragment` 看签名直接 `ns::fn()` 用；然后在 `work/reflex/script.rhai` 写 `fn decide(input)`，先读 `manual.md` / `game_manual.md`，脚本里的动作只用协议 key。可复用的解析 / 判定抽成脚本内函数，跨游戏通用的提取成片段（§2），跨对局复用的按 §3.3 从技能 `reflex.script.rhai` 取用；所有分支都显式返回 `route`。
 6. **建技能（三步）**：脚本是唯一决策入口；不能一步建完。可复制顺序：
    1. `create_skill(category=manual, name=<game_id>)`。
    2. `update_skill(category=reflex_manual)`（纯类目切换，允许暂不带脚本声明）。
@@ -326,7 +353,10 @@ return #{ route: "wait", reason: "状态未知" };
 7. **写运行态产物**：`manual.md`、`game_manual.md`、`script.rhai`、`artifact.json` 写到 `work/reflex/`；`artifact.skills` 指向具体游戏技能 name。脚本可直接从技能 `reflex.script.rhai` 复制一份改。
 8. **注册发布**：`register_artifact_from_path(source_path="work/reflex/artifact.json", name="reflex-artifact", project_id, task_id)`。这一步才会编译 `protocol.json`、发布其余任务产物并重载快照；脚本编译失败会拒绝替换并返回原因。
 9. **验证闭环**：`protocol_actions` 非空 → poll 有信号 → 脚本 `route=act` 出动作 → 动作执行 → 状态变化；再看 trace 里的 route / reason / memory。需要换策略就改 `script.rhai` 再注册。
-10. **退出 Reflex / 用户要求总结时沉淀**：把验证过的定稿脚本用 `update_skill_file_content("reflex.script.rhai", <源码>)` 写回技能长期源；调试期只改运行态、不写 DB。
+10. **退出 Reflex / 用户要求总结时收口（三件事，一件不能少）**：
+    1. **回写脚本**：把验证过的定稿脚本用 `update_skill_file_content("reflex.script.rhai", <源码>)` 写回技能长期源；调试期只改运行态、不写 DB。
+    2. **更新游戏技能**：把这一局摸出来的打法写进技能 `skill.md`（战术理念），`manual.md` / `game_manual.md` 同步定稿；协议有变就重写 `game.protocol.json` 并重新注册发布。**别只回写脚本、让打法留在对话里。**
+    3. **沉淀公共库**：把这次写出、**其他游戏也会用**的通用函数（帧解析、缓存/去重、网格/坐标、动作组拼装）用 `save_policy_fragment` 注册到策略中心，`description` 按 §2 写成注释式（用途 + 签名 + 关键词）；游戏专有的规则函数留在该游戏脚本里，不要污染共享库。旧脚本里的通用函数一并迁过去、改成 `ns::fn()`，避免两份实现漂移。
 
 > ⚠️ **CLI 类工具调研期必守**：用 `shell_exec` 试探平台命令时，子进程 HOME 默认被改写到用户隔离目录；而把同一命令注册成标准 Shell 工具（`args_template`）后执行时**继承父进程 HOME、没有这层覆盖**。两边看到的配置文件、登录态、数据目录可能完全不同。**调研阶段就把 HOME 显式设为沙箱外原父进程真正的 HOME**，确认读到的是目标平台的真实数据；之后按调研结论直接创建工具即可，不要再在开发/运行期补 HOME。HTTP 工具走同一继承环境，没有这个偏差。
 
@@ -411,6 +441,7 @@ Reflex 场景不暴露 `tool_management`：**工具必须在进入 Reflex 前由
 | 写 `reflex.script.rhai` 被拒 | 脚本能否编译；是否 `fn decide(input)` | Rhai 语法错误；函数名不是 `decide`；内容为空 |
 | 大脑没有介入 | trace 的 `route` / `brain_reason` / 去重键 | 脚本没返回 `route=brain`；同 build 同场景已反馈过；`scene` 写成了常量 |
 | 发布没发生 | `artifact.json` 可读 / JSON 合法 / project+task | 索引缺失或非法；任务查询失败；只注册了正文 |
+| 运行期报 `Module not found` / 片段调用失败 | 片段是否已停用；`ns::fn` 拼写；`get_policy_fragment(name)` 能否读到 | 片段被停用或改名；命名空间拼错（编译期不校验）；片段编译失败未装载（看启动 / 重载日志） |
 
 ## 8. 常见坑
 
@@ -423,6 +454,10 @@ Reflex 场景不暴露 `tool_management`：**工具必须在进入 Reflex 前由
 - ❌ 技能 name 与 game_id 不一致 → 协议被静默跳过。
 - ❌ 改完 `work/reflex/` 不重新注册索引 → 下一帧仍用旧产物。
 - ❌ 依赖 `hist_*` 写脚本 → 脚本主路径不再注入；用 `mem_*` 自己维护。
+- ❌ 把帧解析 / 缓存去重 / 网格判定抄进每个游戏脚本 → 先查共享库，通用函数提取成片段，再 `ns::fn()` 引用。
+- ❌ 片段 `description` 只写「工具函数」这类空话 → 它是唯一的检索面（`keyword` 只匹配 name / description），要写清用途、导出签名与中英文关键词。
+- ❌ 在片段里引用另一个片段的命名空间 → 注册顺序变成隐式依赖；片段必须自包含。
+- ❌ 直接改已有片段的函数签名 → rhai 编译期不查命名空间，改签名只有运行期才炸；换新 name 再迁调用方。
 - ❌ 把大数组 / 全量日志塞进 `hint` → 小脑/大脑上下文会被撑爆；只给决策真正需要的字段。
 - ❌ 工具缺失还继续写产物 / 用 `shell` 绕过 → 应立即停，按第 5 节一次性发清引导。
 - ❌ 把某平台的命令 / 环境变量 / 目录写进本指南或跨游戏产物 → 平台细节只进该平台自己的操作手册。
@@ -435,5 +470,6 @@ Reflex 场景不暴露 `tool_management`：**工具必须在进入 Reflex 前由
 - 编译发布：`src/service/domain/runtime/reflex_publish.rs`
 - 产物结构与字段：`src/models/reflex_artifact.rs`
 - 决策脚本契约 / 沙箱 / 宿主函数：`src/pkg/reflex/script/`
+- 可复用片段（工具 / DTO / 装载）：`src/handlers/system/policy/{save,list,get,disable}_policy_fragment*.rs` · `common/src/api/policy.rs` · `src/pkg/policy/script_registry.rs`
 - 运行时决策 / 执行 / 降级：`src/service/domain/runtime/reflex_decision.rs`
 - 旁路提示词（发布步骤）：`src/service/dal/agent/builder/default.rs`

@@ -1976,8 +1976,12 @@ fn reflex_tail(
             );
             out.push_str("`manual.md` / `game_manual.md`。可复用的判断抽成脚本内函数；需要跨对局复用时从技能 ");
             out.push_str(
-                "`reflex.script.rhai` 复制。写脚本前先 `fs_read` 说明书与本体确认动作合法；\n",
+                "`reflex.script.rhai` 复制；**跨游戏通用**的（帧解析 / 缓存去重 / 网格判定）先用 ",
             );
+            out.push_str(
+                "`list_policy_fragments` 查策略中心的现成片段、以 `ns::fn(...)` 引用，别复制粘贴。",
+            );
+            out.push_str("写脚本前先 `fs_read` 说明书与本体确认动作合法；\n");
             out.push_str(
                 "   需要实时读状态时，把 `poll` 段一并写进产物 JSON（见上方口径）；脚本用 ",
             );
@@ -2012,6 +2016,16 @@ fn reflex_tail(
             out.push_str("filename 用 `skill.md` / `reflex.script.rhai` / `game.protocol.json`；");
             out.push_str("写 `reflex.script.rhai` 会先编译、再落脚本资产并自动回写 `reflex.script` 声明（编译失败会被拒）；");
             out.push_str("拿不到 expected_updated_at 传 null。\n");
+            out.push_str(
+                "   其中**跨游戏通用**的纯函数（帧解析 / 缓存去重 / 网格与坐标 / 动作组拼装）不要只留在游戏脚本里：",
+            );
+            out.push_str(
+                "先 `list_policy_fragments` 查有没有现成的，没有就 `save_policy_fragment(name, body, description)` 注册到策略中心，",
+            );
+            out.push_str(
+                "脚本改用 `ns::fn(...)`；`description` 写「用途 + 导出函数签名 + 中英文关键词」，它同时是 `keyword` 的检索面。",
+            );
+            out.push_str("游戏专有的规则函数留在该游戏脚本，别污染公共库；旧片段只加函数、别改已有签名（改了只有运行期才报错）。\n");
             out.push_str("3. 最终回答给用户一份**复盘报告**：本次改了哪些产物 / 动作 / 战术、");
             out.push_str("总结了哪些规律、沉淀了哪些知识与技能，让用户据此确认；");
             out.push_str("**不要在最终回答里重复输出索引 JSON**——它已由上面的 fs_write 落盘。\n");

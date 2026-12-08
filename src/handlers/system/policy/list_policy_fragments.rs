@@ -15,7 +15,7 @@ use common::error::Result;
 #[register_handler_tool(
     id = "list_policy_fragments",
     name = "List Policy Script Fragments",
-    description = "List enabled reusable Rhai script fragments (name, description, tags, version) without source. Filter by keyword on name/description. Call this before writing a script to see whether a shared helper already exists.",
+    description = "List enabled reusable Rhai script fragments (name, description, tags, version) without source. Filter by keyword on name/description. Paged: `limit` defaults to 50, use `offset` to continue; the response carries `total`. Call this before writing a script to see whether a shared helper already exists.",
     params = "common::api::policy::ListPolicyFragmentsRequest",
     tags = "skill_management,policy"
 )]
