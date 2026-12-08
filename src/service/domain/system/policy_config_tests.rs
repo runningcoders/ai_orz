@@ -84,45 +84,33 @@ async fn save_and_disable_set_roundtrip(pool: SqlitePool) -> Result<()> {
 }
 
 #[sqlx::test]
-async fn seed_builtin_preserves_manual_edit(pool: SqlitePool) -> Result<()> {
-    let manager = new(PolicyDal::new(crate::service::dao::policy::sqlite::new()));
-    let c = ctx(pool);
-    assert_eq!(manager.seed_builtin(c.clone()).await?, 7);
-
-    let mut set = manager.get_set(c.clone(), "think_exit").await?.unwrap();
-    set.tree_json = r#"{"Action":{"Act":"UserCancel"}}"#.into();
-    manager.save_set(c.clone(), &set).await?;
-
-    assert_eq!(
-        manager.seed_builtin(c.clone()).await?,
-        0,
-        "重复 seed 不应插入"
-    );
-    let stored = manager.get_set(c, "think_exit").await?.unwrap();
-    assert_eq!(stored.tree_json, set.tree_json, "用户手改不得被 seed 覆盖");
-    Ok(())
-}
-
-#[sqlx::test]
 async fn saving_set_invalidates_cached_blueprint(pool: SqlitePool) -> Result<()> {
     let dao = crate::service::dao::policy::sqlite::new();
     let manager = new(PolicyDal::new(Arc::clone(&dao)));
     let c = ctx(pool);
-    manager.seed_builtin(c.clone()).await?;
+    let po = PolicySetPo {
+        name: "cache_test".into(),
+        tree_json: r#"{"Select":[{"Act":"UserCancel"}]}"#.into(),
+        output_kind: "ids".into(),
+        version: 1,
+        status: 1,
+        ..Default::default()
+    };
+    manager.save_set(c.clone(), &po).await?;
 
     let dal = RuleSetDal::<TestAction>::new(dao);
     let before = dal
-        .get(c.clone(), "think_exit")
+        .get(c.clone(), "cache_test")
         .await?
-        .expect("seed 应注册 think_exit");
+        .expect("保存后应能装载蓝图");
     assert_eq!(before.version(), 1);
 
     // 同一 DAL 实例内：写入后不失效的话这里会命中旧蓝图
-    let mut po = manager.get_set(c.clone(), "think_exit").await?.unwrap();
+    let mut po = manager.get_set(c.clone(), "cache_test").await?.unwrap();
     po.description = "用户改过".into();
     manager.save_set(c.clone(), &po).await?;
 
-    let after = dal.get(c, "think_exit").await?.unwrap();
+    let after = dal.get(c, "cache_test").await?.unwrap();
     assert_eq!(
         after.version(),
         before.version() + 1,
@@ -132,24 +120,26 @@ async fn saving_set_invalidates_cached_blueprint(pool: SqlitePool) -> Result<()>
 }
 
 #[sqlx::test]
-async fn disabled_set_is_not_revived_by_seed_and_dal_errors(pool: SqlitePool) -> Result<()> {
+async fn disabled_set_is_invisible_and_dal_errors(pool: SqlitePool) -> Result<()> {
     let dao = crate::service::dao::policy::sqlite::new();
     let manager = new(PolicyDal::new(Arc::clone(&dao)));
     let c = ctx(pool);
-    manager.seed_builtin(c.clone()).await?;
-    assert!(manager.disable_set(c.clone(), "think_exit").await?);
-
-    assert_eq!(
-        manager.seed_builtin(c.clone()).await?,
-        0,
-        "seed 不得复活用户停用的记录"
-    );
-    assert!(manager.get_set(c.clone(), "think_exit").await?.is_none());
+    let po = PolicySetPo {
+        name: "disabled_test".into(),
+        tree_json: r#"{"Select":[{"Act":"UserCancel"}]}"#.into(),
+        output_kind: "ids".into(),
+        version: 1,
+        status: 1,
+        ..Default::default()
+    };
+    manager.save_set(c.clone(), &po).await?;
+    assert!(manager.disable_set(c.clone(), "disabled_test").await?);
+    assert!(manager.get_set(c.clone(), "disabled_test").await?.is_none());
 
     let dal = RuleSetDal::<TestAction>::new(dao);
     assert!(
-        dal.get(c, "think_exit").await.is_err(),
-        "DAL 应报错，由 think_loop 回退代码常量"
+        dal.get(c, "disabled_test").await.is_err(),
+        "已停用的策略集不应还能装载"
     );
     Ok(())
 }

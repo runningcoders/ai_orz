@@ -67,6 +67,38 @@ fn push_drain_preserves_fifo_order() {
 }
 
 #[test]
+fn whole_queue_is_drained_at_once() {
+    let stream = GuidanceStream::new();
+    stream.push(GuidanceItem::from_message("m1", "p1", "t1"));
+    stream.push(GuidanceItem::inline("介入一", "p1", "t1"));
+    stream.push(GuidanceItem::inline("介入二", "p1", "t1"));
+    stream.push(GuidanceItem::from_message("m2", "p1", "t1"));
+    stream.push(GuidanceItem::inline("复盘", "p1", "t1"));
+
+    let all = stream.drain_pending();
+    assert_eq!(all.len(), 5, "整队一次取空：内联项 + 落库项都带走");
+    assert_eq!(
+        all.iter()
+            .filter(|item| item.is_internal())
+            .map(|item| item.inline.as_deref().unwrap_or(""))
+            .collect::<Vec<_>>(),
+        vec!["介入一", "介入二", "复盘"]
+    );
+    assert_eq!(
+        all.iter()
+            .filter(|item| !item.is_internal())
+            .map(|item| item.message_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["m1", "m2"]
+    );
+    assert!(!stream.has_pending(), "取空后 worker 不会逐条再起一轮");
+    assert!(
+        stream.drain_pending().is_empty(),
+        "重复 drain 不应取到已消费项"
+    );
+}
+
+#[test]
 fn single_flight_guards_worker_start() {
     let stream = GuidanceStream::new();
     assert!(stream.try_start(), "首个调用者抢到 worker 权");

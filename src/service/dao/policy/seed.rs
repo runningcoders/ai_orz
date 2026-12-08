@@ -1,15 +1,15 @@
-//! 内置策略配置 seed：启动时同步进三张表，**只补缺失、不覆盖**。
+//! 内置策略资产 seed：启动时同步进 `policy_sets`，**只补缺失、不覆盖**。
 //!
-//! ⚠️ 语义与内置工具同步相反（用户 2026-11-30 拍板）：
-//! - 工具：代码定义是源头，每次启动强制刷新代码所有权字段；
-//! - 策略：DB 是源头（改规则即改行为），seed 只在记录缺失时插入，
-//!   已存在的记录（含用户手改过的）一律保留，绝不回写覆盖。
+//! ⚠️ 语义（用户 2026-11-30 拍板，2026-12-08 脚本化后沿用）：
+//! - DB 是策略资产的源头（改脚本即改行为），seed 只在记录缺失时插入；
+//! - 已存在的记录（含用户 / Agent 手改过的）一律保留，绝不回写覆盖。
 //!
 //! 分层：本模块只产出 PO 快照（数据），同步逻辑在 DAO，编排在 domain 的
-//! `init_all_base_data()`。规则树 JSON 里的 `Ref` 只在配置态存在，由 pkg 的
-//! loader 在装载期展开。
+//! `init_base_data()`。脚本资产落在 `policy_sets`（`kind='script'`），
+//! `tree_json` 直接存脚本源码；运行时按名读取，不在代码里保留运行时副本。
 
-use crate::models::policy::{PolicyDefinitionPo, PolicySetPo, RuleFragmentPo};
+use crate::models::policy::PolicySetPo;
+use crate::pkg::policy::builtin_scripts as scripts;
 use crate::service::dao::policy::PolicyConfigSnapshot;
 
 const SEED_OWNER: &str = "system";
@@ -19,12 +19,14 @@ fn seed_ts() -> i64 {
     common::constants::utils::current_timestamp_ms()
 }
 
-fn definition(name: &str, kind: &str, params_json: &str, description: &str) -> PolicyDefinitionPo {
-    PolicyDefinitionPo {
-        id: format!("seed-def-{name}"),
+/// 一条脚本资产的 PO 快照。
+fn script_set(name: &str, source: &str, output_kind: &str, description: &str) -> PolicySetPo {
+    PolicySetPo {
+        id: format!("seed-set-{name}"),
         name: name.to_string(),
-        kind: kind.to_string(),
-        params_json: params_json.to_string(),
+        kind: "script".to_string(),
+        tree_json: source.to_string(),
+        output_kind: output_kind.to_string(),
         required_facts: "[]".to_string(),
         domain_tags: RUNTIME_DOMAIN.to_string(),
         description: description.to_string(),
@@ -37,133 +39,52 @@ fn definition(name: &str, kind: &str, params_json: &str, description: &str) -> P
     }
 }
 
-fn fragment(name: &str, tree_json: &str, description: &str) -> RuleFragmentPo {
-    RuleFragmentPo {
-        id: format!("seed-frag-{name}"),
-        name: name.to_string(),
-        tree_json: tree_json.to_string(),
-        required_facts: "[]".to_string(),
-        domain_tags: RUNTIME_DOMAIN.to_string(),
-        description: description.to_string(),
-        version: 1,
-        status: 1,
-        created_at: seed_ts(),
-        updated_at: seed_ts(),
-        created_by: Some(SEED_OWNER.to_string()),
-        updated_by: None,
-    }
-}
-
-// ⚠️ loader 的配置格式：叶子节点是单键 `{"Check":...}` / `{"Act":...}` / `{"Ref":...}`，
-// **不包 `Action`**。`{"Action":{...}}` 是 `Behavior` 的 serde 格式（供 `RuleSet::from_json`
-// 直接反序列化），只有不走 loader 的旧代码常量 `THINK_EXIT_RULES` 才用那种写法。
-//
-// 阈值守卫子树：`cfg.* Gte 1` 启用守卫 + `GteField` 命中 + Act。
-// 内联完整 CheckSpec（含 GteField），因为 DAL 的算子解释器只覆盖简单比较。
-const GUARD_CONTEXT_OVERFLOW: &str = r#"{"Sequence":[
-    {"Check":{"fact":"cfg.context_overflow","op":{"Gte":1}}},
-    {"Check":{"fact":"context_tokens","op":{"GteField":"cfg.context_overflow"}}},
-    {"Act":"ContextOverflow"}
-]}"#;
-
-const GUARD_TIMEOUT: &str = r#"{"Sequence":[
-    {"Check":{"fact":"cfg.timeout_secs","op":{"Gte":1}}},
-    {"Check":{"fact":"elapsed_secs","op":{"GteField":"cfg.timeout_secs"}}},
-    {"Act":"Timeout"}
-]}"#;
-
-const GUARD_TOKEN_BUDGET: &str = r#"{"Sequence":[
-    {"Check":{"fact":"cfg.token_budget","op":{"Gte":1}}},
-    {"Check":{"fact":"total_tokens","op":{"GteField":"cfg.token_budget"}}},
-    {"Act":"TokenBudget"}
-]}"#;
-
-const GUARD_LLM_ERROR: &str = r#"{"Sequence":[
-    {"Check":{"fact":"cfg.llm_error_budget","op":{"Gte":1}}},
-    {"Check":{"fact":"llm_consecutive_errors","op":{"GteField":"cfg.llm_error_budget"}}},
-    {"Act":"LlmErrorBudget"}
-]}"#;
-
-/// think_loop 退出裁决根树：OR = Select，声明顺序即优先级。
-/// 简单判定用 `Ref` 指向 definitions；阈值守卫用 `Ref` 指向 fragments；
-/// MaxRounds（无 0 禁用）与 NoProgress（动态工具名）内联。
-const THINK_EXIT_SET: &str = r#"{"Select":[
-    {"Sequence":[
-        {"Ref":"builtin.user_cancel"},
-        {"Act":"UserCancel"}
-    ]},
-    {"Sequence":[
-        {"Ref":"builtin.final_answer"},
-        {"Act":"FinalAnswer"}
-    ]},
-    {"Ref":"builtin.guard_context_overflow"},
-    {"Sequence":[
-        {"Check":{"fact":"round_number","op":{"GteField":"max_rounds"}}},
-        {"Act":"MaxRounds"}
-    ]},
-    {"Ref":"builtin.guard_timeout"},
-    {"Sequence":[
-        {"Policy":"no_progress"},
-        {"Act":"NoProgress"}
-    ]},
-    {"Ref":"builtin.guard_token_budget"},
-    {"Ref":"builtin.guard_llm_error"}
-]}"#;
-
-/// 内置策略配置快照：2 个原子算子 + 4 个阈值守卫片段 + 1 个根树。
-/// 展开后与代码常量 `THINK_EXIT_RULES` 等价（由影子测试保证）。
+/// 内置策略资产快照：全部策略引擎的初始脚本。
+///
+/// ⚠️ 名字必须是新 ID：老版本 seed 已用 `think_exit` / 各静态规则集的名字
+/// 写入过行，`seed_if_absent` 按 name 判重，同名会被老行挡住、脚本永远插不进去。
+/// 旧行原样保留，不迁移、不覆盖。
 pub fn builtin_policies() -> PolicyConfigSnapshot {
     PolicyConfigSnapshot {
-        definitions: vec![
-            definition(
-                "builtin.user_cancel",
-                "bool",
-                r#"{"metric":"user_cancel"}"#,
-                "用户取消标志（AtomicBool 经 FactProvider 注入）",
+        definitions: Vec::new(),
+        fragments: Vec::new(),
+        sets: vec![
+            script_set(
+                scripts::THINK_EXIT_SCRIPT_NAME,
+                scripts::THINK_EXIT_SCRIPT,
+                "ids",
+                "think_loop 退出裁决脚本（声明顺序即优先级）",
             ),
-            definition(
-                "builtin.final_answer",
-                "eq",
-                r#"{"metric":"output_kind","value":"final"}"#,
-                "模型输出 Final 即正常完成",
+            script_set(
+                scripts::SHELL_POLICY_SCRIPT_NAME,
+                scripts::SHELL_POLICY_SCRIPT,
+                "verdict",
+                "shell 拦截裁决脚本（Deny/Confirm/Audit 优先级）",
+            ),
+            script_set(
+                scripts::WAKE_GATE_SCRIPT_NAME,
+                scripts::WAKE_GATE_SCRIPT,
+                "verdict",
+                "唤醒前置门闩脚本（跳过唤醒的判据与优先级）",
+            ),
+            script_set(
+                scripts::MESSAGE_ROUTE_SCRIPT_NAME,
+                scripts::MESSAGE_ROUTE_SCRIPT,
+                "verdict",
+                "Final 自动回发路由脚本（哨兵以外的来源/类型规则）",
+            ),
+            script_set(
+                scripts::COMPACTION_SCRIPT_NAME,
+                scripts::COMPACTION_SCRIPT,
+                "ids",
+                "记忆分流脚本（是否走 LLM 压缩）",
+            ),
+            script_set(
+                scripts::COLLABORATION_PRESSURE_SCRIPT_NAME,
+                scripts::COLLABORATION_PRESSURE_SCRIPT,
+                "verdict",
+                "协作压力档位脚本（动作 + 配套提示词）",
             ),
         ],
-        fragments: vec![
-            fragment(
-                "builtin.guard_context_overflow",
-                GUARD_CONTEXT_OVERFLOW,
-                "上下文溢出守卫（0 = 未启用）",
-            ),
-            fragment(
-                "builtin.guard_timeout",
-                GUARD_TIMEOUT,
-                "超时守卫（0 = 不限制）",
-            ),
-            fragment(
-                "builtin.guard_token_budget",
-                GUARD_TOKEN_BUDGET,
-                "token 预算守卫（0 = 不启用）",
-            ),
-            fragment(
-                "builtin.guard_llm_error",
-                GUARD_LLM_ERROR,
-                "LLM 连续错误预算守卫（0 = 不启用）",
-            ),
-        ],
-        sets: vec![PolicySetPo {
-            id: "seed-set-think_exit".to_string(),
-            name: "think_exit".to_string(),
-            tree_json: THINK_EXIT_SET.to_string(),
-            output_kind: "action".to_string(),
-            required_facts: "[]".to_string(),
-            domain_tags: RUNTIME_DOMAIN.to_string(),
-            description: "think_loop 退出裁决（8 个 OR 策略，声明顺序即优先级）".to_string(),
-            version: 1,
-            status: 1,
-            created_at: seed_ts(),
-            updated_at: seed_ts(),
-            created_by: Some(SEED_OWNER.to_string()),
-            updated_by: None,
-        }],
     }
 }

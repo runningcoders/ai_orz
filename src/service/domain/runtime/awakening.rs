@@ -31,7 +31,7 @@ use common::enums::{MemoryStatus, MemoryType};
 use common::error::Result;
 use std::sync::Arc;
 
-use super::think_loop::{build_policy_for_scene, memory_index_budget_for};
+use super::think_loop::{context_overflow_threshold, memory_index_budget_for};
 
 /// 单条多模态用户消息的视觉 part 上限（锚点 + 本批注入消息共用）
 ///
@@ -46,24 +46,24 @@ pub use super::types::{IntentAnalysis, ThinkLoopResult, ThinkingOptions};
 
 // ==================== 场景辅助函数（消除重复逻辑）====================
 
-/// 创建思考运行时并注册到 StateManager，同时构造场景策略组
+/// 创建思考运行时并注册到 StateManager。
 ///
 /// 在 awaken / sleep_and_settle / intent_analyze / summary 中重复出现的初始化逻辑：
 /// 1. 创建 AgentThinkRuntime（绑定 trace_id）
 /// 2. 注册到 AgentRuntimeStateManager（供 cancel-thinking / runtime-status 查询）
-/// 3. 按场景构造策略组（用户取消 + 轮次上限 + 超时）
-pub(super) fn init_think_runtime_and_policy(
-    agent: &Agent,
-    scene: ThinkingScene,
-    trace_id: &str,
-) -> (Arc<AgentThinkRuntime>, Arc<dyn crate::pkg::policy::Policy>) {
+/// 3. 把上下文压缩阈值同步进运行时内存（纯内存不入库），供前端渲染进度
+///
+/// 退出裁决脚本不在这里构造：`run_think_loop` 会按名从策略配置中心装载。
+pub(super) fn init_think_runtime(agent: &Agent, trace_id: &str) -> Arc<AgentThinkRuntime> {
     let think_runtime = Arc::new(AgentThinkRuntime::new(
         agent.po.id.clone(),
         trace_id.to_string(),
     ));
     AgentRuntimeStateManager::global().set_think_runtime(&agent.po.id, think_runtime.clone());
-    let policy = build_policy_for_scene(agent, scene, think_runtime.cancel_flag());
-    (think_runtime, policy)
+    let overflow_threshold = context_overflow_threshold(agent).unwrap_or(0);
+    AgentRuntimeStateManager::global()
+        .record_context_length_threshold(&agent.po.id, overflow_threshold);
+    think_runtime
 }
 
 /// 按场景过滤工具，构建 ToolDescriptor 列表

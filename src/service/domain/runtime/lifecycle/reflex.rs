@@ -6,7 +6,7 @@
 //!
 //! 产物由 Agent 经 FS 工具写在工作区（暂存），注册索引即触发框架编译发布到任务产物；
 //! 运行时加载以任务产物为权威源。真正的能力来自共享思考底座（`fill_prompt_base` /
-//! `build_scene_tool_descriptors` / `init_think_runtime_and_policy` / `run_think_loop`），
+//! `build_scene_tool_descriptors` / `init_think_runtime` / `run_think_loop`），
 //! 一处实现、多处复用。
 
 use async_trait::async_trait;
@@ -21,12 +21,11 @@ use crate::models::reflex_artifact::{
 };
 use crate::models::skill::{Skill, SkillPo};
 use crate::pkg::agent_runtime_state::{AgentRuntimeStateManager, AgentThinkRuntime};
-use crate::pkg::policy::Policy;
 use crate::pkg::reflex::frame_buffer::ReflexKeyFrameBuffer;
 use crate::service::domain::runtime::RuntimeAwakening;
 use crate::service::domain::runtime::RuntimeDomainImpl;
 use crate::service::domain::runtime::awakening::{
-    PromptBaseInput, build_scene_tool_descriptors, fill_prompt_base, init_think_runtime_and_policy,
+    PromptBaseInput, build_scene_tool_descriptors, fill_prompt_base, init_think_runtime,
 };
 use crate::service::domain::runtime::busy_guard::BusyGuard;
 use crate::service::domain::runtime::lifecycle::{AgentLifecycle, LifecycleSpec, LifecycleTurn};
@@ -64,7 +63,6 @@ pub(crate) struct ReflexLifecycle {
     initial_messages: Vec<ChatMessage>,
     tool_descriptors: Vec<ToolDescriptor>,
     think_runtime: Option<Arc<AgentThinkRuntime>>,
-    policy: Option<Arc<dyn Policy>>,
     /// execute 产出的 Final 正文：由调用方取走回写触发者，生命周期不负责投递。
     final_content: Option<String>,
 }
@@ -98,7 +96,6 @@ impl ReflexLifecycle {
             initial_messages: Vec::new(),
             tool_descriptors: Vec::new(),
             think_runtime: None,
-            policy: None,
             final_content: None,
         }
     }
@@ -293,14 +290,12 @@ impl AgentLifecycle for ReflexLifecycle {
         // 6. 场景工具集：FS 写锚点 + 产物注册 + 项目任务上下文 + 神经工具
         let tool_descriptors = build_scene_tool_descriptors(turn.agent()?, ThinkingScene::Reflex);
 
-        // 7. 独立 runtime / policy，不污染主路径
-        let (think_runtime, policy) =
-            init_think_runtime_and_policy(turn.agent()?, ThinkingScene::Reflex, &turn.run_id);
+        // 7. 独立 think_runtime，不污染主路径（退出脚本由 run_think_loop 装载）
+        let think_runtime = init_think_runtime(turn.agent()?, &turn.run_id);
 
         self.initial_messages = initial_messages;
         self.tool_descriptors = tool_descriptors;
         self.think_runtime = Some(think_runtime);
-        self.policy = Some(policy);
         Ok(())
     }
 
@@ -309,10 +304,6 @@ impl AgentLifecycle for ReflexLifecycle {
             .think_runtime
             .as_ref()
             .ok_or_else(|| err!(Internal, "reflex lifecycle: think_runtime 未准备"))?;
-        let policy = self
-            .policy
-            .as_ref()
-            .ok_or_else(|| err!(Internal, "reflex lifecycle: policy 未准备"))?;
         let initial_messages = std::mem::take(&mut self.initial_messages);
 
         // 轮次 / 超时沿用 ThinkLoopParams::new 的 Agent 配置解析
@@ -327,7 +318,7 @@ impl AgentLifecycle for ReflexLifecycle {
             &self.tool_descriptors,
         )
         .with_brain_dal(self.domain.brain_dal_handle())
-        .with_monitoring(think_runtime, policy);
+        .with_monitoring(think_runtime);
         // 增量收件箱：思考期间落库的新指导由 run_think 每轮 LLM 前按游标查库注入，
         // 感知实时消息而不重起一次独立思考（信号只做唤醒，正文在 messages 表）。
         if let Some(inbox) = &self.inbox {
@@ -336,7 +327,7 @@ impl AgentLifecycle for ReflexLifecycle {
         // Final 是给用户看的报告（复盘报告 / 本次改动说明），同时是**给触发者的
         // 答复正文**：由 `publish_think_output` 事件展示，并由调用方 bridge 按来源
         // 回写一条消息（等价于常规 Consumer 的 Final 处理）。产物落地全靠思考循环
-        // 里的工具调用完成：`fs_write` 写三份正文 + 索引、`register_artifact_from_path`
+        // 里的工具调用完成：`fs_write` 写四份正文 + 索引、`register_artifact_from_path`
         // 注册。⚠️ 框架不从 Final 解析 JSON、不做任何兜底写入——避免替 Agent 包揽
         // 输出后的事；回写只发原文，不改写一个字。
         match self.domain.run_think_loop(params).await? {
@@ -352,7 +343,7 @@ impl AgentLifecycle for ReflexLifecycle {
 /// 读取已有 Reflex 产物：任务产物是权威源，新任务尚未发布时回退工作区暂存。
 ///
 /// 让旁路大脑看到当前生效的 game_id / skills / build 号，避免把上一次的结论全忘掉。
-/// build 是 `serde(skip)` 的内存态，由加载器按三份正文现算；正文不进任何 Prompt
+/// build 是 `serde(skip)` 的内存态，由加载器按四份正文现算；正文不进任何 Prompt
 /// 结构（`render_index` 只输出编号 + 路径）。加载失败视为首次配置。
 async fn load_artifact_snapshot(
     ctx: &crate::pkg::RequestContext,

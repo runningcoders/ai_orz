@@ -666,12 +666,11 @@ mod reflex_context_pack;
 // Reflex 增量收件箱：以触发消息为锚点、按游标从 messages 表拉增量指导
 mod reflex_decision;
 mod reflex_inbox;
-mod reflex_ruleset;
 // 反射旁路大脑：Reflex 场景的一次唤醒（与 awakening/legacy_settle 平级的编排），
 // 复用同一套思考底座，只换场景词与产物落盘。
 mod reflex_guidance;
 mod think_loop;
-// think_loop 退出裁决的规则集实现（已切生产；老 policy_set! 实现保留为回滚点）
+// think_loop 退出裁决的动态脚本实现（已切生产；旧 policy_set! 仅测试影子对照）
 mod think_loop_policy_rules;
 // 轮级环图：think → dispatch → evaluate，由 think_loop 驱动（单向依赖）
 mod think_round;

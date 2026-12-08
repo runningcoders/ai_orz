@@ -50,3 +50,52 @@ async fn protocol_attachment_missing_is_reported() {
         "错误应指出缺失的附件名: {err}"
     );
 }
+
+#[test]
+fn final_recipient_prefers_source_then_owner() {
+    use super::FinalRecipient;
+    use crate::service::domain::runtime::reflex_guidance::ReflexReplyTarget;
+    use common::enums::{MessageRole, MessageType};
+
+    let user = ReflexReplyTarget {
+        from_id: "user-1".to_string(),
+        from_role: MessageRole::User,
+        message_type: MessageType::Text,
+        reply_to_id: "msg-1".to_string(),
+    };
+    assert_eq!(
+        FinalRecipient::from_target(&user),
+        FinalRecipient::User {
+            id: "user-1".to_string(),
+            reply_to_id: Some("msg-1".to_string()),
+        },
+        "有来源且是用户 → 只发给 from"
+    );
+
+    let agent = ReflexReplyTarget {
+        from_id: "agent-2".to_string(),
+        from_role: MessageRole::Agent,
+        message_type: MessageType::Text,
+        reply_to_id: "msg-2".to_string(),
+    };
+    assert_eq!(
+        FinalRecipient::from_target(&agent),
+        FinalRecipient::Agent {
+            id: "agent-2".to_string(),
+            reply_to_id: "msg-2".to_string(),
+        },
+        "有来源且是 Agent → 回给该 Agent"
+    );
+
+    let system = ReflexReplyTarget {
+        from_id: "system".to_string(),
+        from_role: MessageRole::System,
+        message_type: MessageType::Text,
+        reply_to_id: String::new(),
+    };
+    assert_eq!(
+        FinalRecipient::from_target(&system),
+        FinalRecipient::None,
+        "系统来源不回发"
+    );
+}

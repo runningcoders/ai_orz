@@ -58,20 +58,25 @@ pub async fn create_request_authorization(
     let verdict = shell_policy::evaluate(policy_input);
     // 授权建单同样走拦截策略，留痕口径与执行侧一致。
     crate::pkg::aop::publish(&ctx, shell_policy::exec_event(policy_input)).await;
+    // 阻断必须可指认：脚本漏写 rule 时统一回退固定 id，避免授权单拿到空字符串。
+    let blocking_rule = verdict
+        .blocking_rule
+        .as_deref()
+        .filter(|rule| !rule.is_empty())
+        .unwrap_or("unknown");
     // 裁决分支：Confirm=受限操作放行建单；Deny=结构性不可授权；Audit=无需授权；
     // 未命中=非受限操作（注意：Audit-only 命中时 blocking=None、audits 非空）
     let (rule_id, rule_idempotent) = match &verdict.blocking {
         Some(PolicyAction::Confirm(_)) => {
-            let rule_id = verdict.blocking_rule.unwrap_or_default();
-            let idempotent = shell_policy::rule_def(rule_id)
+            let idempotent = shell_policy::rule_def(blocking_rule)
                 .map(|d| d.idempotent)
                 .unwrap_or(false);
-            (rule_id.to_string(), idempotent)
+            (blocking_rule.to_string(), idempotent)
         }
         Some(PolicyAction::Deny(_)) => bail_err!(
             InvalidRequest,
             "申请命令命中 Deny 级规则（{}），结构性不可授权放行",
-            verdict.blocking_rule.unwrap_or_default()
+            blocking_rule
         ),
         _ if !verdict.audits.is_empty() => bail_err!(
             InvalidRequest,

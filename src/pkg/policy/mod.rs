@@ -21,10 +21,13 @@
 //! 包内依赖——合并成子模块后对外路径仍是 `pkg::policy::{DecisionRequest, Metrics}`。
 
 pub mod builtin;
+pub mod builtin_scripts;
 pub mod config_validate;
 pub mod decision;
 pub mod forms;
 pub mod rule_set;
+pub mod script;
+pub mod script_registry;
 
 pub use decision::{
     DecisionAnswers, DecisionRequest, DecisionValue, Grade, Metrics, PickOne, QuestionSpec,
@@ -38,6 +41,7 @@ pub use rule_set::{
     RuleExecution, RuleNode, RuleOutput, RuleSet, RuleSetPolicy,
     game::{Direction, GameAction},
 };
+pub use script::ScriptPolicy;
 
 /// 引擎级通用处置动作（命中后可选携带）
 ///
@@ -556,6 +560,7 @@ impl Default for PolicyBuilder {
 ///     }
 /// };
 /// ```
+#[allow(unused_macros)]
 macro_rules! policy_set {
     // 纯 OR {} 模式
     (OR { $($policy:ident ( $($arg:expr),* $(,)? ) ),* $(,)? }) => {{
@@ -614,6 +619,7 @@ macro_rules! policy_set_mixed {
     }};
 }
 
+#[allow(unused_imports)]
 pub(crate) use policy_set;
 #[allow(unused_imports)]
 pub(crate) use policy_set_mixed;

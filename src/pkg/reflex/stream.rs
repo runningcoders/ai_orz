@@ -51,6 +51,9 @@ pub struct GuidanceItem {
     pub change_reason: Option<String>,
     /// 触发本轮的视觉输入（游戏画面等）：随内部消息一起给大脑/小脑。
     pub images: Vec<crate::models::cortex_types::ImagePart>,
+    /// 大脑自动介入的判重键：思考失败时按它精确清掉“已反馈”记录。
+    /// 普通消息 / 退出复盘为空。
+    pub report_key: Option<String>,
 }
 
 impl GuidanceItem {
@@ -70,6 +73,7 @@ impl GuidanceItem {
             signal: None,
             change_reason: None,
             images: Vec::new(),
+            report_key: None,
         }
     }
 
@@ -89,6 +93,7 @@ impl GuidanceItem {
             signal: None,
             change_reason: None,
             images: Vec::new(),
+            report_key: None,
         }
     }
 
@@ -111,6 +116,7 @@ impl GuidanceItem {
             signal: Some(signal),
             change_reason: Some(change_reason.into()),
             images: Vec::new(),
+            report_key: None,
         }
     }
 
@@ -123,6 +129,12 @@ impl GuidanceItem {
     /// 携带视觉输入（小脑介入 / 调参带当帧画面；退出复盘无图）。
     pub fn with_images(mut self, images: Vec<crate::models::cortex_types::ImagePart>) -> Self {
         self.images = images;
+        self
+    }
+
+    /// 标记大脑自动介入的判重键（失败时用于精确回滚“已反馈”记录）。
+    pub fn with_report_key(mut self, key: impl Into<String>) -> Self {
+        self.report_key = Some(key.into());
         self
     }
 
@@ -167,6 +179,16 @@ impl GuidanceStream {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .pop_front()
+    }
+
+    /// 取走当前所有待消费的触发信号（内联内部消息 + 落库消息项）。
+    ///
+    /// 正文不在队列里：内联项自带 `inline`，落库项只有 `message_id`，由
+    /// `ReflexInbox` 按 id 查 messages 表补正文。一次取走整个队列，worker 跑完
+    /// 一轮后不会再为队列残留项各起一次完整思考（对局停后仍在连响的根因）。
+    pub fn drain_pending(&self) -> Vec<GuidanceItem> {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *pending).into()
     }
 
     /// 取走最新一条小脑调参消息。

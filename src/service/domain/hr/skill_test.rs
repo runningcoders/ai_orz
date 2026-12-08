@@ -9,6 +9,16 @@ use common::enums::skill::SkillAuthorType;
 use sqlx::SqlitePool;
 use tempfile::TempDir;
 
+#[test]
+fn reflex_script_id_rejects_system_assets() {
+    use super::HrDomainImpl;
+    assert!(
+        HrDomainImpl::validate_reflex_script_id("builtin.shell_policy.script").is_err(),
+        "builtin.* 是全局系统资产"
+    );
+    assert!(HrDomainImpl::validate_reflex_script_id("my_game.script").is_ok());
+}
+
 fn new_ctx(user_id: &str, pool: sqlx::SqlitePool) -> RequestContext {
     crate::pkg::request_context_test_support::new_test_ctx(user_id, pool)
 }
@@ -1151,12 +1161,13 @@ async fn test_publish_no_writeback_for_user_skill_and_installed_copy(pool: Sqlit
 
 // ==================== 反射技能 domain 调度 ====================
 
-/// 造一条策略集种子（规则树本体在策略配置中心，技能侧只记 name 引用）。
-async fn seed_rule_set(ctx: &RequestContext, name: &str) {
+/// 造一条脚本资产种子（策略三表里 `kind='script'`，tree_json 是脚本源码）。
+async fn seed_script(ctx: &RequestContext, name: &str) {
     let set = crate::models::policy::PolicySetPo {
         name: name.to_string(),
-        tree_json: r#"{"Action":{"Act":"noop"}}"#.to_string(),
-        output_kind: "ids".to_string(),
+        kind: "script".to_string(),
+        tree_json: r#"fn decide(input) { #{ route: "wait" } }"#.to_string(),
+        output_kind: "actions".to_string(),
         status: 1,
         ..Default::default()
     };
@@ -1172,20 +1183,20 @@ fn reflex_skill(name: &str) -> Skill {
     skill
 }
 
-fn ruleset_import(name: &str) -> SkillFileImport {
+fn script_import(id: &str) -> SkillFileImport {
     SkillFileImport {
-        target_path: Some(crate::models::skill::REFLEX_RULESET_FILE.to_string()),
+        target_path: Some(crate::models::skill::REFLEX_SCRIPT_DECL_FILE.to_string()),
         source_abs_path: None,
-        content_bytes: Some(name.as_bytes().to_vec()),
+        content_bytes: Some(id.as_bytes().to_vec()),
         suggested_name: None,
         executable: None,
     }
 }
 
 #[sqlx::test]
-async fn reflex_skill_with_existing_rule_set_succeeds(pool: SqlitePool) {
+async fn reflex_skill_with_existing_script_succeeds(pool: SqlitePool) {
     let (domain, ctx, _tmp) = init_test_env(pool);
-    seed_rule_set(&ctx, "bomberman_reflex").await;
+    seed_script(&ctx, "bomberman.script").await;
 
     let skill = reflex_skill("Bomberman");
     domain
@@ -1194,12 +1205,12 @@ async fn reflex_skill_with_existing_rule_set_succeeds(pool: SqlitePool) {
             ctx.clone(),
             CreateSkillParams {
                 skill: &skill,
-                imports: vec![ruleset_import("bomberman_reflex")],
+                imports: vec![script_import("bomberman.script")],
                 remote_source: None,
             },
         )
         .await
-        .expect("引用的规则集存在时反射技能应创建成功");
+        .expect("引用的脚本资产存在时反射技能应创建成功");
 
     let stored = domain
         .skill_manage()
@@ -1214,9 +1225,9 @@ async fn reflex_skill_with_existing_rule_set_succeeds(pool: SqlitePool) {
 }
 
 #[sqlx::test]
-async fn reflex_skill_with_missing_rule_set_is_rejected(pool: SqlitePool) {
+async fn reflex_skill_with_missing_script_is_rejected(pool: SqlitePool) {
     let (domain, ctx, _tmp) = init_test_env(pool);
-    // 不 seed 规则集：引用应被拒
+    // 不 seed 脚本资产：引用应被拒
 
     let skill = reflex_skill("BrokenReflex");
     let err = domain
@@ -1225,40 +1236,90 @@ async fn reflex_skill_with_missing_rule_set_is_rejected(pool: SqlitePool) {
             ctx.clone(),
             CreateSkillParams {
                 skill: &skill,
-                imports: vec![ruleset_import("does_not_exist")],
+                imports: vec![script_import("does_not_exist.script")],
                 remote_source: None,
             },
         )
         .await
-        .expect_err("引用不存在的规则集应被拒绝");
+        .expect_err("引用不存在的脚本资产应被拒绝");
     assert!(
-        err.to_string().contains("规则集"),
-        "报错应指出规则集问题: {err}"
+        err.to_string().contains("脚本"),
+        "报错应指出脚本问题: {err}"
     );
 }
 
 #[sqlx::test]
 async fn reflex_skill_without_declaration_is_rejected(pool: SqlitePool) {
     let (domain, ctx, _tmp) = init_test_env(pool);
-    seed_rule_set(&ctx, "bomberman_reflex").await;
+    seed_script(&ctx, "bomberman.script").await;
 
     let skill = reflex_skill("NoDeclaration");
     let err = domain
         .skill_manage()
         .create_skill(ctx.clone(), CreateSkillParams::from_skill(&skill))
         .await
-        .expect_err("反射技能缺规则集声明应被拒绝");
+        .expect_err("反射技能缺脚本声明应被拒绝");
     assert!(
         err.to_string()
-            .contains(crate::models::skill::REFLEX_RULESET_FILE),
+            .contains(crate::models::skill::REFLEX_SCRIPT_DECL_FILE),
         "报错应指出缺少声明文件: {err}"
+    );
+}
+
+#[sqlx::test]
+async fn reflex_skill_create_with_script_source_persists_asset(pool: SqlitePool) {
+    let (domain, ctx, _tmp) = init_test_env(pool);
+
+    let skill = reflex_skill("SourceOnly");
+    let source = r#"fn decide(input) { #{ route: "wait" } }"#;
+    domain
+        .skill_manage()
+        .create_skill(
+            ctx.clone(),
+            CreateSkillParams {
+                skill: &skill,
+                imports: vec![SkillFileImport {
+                    target_path: Some(crate::models::skill::REFLEX_SCRIPT_SOURCE_FILE.to_string()),
+                    source_abs_path: None,
+                    content_bytes: Some(source.as_bytes().to_vec()),
+                    suggested_name: None,
+                    executable: None,
+                }],
+                remote_source: None,
+            },
+        )
+        .await
+        .expect("带脚本源的反射技能应创建成功");
+
+    // 约定 id 由技能 name 派生，并自动回写声明文件。
+    let asset =
+        crate::service::dal::policy::PolicyDal::new(crate::service::dao::policy::sqlite::new())
+            .get_set(ctx.clone(), "SourceOnly.script")
+            .await
+            .unwrap()
+            .expect("脚本资产应已落库");
+    assert_eq!(asset.kind, "script");
+    assert_eq!(asset.tree_json, source);
+    let decl = domain
+        .skill_manage()
+        .get_skill(ctx.clone(), skill.id())
+        .await
+        .unwrap()
+        .unwrap()
+        .files
+        .into_iter()
+        .find(|file| file.filename == crate::models::skill::REFLEX_SCRIPT_DECL_FILE)
+        .expect("声明文件应已回写");
+    assert_eq!(
+        std::fs::read_to_string(decl.abs_path).unwrap().trim(),
+        "SourceOnly.script"
     );
 }
 
 #[sqlx::test]
 async fn normal_skill_ignores_reflex_policy_path(pool: SqlitePool) {
     let (domain, ctx, _tmp) = init_test_env(pool);
-    // 普通技能即使带了 reflex.ruleset 声明，也不触发 policy 校验
+    // 普通技能即使带了 reflex.script 声明，也不触发 policy 校验
     let skill = create_test_skill("NormalSkill"); // category=coding
     domain
         .skill_manage()
@@ -1266,7 +1327,7 @@ async fn normal_skill_ignores_reflex_policy_path(pool: SqlitePool) {
             ctx.clone(),
             CreateSkillParams {
                 skill: &skill,
-                imports: vec![ruleset_import("does_not_exist")],
+                imports: vec![script_import("does_not_exist")],
                 remote_source: None,
             },
         )
@@ -1276,7 +1337,7 @@ async fn normal_skill_ignores_reflex_policy_path(pool: SqlitePool) {
 
 // ==================== 反射技能旁路更新：声明文件走 domain 专用调度 ====================
 
-/// 建一个已落库的反射技能（规则集已 seed），返回 (domain, ctx, skill_id)。
+/// 建一个已落库的反射技能（脚本资产已 seed），返回 (domain, ctx, skill_id)。
 async fn create_reflex_skill(
     pool: SqlitePool,
     name: &str,
@@ -1286,7 +1347,8 @@ async fn create_reflex_skill(
     String,
 ) {
     let (domain, ctx, _tmp) = init_test_env(pool);
-    seed_rule_set(&ctx, "bomberman_reflex").await;
+    let script_id = format!("{name}.script");
+    seed_script(&ctx, &script_id).await;
     let skill = reflex_skill(name);
     let id = skill.id().to_string();
     domain
@@ -1295,7 +1357,7 @@ async fn create_reflex_skill(
             ctx.clone(),
             CreateSkillParams {
                 skill: &skill,
-                imports: vec![ruleset_import("bomberman_reflex")],
+                imports: vec![script_import(&script_id)],
                 remote_source: None,
             },
         )
@@ -1341,23 +1403,50 @@ async fn bypass_protocol_update_accepts_new_cognition_term_without_registering(p
 }
 
 #[sqlx::test]
-async fn bypass_ruleset_update_checks_existence(pool: SqlitePool) {
-    let (domain, ctx, skill_id) = create_reflex_skill(pool, "BypassRules").await;
+async fn bypass_script_source_update_persists_asset(pool: SqlitePool) {
+    let (domain, ctx, skill_id) = create_reflex_skill(pool, "BypassScript").await;
+
+    let source = r#"fn decide(input) { #{ route: "act", actions: ["game_action_wait"] } }"#;
+    domain
+        .skill_manage()
+        .update_skill_file_content(
+            ctx.clone(),
+            &skill_id,
+            crate::models::skill::REFLEX_SCRIPT_SOURCE_FILE,
+            source,
+            None,
+        )
+        .await
+        .expect("脚本源应可写入并联动落库");
+
+    let asset =
+        crate::service::dal::policy::PolicyDal::new(crate::service::dao::policy::sqlite::new())
+            .get_set(ctx.clone(), "BypassScript.script")
+            .await
+            .unwrap()
+            .expect("脚本资产应已更新");
+    assert_eq!(asset.kind, "script");
+    assert_eq!(asset.tree_json, source);
+}
+
+#[sqlx::test]
+async fn bypass_script_source_rejects_uncompilable(pool: SqlitePool) {
+    let (domain, ctx, skill_id) = create_reflex_skill(pool, "BrokenScript").await;
 
     let err = domain
         .skill_manage()
         .update_skill_file_content(
             ctx.clone(),
             &skill_id,
-            crate::models::skill::REFLEX_RULESET_FILE,
-            "does_not_exist",
+            crate::models::skill::REFLEX_SCRIPT_SOURCE_FILE,
+            "fn decide(input) { this is not rhai",
             None,
         )
         .await
-        .expect_err("旁路声明不存在的规则集应被拒");
+        .expect_err("编译不过的脚本应被拒绝落盘");
     assert!(
-        err.to_string().contains("规则集"),
-        "报错应指出规则集问题: {err}"
+        err.to_string().contains("编译"),
+        "报错应指出脚本编译失败: {err}"
     );
 }
 

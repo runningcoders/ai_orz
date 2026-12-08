@@ -24,9 +24,7 @@ use crate::pkg::think_path::{
     ContextKey, LoadDepth, NodeContract, NodeId, NodeOutcome, NodeSignal, PhaseId, ThinkBus,
     ThinkNode,
 };
-use crate::service::domain::runtime::awakening::{
-    init_think_runtime_and_policy, mount_ontology_lexicon,
-};
+use crate::service::domain::runtime::awakening::{init_think_runtime, mount_ontology_lexicon};
 use crate::service::domain::runtime::legacy_awaken::context::{NodeBase, read_bus};
 use crate::service::domain::runtime::legacy_awaken::nodes::{
     EXIT_CANCELLED, EXIT_OVERFLOW, PromptPack, WorkspacePaths,
@@ -34,7 +32,7 @@ use crate::service::domain::runtime::legacy_awaken::nodes::{
 use crate::service::domain::runtime::lifecycle::LifecycleRuntime;
 use crate::service::domain::runtime::types::ThinkLoopResult;
 use async_trait::async_trait;
-use common::enums::{MemoryRole, ThinkingScene};
+use common::enums::MemoryRole;
 use common::error::Result;
 use std::sync::Arc;
 use std::time::Instant;
@@ -307,8 +305,7 @@ impl ThinkNode for PrepareNode {
             ctx.task_id().cloned(),
         );
         let trace_id = trace.id.clone();
-        let (think_runtime, policy) =
-            init_think_runtime_and_policy(input.agent(), ThinkingScene::Settle, &trace_id);
+        let think_runtime = init_think_runtime(input.agent(), &trace_id);
 
         // 首个批次成为本次 run 的锚点：AOP started 只发一次
         let is_first = input.register_run_anchor(&trace_id);
@@ -356,7 +353,6 @@ impl ThinkNode for PrepareNode {
             trace,
             ids: ids.clone(),
             think_runtime,
-            policy,
         });
 
         crate::log_info!(

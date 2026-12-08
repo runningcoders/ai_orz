@@ -14,9 +14,9 @@ use common::api::PaginationParams;
 use common::enums::{ArtifactSourceType, FileType};
 
 use crate::models::reflex_artifact::{
-    COMPILED_FILES, REFLEX_COMPILED_RULESET_FILE, REFLEX_GAME_MANUAL_FILE, REFLEX_GAME_MANUAL_NAME,
-    REFLEX_MANUAL_FILE, REFLEX_MANUAL_NAME, REFLEX_PROTOCOL_FILE, REFLEX_PROTOCOL_NAME,
-    REFLEX_RULESET_NAME, ReflexArtifact, artifact_path, compiled_path,
+    COMPILED_FILES, REFLEX_GAME_MANUAL_FILE, REFLEX_GAME_MANUAL_NAME, REFLEX_MANUAL_FILE,
+    REFLEX_MANUAL_NAME, REFLEX_PROTOCOL_FILE, REFLEX_PROTOCOL_NAME, REFLEX_SCRIPT_FILE,
+    REFLEX_SCRIPT_NAME, ReflexArtifact, artifact_path, compiled_path,
 };
 use crate::pkg::RequestContext;
 use crate::pkg::adapter::game::GameProtocol;
@@ -96,6 +96,17 @@ pub(crate) async fn publish_workspace(
         }
     }
 
+    // 脚本是唯一决策入口：缺文件或空内容都不能发布，否则会产出无法运行的空壳产物。
+    if bodies[2].trim().is_empty() {
+        crate::sys_warn!(
+            ctx,
+            "reflex_publish_script_empty",
+            agent_id = %agent_id,
+            "决策脚本 script.rhai 缺失或为空，跳过编译发布"
+        );
+        return PublishOutcome::Skipped;
+    }
+
     // 协议快照：从技能 IDL 的 bindings 编译，是「平台侧基础操作集合」的权威清单。
     let protocols = crate::service::domain::runtime::reflex_brain::load_game_protocols(
         ctx, agent_id, &artifact,
@@ -167,10 +178,10 @@ pub(crate) async fn publish_workspace(
             "text/markdown",
         ),
         (
-            REFLEX_RULESET_NAME,
-            REFLEX_COMPILED_RULESET_FILE,
+            REFLEX_SCRIPT_NAME,
+            REFLEX_SCRIPT_FILE,
             bodies[2].as_str(),
-            "application/json",
+            "text/plain",
         ),
         (
             REFLEX_PROTOCOL_NAME,
@@ -345,6 +356,7 @@ mod tests {
             version: 1,
             bindings: HashMap::new(),
             batch: None,
+            state: None,
         }
     }
 

@@ -273,3 +273,25 @@ async fn poll_failure_produces_no_signal() {
     assert_eq!(executor.signals(), 0, "拉取无载荷时不得产出信号");
     session.stop().await;
 }
+
+#[test]
+fn trace_run_id_advances_with_strategy_round() {
+    let session = ReflexSession::new("agent-1");
+    let base = session.session_id().to_string();
+    assert_eq!(
+        session.trace_run_id(),
+        format!("{}_1", base),
+        "首个策略周期为 1"
+    );
+
+    let handle = session.strategy_round();
+    handle.fetch_add(1, Ordering::Relaxed);
+    assert_eq!(
+        session.trace_run_id(),
+        format!("{}_2", base),
+        "大脑改完策略后换 run_id"
+    );
+
+    // 两个句柄指向同一计数：executor 与 session 观察到一致轮次
+    assert_eq!(handle.load(Ordering::Relaxed), 2);
+}

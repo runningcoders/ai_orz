@@ -50,17 +50,18 @@ pub fn init() {
 /// - 基础数据失败不影响模块本身已注册可用，记录 warn 即可。
 pub async fn init_base_data() {
     let ctx = RequestContext::new_system();
+    match domain().policy_config().seed_builtin(ctx.clone()).await {
+        Ok(0) => {}
+        Ok(inserted) => {
+            sys_info!("system domain 基础数据初始化完成（策略 seed/升级: {inserted} 条）")
+        }
+        Err(e) => sys_warn!("system domain 基础数据初始化失败（策略 seed）: {}", e),
+    }
+    // seed 之后把 DB 里的脚本资产编译进进程注册表（引擎运行期只按名取用）。
+    policy_config::reload_script_registry(&ctx).await;
     match ensure_system_cron_triggers(&ctx).await {
         Ok(()) => sys_info!("system domain 基础数据初始化完成（cron triggers）"),
         Err(e) => sys_warn!("system domain 基础数据初始化失败（cron triggers）: {}", e),
-    }
-    // 策略配置 seed：只补缺失、不覆盖（DB 是源头，用户手改重启保留）
-    match domain().policy_config().seed_builtin(ctx).await {
-        Ok(inserted) => sys_info!(
-            "system domain 基础数据初始化完成（策略配置新增 {} 条，已有保留）",
-            inserted
-        ),
-        Err(e) => sys_warn!("system domain 策略配置初始化失败: {}", e),
     }
 }
 

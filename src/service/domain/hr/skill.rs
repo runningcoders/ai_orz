@@ -2,13 +2,13 @@
 
 use crate::models::events::{SkillChange, SkillEvent};
 use crate::models::policy::PolicySetPo;
-use crate::models::reflex_ruleset_source::{ReflexRulesetSource, validate_reflex_ruleset_name};
 use crate::models::skill::{
-    GAME_PROTOCOL_FILE, REFLEX_RULESET_FILE, REFLEX_RULESET_SOURCE_FILE, REFLEX_SKILL_CATEGORY,
+    GAME_PROTOCOL_FILE, REFLEX_SCRIPT_DECL_FILE, REFLEX_SCRIPT_SOURCE_FILE, REFLEX_SKILL_CATEGORY,
     SKILL_MAIN_FILE, Skill, SkillPo, is_main_skill_file, validate_skill_file_target,
 };
 use crate::pkg::RequestContext;
 use crate::pkg::adapter::game::{CompiledGameProtocol, GameProtocol, check_ontology_coverage};
+use crate::pkg::reflex::script::ScriptProgram;
 use crate::service::dao::skill::{SkillQuery, SkillSearch};
 use crate::service::domain::hr::{CreateSkillParams, HrDomainImpl, SkillManage, UpdateSkillParams};
 use common::constants::utils::current_timestamp_ms;
@@ -98,11 +98,37 @@ impl HrDomainImpl {
         Ok(None)
     }
 
-    /// 从导入文件里读出 `reflex.ruleset` 子文件的规则集 name。
-    fn reflex_rule_set_name(
+    /// 从导入文件里读出 `reflex.script` 声明的脚本资产 id。
+    fn reflex_script_id(
         imports: &[crate::models::skill::SkillFileImport],
     ) -> Result<Option<String>> {
-        Self::reflex_decl_text(imports, REFLEX_RULESET_FILE)
+        Self::reflex_decl_text(imports, REFLEX_SCRIPT_DECL_FILE)
+    }
+
+    /// 脚本资产名缺省值：由技能 name 派生（约定技能 name == game_id）。
+    fn default_script_id(skill_name: &str) -> String {
+        format!("{}.script", skill_name.trim())
+    }
+
+    /// 脚本资产名校验：非空、不得占用 `builtin.*` 全局前缀。
+    ///
+    /// 系统脚本一律 `builtin.*`，反射技能只要不撞前缀就不可能覆盖框架脚本；
+    /// 其余名字（含历史遗留的非前缀名）属于用户自有命名空间，撞了也只是自己的行。
+    pub(super) fn validate_reflex_script_id(id: &str) -> Result<()> {
+        const BUILTIN_PREFIX: &str = "builtin.";
+        let id = id.trim();
+        if id.is_empty() {
+            bail_err!(InvalidRequest, "反射脚本 id 不能为空");
+        }
+        if id.starts_with(BUILTIN_PREFIX) {
+            bail_err!(
+                InvalidRequest,
+                "反射技能不能改写系统脚本资产（{}*）: {}",
+                BUILTIN_PREFIX,
+                id
+            );
+        }
+        Ok(())
     }
 
     /// 校验反射技能的输入协议（`game.protocol.json`）。
@@ -146,16 +172,21 @@ impl HrDomainImpl {
         Ok(())
     }
 
-    /// 写前的联动校验：反射技能引用的规则集必须在策略配置中心已存在。
+    /// 写前的联动校验：反射技能引用的脚本资产必须在策略配置中心已存在。
     ///
-    /// 校验前置（在 skill DAL 落库之前），避免规则集不存在时留下孤儿技能。
+    /// 校验前置（在 skill DAL 落库之前），避免资产不存在时留下孤儿技能。
     /// 普通类别直接放行，不做任何 policy DAL 调用。
     ///
-    /// `require_declaration`：create 必须为 true（新反射技能必须带声明）；
-    /// update 传 false——纯元数据更新允许不带声明文件，保持原规则集引用不变。
+    /// 两种合法来源：
+    /// - 带 `reflex.script.rhai` 脚本源：只做编译校验，落库由 [`Self::apply_reflex_script_source`] 完成；
+    /// - 只带 `reflex.script` 声明：校验指向的资产存在且 `kind='script'`。
+    ///
+    /// `require_declaration`：create 必须为 true（新反射技能必须带声明或脚本源）；
+    /// update 传 false——纯元数据更新允许不带声明文件，保持原脚本引用不变。
     async fn ensure_reflex_policy(
         &self,
         ctx: &RequestContext,
+        skill_name: &str,
         category: &str,
         imports: &[crate::models::skill::SkillFileImport],
         require_declaration: bool,
@@ -163,72 +194,99 @@ impl HrDomainImpl {
         if category != REFLEX_SKILL_CATEGORY {
             return Ok(());
         }
-        let Some(name) = Self::reflex_rule_set_name(imports)? else {
-            if require_declaration {
-                bail_err!(
-                    InvalidRequest,
-                    "反射技能必须提供 {} 子文件声明规则集名",
-                    REFLEX_RULESET_FILE
-                );
-            }
-            return Ok(());
-        };
-        self.ensure_rule_set_exists(ctx, &name).await
-    }
-
-    /// 规则集存在性校验（create/update 的 imports 路径与旁路写文件路径共用）。
-    async fn ensure_rule_set_exists(&self, ctx: &RequestContext, name: &str) -> Result<()> {
-        let exists = self.policy_dal.get_set(ctx.clone(), name).await?.is_some();
-        if !exists {
-            bail_err!(
-                InvalidRequest,
-                "反射技能引用的规则集 {} 不存在，请先在策略配置中心创建",
-                name
-            );
+        let source = Self::reflex_decl_text(imports, REFLEX_SCRIPT_SOURCE_FILE)?;
+        if let Some(source) = source.as_deref() {
+            // 写源文件时由 domain 联动落库；这里只保证内容可编译，避免坏脚本先落盘。
+            ScriptProgram::compile(source)
+                .map_err(|e| err!(InvalidRequest, "决策脚本编译失败: {}", e))?;
         }
-        Ok(())
+        match (source.is_some(), Self::reflex_script_id(imports)?) {
+            // 源文件与声明同时提供：资产将由 apply 落库，只需校验 id 形态。
+            (true, Some(id)) => Self::validate_reflex_script_id(&id),
+            (true, None) => Self::validate_reflex_script_id(&Self::default_script_id(skill_name)),
+            (false, Some(id)) => {
+                Self::validate_reflex_script_id(&id)?;
+                self.ensure_script_exists(ctx, &id).await
+            }
+            (false, None) => {
+                if require_declaration {
+                    bail_err!(
+                        InvalidRequest,
+                        "反射技能必须提供 {} 子文件声明脚本 id，或带 {} 脚本源",
+                        REFLEX_SCRIPT_DECL_FILE,
+                        REFLEX_SCRIPT_SOURCE_FILE
+                    );
+                }
+                Ok(())
+            }
+        }
     }
 
-    /// 反射技能写 `reflex.ruleset.json` 的联动：解析信封 → 校验名 → 落三表 → 同步引用。
+    /// 脚本资产存在性校验：必须存在且 `kind='script'`。
+    async fn ensure_script_exists(&self, ctx: &RequestContext, id: &str) -> Result<()> {
+        match self.policy_dal.get_set(ctx.clone(), id).await? {
+            Some(po) if po.kind.trim() == "script" => Ok(()),
+            Some(_) => bail_err!(
+                InvalidRequest,
+                "策略资产 {} 不是脚本（kind != script），请使用独立的脚本 id",
+                id
+            ),
+            None => bail_err!(
+                InvalidRequest,
+                "反射技能引用的脚本 {} 不存在，请先写 {} 生成脚本资产",
+                id,
+                REFLEX_SCRIPT_SOURCE_FILE
+            ),
+        }
+    }
+
+    /// 反射技能写 `reflex.script.rhai` 的联动：编译 → 落脚本资产 → 同步 id 声明。
     ///
-    /// 一个工具调用完成「新增 / 更新规则集 + 切换引用」，不留下指向不存在 name 的
+    /// 一个工具调用完成「新增 / 更新脚本 + 切换引用」，不留下指向不存在 id 的
     /// 中间态。`builtin.*` 是全局共享资产，反射写回只能派生自己的具名副本。
-    async fn apply_reflex_ruleset_source(
+    async fn apply_reflex_script_source(
         &self,
         ctx: &RequestContext,
         po: &SkillPo,
         content: &str,
     ) -> Result<()> {
-        let source = ReflexRulesetSource::parse(content)?;
-        // 当前规则集名存在技能的 `reflex.ruleset` 声明文件里（name = envelope.name 缺省时
-        // 的回退），通过 skill DAL 读；SkillPo 只是元数据行，不带子文件内容。
+        if content.trim().is_empty() {
+            bail_err!(InvalidRequest, "反射决策脚本内容为空");
+        }
+        // 先编译再落库：坏脚本连技能目录都不该写进去（调用方在写盘前调度本方法）。
+        ScriptProgram::compile(content)
+            .map_err(|e| err!(InvalidRequest, "决策脚本编译失败: {}", e))?;
         let current = self
             .skill_dal
-            .read_file(po, REFLEX_RULESET_FILE)
+            .read_file(po, REFLEX_SCRIPT_DECL_FILE)
             .unwrap_or_default();
-        let name = source.resolved_name(&current);
-        validate_reflex_ruleset_name(name)?;
+        let id = if current.trim().is_empty() {
+            Self::default_script_id(&po.name)
+        } else {
+            current.trim().to_string()
+        };
+        Self::validate_reflex_script_id(&id)?;
 
-        let tree_json = serde_json::to_string(&source.tree)
-            .map_err(|e| err!(InvalidRequest, "规则树序列化失败: {}", e))?;
-        // save_set 内含名字/树形状校验、审计补齐与规则集缓存失效，这里不重复实现。
+        // save_set 内含名字校验、审计补齐与缓存失效；script 资产只校验「能编译」。
         self.policy_dal
             .save_set(
                 ctx.clone(),
                 &PolicySetPo {
-                    name: name.to_string(),
-                    tree_json,
-                    output_kind: "action".to_string(),
+                    name: id.clone(),
+                    kind: "script".to_string(),
+                    tree_json: content.to_string(),
+                    output_kind: "actions".to_string(),
                     domain_tags: r#"["reflex"]"#.to_string(),
-                    description: format!("反射技能 {} 的规则集", po.name),
+                    description: format!("反射技能 {} 的决策脚本", po.name),
                     status: 1,
                     version: 1,
                     ..Default::default()
                 },
             )
             .await?;
-        if current.trim() != name {
-            self.skill_dal.write_file(po, REFLEX_RULESET_FILE, name)?;
+        if current.trim() != id {
+            self.skill_dal
+                .write_file(po, REFLEX_SCRIPT_DECL_FILE, &id)?;
         }
         Ok(())
     }
@@ -241,8 +299,14 @@ impl SkillManage for HrDomainImpl {
     async fn create_skill(&self, ctx: RequestContext, params: CreateSkillParams<'_>) -> Result<()> {
         // 抽象业务逻辑（domain）：特殊类型先做联动校验，再走基础技能写入。
         // 校验失败时技能还没落库，不留「有技能、无规则集」的孤儿。
-        self.ensure_reflex_policy(&ctx, &params.skill.po.category, &params.imports, true)
-            .await?;
+        self.ensure_reflex_policy(
+            &ctx,
+            &params.skill.po.name,
+            &params.skill.po.category,
+            &params.imports,
+            true,
+        )
+        .await?;
 
         // 协议加载同样是「不能复用的部分」：domain 调度专用能力编译注册，
         // skill DAL 只把 game.protocol.json 当普通子文件落盘。
@@ -266,6 +330,15 @@ impl SkillManage for HrDomainImpl {
                 params.remote_source,
             )
             .await?;
+
+        // 带脚本源时联动落脚本资产（编译已在写前校验过）。
+        if params.skill.po.category == REFLEX_SKILL_CATEGORY
+            && let Some(source) =
+                Self::reflex_decl_text(&params.imports, REFLEX_SCRIPT_SOURCE_FILE)?
+        {
+            self.apply_reflex_script_source(&ctx, &params.skill.po, &source)
+                .await?;
+        }
 
         // 技能域是唯一生产者：创建成功后发标准事件，消费方按 category / file_name
         // 自行决定是否跟进（例如反射协议文件创建后重编译产物）。
@@ -314,10 +387,16 @@ impl SkillManage for HrDomainImpl {
             );
         }
 
-        // 0.8 反射技能联动校验：带新规则集声明时才校验，纯元数据更新放行。
+        // 0.8 反射技能联动校验：带新脚本声明 / 脚本源时才校验，纯元数据更新放行。
         //     抽象业务逻辑由 domain 编排，skill DAL 与 policy DAL 互不感知。
-        self.ensure_reflex_policy(&ctx, &params.skill.po.category, &params.imports, false)
-            .await?;
+        self.ensure_reflex_policy(
+            &ctx,
+            &params.skill.po.name,
+            &params.skill.po.category,
+            &params.imports,
+            false,
+        )
+        .await?;
 
         // 协议加载：带新协议文件才重新编译注册；纯元数据更新不动运行时协议。
         if params.skill.po.category == REFLEX_SKILL_CATEGORY
@@ -341,6 +420,15 @@ impl SkillManage for HrDomainImpl {
                 &params.file_deletes,
             )
             .await?;
+
+        // 批量导入带了脚本源时，同样联动落脚本资产与 id 声明。
+        if params.skill.po.category == REFLEX_SKILL_CATEGORY
+            && let Some(source) =
+                Self::reflex_decl_text(&params.imports, REFLEX_SCRIPT_SOURCE_FILE)?
+        {
+            self.apply_reflex_script_source(&ctx, &params.skill.po, &source)
+                .await?;
+        }
 
         // 批量更新带了反射协议文件时，事件标注该文件，消费者据此重编译产物。
         let file_name = Self::imports_contain(&params.imports, GAME_PROTOCOL_FILE)
@@ -814,15 +902,13 @@ impl SkillManage for HrDomainImpl {
         // 反射技能的声明文件是「不能复用的部分」，由 domain 在写盘前调度专用能力。
         // 校验前置——避免协议/规则集非法时已经把坏内容写进技能目录。
         if po.category == REFLEX_SKILL_CATEGORY {
-            if filename.eq_ignore_ascii_case(REFLEX_RULESET_FILE) {
-                let name = content.trim();
-                if name.is_empty() {
-                    bail_err!(InvalidRequest, "反射规则集声明为空");
-                }
-                self.ensure_rule_set_exists(&ctx, name).await?;
-            } else if filename.eq_ignore_ascii_case(REFLEX_RULESET_SOURCE_FILE) {
-                // 规则集内容的唯一 Agent 写入口：联动落三表 + 同步引用声明。
-                self.apply_reflex_ruleset_source(&ctx, &po, content).await?;
+            if filename.eq_ignore_ascii_case(REFLEX_SCRIPT_DECL_FILE) {
+                let id = content.trim();
+                Self::validate_reflex_script_id(id)?;
+                self.ensure_script_exists(&ctx, id).await?;
+            } else if filename.eq_ignore_ascii_case(REFLEX_SCRIPT_SOURCE_FILE) {
+                // 决策脚本的唯一 Agent 写入口：联动落脚本资产 + 同步 id 声明。
+                self.apply_reflex_script_source(&ctx, &po, content).await?;
             } else if filename.eq_ignore_ascii_case(GAME_PROTOCOL_FILE) {
                 self.load_reflex_protocol(&ctx, po.name.as_str(), content)
                     .await?;

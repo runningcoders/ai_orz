@@ -19,10 +19,16 @@
 //! ⚠️ 边界：
 //! - 只做**判定**，不做执行、不落盘；结果随 `ReflexTraceContext` 会话内传递，
 //!   与 `change_detector`/`hit_stats` 同级，禁建 static 表（运行时数据出口红线）。
-//! - 场景键 = `signal.kind`（一个 Reflex 会话内 game_id 固定，kind 就是场景类别）。
+//! - 场景键 = 场景指纹（`scene_fingerprint`：`kind` + payload 标量摘要），
+//!   不是恒定的 `signal.kind`：一局内 kind 往往不变，只有态势变了才算离开场景。
 //!   决策前 facts 注入时用不上本帧决策结果，故场景键不能依赖 action_key。
-//! - 小脑计数在**升级小脑时** +1，`AskBrain` 触发后由调用方 `clear_scene` 重计，
-//!   避免大脑改完规则后旧计数立刻再次触发。
+//! - 小脑计数在**升级小脑时** +1，且只累计**当前场景的连续驻留**：场景指纹一变
+//!   就清零重计，大脑介入后也由调用方 `clear_scene` 重计，避免大脑改完规则后
+//!   旧计数立刻再次触发。连续两次同场景仍走小脑 ⇒ 策略卡住，升级大脑。
+//! - ⚠️ 行为指纹计数（`scene_action_cerebellum_n`）：小脑**产出决策后**记录
+//!   `(场景指纹, 整组动作键)`，连续同场景同动作才累加；换招或换场景即重置为 1。
+//!   判定时读它：=1 时注入「上次选的动作没用」反馈让小脑换招；≥2 说明带反馈
+//!   重判后仍选同一个 ⇒ 升级大脑。避免「积极换招」被场景计数误判成卡住。
 //! - 句柄 `Clone` 共享同一份内存（与 `ReflexChangeDetector` 同款语义）。
 
 use std::collections::{HashMap, VecDeque};
@@ -40,6 +46,18 @@ pub const MAX_HISTORY_WINDOW_MS: i64 = 300_000;
 /// 无 poll（低频场景）时用它推导容量；有 poll 时一律用实际 `interval_ms`。
 pub const DEFAULT_FRAME_INTERVAL_MS: i64 = 100;
 
+/// 连续同动作帧数达到此值即视为「重复」：即使规则集意见明确，也强制问小脑，
+/// 让小脑给个新动作逃离循环。3 帧是下限——2 帧常见于正常连走，不算卡住。
+pub const REPEAT_ESCAPE_N: i64 = 3;
+
+/// 同一场景 + 同一行为指纹连续小脑判定达到此次仍未脱离 ⇒ 升级大脑。
+/// 场景指纹或整组动作键一变就清零重计，所以「带反馈换招后还是同一动作」才算卡住。
+pub const STRATEGY_STUCK_CEREBELLUM_N: i64 = 2;
+
+/// 同场景同行为连续判定达到此值（=1）时，向小脑注入「上次选的这个没用」反馈，
+/// 引导它换一个不同动作；真正升级大脑要等反馈后仍重复（见 `STRATEGY_STUCK_CEREBELLUM_N`）。
+pub const CEREBELLUM_RETRY_FEEDBACK_N: i64 = 1;
+
 /// 一帧历史聚合量：全部是规则集 `Check` 可读的顶层标量。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoryFacts {
@@ -51,6 +69,9 @@ pub struct HistoryFacts {
     pub revisit_n: i64,
     /// 当前场景累计的小脑判定次数
     pub scene_cerebellum_n: i64,
+    /// 当前场景 + 当前待选行为指纹的连续小脑判定次数（判定前读，本帧动作尚未产出）。
+    /// 由上次产出动作的 `observe_cerebellum_action` 维护：换招或换场景即重置为 1。
+    pub scene_action_cerebellum_n: i64,
 }
 
 /// 一帧历史：场景 + 动作组（动作键）。无时间戳——淘汰只看数量。
@@ -67,7 +88,15 @@ struct HistoryState {
     window_ms: i64,
     /// 帧间隔（毫秒），来自 poll spec；与 window_ms 一起算出容量。
     frame_interval_ms: i64,
+    /// 当前场景的小脑判定次数；场景指纹变化时清零重计。
     cerebellum_by_scene: HashMap<String, i64>,
+    /// 上一次升级小脑时的场景指纹；用于识别「场景离开又回来」应重新计数。
+    last_cerebellum_scene: Option<String>,
+    /// 上次小脑**产出**的真实游戏动作指纹（整组动作键 join），以及它所属场景。
+    /// 只在小脑正常 Pick 真实动作时写；升级哨兵 / 降级回退不写。
+    last_cerebellum_action: Option<(String, String)>,
+    /// 同场景 + 同动作指纹的连续小脑判定次数（含上次产出那次）。
+    scene_action_cerebellum_n: i64,
 }
 
 impl HistoryState {
@@ -87,6 +116,9 @@ impl Default for HistoryState {
             window_ms: DEFAULT_HISTORY_WINDOW_MS,
             frame_interval_ms: DEFAULT_FRAME_INTERVAL_MS,
             cerebellum_by_scene: HashMap::new(),
+            last_cerebellum_scene: None,
+            last_cerebellum_action: None,
+            scene_action_cerebellum_n: 0,
         }
     }
 }
@@ -154,23 +186,74 @@ impl ReflexDecisionHistory {
         }
     }
 
-    /// 升级小脑时调用：当前场景的小脑判定计数 +1。
+    /// 升级小脑时调用：当前场景的判定次数 +1。
+    ///
+    /// ⚠️ 只累计**当前场景的连续驻留**：场景指纹一变就清空旧计数、从 1 重计。
+    /// 「判了两次还没离开这个场景」才升级大脑；中间离开过就不算连续卡住。
     pub fn note_cerebellum(&self, scene_key: &str) {
         let Ok(mut state) = self.inner.lock() else {
             return;
         };
+        if state.last_cerebellum_scene.as_deref() != Some(scene_key) {
+            // 场景变了：旧场景的驻留计数全部作废，重新计一轮。
+            state.cerebellum_by_scene.clear();
+            state.last_cerebellum_scene = Some(scene_key.to_string());
+        }
         *state
             .cerebellum_by_scene
             .entry(scene_key.to_string())
             .or_default() += 1;
     }
 
-    /// `AskBrain` 升级后调用：清零当前场景的小脑计数，重新计一轮。
+    /// 小脑正常 Pick 真实游戏动作产出后调用：记录行为指纹，累计同场景同行为次数。
+    ///
+    /// ⚠️ 与 `note_cerebellum` 的差别：那个是「升级小脑时 +1」（判定前，本帧动作未知），
+    /// 这个是「小脑选完动作后」（判定后，才有整组动作键）。行为指纹 = 整组动作键 join，
+    /// 场景或动作任一变化就重置为 1，所以「小脑换招」能打断卡住计数。
+    pub fn observe_cerebellum_action(&self, scene_key: &str, action_group: &str) {
+        let Ok(mut state) = self.inner.lock() else {
+            return;
+        };
+        let same = state
+            .last_cerebellum_action
+            .as_ref()
+            .is_some_and(|(scene, action)| scene == scene_key && action == action_group);
+        state.scene_action_cerebellum_n = if same {
+            state.scene_action_cerebellum_n + 1
+        } else {
+            1
+        };
+        state.last_cerebellum_action = Some((scene_key.to_string(), action_group.to_string()));
+    }
+
+    /// 上次小脑产出的真实动作指纹（供判定前的 trace detail 归因，不参与规则判定）。
+    pub fn last_cerebellum_action(&self) -> Option<String> {
+        self.inner.lock().ok().and_then(|state| {
+            state
+                .last_cerebellum_action
+                .as_ref()
+                .map(|(_, a)| a.clone())
+        })
+    }
+
+    /// 大脑介入升级后调用：清零当前场景的驻留计数，重新计一轮。
     pub fn clear_scene(&self, scene_key: &str) {
         let Ok(mut state) = self.inner.lock() else {
             return;
         };
-        state.cerebellum_by_scene.remove(scene_key);
+        state.cerebellum_by_scene.clear();
+        if state.last_cerebellum_scene.as_deref() == Some(scene_key) {
+            state.last_cerebellum_scene = None;
+        }
+        // 行为指纹计数同步清零：大脑改完策略后，同场景同动作要重新给一次换招机会。
+        if state
+            .last_cerebellum_action
+            .as_ref()
+            .is_some_and(|(scene, _)| scene == scene_key)
+        {
+            state.last_cerebellum_action = None;
+            state.scene_action_cerebellum_n = 0;
+        }
     }
 
     /// 决策前调用：算出当前场景的聚合 facts（纯读，不改写窗口）。
@@ -186,17 +269,26 @@ impl ReflexDecisionHistory {
                 .get(scene_key)
                 .copied()
                 .unwrap_or(0),
+            // 只有上次产出动作的场景与当前查询场景一致时，行为计数才有效；
+            // 场景刚切换 → 沿用旧动作计数会误判，返回 0 让小脑先正常判一次。
+            scene_action_cerebellum_n: state
+                .last_cerebellum_action
+                .as_ref()
+                .filter(|(scene, _)| scene == scene_key)
+                .map(|_| state.scene_action_cerebellum_n)
+                .unwrap_or(0),
             ..Default::default()
         };
         let Some(last) = state.frames.back() else {
             return out;
         };
-        // 末尾连续同动作数：从后往前数相同 action_key。
+        // 末尾连续同动作数：从后往前数相同 action_key，且**必须属于同一场景**。
+        // 连续移动时场景指纹每帧都变，动作相同不等于卡住；只看同态势内的重复。
         out.repeat_n = state
             .frames
             .iter()
             .rev()
-            .take_while(|f| f.action == last.action)
+            .take_while(|f| f.action == last.action && f.scene == last.scene)
             .count() as i64;
         // 当前场景重访数：已存帧内同场景帧数（末帧是刚观察的本场景，计入重访语义）。
         out.revisit_n = state.frames.iter().filter(|f| f.scene == scene_key).count() as i64;
@@ -248,6 +340,18 @@ mod tests {
     }
 
     #[test]
+    fn repeat_counts_only_within_same_scene() {
+        let h = ReflexDecisionHistory::new();
+        h.observe("frame|player_x=3", "left");
+        h.observe("frame|player_x=3", "left");
+        // 位置变了 = 场景变了：连续移动不能算“卡住”，repeat 从新场景重新数。
+        h.observe("frame|player_x=2", "left");
+        assert_eq!(h.snapshot("frame|player_x=2").repeat_n, 1);
+        h.observe("frame|player_x=2", "left");
+        assert_eq!(h.snapshot("frame|player_x=2").repeat_n, 2);
+    }
+
+    #[test]
     fn abab_is_oscillating() {
         let h = ReflexDecisionHistory::new();
         for action in ["left", "right", "left", "right"] {
@@ -259,16 +363,28 @@ mod tests {
     }
 
     #[test]
-    fn cerebellum_count_is_scene_scoped_and_clearable() {
+    fn cerebellum_count_resets_when_scene_changes() {
         let h = ReflexDecisionHistory::new();
-        h.note_cerebellum("frame");
-        h.note_cerebellum("frame");
-        h.note_cerebellum("enemy_near");
-        assert_eq!(h.snapshot("frame").scene_cerebellum_n, 2);
-        assert_eq!(h.snapshot("enemy_near").scene_cerebellum_n, 1);
-        h.clear_scene("frame");
-        assert_eq!(h.snapshot("frame").scene_cerebellum_n, 0);
-        assert_eq!(h.snapshot("enemy_near").scene_cerebellum_n, 1);
+        h.note_cerebellum("frame|player_x=3");
+        h.note_cerebellum("frame|player_x=3");
+        assert_eq!(h.snapshot("frame|player_x=3").scene_cerebellum_n, 2);
+        // 场景离开（态势变了）：旧计数作废，重新从 1 计。
+        h.note_cerebellum("frame|player_x=4");
+        assert_eq!(h.snapshot("frame|player_x=4").scene_cerebellum_n, 1);
+        assert_eq!(h.snapshot("frame|player_x=3").scene_cerebellum_n, 0);
+    }
+
+    #[test]
+    fn cerebellum_count_clear_scene_resets_only_current() {
+        let h = ReflexDecisionHistory::new();
+        h.note_cerebellum("frame|a=1");
+        h.note_cerebellum("frame|a=1");
+        assert_eq!(h.snapshot("frame|a=1").scene_cerebellum_n, 2);
+        h.clear_scene("frame|a=1");
+        assert_eq!(h.snapshot("frame|a=1").scene_cerebellum_n, 0);
+        // 清除后下一次判定从 1 重新计。
+        h.note_cerebellum("frame|a=1");
+        assert_eq!(h.snapshot("frame|a=1").scene_cerebellum_n, 1);
     }
 
     #[test]
@@ -324,6 +440,39 @@ mod tests {
         assert_eq!(h.window_ms(), MIN_HISTORY_WINDOW_MS);
         h.set_window_ms(i64::MAX);
         assert_eq!(h.window_ms(), MAX_HISTORY_WINDOW_MS);
+    }
+
+    #[test]
+    fn scene_action_count_accumulates_only_when_action_repeats() {
+        let h = ReflexDecisionHistory::new();
+        h.observe_cerebellum_action("frame|a=1", "left,attack");
+        assert_eq!(h.snapshot("frame|a=1").scene_action_cerebellum_n, 1);
+        // 同场景同动作 ⇒ 累加
+        h.observe_cerebellum_action("frame|a=1", "left,attack");
+        assert_eq!(h.snapshot("frame|a=1").scene_action_cerebellum_n, 2);
+        // 换招 ⇒ 重置为 1（小脑成功逃离，不算卡住）
+        h.observe_cerebellum_action("frame|a=1", "right");
+        assert_eq!(h.snapshot("frame|a=1").scene_action_cerebellum_n, 1);
+        // 换场景 ⇒ 旧场景读到 0，新场景从 1 起
+        h.observe_cerebellum_action("frame|a=2", "right");
+        assert_eq!(h.snapshot("frame|a=1").scene_action_cerebellum_n, 0);
+        assert_eq!(h.snapshot("frame|a=2").scene_action_cerebellum_n, 1);
+        assert_eq!(h.last_cerebellum_action().as_deref(), Some("right"));
+    }
+
+    #[test]
+    fn clear_scene_resets_action_count_for_that_scene_only() {
+        let h = ReflexDecisionHistory::new();
+        h.observe_cerebellum_action("frame|a=1", "left");
+        h.observe_cerebellum_action("frame|a=1", "left");
+        assert_eq!(h.snapshot("frame|a=1").scene_action_cerebellum_n, 2);
+        h.clear_scene("frame|a=1");
+        assert_eq!(h.snapshot("frame|a=1").scene_action_cerebellum_n, 0);
+        assert_eq!(h.last_cerebellum_action(), None);
+        // 其他场景不受影响
+        h.observe_cerebellum_action("frame|a=2", "up");
+        h.clear_scene("frame|a=1");
+        assert_eq!(h.snapshot("frame|a=2").scene_action_cerebellum_n, 1);
     }
 
     #[test]

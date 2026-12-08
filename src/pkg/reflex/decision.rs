@@ -10,20 +10,28 @@ use std::sync::Arc;
 
 use crate::pkg::policy::rule_set::game::TERM_ASK_BRAIN;
 
+use super::brain_report::BrainReportState;
 use super::change_detector::{ReflexChange, ReflexChangeDetector};
 use super::decision_history::ReflexDecisionHistory;
 use super::frame_buffer::ReflexKeyFrameBuffer;
 use super::hit_stats::ReflexHitStats;
 use super::poll_tune_clock::ReflexPollTuneClock;
 
-/// 一次反射决策的 trace 定位：会话 ID + 会话内决策轮次。
+/// 一次反射决策的 trace 定位：会话 ID + 策略轮次 + 会话内决策轮次。
 ///
-/// `session_id` 是一次 reflex 会话的唯一 run_id（与思考轨迹的 run_id 同语义），
+/// `session_id` 是一次 reflex 会话的唯一基线（进程内随会话生成），
+/// `run_id` = `{session_id}_{strategy_round}` 是**当前策略周期**的思考轨迹：
+/// 同一套规则 / 产物下所有反射判定与小脑判定共用它；大脑改完策略后轮次 +1，
+/// 换一条独立轨迹（不合并成一条，而是按策略分段）。
 /// `round` 是该会话内第几次实时决策（1-based）。会话重建会换新的 session_id，
 /// 因此轨迹天然按「一次进入 reflex → 退出/重建」分段，不会把两段操作混成一条。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReflexTraceContext {
     pub session_id: String,
+    /// 当前策略周期的 trace run_id（`{session_id}_{strategy_round}`）。
+    /// 与 `session_id` 分开存：收尾清理 / 会话摘要仍按 session_id 聚合，
+    /// 只有逐帧判定与大脑思考写盘用本字段。
+    pub run_id: String,
     pub round: usize,
     /// 会话内命中聚合句柄：每帧只改内存，收尾由 domain 一次性写 fact。
     /// 不参与序列化——它只是运行期载体，不是 trace 定位信息。
@@ -46,15 +54,38 @@ pub struct ReflexTraceContext {
     /// 不参与序列化——运行期载体，落盘走 TraceSink。
     #[serde(skip)]
     pub key_frames: Arc<ReflexKeyFrameBuffer>,
-    /// 会话内小脑 poll 调参节流：仅关键帧触发，1s 最小间隔。
+    /// 会话内小脑 poll 调参节流：仅关键帧触发，1min 最小间隔。
     /// 不参与序列化——只是运行期判定，domain 每帧 tick 一次。
     #[serde(skip)]
     pub poll_tune_clock: Arc<ReflexPollTuneClock>,
+    /// 本策略版本已反馈大脑的情况：小脑拼上下文时读，判断当前是否属于新情况。
+    /// 不参与序列化——运行期载体，实体句柄由 `ReflexSession` 持有。
+    #[serde(skip)]
+    pub brain_report: Arc<std::sync::Mutex<BrainReportState>>,
 }
 
-/// 决策来源：快判直返 / 小脑裁决 / 小脑降级回退规则集首候选。
+// 判重句柄是运行期共享状态，不参与轨迹定位的相等性比较（Mutex 无 PartialEq）。
+impl PartialEq for ReflexTraceContext {
+    fn eq(&self, other: &Self) -> bool {
+        self.session_id == other.session_id
+            && self.run_id == other.run_id
+            && self.round == other.round
+            && self.hit_stats == other.hit_stats
+            && self.sample_due == other.sample_due
+            && self.change_detector == other.change_detector
+            && self.decision_history == other.decision_history
+            && self.key_frames == other.key_frames
+            && self.poll_tune_clock == other.poll_tune_clock
+    }
+}
+
+impl Eq for ReflexTraceContext {}
+
+/// 决策来源：脚本直返 / 规则集直返 / 小脑裁决 / 降级回退。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ReflexDecisionSource {
+    /// 动态脚本直接产出动作（主路径）
+    Script,
     Ruleset,
     Cerebellum,
     Fallback,
@@ -63,6 +94,7 @@ pub enum ReflexDecisionSource {
 impl ReflexDecisionSource {
     pub fn as_str(&self) -> &'static str {
         match self {
+            Self::Script => "script",
             Self::Ruleset => "ruleset",
             Self::Cerebellum => "cerebellum",
             Self::Fallback => "fallback",
@@ -105,7 +137,11 @@ impl ReflexFrameKind {
 /// ⚠️ `sample_due` 由宿主在决策前判定，`change` 由 domain 在产出 action_key 后
 /// 判定并写进决策值对象，两处判定各自只做一次，trace 落盘与 SSE 共用。
 pub fn classify_frame(sample_due: bool, decision: &ReflexDecision) -> Option<ReflexFrameKind> {
-    if decision.source != ReflexDecisionSource::Ruleset || decision.needs_reflection {
+    if !matches!(
+        decision.source,
+        ReflexDecisionSource::Ruleset | ReflexDecisionSource::Script
+    ) || decision.needs_reflection
+    {
         Some(ReflexFrameKind::Decision)
     } else if decision.change.is_change() {
         Some(ReflexFrameKind::Change)
@@ -177,6 +213,9 @@ pub struct ReflexDecision {
     pub brain_scene: Option<String>,
     #[serde(default)]
     pub brain_cerebellum_n: i64,
+    /// 交给大脑时的现场说明：由脚本自己解析后给出，宿主有它就不再按协议投影猜字段。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brain_hint: Option<String>,
     /// 本帧相对上一帧的明显变化（domain 判定一次后写入，SSE 分类直接读）：
     /// `kind` 突变 = 重要事件触发，`action_key` 变化 = 运动状态切换。
     #[serde(default)]
@@ -216,6 +255,34 @@ impl ReflexDecision {
             brain_cerebellum_n: 0,
             change: ReflexChange::default(),
             poll_tune: None,
+            brain_hint: None,
+        }
+    }
+
+    /// 脚本直返动作组：脚本自己解析游戏输出并给出完整动作序列。
+    ///
+    /// 没有规则集意义上的候选 / 优先级；判据由脚本写进 trace，这里只搬运结果。
+    pub fn from_script(action_keys: Vec<String>, needs_reflection: bool) -> Self {
+        let action_key = action_keys
+            .first()
+            .cloned()
+            .unwrap_or_else(|| TERM_ASK_BRAIN.to_string());
+        Self {
+            action_key,
+            action_keys,
+            source: ReflexDecisionSource::Script,
+            candidates: Vec::new(),
+            ranked_candidates: Vec::new(),
+            confidence: None,
+            weights: BTreeMap::new(),
+            needs_reflection,
+            needs_brain: false,
+            brain_reason: BrainInterveneReason::default(),
+            brain_scene: None,
+            brain_cerebellum_n: 0,
+            change: ReflexChange::default(),
+            poll_tune: None,
+            brain_hint: None,
         }
     }
 
@@ -246,6 +313,7 @@ impl ReflexDecision {
             brain_cerebellum_n: 0,
             change: ReflexChange::default(),
             poll_tune: None,
+            brain_hint: None,
         })
     }
 
@@ -272,6 +340,7 @@ impl ReflexDecision {
             brain_cerebellum_n: 0,
             change: ReflexChange::default(),
             poll_tune: None,
+            brain_hint: None,
         }
     }
 
@@ -301,6 +370,7 @@ impl ReflexDecision {
             brain_cerebellum_n: 0,
             change: ReflexChange::default(),
             poll_tune: None,
+            brain_hint: None,
         }
     }
 
@@ -327,6 +397,38 @@ impl ReflexDecision {
             brain_cerebellum_n: cerebellum_count,
             change: ReflexChange::default(),
             poll_tune: None,
+            brain_hint: None,
+        }
+    }
+
+    /// 小脑主动判定「策略失效、请大脑重写」：选了一等选项 `update_strategy`。
+    /// 与 `strategy_stuck`（运行时同场景计数自动判据）区分：`source` 记为 Cerebellum，
+    /// 带小脑置信度与权重，但 `brain_reason` 同为 StrategyStuck、走同一条大脑链路。
+    pub fn strategy_stuck_by_cerebellum(
+        action_key: impl Into<String>,
+        scene_key: &str,
+        cerebellum_count: i64,
+        ranked: Vec<(String, usize)>,
+        confidence: f32,
+        weights: BTreeMap<String, f32>,
+    ) -> Self {
+        let action_key = action_key.into();
+        Self {
+            action_key: action_key.clone(),
+            action_keys: vec![action_key],
+            source: ReflexDecisionSource::Cerebellum,
+            candidates: ranked.iter().map(|(key, _)| key.clone()).collect(),
+            ranked_candidates: ranked,
+            confidence: Some(confidence),
+            weights,
+            needs_reflection: false,
+            needs_brain: true,
+            brain_reason: BrainInterveneReason::StrategyStuck,
+            brain_scene: Some(scene_key.to_string()),
+            brain_cerebellum_n: cerebellum_count,
+            change: ReflexChange::default(),
+            poll_tune: None,
+            brain_hint: None,
         }
     }
 
@@ -339,6 +441,15 @@ impl ReflexDecision {
     /// 回填小脑的 poll 调参建议（关键帧才可能产生，默认无）。
     pub fn with_poll_tune(mut self, tune: ReflexPollTune) -> Self {
         self.poll_tune = Some(tune);
+        self
+    }
+
+    /// 回填脚本给出的现场说明，供宿主直接转给大脑。
+    pub fn with_brain_hint(mut self, hint: impl Into<String>) -> Self {
+        let hint = hint.into();
+        if !hint.trim().is_empty() {
+            self.brain_hint = Some(hint);
+        }
         self
     }
 }

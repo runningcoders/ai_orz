@@ -300,12 +300,13 @@ impl RuntimeDomainImpl {
 /// 与思考过程中的「贴补丁」分工：退出时做整体复盘、写回主干。
 const EXIT_REVIEW_GUIDANCE: &str = "你已退出反射模式。请对本次 reflex 会话做一次整体复盘——\
 它是及时反思的延伸，两步都要做：\
-第一步先固化产物：把本次验证过的更好战术 / 打法思路 / 规则用 fs_write 覆盖写回 reflex/manual.md、\
-reflex/game_manual.md、reflex/ruleset.json（写前先 fs_read 现有正文与本体校验），\
+第一步先固化产物：把本次验证过的更好战术 / 打法思路 / 决策逻辑用 fs_write 覆盖写回 reflex/manual.md、\
+reflex/game_manual.md、reflex/script.rhai（写前先 fs_read 现有正文与本体校验），\
 写完后重新用 register_artifact_from_path 注册 reflex/artifact.json 触发编译发布（任务产物才生效）；\
-第二步再总结沉淀：结合三份产物与已装技能总结规律，把有效的打法与经验写回技能 skill.md，\
-定稿的规则写回 reflex.ruleset.json，把可复用的抽象知识与关系写进知识图谱（ontology 工具）。\
-规则集名不能以 builtin. 开头。\
+第二步再总结沉淀：结合四份产物与已装技能总结规律，把有效的打法与经验写回技能 skill.md，\
+定稿的决策脚本写回技能 reflex.script.rhai（框架会先编译、再落脚本资产并自动回写 reflex.script 声明），\
+把可复用的抽象知识与关系写进知识图谱（ontology 工具）。\
+新逻辑一律写脚本，不要新建规则集。\
 最终回答给用户一份复盘报告：说明本次改了哪些产物 / 动作 / 战术、总结了哪些规律、沉淀了哪些知识与技能，\
 不要在最终回答里重复输出索引 JSON（它已由 fs_write 落盘）。";
 

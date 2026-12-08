@@ -12,7 +12,7 @@ related: []
 
 > 状态：设计稿；游戏本体已落地为独立包
 > 实现落位：`/Users/aman/Technology/rust/game-console/`（**统一 Rust CLI**：`agent` 子命令给 Agent 结构化 JSON，`console`/`sessions`/`watch` 给人侧交互与旁观；DuckDB 管身份/索引，状态落盘 JSON）。协议与接入步骤见该包 `README.md`，内建指南可用 `op='skills get core'` 从工具读取。旧 Python 包已归档到 `cli-games/_legacy/`，不再运行。本文保留端到端验证设计；MCP stdio 作为未来可选包装，当前接入推荐直接用主程序原生 Shell 工具。
-> 目标：补上项目一直缺失的 **Reflex 端到端真实对局测试** —— 从「进入 Reflex → 旁路大脑编译产物 → 刺激进规则集快判 → 小脑决策 → 工具执行 → SSE / trace 落盘」整条链路真跑一次。
+> 目标：补上项目一直缺失的 **Reflex 端到端真实对局测试** —— 从「进入 Reflex → 旁路大脑编译产物 → 刺激进 `script.rhai` 快判 → 小脑决策 → 工具执行 → SSE / trace 落盘」整条链路真跑一次。
 > 背景：当前只有单元 / 护栏测试（reflex 141 测等），没有一份可加载的 Reflex 技能实体，也没跑过完整链路。
 
 ## 一、技术选型与调研结论
@@ -96,9 +96,9 @@ if __name__ == "__main__":
 2. **同步工具**：`POST /mcp-servers/{id}/tools/sync` → 自动发现 `grid_start` / `grid_get_state` / `grid_move`，落为本地 Tool 记录。
 3. **打 tag**：给这三个工具挂 `game` tag（工具面授权 = `neural ∪ (tool.tags ∩ installed_tags)`）。
 4. **装包**：给测试 Agent 的 `installed_tags` 加 `game`（用管理面 install_tool_pack，或测试 seed 里临时加）。
-5. **装 Reflex 技能**：导入 `reflex_manual` 类别技能，含 `skill.md` / `game.protocol.json` / `game_manual.md` / `reflex.ruleset.json`。
+5. **装 Reflex 技能**：导入 `reflex_manual` 类别技能，含 `skill.md` / `game.protocol.json` / `game_manual.md` / `reflex.script.rhai`。
 6. **进入 Reflex**：`enter_reflex` → 旁路大脑写产物（手工铺一份做骨架测试，或让大脑真编译）。
-7. **触发**：发一条指导消息（如「玩网格游戏，走到目标」）；宿主按 `artifact.json` 的 poll 配置定时调 `grid_get_state` 产 `SensorSignal`，进规则集快判 → 小脑裁决 → `call_tool_by_name("grid_move")` 执行。
+7. **触发**：发一条指导消息（如「玩网格游戏，走到目标」）；宿主按 `artifact.json` 的 poll 配置定时调 `grid_get_state` 产 `SensorSignal`，进 `script.rhai` 快判 → 小脑裁决 → `call_tool_by_name("grid_move")` 执行。
 8. **观测**：SSE 帧（sample / change / decision）+ `ThinkTrace` JSONL + reflex 命中统计；检查小脑是否朝目标移动、poll 间隔是否被调参、胜负时是否触发 `brain_intervene`。
 
 ## 四、Reflex 技能文件（核心三件）
@@ -121,9 +121,11 @@ if __name__ == "__main__":
 
 `tool:` 前缀由 `GameInput::tool()` / `tool_name()` 解析，执行器按全局唯一 name 取工具（`src/pkg/adapter/game.rs`）。`game_action_wait` 有意空序列，与未声明动作可区分。
 
-### 4.2 `reflex.ruleset.json`（规则树，`ReflexRulesetSource` 信封）
+### 4.2 `reflex.script.rhai`（动态决策脚本，唯一决策入口）
 
-简单可验证的规则：看 `signal.kind=state`，按 `distance_to_goal` 方向选 move；规则集只产出 `game_action_*` 语义键，不碰工具。
+产物内联 `script.rhai`，契约是 `fn decide(input)`：脚本自己解析游戏输出、返回结构化决策（如 `#{ route: "act", actions: [...] }`）。简单可验证的写法：看 `signal.kind=state`，按 `distance_to_goal` 方向选 move；脚本只产出 `game_action_*` 语义键，不碰工具。
+
+⚠️ 旧规则树 JSON / 规则集信封 / `Check` 分支 / `hist_*` 守护事实**已完全移除、不再兼容**：产物缺 `script.rhai` 会被拦截并要求重新发布。
 
 ### 4.3 `artifact.json` 的 poll 配置（读状态心跳）
 
@@ -149,7 +151,7 @@ if __name__ == "__main__":
 |---|---|---|
 | 1 | MCP sync 发现 3 个工具，且 `call_tool_by_name("grid_get_state")` 返回状态 JSON | 工具调用日志 |
 | 2 | poll 按 1s 间隔产出 `SensorSignal{source=game, kind=state}` | trace 的 `kind` / SSE |
-| 3 | 小脑动作命中协议键，`grid_move` 真实被调用，玩家位置朝目标变化 | 状态 JSON + SSE decision 帧 |
+| 3 | 决策脚本命中协议键，`grid_move` 真实被调用，玩家位置朝目标变化 | 状态 JSON + SSE decision 帧 |
 | 4 | 状态突变（如胜负）触发 change 帧，不触发多余 poll 调参 | SSE change/decision 计数 |
 | 5 | 胜负结算时小脑选 `brain_intervene`，宿主入队大脑指导、不下发游戏动作 | `needs_brain` 标记 + 事件 payload |
 | 6 | 历史帧（关键帧 64 环形 + 普通帧 5s 流水）出现在小脑/大脑上下文 | trace 区块 / 提示词快照 |
@@ -166,7 +168,7 @@ if __name__ == "__main__":
 1. 写 `tests/reflex_games/grid/`（server.py + 配置 + README）
 2. 装 `mcp` Python 包，本地 `python3 server.py` 手动验证三个工具
 3. 注册 MCP server + sync 工具 + 打 game tag + 测试 Agent 装包
-4. 导入 Reflex 技能（协议 + 规则集 + 游戏说明书）
+4. 导入 Reflex 技能（协议 + 决策脚本 + 游戏说明书）
 5. 进入 Reflex + 手工铺 artifact.json
 6. 发指导消息触发，按验证清单逐条核对
 7. 骨架通过后，第二阶段接真大模型验证编译 / 决策质量

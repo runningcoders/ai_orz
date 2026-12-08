@@ -3,7 +3,7 @@
   "schema": 1,
   "note": "机器可读知识库索引，由 `make wiki-index` 重建，请勿手工编辑。path 相对 docs/modules/；status 只从文档显式信号推导，未标注表示需人工确认。",
   "total": 684,
-  "total_bytes": 14483938,
+  "total_bytes": 14493906,
   "modules": [
     {
       "id": "00-总览与架构",
@@ -708,7 +708,7 @@
           "path": "02-Agent运行时/A-设计/cerebellum_decision_strategy_design.md",
           "name": "cerebellum_decision_strategy_design",
           "title": "决策型策略设计（策略引擎承载小脑场景）",
-          "bytes": 24591,
+          "bytes": 24633,
           "status": "现行",
           "scope": [
             "src/pkg/policy/mod.rs",
@@ -952,7 +952,7 @@
           "path": "02-Agent运行时/B-落地方案/Reflex 测试游戏包设计：CLI 网格游戏经 MCP 端到端验证.md",
           "name": "Reflex 测试游戏包设计：CLI 网格游戏经 MCP 端到端验证",
           "title": "Reflex 测试游戏包设计：CLI 网格游戏经 MCP 端到端验证",
-          "bytes": 9535,
+          "bytes": 9888,
           "status": "进行中",
           "scope": [],
           "related": []
@@ -1180,14 +1180,14 @@
           "path": "02-Agent运行时/C-知识/策略引擎与 Shell 拦截层.md",
           "name": "策略引擎与 Shell 拦截层",
           "title": "策略引擎与 Shell 拦截层",
-          "bytes": 33813
+          "bytes": 37942
         },
         {
           "tier": "C-知识",
           "path": "02-Agent运行时/C-知识/策略引擎：Policy trait + PolicyGroup 嵌套组合 + policy_set! 宏声明式写法 + PolicyAction 动作上浮 + Shell 拦截层/策略引擎：Policy trait + PolicyGroup 嵌套组合 + policy_set! 宏声明式写法 + PolicyAction 动作上浮 + Shell 拦截层.md",
           "name": "策略引擎：Policy trait + PolicyGroup 嵌套组合 + policy_set! 宏声明式写法 + PolicyAction 动作上浮 + Shell 拦截层",
           "title": "策略引擎：Policy trait + PolicyGroup 嵌套组合 + policy_set! 宏声明式写法 + PolicyAction 动作上浮 + Shell 拦截层 + PolicyAction 动作上浮 + Shell 拦截层",
-          "bytes": 15003
+          "bytes": 17144
         },
         {
           "tier": "C-知识",
@@ -1208,7 +1208,7 @@
           "path": "02-Agent运行时/C-知识/运行时领域.md",
           "name": "运行时领域",
           "title": "运行时领域",
-          "bytes": 59272
+          "bytes": 59767
         }
       ]
     },
@@ -1378,7 +1378,7 @@
           "path": "04-对话与消息/A-设计/collaboration_pressure_design.md",
           "name": "collaboration_pressure_design",
           "title": "Agent 间协作压力（链深度 + 信息疲劳度）可复用组件设计",
-          "bytes": 18872,
+          "bytes": 19154,
           "status": "现行",
           "scope": [
             "common/config/ai_orz.toml",
@@ -1768,7 +1768,7 @@
           "path": "04-对话与消息/C-知识/消息交互与SSE推送：MessageDomain双能力 + AgentLoopConsumer循环 + 多渠道出站5类/消息交互与SSE推送：MessageDomain双能力 + AgentLoopConsumer循环 + 多渠道出站5类.md",
           "name": "消息交互与SSE推送：MessageDomain双能力 + AgentLoopConsumer循环 + 多渠道出站5类",
           "title": "消息交互与SSE推送：MessageDomain双能力 + AgentLoopConsumer循环 + 多渠道出站5类",
-          "bytes": 46104
+          "bytes": 46320
         },
         {
           "tier": "C-知识",
@@ -1824,7 +1824,7 @@
           "path": "04-对话与消息/C-知识/消息领域.md",
           "name": "消息领域",
           "title": "消息领域",
-          "bytes": 44613
+          "bytes": 46237
         },
         {
           "tier": "C-知识",
@@ -2868,7 +2868,7 @@
           "path": "06-工具与技能/C-知识/Shell 工具全链路：shell_tool 注册 + shell_policy 拦截 + shell_exec 执行/Shell 工具全链路：shell_tool 注册 + shell_policy 拦截 + shell_exec 执行.md",
           "name": "Shell 工具全链路：shell_tool 注册 + shell_policy 拦截 + shell_exec 执行",
           "title": "Shell 工具全链路：shell_exec 内置执行 + shell_policy 策略拦截 + shell_tool 声明式注册",
-          "bytes": 17671
+          "bytes": 18357
         },
         {
           "tier": "C-知识",

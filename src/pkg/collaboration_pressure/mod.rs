@@ -15,11 +15,11 @@
 //! 因此消息回发链路与后续任何思考链路（工具循环、多 Agent 协商、任务收敛）
 //! 都能用同一套口径，提示词与行为动作也在同一处维护。
 //!
-//! # 单一真相：一张档位规则表
+//! # 单一真相：一份档位脚本
 //!
-//! `policy.rs` 的 `STAGE_DEFS` 每一行**同时**声明：策略判据、命中档位、
-//! 行为动作、给模型的配套提示词、回血话术。找「这个动作会让模型看到什么」
-//! 只需要看那一行，不需要跨文件拼接。
+//! `builtin.collaboration_pressure.script` 的每个分支**同时**声明：策略判据、
+//! 命中档位、行为动作、给模型的配套提示词、回血话术。找「这个动作会让模型
+//! 看到什么」只需要看那一条分支，不需要跨文件拼接。
 //!
 //! # 两个容易搞混的量
 //!
@@ -396,13 +396,13 @@ pub struct PressureDecision {
     pub stage: PressureStage,
     pub action: PressureAction,
     /// 命中的最高优先级策略 id（fallback 为 `pressure_fresh`）
-    pub policy_id: &'static str,
+    pub policy_id: String,
     /// 策略条件描述（日志/前端可直接展示）
-    pub condition_desc: &'static str,
+    pub condition_desc: String,
     /// 本档位给模型的配套提示词
-    pub prompt_hint: &'static str,
+    pub prompt_hint: String,
     /// 本档位的回血话术（与提示词同表声明）
-    pub recovery_hint: &'static str,
+    pub recovery_hint: String,
     /// 本轮全部命中（声明顺序即优先级，便于统计「哪条规则最常触发」）
     pub policy_hits: Vec<String>,
     /// 可序列化 / 可打印的事实快照

@@ -115,6 +115,61 @@ async fn drain_skips_completed_messages(pool: SqlitePool) {
     assert_eq!(stream.cursor().0, 1003, "游标推进到最后一条");
 }
 
+/// 队列整队取空 + messages 表增量兜底：落库项按 id 补正文、两路按 id 去重。
+/// 只取 inline 会让落库项残留队列被 worker 逐条起新轮。
+#[sqlx::test]
+async fn drain_consumes_whole_queue_with_db_backfill_and_dedup(pool: SqlitePool) {
+    let ctx = init(pool);
+    let tag = uuid::Uuid::now_v7().to_string();
+    let first = make_msg(
+        &format!("{tag}-first"),
+        1000,
+        "首条落库指导",
+        "test-user",
+        None,
+        None,
+        MessageStatus::Pending,
+    );
+    save(&ctx, &first).await;
+
+    let stream = std::sync::Arc::new(GuidanceStream::new());
+    stream.push(crate::pkg::reflex::stream::GuidanceItem::inline(
+        "策略卡住：请改规则树",
+        "",
+        "",
+    ));
+    // 落库项在队列里，但正文从 messages 表按 message_id 补
+    stream.push(crate::pkg::reflex::stream::GuidanceItem::from_message(
+        first.po.id.clone(),
+        "",
+        "",
+    ));
+    stream.push(crate::pkg::reflex::stream::GuidanceItem::inline(
+        "退出复盘",
+        "",
+        "",
+    ));
+
+    let inbox = ReflexInbox::for_internal("test-agent", "", "", &stream);
+    let batch = inbox.drain(&ctx).await.expect("drain");
+    let contents: Vec<&str> = batch.iter().map(|g| g.content.as_str()).collect();
+    assert_eq!(
+        contents,
+        vec!["策略卡住：请改规则树", "首条落库指导", "退出复盘"],
+        "队列整队取空：内联 + 落库按入队序注入，落库正文由表补齐"
+    );
+    assert_eq!(
+        contents.iter().filter(|c| **c == "首条落库指导").count(),
+        1,
+        "队列落库项与表增量指向同一消息，只注入一次"
+    );
+    assert!(!stream.has_pending(), "队列取空，worker 不再逐条起新轮");
+    assert!(
+        inbox.drain(&ctx).await.expect("drain again").is_empty(),
+        "本轮消费后不应重复注入"
+    );
+}
+
 /// 再次 drain 幂等：游标之后的都拉过，不应重复
 #[sqlx::test]
 async fn drain_is_idempotent_across_rounds(pool: SqlitePool) {

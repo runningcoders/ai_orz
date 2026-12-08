@@ -361,7 +361,14 @@ impl BrainDal for FailingBrainDal {
 async fn init_awaken_test_env(pool: SqlitePool) -> RequestContext {
     crate::pkg::storage::test_support::init_for_test().await;
     crate::pkg::request_context_test_support::init_service_for_test();
-    crate::pkg::request_context_test_support::new_test_ctx("test-user", pool)
+    let ctx = crate::pkg::request_context_test_support::new_test_ctx("test-user", pool);
+    // think_loop 的退出裁决脚本按名从策略配置中心读取：测试库必须先 seed，
+    // 否则会在进入模型调用前就报「builtin.think_exit.script 不存在」。
+    crate::service::dal::policy::PolicyDal::new(crate::service::dao::policy::sqlite::new())
+        .seed_builtin(ctx.clone())
+        .await
+        .expect("seed builtin.think_exit.script 脚本");
+    ctx
 }
 
 /// 创建带 Brain 的测试 Agent

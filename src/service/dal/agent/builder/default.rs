@@ -1880,17 +1880,15 @@ fn reflex_tail(
     out.push_str("【当前 Reflex 编译产物索引】只给了 build 号、平台侧基础操作与文件相对路径。");
     out.push_str("**不要把产物正文当成上下文**——需要时用 `fs_read` 读对应文件，");
     out.push_str("改完 `fs_write` 覆盖写回即贴补丁：\n");
-    out.push_str("- `reflex/manual.md`：**战术手册**（理念 / 打法思路），写规则前先读它；\n");
-    out.push_str("- `reflex/game_manual.md`：**游戏说明书**，列出这款游戏的**全部操作**，");
-    out.push_str("  规则集里的 `Act` 只能取这里定义过的动作；\n");
-    out.push_str("- `reflex/ruleset.json`：**规则集**（纯计算规则），信封 ");
-    out.push_str("`{\"name\":\"规则集名\",\"tree\":<根树>}`，树里只有 Check / Act / Select / ");
-    out.push_str("Sequence 等内联节点，⚠️ 禁 `Ref`（不查三表）、禁 `{\"Action\":...}`");
-    out.push_str("（引擎 serde 格式，不是配置格式）。Select 声明顺序即优先级；叶子形如 ");
-    out.push_str("`{\"Check\":{\"fact\":\"kind\",\"op\":{\"Eq\":\"bomb_near\"}}}` 与 ");
+    out.push_str("- `reflex/script.rhai`：**动态决策脚本（主路径，必须写）**。运行时把游戏原始输出原样交给它，");
+    out.push_str("由脚本自己解析并返回结构化决策；框架不再替游戏解析字段。契约见 GAME_ONBOARDING_GUIDE §3.2：");
+    out.push_str("`fn decide(input) -> #{ route, actions, ... }`，`route` 取 act / cerebellum / brain / wait；");
     out.push_str(
-        "`{\"Act\":\"Wait\"}` / `{\"Act\":\"Interact\"}` / `{\"Act\":{\"Move\":\"Left\"}}`。\n",
+        "宿主函数 `mem_*` 保存跨帧观察；所有判断都显式写在脚本里，不要依赖任何隐式兜底。\n",
     );
+    out.push_str("- `reflex/manual.md`：**战术手册**（理念 / 打法思路），写脚本前先读它；\n");
+    out.push_str("- `reflex/game_manual.md`：**游戏说明书**，列出这款游戏的**全部操作**，");
+    out.push_str("  脚本 `actions` 只能取这里定义过的动作；\n");
     out.push_str("- `reflex/protocol.json`：**输入协议快照**（框架从技能 `game.protocol.json` ");
     out.push_str("编译生成），`bindings` 的 key 就是**平台侧基础操作键**（索引里已列出）；");
     out.push_str(
@@ -1899,17 +1897,16 @@ fn reflex_tail(
     out.push_str(
         "`game.protocol.json`：框架会自动重编译快照并刷新执行注册表，无需重新注册索引。\n",
     );
-    out.push_str("⚠️ `Act` 取 GameAction 的 serde 枚举名（Wait / Interact / Move），**不是** ");
-    out.push_str("`game_action_wait` 这类协议 key——后者是结算输出，写进树里会装载失败。\n");
+    out.push_str("⚠️ 动作写法：脚本 `actions` 用协议 key（如 `game_action_move.up`）；**脚本是唯一主路径**。\n");
     out.push_str("build 号由框架自动更新，你不用维护；改哪份就覆盖写哪份，未改的别动。\n");
-    out.push_str("规则树的**结算结果**（命中分支 / 优先级 / 置信度）已由快判写进 trace，");
-    out.push_str("复盘看结果即可，不必把整棵树读进思考。\n\n");
+    out.push_str("脚本的结算结果（route、动作、判据、记忆快照）已由快判写进 trace，");
+    out.push_str("复盘看结果即可，不必把正文整份读进思考。\n\n");
 
     out.push_str("## 用本体提升认知（过程中随时可用）\n");
     out.push_str("base 里的【本体词表】给出实体类 / 关系词 / 属性 / 同义的规范词，但**不含继承链与边的类约束**；");
     out.push_str("要知道某类是否属于另一类、某条关系允许哪两类节点，用 ontology 工具现查骨架，别按字面推断。\n");
     out.push_str("- **校验动作**：查游戏的动作本体 / term_key / 概念关系，核对 `game_manual.md` 的操作是否与本体一致、");
-    out.push_str("规则集的 `Act` 是否是合法动作。**读优先于猜**：写新动作 / 新规则前先查本体，别凭字面编造 term_key。\n");
+    out.push_str("脚本里的动作是否是合法协议 key。**读优先于猜**：写新动作 / 新规则前先查本体，别凭字面编造 term_key。\n");
     out.push_str("- **按需取知识**：用 `search_memory` / `query_memory` 按本体实体类与关系词组织检索（不是拿整句原文去搜），");
     out.push_str("命中知识节点后用 `get_knowledge_graph` 或 `search_memory(seed_node_ids=[...], traversal_depth=1)` 沿关系边展开；");
     out.push_str("查某个用户的认知时，用户 id 在 `node_name` 末尾全角括号 `（{user_id}）` 里，要精确比对（别用裸 contains，");
@@ -1927,7 +1924,7 @@ fn reflex_tail(
     out.push_str("## 主动拉取：读不读、多快读，由你写在产物里\n");
     out.push_str("多数游戏不会主动推状态。需要实时决策的对局，在下面要写入的产物 JSON **顶层**加 `poll` 段，");
     out.push_str(
-        "会话内就按间隔调平台工具读状态，包成规则集信号（`source` / `kind` 由你定）投进快通道：\n",
+        "会话内就按间隔调平台工具读状态，包成决策信号（`source` / `kind` 由你定）投进快通道：\n",
     );
     out.push_str(
         "```json\n\"poll\": {\n  \"enabled\": true,\n  \"tool_name\": \"game_read_state\",\n",
@@ -1948,22 +1945,16 @@ fn reflex_tail(
     out.push_str("- 改完 `poll`（间隔 / 工具 / 开关）随产物发布立即生效，不必重启会话；`enabled: false` 暂停拉取。");
     out.push_str("低频场景（私信 / 游戏内消息）不要开 poll，走消息路由让旁路思考主导即可。\n");
     out.push_str("- 拉取失败只告警、不产信号、不改会话；外部信号入口仍可推状态，别把 poll 当成唯一状态源。\n");
-    out.push_str("### 关键帧与小脑调参：谁改内存、谁改文件\n");
-    out.push_str("- 规则集检测到明显变化（`signal.kind` 突变或决策动作切换）即关键帧；无变化时每 3 秒采样一次兜底。");
-    out.push_str("小脑据当前阶段在 `keep` / `pause` / `slow(5000ms)` / `normal(1500ms)` / `fast(500ms)` 中选档，");
-    out.push_str("**只改会话内存**（变化帧 / 判定帧最快 1s 一次，普通采样帧不调参），不写文件。\n");
+    out.push_str("### 节奏由脚本动态控制\n");
+    out.push_str("- `poll.interval_ms` 只是**初始基线**；脚本在 `decide` 返回 `poll_interval_ms` 即直接改会话拉取间隔");
+    out.push_str("（`0` = 暂停），不需要旧的 `poll_tune` 场景表 / 小脑调参。");
     out.push_str(
-        "- 文件是权威基线：你下次用 `fs_write` 改产物并发布，`poll` 会覆盖小脑的内存调参；",
+        "用 `mem_*` 记住当前阶段，脚本自己决定下一段读多快（登录 → 匹配 → 加载 → 对局 → 结算）。\n",
     );
-    out.push_str("反过来小脑在两次发布之间做快速阶段适配（登录 → 匹配 → 加载 → 对局 → 结算），不必每步都写文件。\n");
-    out.push_str("- 小脑判断不了（置信不足 / 降级）会保持 `keep`，并转一条内部消息让你反思：");
-    out.push_str("这时才需要你改产物里的 `poll` 段（间隔、开关、工具），并在 `manual` 里沉淀新的阶段判据。\n");
-    out.push_str(
-        "- 把「哪些状态变化算关键帧、各阶段该多快读、何时该停」持续写进产物 `manual`（战术手册）——",
-    );
-    out.push_str(
-        "小脑下一轮就按这份活判据判断；经验足够稳定后，再考虑把这些判据固化进规则集。\n\n",
-    );
+    out.push_str("- 需要停下来等大脑处理流程操作时，脚本返回 `route: \"brain\"`；");
+    out.push_str("策略本身失效（反复绕圈、动作都试过）时返回 `route: \"brain\"` + `brain_reason: \"strategy\"`，");
+    out.push_str("并把关键局面写进 `hint`——大脑看到的就是脚本解析后的现场，不再靠框架猜字段。");
+    out.push_str("脚本要小脑帮忙但小脑不可用时，直接上报大脑（不再做动作兜底）。\n\n");
 
     out.push_str("## 当前任务上下文（本条消息所属，直接使用）\n");
     out.push_str(&format!("- project_id: `{}`\n", project_id));
@@ -1980,45 +1971,51 @@ fn reflex_tail(
             out.push_str("## 本次任务：判断并即时落地\n");
             out.push_str("1. 用户要玩的是哪款游戏（game_id / game_name）；\n");
             out.push_str("2. 要加载哪些 reflex 技能（skills：技能 name 列表）；\n");
-            out.push_str("3. 用 `fs_write` 改三份产物文件（覆盖写即补丁）；写规则前先 `fs_read` ");
-            out.push_str("说明书与本体确认动作合法。写完下一帧即生效；\n");
-            out.push_str("   需要实时读状态时，把 `poll` 段一并写进产物 JSON（见上方口径），开局后按节奏调快间隔；\n");
             out.push_str(
-                "4. 变更说明写进 ruleset_suggestions（结构化清单：op=`add`/`update`/`remove`，",
+                "3. 用 `fs_write` 写/改 `reflex/script.rhai`（主路径，覆盖写即补丁）；需要时同步 ",
             );
-            out.push_str("target=`definition`/`fragment`/`set`，name=配置名，payload=载荷）与 ");
-            out.push_str("reflection（结论）。这两项**不参与快判**，只供退出复盘时参考。\n");
+            out.push_str("`manual.md` / `game_manual.md`。可复用的判断抽成脚本内函数；需要跨对局复用时从技能 ");
+            out.push_str(
+                "`reflex.script.rhai` 复制。写脚本前先 `fs_read` 说明书与本体确认动作合法；\n",
+            );
+            out.push_str(
+                "   需要实时读状态时，把 `poll` 段一并写进产物 JSON（见上方口径）；脚本用 ",
+            );
+            out.push_str("`poll_interval_ms` 直接控制下一段节奏。\n");
+            out.push_str("4. 结论写进 reflection（本次改动 / 下一帧怎么走）。它**不参与快判**，");
+            out.push_str("只供退出复盘时参考。\n");
             out.push_str("5. 最终回答给用户一份简短说明：本次改了哪些产物、下一帧按什么执行；");
             out.push_str("**不要在最终回答里重复输出索引 JSON**——它已由上面的 fs_write 落盘。\n");
             out.push_str("## 给用户答复的方式（二选一）\n");
             out.push_str(
                 "- 方式一：思考中用 `send_to_user`（Send Chat Message 工具）主动把话发给用户；\n",
             );
-            out.push_str("- 方式二：直接把要保留 / 发给用户的话写清楚在最终响应里，框架会像常规流程的 final 一样，把 Final 正文自动回一条消息给本条消息的发送者。\n");
+            out.push_str("- 方式二：直接把要保留 / 发给用户的话写清楚在最终响应里，框架会像常规流程的 final 一样，把 Final 正文自动回一条消息：有来源消息就回发送者；内部指令（无来源消息）回任务 owner。\n");
             out.push_str("⚠️ 两种方式不要重复投递同一份内容。确实无需回复时，最终响应恰好只输出 `NO_REPLY`（独占全文、不加标点或解释），框架不会回发。\n\n");
         }
         crate::models::prompt_builder::ReflexPromptScene::Review => {
             out.push_str("## 本次任务：复盘总结与沉淀\n");
             out.push_str("复盘是及时反思的延伸，分两步，**两步都要做**：\n");
-            out.push_str("1. **先固化产物**：把本次会话里验证过的更好战术 / 打法思路 / 规则，");
+            out.push_str("1. **先固化产物**：把本次会话里验证过的更好战术 / 打法思路 / 决策逻辑，");
             out.push_str("用 `fs_write` 覆盖写回对应产物文件（手册写 `manual.md`、动作写 ");
-            out.push_str("`game_manual.md`、定稿规则写 `ruleset.json`）；发现更好的就写进去，");
+            out.push_str("`game_manual.md`、定稿决策逻辑写 `script.rhai`）；发现更好的就写进去，");
             out.push_str("写前 `fs_read` 现有正文与本体校验，不确定的不要硬编；\n");
-            out.push_str("2. **再总结沉淀**：结合三份产物正文与【已装 Reflex 技能索引】，");
+            out.push_str("2. **再总结沉淀**：结合产物正文与【已装 Reflex 技能索引】，");
             out.push_str("总结规律、找到更好的知识与解决方案，把可复用的打法思路写回技能 ");
             out.push_str(
-                "`skill.md`，定稿规则集写回 `reflex.ruleset.json`（domain 联动落策略三表），",
+                "`skill.md`，可复用的决策脚本写回技能 `reflex.script.rhai`（原文保存，供后续产物复用），",
             );
             out.push_str("抽象知识 / 关系写进知识图谱（ontology 工具）。用 ");
             out.push_str(
                 "`update_skill_file_content`：skill_id 取【已装 Reflex 技能索引】条目的 id，",
             );
-            out.push_str("filename 用 `skill.md` / `reflex.ruleset.json` / `game.protocol.json`；");
-            out.push_str("规则集名不能以 `builtin.` 开头，拿不到 expected_updated_at 传 null。\n");
+            out.push_str("filename 用 `skill.md` / `reflex.script.rhai` / `game.protocol.json`；");
+            out.push_str("写 `reflex.script.rhai` 会先编译、再落脚本资产并自动回写 `reflex.script` 声明（编译失败会被拒）；");
+            out.push_str("拿不到 expected_updated_at 传 null。\n");
             out.push_str("3. 最终回答给用户一份**复盘报告**：本次改了哪些产物 / 动作 / 战术、");
             out.push_str("总结了哪些规律、沉淀了哪些知识与技能，让用户据此确认；");
             out.push_str("**不要在最终回答里重复输出索引 JSON**——它已由上面的 fs_write 落盘。\n");
-            out.push_str("⚠️ 复盘由内部指令触发、没有对话发送者：Final 只在面板展示，**不会**自动回消息；确需告知用户时用 `send_to_user` 主动发。\n\n");
+            out.push_str("⚠️ 复盘虽由内部指令触发、没有对话发送者：Final 正文仍会自动回一条消息给本任务的归属用户（owner），框架不改写一个字；确实无需回复时最终响应只输出 `NO_REPLY`（独占全文）。\n\n");
         }
     }
 
@@ -2034,12 +2031,12 @@ fn reflex_tail(
     out.push_str(
         "   ⚠️ 这一步就是**编译发布**：框架会把工作区的 `manual.md` / `game_manual.md` / ",
     );
-    out.push_str("`ruleset.json` 与从技能协议编译出的 `protocol.json` 一并登记到同一任务产物，");
+    out.push_str("`script.rhai` 与从技能协议编译出的 `protocol.json` 一并登记到同一任务产物，");
     out.push_str("并从任务产物重载生效快照。\n");
     out.push_str(
         "3. 工作区 `reflex/` 只是**编译前暂存**：可以自由改，但只有重新注册索引才会发布生效；",
     );
-    out.push_str("三份正文与协议快照**无需单独注册**（单独注册也不会触发编译发布）。\n");
+    out.push_str("四份正文与协议快照**无需单独注册**（单独注册也不会触发编译发布）。\n");
     out.push_str("4. 索引只存 game_id / skills 与说明，正文由你用 FS 工具直接管；");
     out.push_str("game_id / skills 至少给出一个，否则主路径认为未加载技能。\n");
     out.push_str(

@@ -12,18 +12,16 @@
 //! ⚠️ **缓存上限 ≠ 进 prompt 条数**：缓存存原文（内存廉价），渲染进上下文时按
 //! 模型容量预算分档裁剪，实际下发的帧数远小于缓存上限。两者刻意解耦。
 //!
-//! # 信息密度分层（对齐 `models::memory::MemoryIndexTier`）
-//! 人/Agent 玩游戏是「最近信息 + 历史关键」共同决策，不是每帧等权。本缓冲与
-//! 正常唤醒的记忆索引同口径：**元信息不分级、正文按距离衰减**：
-//! - 骨架（轮次 / 时间戳 / 帧型 / 决策来源 / 动作 / 变化 / 反思）四档恒在，
-//!   「关键帧一定清晰」落在这一层；
-//! - 只有 `payload`（噪声最大、最像正文的一段）按档衰减，越远保留越少；
-//! - 四档由近到远 `Full / Detail / Brief / Skeleton`，token 权重 `4:3:2:1`，
-//!   由 [`ReflexFramePlan`] 按预算从新往旧切档，配额用满降一档。
+//! # 信息保留口径（2026-12-07 改：整帧保留）
+//! 人/Agent 玩游戏是「最近信息 + 历史关键」共同决策。渲染时**从最新帧往前整帧收纳**，
+//! 预算不够就停，更早的帧**整帧丢弃**——绝不把载荷截一半塞进上下文。否则大多数帧
+//! 都变成缺损帧，复盘时反而看不出「当时的局面」，那还不如不拍。
+//! - 帧内结构仍按「骨架 → 辅助判据 → 载荷」分层（见 [`ReflexFrameTier`]），
+//!   但分层只用于**完整行**的渲染口径，不再按距离降档裁剪；
 //! - 相对时间以**最新帧的 `at_ms` 为 T0**（不是 `now()`），同一次渲染逐字节稳定。
 //!
 //! ⚠️ 帧内只存**结构化摘要 + 载荷原文**，正文不在入缓存时按字符硬截；
-//! 渲染进上下文时按模型推荐容量换算的 token 预算截断（见 domain 侧份额表）。
+//! 渲染进上下文时按模型推荐容量换算的总预算决定「留几帧」，不裁单帧内容。
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -34,16 +32,22 @@ use crate::pkg::tokens::{estimate_tokens, truncate_to_tokens};
 
 /// 会话内缓存的关键帧上限（时间正序，超出丢最旧）。
 ///
-/// 只约束内存占用，**不是**进 prompt 的条数——后者由 [`ReflexFramePlan`] 按容量
-/// 预算分档裁剪。64 帧覆盖约 3 分钟的 3 秒采样帧 / 更长时间的变化帧序列；
-/// 每帧只存结构化摘要 + 载荷原文，内存量级为几十 KB，安全。
+/// 只约束内存占用，**不是**进 prompt / trace 的条数——后者由 [`ReflexFramePlan`]
+/// 按容量预算从最新帧往前整帧收纳。64 帧覆盖约 3 分钟的 3 秒采样帧 / 更长时间的
+/// 变化帧序列；每帧只存结构化摘要 + 载荷原文，内存量级为几十 KB，安全。
 pub const KEY_FRAME_LIMIT: usize = 64;
+
+/// trace 详情落盘的关键帧 token 上限：每次判定都同步写盘，不能把 64 帧完整载荷
+/// 无界写进 JSONL。按同一套「整帧收纳」规则留最近若干帧，更早的只记条数不展开。
+pub(crate) const TRACE_DETAIL_KEY_TOKENS: usize = 1200;
+/// 普通帧流水在 trace 详情里的 token 上限（5 秒窗口按既有等距抽样覆盖首尾）。
+pub(crate) const TRACE_DETAIL_RECENT_TOKENS: usize = 512;
 
 /// 历史帧区块的引导语：明确「这是过去」的语义，防止模型把历史决策当成当前指令。
 ///
 /// 小脑与大脑共用同一句，避免两处提示词对同一份数据的定性不一致。
 pub const KEY_FRAME_BLOCK_NOTE: &str = "以下为本次会话已发生的关键帧及其当时的决策（时间正序；\
-     越近信息越完整、越远越简略，骨架判据恒保留），仅供辅助判断；\
+     预算不足时只保留最近若干完整帧、更早的整帧丢弃，不做半帧截断），仅供辅助判断；\
      当前状态以本帧刺激为准，不要照搬历史动作。";
 
 /// 四档 token 预算权重，**由近到远** `4:3:2:1`（与 `MemoryIndexTier` 同口径）。
@@ -292,24 +296,23 @@ fn relative_age_label(at_ms: i64, anchor_ms: i64) -> &'static str {
     }
 }
 
-/// 上层算好的分档计划：与 `&[ReflexKeyFrame]`（**时间正序**）一一对应的档位。
+/// 上层算好的保留计划：与帧一一对应，保留的帧恒为 `Full` 完整行。
 ///
-/// `None` = 本轮不进块（预算耗尽且非首帧）。计划是纯函数产物：不读时钟、
-/// 不查库，只依赖调用方给出的预算与帧集，同一次渲染逐字节稳定。
+/// `None` = 本轮不进块（预算耗尽，更旧的整帧丢弃；最新帧永不丢）。纯函数产物：
+/// 不读时钟、不查库，只依赖调用方给出的总预算与帧集，同一次渲染逐字节稳定。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReflexFramePlan {
-    /// 与帧一一对应的档位（时间正序）。
+    /// 与帧一一对应的档位（时间正序）；保留项恒为 `Full`。
     pub tiers: Vec<Option<ReflexFrameTier>>,
     /// T0：最新帧时间戳（毫秒），供相对时间标签使用。
     pub anchor_ms: Option<i64>,
 }
 
 impl ReflexFramePlan {
-    /// 由近到远、预算驱动的阶梯式分档：从最新帧往最旧帧累加，4 份配额用满切 3 份，
-    /// 再满切 2 份、1 份，最后一档也满即停止（更早的帧不进块）。
+    /// 从最新帧往前整帧收纳：单帧原样计价，装不下就停，更早的帧整帧不进块。
     ///
-    /// - `budget_tokens = None` ⇒ 容量未配置，全部按 `Full` 且不裁（不猜预算）。
-    /// - 单行超所在档配额时仍让这一行落地（随后立即切档/停止），绝不跳过最新帧。
+    /// - `budget_tokens = None` ⇒ 容量未配置，全部保留且不截（不猜预算）。
+    /// - 最新帧单行就超预算也照留（不能把当前现场丢掉），随后立即停止。
     pub fn build(frames: &[ReflexKeyFrame], budget_tokens: Option<usize>) -> Self {
         let anchor_ms = frames.last().map(|frame| frame.at_ms);
         let mut tiers = vec![None; frames.len()];
@@ -317,46 +320,29 @@ impl ReflexFramePlan {
             tiers.fill(Some(ReflexFrameTier::Full));
             return Self { tiers, anchor_ms };
         };
-        let quotas = frame_tier_quotas(budget);
-        let mut ordinal = 0usize;
         let mut used = 0usize;
         for index in (0..frames.len()).rev() {
-            loop {
-                let tier = ReflexFrameTier::ALL[ordinal];
-                let line = frames[index].render_within(tier, anchor_ms, Some(quotas[ordinal]));
-                let cost = estimate_tokens(&line);
-                if used + cost <= quotas[ordinal] {
-                    tiers[index] = Some(tier);
-                    used += cost;
-                    break;
-                }
-                if ordinal + 1 < ReflexFrameTier::ALL.len() {
-                    ordinal += 1;
-                    used = 0;
-                    continue; // 同一帧在新档重新渲染、重新计价
-                }
-                // 最后一档：该档还没落地任何行时仍放这一帧，避免整块为空；随后停止。
-                if used == 0 {
-                    tiers[index] = Some(tier);
-                }
-                return Self { tiers, anchor_ms };
+            let line = frames[index].render_line(ReflexFrameTier::Full, anchor_ms);
+            let cost = estimate_tokens(&line);
+            if used > 0 && used + cost > budget {
+                break;
             }
+            tiers[index] = Some(ReflexFrameTier::Full);
+            used += cost;
         }
         Self { tiers, anchor_ms }
     }
 
-    /// 渲染成按时间正序排列的上下文行；`item_tokens` 由调用方按模型容量分配。
-    /// 每帧用**自己档位的配额**裁剪（与 `build` 的计价口径一致），不是共享总预算。
-    pub fn render_lines(frames: &[ReflexKeyFrame], item_tokens: Option<usize>) -> Vec<String> {
-        let plan = Self::build(frames, item_tokens);
-        let quotas = item_tokens.map(frame_tier_quotas);
+    /// 渲染成按时间正序排列的**完整**上下文行；`budget_tokens` 是整块总预算。
+    /// 不再逐帧截载荷——预算只决定「留几帧」，不决定「一帧留多少」。
+    pub fn render_lines(frames: &[ReflexKeyFrame], budget_tokens: Option<usize>) -> Vec<String> {
+        let plan = Self::build(frames, budget_tokens);
         frames
             .iter()
             .zip(plan.tiers)
             .filter_map(|(frame, tier)| {
-                let t = tier?;
-                let quota = quotas.map(|qs| qs[t.ordinal()]);
-                Some(frame.render_within(t, plan.anchor_ms, quota))
+                tier?;
+                Some(frame.render_line(ReflexFrameTier::Full, plan.anchor_ms))
             })
             .collect()
     }
@@ -525,6 +511,12 @@ impl ReflexRecentFrameBuffer {
             .collect()
     }
 
+    /// trace 详情专用的有界渲染：5 秒窗口本来就短，这里再按固定 token 上限
+    /// 等距抽样，避免每次判定都把整段流水无界写进 JSONL。
+    pub fn render_trace_lines(&self) -> Vec<String> {
+        self.render_lines(Some(TRACE_DETAIL_RECENT_TOKENS))
+    }
+
     /// 渲染成可整块注入的提示词正文：引导语 + 按预算抽样的流水行。
     pub fn render_block(&self, budget_tokens: Option<usize>) -> String {
         let mut out = RECENT_FRAME_BLOCK_NOTE.to_string();
@@ -591,12 +583,27 @@ impl ReflexKeyFrameBuffer {
             .is_empty()
     }
 
-    /// 渲染成按时间正序排列的上下文行；`item_tokens` 由调用方按模型容量分配。
-    pub fn render_lines(&self, item_tokens: Option<usize>) -> Vec<String> {
-        ReflexFramePlan::render_lines(&self.recent(), item_tokens)
+    /// 渲染成按时间正序排列的完整上下文行；`budget_tokens` 是整块总预算。
+    pub fn render_lines(&self, budget_tokens: Option<usize>) -> Vec<String> {
+        ReflexFramePlan::render_lines(&self.recent(), budget_tokens)
     }
 
-    /// 渲染成可整块注入的提示词正文：引导语 + 按预算分档的关键帧（含当时决策）。
+    /// trace 详情专用的有界渲染：从最新帧往前**整帧**收纳（保留的帧一字不截），
+    /// 预算装不下的更早帧只留一行条数说明，不写进每条 trace。
+    /// 会话缓存仍是完整的 64 帧——需要明细时可临时从运行态读，不靠落盘快照。
+    pub fn render_trace_lines(&self) -> Vec<String> {
+        let frames = self.recent();
+        let mut lines = ReflexFramePlan::render_lines(&frames, Some(TRACE_DETAIL_KEY_TOKENS));
+        if lines.len() < frames.len() {
+            lines.push(format!(
+                "…另有 {} 帧更早关键帧未在详情展开（整帧仍在本会话缓存）",
+                frames.len() - lines.len()
+            ));
+        }
+        lines
+    }
+
+    /// 渲染成可整块注入的提示词正文：引导语 + 按预算整帧收纳的关键帧（含当时决策）。
     pub fn render_block(&self, item_tokens: Option<usize>) -> String {
         let mut out = KEY_FRAME_BLOCK_NOTE.to_string();
         for line in self.render_lines(item_tokens) {

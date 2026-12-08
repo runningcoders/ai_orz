@@ -137,7 +137,7 @@ fn within_budget_cuts_payload_but_keeps_skeleton() {
 }
 
 #[test]
-fn plan_degrades_older_frames_and_stops_when_budget_exhausted() {
+fn plan_keeps_whole_frames_newest_first_and_drops_older() {
     let signal = signal_at(1000);
     let frames: Vec<_> = (1..=5)
         .map(|round| {
@@ -152,19 +152,19 @@ fn plan_degrades_older_frames_and_stops_when_budget_exhausted() {
     let plan = ReflexFramePlan::build(&frames, None);
     assert!(
         plan.tiers.iter().all(|t| *t == Some(ReflexFrameTier::Full)),
-        "容量未配 ⇒ 不猜预算，全部 Full"
+        "容量未配 ⇒ 不猜预算，全部完整保留"
     );
     let tight = ReflexFramePlan::build(&frames, Some(40));
-    assert_eq!(tight.tiers.len(), 5);
+    assert!(tight.tiers[4].is_some(), "最近帧恒在，不被整块丢弃");
     assert!(
-        tight.tiers[4].is_some(),
-        "最近帧恒在——预算再小也保住骨架，不被整块丢弃"
+        tight.tiers.iter().filter(|t| t.is_some()).count() < 5,
+        "预算不足时更早的帧整帧丢弃，不降级不截半帧"
     );
     assert_eq!(tight.anchor_ms, Some(1000), "T0 = 最新帧时间戳");
 }
 
 #[test]
-fn plan_degrades_monotonically_from_near_to_far() {
+fn plan_never_clips_a_kept_frame() {
     let signal = SensorSignal {
         at_ms: 1000,
         ..SensorSignal::new("screen", "frame", json!({"detail": "中".repeat(120)}))
@@ -179,27 +179,17 @@ fn plan_degrades_monotonically_from_near_to_far() {
             )
         })
         .collect();
-    // 中等预算：近帧 Full 保载荷、远帧降到低档（丢载荷/辅助字段）。
-    let plan = ReflexFramePlan::build(&frames, Some(260));
-    let present: Vec<_> = plan.tiers.iter().flatten().copied().collect();
-    assert!(
-        present.len() >= 2,
-        "中等预算应至少留两帧，才能观察由近到远的分档（实际 tiers={:?}）",
-        plan.tiers
-    );
-    // 时间正序：越靠后（越近）档位序号越小（越清晰）；不出现远帧比近帧更清晰的反转。
-    for pair in present.windows(2) {
-        assert!(
-            pair[0].ordinal() >= pair[1].ordinal(),
-            "越远信息越少：{:?} 不应比 {:?} 更清晰",
-            pair[0],
-            pair[1]
-        );
-    }
-    // 最近帧的渲染行应含载荷；若最远帧也在块里，其载荷字节数不应超过最近帧。
     let lines = ReflexFramePlan::render_lines(&frames, Some(260));
-    assert!(!lines.is_empty(), "分档后应产出上下文行");
-    assert!(lines.last().unwrap().contains("payload="), "近帧保留载荷");
+    assert!(!lines.is_empty(), "至少保留最近一帧");
+    assert!(lines.len() < 5, "预算不足应丢弃更早的整帧");
+    assert!(
+        lines.last().unwrap().contains("payload="),
+        "保留帧带完整载荷"
+    );
+    assert!(
+        lines.iter().all(|line| !line.contains('…')),
+        "保留帧不做半帧截断（实际：{lines:?}）"
+    );
 }
 
 #[test]
@@ -296,9 +286,42 @@ fn render_block_states_history_and_includes_prior_decision() {
     let block = buffer.render_block(None);
     assert!(block.contains("历史"), "必须显式说明这是历史帧");
     assert!(block.contains("当时的决策"));
-    assert!(block.contains("越近信息越完整"), "必须说明信息密度分层");
+    assert!(block.contains("整帧丢弃"), "必须说明整帧保留口径");
     assert!(block.contains("round=1"));
     assert!(block.contains("ts=1000"));
     assert!(block.contains("source=ruleset"));
     assert!(block.contains("candidates=[game_action_wait(0)]"));
+}
+
+#[test]
+fn trace_lines_are_bounded_but_kept_frames_stay_whole() {
+    let signal = SensorSignal {
+        at_ms: 1000,
+        ..SensorSignal::new("screen", "frame", json!({"detail": "中".repeat(120)}))
+    };
+    let buffer = ReflexKeyFrameBuffer::new();
+    for round in 1..=24 {
+        buffer.observe(ReflexKeyFrame::new(
+            round,
+            ReflexFrameKind::Sample,
+            &signal,
+            &decision("game_action_wait"),
+        ));
+    }
+    let lines = buffer.render_trace_lines();
+    assert!(
+        lines.len() < 24,
+        "落盘详情必须有界，实际 {} 行",
+        lines.len()
+    );
+    assert!(
+        lines.last().unwrap().contains("未在详情展开"),
+        "未展开的帧要留条数说明"
+    );
+    assert!(
+        lines[..lines.len() - 1]
+            .iter()
+            .all(|line| !line.contains('…')),
+        "保留帧必须是整帧原样，不做半帧截断"
+    );
 }

@@ -1,23 +1,24 @@
 # 游戏接入指南
 
-> **元技能**：把一款外部游戏翻译成本系统可运行的 Reflex 能力（具体游戏技能 + 输入协议 + 规则集 + 产物索引）。「把游戏接进来 / 建 Reflex 技能 / 写 game.protocol.json」时读全文；具体某款游戏怎么玩不在这里。
+> **元技能**：把一款外部游戏翻译成本系统可运行的 Reflex 能力（具体游戏技能 + 输入协议 + 动态决策脚本 + 产物索引）。「把游戏接进来 / 建 Reflex 技能 / 写 game.protocol.json / 写 script.rhai」时读全文；具体某款游戏怎么玩不在这里。
 >
 > 读法：先过第 0 节检查表，再按第 4 节流程执行；字段以第 3 节为准，出问题查第 7 节诊断矩阵。
 >
-> **平台无关**：本指南不假定任何具体游戏平台（CLI / HTTP / 桌面脚本等）。平台特有的命令、参数、目录、环境变量与凭据，由该平台自身的操作手册或用户提供；本指南只规定两件事——**通过什么方式取数**（工具 + poll / 外部信号、`stdout` 解析规则）与**取到后转成什么内部格式**（`game.protocol.json` / 规则集 / `artifact.json` / 运行态产物）。凡是样例里的尖括号占位，都不是可直接照抄的平台值。
+> **平台无关**：本指南不假定任何具体游戏平台（CLI / HTTP / 桌面脚本等），也不假定任何游戏的输出结构。平台特有的命令、参数、目录、环境变量与凭据，由该平台自身的操作手册或用户提供；本指南只规定两件事——**通过什么方式取数**（工具 + poll / 外部信号）与**取到后怎么交给决策脚本**（`script.rhai` / `game.protocol.json` / `artifact.json`）。游戏状态怎么解析、哪些字段重要、语义是什么，由**决策脚本自己**处理；协议只声明动作绑定，不再替脚本解析状态。
 
 ## 0. 接入前检查表（缺一不可）
 
 | # | 前置 | 硬约束 | 不满足的后果 |
 |---|------|--------|--------------|
-| 1 | 技能类别 | `category = reflex_manual`；从零建必须走「普通 category 建 → 写 `reflex.ruleset.json` → 改 `reflex_manual` → 重写 `reflex.ruleset.json`」两段式（见 §4 第 6 步） | 直接以 `reflex_manual` 建会报缺 `reflex.ruleset` 声明 / 规则集不存在 |
+| 1 | 技能类别 | `category = reflex_manual`；从零建走「普通 category 建 → 改 `reflex_manual` → 写 `reflex.script.rhai`」三步（见 §4 第 6 步） | 直接以 `reflex_manual` 建会报缺 `reflex.script` 声明 / 脚本源 |
 | 2 | 技能名 | **等于 `game_id`**（大小写不敏感），且已安装给该 Agent 可见 | 协议被跳过，`protocol.json` 为空 |
 | 3 | 外部工具 | 先在常规模式 `create_tool` 并挂 `reflex` tag | Reflex 拿不到工具；场景内禁止造工具，缺失时必须停下来引导用户 |
 | 4 | 协议 | `game.protocol.json.game_id` == 技能 name；`bindings` 只写 6 个 action_key | 动作无法翻译；多余 binding 是死配置 |
-| 5 | 发布 | 写 `work/reflex/` 四份文件，再注册 `artifact.json`（name=`reflex-artifact`，带 project/task） | 只注册正文不会发布；缺文件会以空正文发布 |
-| 6 | 单局 | 一个 Agent 同时只服务一款游戏 | 后一次产物覆盖前一次；换游戏先退出 Reflex |
-| 7 | 开局能力 | 非对局操作（开局、匹配、结算确认）不在 `GameAction` 封闭 IR 内，须由用户或大脑通过外部工具 / 平台操作完成 | Reflex 只会输出 6 个游戏内动作；没人开局就永远空转，别把 `start` 写进 binding |
-| 8 | CLI 取数一致 | 调研期用 `shell_exec` 跑命令会改写 HOME；注册成标准 Shell 工具后不再覆盖，调研必须显式对齐沙箱外父进程的真实 HOME（HTTP 工具无此问题） | 按另一套配置/数据调研，产物基于错误事实生成 |
+| 5 | 决策脚本 | 技能侧 `reflex.script.rhai`（长期源，自动落脚本资产 `<game_id>.script` + 回写 `reflex.script` 声明）+ 运行态 `work/reflex/script.rhai`；必须提供 `fn decide(input)`，输出遵守 §3.2 | 编译失败拒绝落库 / 拒绝发布；运行期非法输出降级到大脑 |
+| 6 | 发布 | 写 `work/reflex/` 下的 `manual.md`、`game_manual.md`、`script.rhai`、`artifact.json`，再注册 `artifact.json`（name=`reflex-artifact`，带 project/task） | 只注册正文不会发布；缺 `script.rhai` 或内容为空会拒绝发布 |
+| 7 | 单局 | 一个 Agent 同时只服务一款游戏 | 后一次产物覆盖前一次；换游戏先退出 Reflex |
+| 8 | 开局能力 | 非对局操作（开局、匹配、结算确认）由脚本 `route: "brain"` 交给大脑调工具完成 | 脚本只会输出协议动作；没人开局就永远空转，别把 `start` 写进 binding |
+| 9 | CLI 取数一致 | 调研期用 `shell_exec` 跑命令会改写 HOME；注册成标准 Shell 工具后不再覆盖，调研必须显式对齐沙箱外父进程的真实 HOME（HTTP 工具无此问题） | 按另一套配置/数据调研，产物基于错误事实生成 |
 
 > `game` tag 只影响检索；加载只看 `category` + 名称 + 可见性。
 
@@ -27,13 +28,13 @@
 |---|---|---|
 | 玩法、状态字段、动作键、对局管理 | 外部游戏 / 其所属平台 | 不抄进本系统；由平台手册或用户提供具体取数参数与动作参数 |
 | 游戏概念（规则 / 状态 / 动作 / 目标） | 本体 `game_*` | 只引用 term_key，不造词 |
-| 跨游戏动作意图 | `GameAction` IR | 规则集只产出 3 种 |
-| 决策逻辑 | 规则集 | 产出源码 + 运行时树 |
+| 跨游戏动作意图 | `GameAction` IR | 协议只绑定 6 个动作键 |
+| **决策逻辑** | **动态脚本 `script.rhai`** | 脚本自己解析游戏输出、返回结构化决策；**所有判断都显式写在脚本里**，框架不提供隐式兜底 |
 | 动作 → 输入 | `game.protocol.json` | 产出 IDL |
-| 状态拉取 | `artifact.json.poll` | 声明工具 / 间隔 / 信号形状 |
+| 状态拉取 | `artifact.json.poll` | 声明工具 / 初始间隔 / 信号形状 |
 | 外部工具 | 平台工具 `tool:<name>` | 只按全局唯一 name 引用 |
 
-一句话：**「怎么玩」在外部，「怎么想、怎么翻译、怎么接」在我们。**
+一句话：**「怎么玩」在外部，「怎么解析、怎么想、怎么翻译」在脚本；框架只定输入输出协议。**
 
 ## 2. 两套文件：长期源 vs 当前运行态
 
@@ -41,18 +42,23 @@
 |---|---|---|---|
 | `skill.md`（战术理念） | `manual.md`（战术手册） | Agent 写 | 重新注册索引后 |
 | —— | `game_manual.md`（操作全集） | Agent 写 | 同上 |
-| `reflex.ruleset`（声明：**一行**规则集 name） | —— | 写 `reflex.ruleset.json` 时框架同步 | 建技能时必带 |
-| `reflex.ruleset.json`（规则集源：`{name,tree}` 信封） | `ruleset.json`（执行树） | Agent 写同一棵树 | 同上 |
+| `reflex.script.rhai`（**脚本长期源**） | `script.rhai`（**决策主路径**） | Agent 写 | 写技能时联动落库；写运行态后重注册索引生效 |
+| `reflex.script`（声明：**一行**脚本资产 id） | —— | 写 `reflex.script.rhai` 时框架同步 | 建技能时必带 |
 | `game.protocol.json`（IDL） | `protocol.json`（只读快照） | **框架自动编译** | 协议变更事件 / 重新发布 |
 | `artifact.json`（索引） | 任务产物 `reflex-artifact` | Agent 写 + 注册 | 注册即触发编译发布 |
 
-⚠️ **只有 `protocol.json` 是自动编译的**；其余三份正文必须手写进 `work/reflex/`，缺文件会以空正文发布（不报错，表现为无规则命中、只能走小脑 / 兜底）。
+> 旧版 `reflex.ruleset` / `reflex.ruleset.json` / `ruleset.json` **已完全移除**，运行时不再读取；存量技能必须把逻辑迁移进 `reflex.script.rhai` 并删除旧声明。
 
-⚠️ **技能源 ≠ 当前对局**：`reflex.ruleset.json` 只联动配置中心三表，运行时执行的是产物 `ruleset.json`（`expand_inline`，不查三表）。改战术 / 规则要同时同步运行态并重新注册索引。
+⚠️ **只有 `protocol.json` 是自动编译的**；`manual.md` / `game_manual.md` / `script.rhai` 必须手写进 `work/reflex/`。缺 `script.rhai` 或内容为空会**拒绝发布**（不再以空正文落库）；没有脚本 = 主路径没有决策逻辑，无法运行。
 
-⚠️ **`reflex.ruleset` 与 `reflex.ruleset.json` 是两个文件**：前者内容是一行纯文本 name（引用哪套规则集），后者是 `{name, tree}` 信封（规则集内容）。`create_skill(category=reflex_manual)` 的 imports **必须带 `reflex.ruleset` 声明**，且该 name 对应的规则集须已存在于策略配置中心；只传 `reflex.ruleset.json` 会报「反射技能必须提供 reflex.ruleset 子文件声明规则集名」。写 `reflex.ruleset.json` 才会联动落三表并自动补写声明文件。
+⚠️ **技能源 ≠ 当前对局**：运行时执行的是产物 `script.rhai`，不是技能目录里的源文件。改脚本 / 战术要同时同步运行态并重新注册索引。
 
-> 路径口径：`fs_write` 用 `reflex/manual.md` 这类**相对工作目录**（`users/{uid}/agents/{agent_id}/work/`）的路径；`register_artifact_from_path` 的 `source_path` 相对其上一级私有根 `users/{uid}/agents/{agent_id}/`，因此要带 `work/` 前缀：`work/reflex/artifact.json` 正是 `fs_write` 写下的 `reflex/artifact.json`。两者必须同属该 Agent 私有目录，越界会被拒。
+⚠️ **脚本存哪里（两级）**：
+- **长期源**：`update_skill_file_content("reflex.script.rhai", <源码>)`。框架会先编译，再 upsert 一份 `kind='script'` 的策略资产（id 默认 `<game_id>.script`，已有 `reflex.script` 声明时沿用声明），并自动回写 `reflex.script` 声明；编译失败直接拒绝，不落库。
+- **当前运行态**：`work/reflex/script.rhai`（随任务产物 `reflex-script` 落库，可会话内随时改、立即生效，**调试期不写 DB**）。只有在「退出 Reflex / 用户要求总结」时才把定稿脚本用 `update_skill_file_content` 写回技能长期源。
+- 下一局复用：先读技能 `reflex.script.rhai`，再 `fs_write` 到 `work/reflex/script.rhai`，重新注册索引即可。
+
+> 路径口径：`fs_write` 用 `reflex/script.rhai` 这类**相对工作目录**（`users/{uid}/agents/{agent_id}/work/`）的路径；`register_artifact_from_path` 的 `source_path` 相对其上一级私有根 `users/{uid}/agents/{agent_id}/`，因此要带 `work/` 前缀：`work/reflex/artifact.json` 正是 `fs_write` 写下的 `reflex/artifact.json`。两者必须同属该 Agent 私有目录，越界会被拒。
 
 ## 3. 字段契约
 
@@ -78,81 +84,193 @@
 ```
 
 - `game_id` 必须等于技能 name；`version` 随协议升级递增。
-- `args` 的键和值**由外部平台定义**（不同平台可能是命令参数、请求体字段或其他形式）；本系统只把它原样渲染进工具调用，不解释其语义。不要从别的项目照抄 `args`。
+- `args` 的键和值**由外部平台定义**；本系统只把它原样渲染进工具调用，不解释其语义。
 - `bindings` 实际只用 6 个 key：`game_action_move.up/.down/.left/.right`、`game_action_interact`、`game_action_wait`。
-- ⚠️ 内部动作是**封闭 IR**：绑定可以随外部游戏增删（`version` 递增），但 key 不能超出这 6 个；要新增内部动作必须先改代码（`GameAction` / `action_key` / serde），只改协议 JSON 不会让规则集产出它。
+- ⚠️ 内部动作是**封闭 IR**：key 不能超出这 6 个；要新增内部动作必须先改代码（`GameAction` / `action_key` / serde）。
 - 值是一串 `GameInput`；**空数组 = 有意不输入**，与未声明不同。
-- `GameInput` 只有 `target` / `hold_ms` / `args`；只有 `target: "tool:<name>"` 才是工具调用，其余留给未来直连后端，本系统不解释。
-- **动作组怎么下发由协议 `batch` 决定**：声明了就走该工具一次提交（动作名从单动作 binding 的 `args.op` 推导，`{actions}` 用 `separator` 拼接）；没声明就按 bindings 逐条单发。协议必须写清楚用哪个工具批量提交，别让执行层猜。
+- `GameInput` 只有 `target` / `hold_ms` / `args`；只有 `target: "tool:<name>"` 才是工具调用。
+- **动作组怎么下发由协议 `batch` 决定**：声明了就走该工具一次提交；没声明就按 bindings 逐条单发。
+- ⚠️ `state` 段现在**不是脚本主路径的必需项**：脚本拿到的是游戏原始 `payload`，自己解析。旧规则集 / 大脑现场需要投影时才声明 `state`；不写不影响脚本。
 
-### 3.2 规则集（源与运行时树同一格式）
+### 3.2 决策脚本 `script.rhai`（主路径）
 
-- 信封 `{"name":"<规则集名>","tree":<根树>}`；名字非空、不得以 `builtin.` 开头。
-- 叶子：`{"Check":...}` / `{"Act":...}` / `{"Acts":[...]}`（动作组）；`{"Policy":"<id>"}` 需要引擎注册 judgement——**产物树运行时是 NoopJudgement、恒 false，接入时不要用**。
-- 组合：`Select`（声明顺序即优先级）/ `Sequence` / `While`（`[条件, 循环体]`）/ `Timeout`（`[秒数, 子树]`）。
-- 产物树**禁用 `Ref`**（运行时索引为空，直接报 MissingRef）、**禁用 `{"Action":...}`**（那是引擎 serde 格式）。
-- `Check`：字符串 `"dx"` 是 bool 事实简写；对象 `{"fact":"dx","op":{"Gte":1}}` 是完整比较。算子只有 `Bool / Eq / Gte / Lt / In / GteField / LtField`。
-- `Act` 取 `GameAction` serde 名：`"Wait"` / `"Interact"` / `{"Move":"Left"}`（方向 `Up/Down/Left/Right`），**不是** `game_action_*` 协议键。`Acts` 是同形态数组，一轮命中产出多个动作，按声明顺序整体下发。
-- ⚠️ **历史按动作组记录，不是单动作**：`hist_repeat_n` / `hist_oscillating` 比较的「动作」是整组 `action_keys` 拼成的字符串。`Acts` 下 `["left","right"]` 与 `["left","up"]` 是两条不同的历史条目；「连续 4 帧同动作」指连续 4 帧发**完全相同的组**，不是某一成员相同。单 `Act` 才等价于单动作比较。
-- `*Field` 的阈值从 init facts 取；用它前先 `{"Check":{"fact":"cfg.x","op":{"Gte":1}}}` 守卫，否则阈值为 0 会恒命中。
+脚本是「胶水层」：**一面朝我们的固定协议，一面朝游戏**。
 
-#### 3.2.1 三层策略语言（规则直出 → 问小脑 → 问大脑改策略）
-
-规则集不只是「命中即出招」的查表器，它是**可由大脑编写、能自我调整的策略语言**。同一棵规则树里能表达三层判断：
-
-| 层 | 动作 | 谁决策 | 典型场景 |
-|---|---|---|---|
-| ① 实打实命中 | `Act` / `Acts`（游戏动作） | 规则集直返，零 LLM | 下意识反应：有敌人在左就往右 |
-| ② 见招拆招 | `"AskCerebellum"`（元动作） | 规则集写守护条件，命中后强制升级小脑 | 历史显示卡住/振荡/撞墙，规则本身拿不准 |
-| ③ 调整策略 | `"AskBrain"`（元动作） | 同场景反复升级小脑仍无改善 → 大脑重写规则 | 策略本身有问题，需要改规则树 |
-
-**元动作**（serde 形态为字符串，不是 `game_action_*` 协议键）：
-- `{"Act":"AskCerebellum"}` — 本帧强制走小脑裁决，**压过「规则意见明确」直返**；不翻译协议、不下发工具。
-- `{"Act":"AskBrain"}` — 产出 `needs_brain`（理由 `StrategyStuck`），宿主转大脑重写策略；当前场景的小脑计数清零重计。
-
-**历史 facts**（`Check` 可直接读的顶层标量，由运行时从会话内历史决策窗口注入）：
-
-| fact | 含义 |
-|---|---|
-| `hist_repeat_n` | 末尾连续相同**动作组**的帧数（含本帧；4 = 连续 4 帧发完全相同的组） |
-| `hist_oscillating` | 最近 4 帧呈 `A→B→A→B` 来回重试时为 1 |
-| `hist_revisit_n` | 当前场景在已存历史帧中的出现次数（含本帧） |
-| `hist_scene_cerebellum_n` | **当前场景**累计的小脑判定次数（每次升级小脑 +1，`AskBrain` 后清零） |
-
-⚠️ 场景键 = `signal.kind`（一次 Reflex 会话内 game_id 固定）。所以「同场景」= 同一类刺激。历史 facts 在决策前注入；payload 平铺在前、这里覆盖，避免与游戏字段撞名用 `hist_` 前缀。
-
-⚠️ **历史容量 = 秒数 × 帧率，算出来的，大脑可调**：时间跨度是 `artifact.json` 的 `history_window_ms`（毫秒，缺省 30000 = 前 30 秒，钳在 [1000, 300000]），`fs_write` 改它即热更新、下一帧生效；帧率取 `poll.interval_ms`（小脑调参也同步）。**容量 = `ceil(history_window_ms ÷ interval_ms)`**：30 秒 @ 150ms = 200 帧，@ 100ms = 300 帧。⚠️ **淘汰只按数量，不按时间**：帧数没超容量就一帧不踢；偶尔卡顿导致帧数变少（低于容量）也全部保留——容量按配置帧率算，不因实际卡顿缩水，「走一步停一会儿」的稀疏历史照样能识别 `hist_oscillating` / `hist_repeat_n`。历史帧不带时间戳，facts 看的是全部已存帧。
-
-⚠️ **三个易踩的语义边界**：
-- **历史按动作组记录，不是单动作**：见 §3.2；`hist_repeat_n` 比较的是整组动作键序列。
-- **元动作本身也进历史窗口**：`AskCerebellum` / `AskBrain` / 小脑的 `brain_intervene` 都会作为一条历史条目记下（键是 `reflex.ask_*` / `brain_intervene`）。它们会打断「连续同动作」计数——所以写 `hist_repeat_n Gte 4` 时，中间只要升过一次小脑就归零重数。这是阈值下限的来源：卡住判据不要用「连续 N 帧同动作」去等一个已被元动作打断的序列，要用 `hist_oscillating` / `hist_scene_cerebellum_n`。
-- **单一 `signal.kind` 时 `hist_revisit_n` 是常量**：绝大多数游戏只有一个 kind（如 `state`/`frame`），此时窗口内每帧都是同场景，`hist_revisit_n` 恒等于「窗口内已记帧数」，**它不携带任何卡住信息**。别把它写进绕圈判据；只有在游戏会产出多种 kind（如 `frame` 与 `enemy_near` 交替）时它才有区分度。
-
-**守护写法示例**（顺序放进 `Select`，声明顺序即优先级）：
-
-```json
-{"Select": [
-  {"Sequence": [
-    {"Check": {"fact": "hist_scene_cerebellum_n", "op": {"Gte": 3}}},
-    {"Act": "AskBrain"}
-  ]},
-  {"Sequence": [
-    {"Check": {"fact": "hist_oscillating", "op": {"Gte": 1}}},
-    {"Act": "AskCerebellum"}
-  ]},
-  {"Sequence": [
-    {"Check": {"fact": "can_right", "op": {"Gte": 1}}},
-    {"Act": {"Move": "Right"}}
-  ]},
-  {"Act": "Wait"}
-]}
+```text
+fn decide(input) -> Map
 ```
 
-这段的意思：同场景问小脑已 ≥3 次 → 请大脑重写策略；否则出现 A→B→A→B 振荡 → 交给小脑见招拆招；否则走正常游戏动作。阈值（3 次、4 帧振荡）**由大脑写进规则里**，不在代码里写死——大脑发现策略失效时自己 `fs_write` 改 `ruleset.json` 调阈值或加分支，下一帧生效。
+输入（框架固定，不解析、不截断 `payload`）：
 
-⚠️ 元动作不参与协议绑定，`bindings` 里**不要**给 `reflex.ask_*` 写映射；它们由决策层拦截，不会变成工具调用。元动作命中时不再被当作「协议未声明的非法动作」剔除。
+```rhai
+input = #{
+  signal: #{
+    source: "game",           // 信号来源
+    kind: "state",            // 刺激类型
+    at_ms: 1730000000000,     // 产生时间
+    payload: #{ ... }         // 游戏原始输出，脚本自己解析
+  },
+  context: #{
+    game_id: "bomberman",
+    game_name: "炸弹人",
+    build: "b...",            // 产物内容摘要
+    round: 42,                // 会话内第几次判定
+    session_id: "...",
+    protocol_actions: ["game_action_move.up", "..."],
+    poll_interval_ms: 150     // 当前基线（可空）
+  },
+  actions: [ "..." ]          // 协议允许的动作键，等价于 context.protocol_actions
+}
+```
 
-### 3.3 `artifact.json`
+输出（字段均可选，除 `route` 与 `act` 的 `actions`）：
+
+| 字段 | 含义 |
+|---|---|
+| `route` | `act`（缺省）/ `cerebellum` / `brain` / `wait` |
+| `actions` / `action` | 动作组（协议 action_key）；`route=act` 必填 |
+| `reason` | 本次判据，写入 trace |
+| `hint` | `cerebellum` / `brain` 时给模型的关键信息（你自己解析出来的局面） |
+| `options` | `cerebellum` 的候选动作键；空 = 协议动作全集 |
+| `confidence` | 小脑/大脑介入的置信度（0~1） |
+| `brain_reason` | `flow`（流程操作）或 `strategy`（策略失效） |
+| `scene` | 大脑去重场景；空 = `source:kind` |
+| `poll_interval_ms` | 直接改会话拉取节奏；`0` = 暂停 |
+| `needs_reflection` | 标记本帧值得复盘 |
+
+**输入输出必须对齐的字段（写脚本前逐项核对）**：
+
+| 脚本侧 | 对齐到 | 硬约束 |
+|---|---|---|
+| `context.game_id` | 技能 name / `game.protocol.json.game_id` | 大小写不敏感相等；不一致协议会被跳过 |
+| `context.protocol_actions` / 顶层 `actions` | `game.protocol.json.bindings` 的 key | 动作白名单的唯一来源，脚本不要自己造 key |
+| `output.actions` / `output.action` | 同上动作键 | 每帧校验；协议外 key、元动作哨兵一律拒绝并上报大脑 |
+| `output.hint` / `options` / `confidence` | 小脑（`route=cerebellum`） | `hint` 写脚本解析后的局面，不要再让框架猜 payload 字段 |
+| `output.scene` / `brain_reason` | 大脑去重（`route=brain`） | `flow`=开局/匹配/结算，`strategy`=策略失效 |
+| `output.poll_interval_ms` | `artifact.json.poll.interval_ms`（初始基线） | 运行期覆盖基线；`0`=暂停；下限 100ms |
+| `output.reason` / `note()` | trace | 只留痕，不参与路由 |
+| `output.needs_reflection` | 复盘标记 | 写入 trace，不影响本帧执行 |
+
+路由语义：
+
+- `act`：直接下发动作组。框架校验每个 key 都在当前协议 `bindings` 内；不在则降级。
+- `cerebellum`：脚本只给 `hint` + `options`，由小脑在候选里选；小脑仍可选 `brain_intervene` /
+  `update_strategy`。小脑不可用时**直接上报大脑**，不做动作兜底。
+- `brain`：直接交大脑。流程操作（开局/匹配/结算）用 `brain_reason: "flow"`；策略反复失效用
+  `"strategy"`。`hint` 就是大脑看到的现场，不要再让框架猜字段。
+- 脚本抛错 / 输出违反协议：说明脚本本身有问题，**直接上报大脑**，不再用任何规则集接盘。
+- `wait`：原地等待。
+
+宿主函数（脚本内直接调用）：
+
+| 函数 | 用途 |
+|---|---|
+| `mem_get(key)` / `mem_set(key, value)` / `mem_exists(key)` / `mem_clear(key)` | 会话级工作记忆 |
+| `mem_incr(key, delta)` / `mem_push_bounded(key, value, max)` | 计数 / 有界日志 |
+| `note(text)` | 写一条复盘备注（进 trace，不参与决策） |
+
+⚠️ **记忆按会话隔离、按 build 自动重置**：新策略不会继承旧策略的计数。要跨会话沉淀就写回产物 / 技能，不要依赖记忆。
+
+⚠️ **沙箱**：没有 IO / 网络 / 时间 / 随机 / `eval` / `import`；单次执行有操作数与容器大小上限。脚本死循环会被截断并降级，不会挂死快通道。
+
+示例：
+
+```rhai
+fn decide(input) {
+    let s = input.signal.payload;
+    // 脚本自己认字段：这里假设游戏输出 #{ player: #{x, y}, goal: #{x, y}, phase } 
+    let phase = s.phase;
+    if phase == "menu" {
+        return #{ route: "brain", brain_reason: "flow", hint: "停在主菜单，需要点击开始" };
+    }
+
+    let dx = s.goal.x - s.player.x;
+    let dy = s.goal.y - s.player.y;
+    let actions = [];
+    if dx > 0 { actions.push("game_action_move.right"); }
+    if dx < 0 { actions.push("game_action_move.left"); }
+    if dy > 0 { actions.push("game_action_move.down"); }
+    if dy < 0 { actions.push("game_action_move.up"); }
+    if actions.is_empty() { actions.push("game_action_interact"); }
+
+    // 同一动作连续太多次 → 换招或交给小脑
+    let repeats = mem_incr("repeat", 1);
+    if repeats > 8 {
+        mem_set("repeat", 0);
+        return #{ route: "cerebellum", hint: "原地重复 8 帧，目标位置与可走性见 payload", confidence: 0.7 };
+    }
+    #{ route: "act", actions: actions, reason: "朝目标移动", poll_interval_ms: 150 }
+}
+```
+
+### 3.2.1 Rhai 语法参考（官方文档，写脚本前可随时查阅）
+
+本系统脚本是 **Rhai**（不是 JavaScript / Lua / Python）。版本以仓库 `Cargo.lock` 为准：当前 **1.27.0**，与官方 Book 版本一致。语法不确定时直接查官方文档，不要凭别的语言习惯猜：
+
+| 主题 | 链接 |
+|---|---|
+| Rhai Book 总目录 | https://rhai.rs/book/ |
+| 值与类型 | https://rhai.rs/book/language/values-and-types.html |
+| 变量与作用域 | https://rhai.rs/book/language/variables.html |
+| 语句与表达式 | https://rhai.rs/book/language/statements.html |
+| 函数（`fn`） | https://rhai.rs/book/language/functions.html |
+| 数组 | https://rhai.rs/book/language/arrays.html |
+| 对象 Map（`#{ ... }`） | https://rhai.rs/book/language/object-maps.html |
+| 字符串 | https://rhai.rs/book/language/strings-chars.html |
+| `in` 判断键是否存在 | https://rhai.rs/book/language/in.html |
+| 条件分支（`if` / `switch`） | https://rhai.rs/book/language/if.html · https://rhai.rs/book/language/switch.html |
+| 循环（`for` / `while`） | https://rhai.rs/book/language/for.html · https://rhai.rs/book/language/while.html |
+| 逻辑 / 赋值运算符 | https://rhai.rs/book/language/logic.html · https://rhai.rs/book/language/assignment-op.html |
+| JSON 互转 | https://rhai.rs/book/language/json.html |
+| 错误处理（`try/catch`） | https://rhai.rs/book/language/try-catch.html |
+| Rust API 文档 | https://docs.rs/rhai/1.27.0/rhai/ |
+
+⚠️ **本沙箱与标准 Rhai 的差异**（以本节为准，文档里能用的不代表这里能用）：
+
+- 关闭：`eval` / `import` / `export` / `print` / `debug` / `sleep`；没有 IO、网络、时间、随机数、正则。
+- 只额外提供 §3.2 列出的宿主函数：`mem_get` / `mem_set` / `mem_exists` / `mem_incr` / `mem_push_bounded` / `mem_clear` / `note`。
+- 有操作数、递归深度、字符串 / 数组 / Map 大小上限；死循环会被截断并降级。
+- `payload` 是普通 Map / Array / 标量，按 Rhai 的值语义读写；不存在「JS 对象方法」那套 API。
+
+最小语法速查（都是本系统脚本里实际会用的形态）：
+
+```rhai
+// Map / 数组
+let s = #{ player: #{ x: 1, y: 2 }, phase: "play" };
+if "player" in s { let x = s.player.x; }   // 键不存在时先用 in 判
+let actions = [];
+actions.push("game_action_move.up");
+if actions.len > 0 { /* ... */ }
+if actions.is_empty() { /* ... */ }
+
+// 分支 / 循环
+if s.phase == "menu" {
+    return #{ route: "brain", brain_reason: "flow", hint: "主菜单" };
+} else if s.phase == "play" {
+    for a in actions { note(a); }
+}
+
+// 访问带点号的键（协议字段名含 `.` 时用下标）
+let value = s["some.key"];
+
+// 显式返回：所有异常/未知分支都 return 明确 route
+return #{ route: "wait", reason: "状态未知" };
+```
+
+### 3.3 脚本复用（替代旧规则集）
+
+可复用的判断不再写成规则树，统一沉淀为**脚本资产**：
+
+1. **技能长期源**：`reflex.script.rhai` → 框架编译落库为 `<game_id>.script`（`kind='script'`），技能 `reflex.script` 只记 id。
+2. **当前运行态**：`work/reflex/script.rhai`，随任务产物生效，调试期直接改、不写 DB。
+3. **跨对局复用**：读技能 `reflex.script.rhai` → `fs_write` 到 `work/reflex/script.rhai` → 重新注册索引；按游戏派生新脚本时沿用同一份函数与 `mem_*` 约定。
+4. **脚本内组织**：把可复用的解析 / 判定抽成 Rhai `fn`（如 `parse_state`、`choose_action`），`decide` 只做编排；跨游戏差异用参数或分支隔离，不要把平台细节写死进公共函数。
+5. **状态自持**：历史、重复、振荡一律用 `mem_*` 自己维护；框架不注入 `hist_*`，也不提供任何隐式规则集兜底。
+6. **显式降级**：所有异常分支都要 `return` 明确的 `route`（`cerebellum` / `brain` / `wait`），不要指望框架拿别的策略接盘。
+
+> 规则集已完全移除：存量技能若还带 `reflex.ruleset` / `reflex.ruleset.json`，必须先把逻辑迁移进 `reflex.script.rhai` 并删除旧声明；新建技能只能写脚本。
+
+### 3.4 `artifact.json`
 
 ```json
 {
@@ -160,7 +278,6 @@
   "game_id": "<game_id>",
   "game_name": "<游戏显示名>",
   "skills": ["<game_id>-reflex"],
-  "history_window_ms": 30000,
   "poll": {
     "tool_name": "<取数工具全局名>",
     "args": { "<平台参数名>": "<平台定义的值>" },
@@ -172,50 +289,38 @@
 ```
 
 - `skills` 是技能 **name** 列表；为空时回退用 `game_id` 当技能名。`game_id` 与 `skills` 至少一个非空。
-- `poll.args` 是**直接传给外部取数工具的参数**，内容由平台决定；本系统只要求它能让该工具返回可读的状态快照，不规定参数名。
-- ⚠️ `payload_pointer` 不要照抄成 `/stdout`：Shell / MCP 工具返回 `{"stdout":"<JSON 文本>"}`，pointer 抠出的是**字符串**，facts 平铺只认对象，结果整段状态读不到。这类工具**省略 pointer**，由 runtime 自己解析 `stdout` 里的 JSON 对象后平铺。
-- `reflection` / `manual_draft` / `ruleset_suggestions` 只供复盘参考，**不参与快判**。
+- `poll.args` 是**直接传给外部取数工具的参数**，内容由平台决定。
+- ⚠️ `payload_pointer` 只做**粗取数**：挑出状态根那一坨；字段级解析交给脚本。
+- `reflection` / `manual_draft` 只供复盘参考，**不参与快判**。
 - `build` 与三份正文是宿主内存字段，不写进 JSON。
+- **不再需要 `poll_tune`**：拉取节奏由脚本 `poll_interval_ms` 直接控制；`poll.interval_ms` 只是初始基线。
 - `poll` 可选：低频场景（私信 / 游戏内消息）不填，靠消息投递驱动。
-- `history_window_ms` 可选：历史决策时间跨度（默认 30000 = 前 30 秒，钳在 `[1000, 300000]`）。需要更长上下文时 `fs_write` 调大即热更新，下一帧生效。它与 `poll.interval_ms` 一起算出容量（帧数 = 秒数 × 帧率）；帧数低于容量时不会淘汰，停顿不会退化成「只有一帧」。
-
-### 3.4 poll 与 facts
-
-- `tool_name` 写工具**全局唯一 name**（不是运行时 id）；`args` 缺省 `{}`。
-- `interval_ms` 钳在 `[100, 60000]`；`enabled:false` 暂停。实时帧游戏按游戏给出的 `recommended_poll_ms` 取（可低于 500ms），回合制 1000ms 足够。
-- `signal.source` / `signal.kind` 会成为规则集事实键；`payload_pointer` 是 **JSON Pointer**（如 `/body/state`），缺省取整个结果。
-- ⚠️ **Shell、MCP 这类返回 `{"stdout":"<JSON>"}` 的工具必须省略 pointer**，由 runtime 解析 `stdout` 后平铺。写 `/stdout` 抠出字符串，`Check` 只能读到 `source` / `kind`，等于整段状态被跳过——这是样例误导，不是「pointer 未命中」。
-- **pointer 未命中 → 跳过本拍、不产信号**；工具失败只告警、不产信号。外部信号入口仍可推状态，poll 不是唯一状态源。
-- facts = `source` / `kind` / `game_id` + payload **顶层标量**（整值拷贝、不递归）+ 若 `stdout` 是 JSON 对象再平铺一层（内层优先）。**只有顶层标量能进 `Check`；对象字段一律读不到**，需先在工具侧扁平化，或用 pointer 抠到标量。这条直接决定「能不能自动寻路」——对象里的位置 / 目标读不进规则集，就不要按可自动寻路设计。
-- **邻接 / 可达性也必须扁平成标量**：若策略要判断「当前位置上下左右能不能走」「前方是不是墙 / 边界 / 障碍」，必须在取数时确认这类信息已经是顶层标量（如四个方向各一个 0/1）。棋盘 / 地图数组、坐标对象、嵌套的可见格列表都进不了 `Check`；取数没给就要求工具侧或游戏侧派生，否则只能按「不能自动寻路 / 只能走固定路线」设计，别写依赖它的规则。
-- **先分清节拍：回合制 vs 实时帧驱动**。回合制游戏只有 `act:*` 推进，读状态是纯读；实时游戏按自己的时钟自动推进，读状态拿到的就是当前时刻，动作与推进解耦——不操作会落后甚至失败。接入前先确认是哪一类：实时游戏必须把**提前量**做成顶层标量（例如「目标会落到哪一列 / 还有几帧到达」「哪些方向当前可行 / 还有多紧迫」），只追当前坐标几乎必然反应不过来；棋盘数组依旧只给大脑看。不需要推流，用 poll 读状态即可。让游戏在状态里给出**当前帧数 / 每帧时长 / 推荐 poll 间隔**（顶层标量，如 `frame` / `tick_ms` / `recommended_poll_ms`），Agent 依此定 `interval_ms`，并以相邻两拍的帧数增量自检跳帧；不要写死 500ms。
 
 ### 3.5 视觉输入
 
 - payload 里可带画面：`data:image/...;base64,` 字符串、`{mime_type,data_base64}`、`image_url` 对象；`image` / `screenshot` / `frame` 等键下的裸 base64 也认。
 - 单帧最多 4 张，白名单 png/jpeg/gif/webp，单图约 10MB；按内容去重。
-- 小脑动作裁决、poll 调参、大脑介入 / 指导都可带图；大脑指导还会带上用户消息附件。
-- 决策模型要在 provider 配置里打开 `supports_vision`；否则框架剥掉图片、在文本里留占位说明，不会把图硬发给端点。
+- 脚本主路径不直接处理图片；脚本判断需要视觉时用 `route: "cerebellum"`，框架会把原图一并交给小脑。
+- 决策模型要在 provider 配置里打开 `supports_vision`；否则框架剥掉图片、在文本里留占位说明。
 
 ## 4. 接入流程
 
 1. **读介绍，用本体归类**：规则（`game_rule`）、可观测量（`game_state`）、目标（`game_goal`）、动作（`game_action_*`）。先查本体词表与知识图谱，别凭字面造 term_key。
-2. **抽动作表**：把游戏操作映射到 `GameAction` 三种 IR；复杂操作（放炸弹 / 开门 / 对话）收敛到 `Interact`，方向走 `Move`。
-3. **定事实表**：poll 能拿到哪些事实？逐个定 `source` / `kind` 与 `payload_pointer`。⚠️ 只认 payload **顶层标量**：整值拷贝、不递归、对象字段读不到；Shell / MCP 的 `stdout` JSON 由 runtime 额外解一层，其余嵌套必须先扁平化或用 pointer 抠到标量。先确认「位置 / 目标」这类字段真能进 `Check`，再决定能不能自动寻路；同样确认「上下左右能不能走」有顶层标量（见 §3.4），否则规则集只能盲走或原地撞墙。若是实时游戏，再确认提前量 / 紧迫度标量是否存在（见 §3.4），并把 poll 间隔定得足够快；只给当前画面的话，规则集来不及反应。
-4. **写协议 IDL**：为 6 个 action_key 写工具调用序列；`game_id` 用技能 name。
-5. **写规则集**：确定信封名与根树（`Check` / `Act` / `Select` / `Sequence` / `While` / `Timeout`）。
-6. **建规则集与技能（两段式，四步）**：`create_skill(category=reflex_manual)` 的硬前置是「imports 带 `reflex.ruleset` 声明 + 规则集已存在于策略配置中心」，所以**不能一步建完**。可复制顺序：
-   1. `create_skill(category=manual, name=<game_id>)` → `update_skill_file_content("reflex.ruleset.json", {"name":"<game>-reflex","tree":...})`（普通 category 只落文本，不联动三表）。
-   2. `update_skill(category=reflex_manual)`（这步不校验声明文件）。
-   3. **再重写一次** `reflex.ruleset.json` —— 这次才联动落策略三表，并自动写出 `reflex.ruleset` 声明文件。
-   4. `update_skill_file_content("game.protocol.json", ...)`（校验 `game_id` == 技能 name）→ `install_skill_to_agent` 装给目标 Agent。
+2. **抽动作表**：把游戏操作映射到 `GameAction` IR；复杂操作（放炸弹 / 开门 / 对话）收敛到 `Interact`，方向走 `Move`。
+3. **读外部协议，定取数方式**：先读游戏自带 skill / 官方文档，搞清它实际输出什么（裸 JSON / Shell 信封 / 别的格式）、哪些字段是策略重点。这些结构只写进**脚本**，不再强制写进协议 `state`。
+4. **写协议 IDL**：为 6 个 action_key 写工具调用序列（`bindings`），并按需写 `batch`；`game_id` 用技能 name。
+5. **写决策脚本**：在 `work/reflex/script.rhai` 写 `fn decide(input)`；先读 `manual.md` / `game_manual.md`，脚本里的动作只用协议 key。可复用的解析 / 判定抽成脚本内函数，需要跨对局复用时按 §3.3 从技能 `reflex.script.rhai` 取用；所有分支都显式返回 `route`。
+6. **建技能（三步）**：脚本是唯一决策入口；不能一步建完。可复制顺序：
+   1. `create_skill(category=manual, name=<game_id>)`。
+   2. `update_skill(category=reflex_manual)`（纯类目切换，允许暂不带脚本声明）。
+   3. `update_skill_file_content("reflex.script.rhai", <源码>)` —— 框架编译后落脚本资产 `<game_id>.script`，并自动回写 `reflex.script` 声明；编译失败会拒绝落库。
+   4. `update_skill_file_content("game.protocol.json", ...)`；最后 `install_skill_to_agent` 装给目标 Agent。
+7. **写运行态产物**：`manual.md`、`game_manual.md`、`script.rhai`、`artifact.json` 写到 `work/reflex/`；`artifact.skills` 指向具体游戏技能 name。脚本可直接从技能 `reflex.script.rhai` 复制一份改。
+8. **注册发布**：`register_artifact_from_path(source_path="work/reflex/artifact.json", name="reflex-artifact", project_id, task_id)`。这一步才会编译 `protocol.json`、发布其余任务产物并重载快照；脚本编译失败会拒绝替换并返回原因。
+9. **验证闭环**：`protocol_actions` 非空 → poll 有信号 → 脚本 `route=act` 出动作 → 动作执行 → 状态变化；再看 trace 里的 route / reason / memory。需要换策略就改 `script.rhai` 再注册。
+10. **退出 Reflex / 用户要求总结时沉淀**：把验证过的定稿脚本用 `update_skill_file_content("reflex.script.rhai", <源码>)` 写回技能长期源；调试期只改运行态、不写 DB。
 
-   ⚠️ 直接以 `category=reflex_manual` + 只有 `reflex.ruleset.json` 建技能会报「反射技能必须提供 reflex.ruleset 子文件声明规则集名」——源文件不能代替声明文件；反过来只带声明文件但规则集没落三表，会报「规则集不存在，请先在策略配置中心创建」。
-7. **写运行态产物**：`manual.md`、`game_manual.md`、`ruleset.json`、`artifact.json` 写到 `work/reflex/`；`artifact.skills` 指向具体游戏技能 name。
-8. **注册发布**：`register_artifact_from_path(source_path="work/reflex/artifact.json", name="reflex-artifact", project_id, task_id)`。这一步才会编译 `protocol.json`、发布其余任务产物并重载快照。
-9. **验证闭环**：`protocol_actions` 非空 → poll 有信号 → 规则集命中 → 动作执行 → 状态变化；再看 trace / 关键帧 / SSE。规则树结算结果在 trace 里，不必读整棵树。
-
-> ⚠️ **CLI 类工具调研期必守**：用 `shell_exec` 试探平台命令时，子进程 HOME 默认被改写到用户隔离目录；而把同一命令注册成标准 Shell 工具（`args_template`）后执行时**继承父进程 HOME、没有这层覆盖**。两边看到的配置文件、登录态、数据目录可能完全不同。**调研阶段就把 HOME 显式设为沙箱外原父进程真正的 HOME**（调用时传 `env.HOME`，或先对齐执行环境再试命令），确认读到的是目标平台的真实数据；之后按调研结论直接创建工具即可，不要再在开发/运行期补 HOME。HTTP 工具走同一继承环境，没有这个偏差。
+> ⚠️ **CLI 类工具调研期必守**：用 `shell_exec` 试探平台命令时，子进程 HOME 默认被改写到用户隔离目录；而把同一命令注册成标准 Shell 工具（`args_template`）后执行时**继承父进程 HOME、没有这层覆盖**。两边看到的配置文件、登录态、数据目录可能完全不同。**调研阶段就把 HOME 显式设为沙箱外原父进程真正的 HOME**，确认读到的是目标平台的真实数据；之后按调研结论直接创建工具即可，不要再在开发/运行期补 HOME。HTTP 工具走同一继承环境，没有这个偏差。
 
 ## 5. 需要用户配合时（工具是硬前置）
 
@@ -230,16 +335,14 @@ Reflex 场景不暴露 `tool_management`：**工具必须在进入 Reflex 前由
 | 工具没挂 `reflex` tag | Reflex 场景看不到 |
 | 需要新 MCP server | 要先建 server、同步、再绑工具 |
 | 需要凭据 / 管理员授权 / 受限工具包 | 当前 Agent 无权完成 |
-| 需要登录态 / session 凭据 | 调工具返回未登录 / 401 / session 失效，或平台要求先认证 |
+| 需要登录态 / session 凭据 | 调工具返回未登录 / 401 / session 失效 |
 | 需要人工登录 / 验证码 / 桌面授权 | 只能用户操作 |
 
 ### 5.2 必须做的三件事
 
 1. **立即停**：不继续写协议/产物，不用 `shell` / `browser` 绕过，不循环重试，不伪造 binding。
-2. **一次性发清**：用 `send_message` 发给发起本次接入的人类用户；拿不到 user_id 就把同一段作为本轮最终答复。不要挤牙膏，一条消息给全。
+2. **一次性发清**：用 `send_message` 发给发起本次接入的人类用户；拿不到 user_id 就把同一段作为本轮最终答复。
 3. **等确认再继续**：用户回复「已创建并绑定」后，下一轮先试调一次工具；成功再继续发布，失败把错误原文发回。
-
-需要登录态的 session 类游戏：先引导用户创建基础工具并完成凭据绑定，再写 `artifact.poll` 与动作参数里的 session 信息。身份归属按平台实际设置决定——用用户身份还是 Agent 身份，不要凭猜测写死。执行类 Shell 工具已默认注入当前 Agent / 用户的内部身份（`AI_ORZ_AGENT_ID`、`AI_ORZ_USER_ID`、`AI_ORZ_USERNAME`、`AI_ORZ_CALLER_TYPE` 等环境变量），脚本与工具模板可直接按需取用；凭据值走 Env 注入，不进参数与 trace。
 
 ### 5.3 给用户的固定模板
 
@@ -255,7 +358,7 @@ Reflex 场景不暴露 `tool_management`：**工具必须在进入 Reflex 前由
 参数 schema：
   <JSON Schema>
 返回示例：
-  <JSON>；若是 Shell/MCP 的 {"stdout":"<JSON>"} 则不要写 pointer，由 runtime 自动解一层
+  <JSON>；状态字段怎么解析由决策脚本负责，本指南不假定输出结构
 要求：
   1. 标签必须包含 reflex
   2. 绑定给 Agent：<agent 名称 / id>
@@ -272,51 +375,57 @@ Reflex 场景不暴露 `tool_management`：**工具必须在进入 Reflex 前由
 
 ## 6. 运行期主循环
 
-- 决策顺序（见 §3.2.1）：元动作 `AskBrain` → 规则集直返 → `AskCerebellum` 或「差距小 / 零命中」升级小脑 → 小脑失败 / 低置信度回退第一候选或 `Wait`。元动作命中时**压过直返**，因此每帧决策前都先扫最高优先级命中是否为元动作。
-- 开局 / 匹配 / 结算等非游戏内操作不进 `GameAction`：小脑返回 `needs_brain`（理由 `FlowOperation`），由大脑理解画面后调工具（3s 冷却）；规则命中 `AskBrain` 则是 `StrategyStuck`，提示大脑 `fs_write` 改规则树（同样 3s 冷却）。
-- 关键值：优先级差距 ≥2 直返、0/1 升级小脑；置信度 <0.6 标 `needs_reflection`；决策超时 1500ms 降级；`needs_brain` 转大脑介入（3s 冷却）。
-- **动作一旦确定立即下发返回**；poll 调参作为特殊内部消息异步跑（1s 节流，`keep / pause / slow(5000) / normal(1500) / fast(500)`），不挡下一拍。
-- 大脑指导 / 复盘走同一 `GuidanceStream`；改产物后**必须重新注册索引**才进入下一帧。
-- 留痕：每轮 trace、关键帧（升级小脑 / 降级 / 变化，上限 64）、普通帧 5s 流水、SSE 帧事件。
+- 每帧：游戏原始输出 → 脚本 `decide(input)` → 结构化决策。
+- `route=act`：校验动作 binding 后直接下发；脚本可同时返回 `poll_interval_ms` 调节奏。
+- `route=cerebellum`：脚本只把关键信息和候选交给小脑；小脑仍可选 `brain_intervene` /
+  `update_strategy`。小脑不可用时**直接上报大脑**。
+- `route=brain`：直接转大脑。`flow` = 开局/匹配/结算等流程操作；`strategy` = 策略反复失效。
+  去重键 = (产物 build, `scene` 或 `source:kind`, 上次真实动作)；同一版本同一情况只通知一次。
+- 脚本抛错 / 输出非法：说明脚本本身有问题，**直接上报大脑**，并在 trace 记录错误与记忆快照。
+- 关键值：小脑置信度 <0.6 标 `needs_reflection`；决策超时 5000ms 降级；动作未绑定协议直接拒绝。
+- 留痕：每轮 trace 记录 route / 动作 / 脚本 reason / 记忆快照；关键帧（小脑 / 大脑 / 降级）照常推 SSE。
+- 大脑指导 / 复盘走同一 `GuidanceStream`；改脚本后**必须重新注册索引**才进入下一帧。
 
 ## 7. 诊断矩阵
 
 | 现象 | 先查 | 常见原因 |
 |---|---|---|
-| `protocol.json` bindings 空 | 技能 category / name / 可见性；artifact.game_id；快照 version | category 不是 `reflex_manual`；name≠game_id；技能未安装；game_id 大小写不匹配；**协议文件已改但快照仍 `version:0, bindings:{}`——重编译事件缺 agent/project/task scope 被跳过，在有对局上下文的 Agent 侧重写一次 `game.protocol.json` 补触发** |
-| 动作不执行 | `protocol_actions`；binding；工具 | binding 缺失 / 空数组；target 非 `tool:`；工具未挂 `reflex` 或 name 不对；执行失败只告警 |
-| poll 无信号 | `poll.enabled` / interval / tool_name / pointer | disabled；interval 0；工具失败；pointer 未命中（跳过本拍）；**Shell/MCP 的 `stdout` 写了 pointer → 抠出字符串、facts 整段平铺被跳过（省略 pointer）** |
+| 脚本不生效 / 仍是旧策略 | 是否重新注册索引；产物 `reflex-script` 是否更新 | 只 `fs_write` 未发布；脚本编译失败被拒绝替换（看日志） |
+| 发布报脚本错误 | `script.rhai` 语法；是否有 `fn decide(input)` | Rhai 语法错误；函数名不是 `decide`；返回不是 map |
+| 动作不执行 | trace 的 `route` / `actions`；`protocol_actions`；binding | 脚本返回了协议外 key / 元动作；binding 缺失；工具未挂 `reflex` |
+| 脚本拿不到状态 | `input.signal.payload` 的形状；poll 是否在跑 | 取数 pointer 错；工具失败；脚本解析路径与真实输出不一致 |
+| `protocol.json` bindings 空 | 技能 category / name / 可见性；artifact.game_id；快照 version | category 不是 `reflex_manual`；name≠game_id；技能未安装；**协议文件已改但快照仍 `version:0`——在有对局上下文处重写一次 `game.protocol.json` 补触发** |
+| poll 无信号 | `poll.enabled` / interval / tool_name / pointer | disabled；interval 0；工具失败；pointer 未命中（跳过本拍） |
+| 脚本记忆没保留 | 会话是否重建；`build` 是否变化 | 新会话 / 新 build 会清空记忆；要跨会话沉淀写回产物 / 技能 |
 | 工具缺失 / 不可见 | 工具是否存在、绑定、`reflex` tag | **立即停并发引导消息**；不要重试或用 shell/browser 绕过 |
-| 工具结果与在外层直接调用不一致 | 环境变量 / 工作目录 / HOME、凭据、实例或配置选择 | 本系统侧先确认工具是否在隔离 HOME 下执行（`shell_exec` 默认 `Isolated`，可改 `home_mode=inherit` 或显式传 `env.HOME`）；CLI 类还要区分调研期 `shell_exec` 与注册后标准 Shell 工具的 HOME 策略差异（§4）；其余平台专属差异查该平台操作手册 |
-| `create_skill` 报缺 `reflex.ruleset` / 规则集不存在 | imports 是否带声明文件；规则集是否已落三表 | 只传了 `reflex.ruleset.json` 当声明；从零建时未走第 4 节第 6 步的四步两段式流程 |
-| 规则集不生效 | 运行态 `ruleset.json` 是否更新并重注册 | 只改了技能源；产物未重注册；树用了 `Ref` / `Action` / `Policy`；树非法保留上一版 |
-| 发布没发生 | `artifact.json` 可读 / JSON 合法 / project+task | 索引缺失或非法；任务查询失败；只注册了三份正文 |
-| 大脑指导没效果 | 是否重新注册索引 | 只 `fs_write` 未发布 |
+| 工具结果与在外层直接调用不一致 | 环境变量 / 工作目录 / HOME、凭据、实例或配置选择 | 本系统侧先确认工具是否在隔离 HOME 下执行；CLI 类还要区分调研期 `shell_exec` 与注册后标准 Shell 工具的 HOME 策略差异（§4） |
+| `create_skill` 报缺 `reflex.script` / 脚本不存在 | imports 是否带脚本声明或脚本源；脚本资产是否已落库 | 只传了 `reflex.script.rhai` 却没让框架落库；声明的 id 不存在或 `kind != script`；未走第 4 节第 6 步的三步流程 |
+| 写 `reflex.script.rhai` 被拒 | 脚本能否编译；是否 `fn decide(input)` | Rhai 语法错误；函数名不是 `decide`；内容为空 |
+| 大脑没有介入 | trace 的 `route` / `brain_reason` / 去重键 | 脚本没返回 `route=brain`；同 build 同场景已反馈过；`scene` 写成了常量 |
+| 发布没发生 | `artifact.json` 可读 / JSON 合法 / project+task | 索引缺失或非法；任务查询失败；只注册了正文 |
 
 ## 8. 常见坑
 
-- ❌ 把外部动作键当 `Act` → 只认 `Wait / Interact / Move`。
-- ❌ 技能只挂 `game` tag、不设 `reflex_manual` → 协议与规则集都不生效。
-- ❌ 把 `reflex.ruleset.json` 当 `reflex.ruleset` 传给 `create_skill` → 声明是一行 name、源文件是信封 JSON，两者缺一不可。
+- ❌ 只写运行态 `work/reflex/script.rhai`、不写回技能 `reflex.script.rhai` → 下一局无法复用，沉淀丢失。
+- ❌ 只改技能 `reflex.script.rhai`、不同步运行态并重新注册索引 → 当前对局仍执行旧脚本。
+- ❌ 把外部动作键写进 `Act` → 脚本 `actions` 才用协议 key。
+- ❌ 把可复用判断写成规则树 → 规则集已移除，所有逻辑只能写进 `script.rhai`。
+- ❌ 脚本里返回协议外动作 / 元动作 → 会被拒绝并降级；元动作交给 `route` 表达。
+- ❌ 技能只挂 `game` tag、不设 `reflex_manual` → 协议与脚本都不生效。
 - ❌ 技能 name 与 game_id 不一致 → 协议被静默跳过。
 - ❌ 改完 `work/reflex/` 不重新注册索引 → 下一帧仍用旧产物。
-- ❌ 只改技能 `reflex.ruleset.json` → 当前对局不变（运行时读产物树）。
-- ❌ 手改 `protocol.json` → 改技能 `game.protocol.json`，框架经技能变更事件自动重编译；**前提是事件带 agent/project/task scope**，否则重编译被跳过，快照停在 `version:0`，需在 Agent 对局上下文里重写一次协议文件补触发。
-- ❌ `Ref` / `Action` / `Policy` 写进产物树 → 装载失败或恒不命中。
-- ❌ `*Field` 无前置守卫 → 阈值为 0 恒命中。
+- ❌ 依赖 `hist_*` 写脚本 → 脚本主路径不再注入；用 `mem_*` 自己维护。
+- ❌ 把大数组 / 全量日志塞进 `hint` → 小脑/大脑上下文会被撑爆；只给决策真正需要的字段。
 - ❌ 工具缺失还继续写产物 / 用 `shell` 绕过 → 应立即停，按第 5 节一次性发清引导。
-- ❌ Shell / MCP 的 `stdout` 写 `payload_pointer` → 抠出字符串、facts 整段平铺被跳过；省略 pointer 让 runtime 自己解一层。
-- ❌ pointer 指向嵌套对象 / interval < 100ms → 读不到事实 / 被钳制；实时游戏也别写死 500ms，按 `recommended_poll_ms` 来。
-- ❌ 把某平台的命令 / 环境变量 / 目录写进本指南或跨游戏产物 → 平台细节只进该平台自己的操作手册，由用户或平台文档提供；本指南只规定取数方式与内部格式。
-- ❌ 调研期用隔离 HOME 的 shell 执行就下结论 → 注册成标准 Shell 工具后 HOME 不再被覆盖，两边数据可能不同；调研时先对齐父进程真实 HOME（§4）。
+- ❌ 把某平台的命令 / 环境变量 / 目录写进本指南或跨游戏产物 → 平台细节只进该平台自己的操作手册。
 
 ## 9. 契约锚点（改代码时同步本指南）
 
 - 技能常量与类别：`src/models/skill.rs`
-- 反射技能声明 / 规则集前置校验：`src/service/domain/hr/skill.rs`
+- 反射技能声明 / 脚本前置校验：`src/service/domain/hr/skill.rs`
 - 协议加载与 name 校验：`src/service/domain/runtime/reflex_brain.rs`
 - 编译发布：`src/service/domain/runtime/reflex_publish.rs`
 - 产物结构与字段：`src/models/reflex_artifact.rs`
-- 规则集装载：`src/pkg/policy/rule_set/loader.rs`、`src/pkg/policy/rule_set/game.rs`
-- 运行时决策 / facts / 执行：`src/service/domain/runtime/reflex_decision.rs`
+- 决策脚本契约 / 沙箱 / 宿主函数：`src/pkg/reflex/script/`
+- 运行时决策 / 执行 / 降级：`src/service/domain/runtime/reflex_decision.rs`
 - 旁路提示词（发布步骤）：`src/service/dal/agent/builder/default.rs`

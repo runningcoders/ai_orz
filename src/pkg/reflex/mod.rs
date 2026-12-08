@@ -29,6 +29,7 @@
 //! 缺失 / 循环意外结束就重建。用户退出或 Agent 删除后 `get_mode` 返回 `Standard`，
 //! **绝不复活**；AOP 停机屏障也会阻止重建。监督者只恢复循环，丢过的信号不补。
 
+pub mod brain_report;
 pub mod bridge;
 pub mod change_detector;
 pub mod context;
@@ -39,12 +40,19 @@ pub mod hit_stats;
 pub mod host;
 pub mod poll_control;
 pub mod poll_tune_clock;
+pub mod poll_tuning;
 pub mod route;
 pub mod sample_clock;
+pub mod scene;
+pub mod script;
 pub mod session;
 pub mod signal;
+pub mod state_view;
 pub mod stream;
 
+pub use brain_report::{
+    BRAIN_REPORT_SUMMARY_TOKENS, BrainReportEntry, BrainReportState, MAX_BRAIN_REPORT_ENTRIES,
+};
 pub use bridge::{ReflexArtifactStore, ReflexBrainHook, ReflexDecisionHook, ReflexPollHook};
 pub use change_detector::{ReflexChange, ReflexChangeDetector};
 pub use context::ReflexContext;
@@ -63,7 +71,13 @@ pub use frame_buffer::{
 pub use hit_stats::ReflexHitStats;
 pub use host::ReflexHost;
 pub use poll_tune_clock::ReflexPollTuneClock;
+pub use poll_tuning::{
+    DEFAULT_POLL_TUNE_BOUNDS_MS, DEFAULT_POLL_TUNE_MIN_GAP_MS, MAX_POLL_TUNE_GAP_MS,
+    MIN_POLL_TUNE_GAP_MS, PollTuneResolution, PollTuneSceneRule, PollTuneSpec, resolve_poll_tune,
+};
 pub use route::{ReflexRoute, route_signal};
+pub use scene::{scene_fingerprint, scene_fingerprint_with};
 pub use session::{NoopReflexExecutor, ReflexExecutor, ReflexSession, ReflexTick};
 pub use signal::{DEFAULT_SIGNAL_CAPACITY, ReflexSignalSender, SensorSignal};
+pub use state_view::{ProjectedState, project_state, state_fingerprint};
 pub use stream::{GuidanceItem, GuidanceStream, SharedGuidanceStream};

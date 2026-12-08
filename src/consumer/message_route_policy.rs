@@ -1,8 +1,8 @@
 //! Final 自动回发路由策略（策略引擎的消息路由领域落地）
 //!
-//! 复用 `pkg/policy` 引擎组合路由策略组（照 shell_policy 先例）：
-//! - 静态判定段（零查库）：领域匹配器规则（哨兵 / 来源角色 / 自触发 /
-//!   知会类型）按 Or 组合，声明顺序即判定优先级（首个命中即产出路由）
+//! 静态判定段（零查库）由策略配置中心的脚本承载
+//! （`policy_sets.name='builtin.message_route.script'`），来源 / 类型 / 自触发
+//! 等规则全部写在脚本里；无需回复哨兵是**协议硬护栏**，由 Rust 在脚本前判定。
 //! - 协作压力段：`pkg/collaboration_pressure` 组件的策略引擎裁决档位，
 //!   仅 `PressureAction::Escalate` 收口——把 Final 作为知会投给来源方
 //!   （最后一轮信息照常送达，对端不会再自动回发）并通知归属用户，
@@ -20,11 +20,6 @@
 //! 框架的职责是把「本条要不要回」与「已经来回多少轮」写进提示词
 //! （[`ReplyObligation::prompt_lines`]），再按 Final 确定性执行。
 //!
-//! 领域特有判定保留专用匹配器（不具备跨领域共性，抽象边界参照 builtin 模块文档）：
-//! - 来源角色 / 知会类型是枚举等值（Metrics 侧以数值承载）
-//! - 自触发是双键等值（`from_id == agent_id`），通用 FieldEqualsPolicy 只支持
-//!   「单键 == 常量」，跨键比较属路由特有形态
-//!
 //! # 双通道隔离（2026-11-15）
 //!
 //! 对话通道与任务通道各管各的，**唯一合法判据是「入口消息是什么」**：
@@ -32,7 +27,7 @@
 //! 按这些入口事实判定；按「本轮做了什么动作」（是否调了 `mark_done`）判定的
 //! 规则一律越界 —— 那会把任务侧事实塞进对话路由，用户针对某任务直接发一句
 //! 指导也会被吞掉 Final。任务状态机、验收、交付、DAG 全在 AOP 消费者里
-//! 确定性执行，不经过本表。
+//! 确定性执行，不经过脚本。
 //!
 //! # 三身份模型（2026-11-15）
 //!
@@ -42,16 +37,12 @@
 //!   不需要「按 initiator 改道」的特例；
 //! - 所属用户只用于工具凭据 / 用户画像 / 交付终点，由 `DeliverToRootUser` 消费。
 
-use std::sync::OnceLock;
-
 use common::enums::{MessageRole, MessageType};
 
+use crate::models::events::{PolicyExecEvent, summary_from_metrics};
 use crate::pkg::collaboration_pressure::{ChainPressure, PressureAction};
-use crate::pkg::policy::{Metrics, Policy, PolicyBuilder};
-
-// 历史注记：哨兵曾由 builtin `FieldEqualsPolicy`（单键 == 单常量）承载。
-// 2026-10-18 起改为领域 matcher `RouteMatcher::NoReplySentinel`——需要一次
-// 比对多个等价写法 + 归一化，属路由特有形态（同 `SelfTrigger` 的双键比较）。
+use crate::pkg::policy::Metrics;
+use crate::pkg::policy::script_registry;
 
 /// Metrics 键约定（入口统一填充）
 pub mod keys {
@@ -69,8 +60,8 @@ pub mod keys {
 
 /// 无需回复哨兵：Agent 判断「后续工作与来源方无关」时，让 Final 恰好输出该词，
 /// Framework 检测到后不再把 Final 回发给任何对象。保留协议字，路由判定中
-/// 优先级高于一切来源角色规则（见 `static_ruleset`）——任务派发经用户身份
-/// 中继后 from_role=User，若让 `user_origin` 先命中会把哨兵原文发给用户
+/// 优先级高于一切来源角色规则——任务派发经用户身份中继后 from_role=User，
+/// 若让 `user_origin` 先命中会把哨兵原文发给用户
 // ⚠️ 哨兵词表与判定下沉 `common::constants::reply`：常规 Consumer 路由与 Reflex
 // 旁路 Final 回写共用同一份协议，禁止在本文件私自扩展词表或改写判定。
 pub use common::constants::reply::{
@@ -92,8 +83,8 @@ pub enum ReplyObligation {
 impl ReplyObligation {
     /// 从入口消息推导；`None` = 不需要回复仲裁提示
     ///
-    /// 只对 Agent 来源且非自触发的消息生效：用户/系统来源由来源规则决定
-    /// 投递方向（用户必须收到 Final），自触发回给自己则本来就是 Discard。
+    /// 只对 Agent 来源且非自触发的消息生效：用户/系统来源与自触发**不进入**
+    /// 仲裁（投递方向由来源规则决定），这样主流用户对话的 Prompt 与路由都零变化。
     pub fn of(
         from_role: MessageRole,
         from_id: &str,
@@ -104,7 +95,7 @@ impl ReplyObligation {
             return None;
         }
         // 任务完成知会与交付回执都是**框架已产出交付**的动作伴生消息：
-        // 对端收件 Agent 不该被提示「请回复」，否则提示词与下方静态 Discard
+        // 对端收件 Agent 不该被提示「请回复」，否则提示词与静态 Discard
         // 规则话术分裂（红线：文案必须与路由行为逐条对应）。
         Some(
             if matches!(
@@ -223,303 +214,80 @@ pub struct RouteInput<'a> {
     pub raw_output: &'a str,
 }
 
-/// 路由匹配器（路由领域特有的判定形态）
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RouteMatcher {
-    /// Final 命中无需回复哨兵（归一化后全等词表，见 `is_no_reply_sentinel`）
-    NoReplySentinel,
-    /// 来源角色等值（用户 / 系统来源的粗分类）
-    RoleEquals(MessageRole),
-    /// 双键等值：`from_id == agent_id`（自触发守卫）
-    SelfTrigger,
-    /// 消息类型等值（知会声明 / 交付回执）
-    MessageTypeEquals(MessageType),
-    /// 自派任务：`TaskAssignment` 且 `from_id == agent_id`
-    ///
-    /// 执行者给自己建任务时三个身份重合，`Peer` 会回给自己造成自唤醒循环，
-    /// 但结论仍要交给人 ⇒ 走 `DeliverToRootUser`。
-    TaskSelfAssignment,
-    /// 巡检 / 编排类通知（系统触发、没有对等回复方，结论交给归属用户）
-    OwnerBriefing,
-}
+/// 路由脚本在策略配置中心的名字。
+pub const SCRIPT_NAME: &str = crate::pkg::policy::builtin_scripts::MESSAGE_ROUTE_SCRIPT_NAME;
 
-/// 巡检 / 编排类通知：系统触发，收件人是 Owner Agent，
-/// 产出（工具动作或结论）应交给项目归属用户，而不是回给「system」。
-///
-/// `TaskDispatchNotification(10)` 现无生产发送点（完成回执已改用
-/// `TaskCompleted(14)`），列在这里只为兜存量消息。
-const OWNER_BRIEFING_MESSAGE_TYPES: &[MessageType] = &[
-    MessageType::ProjectFollowupNotification,
-    MessageType::TaskDispatchNotification,
-    // 日程唤醒：系统触发、无对等回复方，Agent 执行结论应交给归属用户，
-    // 否则 Final 命中 system_origin → Discard，日程产出被静默丢弃。
-    MessageType::ScheduleTrigger,
-];
-
-impl RouteMatcher {
-    fn matches(&self, metrics: &Metrics) -> bool {
-        match self {
-            RouteMatcher::NoReplySentinel => metrics
-                .get_str(keys::RAW_OUTPUT)
-                .is_some_and(is_no_reply_sentinel),
-            RouteMatcher::RoleEquals(role) => {
-                metrics.get_u64(keys::FROM_ROLE) == Some(role.to_i32() as u64)
-            }
-            RouteMatcher::SelfTrigger => {
-                metrics.get_str(keys::FROM_ID) == metrics.get_str(keys::AGENT_ID)
-            }
-            RouteMatcher::MessageTypeEquals(message_type) => {
-                metrics.get_u64(keys::MESSAGE_TYPE) == Some(message_type.to_i32() as u64)
-            }
-            RouteMatcher::TaskSelfAssignment => {
-                metrics.get_u64(keys::MESSAGE_TYPE)
-                    == Some(MessageType::TaskAssignment.to_i32() as u64)
-                    && metrics.get_str(keys::FROM_ID) == metrics.get_str(keys::AGENT_ID)
-            }
-            RouteMatcher::OwnerBriefing => {
-                let Some(value) = metrics.get_u64(keys::MESSAGE_TYPE) else {
-                    return false;
-                };
-                OWNER_BRIEFING_MESSAGE_TYPES
-                    .iter()
-                    .any(|t| t.to_i32() as u64 == value)
-            }
-        }
-    }
-}
-
-/// 静态路由规则（通用 `Policy` 的消息路由领域实现）
-#[derive(Debug, Clone, Copy)]
-struct StaticRoutePolicy {
-    id: &'static str,
-    name: &'static str,
-    condition_desc: &'static str,
-    matcher: RouteMatcher,
-    /// 命中产出：路由决策由规则表声明式携带（不走引擎 PolicyAction——
-    /// Peer/Discard/Escalate 与 Deny/Confirm/Audit 是两套语义）
-    outcome: AutoReplyRoute,
-}
-
-impl Policy for StaticRoutePolicy {
-    fn id(&self) -> &str {
-        self.id
-    }
-
-    fn name(&self) -> &str {
-        self.name
-    }
-
-    fn condition_desc(&self) -> &str {
-        self.condition_desc
-    }
-
-    fn required_metrics(&self) -> Vec<String> {
-        match self.matcher {
-            RouteMatcher::NoReplySentinel => vec![keys::RAW_OUTPUT.to_string()],
-            RouteMatcher::RoleEquals(_) => vec![keys::FROM_ROLE.to_string()],
-            RouteMatcher::SelfTrigger => {
-                vec![keys::FROM_ID.to_string(), keys::AGENT_ID.to_string()]
-            }
-            RouteMatcher::MessageTypeEquals(_) => vec![keys::MESSAGE_TYPE.to_string()],
-            RouteMatcher::TaskSelfAssignment => vec![
-                keys::MESSAGE_TYPE.to_string(),
-                keys::FROM_ID.to_string(),
-                keys::AGENT_ID.to_string(),
-            ],
-            RouteMatcher::OwnerBriefing => vec![keys::MESSAGE_TYPE.to_string()],
-        }
-    }
-
-    fn evaluate(&self, metrics: &Metrics) -> Vec<String> {
-        if self.matcher.matches(metrics) {
-            vec![self.id.to_string()]
-        } else {
-            Vec::new()
-        }
-    }
-}
-
-/// 静态规则表（声明顺序 = 判定优先级：首个命中即产出路由）
-static STATIC_ROUTE_DEFS: &[StaticRoutePolicy] = &[
-    // 无需回复哨兵 → Discard：保留字，**恒声明在最前**（详见 `static_ruleset`）
-    StaticRoutePolicy {
-        id: SENTINEL_POLICY_ID,
-        name: "无需回复哨兵",
-        condition_desc: "Final 全等 NO_REPLY 或其等价写法",
-        matcher: RouteMatcher::NoReplySentinel,
-        outcome: AutoReplyRoute::Discard {
-            reason: SENTINEL_HIT_REASON,
-        },
-    },
-    // 任务完成回执 / 完成知会 → Discard：框架已同步产出交付，收件 Agent
-    // 不应再回发。Final 被丢弃不等于本轮无产出：Agent 仍可调工具推进编排。
-    StaticRoutePolicy {
-        id: "task_completed_notify",
-        name: "任务完成回执 / 知会",
-        condition_desc: "message_type == TaskCompleted",
-        matcher: RouteMatcher::MessageTypeEquals(MessageType::TaskCompleted),
-        outcome: AutoReplyRoute::Discard {
-            reason: "task completion delivery is produced by the framework; Final must not duplicate it",
-        },
-    },
-    // 任务待验收知会 → Discard：Owner 的产出是 confirm_task / reject_task 工具调用，
-    // 框架随后按工具结果发交付或驳回消息；Final 再回发只会是空洞转发。
-    // ⚠️ 按**入口消息类型**判定（合法的对侧规则），与本轮做了什么动作无关。
-    StaticRoutePolicy {
-        id: "task_pending_review_notify",
-        name: "任务待验收知会",
-        condition_desc: "message_type == TaskPendingReview",
-        matcher: RouteMatcher::MessageTypeEquals(MessageType::TaskPendingReview),
-        outcome: AutoReplyRoute::Discard {
-            reason: "review verdict is produced by confirm_task/reject_task tools, not by Final",
-        },
-    },
-    // 自派任务 → 交给归属用户（必须排在 task_assignment_delivery 之前）：
-    // 执行者给自己建任务时 `from_id == to_id == agent_id` 三者重合，
-    // `Peer` 会投回自己造成自唤醒循环，`self_trigger` 会把结论静默丢掉；
-    // 任务是有业务归属的工单，Final 该交给所属用户。
-    StaticRoutePolicy {
-        id: "task_self_assignment",
-        name: "自派任务的交付回执",
-        condition_desc: "message_type == TaskAssignment 且 from_id == agent_id",
-        matcher: RouteMatcher::TaskSelfAssignment,
-        outcome: AutoReplyRoute::DeliverToRootUser,
-    },
-    // 任务派单 → Peer：三身份模型下 `from_id` 就是真实派发者（发起者 Agent，
-    // 管理面直建时是用户），交付回执按对等回复天然回到它。
-    // 声明在 user_origin 之前只是为了让「用户派的单」两条规则结论一致可读，
-    // 不再需要「按 initiator 改道」的特例。
-    StaticRoutePolicy {
-        id: "task_assignment_delivery",
-        name: "任务派单交付回执",
-        condition_desc: "message_type == TaskAssignment",
-        matcher: RouteMatcher::MessageTypeEquals(MessageType::TaskAssignment),
-        outcome: AutoReplyRoute::Peer,
-    },
-    // 巡检 / 编排通知 → 交给归属用户：这类消息由系统触发（from=system），
-    // 没有对等回复方；若落 `system_origin` 会把 Owner 的巡检结论直接丢掉。
-    //
-    // ⚠️ 命中的两个类型里，`TaskDispatchNotification(10)` 自 2026-11-15 起**已无
-    // 生产发送点**（完成回执统一改发 `TaskCompleted(14)`，由上面的
-    // `task_completed_notify` 拦截；10 保留为「项目层调度指令」的语义位）。
-    // 保留这条匹配只为兜住库里可能残留的存量消息，不要据此认为 10 仍在生产。
-    StaticRoutePolicy {
-        id: "owner_briefing",
-        name: "巡检/编排通知结论上交",
-        condition_desc: "message_type ∈ {ProjectFollowupNotification, TaskDispatchNotification}",
-        matcher: RouteMatcher::OwnerBriefing,
-        outcome: AutoReplyRoute::DeliverToRootUser,
-    },
-    // 用户来源 → Peer：用户发来的消息，Final 回到这个用户
-    StaticRoutePolicy {
-        id: "user_origin",
-        name: "用户来源",
-        condition_desc: "from_role == User",
-        matcher: RouteMatcher::RoleEquals(MessageRole::User),
-        outcome: AutoReplyRoute::Peer,
-    },
-    // 系统来源 → Discard：触发器消息（纯系统指令、无归属用户的 A2A 触达）没有对等回复对象
-    StaticRoutePolicy {
-        id: "system_origin",
-        name: "系统来源",
-        condition_desc: "from_role == System",
-        matcher: RouteMatcher::RoleEquals(MessageRole::System),
-        outcome: AutoReplyRoute::Discard {
-            reason: "system-originated message has no peer reply target",
-        },
-    },
-    // 自触发 → Discard：触发器以 Owner Agent 名义发给自己的消息，回给自己会无限自唤醒循环
-    StaticRoutePolicy {
-        id: "self_trigger",
-        name: "自触发守卫",
-        condition_desc: "from_id == agent_id",
-        matcher: RouteMatcher::SelfTrigger,
-        outcome: AutoReplyRoute::Discard {
-            reason: "agent self-triggered message (from == to)",
-        },
-    },
-    // 知会 → Discard：发送方已声明无需回复。仅 Agent 来源会命中该规则——
-    // 用户来源已被声明在前的 user_origin 拦下，用户对话主干不受影响。
-    //
-    // 这条规则是「入站带 noreply ⇒ 直接不返回、不问小脑」的**唯一承载**：
-    // 反事实断言见 `agent_notify_is_the_only_inbound_noreply_short_circuit`
-    // （同一条消息只把类型换成 Text，静态规则就全不命中 ⇒ 落回压力判定 ⇒ Peer）。
-    StaticRoutePolicy {
-        id: "agent_notify",
-        name: "知会消息",
-        condition_desc: "message_type == AgentNotify",
-        matcher: RouteMatcher::MessageTypeEquals(MessageType::AgentNotify),
-        outcome: AutoReplyRoute::Discard {
-            reason: AGENT_NOTIFY_REASON,
-        },
-    },
-];
-
-/// 通用哨兵策略 id（领域规则表成员，见下条注释）
+/// 哨兵命中留痕用的策略 id（协议硬护栏，不经过脚本）
 const SENTINEL_POLICY_ID: &str = "no_reply_sentinel";
 /// 哨兵命中的路由产出 reason
 const SENTINEL_HIT_REASON: &str = "agent final output is the NO_REPLY sentinel";
 
-/// 知会消息（`AgentNotify`）被静态规则拦下的理由串
+/// 知会消息（`AgentNotify`）被拦下的理由串
 ///
-/// 单独成**公开**常量（原先是规则表里的字面量）：这是「入站 noreply 短路」的
-/// 可指认命名 —— 日志与断言共用同一处，改串不会让断言静默漂移。
+/// 单独成**公开**常量：这是「入站 noreply 短路」的可指认命名 ——
+/// 日志与断言共用同一处，改串不会让断言静默漂移。
 pub const AGENT_NOTIFY_REASON: &str = "agent-notify message (sender declared no reply needed)";
 
-/// 静态规则集：领域规则表按 Or 组合
-/// （等价 policy_set!(OR { .. }) 的展开结果，声明顺序即优先级）
+/// 脚本 `reason` 字段 → 稳定理由常量。
 ///
-/// **哨兵必须声明在最前**（`STATIC_ROUTE_DEFS[0]`）：哨兵是保留协议字
-/// （归一化后全等才命中），任何来源的 Final 命中即 Discard。若排在
-/// `user_origin` 之后，任何来源角色规则都会把哨兵原文当回复投递出去
-/// ——2026-10-16 实证：全库 29 条泄漏、25+ 条直达用户。保留字不存在
-/// 「合法正文」歧义，优先级高于一切来源角色规则。
-fn static_ruleset() -> &'static dyn Policy {
-    static RULESET: OnceLock<Box<dyn Policy>> = OnceLock::new();
-    RULESET
-        .get_or_init(|| {
-            let mut builder = PolicyBuilder::new();
-            for rule in STATIC_ROUTE_DEFS {
-                builder = builder.with_policy(*rule);
-            }
-            builder.or()
-        })
-        .as_ref()
+/// 理由文案留在 Rust 是为了日志 / 前端分支键不随脚本编辑漂移；
+/// 脚本只回答「是哪条规则 / 什么去向」。
+fn reason_text(reason_id: &str) -> &'static str {
+    match reason_id {
+        "system_origin" => "system-originated message has no peer reply target",
+        "self_trigger" => "agent self-triggered message (from == to)",
+        "agent_notify" => AGENT_NOTIFY_REASON,
+        "task_completed" => {
+            "task completion delivery is produced by the framework; Final must not duplicate it"
+        }
+        "task_pending_review" => {
+            "review verdict is produced by confirm_task/reject_task tools, not by Final"
+        }
+        // 未知 id 退化为哨兵文案：失败的永远是噪声最少的一侧（不投递）
+        _ => SENTINEL_HIT_REASON,
+    }
 }
 
-/// 静态命中 id → 路由产出：全部内嵌在规则表（含哨兵），由 Or 组的首个命中
-/// 上浮。fallback 仅作防御——表新增成员忘了写 outcome 时，退化为「不投递」
-/// 而非「发给来源方」，失败的永远是噪声最少的一侧
-fn static_outcome(policy_id: &str) -> AutoReplyRoute {
-    STATIC_ROUTE_DEFS
-        .iter()
-        .find(|rule| rule.id == policy_id)
-        .map(|rule| rule.outcome)
-        .unwrap_or(AutoReplyRoute::Discard {
-            reason: SENTINEL_HIT_REASON,
-        })
+/// 脚本 `route` 字段 → 路由决策。
+fn route_of(route: &str, reason_id: &str) -> Option<AutoReplyRoute> {
+    match route {
+        "peer" => Some(AutoReplyRoute::Peer),
+        "deliver_root" => Some(AutoReplyRoute::DeliverToRootUser),
+        "discard" => Some(AutoReplyRoute::Discard {
+            reason: reason_text(reason_id),
+        }),
+        "close_notify" => Some(AutoReplyRoute::CloseChainAsNotify {
+            reason: reason_text(reason_id),
+        }),
+        "silent_close" => Some(AutoReplyRoute::SilentClose {
+            reason: reason_text(reason_id),
+        }),
+        _ => None,
+    }
 }
 
 /// Final 回发路由的静态判定段（无需查库）
 ///
 /// **单一扩展点**：所有「没有对等回复对象 / 回复会造成自唤醒 / 发送方声明无需
-/// 回复」的场景都在静态规则表里声明，新增场景只加一条规则。返回 `None` 表示
-/// 「跨 Agent 对等回复候选」，需继续做回复链深度机械判定
-/// （`judge_chain_reply_route`）。
+/// 回复」的场景都在 `builtin.message_route.script` 里声明，新增场景只加一条分支，
+/// Rust 侧不动。返回 `None` 表示「跨 Agent 对等回复候选」，需继续做回复链深度
+/// 机械判定（`judge_chain_reply_route`）。
+///
+/// ⚠️ 无需回复哨兵是协议保留字，**恒先于脚本判定**：任何来源的 Final 命中
+/// （归一化后全等）即 Discard；它不存在「合法正文」歧义。
 ///
 /// | 场景 | 规则 | 路由 | 理由 |
 /// |------|------|------|------|
-/// | 无需回复哨兵（**任何来源，优先级最高**） | `no_reply_sentinel`（领域 matcher） | Discard | Agent 自判后续工作与来源方无关，回发只会制造乒乓；判定是归一化后全等的**封闭词表**（含模型自造的「未回复」等中文写法），保留字先于下表所有来源规则判定 |
-/// | 任务完成回执 / 知会 | `task_completed_notify` | Discard | 框架已产出交付；拦在收尾规则之前，避免向用户转发一份空洞内容 |
-/// | 任务待验收知会 | `task_pending_review_notify` | Discard | 验收结论由 `confirm_task` / `reject_task` 工具产出，Final 不承载结论 |
-/// | 自派任务（`TaskAssignment` 且 `from == agent`） | `task_self_assignment` | `DeliverToRootUser` | 三者身份重合，`Peer` 会自唤醒、`self_trigger` 会丢结论；工单结论交给所属用户 |
-/// | 任务派单（其余） | `task_assignment_delivery` | Peer | 三身份下 `from_id` 即真实派发者，交付回执按对等回复天然回到它 |
-/// | 巡检 / 编排通知 | `owner_briefing` | `DeliverToRootUser` | 系统触发、无对等回复方，结论交给项目归属用户（其中 `TaskDispatchNotification(10)` 已无生产发送点，仅兜存量） |
-/// | 带 `task_id` 的普通 Text 对话 | 不命中任务规则 → `user_origin` | Peer | 双通道隔离：用户针对某任务直接指导时，Final 回本轮触发者 |
+/// | 无需回复哨兵 | Rust 硬护栏 | Discard | Agent 自判后续工作与来源方无关 |
+/// | 任务完成回执 / 知会 | `task_completed_notify` | Discard | 框架已产出交付 |
+/// | 任务待验收知会 | `task_pending_review_notify` | Discard | 验收结论由工具产出 |
+/// | 自派任务 | `task_self_assignment` | `DeliverToRootUser` | 三者身份重合，结论交给所属用户 |
+/// | 任务派单（其余） | `task_assignment_delivery` | Peer | 三身份下 `from_id` 即真实派发者 |
+/// | 巡检 / 编排通知 | `owner_briefing` | `DeliverToRootUser` | 系统触发、无对等回复方 |
 /// | 用户消息 | `user_origin` | Peer | 用户发来的消息，Final 回到这个用户 |
-/// | System 来源 | `system_origin` | Discard | 触发器消息（纯系统指令、无归属用户的 A2A 触达）没有对等回复对象 |
-/// | Agent 自触发 | `self_trigger` | Discard | 触发器以 Owner Agent 名义发给自己的消息，回给自己会无限自唤醒循环 |
-/// | 知会消息 | `agent_notify` | Discard | 发送方已声明无需回复；仅 Agent 来源生效，用户对话主干不受影响 |
+/// | System 来源 | `system_origin` | Discard | 无对等回复对象 |
+/// | Agent 自触发 | `self_trigger` | Discard | 回给自己会无限自唤醒循环 |
+/// | 知会消息 | `agent_notify` | Discard | 发送方已声明无需回复 |
 pub fn judge_static_reply_route(input: RouteInput<'_>) -> Option<AutoReplyRoute> {
     judge_static_reply_route_with_event(input).0
 }
@@ -531,10 +299,7 @@ pub fn judge_static_reply_route(input: RouteInput<'_>) -> Option<AutoReplyRoute>
 /// 保持原函数，不发事件——避免为留痕把同步链改成 async。
 pub fn judge_static_reply_route_with_event(
     input: RouteInput<'_>,
-) -> (
-    Option<AutoReplyRoute>,
-    crate::models::events::PolicyExecEvent,
-) {
+) -> (Option<AutoReplyRoute>, PolicyExecEvent) {
     let metrics = Metrics::new()
         .with(keys::FROM_ROLE, input.from_role.to_i32() as u64)
         .with(keys::FROM_ID, input.from_id)
@@ -542,18 +307,61 @@ pub fn judge_static_reply_route_with_event(
         .with(keys::MESSAGE_TYPE, input.message_type.to_i32() as u64)
         .with(keys::RAW_OUTPUT, input.raw_output);
 
-    // Or 组：按声明顺序上浮首个命中（哨兵在前，领域规则按声明序兜底）
-    let triggered = static_ruleset().evaluate(&metrics);
-    let event = crate::models::events::PolicyExecEvent::from_policy(
-        static_ruleset(),
-        &metrics,
-        triggered
-            .first()
-            .cloned()
-            .unwrap_or_else(|| "none".to_string()),
-        !triggered.is_empty(),
-    );
-    (triggered.first().map(|id| static_outcome(id)), event)
+    // 哨兵是协议保留字：先于脚本判定，任何来源一律 Discard。
+    if is_no_reply_sentinel(input.raw_output) {
+        let event = PolicyExecEvent::new(
+            SCRIPT_NAME,
+            summary_from_metrics(&metrics),
+            SENTINEL_POLICY_ID,
+            true,
+        )
+        .with_meta("script", 0, "[]");
+        return (
+            Some(AutoReplyRoute::Discard {
+                reason: SENTINEL_HIT_REASON,
+            }),
+            event,
+        );
+    }
+
+    let facts = serde_json::to_value(metrics.to_facts()).unwrap_or(serde_json::Value::Null);
+    let value = match script_registry::evaluate(SCRIPT_NAME, facts) {
+        Ok(value) => value,
+        Err(e) => {
+            crate::sys_warn!("Final 路由脚本不可用，按无静态判定处理：{}", e);
+            return (
+                None,
+                PolicyExecEvent::new(SCRIPT_NAME, summary_from_metrics(&metrics), "error", false)
+                    .with_meta("script", 0, "[]"),
+            );
+        }
+    };
+    let policy = value
+        .get("policy")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    let route = value
+        .get("route")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("none");
+    let reason_id = value
+        .get("reason")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    let outcome = route_of(route, reason_id);
+    let hit = outcome.is_some();
+    let event = PolicyExecEvent::new(
+        SCRIPT_NAME,
+        summary_from_metrics(&metrics),
+        if hit && !policy.is_empty() {
+            policy.to_string()
+        } else {
+            "none".to_string()
+        },
+        hit,
+    )
+    .with_meta("script", 0, "[]");
+    (outcome, event)
 }
 
 /// Final 回发路由的协作压力判定段（防乒乓最后防线）

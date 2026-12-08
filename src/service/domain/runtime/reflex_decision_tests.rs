@@ -1,110 +1,152 @@
 use super::*;
-use crate::pkg::policy::rule_set::game::TERM_ASK_BRAIN;
-use crate::pkg::reflex::BrainInterveneReason;
-use crate::pkg::reflex::ReflexDecisionSource;
-use crate::pkg::reflex::decision::REFLECTION_CONFIDENCE_THRESHOLD;
 use serde_json::json;
 
-#[test]
-fn signal_facts_pins_source_and_kind_then_flattens_payload() {
-    let signal = SensorSignal::new("screen", "enemy_near", json!({ "hp": 12, "enemy": true }));
-    let facts = signal_facts(&signal);
-    assert_eq!(facts["source"], json!("screen"));
-    assert_eq!(facts["kind"], json!("enemy_near"));
-    assert_eq!(facts["hp"], json!(12));
-    assert_eq!(facts["enemy"], json!(true));
+fn script_output(route: ScriptRoute) -> ScriptOutput {
+    ScriptOutput {
+        route,
+        actions: Vec::new(),
+        reason: String::new(),
+        hint: String::new(),
+        options: Vec::new(),
+        confidence: None,
+        strategy_stuck: false,
+        scene: String::new(),
+        poll_interval_ms: None,
+        needs_reflection: false,
+    }
 }
 
 #[test]
-fn signal_facts_payload_can_override_fixed_keys() {
-    let signal = SensorSignal::new("screen", "frame", json!({ "source": "manual" }));
-    let facts = signal_facts(&signal);
-    assert_eq!(facts["source"], json!("manual"));
-}
-
-#[test]
-fn signal_facts_unwraps_shell_stdout_json_object() {
-    // Shell 工具结果是 {success, stdout: "<JSON 文本>"}，compact 状态在 stdout 里；
-    // poll 省略 pointer 时 payload 是这整个对象，signal_facts 再解一层 stdout JSON 平铺。
-    // ⚠️ 若写 pointer=/stdout，payload 变成字符串，facts 不会解这一层——不要照那个写法。
-    let compact = json!({
-        "status": "playing",
-        "distance_to_goal": 10,
-        "player": {"x": 1, "y": 1}
-    });
-    let signal = SensorSignal::new(
-        "game",
-        "state",
-        json!({
-            "success": true,
-            "exit_code": 0,
-            "stdout": compact.to_string()
-        }),
-    );
-    let facts = signal_facts(&signal);
-    assert_eq!(facts["status"], json!("playing"));
-    assert_eq!(facts["distance_to_goal"], json!(10));
-    assert_eq!(facts["player"], json!({"x": 1, "y": 1}));
-    assert_eq!(facts["success"], json!(true));
-    assert_eq!(facts["source"], json!("game"));
-}
-
-#[test]
-fn signal_facts_ignores_non_json_stdout() {
-    let signal = SensorSignal::new("screen", "frame", json!({"stdout": "not json"}));
-    let facts = signal_facts(&signal);
-    assert_eq!(facts["stdout"], json!("not json"));
-    assert_eq!(facts.len(), 3); // source / kind / stdout，不因坏 stdout 报错
-}
-
-#[test]
-fn priority_gap_uses_branch_declaration_distance() {
-    // 同分支序号（跨技能并列）→ 差距 0，需要小脑裁决
+fn validate_script_actions_accepts_protocol_actions_and_trims() {
+    let artifact = ReflexArtifact {
+        protocol_actions: vec![
+            "game_action_move.up".to_string(),
+            "game_action_wait".to_string(),
+        ],
+        ..Default::default()
+    };
     assert_eq!(
-        priority_gap(&[
-            ("game_action_move.up".into(), 0),
-            ("game_action_wait".into(), 0)
-        ]),
-        Some(0)
+        validate_script_actions(
+            &artifact,
+            &[
+                " game_action_move.up ".to_string(),
+                String::new(),
+                "game_action_wait".to_string(),
+            ],
+        )
+        .unwrap(),
+        vec![
+            "game_action_move.up".to_string(),
+            "game_action_wait".to_string()
+        ]
     );
-    // 相邻分支 → 差距 1，仍属旗鼓相当
-    assert_eq!(
-        priority_gap(&[
-            ("game_action_move.up".into(), 1),
-            ("game_action_wait".into(), 2)
-        ]),
-        Some(1)
-    );
-    // 差距 5 → 规则集意见明确，可直返
-    assert_eq!(
-        priority_gap(&[
-            ("game_action_move.up".into(), 0),
-            ("game_action_wait".into(), 5)
-        ]),
-        Some(5)
-    );
-    assert_eq!(priority_gap(&[]), None);
-    assert_eq!(priority_gap(&[("game_action_wait".into(), 0)]), None);
 }
 
 #[test]
-fn binary_payload_is_redacted_from_text_decision() {
-    let payload = serde_json::json!({
-        "hp": 3,
-        "screenshot": format!("data:image/png;base64,{}", "A".repeat(5000)),
-        "nested": { "frame": "B".repeat(5000) },
-    });
-    let text = sanitized_payload_text(&payload);
-    assert!(text.contains("\"hp\":3"), "普通判据应保留");
+fn validate_script_actions_rejects_sentinels_empty_and_out_of_protocol() {
+    let artifact = ReflexArtifact {
+        protocol_actions: vec!["game_action_wait".to_string()],
+        ..Default::default()
+    };
+    for sentinel in [
+        BRAIN_INTERVENE_ACTION_KEY,
+        STRATEGY_UPDATE_ACTION_KEY,
+        GameAction::AskCerebellum.action_key(),
+        GameAction::AskBrain.action_key(),
+    ] {
+        assert!(
+            validate_script_actions(&artifact, &[sentinel.to_string()]).is_err(),
+            "元动作哨兵 `{sentinel}` 不能作为游戏动作下发"
+        );
+    }
+    assert!(validate_script_actions(&artifact, &[]).is_err());
     assert!(
-        !text.contains(&"A".repeat(100)),
-        "data URL 不应进入文本上下文"
+        validate_script_actions(&artifact, &["game_action_move.up".to_string()]).is_err(),
+        "协议外动作必须拒绝"
     );
+}
+
+#[test]
+fn script_scene_prefers_output_then_signal_type() {
+    let signal = SensorSignal::new("screen", "frame", json!({}));
+    let mut output = script_output(ScriptRoute::Brain);
+    assert_eq!(script_scene(&signal, &output), "screen:frame");
+
+    output.scene = "  login  ".to_string();
+    assert_eq!(script_scene(&signal, &output), "login");
+}
+
+#[test]
+fn script_brain_fallback_routes_to_brain_with_reason() {
+    let decision = script_brain_fallback(None, "boom");
+    assert!(decision.needs_brain);
+    assert_eq!(decision.action_key, BRAIN_INTERVENE_ACTION_KEY);
+    assert_eq!(decision.brain_scene.as_deref(), Some("script_fallback"));
     assert!(
-        !text.contains(&"B".repeat(100)),
-        "裸 base64 不应进入文本上下文"
+        decision
+            .brain_hint
+            .as_deref()
+            .is_some_and(|hint| hint.contains("boom"))
     );
-    assert_eq!(text.matches("二进制图像已省略").count(), 2);
+}
+
+#[test]
+fn script_brain_decision_maps_strategy_stuck() {
+    let signal = SensorSignal::new("screen", "frame", json!({}));
+    let mut output = script_output(ScriptRoute::Brain);
+    output.scene = "boss".to_string();
+    output.hint = "打不过".to_string();
+
+    let flow = script_brain_decision(&signal, &output);
+    assert!(flow.needs_brain);
+    assert_eq!(flow.action_key, BRAIN_INTERVENE_ACTION_KEY);
+    assert_eq!(flow.brain_scene.as_deref(), Some("boss"));
+    assert_eq!(flow.brain_hint.as_deref(), Some("打不过"));
+
+    output.strategy_stuck = true;
+    let stuck = script_brain_decision(&signal, &output);
+    assert!(stuck.needs_brain);
+    assert_eq!(stuck.action_key, STRATEGY_UPDATE_ACTION_KEY);
+    assert_eq!(stuck.brain_scene.as_deref(), Some("boss"));
+}
+
+#[test]
+fn script_cerebellum_options_filter_and_always_keep_brain_sentinels() {
+    let artifact = ReflexArtifact {
+        protocol_actions: vec![
+            "game_action_move.up".to_string(),
+            "game_action_wait".to_string(),
+        ],
+        ..Default::default()
+    };
+    let mut output = script_output(ScriptRoute::Cerebellum);
+    output.options = vec![
+        "game_action_move.up".to_string(),
+        "game_action_move.down".to_string(),
+        BRAIN_INTERVENE_ACTION_KEY.to_string(),
+        "  ".to_string(),
+    ];
+    let options = script_cerebellum_options(&artifact, &output);
+    assert!(options.contains_key("game_action_move.up"));
+    assert!(
+        !options.contains_key("game_action_move.down"),
+        "协议外候选应被剔除"
+    );
+    assert!(options.contains_key(BRAIN_INTERVENE_ACTION_KEY));
+    assert!(options.contains_key(STRATEGY_UPDATE_ACTION_KEY));
+}
+
+#[test]
+fn script_cerebellum_options_fall_back_to_all_supported_actions() {
+    let artifact = ReflexArtifact {
+        protocol_actions: vec!["game_action_wait".to_string()],
+        ..Default::default()
+    };
+    let output = script_output(ScriptRoute::Cerebellum);
+    assert_eq!(
+        script_cerebellum_options(&artifact, &output),
+        all_action_options(&artifact)
+    );
 }
 
 #[test]
@@ -112,8 +154,8 @@ fn all_action_options_cover_full_action_ir_without_protocol() {
     // 协议未编译 / 旧产物：保持全集兼容。
     let artifact = ReflexArtifact::default();
     let options = all_action_options(&artifact);
-    // 全部游戏动作 + 一个「交给大脑」选项
-    assert_eq!(options.len(), all_actions().len() + 1);
+    // 全部游戏动作 + 「交给大脑」+「请求更新策略」两个一等选项
+    assert_eq!(options.len(), all_actions().len() + 2);
     assert!(options.contains_key(GameAction::Wait.action_key()));
     assert!(options.contains_key(GameAction::Move(Direction::Left).action_key()));
     assert!(
@@ -126,6 +168,12 @@ fn all_action_options_cover_full_action_ir_without_protocol() {
             .get(BRAIN_INTERVENE_ACTION_KEY)
             .is_some_and(|text| text.contains("大脑")),
         "小脑必须有「交给大脑」的一等选项"
+    );
+    assert!(
+        options
+            .get(STRATEGY_UPDATE_ACTION_KEY)
+            .is_some_and(|text| text.contains("策略")),
+        "小脑必须有「请求更新策略」的一等选项"
     );
 }
 
@@ -145,7 +193,7 @@ fn action_options_follow_current_game_protocol() {
     assert!(options.contains_key("game_action_wait"));
     assert!(!options.contains_key("game_action_move.down"));
     assert!(options.contains_key(BRAIN_INTERVENE_ACTION_KEY));
-    assert!(!all_action_keys(&artifact).contains(&"game_action_interact".to_string()));
+    assert!(options.contains_key(STRATEGY_UPDATE_ACTION_KEY));
 }
 
 #[test]
@@ -156,30 +204,7 @@ fn action_options_fall_back_when_protocol_has_only_custom_keys() {
         ..Default::default()
     };
     let options = all_action_options(&artifact);
-    assert_eq!(options.len(), all_actions().len() + 1);
-}
-
-#[test]
-fn brain_intervene_decision_never_tunes_poll() {
-    let decision = ReflexDecision::brain_intervene(
-        BRAIN_INTERVENE_ACTION_KEY,
-        vec![("game_action_wait".to_string(), 0)],
-        0.9,
-        BTreeMap::new(),
-    );
-    assert!(decision.needs_brain, "介入决策带标记");
-    assert_eq!(decision.source, ReflexDecisionSource::Cerebellum);
-    assert!(
-        !decision.needs_reflection,
-        "介入不是反思，不重复唤醒大脑复盘"
-    );
-    assert!(!should_tune_poll(&decision), "非游戏内操作不参与 poll 调参");
-    // 哨兵 action_key 不在协议 binding 表内，execute_action 天然查不到、不误执行。
-    assert!(
-        !all_action_keys(&ReflexArtifact::default())
-            .iter()
-            .any(|k| k.starts_with("game_action_") && k == &decision.action_key)
-    );
+    assert_eq!(options.len(), all_actions().len() + 2);
 }
 
 #[test]
@@ -192,114 +217,11 @@ fn brain_intervene_flag_survives_serde_roundtrip_and_defaults_absent() {
     assert!(back.needs_brain);
 
     // 老轨迹序列化文本没有该字段 → 默认 false，兼容历史。
-    let plain = ReflexDecision::from_ruleset("game_action_wait", vec![]);
+    let plain = ReflexDecision::from_script(vec!["game_action_wait".to_string()], false);
     let mut value = serde_json::to_value(plain).unwrap();
     value.as_object_mut().unwrap().remove("needs_brain");
     let legacy: ReflexDecision = serde_json::from_value(value).unwrap();
     assert!(!legacy.needs_brain);
-}
-
-#[test]
-fn ruleset_decision_carries_ranked_candidates_without_reflection_flag() {
-    let ranked = vec![
-        ("game_action_move.up".to_string(), 0),
-        ("game_action_wait".to_string(), 3),
-    ];
-    let decision = ReflexDecision::from_ruleset("game_action_move.up", ranked.clone());
-    assert_eq!(decision.source, ReflexDecisionSource::Ruleset);
-    assert_eq!(
-        decision.candidates,
-        vec!["game_action_move.up", "game_action_wait"]
-    );
-    assert_eq!(decision.ranked_candidates, ranked);
-    assert!(!decision.needs_reflection);
-    assert!(decision.confidence.is_none());
-}
-
-#[test]
-fn cerebellum_marks_low_confidence_as_reflection_candidate() {
-    let ranked = vec![("game_action_move.up".to_string(), 0)];
-    let low = ReflexDecision::from_cerebellum(
-        "game_action_move.up",
-        ranked.clone(),
-        0.3,
-        BTreeMap::new(),
-    );
-    assert_eq!(low.source, ReflexDecisionSource::Cerebellum);
-    assert!(low.needs_reflection, "低置信度应标记为待反思");
-
-    let high = ReflexDecision::from_cerebellum(
-        "game_action_move.up",
-        ranked,
-        REFLECTION_CONFIDENCE_THRESHOLD + 0.1,
-        BTreeMap::new(),
-    );
-    assert!(!high.needs_reflection, "高置信度不应标记反思");
-}
-
-#[test]
-fn decision_fallback_prefers_first_candidate_or_safe_wait() {
-    let ranked = vec![
-        ("game_action_move.up".to_string(), 0),
-        ("game_action_wait".to_string(), 2),
-    ];
-    let fallback = ReflexDecision::fallback(&ranked).unwrap();
-    assert_eq!(fallback.action_key, "game_action_move.up");
-    assert_eq!(fallback.source, ReflexDecisionSource::Fallback);
-    assert!(fallback.needs_reflection, "降级本身就是待复盘场景");
-    assert!(ReflexDecision::fallback(&[]).is_none());
-}
-
-#[test]
-fn fallback_decision_keeps_first_candidate_or_waits() {
-    let ranked = vec![
-        ("game_action_move.up".to_string(), 0),
-        ("game_action_wait".to_string(), 2),
-    ];
-    let decided = fallback_decision(&ranked);
-    assert_eq!(decided.action_key, "game_action_move.up");
-    assert_eq!(decided.source, ReflexDecisionSource::Fallback);
-    assert!(decided.needs_reflection);
-
-    let empty = fallback_decision(&[]);
-    assert_eq!(empty.action_key, GameAction::Wait.action_key());
-}
-
-#[test]
-fn track_change_advances_baseline_and_attaches_result() {
-    let detector = Arc::new(crate::pkg::reflex::ReflexChangeDetector::new());
-    let trace = ReflexTraceContext {
-        session_id: "s".to_string(),
-        round: 1,
-        hit_stats: Arc::new(crate::pkg::reflex::ReflexHitStats::new()),
-        sample_due: false,
-        change_detector: detector.clone(),
-        decision_history: Arc::new(crate::pkg::reflex::ReflexDecisionHistory::new()),
-        key_frames: Arc::new(crate::pkg::reflex::ReflexKeyFrameBuffer::new()),
-        poll_tune_clock: Arc::new(crate::pkg::reflex::ReflexPollTuneClock::new()),
-    };
-    let signal = SensorSignal::new("screen", "frame", json!({}));
-
-    let first = track_change(&trace, &signal, fallback_decision(&[]));
-    assert!(!first.change.is_change(), "首帧只立基线");
-
-    // kind 未变、动作未变 → 无变化
-    let second = track_change(&trace, &signal, fallback_decision(&[]));
-    assert!(!second.change.is_change());
-
-    // kind 突变 → 变化帧
-    let event = SensorSignal::new("screen", "enemy_near", json!({}));
-    let third = track_change(&trace, &event, fallback_decision(&[]));
-    assert!(third.change.kind_changed);
-    assert!(!third.change.action_changed);
-    assert_eq!(third.change.reason(), "kind");
-
-    // 动作切换 → 变化帧（kind 保持）
-    let ranked = vec![("game_action_move.up".to_string(), 0)];
-    let fourth = track_change(&trace, &event, fallback_decision(&ranked));
-    assert!(fourth.change.action_changed);
-    assert!(!fourth.change.kind_changed);
-    assert_eq!(fourth.change.reason(), "action");
 }
 
 /// 决策 → 工具调用翻译：只有 tool: 步骤产出调用，args 透传给工具；
@@ -312,6 +234,7 @@ fn resolve_action_tool_calls_reads_idl_bindings() {
     let protocol = GameProtocol {
         game_id: game_id.to_string(),
         version: 1,
+        state: None,
         batch: None,
         bindings: [(
             "game_action_move.up".to_string(),
@@ -355,6 +278,7 @@ fn resolve_group_tool_calls_prefers_batch_then_falls_back() {
     let protocol = GameProtocol {
         game_id: game_id.to_string(),
         version: 1,
+        state: None,
         batch: Some(GameBatchSpec {
             tool: "game_batch".to_string(),
             op_template: "act:batch:{actions}".to_string(),
@@ -396,7 +320,7 @@ fn resolve_group_tool_calls_prefers_batch_then_falls_back() {
         "支持批量的协议只发一次工具调用"
     );
 
-    let single = ReflexDecision::from_ruleset("game_action_move.up", vec![]);
+    let single = ReflexDecision::from_script(vec!["game_action_move.up".to_string()], false);
     assert_eq!(
         resolve_group_tool_calls(game_id, &single),
         vec![("game_batch".to_string(), json!({"op": "act:up"}))],
@@ -407,6 +331,7 @@ fn resolve_group_tool_calls_prefers_batch_then_falls_back() {
     let no_batch = GameProtocol {
         game_id: no_batch_id.to_string(),
         version: 1,
+        state: None,
         batch: None,
         bindings: [
             (
@@ -435,51 +360,6 @@ fn resolve_group_tool_calls_prefers_batch_then_falls_back() {
 }
 
 #[test]
-fn poll_tune_choices_cover_all_options_and_keep_means_no_change() {
-    for id in poll_tune_options().keys() {
-        assert!(
-            parse_poll_tune_choice(id).is_some(),
-            "每个给小脑的选项都必须能解析，否则模型选了却静默"
-        );
-    }
-    assert_eq!(
-        parse_poll_tune_choice("keep"),
-        Some(None),
-        "保持 = 不改内存"
-    );
-    assert_eq!(parse_poll_tune_choice("pause"), Some(Some(0)));
-    assert_eq!(parse_poll_tune_choice("fast"), Some(Some(150)));
-    assert_eq!(parse_poll_tune_choice("bogus"), None);
-}
-
-#[test]
-fn sample_frames_never_tune_poll() {
-    let ranked = vec![("game_action_wait".to_string(), 0usize)];
-    let sample = ReflexDecision::from_ruleset("game_action_wait", ranked.clone());
-    assert!(!should_tune_poll(&sample), "抽样帧只是心跳，不问小脑");
-
-    let changed = sample
-        .clone()
-        .with_change(crate::pkg::reflex::ReflexChange {
-            kind_changed: true,
-            action_changed: false,
-        });
-    assert!(should_tune_poll(&changed), "变化帧驱动调参");
-
-    let cerebellum =
-        ReflexDecision::from_cerebellum("game_action_wait", ranked.clone(), 0.9, BTreeMap::new());
-    assert!(should_tune_poll(&cerebellum), "判定帧驱动调参");
-    assert!(
-        should_tune_poll(&ReflexDecision::fallback(&ranked).unwrap()),
-        "降级判定帧驱动调参"
-    );
-
-    let mut reflecting = sample;
-    reflecting.needs_reflection = true;
-    assert!(should_tune_poll(&reflecting), "待反思标记也是判定帧");
-}
-
-#[test]
 fn reflex_inputs_are_capped_by_model_capacity_share() {
     let manual = "中".repeat(1000);
     assert_eq!(
@@ -496,19 +376,6 @@ fn reflex_inputs_are_capped_by_model_capacity_share() {
         "4000 token × 20% 份额 = 800，不按写死字符截"
     );
     assert_eq!(large, manual, "大容量手册装得下就整段保留");
-
-    let line = format!("- signal=screen/frame payload={}", "中".repeat(200));
-    let clipped = budget_lines(&[line], Some(4_000), share::REFLEX_KEY_FRAME_BP);
-    assert!(
-        clipped[0].starts_with("- signal=screen/frame"),
-        "结构化前缀不能在截断中丢失"
-    );
-    assert!(
-        crate::pkg::tokens::estimate_tokens(&clipped[0])
-            <= crate::pkg::text_budget::tokens_of(Some(4_000), share::REFLEX_KEY_FRAME_BP)
-                .unwrap_or(usize::MAX),
-        "按份额换算的 token 预算截断，不写死字符数"
-    );
 }
 
 fn image_part(seed: char) -> ImagePart {
@@ -541,36 +408,6 @@ fn decision_state_with_images_uses_openai_vision_parts() {
 }
 
 #[test]
-fn trace_state_records_image_count_without_payload() {
-    let state = trace_state("当前态势", &[image_part('A'), image_part('B')]);
-    assert_eq!(state["context"], json!("当前态势"));
-    assert_eq!(state["images"], json!(2));
-    let text = serde_json::to_string(&state).unwrap();
-    assert!(
-        !text.contains(&"A".repeat(64)),
-        "trace 只记图片数量，绝不写 base64"
-    );
-}
-
-#[test]
-fn history_facts_are_top_level_scalars() {
-    let mut facts = Facts::new();
-    inject_history_facts(
-        &mut facts,
-        HistoryFacts {
-            repeat_n: 4,
-            oscillating: 1,
-            revisit_n: 3,
-            scene_cerebellum_n: 2,
-        },
-    );
-    assert_eq!(facts["hist_repeat_n"], json!(4));
-    assert_eq!(facts["hist_oscillating"], json!(1));
-    assert_eq!(facts["hist_revisit_n"], json!(3));
-    assert_eq!(facts["hist_scene_cerebellum_n"], json!(2));
-}
-
-#[test]
 fn meta_action_keys_are_never_translated_to_tools() {
     for key in [GameAction::AskCerebellum, GameAction::AskBrain] {
         assert!(is_meta_action_key(key.action_key()));
@@ -587,11 +424,13 @@ fn meta_action_keys_are_filtered_out_of_action_groups() {
     use crate::pkg::adapter::game::{
         CompiledGameProtocol, GameBatchSpec, GameInput, GameProtocol, registry,
     };
+    use crate::pkg::policy::rule_set::game::TERM_ASK_BRAIN;
 
     let game_id = "meta-action-filter-test";
     let protocol = GameProtocol {
         game_id: game_id.to_string(),
         version: 1,
+        state: None,
         batch: Some(GameBatchSpec {
             tool: "game_batch".to_string(),
             op_template: "act:batch:{actions}".to_string(),
@@ -628,14 +467,4 @@ fn meta_action_keys_are_filtered_out_of_action_groups() {
         "元动作 key 不得出现在任何工具调用参数里（批量展开也算）"
     );
     assert_eq!(calls.len(), 1, "剩余游戏动作仍走批量（过滤不影响正常出招）");
-}
-
-#[test]
-fn strategy_stuck_decision_carries_scene_context() {
-    let decision = ReflexDecision::strategy_stuck("frame", 3, vec![]);
-    assert!(decision.needs_brain);
-    assert_eq!(decision.brain_reason, BrainInterveneReason::StrategyStuck);
-    assert_eq!(decision.brain_scene.as_deref(), Some("frame"));
-    assert_eq!(decision.brain_cerebellum_n, 3);
-    assert_eq!(decision.action_key, TERM_ASK_BRAIN);
 }

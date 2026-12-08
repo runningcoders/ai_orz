@@ -28,24 +28,24 @@ pub const SKILL_MAIN_FILE: &str = common::api::SKILL_MAIN_FILE;
 /// 联动策略 DAL。其他类别（含 uncategorized）一律走普通技能路径。
 pub const REFLEX_SKILL_CATEGORY: &str = "reflex_manual";
 
-/// 反射手册子文件名：内容是关联规则集的 name（一行纯文本）。
+/// 反射技能的**脚本 id 声明**文件：内容是一行纯文本，指向策略三表里 `kind='script'` 的资产名。
 ///
-/// 技能侧只记规则集引用，规则树本体仍在策略配置中心三表里；domain 读取本文件
-/// 后按 name 调策略 DAL。skill DAL 把它当普通子文件落盘，不解析语义。
-pub const REFLEX_RULESET_FILE: &str = "reflex.ruleset";
+/// 与 `reflex.script.rhai`（脚本源）分工：本文件只记「用哪份脚本资产」，
+/// 脚本正文由框架在写源文件时联动落库，技能目录里同时保留一份可读原文。
+/// 技能只做引用，资产本体在策略配置中心。
+pub const REFLEX_SCRIPT_DECL_FILE: &str = "reflex.script";
 
-/// 反射技能里的规则集**源文件**：内容是 `ReflexRulesetSource` 信封（name + 根树 JSON）。
+/// 反射技能的**决策脚本源文件**：内容是 Rhai 源码，必须提供 `fn decide(input)`。
 ///
-/// 与 `reflex.ruleset`（一行 name 引用）分工：本文件是「规则集内容」的写入口，
-/// 旁路大脑/reflex 复盘写它时由 skill domain 联动 `PolicyDal::save_set` 落三表、
-/// 并同步引用文件；skill DAL 只把它当普通文本落盘，不感知策略语义。
-pub const REFLEX_RULESET_SOURCE_FILE: &str = "reflex.ruleset.json";
+/// 这是反射脚本的 Agent 写入口：写它时 domain 会先编译校验，再 upsert 一份
+/// `kind='script'` 的策略资产，并自动回写 [`REFLEX_SCRIPT_DECL_FILE`] 声明。
+/// 编译失败拒绝落库，不会留下「声明指向坏脚本」的中间态。
+pub const REFLEX_SCRIPT_SOURCE_FILE: &str = "reflex.script.rhai";
 
 /// 游戏输入协议子文件名（IDL）：内容是声明式 JSON（见 `pkg::adapter::game::GameProtocol`）。
 ///
-/// 与 `reflex.ruleset` 并列：前者声明「用哪套规则集决策」，本文件声明「决策出的
-/// action_key 如何翻译成该游戏的输入」。规则集是内部语义，协议是外部接口；
-/// 技能手册同时携带两者即可自行完成「感知 → 决策 → 输入」闭环。
+/// 它声明「决策脚本产出的 action_key 如何翻译成该游戏的输入」。协议是外部接口，
+/// 决策是内部语义；技能手册同时携带两者即可自行完成「感知 → 决策 → 输入」闭环。
 /// skill DAL 同样只当普通子文件落盘，不解析语义。
 pub const GAME_PROTOCOL_FILE: &str = "game.protocol.json";
 

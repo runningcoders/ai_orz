@@ -6,11 +6,12 @@
 //! 由 [`TurnRunner`](super::lifecycle::TurnRunner) 统一驱动
 //! `prepare → execute → finish`，与常规唤醒共用同一套生命周期协议。
 //!
-//! ⚠️ 产物是**编译产物**（索引 + 三份文件）：索引给 game_id / skills 与 build 号，
-//! 三份文件是 manual.md（战术理念）/ game_manual.md（操作全集）/ ruleset.json（规则树）。
+//! ⚠️ 产物是**编译产物**（索引 + 四份文件）：索引给 game_id / skills 与 build 号，
+//! 四份文件是 manual.md（战术理念）/ game_manual.md（操作全集）/ script.rhai（唯一决策入口）/
+//! protocol.json（框架编译的输入协议快照）。
 //! 产物正文**不进 Prompt**——只注入编号 + 相对路径，大脑需要时自己 `fs_read`；改产物
 //! 即 `fs_write` 覆盖（贴补丁），写完下一帧快通道直接加载。快判侧由 `reflex_decision.rs`
-//! 优先读产物内联树，无树才回退技能三表。一个 Agent 同一时刻只服务一款游戏。
+//! 只读产物内联脚本，不回退规则集或技能表。一个 Agent 同一时刻只服务一款游戏。
 //!
 //! ⚠️ 思考过程中大脑可用 ontology 工具读图谱 / 读本体提升认知、校验动作合法性；
 //! 退出复盘时写回技能（self_evolution）与知识图谱（ontology 写工具）。
@@ -39,8 +40,8 @@ const MAX_GUIDANCE_CHARS: usize = 4000;
 
 /// 触发本次旁路思考的来源消息身份（Final 自动回写用）。
 ///
-/// 内部指导（退出复盘 / 调参）没有来源消息，传 `None`：Final 只在面板展示，
-/// 不回发。有来源时 Final 正文即答复，由 bridge 按来源角色投递。
+/// 内部指导（退出复盘 / 调参）没有来源消息，传 `None`：Final 回写任务 owner
+/// （`root_user_id`）。有来源时 Final 正文即答复，由 bridge 按来源角色投递。
 #[derive(Debug, Clone)]
 pub(crate) struct ReflexReplyTarget {
     pub from_id: String,

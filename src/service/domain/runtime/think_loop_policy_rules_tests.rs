@@ -1,14 +1,20 @@
 use super::*;
+use crate::pkg::policy::Metrics;
 use crate::pkg::policy::PolicyJudgement;
 use crate::pkg::policy::builtin::{
     ConsecutiveLlmErrorsPolicy, ContextOverflowPolicy, FinalAnswerPolicy, MaxRoundsPolicy,
     NoProgressPolicy, TimeoutPolicy, TokenBudgetPolicy, UserCancelPolicy,
 };
+use crate::pkg::policy::builtin_scripts::THINK_EXIT_SCRIPT;
 use crate::pkg::policy::policy_set;
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 
-/// 一组对齐参数：老策略构造参数 + 规则集 init facts 同源。
+fn exit_program() -> Arc<ScriptProgram> {
+    Arc::new(ScriptProgram::compile(THINK_EXIT_SCRIPT).expect("seed 退出脚本必须可编译"))
+}
+
+/// 一组对齐参数：老策略构造参数 + 脚本 init facts 同源。
 #[derive(Clone)]
 struct Params {
     context_overflow: u64,
@@ -30,7 +36,7 @@ fn active_params() -> Params {
     }
 }
 
-/// 老策略组（参数来自 Params）。
+/// 老策略组（参数来自 Params），仅用于脚本版影子对照。
 fn legacy_policy(p: &Params, cancel: Arc<AtomicBool>) -> Box<dyn Policy> {
     policy_set! {
         OR {
@@ -46,8 +52,8 @@ fn legacy_policy(p: &Params, cancel: Arc<AtomicBool>) -> Box<dyn Policy> {
     }
 }
 
-/// 规则集侧 init facts（与 Params 同源）。
-fn rule_init_facts(p: &Params) -> Facts {
+/// 脚本侧 init facts（与 Params 同源）。
+fn script_init_facts(p: &Params) -> Facts {
     let mut facts = Facts::new();
     facts.insert(
         "cfg.context_overflow".into(),
@@ -62,11 +68,20 @@ fn rule_init_facts(p: &Params) -> Facts {
     facts
 }
 
-/// 规则集判定源：注入真实 NoProgressPolicy，让 `Policy("no_progress")` 复用它。
-fn rule_judgement(p: &Params) -> Arc<dyn Judgement> {
+/// `no_progress` 注入源：注入真实 NoProgressPolicy。
+fn script_judgement(p: &Params) -> Arc<dyn Judgement> {
     Arc::new(PolicyJudgement::new(vec![Arc::new(NoProgressPolicy::new(
         p.tool_limits.clone(),
     ))]))
+}
+
+fn script_policy(p: &Params, cancel: Arc<AtomicBool>) -> Box<dyn Policy> {
+    build_script_exit_policy(
+        exit_program(),
+        script_init_facts(p),
+        cancel,
+        script_judgement(p),
+    )
 }
 
 fn base_metrics() -> Metrics {
@@ -80,14 +95,13 @@ fn base_metrics() -> Metrics {
         .with("output_kind", "thinking")
 }
 
-/// 影子断言：两组策略在同一 Metrics 下的首个命中 id 一致。
-/// Select 短路首条 = `policy_set!` 声明顺序首个命中。
+/// 影子断言：脚本版与老策略组在同一 Metrics 下的首个命中 id 一致。
 fn assert_shadow_with(params: Params, metrics: &Metrics, cancel: Arc<AtomicBool>) {
     let old = legacy_policy(&params, Arc::clone(&cancel));
-    let new = build_rule_exit_policy(rule_init_facts(&params), cancel, rule_judgement(&params));
+    let new = script_policy(&params, cancel);
     let old_first = old.evaluate(metrics).into_iter().next();
     let new_first = new.evaluate(metrics).into_iter().next();
-    assert_eq!(old_first, new_first, "影子对比命中 id 应一致");
+    assert_eq!(old_first, new_first, "脚本与老策略命中 id 应一致");
 }
 
 fn assert_shadow(metrics: &Metrics, cancel: Arc<AtomicBool>) {
@@ -150,7 +164,6 @@ fn shadow_llm_error_budget_hit() {
 fn disabled_context_overflow_does_not_false_hit() {
     let mut p = active_params();
     p.context_overflow = 0;
-    // context_tokens 远超 0，但配置为 0 应禁用（等价老 ThresholdPolicy）
     let metrics = base_metrics().with("context_tokens", 99999u64);
     assert_shadow_with(p, &metrics, Arc::new(AtomicBool::new(false)));
 }
@@ -181,19 +194,22 @@ fn disabled_llm_budget_does_not_false_hit() {
 
 #[test]
 fn missing_config_key_is_disabled() {
-    // 配置键全部缺失 → Gte 守卫对 None 恒 false → 不命中（等价老策略 threshold=0）
+    // 配置键全部缺失 → 脚本里的 cfg() 取 0 → 阈值分支不命中。
     let metrics = base_metrics()
         .with("context_tokens", 99999u64)
         .with("total_tokens", 99999u64);
     let cancel = Arc::new(AtomicBool::new(false));
-    let old = legacy_policy(&active_params(), Arc::clone(&cancel));
-    // 规则集侧：init facts 不放任何 cfg 键，但仍保留 max_rounds（来自 metrics）
-    let new = build_rule_exit_policy(Facts::new(), cancel, rule_judgement(&active_params()));
-    let old_first = old.evaluate(&metrics).into_iter().next();
-    let new_first = new.evaluate(&metrics).into_iter().next();
-    // 老策略有启用阈值会命中 context_overflow；此处只验证「缺 cfg 键时规则集不误命中」
-    assert_ne!(old_first, Some("final_answer".to_string()));
-    assert_eq!(new_first, None, "配置键缺失时规则集应全部禁用");
+    let new = build_script_exit_policy(
+        exit_program(),
+        Facts::new(),
+        cancel,
+        script_judgement(&active_params()),
+    );
+    assert_eq!(
+        new.evaluate(&metrics).into_iter().next(),
+        None,
+        "配置键缺失时脚本应全部禁用"
+    );
 }
 
 // ===== NoProgress 真实判定源复用 =====
@@ -207,7 +223,9 @@ fn no_progress_reuses_real_policy_via_judgement() {
 }
 
 #[test]
-fn rule_ruleset_deserializes() {
-    let rs = RuleSet::<ExitVerdict>::from_json(THINK_EXIT_RULES);
-    assert!(rs.is_ok(), "规则集 JSON 必须可反序列化");
+fn exit_script_compiles() {
+    assert!(
+        ScriptProgram::compile(THINK_EXIT_SCRIPT).is_ok(),
+        "seed 退出策略脚本必须可编译"
+    );
 }

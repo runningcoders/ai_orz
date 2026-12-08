@@ -13,6 +13,7 @@ fn protocol() -> GameProtocol {
         game_id: "bomberman".to_string(),
         version: 1,
         batch: None,
+        state: None,
         bindings: HashMap::from([
             (
                 "game_action_move.up".to_string(),
@@ -288,5 +289,91 @@ fn malformed_batch_declaration_fails_compile() {
 
     let mut p = batch_protocol(8);
     p.batch.as_mut().unwrap().tool = String::new();
+    assert!(CompiledGameProtocol::compile(p).is_err());
+}
+
+#[test]
+fn malformed_state_declaration_fails_compile() {
+    let mut p = protocol();
+    p.state = Some(GameStateProtocol {
+        fields: vec![GameStateField {
+            name: "status".to_string(),
+            path: "status".to_string(),
+            label: String::new(),
+            semantic: String::new(),
+            volatile: false,
+        }],
+        ..Default::default()
+    });
+    assert!(CompiledGameProtocol::compile(p).is_err());
+
+    let mut p = protocol();
+    p.state = Some(GameStateProtocol {
+        fields: vec![GameStateField {
+            name: String::new(),
+            path: "/status".to_string(),
+            label: String::new(),
+            semantic: String::new(),
+            volatile: false,
+        }],
+        ..Default::default()
+    });
+    assert!(CompiledGameProtocol::compile(p).is_err());
+}
+
+#[test]
+fn malformed_root_pointer_fails_compile() {
+    let mut p = protocol();
+    p.state = Some(GameStateProtocol {
+        root_pointer: Some("stdout".to_string()),
+        ..Default::default()
+    });
+    assert!(
+        CompiledGameProtocol::compile(p).is_err(),
+        "root_pointer 必须是 JSON pointer，写错会静默取不到字段"
+    );
+
+    // 空串等价于「整个结果就是状态根」，但 state 仍必须声明至少一个字段。
+    let mut p = protocol();
+    p.state = Some(GameStateProtocol {
+        root_pointer: Some(String::new()),
+        fields: vec![GameStateField {
+            name: "status".to_string(),
+            path: "/status".to_string(),
+            label: String::new(),
+            semantic: String::new(),
+            volatile: false,
+        }],
+    });
+    assert!(CompiledGameProtocol::compile(p).is_ok());
+
+    // 声明了 state 却没有字段 = 静默丢掉所有 payload facts，必须报错。
+    let mut p = protocol();
+    p.state = Some(GameStateProtocol::default());
+    assert!(CompiledGameProtocol::compile(p).is_err());
+}
+
+#[test]
+fn duplicate_state_field_name_fails_compile() {
+    let mut p = protocol();
+    p.state = Some(GameStateProtocol {
+        fields: vec![
+            GameStateField {
+                name: "status".to_string(),
+                path: "/status".to_string(),
+                label: String::new(),
+                semantic: String::new(),
+                volatile: false,
+            },
+            GameStateField {
+                name: "status".to_string(),
+                path: "/phase".to_string(),
+                label: String::new(),
+                semantic: String::new(),
+                volatile: false,
+            },
+        ],
+        ..Default::default()
+    });
     assert!(CompiledGameProtocol::compile(p).is_err());
 }

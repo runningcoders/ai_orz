@@ -7,12 +7,12 @@ use common::api::{UpdateSkillFileContentRequest, UpdateSkillFileContentResponse}
 use common::error::Result;
 /// Create a new file or update the content of an existing text file in a skill. If the file doesn't exist, it will be created. If it exists, it will be overwritten.
 ///
-/// `self_evolution` 是 Reflex 旁路大脑写回（skill.md / reflex.ruleset /
-/// reflex.ruleset.json / game.protocol.json）与 Settle 沉淀写技能的最小集。
-/// 快判路径（ReflexRoute::Ruleset）不跑思考图、不拿工具集，整文件覆盖只在反思 /
-/// 沉淀阶段可达。整文件覆盖自带 `expected_updated_at` 乐观锁；domain 侧对反射技能
-/// 的声明文件做规则集存在性 / 协议编译校验，写 `reflex.ruleset.json` 则联动落策略
-/// 三表并同步引用（禁改 `builtin.*`，见 hr/skill.rs::apply_reflex_ruleset_source）。
+/// `self_evolution` 是 Reflex 旁路大脑写回（skill.md / reflex.script /
+/// reflex.script.rhai / game.protocol.json）与 Settle 沉淀写技能的最小集。
+/// 快判路径不跑思考图、不拿工具集，整文件覆盖只在反思 / 沉淀阶段可达。
+/// 整文件覆盖自带 `expected_updated_at` 乐观锁；domain 侧对反射技能的声明文件做
+/// 脚本存在性、脚本编译与协议编译校验，写 `reflex.script.rhai` 会联动落脚本资产
+/// 并同步 `reflex.script` 引用（禁改 `builtin.*`，见 hr/skill.rs::apply_reflex_script_source）。
 #[register_handler_tool(
     id = "update_skill_file_content",
     name = "Update Skill File",

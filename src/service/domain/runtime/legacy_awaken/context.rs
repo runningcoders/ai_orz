@@ -19,7 +19,6 @@ use crate::models::cortex_types::ToolDescriptor;
 use crate::models::memory::MemoryTrace;
 use crate::models::skill::SkillPo;
 use crate::pkg::agent_runtime_state::AgentThinkRuntime;
-use crate::pkg::policy::Policy;
 use crate::pkg::request_context::RequestContext;
 use crate::pkg::think_path::{
     ContextKey, ContextProvider, LoadDepth, LoadFailureMode, ProviderSet, Stimulus,
@@ -83,7 +82,6 @@ pub(crate) struct AwakenDeps {
     pub options: Arc<ThinkingOptions>,
     pub trace_id: String,
     pub think_runtime: Arc<AgentThinkRuntime>,
-    pub policy: Arc<dyn Policy>,
     pub progress: ThinkLoopProgress,
     pub trace: Mutex<MemoryTrace>,
     /// 图级运行总线实例：持有收件箱、检索状态、业务产出、压缩槽位、Phase1 快照等
@@ -435,11 +433,7 @@ pub(crate) fn build_deps_with_dals(
                 .unwrap_or_else(crate::service::dal::message::dal),
         ),
     );
-    let (think_runtime, policy) = super::super::awakening::init_think_runtime_and_policy(
-        &agent,
-        common::enums::ThinkingScene::Awaken,
-        &trace_id,
-    );
+    let think_runtime = super::super::awakening::init_think_runtime(&agent, &trace_id);
     Arc::new(AwakenDeps {
         domain,
         backend,
@@ -449,7 +443,6 @@ pub(crate) fn build_deps_with_dals(
         options: Arc::new(options),
         trace_id,
         think_runtime,
-        policy,
         progress: ThinkLoopProgress::new(),
         trace: Mutex::new(trace),
         runtime,

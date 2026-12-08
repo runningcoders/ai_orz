@@ -43,7 +43,7 @@ pub trait PolicyConfigManager: Send + Sync {
     async fn disable_fragment(&self, ctx: RequestContext, name: &str) -> Result<bool>;
     async fn disable_set(&self, ctx: RequestContext, name: &str) -> Result<bool>;
 
-    /// 启动同步内置策略：只补缺失、不覆盖用户手改（DAO 层 INSERT OR IGNORE）
+    /// 启动时同步内置策略资产（只补缺失、不覆盖），返回本次新增条数
     async fn seed_builtin(&self, ctx: RequestContext) -> Result<usize>;
 }
 
@@ -51,8 +51,44 @@ pub fn new(dal: PolicyDal) -> Arc<dyn PolicyConfigManager> {
     Arc::new(PolicyConfigServiceImpl { dal })
 }
 
+/// 启动 / 重载入口：把配置中心里 `kind='script'` 的资产编译进进程注册表。
+///
+/// 由 `system::init_base_data` 在 seed 之后调用；坏脚本只告警跳过，
+/// 不阻断启动（对应引擎会按各自的安全默认运行）。
+pub async fn reload_script_registry(ctx: &RequestContext) {
+    let domain = super::domain();
+    match domain.policy_config().list_snapshot(ctx.clone()).await {
+        Ok(snapshot) => install_script_sets(&snapshot),
+        Err(e) => sys_warn!("策略脚本装载失败：{}", e),
+    }
+}
+
+/// 全量替换注册表；编译失败的脚本逐个告警。
+fn install_script_sets(snapshot: &PolicyConfigSnapshot) {
+    let sources = snapshot
+        .sets
+        .iter()
+        .filter(|set| set.kind == "script")
+        .map(|set| (set.name.clone(), set.tree_json.clone()))
+        .collect::<Vec<_>>();
+    let failures = crate::pkg::policy::script_registry::replace_from_sources(sources);
+    for (name, error) in failures {
+        sys_warn!("策略脚本 {} 编译失败，已跳过：{}", name, error);
+    }
+}
+
 struct PolicyConfigServiceImpl {
     dal: PolicyDal,
+}
+
+impl PolicyConfigServiceImpl {
+    /// 写侧变更后重载脚本注册表，保证「改脚本即改行为」。
+    async fn reload_scripts(&self, ctx: &RequestContext) {
+        match self.dal.list_snapshot(ctx.clone()).await {
+            Ok(snapshot) => install_script_sets(&snapshot),
+            Err(e) => sys_warn!("策略脚本重载失败：{}", e),
+        }
+    }
 }
 
 #[async_trait]
@@ -90,7 +126,9 @@ impl PolicyConfigManager for PolicyConfigServiceImpl {
     }
 
     async fn save_set(&self, ctx: RequestContext, po: &PolicySetPo) -> Result<()> {
-        self.dal.save_set(ctx, po).await
+        self.dal.save_set(ctx.clone(), po).await?;
+        self.reload_scripts(&ctx).await;
+        Ok(())
     }
 
     async fn disable_definition(&self, ctx: RequestContext, name: &str) -> Result<bool> {
@@ -102,7 +140,11 @@ impl PolicyConfigManager for PolicyConfigServiceImpl {
     }
 
     async fn disable_set(&self, ctx: RequestContext, name: &str) -> Result<bool> {
-        self.dal.disable_set(ctx, name).await
+        let changed = self.dal.disable_set(ctx.clone(), name).await?;
+        if changed {
+            self.reload_scripts(&ctx).await;
+        }
+        Ok(changed)
     }
 
     async fn seed_builtin(&self, ctx: RequestContext) -> Result<usize> {

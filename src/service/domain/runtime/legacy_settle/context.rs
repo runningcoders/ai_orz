@@ -13,7 +13,6 @@ use crate::models::agent::Agent;
 use crate::models::memory::MemoryTrace;
 use crate::models::skill::SkillPo;
 use crate::pkg::agent_runtime_state::AgentThinkRuntime;
-use crate::pkg::policy::Policy;
 use crate::pkg::request_context::RequestContext;
 use crate::pkg::think_path::{ProviderSet, Stimulus};
 use crate::service::dal::brain::BrainDal;
@@ -32,7 +31,6 @@ pub(crate) struct PendingBatch {
     /// 本批记忆 id（仅 `Final` 才标记 Settled）
     pub ids: Vec<String>,
     pub think_runtime: Arc<AgentThinkRuntime>,
-    pub policy: Arc<dyn Policy>,
 }
 
 impl std::fmt::Debug for PendingBatch {

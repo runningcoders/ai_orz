@@ -25,11 +25,9 @@ use super::thinking_strength;
 use super::types::ThinkLoopResult;
 use crate::models::agent::Agent;
 use crate::models::cortex_types::ChatMessage;
-use crate::pkg::agent_runtime_state::AgentRuntimeStateManager;
 use crate::service::domain::runtime::RuntimeDomainImpl;
 use crate::service::domain::runtime::RuntimeThink;
 use crate::service::domain::runtime::think_trace::{ThinkTraceCerebellum, TraceFinishGuard};
-use common::enums::ThinkingScene;
 use common::error::{Result, err};
 use std::sync::Arc;
 
@@ -126,9 +124,9 @@ pub(crate) fn policy_exit(
 
 /// 将命中的策略 id 列表映射为 ThinkLoopResult
 ///
-/// 多个策略命中时按优先级取第一个匹配的——优先级 = `policy_set!`
-/// 声明顺序（见 `build_policy_for_scene`）：
-/// 用户取消 > Final 完成 > 上下文溢出 > 轮次上限 > 超时 > token 预算 > 无进展
+/// 多个策略命中时按优先级取第一个匹配的——优先级 = `builtin.think_exit.script` 里的
+/// 声明顺序：
+/// 用户取消 > Final 完成 > 上下文溢出 > 轮次上限 > 超时 > 无进展 > token 预算
 ///
 /// 兜底返回 MaxRoundsExceeded（不应发生，防御性）。
 pub(crate) fn map_triggered_to_result(
@@ -227,9 +225,9 @@ pub(crate) const TOOL_NUDGE_AFTER_CONSECUTIVE_ROUNDS: usize = 8;
 /// 下游 abort_summary 走无 LLM 兜底存档（异常总结路径）。
 pub(crate) const LLM_ERROR_RETRY_BUDGET: u64 = 3;
 
-/// 退出裁决规则集的参数投影（纯计算、无副作用）：
-/// 配置阈值走 init facts，动态工具上限走判定源。规则集只认这些 key、按优先级短路；
-/// 判定逻辑在规则树里（代码常量 fallback 与配置中心 DB 版共用本投影）。
+/// 退出裁决脚本的参数投影（纯计算、无副作用）：
+/// 配置阈值走 init facts，动态工具上限走判定源。脚本只认这些 key、按优先级短路；
+/// 判定逻辑在策略配置中心的 `builtin.think_exit.script` 脚本里。
 pub(crate) fn exit_policy_inputs(
     agent: &Agent,
 ) -> (
@@ -274,74 +272,6 @@ pub(crate) fn exit_policy_inputs(
         NoProgressPolicy::new(tool_limits),
     )]));
     (init_facts, judgement)
-}
-
-/// 按场景构造策略组（同步 fallback：代码常量规则树）。
-///
-/// 生产路径在 async 的 `run_think_loop` 里优先从配置中心按名装载 `think_exit`，
-/// 装载失败才用本函数兜底，因此这里必须保持同步无 I/O。
-/// 声明顺序即优先级：用户取消 > Final 完成 > 上下文溢出 > 轮次上限 > 超时 >
-/// 无进展 > token 预算 > LLM 错误预算（见 `THINK_EXIT_RULES`）。
-pub(crate) fn build_policy_for_scene(
-    agent: &Agent,
-    _scene: ThinkingScene,
-    cancel_flag: Arc<std::sync::atomic::AtomicBool>,
-) -> Arc<dyn crate::pkg::policy::Policy> {
-    // 阈值同步进运行时内存（纯内存、不入库），供前端把上下文长度渲染成进度。
-    // 与规则集 cfg.context_overflow 同源，避免两处各算一遍导致展示与裁决口径不一致。
-    let overflow_threshold = context_overflow_threshold(agent).unwrap_or(0);
-    AgentRuntimeStateManager::global()
-        .record_context_length_threshold(&agent.po.id, overflow_threshold);
-
-    use super::think_loop_policy_rules::build_rule_exit_policy;
-    let (init_facts, judgement) = exit_policy_inputs(agent);
-    Arc::from(build_rule_exit_policy(init_facts, cancel_flag, judgement))
-}
-
-/// 老 `policy_set!` 实现，保留为回滚点与 A/B 对照。
-///
-/// ⚠️ 非回滚不要启用：当前生产走 [`build_policy_for_scene`] 的规则集版。
-/// 若规则集版出现行为偏差，把 `build_policy_for_scene` 尾部换回本函数返回值即可。
-#[allow(dead_code)]
-pub(crate) fn build_legacy_policy_for_scene(
-    agent: &Agent,
-    _scene: ThinkingScene,
-    cancel_flag: Arc<std::sync::atomic::AtomicBool>,
-) -> Arc<dyn crate::pkg::policy::Policy> {
-    use super::types::config_resolve;
-    use crate::pkg::policy::builtin::{
-        ConsecutiveLlmErrorsPolicy, ContextOverflowPolicy, FinalAnswerPolicy, MaxRoundsPolicy,
-        NoProgressPolicy, TimeoutPolicy, TokenBudgetPolicy, UserCancelPolicy,
-    };
-    use crate::pkg::policy::policy_set;
-
-    let max_rounds = config_resolve::max_thinking_rounds(agent);
-    let timeout_secs = config_resolve::think_timeout_secs(agent);
-    let tool_limits: std::collections::HashMap<String, usize> = agent
-        .tools()
-        .iter()
-        .filter_map(|t| {
-            t.po.config_no_progress_max_calls()
-                .map(|limit| (common::llm_schema::to_wire_tool_name(&t.po.id), limit))
-        })
-        .collect();
-    let token_budget = crate::config::try_get()
-        .map(|cfg| cfg.agent.token_budget)
-        .unwrap_or(0);
-    let overflow_threshold = context_overflow_threshold(agent).unwrap_or(0);
-
-    Arc::from(policy_set! {
-        OR {
-            UserCancelPolicy(cancel_flag),
-            FinalAnswerPolicy(),
-            ContextOverflowPolicy(overflow_threshold),
-            MaxRoundsPolicy(max_rounds),
-            TimeoutPolicy(timeout_secs),
-            NoProgressPolicy(tool_limits),
-            TokenBudgetPolicy(token_budget),
-            ConsecutiveLlmErrorsPolicy(LLM_ERROR_RETRY_BUDGET),
-        }
-    })
 }
 
 /// 从 Agent 的 Brain 配置读出上下文压缩触发阈值（prompt token）。
@@ -389,11 +319,9 @@ impl RuntimeDomainImpl {
     /// 参数见 [`ThinkLoopParams`]：`start_round` 为本次循环的起始轮次编号（跨压缩累计），
     /// `max_rounds` 为总轮次上限（跨压缩累计二者详见调用方 awaken 的压缩循环）。
     ///
-    /// `params.think_runtime` / `params.policy` 为可选的策略引擎接入点：
-    /// - `think_runtime`：每轮上报运行时快照（供前端 cancel-thinking/runtime-status 查询）
-    /// - `policy`：每轮评估策略（用户取消/轮次上限/超时），命中即退出循环
-    ///
-    /// 两者都为 None 时退化为旧行为（仅靠 max_rounds + timeout_secs 控制）。
+    /// `params.think_runtime` 是唯一的策略接入点：
+    /// - `Some`：每轮上报运行时快照，并装载 `builtin.think_exit.script` 做退出裁决
+    /// - `None`：不做策略裁决，仅靠 max_rounds + timeout_secs 控制
     pub(crate) async fn run_think_loop(
         &self,
         params: super::types::ThinkLoopParams<'_>,
@@ -411,7 +339,6 @@ impl RuntimeDomainImpl {
             start_round,
             timeout_secs,
             think_runtime,
-            policy,
             progress,
             thinking_intensity_offset,
             force_intensity,
@@ -425,33 +352,23 @@ impl RuntimeDomainImpl {
         let usage = usage.unwrap_or_else(super::types::WakeUsage::shared);
         let base = super::types::WakeUsage::snapshot(&usage);
 
-        // ── 配置中心优先：DB 是策略源头，按名装载 think_exit 覆盖装配期的常量 fallback ──
-        // 这里是四个场景唯一的 async 汇聚点，也是唯一能安全 await DAO 的位置；
-        // build_deps / init_think_runtime_and_policy 保持同步，不改图编排链路。
-        // 装载失败不阻断：保留调用方传入的 policy（代码常量版），Agent 照常运行。
-        let mut policy = policy;
-        if let Some(think_runtime) = &think_runtime {
-            match super::think_loop_policy_rules::load_exit_rule_set(ctx.clone()).await {
-                Ok(rule_set) => {
-                    let (init_facts, judgement) = exit_policy_inputs(agent);
-                    let db_policy = super::think_loop_policy_rules::build_rule_exit_policy_from(
-                        rule_set,
+        // 退出裁决完全由脚本决定：按名从策略配置中心读 `builtin.think_exit.script`（`kind=script`）
+        // 并编译。缺失 / 类型不对 / 编译失败一律报错，不回退代码常量或规则集。
+        let policy: Option<Arc<dyn crate::pkg::policy::Policy>> = match think_runtime.as_ref() {
+            Some(rt) => {
+                let program = super::think_loop_policy_rules::load_exit_script(&ctx).await?;
+                let (init_facts, judgement) = exit_policy_inputs(agent);
+                Some(Arc::from(
+                    super::think_loop_policy_rules::build_script_exit_policy(
+                        program,
                         init_facts,
-                        think_runtime.cancel_flag(),
+                        rt.cancel_flag(),
                         judgement,
-                    );
-                    policy = Some(Arc::from(db_policy));
-                }
-                Err(e) => {
-                    crate::log_warn!(
-                        &ctx,
-                        "think_loop",
-                        "load think_exit from config center failed, fallback to builtin: {}",
-                        e
-                    );
-                }
+                    ),
+                ))
             }
-        }
+            None => None,
+        };
 
         // brain 统一在此解析：四个场景取的都是 agent.brain，
         // 不必让每个调用点各自判空一遍「大脑未唤醒」。

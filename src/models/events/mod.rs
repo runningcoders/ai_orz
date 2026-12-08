@@ -45,7 +45,7 @@ pub use lark::{LarkInboundEvent, LarkMessageEvent, LarkTextContent};
 pub use memory_terms::{MemoryTermsWrittenEvent, WrittenTerm};
 pub use message::MessageCreatedEvent;
 pub use organization::OrganizationChangedEvent;
-pub use policy_exec::PolicyExecEvent;
+pub use policy_exec::{PolicyExecEvent, summary_from_metrics};
 pub use reflex::{ReflexInputEvent, ReflexOutputEvent};
 pub use schedule_changed::{ScheduleChangeOp, ScheduleChangedEvent};
 pub use skill::{SkillChange, SkillEvent};

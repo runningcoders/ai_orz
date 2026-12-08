@@ -37,7 +37,7 @@ fn lock(state: &Mutex<RoundState>) -> Result<MutexGuard<'_, RoundState>> {
 
 /// 本 Agent 的上下文压缩阈值，随轮次事件带给专注浮层当「水位分母」
 ///
-/// 与 `think_loop` 写入 `AgentRuntimeInfo` 的是同一份值（`build_policy_for_scene`
+/// 与 `think_loop` 写入 `AgentRuntimeInfo` 的是同一份值（`init_think_runtime`
 /// 在循环开始前已写入），未配置时为 0。读不到运行时条目（测试 / 外部 Agent）
 /// 同样按 0 处理，前端退化为纯读数。
 fn context_threshold_for(agent_id: &str) -> u64 {
@@ -443,7 +443,14 @@ async fn run_think(deps: &Arc<RoundDeps>) -> Result<NodeOutcome> {
                 d.wake_rounds(round)
             );
             for (index, item) in pending.iter().enumerate() {
-                messages.push(ChatMessage::user(item.numbered_text(index)));
+                let item_message = if item.images.is_empty() {
+                    ChatMessage::user(item.numbered_text(index))
+                } else {
+                    // 大脑介入消息带当帧画面：内部消息也要把多模态一起注入，
+                    // 避免同一轮的补充指导只剩文字、丢掉判定依据。
+                    ChatMessage::user_multimodal(item.numbered_text(index), item.images.clone())
+                };
+                messages.push(item_message);
             }
         }
     }

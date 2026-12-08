@@ -1,100 +1,61 @@
-//! think_loop 退出裁决的「规则集版」实现。
+//! think_loop 退出裁决的「动态脚本版」实现。
 //!
-//! ⚠️ 本模块把 `build_policy_for_scene` 里的 8 个 OR 策略等价表达成一棵规则树，
-//! 用 [`LegacyPolicyAdapter`] 接回旧 `Policy` 接口。生产优先从配置中心按名
-//! (`think_exit`) 装载规则树；装载失败回退到代码常量 [`THINK_EXIT_RULES`]。
+//! 退出判断不再写死成策略组合，也不用规则集表达；脚本正文是策略配置中心里的
+//! `policy_sets` 行（`name='builtin.think_exit.script'`、`kind='script'`），运行时按名读取并编译，
+//! 再经 [`ScriptPolicy`] 接回 `Policy` 接口。
 //!
-//! 分层：规则树 JSON + 输出类型定义属 pkg 计算层的输入，本模块只做
-//! 「组装」（经 DAL 取蓝图、注入 provider/judgement）——符合「组装在业务层、计算在 pkg」。
+//! ⚠️ DB 是唯一权威：脚本缺失 / kind 不对 / 编译失败都直接报错，绝不回退代码常量
+//! 或规则集。
+//!
+//! 脚本输入 = 本轮 `Metrics` + 配置阈值 `cfg.*` + 外部 provider（`user_cancel`）
+//! + 复杂子判断（`no_progress` 由现有策略算出 bool 后注入）。
+//!
+//! 脚本输出 = 命中的退出 id；空串 = 不退出。
+//!
+//! 分层：脚本是业务判断，放 domain；通用沙箱 / 输入输出适配在 pkg。
 
 use crate::pkg::RequestContext;
-use crate::pkg::policy::rule_set::{FactProvider, Facts, LegacyPolicyAdapter, RuleSet};
-use crate::pkg::policy::{HitId, Judgement, Metrics, Policy};
-use crate::service::dal::policy::RuleSetDal;
-use common::error::{Error, Result};
-use serde::{Deserialize, Serialize};
+use crate::pkg::policy::Policy;
+use crate::pkg::policy::rule_set::{FactProvider, Facts, Judgement};
+use crate::pkg::policy::script::ScriptPolicy;
+use crate::pkg::reflex::script::ScriptProgram;
+use common::error::{Result, bail_err};
 use std::sync::Arc;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// 退出裁决的结构化输出：每个变体对应 think_loop 的一个退出 id。
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub enum ExitVerdict {
-    UserCancel,
-    FinalAnswer,
-    ContextOverflow,
-    MaxRounds,
-    Timeout,
-    NoProgress,
-    TokenBudget,
-    LlmErrorBudget,
-}
+/// 退出裁决脚本在策略配置中心的名字。
+///
+/// ⚠️ 与旧规则集 `think_exit` 刻意不同：`policy_sets.name` 全局唯一且 seed 只补缺失，
+/// 同名会被存量规则集行挡住，脚本资产永远插不进来。
+pub(crate) const THINK_EXIT_SCRIPT_NAME: &str =
+    crate::pkg::policy::builtin_scripts::THINK_EXIT_SCRIPT_NAME;
 
-impl HitId for ExitVerdict {
-    fn id(&self) -> &'static str {
-        match self {
-            Self::UserCancel => "user_cancel",
-            Self::FinalAnswer => "final_answer",
-            Self::ContextOverflow => "context_overflow",
-            Self::MaxRounds => "max_rounds",
-            Self::Timeout => "timeout",
-            Self::NoProgress => "no_progress",
-            Self::TokenBudget => "token_budget",
-            Self::LlmErrorBudget => "llm_error_budget",
-        }
+/// 从策略配置中心读取并编译退出裁决脚本。
+///
+/// 失败即报错（缺记录 / kind 不是 script / 编译失败），由调用方向上传播；
+/// 不做任何「回退到常量或规则集」的隐式兜底。
+pub(crate) async fn load_exit_script(ctx: &RequestContext) -> Result<Arc<ScriptProgram>> {
+    let dao = crate::service::dao::policy::sqlite::dao();
+    let Some(po) = dao.get_set(ctx.clone(), THINK_EXIT_SCRIPT_NAME).await? else {
+        bail_err!(
+            Internal,
+            "策略脚本 {} 不存在（策略配置中心未 seed 或已被停用）",
+            THINK_EXIT_SCRIPT_NAME
+        );
+    };
+    if po.kind != "script" {
+        bail_err!(
+            Internal,
+            "策略集 {} 的 kind 是 {}，期望 script",
+            THINK_EXIT_SCRIPT_NAME,
+            po.kind
+        );
     }
+    let program = ScriptProgram::compile(&po.tree_json).map_err(|e| {
+        common::error::Error::internal(format!("策略脚本 {} 编译失败：{e}", THINK_EXIT_SCRIPT_NAME))
+    })?;
+    Ok(Arc::new(program))
 }
-
-/// 等价规则树（OR = Select，声明顺序即优先级，与 `build_policy_for_scene` 一致）。
-///
-/// 阈值类策略用 `GteField` 从黑板里的配置键取值（配置由调用方经 init facts 注入），
-/// 而非写死阈值——这正是「调用方给全部、策略自己拉」的形态。
-///
-/// ⚠️ `threshold = 0` 禁用语义：老 `ThresholdPolicy` 是 `threshold>0 && value>=threshold`。
-/// `GteField` 对缺失配置键恒 false（等价），但对「存在且为 0」会恒命中（无符号 >=0）。
-/// 故每个阈值分支前置一条 `cfg.* Gte 1` 启用守卫，精确复刻禁用语义。
-/// MaxRounds 无 0 禁用（max 来自 metrics，缺失默认 MAX），不加守卫。
-/// NoProgress 用 `Policy(id)` 节点复用老策略（动态工具名无法静态枚举）。
-pub const THINK_EXIT_RULES: &str = r#"{
-    "Select": [
-        { "Sequence": [
-            { "Action": { "Check": "user_cancel" } },
-            { "Action": { "Act": "UserCancel" } }
-        ]},
-        { "Sequence": [
-            { "Action": { "Check": { "fact": "output_kind", "op": { "Eq": "final" } } } },
-            { "Action": { "Act": "FinalAnswer" } }
-        ]},
-        { "Sequence": [
-            { "Action": { "Check": { "fact": "cfg.context_overflow", "op": { "Gte": 1 } } } },
-            { "Action": { "Check": { "fact": "context_tokens", "op": { "GteField": "cfg.context_overflow" } } } },
-            { "Action": { "Act": "ContextOverflow" } }
-        ]},
-        { "Sequence": [
-            { "Action": { "Check": { "fact": "round_number", "op": { "GteField": "max_rounds" } } } },
-            { "Action": { "Act": "MaxRounds" } }
-        ]},
-        { "Sequence": [
-            { "Action": { "Check": { "fact": "cfg.timeout_secs", "op": { "Gte": 1 } } } },
-            { "Action": { "Check": { "fact": "elapsed_secs", "op": { "GteField": "cfg.timeout_secs" } } } },
-            { "Action": { "Act": "Timeout" } }
-        ]},
-        { "Sequence": [
-            { "Action": { "Policy": "no_progress" } },
-            { "Action": { "Act": "NoProgress" } }
-        ]},
-        { "Sequence": [
-            { "Action": { "Check": { "fact": "cfg.token_budget", "op": { "Gte": 1 } } } },
-            { "Action": { "Check": { "fact": "total_tokens", "op": { "GteField": "cfg.token_budget" } } } },
-            { "Action": { "Act": "TokenBudget" } }
-        ]},
-        { "Sequence": [
-            { "Action": { "Check": { "fact": "cfg.llm_error_budget", "op": { "Gte": 1 } } } },
-            { "Action": { "Check": { "fact": "llm_consecutive_errors", "op": { "GteField": "cfg.llm_error_budget" } } } },
-            { "Action": { "Act": "LlmErrorBudget" } }
-        ]}
-    ]
-}"#;
 
 /// 取消标志 provider：把 `AtomicBool` 投影成 `user_cancel` 事实，
 /// 其余 Metrics 键值原样透传。演示「非 Metrics 事实源」的可插拔注入。
@@ -109,7 +70,7 @@ impl CancelFactProvider {
 }
 
 impl FactProvider for CancelFactProvider {
-    fn collect(&self, metrics: &Metrics) -> Facts {
+    fn collect(&self, metrics: &crate::pkg::policy::Metrics) -> Facts {
         let mut facts = metrics.to_facts();
         facts.insert(
             "user_cancel".to_string(),
@@ -119,72 +80,43 @@ impl FactProvider for CancelFactProvider {
     }
 }
 
-/// 规则集 DAL 单例：持有 DAO 与按名缓存的蓝图，跨 run 复用。
+/// 用已编译的脚本构造 think_loop 退出裁决。
 ///
-/// ⚠️ 不是 run 级总线：按「规则名」缓存只读蓝图，与任何 run_id 无关——
-/// 符合「注册表由调用方持有、禁 static HashMap<run_id, _>」的约束。
-static EXIT_RULE_SET_DAL: OnceLock<RuleSetDal<ExitVerdict>> = OnceLock::new();
-
-/// 按名从配置中心装载 `think_exit` 规则集。
-///
-/// DAL 未命中才查库 + 展开，命中直接返回缓存蓝图；TTL 内改 DB 即改行为。
-/// 调用方负责在装载失败时回退到代码常量，不在此处吞错。
-pub(crate) async fn load_exit_rule_set(ctx: RequestContext) -> Result<Arc<RuleSet<ExitVerdict>>> {
-    let dal = EXIT_RULE_SET_DAL
-        .get_or_init(|| RuleSetDal::new(crate::service::dao::policy::sqlite::dao()));
-    dal.get(ctx, "think_exit")
-        .await?
-        .ok_or_else(|| Error::internal("配置中心未注册策略集 think_exit"))
-}
-
-/// 把规则集蓝图组装成旧 `Policy` 接口（产出裸命中 id，接 `map_triggered_to_result`）。
-///
-/// 代码常量版与 DB 版共用此组装，唯一差别是蓝图来源。
-/// - `init_facts`：配置阈值（`cfg.*`），由调用方从 agent 配置解析后注入
-/// - `judgement`：让 `Policy("no_progress")` 复用老 NoProgressPolicy
-fn assemble_exit_policy(
-    rule_set: Arc<RuleSet<ExitVerdict>>,
+/// - `program`：策略配置中心读出的脚本（由 [`load_exit_script`] 负责异步装载）；
+/// - `init_facts`：配置阈值（`cfg.*`），由调用方从 agent 配置解析后注入；
+/// - `judgement`：让 `no_progress` 复用现有 NoProgressPolicy（动态工具名无法静态枚举）。
+pub(crate) fn build_script_exit_policy(
+    program: Arc<ScriptProgram>,
     init_facts: Facts,
     cancel_flag: Arc<AtomicBool>,
     judgement: Arc<dyn Judgement>,
-    source: &'static str,
 ) -> Box<dyn Policy> {
     Box::new(
-        LegacyPolicyAdapter::new("think_exit_rules", "思考退出裁决（规则集）", rule_set)
-            .with_bare_action_id()
-            .with_condition_desc("规则集版 think_loop 退出裁决")
-            .with_fact_provider(Arc::new(CancelFactProvider::new(cancel_flag)))
-            .with_judgement(judgement)
-            .with_init_facts(init_facts)
-            .with_source(source),
+        ScriptPolicy::new(
+            "think_exit_script",
+            "思考退出裁决（脚本）",
+            "脚本版 think_loop 退出裁决",
+            program,
+            init_facts,
+        )
+        .with_fact_provider(Arc::new(CancelFactProvider::new(cancel_flag)))
+        .with_judgement("no_progress", judgement)
+        .with_required_metrics(vec![
+            "user_cancel".into(),
+            "output_kind".into(),
+            "context_tokens".into(),
+            "round_number".into(),
+            "max_rounds".into(),
+            "elapsed_secs".into(),
+            "total_tokens".into(),
+            "llm_consecutive_errors".into(),
+            "no_progress".into(),
+            "cfg.context_overflow".into(),
+            "cfg.timeout_secs".into(),
+            "cfg.token_budget".into(),
+            "cfg.llm_error_budget".into(),
+        ]),
     )
-}
-
-/// 代码常量版：DB 装载失败时的 fallback，也供影子测试做等价对照。
-pub(crate) fn build_rule_exit_policy(
-    init_facts: Facts,
-    cancel_flag: Arc<AtomicBool>,
-    judgement: Arc<dyn Judgement>,
-) -> Box<dyn Policy> {
-    let rule_set =
-        RuleSet::<ExitVerdict>::from_json(THINK_EXIT_RULES).expect("内置退出规则集必须是合法 JSON");
-    assemble_exit_policy(
-        Arc::new(rule_set),
-        init_facts,
-        cancel_flag,
-        judgement,
-        "const",
-    )
-}
-
-/// DB 版：`rule_set` 由调用方从配置中心按名加载后传入。
-pub(crate) fn build_rule_exit_policy_from(
-    rule_set: Arc<RuleSet<ExitVerdict>>,
-    init_facts: Facts,
-    cancel_flag: Arc<AtomicBool>,
-    judgement: Arc<dyn Judgement>,
-) -> Box<dyn Policy> {
-    assemble_exit_policy(rule_set, init_facts, cancel_flag, judgement, "db")
 }
 
 #[cfg(test)]

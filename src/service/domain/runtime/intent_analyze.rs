@@ -19,7 +19,7 @@ use common::error::{Result, err};
 
 use super::awakening::{
     PromptBaseInput, build_scene_tool_descriptors, fetch_message_business_blocks, fill_prompt_base,
-    init_think_runtime_and_policy,
+    init_think_runtime,
 };
 use super::think_loop::memory_index_budget_for;
 use super::types::config_resolve;
@@ -142,9 +142,8 @@ impl RuntimeDomainImpl {
 
         // 8. 运行 think loop（轮次由配置决定，保证多步检索后有足够轮次输出 Final JSON）
         // IntentAnalyze 是 awaken 的 Phase 1 子流程，但同样是一个完整的 think_loop，
-        // 需要独立的 think_runtime 和 policy（覆盖 awaken 的，awaken 循环中会重新设置）
-        let (think_runtime, policy) =
-            init_think_runtime_and_policy(agent, ThinkingScene::IntentAnalyze, trace_id);
+        // 需要独立的 think_runtime（覆盖 awaken 的，awaken 循环中会重新设置）
+        let think_runtime = init_think_runtime(agent, trace_id);
         let think_result = self
             .run_think_loop(
                 ThinkLoopParams::new(
@@ -157,7 +156,7 @@ impl RuntimeDomainImpl {
                 )
                 .with_brain_dal(self.brain_dal_handle())
                 .with_rounds(config_resolve::intent_analyze_max_rounds(agent), 0)
-                .with_monitoring(&think_runtime, &policy),
+                .with_monitoring(&think_runtime),
             )
             .await?;
 

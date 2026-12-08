@@ -181,7 +181,7 @@ async fn execute_shell_call(
                 match fusion::confirm_with_authorization(
                     ctx,
                     gate,
-                    verdict.blocking_rule.unwrap_or("unknown"),
+                    verdict.blocking_rule.as_deref().unwrap_or("unknown"),
                     reason.to_string(),
                     &sig,
                 )

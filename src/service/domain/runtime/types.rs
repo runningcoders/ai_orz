@@ -209,7 +209,7 @@ impl WakeUsage {
 /// ```rust,ignore
 /// let params = ThinkLoopParams::new(ctx, agent, scene, trace_id, initial_messages, &tools)
 ///     .with_rounds(max_rounds, start_round)
-///     .with_monitoring(&think_runtime, &policy);
+///     .with_monitoring(&think_runtime);
 /// let result = self.run_think_loop(params).await?;
 /// ```
 pub struct ThinkLoopParams<'a> {
@@ -242,8 +242,6 @@ pub struct ThinkLoopParams<'a> {
     ///
     /// 持有所有权：轮级环图的节点是 `'static`，必须能脱离 `params` 借用存活。
     pub think_runtime: Option<Arc<AgentThinkRuntime>>,
-    /// 策略引擎接入点（None = 退化为旧行为，仅靠 max_rounds + timeout 控制）
-    pub policy: Option<Arc<dyn crate::pkg::policy::Policy>>,
     /// 进度快照收集点（None = 不记录）
     ///
     /// 传入后循环每轮会把「做了什么」写进快照。异常中断（`Err` / 超时）时
@@ -312,7 +310,6 @@ impl<'a> ThinkLoopParams<'a> {
             start_round: 0,
             timeout_secs: config_resolve::think_timeout_secs(agent),
             think_runtime: None,
-            policy: None,
             progress: None,
             thinking_intensity_offset: 0,
             force_intensity: None,
@@ -361,17 +358,12 @@ impl<'a> ThinkLoopParams<'a> {
         self
     }
 
-    /// 接入思考运行时快照上报 + 策略引擎
+    /// 接入思考运行时快照上报
     ///
-    /// 两者通常成对出现：策略的 cancel_flag 由 think_runtime 提供，
-    /// 命中策略时也需要 runtime 上报最后一轮快照。
-    pub fn with_monitoring(
-        mut self,
-        think_runtime: &Arc<AgentThinkRuntime>,
-        policy: &Arc<dyn crate::pkg::policy::Policy>,
-    ) -> Self {
+    /// 退出裁决脚本在 `run_think_loop` 内按名从策略配置中心装载；这里只提供
+    /// cancel_flag 与运行时上报点。
+    pub fn with_monitoring(mut self, think_runtime: &Arc<AgentThinkRuntime>) -> Self {
         self.think_runtime = Some(Arc::clone(think_runtime));
-        self.policy = Some(Arc::clone(policy));
         self
     }
 

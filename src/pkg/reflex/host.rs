@@ -18,7 +18,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -31,6 +31,7 @@ use crate::models::reflex_artifact::{ReflexArtifact, ReflexArtifactScope};
 use crate::pkg::RequestContext;
 use crate::pkg::agent_runtime_state::AgentRuntimeStateManager;
 use crate::pkg::aop::{EventSink, ProducerLoop};
+use crate::pkg::reflex::brain_report::{BrainReportEntry, BrainReportState};
 use crate::pkg::reflex::bridge::{
     ReflexArtifactStore, ReflexBrainHook, ReflexDecisionHook, ReflexPollHook, ReflexSessionClose,
 };
@@ -44,22 +45,14 @@ use crate::pkg::reflex::poll_tune_clock::ReflexPollTuneClock;
 use crate::pkg::reflex::route::{ReflexRoute, route_signal};
 use crate::pkg::reflex::session::{ReflexExecutor, ReflexSession, ReflexTick};
 use crate::pkg::reflex::signal::SensorSignal;
+use crate::pkg::reflex::state_view::project_state;
 use crate::pkg::reflex::stream::{GuidanceItem, GuidanceStream, SharedGuidanceStream};
 
 /// 监督者巡检间隔：会话在内存中极少意外死亡，半秒级足够。
 const SUPERVISOR_INTERVAL: Duration = Duration::from_millis(500);
 
-/// 小脑判定「交给大脑」后的冷却窗口：结算 / 匹配画面往往连续几十帧，
-/// 每帧唤醒一次大脑会打爆思考链路。3 秒内只入队一次，后续同态画面静默。
-const BRAIN_INTERVENE_COOLDOWN_MS: i64 = 3_000;
-
-/// 冷却判断纯函数：`last == 0`（从未介入）或距上次 ≥ 冷却窗口才放行。
-fn brain_intervene_due(last_ms: i64, now_ms: i64) -> bool {
-    last_ms == 0 || now_ms.saturating_sub(last_ms) >= BRAIN_INTERVENE_COOLDOWN_MS
-}
-
 /// 大脑介入提示词引导语：按理由区分「流程操作」与「策略卡住」。
-/// 策略卡住时明确要求大脑读产物、改规则树并重新发布，闭环由大脑自己完成。
+/// 策略卡住时明确要求大脑读产物、重写决策脚本并重新发布，闭环由大脑自己完成。
 fn brain_intervene_lead(
     reason: BrainInterveneReason,
     scene: Option<&str>,
@@ -67,12 +60,17 @@ fn brain_intervene_lead(
 ) -> String {
     match reason {
         BrainInterveneReason::StrategyStuck => format!(
-            "【反射快通道 · 策略卡住，规则集请求大脑重写策略】\n\
-             规则里的守护分支判定：当前场景已反复升级小脑（{} 次）仍无改善，\
-             说明现有规则在此场景失效。请先 `fs_read` 产物手册与 `ruleset.json`，\
-             再用 `fs_write` 改写规则树：针对场景 {} 增加/调整 `Check` 分支\
-             （可读 hist_repeat_n / hist_oscillating / hist_revisit_n / hist_scene_cerebellum_n），\
-             让下一帧起改走合理动作；改完写回 artifact.json 触发编译发布。\n",
+            "【反射快通道 · 策略卡住，请大脑重写决策脚本】\n\
+             当前场景已反复升级小脑（{} 次）仍无改善（由同场景同动作重复判据或 \
+             `update_strategy` 选项提交，再由小脑裁决），说明现有 `script.rhai` 在该场景失效。\
+             请先 `fs_read` 产物手册（manual.md / game_manual.md）与运行态 `script.rhai`，\
+             定位是输入解析错、分支缺失还是记忆没维护；再用 `fs_write` 改写 `work/reflex/script.rhai`：\
+             针对场景 {} 增加/调整 `fn decide(input)` 的显式分支，跨帧历史用 \
+             `mem_get` / `mem_incr` / `mem_push_bounded` 自己维护（框架不注入任何历史字段），\
+             所有分支都必须显式返回 route，动作只用协议 key。\
+             改完必须先用 `fs_write` 写回四份正文（含 script.rhai）与 artifact.json，\
+             再调用 `register_artifact_from_path` 注册（编译发布同步完成，工具返回即生效）；\
+             确认注册成功后再输出 Final，不要只写文件就宣称策略已生效。\n",
             cerebellum_count,
             scene.unwrap_or("当前场景"),
         ),
@@ -245,13 +243,14 @@ impl ReflexHost {
             contexts: Arc::clone(&self.contexts),
             guidance: Arc::clone(&self.guidance),
             decision_round: session.decision_count(),
+            strategy_round: session.strategy_round(),
             hit_stats: session.hit_stats(),
             sample_clock: session.sample_clock(),
             change_detector: session.change_detector(),
             decision_history: session.decision_history(),
             key_frames: session.key_frames(),
             poll_tune_clock: session.poll_tune_clock(),
-            brain_intervene_at: AtomicI64::new(0),
+            brain_report: session.brain_report(),
         });
         if !session.start(executor) {
             return false;
@@ -267,6 +266,48 @@ impl ReflexHost {
             .unwrap_or_else(|e| e.into_inner())
             .get(agent_id)
             .cloned()
+    }
+
+    /// 当前策略周期的 trace run_id：快判判定与大脑思考写同一条轨迹。
+    /// 无会话（外部指导先于 reflex 进入）时返回 None，调用方回退旧口径。
+    pub fn current_trace_run_id(&self, agent_id: &str) -> Option<String> {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(agent_id)
+            .map(|session| session.trace_run_id())
+    }
+
+    /// 一次大脑思考完成（策略可能已改）后切下一轮：后续判定写新 run_id。
+    /// 返回切换后的轮次（1-based）；无会话时无操作。
+    pub fn advance_strategy_round(&self, agent_id: &str) -> Option<usize> {
+        let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let session = sessions.get(agent_id)?;
+        let next = session.strategy_round().fetch_add(1, Ordering::Relaxed) + 1;
+        // 去重状态按产物 build 分区（见 brain_report），与思考轮次无关；
+        // 这里只推进 trace run_id，不再清任何判重标记。
+        Some(next)
+    }
+
+    /// 大脑思考失败时清掉本策略版本已反馈记录：这次没产出新策略，
+    /// 同一情况必须还能再唤醒一次，否则会卡在「已反馈」上永不重试。
+    pub fn clear_brain_report(&self, agent_id: &str) {
+        let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(session) = sessions.get(agent_id)
+            && let Ok(mut report) = session.brain_report().lock()
+        {
+            report.clear();
+        }
+    }
+
+    /// 只回滚一条判重键：大脑失败时避免把同版本其他场景的记录一并清掉。
+    pub fn clear_brain_report_key(&self, agent_id: &str, key: &str) {
+        let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(session) = sessions.get(agent_id)
+            && let Ok(mut report) = session.brain_report().lock()
+        {
+            report.remove(key);
+        }
     }
 
     /// 把指导入队并尝试启动（或复用）旁路大脑 worker（退出复盘也走这里）。
@@ -369,6 +410,7 @@ impl ReflexHost {
             let exit = session.stop().await;
             let trace = ReflexTraceContext {
                 session_id: session.session_id().to_string(),
+                run_id: session.trace_run_id(),
                 round: session.total_decisions(),
                 hit_stats: session.hit_stats(),
                 sample_due: false,
@@ -377,6 +419,7 @@ impl ReflexHost {
                 key_frames: session.key_frames(),
                 // 停机收尾不查小脑，专用空时钟即可。
                 poll_tune_clock: Arc::new(ReflexPollTuneClock::new()),
+                brain_report: Arc::new(Mutex::new(crate::pkg::reflex::BrainReportState::default())),
             };
             let close = exit
                 .map(|exit| ReflexSessionClose::Interrupted {
@@ -427,6 +470,7 @@ impl ReflexHost {
             let exit = session.stop().await;
             let trace = ReflexTraceContext {
                 session_id: session.session_id().to_string(),
+                run_id: session.trace_run_id(),
                 round: session.total_decisions(),
                 hit_stats: session.hit_stats(),
                 sample_due: false,
@@ -435,6 +479,7 @@ impl ReflexHost {
                 key_frames: session.key_frames(),
                 // 停机收尾不查小脑，专用空时钟即可。
                 poll_tune_clock: Arc::new(ReflexPollTuneClock::new()),
+                brain_report: Arc::new(Mutex::new(crate::pkg::reflex::BrainReportState::default())),
             };
             let close = exit
                 .map(|exit| ReflexSessionClose::Interrupted {
@@ -524,13 +569,22 @@ impl ReflexHost {
                 .get(&agent_id)
                 .is_some_and(|session| session.should_report_exit());
             if interrupted {
-                let (session_id, reason, total_decisions, hit_stats, change_detector, key_frames) = {
+                let (
+                    session_id,
+                    run_id,
+                    reason,
+                    total_decisions,
+                    hit_stats,
+                    change_detector,
+                    key_frames,
+                ) = {
                     let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
                     sessions
                         .get(&agent_id)
                         .map(|session| {
                             (
                                 session.session_id().to_string(),
+                                session.trace_run_id(),
                                 session.take_exit_reason(),
                                 session.total_decisions(),
                                 session.hit_stats(),
@@ -543,6 +597,7 @@ impl ReflexHost {
                 if !session_id.is_empty() {
                     let trace = ReflexTraceContext {
                         session_id,
+                        run_id,
                         round: total_decisions,
                         hit_stats,
                         sample_due: false,
@@ -552,6 +607,9 @@ impl ReflexHost {
                         ),
                         key_frames,
                         poll_tune_clock: Arc::new(ReflexPollTuneClock::new()),
+                        brain_report: Arc::new(Mutex::new(
+                            crate::pkg::reflex::BrainReportState::default(),
+                        )),
                     };
                     let binding = self
                         .contexts
@@ -710,7 +768,7 @@ impl ReflexHost {
         let content = format!(
             "【内部提示】反射产物加载失败，本次修改未生效，当前仍使用上一版产物。\n\
              失败原因：{reason}\n\
-             请按提示词检查并修正产物文件（artifact.json 与三份编译产物），\
+             请按提示词检查并修正产物文件（artifact.json 与四份编译产物，含 script.rhai），\
              修正后重新写入并调用 register_artifact_from_path 注册；\
              若无法修复，请结束反射并说明原因。"
         );
@@ -902,6 +960,9 @@ struct ReflexBridgeExecutor {
     /// 本会话内已发出的实时决策数；每次 decide 前 +1，作为 trace round 编号。
     /// 与 `ReflexSession` 共享，收尾时读总数写会话摘要。
     decision_round: Arc<AtomicUsize>,
+    /// 策略周期轮次句柄（1-based）：大脑改完策略后由 bridge +1。
+    /// 与 `ReflexSession` 共享，逐帧判定按 `session_id_{round}` 写 trace。
+    strategy_round: Arc<AtomicUsize>,
     /// 与会话共享的规则命中聚合句柄：每帧只改内存，收尾落盘。
     hit_stats: Arc<super::hit_stats::ReflexHitStats>,
     /// 与会话共享的抽样节流时钟：每次决策 tick 一次，3 秒窗口。
@@ -914,48 +975,128 @@ struct ReflexBridgeExecutor {
     key_frames: Arc<ReflexKeyFrameBuffer>,
     /// 与会话共享的小脑 poll 调参节流时钟。
     poll_tune_clock: Arc<ReflexPollTuneClock>,
-    /// 上次「交给大脑」的时间戳（signal.at_ms，毫秒）；0 = 从未介入。
-    /// 结算画面持续多帧时小脑会连续判介入，冷却避免每帧唤醒一次大脑。
-    brain_intervene_at: AtomicI64,
+    /// 本策略版本已反馈大脑的情况：机械判重命中直接跳过，未命中才记录并入队。
+    brain_report: Arc<Mutex<BrainReportState>>,
 }
 
 impl ReflexBridgeExecutor {
-    /// 小脑判定需要大脑介入（开局/匹配/结算等非游戏内操作）：转大脑指导链路。
+    /// 大脑自动唤醒的唯一闸：小脑判非游戏内操作 / 策略卡住都从这里入队。
     ///
-    /// 冷却窗口内重复的同态画面静默，避免结算画面几十帧把大脑打爆。入队后仍按
-    /// Decision 帧留痕，但 `action_key` 是哨兵、不作为游戏动作下发。
+    /// 机械判重（零 LLM）：按 **(产物 build, 场景指纹|上次真实动作指纹)** 查本会话
+    /// 「已反馈大脑」集合。同版本同情况已反馈 ⇒ 不再唤醒，降级 Wait 兜底帧；
+    /// 未命中 ⇒ 记录本次并入队。build 是四份产物的内容摘要，编译发布成功才变，
+    /// 所以新策略会自动清空旧记录、重新接受判定。
+    ///
+    /// 用户在对话里直接给大脑的消息、退出复盘等不走本闸（它们本来就是不同消息）。
+    /// 拦下时仍按 Decision 帧留痕，便于复盘看到这次判定确实发生过。
     fn dispatch_brain_intervene(
         &self,
         agent_id: &str,
-        binding: Option<&ReflexContext>,
         artifact: &ReflexArtifact,
         signal: &SensorSignal,
         decision: &crate::pkg::reflex::decision::ReflexDecision,
+        action_fp: &str,
         event: &mut crate::models::events::ReflexOutputEvent,
     ) {
-        // 留痕：按判定帧推 SSE，但标记 needs_brain，前端据此显示「等待大脑操作」。
+        // 会话绑定从宿主缓存取，调用方不必再透传一份——保持本闸入口最小。
+        let binding = self
+            .contexts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(agent_id)
+            .cloned();
+        let binding = binding.as_ref();
+        let round = self.strategy_round.load(Ordering::Relaxed);
+        // 脚本给出场景 / 现场说明时直接使用，不再按协议投影猜字段；
+        // 只有旧产物（无脚本）才回退到投影与场景指纹。
+        let brain_hint = decision
+            .brain_hint
+            .as_deref()
+            .map(str::trim)
+            .filter(|hint| !hint.is_empty());
+        let projected = if brain_hint.is_some() {
+            None
+        } else {
+            Some(project_state(&signal.payload, artifact.protocol.as_ref()))
+        };
+        let scene_fp = decision
+            .brain_scene
+            .as_deref()
+            .map(str::trim)
+            .filter(|scene| !scene.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| super::scene::scene_fingerprint_with(signal, projected.as_ref()));
+        let key = BrainReportState::fingerprint(&scene_fp, action_fp);
+        let duplicated = {
+            let mut report = self.brain_report.lock().unwrap_or_else(|e| e.into_inner());
+            report.sync_build(&artifact.build);
+            report.contains(&key)
+        };
+        if duplicated {
+            // 被拦：降级为 Wait 兜底。清掉 needs_brain 标记，前端不再挂「等待大脑」；
+            // 本帧按普通决策帧下发 game_action_wait（本能操作原地等待，不空转催大脑）。
+            event.payload["brain"] = serde_json::json!({
+                "mode": "intervene",
+                "dispatched": false,
+                "reason": "already_reported",
+                "fallback": "wait",
+                "round": round,
+                "build": artifact.build,
+                "key": key,
+            });
+            event.output_kind = ReflexFrameKind::Decision.as_str().to_string();
+            event.payload["frame_kind"] = serde_json::json!(ReflexFrameKind::Decision.as_str());
+            event.payload["needs_brain"] = serde_json::json!(false);
+            event.payload["action_key"] = serde_json::json!(
+                crate::pkg::policy::rule_set::game::GameAction::Wait.action_key()
+            );
+            event.action_key = Some(
+                crate::pkg::policy::rule_set::game::GameAction::Wait
+                    .action_key()
+                    .to_string(),
+            );
+            return;
+        }
+        // 放行后先构造正文，再记录「已反馈」——不把半成品记进判重集合。
+        // 留痕：按判定帧推 SSE，标记 needs_brain，前端据此显示「等待大脑操作」。
         event.output_kind = ReflexFrameKind::Decision.as_str().to_string();
         event.payload["frame_kind"] = serde_json::json!(ReflexFrameKind::Decision.as_str());
         event.payload["needs_brain"] = serde_json::json!(true);
         event.payload["brain_reason"] = serde_json::json!(decision.brain_reason);
         event.payload["action_key"] = serde_json::json!(decision.action_key);
 
-        let now = signal.at_ms;
-        let last = self.brain_intervene_at.load(Ordering::Relaxed);
-        if !brain_intervene_due(last, now) {
-            event.payload["brain"] = serde_json::json!({
-                "mode": "intervene",
-                "dispatched": false,
-                "reason": "cooldown",
-            });
-            return;
-        }
-        // 冷却通过才更新时间戳；时钟异常（now=0）用 1 作基线，下次正常时间仍会放行。
-        self.brain_intervene_at.store(now.max(1), Ordering::Relaxed);
-
         let project_id = binding.map(|b| b.project_id.as_str()).unwrap_or("");
         let task_id = binding.map(|b| b.task_id.as_str()).unwrap_or("");
-        let payload = crate::pkg::reflex::signal::sanitized_payload_text(&signal.payload);
+        // 给大脑的现场：脚本已解析好就直接用它的说明；旧产物才按协议投影兜底。
+        let situation = match brain_hint {
+            Some(hint) => hint.to_string(),
+            None => {
+                let projected = projected
+                    .unwrap_or_else(|| project_state(&signal.payload, artifact.protocol.as_ref()));
+                if projected.declared {
+                    if projected.is_empty() {
+                        let payload =
+                            crate::pkg::reflex::signal::sanitized_payload_text(&signal.payload);
+                        format!(
+                            "协议重点字段：本次未命中任何声明字段（检查 state.fields / root_pointer）。原始载荷备查：{}",
+                            crate::pkg::tokens::truncate_to_tokens(&payload, 512, "…")
+                        )
+                    } else {
+                        format!(
+                            "协议重点字段（按游戏协议声明）：\n{}",
+                            projected.render_within(512)
+                        )
+                    }
+                } else {
+                    let payload =
+                        crate::pkg::reflex::signal::sanitized_payload_text(&signal.payload);
+                    format!(
+                        "原始刺激载荷：{}",
+                        crate::pkg::tokens::truncate_to_tokens(&payload, 512, "…")
+                    )
+                }
+            }
+        };
         let lead = brain_intervene_lead(
             decision.brain_reason,
             decision.brain_scene.as_deref(),
@@ -963,34 +1104,74 @@ impl ReflexBridgeExecutor {
         );
         let content = format!(
             "{lead}game_id={} game_name={}\n\
-             当前刺激：{}/{} payload={}\n\
+             当前刺激：{}/{}\n{}\n\
              大脑介入理由：{:?} 小脑置信度：{:?} 规则集命中：{}",
             artifact.game_id,
             artifact.game_name,
             signal.source,
             signal.kind,
-            crate::pkg::tokens::truncate_to_tokens(&payload, 512, "…"),
+            situation,
             decision.brain_reason,
             decision.confidence,
             decision.ranked_candidates.len(),
         );
+        // 先确认大脑 hook 存在：没有 hook 时消息只会滞留队列，不能把“已反馈”
+        // 记进判重表，否则这个场景会被永久拦住、再也唤不醒大脑。
         let hook_ctx = system_ctx_for_agent(agent_id, binding);
         let hook = self
             .brain_hook
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        let Some(hook) = hook else {
+            event.payload["brain"] = serde_json::json!({
+                "mode": "intervene",
+                "dispatched": false,
+                "reason": "brain_hook_missing",
+                "fallback": "wait",
+            });
+            // 没有 hook 就没人会执行这次介入：降级 Wait，避免前端一直挂“等待大脑”。
+            event.output_kind = ReflexFrameKind::Decision.as_str().to_string();
+            event.payload["frame_kind"] = serde_json::json!(ReflexFrameKind::Decision.as_str());
+            event.payload["needs_brain"] = serde_json::json!(false);
+            event.payload["action_key"] = serde_json::json!(
+                crate::pkg::policy::rule_set::game::GameAction::Wait.action_key()
+            );
+            event.action_key = Some(
+                crate::pkg::policy::rule_set::game::GameAction::Wait
+                    .action_key()
+                    .to_string(),
+            );
+            return;
+        };
+        let summary = BrainReportState::summary(&content);
         let spawned = enqueue_guidance_impl(
             &self.guidance,
-            hook,
+            Some(hook),
             &hook_ctx,
             agent_id,
             GuidanceItem::inline(content, project_id, task_id)
                 // 画面是小脑判定介入的依据：原样带给大脑，避免只凭文字二次猜。
-                .with_images(signal.images()),
+                .with_images(signal.images())
+                // 思考失败时按这个键精确回滚，不误清其他场景。
+                .with_report_key(key.clone()),
             // 大脑判定时带上快通道历史帧（关键帧 + 5 秒流水），与消息指导同口径。
             Some(Arc::clone(&self.key_frames)),
         );
+        // 入队成功后才记录“已反馈”：同时清掉该场景的重复计数——新策略要重新
+        // 累计，不能一发布就带着旧计数再升级。
+        self.decision_history.clear_scene(&scene_fp);
+        {
+            let mut report = self.brain_report.lock().unwrap_or_else(|e| e.into_inner());
+            report.record(
+                &artifact.build,
+                BrainReportEntry {
+                    key,
+                    reason: format!("{:?}", decision.brain_reason),
+                    summary,
+                },
+            );
+        }
         event.payload["brain"] = serde_json::json!({
             "mode": "intervene",
             "dispatched": true,
@@ -1102,8 +1283,14 @@ impl ReflexExecutor for ReflexBridgeExecutor {
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
                                 .clone();
+                            let run_id = format!(
+                                "{}_{}",
+                                session_id,
+                                self.strategy_round.load(Ordering::Relaxed)
+                            );
                             let trace = ReflexTraceContext {
                                 session_id: session_id.clone(),
+                                run_id: run_id.clone(),
                                 round: self.decision_round.fetch_add(1, Ordering::Relaxed) + 1,
                                 hit_stats: Arc::clone(&self.hit_stats),
                                 // 会话级 3 秒节流：判定一次，trace 落盘与 SSE 共用。
@@ -1112,8 +1299,9 @@ impl ReflexExecutor for ReflexBridgeExecutor {
                                 decision_history: Arc::clone(&self.decision_history),
                                 key_frames: Arc::clone(&self.key_frames),
                                 poll_tune_clock: Arc::clone(&self.poll_tune_clock),
+                                brain_report: Arc::clone(&self.brain_report),
                             };
-                            event.payload["trace_run_id"] = serde_json::json!(trace.session_id);
+                            event.payload["trace_run_id"] = serde_json::json!(run_id);
                             event.payload["trace_round"] = serde_json::json!(trace.round);
                             let decision = match hook {
                                 Some(hook) => {
@@ -1133,12 +1321,18 @@ impl ReflexExecutor for ReflexBridgeExecutor {
                                         // 小脑判定「非游戏内流程操作」：转大脑指导链路，
                                         // 由大脑主动调工具执行开局/匹配/结算。快通道不当
                                         // 游戏动作下发（sentinel action_key 只留痕）。
+                                        // 判重键用「场景 + 上次真实动作」：哨兵动作键
+                                        // （brain_intervene / update_strategy）不能当行为指纹。
+                                        let action_fp = trace
+                                            .decision_history
+                                            .last_cerebellum_action()
+                                            .unwrap_or_default();
                                         self.dispatch_brain_intervene(
                                             &tick.agent_id,
-                                            binding.as_ref(),
                                             &a,
                                             &signal,
                                             &decision,
+                                            &action_fp,
                                             &mut event,
                                         );
                                     } else {

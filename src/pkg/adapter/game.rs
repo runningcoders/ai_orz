@@ -110,6 +110,39 @@ fn default_separator() -> String {
     ",".to_string()
 }
 
+/// 状态投影声明：游戏方协议的「重点字段 + 语义」。
+///
+/// ⚠️ 框架不假定任何游戏输出结构：字段路径与含义都由游戏协议声明，
+/// 运行时只按 JSON pointer 取值。游戏输出是裸 JSON 还是包在 Shell 信封里，
+/// 由 `root_pointer` 声明（如 `/stdout`）；没声明就不猜。
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct GameStateProtocol {
+    /// 状态根在工具结果里的 JSON pointer；缺省 = 整个结果就是状态根
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_pointer: Option<String>,
+    /// 重点字段（声明序 = 注入小脑 / 历史留痕的优先级）
+    #[serde(default)]
+    pub fields: Vec<GameStateField>,
+}
+
+/// 一个重点字段的声明。`name` 是事实键，`path` 是相对状态根的 JSON pointer。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GameStateField {
+    pub name: String,
+    pub path: String,
+    /// 给人读的短标签（缺省用 `name`）
+    #[serde(default)]
+    pub label: String,
+    /// 字段语义（如「BFS 真实剩余步数，下降才算进展」），随值一起给小脑
+    #[serde(default)]
+    pub semantic: String,
+    /// 易变计数器（step / frame / tick_ms 等）：仍进 facts 与小脑 state，
+    /// 但**不进场景指纹**。由游戏协议声明，框架不按名字猜——否则每帧递增的
+    /// 计数器会让「同场景」判定永远失效，去重 / 换招 / 大脑介入全被打穿。
+    #[serde(default)]
+    pub volatile: bool,
+}
+
 /// 声明式游戏输入协议（IDL 源数据，可直接落为 JSON 文件）。
 ///
 /// `bindings` 的 key 是 [`crate::pkg::policy::rule_set::game::GameAction::action_key`]
@@ -127,6 +160,9 @@ pub struct GameProtocol {
     /// 批量提交声明；缺省 = 工具不支持批量，走逐条单发回退
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub batch: Option<GameBatchSpec>,
+    /// 输出状态投影声明；缺省 = 没有声明，运行时退回原始载荷文本
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<GameStateProtocol>,
 }
 
 impl GameProtocol {
@@ -158,6 +194,47 @@ impl CompiledGameProtocol {
     pub fn compile(protocol: GameProtocol) -> Result<Self> {
         if protocol.game_id.trim().is_empty() {
             return Err(err!(InvalidRequest, "游戏协议 game_id 不能为空"));
+        }
+        // 状态投影只校验形态：路径必须是 JSON pointer，字段名不能空。
+        // 语义对错由游戏协议负责，本层不解释游戏输出。
+        if let Some(state) = &protocol.state {
+            // root_pointer 空 = 整个结果就是状态根（合法）；非空则必须是 JSON Pointer。
+            // 写错形态（如 "stdout"）会静默取不到、整段投影为空，提前拦下省得排查。
+            if let Some(pointer) = state.root_pointer.as_deref()
+                && !pointer.is_empty()
+                && !pointer.starts_with('/')
+            {
+                return Err(err!(
+                    InvalidRequest,
+                    "游戏协议状态 root_pointer 必须是 JSON pointer（以 / 开头）"
+                ));
+            }
+            if state.fields.is_empty() {
+                return Err(err!(
+                    InvalidRequest,
+                    "游戏协议 state 已声明但 fields 为空：要么删除 state（走旧口径），要么至少声明一个字段"
+                ));
+            }
+            let mut names = std::collections::HashSet::new();
+            for field in &state.fields {
+                if field.name.trim().is_empty() {
+                    return Err(err!(InvalidRequest, "游戏协议状态字段缺少 name"));
+                }
+                if !names.insert(field.name.as_str()) {
+                    return Err(err!(
+                        InvalidRequest,
+                        "游戏协议状态字段 {} 重复声明",
+                        field.name
+                    ));
+                }
+                if field.path.is_empty() || !field.path.starts_with('/') {
+                    return Err(err!(
+                        InvalidRequest,
+                        "游戏协议状态字段 {} 的 path 必须是 JSON pointer",
+                        field.name
+                    ));
+                }
+            }
         }
         let mut bindings = HashMap::with_capacity(protocol.bindings.len());
         for (key, steps) in protocol.bindings {

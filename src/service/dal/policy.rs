@@ -20,14 +20,29 @@ use crate::pkg::policy::config_validate::{
 };
 use crate::pkg::policy::rule_set::loader::{ConfigSnapshot, DefinitionConfig, TreeConfig, expand};
 use crate::pkg::policy::rule_set::{CheckSpec, Comparison, Condition, RuleOutput, RuleSet};
-use crate::service::dao::policy::seed::builtin_policies;
-use crate::service::dao::policy::{PolicyConfigSnapshot, PolicyDefDao};
+use crate::pkg::reflex::script::ScriptProgram;
+use crate::service::dao::policy::PolicyConfigSnapshot;
+use crate::service::dao::policy::PolicyDefDao;
 use common::error::{Error, Result};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 const CACHE_TTL_SECS: u64 = 300;
+
+/// 策略资产类型：`script` 的 `tree_json` 是脚本源码，其余按规则树处理。
+fn is_script(kind: &str) -> bool {
+    kind.trim() == "script"
+}
+
+/// 空 kind 按规则集处理（兼容旧调用方与 `..Default::default()` 构造的 PO）。
+fn normalize_kind(kind: &str) -> &str {
+    if kind.trim().is_empty() {
+        "ruleset"
+    } else {
+        kind
+    }
+}
 
 /// 缓存代际：每次失效递增。
 ///
@@ -129,6 +144,45 @@ impl PolicyDal {
         self.dao.get_set(ctx, name).await
     }
 
+    /// 启动时同步内置策略资产：补缺失；**未手改的系统脚本**随版本升级，返回变更条数。
+    ///
+    /// - 记录不存在：插入；
+    /// - 系统写入且从未被编辑（`updated_by IS NULL`）：源码变化时更新；
+    /// - 用户 / Agent 改过（`updated_by` 非空）或已停用（`status=0`，`get_set` 不可见）：
+    ///   一律保留，绝不覆盖。
+    pub async fn seed_builtin(&self, ctx: RequestContext) -> Result<usize> {
+        let snapshot = crate::service::dao::policy::seed::builtin_policies();
+        let inserted = self.dao.seed_if_absent(ctx.clone(), &snapshot).await?;
+        let mut upgraded = 0usize;
+        for seed in &snapshot.sets {
+            if !is_script(&seed.kind) {
+                continue;
+            }
+            let Some(mut existing) = self.get_set(ctx.clone(), &seed.name).await? else {
+                // 不存在（已插入）或已停用：都无需升级。
+                continue;
+            };
+            let untouched_system_row =
+                existing.created_by.as_deref() == Some("system") && existing.updated_by.is_none();
+            if !untouched_system_row || existing.tree_json == seed.tree_json {
+                continue;
+            }
+            existing.tree_json = seed.tree_json.clone();
+            existing.output_kind = seed.output_kind.clone();
+            existing.required_facts = seed.required_facts.clone();
+            existing.domain_tags = seed.domain_tags.clone();
+            existing.description = seed.description.clone();
+            existing.updated_at = common::constants::utils::current_timestamp_ms();
+            self.dao.upsert_set(ctx.clone(), &existing).await?;
+            invalidate_rule_set_cache(&existing.name);
+            upgraded += 1;
+        }
+        if upgraded > 0 {
+            sys_info!("内置策略脚本升级 {:?} 条（仅未手改的系统资产）", upgraded);
+        }
+        Ok(inserted + upgraded)
+    }
+
     pub async fn save_definition(
         &self,
         ctx: RequestContext,
@@ -149,8 +203,14 @@ impl PolicyDal {
     pub async fn save_fragment(&self, ctx: RequestContext, po: &RuleFragmentPo) -> Result<()> {
         validate_name(&po.name, "规则片段")?;
         validate_save_status(po.status, "规则片段")?;
-        validate_tree_json(&po.tree_json, "规则片段")?;
         let mut po = po.clone();
+        po.kind = normalize_kind(&po.kind).to_string();
+        if is_script(&po.kind) {
+            ScriptProgram::compile(&po.tree_json)
+                .map_err(|e| Error::internal(format!("规则片段 {} 脚本编译失败：{e}", po.name)))?;
+        } else {
+            validate_tree_json(&po.tree_json, "规则片段")?;
+        }
         self.normalize_fragment(&ctx, &mut po).await?;
         self.dao.upsert_fragment(ctx, &po).await?;
         invalidate_all_rule_set_caches();
@@ -160,8 +220,15 @@ impl PolicyDal {
     pub async fn save_set(&self, ctx: RequestContext, po: &PolicySetPo) -> Result<()> {
         validate_name(&po.name, "策略集")?;
         validate_save_status(po.status, "策略集")?;
-        validate_tree_json(&po.tree_json, "策略集")?;
         let mut po = po.clone();
+        po.kind = normalize_kind(&po.kind).to_string();
+        if is_script(&po.kind) {
+            // 脚本资产的合法性 = 能编译；不是 JSON 规则树，不能走 validate_tree_json。
+            ScriptProgram::compile(&po.tree_json)
+                .map_err(|e| Error::internal(format!("策略集 {} 脚本编译失败：{e}", po.name)))?;
+        } else {
+            validate_tree_json(&po.tree_json, "策略集")?;
+        }
         self.normalize_set(&ctx, &mut po).await?;
         self.dao.upsert_set(ctx, &po).await?;
         invalidate_rule_set_cache(&po.name);
@@ -199,15 +266,6 @@ impl PolicyDal {
             invalidate_rule_set_cache(name);
         }
         Ok(changed)
-    }
-
-    /// 启动同步内置策略：只补缺失、不覆盖用户手改（DAO 层 INSERT OR IGNORE）。
-    pub async fn seed_builtin(&self, ctx: RequestContext) -> Result<usize> {
-        let inserted = self.dao.seed_if_absent(ctx, &builtin_policies()).await?;
-        if inserted > 0 {
-            invalidate_all_rule_set_caches();
-        }
-        Ok(inserted)
     }
 
     // ---- 审计兜底：按 name 查旧记录保留主键/创建信息，再补缺失字段 ----
@@ -314,6 +372,14 @@ impl<A: RuleOutput> RuleSetDal<A> {
         }
         let epoch = generation();
         let snapshot = self.dao.load_snapshot(ctx).await?;
+        if let Some(po) = snapshot.sets.iter().find(|po| po.name == name)
+            && is_script(&po.kind)
+        {
+            return Err(Error::internal(format!(
+                "策略集 {name} 的 kind 是 {}，不是规则树，不能用 RuleSetDal 装载",
+                po.kind
+            )));
+        }
         let config = to_config_snapshot(&snapshot)?;
         let behavior = expand::<A>(name, &config)
             .map_err(|e| Error::internal(format!("策略集 {name} 展开失败：{e}")))?;
@@ -330,6 +396,29 @@ impl<A: RuleOutput> RuleSetDal<A> {
             self.cache.insert(name.to_string(), Arc::clone(&rule_set));
         }
         Ok(Some(rule_set))
+    }
+
+    /// 一次读快照，展开全部旧规则集（`RuleSetDal` 兼容路径；脚本化后生产不再使用）。
+    ///
+    /// 只返回能正常展开的策略集；单个坏配置不拖垮整批——缺哪套由调用方处理，
+    /// 框架不做隐式兜底。保留它只为 `ruleset_dal_rejects_script_assets` 这类
+    /// 兼容性回归测试，新逻辑不要再接这条链路。
+    pub async fn list_all(&self, ctx: RequestContext) -> Result<Vec<(String, Arc<RuleSet<A>>)>> {
+        let epoch = generation();
+        let snapshot = self.dao.load_snapshot(ctx).await?;
+        let config = to_config_snapshot(&snapshot)?;
+        let mut loaded = Vec::with_capacity(snapshot.sets.len());
+        for po in snapshot.sets.iter().filter(|po| !is_script(&po.kind)) {
+            let Ok(behavior) = expand::<A>(&po.name, &config) else {
+                continue;
+            };
+            let rule_set = Arc::new(RuleSet::new(behavior).with_version(po.version));
+            if generation() == epoch {
+                self.cache.insert(po.name.clone(), Arc::clone(&rule_set));
+            }
+            loaded.push((po.name.clone(), rule_set));
+        }
+        Ok(loaded)
     }
 
     /// 清空全部蓝图缓存（含所有持有者的实例），让下一次取用重新装载
@@ -359,6 +448,7 @@ fn to_config_snapshot(snapshot: &PolicyConfigSnapshot) -> Result<ConfigSnapshot>
     let fragments = snapshot
         .fragments
         .iter()
+        .filter(|po| !is_script(&po.kind))
         .map(|po| TreeConfig {
             name: po.name.clone(),
             tree_json: po.tree_json.clone(),
@@ -367,6 +457,7 @@ fn to_config_snapshot(snapshot: &PolicyConfigSnapshot) -> Result<ConfigSnapshot>
     let sets = snapshot
         .sets
         .iter()
+        .filter(|po| !is_script(&po.kind))
         .map(|po| TreeConfig {
             name: po.name.clone(),
             tree_json: po.tree_json.clone(),

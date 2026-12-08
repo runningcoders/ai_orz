@@ -935,8 +935,8 @@ impl BrainDal for BrainDalImpl {
         let supports_vision = provider.config().supports_vision_or_default();
 
         // 单一超时预算：**场景级覆盖 > provider.config.timeout_ms > 全局缺省**
-        // （DEFAULT_CEREBELLUM_TIMEOUT_MS = 3000ms；`chain_reply` 另行声明
-        // 5000ms 场景覆盖，用于多读链内上下文）。
+        // （DEFAULT_CEREBELLUM_TIMEOUT_MS = 5000ms；`chain_reply` 另显式声明
+        // 5000ms 场景覆盖，与缺省一致，保留是为了语义清晰）。
         // 整个批次共享——多场景同轮触发时不该各付一次超时。
         // 取值梯子抽成 `effective_timeout_ms`：两层各有锁，防 override 被摘掉后
         // 值悄悄落回缺省而无人发觉。

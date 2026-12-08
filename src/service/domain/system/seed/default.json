@@ -330,7 +330,7 @@
     {
       "id": "GAME_ONBOARDING_GUIDE",
       "name": "游戏接入指南",
-      "description": "要把外部游戏接进来、为某款游戏建 Reflex 技能或写 game.protocol.json 时必读全文：接入前置（reflex_manual 技能、name=game_id、工具 reflex tag、安装与单局约束）、长期技能源与运行时产物的双份分工、协议/规则集/产物索引字段契约、从游戏介绍到可运行会话的发布与诊断流程",
+      "description": "要把外部游戏接进来、为某款游戏建 Reflex 技能或写 game.protocol.json 时必读全文：接入前置（reflex_manual 技能、name=game_id、工具 reflex tag、安装与单局约束）、长期技能源与运行时产物的双份分工、协议/决策脚本/产物索引字段契约、从游戏介绍到可运行会话的发布与诊断流程",
       "tags": [
         "skill",
         "game"

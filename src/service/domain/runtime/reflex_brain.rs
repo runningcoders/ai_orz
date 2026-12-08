@@ -22,14 +22,14 @@ use common::enums::{ArtifactSourceType, MessageRole, MessageType};
 use crate::models::artifact::Artifact;
 use crate::models::reflex_artifact::{
     COMPILED_FILES, REFLEX_ARTIFACT_NAME, REFLEX_GAME_MANUAL_NAME, REFLEX_MANUAL_NAME,
-    REFLEX_PROTOCOL_FILE, REFLEX_PROTOCOL_NAME, REFLEX_RULESET_NAME, ReflexArtifact,
+    REFLEX_PROTOCOL_FILE, REFLEX_PROTOCOL_NAME, REFLEX_SCRIPT_NAME, ReflexArtifact,
     ReflexArtifactScope, artifact_path, compiled_path, compute_build,
 };
-use crate::models::reflex_ruleset_source::ReflexRulesetSource;
 use crate::pkg::RequestContext;
 use crate::pkg::adapter::game::GameProtocol;
 use crate::pkg::reflex::bridge::{ReflexArtifactStore, ReflexBrainHook};
 use crate::pkg::reflex::frame_buffer::ReflexKeyFrameBuffer;
+use crate::pkg::reflex::script::ScriptProgram;
 use crate::pkg::reflex::stream::{GuidanceItem, SharedGuidanceStream};
 use crate::service::dal::agent::AgentFetchOptions;
 use crate::service::dal::artifact::ArtifactQuery;
@@ -47,11 +47,16 @@ impl ReflexBridgeImpl {
         Self { domain }
     }
 
-    /// 把 Reflex Final 回写给触发者。
+    /// 把 Reflex Final 回写给触发者或任务归属用户。
     ///
     /// 与常规 Consumer 的 Final 处理同语义：**Final 正文即答复**，框架不改写一个字；
-    /// `NO_REPLY` 哨兵、系统来源、自触发、知会类消息都不回发。内部指令（退出复盘 /
-    /// 调参）没有来源消息（`target = None`），Final 只做面板展示。
+    /// `NO_REPLY` 哨兵、系统来源、自触发、知会类消息都不回发。
+    ///
+    /// 收件人（按优先级）：
+    /// - 有来源消息（`target = Some`）→ 按来源角色发给 `from_id`（用户 / Agent）；
+    /// - 无来源消息（内部指令：退出复盘 / 调参升级）→ 发给任务的 `root_user_id`，
+    ///   即开启该 task 的 owner。「大脑每完成一次思考就回一条」在这条路径上不能再丢。
+    ///   `NO_REPLY` 仍由模型显式控制是否吞掉。
     async fn reply_final(
         &self,
         ctx: &RequestContext,
@@ -61,43 +66,67 @@ impl ReflexBridgeImpl {
         target: Option<&ReflexReplyTarget>,
         final_content: Option<String>,
     ) {
-        let (Some(target), Some(content)) = (target, final_content) else {
+        let Some(content) = final_content else {
             return;
         };
         let content = content.trim();
-        if !target.needs_reply(content, agent_id) {
+        if content.is_empty() || common::constants::reply::is_no_reply_sentinel(content) {
             return;
         }
+
+        // 收件人：来源消息优先；无来源（内部指令）时回任务 owner。
+        let recipient = match target {
+            Some(target) if !target.needs_reply(content, agent_id) => return,
+            Some(target) => FinalRecipient::from_target(target),
+            None => {
+                let Some(owner) = task_owner_user_id(ctx, task_id).await else {
+                    crate::sys_warn!(
+                        ctx,
+                        "reflex_final_owner_missing",
+                        agent_id = %agent_id,
+                        task_id = %task_id,
+                        "内部指令触发的 Reflex Final 找不到任务 owner，跳过回写"
+                    );
+                    return;
+                };
+                FinalRecipient::User {
+                    id: owner,
+                    reply_to_id: None,
+                }
+            }
+        };
+
         // 先绑定 Arc 再取 delivery：直接链式调用会让临时 Arc 在 await 前被 drop。
         let message_domain = crate::service::domain::message::domain();
-        let result = match target.from_role {
-            MessageRole::User => message_domain
+        let recipient_id = recipient.id().to_string();
+        let result = match recipient {
+            FinalRecipient::User { id, reply_to_id } => message_domain
                 .delivery()
                 .send_to_user(
                     ctx.clone(),
                     SendToUserCommand {
                         from_agent_id: agent_id,
-                        to_user_id: &target.from_id,
+                        to_user_id: &id,
                         content,
                         project_id: Some(project_id),
                         task_id: Some(task_id),
-                        reply_to_id: Some(&target.reply_to_id),
+                        reply_to_id: reply_to_id.as_deref(),
                     },
                 )
                 .await
                 .map(|_| ()),
-            MessageRole::Agent => message_domain
+            FinalRecipient::Agent { id, reply_to_id } => message_domain
                 .delivery()
                 .send_to_agent(
                     ctx.clone(),
                     SendToAgentCommand {
                         from_id: agent_id,
                         from_role: MessageRole::Agent,
-                        to_agent_id: &target.from_id,
+                        to_agent_id: &id,
                         content,
                         project_id: Some(project_id),
                         task_id: Some(task_id),
-                        reply_to_id: Some(&target.reply_to_id),
+                        reply_to_id: Some(&reply_to_id),
                         external: Default::default(),
                         attachment_ids: None,
                         message_type: MessageType::Text,
@@ -105,27 +134,77 @@ impl ReflexBridgeImpl {
                 )
                 .await
                 .map(|_| ()),
-            MessageRole::System => Ok(()),
+            FinalRecipient::None => Ok(()),
         };
         match result {
             Ok(()) => crate::sys_info!(
                 ctx,
                 "reflex_final_replied",
                 agent_id = %agent_id,
-                to_id = %target.from_id,
-                reply_to_id = %target.reply_to_id,
-                "Reflex Final 已自动回写触发者"
+                to_id = %recipient_id,
+                "Reflex Final 已自动回写触发者 / 任务 owner"
             ),
             Err(e) => crate::sys_warn!(
                 ctx,
                 "reflex_final_reply_failed",
                 agent_id = %agent_id,
-                to_id = %target.from_id,
+                to_id = %recipient_id,
                 err = %e,
                 "Reflex Final 回写失败（思考已完成，工具副作用不受影响）"
             ),
         }
     }
+}
+
+/// Reflex Final 的回写对象。来源消息优先；无来源时回任务 owner。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FinalRecipient {
+    User {
+        id: String,
+        reply_to_id: Option<String>,
+    },
+    Agent {
+        id: String,
+        reply_to_id: String,
+    },
+    None,
+}
+
+impl FinalRecipient {
+    fn from_target(target: &ReflexReplyTarget) -> Self {
+        match target.from_role {
+            MessageRole::User => Self::User {
+                id: target.from_id.clone(),
+                reply_to_id: Some(target.reply_to_id.clone()),
+            },
+            MessageRole::Agent => Self::Agent {
+                id: target.from_id.clone(),
+                reply_to_id: target.reply_to_id.clone(),
+            },
+            MessageRole::System => Self::None,
+        }
+    }
+
+    fn id(&self) -> &str {
+        match self {
+            Self::User { id, .. } | Self::Agent { id, .. } => id,
+            Self::None => "",
+        }
+    }
+}
+
+/// 内部指令触发的 Final：回任务 `root_user_id`（创建该 task 的归属用户）。
+async fn task_owner_user_id(ctx: &RequestContext, task_id: &str) -> Option<String> {
+    if task_id.trim().is_empty() {
+        return None;
+    }
+    crate::service::dal::task::dal()
+        .find_by_id(ctx.clone(), task_id)
+        .await
+        .ok()
+        .flatten()
+        .map(|task| task.po.root_user_id)
+        .filter(|id| !id.trim().is_empty())
 }
 
 #[async_trait]
@@ -144,10 +223,6 @@ impl ReflexArtifactStore for ReflexBridgeImpl {
     }
 
     async fn on_changed(&self, ctx: &RequestContext, agent_id: &str, artifact: &ReflexArtifact) {
-        // 规则集蓝图缓存按 version 缓存，产物变更 = 指导可能改了规则集语义 ⇒ 失效。
-        // 具体规则集由技能写入链路负责；这里只做失效 + 留痕 + 协议注册，
-        // 不跨域调用 hr domain，守住「域之间只通过参数交互」。
-        crate::service::dal::policy::invalidate_all_rule_set_caches();
         // 产物已经明确了「玩哪款游戏 / 用哪些技能」，此时才需要输入协议。
         // 优先用编译快照（`protocol.json`，权威）；旧产物没有快照时再按技能现查，
         // 保证升级前后的行为连续。不扫全量技能。
@@ -188,7 +263,7 @@ impl ReflexArtifactStore for ReflexBridgeImpl {
             agent_id = %agent_id,
             game_id = %artifact.game_id,
             skills = ?artifact.skills,
-            "反射产物变更：已失效规则集缓存"
+            "反射产物变更：已重载协议快照"
         );
     }
 }
@@ -197,7 +272,7 @@ impl ReflexArtifactStore for ReflexBridgeImpl {
 
 /// 按任务上下文加载反射产物。
 ///
-/// 任务产物是**权威源**：按 `name` 名称约定找到索引 / 三份正文 / 协议快照，
+/// 任务产物是**权威源**：按 `name` 名称约定找到索引 / 四份正文 / 协议快照，
 /// 再从产物自己的落盘路径读取。任务下尚无索引（本次会话还没发布过）时回退工作区
 /// 暂存——那是编译前状态，用于新任务首次进入时延续上一版策略。
 pub(crate) async fn load_from_task(
@@ -239,7 +314,7 @@ pub(crate) async fn load_from_task(
     const NAMES: [&str; 3] = [
         REFLEX_MANUAL_NAME,
         REFLEX_GAME_MANUAL_NAME,
-        REFLEX_RULESET_NAME,
+        REFLEX_SCRIPT_NAME,
     ];
     let mut bodies = Vec::with_capacity(COMPILED_FILES.len());
     for name in NAMES {
@@ -294,7 +369,7 @@ pub(crate) async fn load_workspace(
         }
     };
 
-    // 索引 + 三份编译产物整体读入。缺文件按空串处理（首次配置）；文件存在但读失败
+    // 索引 + 四份编译产物整体读入。缺文件按空串处理（首次配置）；文件存在但读失败
     // 则拒绝替换。
     let mut bodies: Vec<String> = Vec::with_capacity(COMPILED_FILES.len());
     for filename in COMPILED_FILES {
@@ -326,25 +401,25 @@ pub(crate) async fn load_workspace(
     )
 }
 
-/// 装配运行态产物：正文 + 规则树 + build 号 + 协议动作集。
+/// 装配运行态产物：正文 + 决策脚本 + build 号 + 协议动作集。
 fn finalize_artifact(
     mut artifact: ReflexArtifact,
     manual: String,
     game_manual: String,
-    ruleset_text: &str,
+    script_text: &str,
     protocol_text: &str,
 ) -> Result<ReflexArtifact, String> {
     artifact.manual = manual;
     artifact.game_manual = game_manual;
-    if !ruleset_text.trim().is_empty() {
-        let source =
-            ReflexRulesetSource::parse(ruleset_text).map_err(|e| format!("规则集解析失败: {e}"))?;
-        artifact.ruleset = Some(source);
-        if super::reflex_ruleset::load_artifact_ruleset(&artifact).is_none() {
-            return Err("规则树无法装载（节点引用/动作不合法）".to_string());
-        }
+    // 脚本是唯一决策入口：缺失或编译失败都拒绝替换产物，把原因发回 Agent 修。
+    if script_text.trim().is_empty() {
+        return Err("决策脚本 script.rhai 缺失或为空，拒绝加载产物".to_string());
     }
-    artifact.build = compute_build(&artifact.manual, &artifact.game_manual, ruleset_text);
+    let program =
+        ScriptProgram::compile(script_text).map_err(|e| format!("决策脚本无法编译: {e}"))?;
+    artifact.script = Some(script_text.to_string());
+    artifact.script_program = Some(Arc::new(program));
+    artifact.build = compute_build(&artifact.manual, &artifact.game_manual, script_text);
     if !protocol_text.trim().is_empty()
         && let Ok(protocol) = GameProtocol::from_json(protocol_text)
     {
@@ -516,13 +591,23 @@ impl ReflexBrainHook for ReflexBridgeImpl {
     ) {
         // 正文唯一源头是 messages 表：signal 只带 message_id，worker 按 id 读出
         // 首条并把游标立在它上面；内部指令（退出复盘）不落库，直给 inline 正文。
-        // 第六项是 Final 回写所需的来源身份：内部指令没有来源消息，不回发。
+        // 第六项是 Final 回写所需的来源身份：有来源消息回发送者；内部指令没有
+        // 来源消息，Final 回任务 owner（无 task 时只留在面板，不硬造接收人）。
         let (guidance, inbox, scene, trigger_id, images, reply_target) = if let Some(inline) =
             &item.inline
         {
+            // 内部指令不落库，但同样要带收件箱：思考期间新到的内部消息（大脑介入 /
+            // 退出复盘）走 GuidanceStream 内存队列，由 ReflexInbox::drain 与 messages
+            // 增量一并注入当前轮，避免 worker 逐条再起一次完整思考。
+            let inbox = super::reflex_inbox::ReflexInbox::for_internal(
+                agent_id,
+                &item.project_id,
+                &item.task_id,
+                stream,
+            );
             (
                 inline.clone(),
-                None,
+                Some(inbox),
                 // 内部指令默认是退出复盘；调参升级等「过程中」内部指令显式带 Guidance。
                 item.scene
                     .unwrap_or(crate::models::prompt_builder::ReflexPromptScene::Review),
@@ -647,15 +732,20 @@ impl ReflexBrainHook for ReflexBridgeImpl {
                 "消息状态回写失败"
             );
         }
-        // 轨迹 run_id：每次指导 / 复盘各一条独立 run（按 message_id 或时间戳区分），
-        // 不能共用常量，否则轨迹面板会把历次旁路思考并成一条。
-        let run_id = match &item.inline {
-            Some(_) => format!(
-                "reflex-review-{}",
-                common::constants::utils::current_timestamp_ms()
-            ),
-            None => format!("reflex-guidance-{}", item.message_id),
-        };
+        // 轨迹 run_id：与快通道当前策略周期对齐——同一套规则下所有反射判定、
+        // 小脑判定与本轮大脑思考写进同一条轨迹，查询侧按 (agent, run_id, scene) 合并。
+        // 无会话（外部指导先于 reflex 进入）时回退旧口径，按消息/时间戳独立成 run。
+        let strategy_run_id =
+            crate::pkg::reflex::ReflexHost::global().current_trace_run_id(agent_id);
+        let run_id = strategy_run_id
+            .clone()
+            .unwrap_or_else(|| match &item.inline {
+                Some(_) => format!(
+                    "reflex-review-{}",
+                    common::constants::utils::current_timestamp_ms()
+                ),
+                None => format!("reflex-guidance-{}", item.message_id),
+            });
         // 上层已分发完毕，这里只落一次实现调用，不再经 RuntimeAwakening 门面。
         // inbox 透传给思考循环：每轮 LLM 前按游标查库，把思考期间新到的消息追加进对话。
         match self
@@ -679,6 +769,21 @@ impl ReflexBrainHook for ReflexBridgeImpl {
             .await
         {
             Ok(final_content) => {
+                // 本轮策略周期以这次大脑思考收尾：切到下一轮，后续快判写新 run_id。
+                // 只在有会话时切（对齐策略 run_id 的那条路径）；无会话的旧口径
+                // 每次本就独立成 run，不需要轮次计数器。
+                if strategy_run_id.is_some() {
+                    let next =
+                        crate::pkg::reflex::ReflexHost::global().advance_strategy_round(agent_id);
+                    crate::sys_info!(
+                        ctx,
+                        "reflex_strategy_round_advanced",
+                        agent_id = %agent_id,
+                        from_run_id = %run_id,
+                        round = ?next,
+                        "大脑思考完成：策略轨迹切到下一轮"
+                    );
+                }
                 // Final 正文即答复：与常规 Consumer 同语义（NO_REPLY 不回发），
                 // 发不出去只告警，不影响本轮思考已完成的工具副作用。
                 self.reply_final(
@@ -691,36 +796,21 @@ impl ReflexBrainHook for ReflexBridgeImpl {
                 )
                 .await;
             }
-            Err(e) => crate::sys_warn!(
-                ctx,
-                "reflex_brain_failed",
-                agent_id = %agent_id,
-                err = %e,
-                "旁路大脑反思失败（工具调用可能已部分落盘，Final 报告未产出）"
-            ),
+            Err(e) => {
+                // 回滚这条判重键：这次思考没完成，策略也没改，下一帧同场景必须还能
+                // 再唤醒一次；没有 report_key 的内部指令没进判重表，不要误清其他场景。
+                if let Some(key) = item.report_key.as_deref() {
+                    crate::pkg::reflex::ReflexHost::global().clear_brain_report_key(agent_id, key);
+                }
+                crate::sys_warn!(
+                    ctx,
+                    "reflex_brain_failed",
+                    agent_id = %agent_id,
+                    err = %e,
+                    "旁路大脑反思失败（工具调用可能已部分落盘，Final 报告未产出）"
+                );
+            }
         }
-    }
-
-    async fn handle_poll_tune(
-        &self,
-        ctx: &RequestContext,
-        agent_id: &str,
-        item: &GuidanceItem,
-        trace: &crate::pkg::reflex::decision::ReflexTraceContext,
-    ) {
-        // 特殊内部消息只带当帧刺激与变化原因；产物用宿主缓存的同一份快照，
-        // 避免高频调参重复读盘 / 查库。
-        let (Some(signal), Some(change_reason)) =
-            (item.signal.as_ref(), item.change_reason.as_deref())
-        else {
-            return;
-        };
-        let Some(artifact) = crate::pkg::reflex::ReflexHost::global().artifact(agent_id) else {
-            return;
-        };
-        super::reflex_decision::ReflexDecisionImpl::new(Arc::clone(&self.domain))
-            .tune_poll(ctx, agent_id, &artifact, signal, trace, change_reason)
-            .await;
     }
 }
 

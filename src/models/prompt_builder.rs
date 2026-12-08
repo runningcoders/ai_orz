@@ -57,7 +57,7 @@ pub struct ReflexPromptInput<'a> {
     pub project_id: &'a str,
     /// 当前任务上下文
     pub task_id: &'a str,
-    /// 编译产物索引（build 号 + game/skills + 三份路径），不含产物正文
+    /// 编译产物索引（build 号 + game/skills + 四份路径），不含产物正文
     pub artifact_index: &'a str,
     /// Agent 已装 Reflex 技能 name/id 索引（复盘写回用），不含正文/规则树
     pub skill_index: &'a str,

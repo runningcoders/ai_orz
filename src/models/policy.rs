@@ -36,6 +36,9 @@ pub struct PolicyDefinitionPo {
 pub struct RuleFragmentPo {
     pub id: String,
     pub name: String,
+    /// 记录类型：`ruleset`=规则树，`script`=动态脚本（空串按 ruleset 处理）
+    #[serde(default)]
+    pub kind: String,
     /// 子树 JSON（组合节点 + Ref + Act）
     pub tree_json: String,
     pub required_facts: String,
@@ -54,7 +57,10 @@ pub struct RuleFragmentPo {
 pub struct PolicySetPo {
     pub id: String,
     pub name: String,
-    /// 根树 JSON
+    /// 记录类型：`ruleset`=规则树，`script`=动态脚本（空串按 ruleset 处理）
+    #[serde(default)]
+    pub kind: String,
+    /// 根树 JSON（`kind=script` 时存脚本源码）
     pub tree_json: String,
     /// 输出契约提示：bool / action / ids
     pub output_kind: String,

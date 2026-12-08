@@ -18,6 +18,7 @@ use common::error::Result;
 use common::id::TimeId;
 use futures::FutureExt;
 
+use super::brain_report::BrainReportState;
 use super::bridge::ReflexPollHook;
 use super::context::ReflexContext;
 use super::frame_buffer::ReflexKeyFrameBuffer;
@@ -125,8 +126,17 @@ impl SessionExit {
 /// - 不散落成全局总线：与 `runtime_data_bus_design.md` 的红线一致。
 pub struct ReflexSession {
     agent_id: String,
-    /// 会话级 trace run_id（不持久化，进程内随会话生命周期存在）
+    /// 会话级 trace run_id 的基线（策略轮次追加在其后）。
     session_id: String,
+    /// 策略周期轮次（1-based）：同一套规则/产物下所有反射与小脑判定共用
+    /// `{session_id}_{round}` 作 trace run_id；大脑改完策略后 +1，换下一条
+    /// 独立轨迹。与 executor / hook 共享，不落全局表。
+    strategy_round: Arc<AtomicUsize>,
+    /// 会话内「已反馈大脑」的判重状态：按产物 build 分区记录本策略版本下
+    /// 已唤醒过大脑的 (场景指纹, 动作指纹)。快通道拼小脑上下文与宿主唤醒闸
+    /// 共享同一份内存；build 变了（编译发布成功）自动清空，失败可显式清。
+    /// 不落全局表，生命周期与会话一致。
+    brain_report: Arc<Mutex<BrainReportState>>,
     interval: Duration,
     loop_ctl: Arc<ProducerLoop>,
     handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -174,6 +184,8 @@ impl ReflexSession {
         Self {
             agent_id: agent_id.into(),
             session_id: TimeId::generate().to_string(),
+            strategy_round: Arc::new(AtomicUsize::new(1)),
+            brain_report: Arc::new(Mutex::new(BrainReportState::default())),
             interval,
             loop_ctl: Arc::new(ProducerLoop::new()),
             handle: Mutex::new(None),
@@ -200,9 +212,28 @@ impl ReflexSession {
         self.channel.sender()
     }
 
-    /// 本次会话的 trace run_id；宿主停机时用它关闭对应轨迹。
+    /// 本次会话的 trace run_id 基线；宿主停机时用它关闭对应轨迹。
     pub(crate) fn session_id(&self) -> &str {
         &self.session_id
+    }
+
+    /// 当前策略轮次的 trace run_id：基线 + `_` + 轮次。
+    pub(crate) fn trace_run_id(&self) -> String {
+        format!(
+            "{}_{}",
+            self.session_id,
+            self.strategy_round.load(Ordering::Relaxed)
+        )
+    }
+
+    /// 与 executor 共享的策略轮次句柄（大脑改完策略后 +1）。
+    pub(crate) fn strategy_round(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.strategy_round)
+    }
+
+    /// 与 executor / 决策层共享的「已反馈大脑」判重句柄。
+    pub(crate) fn brain_report(&self) -> Arc<Mutex<BrainReportState>> {
+        Arc::clone(&self.brain_report)
     }
 
     /// 与 executor 共享的决策计数句柄（executor 构造时取走一个 clone）。

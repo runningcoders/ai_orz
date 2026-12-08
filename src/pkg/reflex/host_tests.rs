@@ -291,20 +291,58 @@ async fn enqueue_after_idle_starts_a_new_worker() {
     );
 }
 
-/// 回归：指导信号未声明上下文时必须回退会话绑定。
-///
-/// 留空会让 `ReflexContext::accepts_values` 的期望值变成 None（= 接受所有上下文），
-/// 把别的 project/task 的消息也拉进本轮思考，破坏会话隔离。
-#[test]
-fn brain_intervene_cooldown_blocks_repeated_frames() {
-    // 从未介入 ⇒ 首帧放行
-    assert!(super::brain_intervene_due(0, 10_000));
-    // 冷却窗口内（结算画面连续帧）⇒ 拦截
-    assert!(!super::brain_intervene_due(10_000, 11_000));
-    assert!(!super::brain_intervene_due(10_000, 12_999));
-    // 窗口外 ⇒ 放行；时钟回拨（now < last）也安全拦截，不重复唤醒。
-    assert!(super::brain_intervene_due(10_000, 13_000));
-    assert!(!super::brain_intervene_due(10_000, 9_000));
+/// 大脑思考失败清掉本 build 的已反馈记录，保证同情况可重试；
+/// 成功推进轮次只切 trace run_id，不动判重状态（它按产物 build 分区）。
+#[tokio::test]
+async fn failed_brain_thought_clears_reported_scenes() {
+    use crate::pkg::reflex::{BrainReportEntry, BrainReportState};
+
+    let host = ReflexHost::new();
+    assert!(host.ensure_started("agent-report"));
+
+    let report = {
+        let sessions = host.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        sessions
+            .get("agent-report")
+            .expect("会话应已注册")
+            .brain_report()
+    };
+    let key = BrainReportState::fingerprint("frame|x=3", "left,attack");
+    let entry = || BrainReportEntry {
+        key: key.clone(),
+        reason: "StrategyStuck".to_string(),
+        summary: "请大脑改规则树".to_string(),
+    };
+    assert!(
+        report
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record("b1", entry())
+    );
+
+    host.clear_brain_report("agent-report");
+    assert!(
+        !report
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&key),
+        "失败重试必须清掉已反馈记录"
+    );
+
+    report
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .record("b1", entry());
+    assert_eq!(host.advance_strategy_round("agent-report"), Some(2));
+    assert!(
+        report
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&key),
+        "轮次只切 trace run_id，不清按 build 分区的判重状态"
+    );
+
+    assert!(host.stop("agent-report").await);
 }
 
 #[test]
@@ -330,9 +368,12 @@ fn brain_intervene_lead_distinguishes_strategy_stuck_from_flow() {
 
     let stuck = super::brain_intervene_lead(BrainInterveneReason::StrategyStuck, Some("frame"), 3);
     assert!(stuck.contains("策略卡住"), "策略卡住要有明确标题");
-    assert!(stuck.contains("fs_write"), "策略卡住必须引导大脑改规则");
-    assert!(stuck.contains("ruleset.json"));
-    assert!(stuck.contains("hist_scene_cerebellum_n"));
+    assert!(stuck.contains("fs_write"), "策略卡住必须引导大脑改脚本");
+    assert!(stuck.contains("script.rhai"));
+    assert!(stuck.contains("fn decide(input)"));
+    assert!(stuck.contains("mem_incr"), "跨帧历史要引导用 mem_* 自维护");
+    assert!(!stuck.contains("ruleset"), "不得再引导改旧规则集");
+    assert!(!stuck.contains("hist_"), "框架不再注入 hist_*");
     assert!(
         stuck.contains("frame") && stuck.contains("3 次"),
         "带上场景与计数"
