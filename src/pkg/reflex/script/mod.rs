@@ -9,7 +9,10 @@
 pub mod engine;
 pub mod memory;
 
-pub use engine::{ScriptError, ScriptOutput, ScriptProgram, ScriptRoute, memory_snapshot};
+pub use engine::{
+    ScriptError, ScriptOutput, ScriptProgram, ScriptRoute, SharedModule, compile_module,
+    memory_snapshot,
+};
 pub use memory::{ScriptMemory, clear_session, memory_handle};
 
 use serde_json::{Value, json};

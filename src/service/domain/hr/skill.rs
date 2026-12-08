@@ -8,6 +8,7 @@ use crate::models::skill::{
 };
 use crate::pkg::RequestContext;
 use crate::pkg::adapter::game::{CompiledGameProtocol, GameProtocol, check_ontology_coverage};
+use crate::pkg::policy::script_registry;
 use crate::pkg::reflex::script::ScriptProgram;
 use crate::service::dao::skill::{SkillQuery, SkillSearch};
 use crate::service::domain::hr::{CreateSkillParams, HrDomainImpl, SkillManage, UpdateSkillParams};
@@ -197,7 +198,7 @@ impl HrDomainImpl {
         let source = Self::reflex_decl_text(imports, REFLEX_SCRIPT_SOURCE_FILE)?;
         if let Some(source) = source.as_deref() {
             // 写源文件时由 domain 联动落库；这里只保证内容可编译，避免坏脚本先落盘。
-            ScriptProgram::compile(source)
+            ScriptProgram::compile_with_shared(source, &script_registry::shared_modules())
                 .map_err(|e| err!(InvalidRequest, "决策脚本编译失败: {}", e))?;
         }
         match (source.is_some(), Self::reflex_script_id(imports)?) {
@@ -254,7 +255,7 @@ impl HrDomainImpl {
             bail_err!(InvalidRequest, "反射决策脚本内容为空");
         }
         // 先编译再落库：坏脚本连技能目录都不该写进去（调用方在写盘前调度本方法）。
-        ScriptProgram::compile(content)
+        ScriptProgram::compile_with_shared(content, &script_registry::shared_modules())
             .map_err(|e| err!(InvalidRequest, "决策脚本编译失败: {}", e))?;
         let current = self
             .skill_dal
@@ -274,7 +275,7 @@ impl HrDomainImpl {
                 &PolicySetPo {
                     name: id.clone(),
                     kind: "script".to_string(),
-                    tree_json: content.to_string(),
+                    body: content.to_string(),
                     output_kind: "actions".to_string(),
                     domain_tags: r#"["reflex"]"#.to_string(),
                     description: format!("反射技能 {} 的决策脚本", po.name),

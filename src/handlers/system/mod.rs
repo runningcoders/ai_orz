@@ -7,6 +7,7 @@ pub mod cache;
 pub mod cron_trigger;
 pub mod health_metrics;
 pub mod logs;
+pub mod policy;
 pub mod process;
 pub mod scene_projection;
 pub mod seed;

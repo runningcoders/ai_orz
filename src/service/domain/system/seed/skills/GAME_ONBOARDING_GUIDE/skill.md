@@ -58,6 +58,14 @@
 - **当前运行态**：`work/reflex/script.rhai`（随任务产物 `reflex-script` 落库，可会话内随时改、立即生效，**调试期不写 DB**）。只有在「退出 Reflex / 用户要求总结」时才把定稿脚本用 `update_skill_file_content` 写回技能长期源。
 - 下一局复用：先读技能 `reflex.script.rhai`，再 `fs_write` 到 `work/reflex/script.rhai`，重新注册索引即可。
 
+⚠️ **跨游戏复用：脚本片段（不是复制粘贴）**：多个游戏的脚本常共用同一段帧解析 / 判定函数，这部分存策略配置中心的可复用片段，不要抄进每个脚本。
+
+- 存：`save_policy_fragment(name="frame_lib", body=<rhai 纯函数库>, description="<它能干什么>")`，按 name 幂等 upsert。
+- 用：脚本里写 `frame_lib::parse(input.signal.payload)`（`命名空间::函数`），编译期不校验命名空间，写错只会在运行期报错。
+- 先查再写：`list_policy_fragments` 看有没有现成的，`get_policy_fragment` 读函数签名；不要重复造一个功能相同的片段。
+- 命名约束：合法标识符（字母 / 下划线开头，只含字母数字下划线），`builtin.` 是系统保留前缀，工具写不进。
+- 片段是**纯函数库、自包含**：不引用其他片段命名空间，也不依赖 `mem_*` 以外的宿主状态；停用用 `disable_policy_fragment`，停用后引用它的脚本下次运行才会失败，先改脚本再停。
+
 > 路径口径：`fs_write` 用 `reflex/script.rhai` 这类**相对工作目录**（`users/{uid}/agents/{agent_id}/work/`）的路径；`register_artifact_from_path` 的 `source_path` 相对其上一级私有根 `users/{uid}/agents/{agent_id}/`，因此要带 `work/` 前缀：`work/reflex/artifact.json` 正是 `fs_write` 写下的 `reflex/artifact.json`。两者必须同属该 Agent 私有目录，越界会被拒。
 
 ## 3. 字段契约

@@ -120,12 +120,12 @@ impl PolicyDefDao for PolicyDaoSqliteImpl {
         sqlx::query(
             r#"
             INSERT INTO rule_fragments (
-                id, name, kind, tree_json, required_facts, domain_tags,
+                id, name, kind, body, required_facts, domain_tags,
                 description, version, status, created_at, updated_at, created_by, updated_by
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(name) DO UPDATE SET
                 kind = excluded.kind,
-                tree_json = excluded.tree_json,
+                body = excluded.body,
                 required_facts = excluded.required_facts,
                 domain_tags = excluded.domain_tags,
                 description = excluded.description,
@@ -138,7 +138,7 @@ impl PolicyDefDao for PolicyDaoSqliteImpl {
         .bind(&po.id)
         .bind(&po.name)
         .bind(&po.kind)
-        .bind(&po.tree_json)
+        .bind(&po.body)
         .bind(&po.required_facts)
         .bind(&po.domain_tags)
         .bind(&po.description)
@@ -168,7 +168,7 @@ impl PolicyDefDao for PolicyDaoSqliteImpl {
             id: r.get("id"),
             name: r.get("name"),
             kind: r.get("kind"),
-            tree_json: r.get("tree_json"),
+            body: r.get("body"),
             required_facts: r.get("required_facts"),
             domain_tags: r.get("domain_tags"),
             description: r.get("description"),
@@ -203,12 +203,12 @@ impl PolicyDefDao for PolicyDaoSqliteImpl {
         sqlx::query(
             r#"
             INSERT INTO policy_sets (
-                id, name, kind, tree_json, output_kind, required_facts, domain_tags,
+                id, name, kind, body, output_kind, required_facts, domain_tags,
                 description, version, status, created_at, updated_at, created_by, updated_by
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(name) DO UPDATE SET
                 kind = excluded.kind,
-                tree_json = excluded.tree_json,
+                body = excluded.body,
                 output_kind = excluded.output_kind,
                 required_facts = excluded.required_facts,
                 domain_tags = excluded.domain_tags,
@@ -222,7 +222,7 @@ impl PolicyDefDao for PolicyDaoSqliteImpl {
         .bind(&po.id)
         .bind(&po.name)
         .bind(&po.kind)
-        .bind(&po.tree_json)
+        .bind(&po.body)
         .bind(&po.output_kind)
         .bind(&po.required_facts)
         .bind(&po.domain_tags)
@@ -248,7 +248,7 @@ impl PolicyDefDao for PolicyDaoSqliteImpl {
             id: r.get("id"),
             name: r.get("name"),
             kind: r.get("kind"),
-            tree_json: r.get("tree_json"),
+            body: r.get("body"),
             output_kind: r.get("output_kind"),
             required_facts: r.get("required_facts"),
             domain_tags: r.get("domain_tags"),
@@ -313,7 +313,7 @@ impl PolicyDefDao for PolicyDaoSqliteImpl {
                 id: r.get("id"),
                 name: r.get("name"),
                 kind: r.get("kind"),
-                tree_json: r.get("tree_json"),
+                body: r.get("body"),
                 required_facts: r.get("required_facts"),
                 domain_tags: r.get("domain_tags"),
                 description: r.get("description"),
@@ -335,7 +335,7 @@ impl PolicyDefDao for PolicyDaoSqliteImpl {
                 id: r.get("id"),
                 name: r.get("name"),
                 kind: r.get("kind"),
-                tree_json: r.get("tree_json"),
+                body: r.get("body"),
                 output_kind: r.get("output_kind"),
                 required_facts: r.get("required_facts"),
                 domain_tags: r.get("domain_tags"),
@@ -398,7 +398,7 @@ impl PolicyDefDao for PolicyDaoSqliteImpl {
             let rows = sqlx::query(
                 r#"
                 INSERT INTO rule_fragments (
-                    id, name, kind, tree_json, required_facts, domain_tags,
+                    id, name, kind, body, required_facts, domain_tags,
                     description, version, status, created_at, updated_at, created_by, updated_by
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(name) DO NOTHING
@@ -407,7 +407,7 @@ impl PolicyDefDao for PolicyDaoSqliteImpl {
             .bind(&po.id)
             .bind(&po.name)
             .bind(&po.kind)
-            .bind(&po.tree_json)
+            .bind(&po.body)
             .bind(&po.required_facts)
             .bind(&po.domain_tags)
             .bind(&po.description)
@@ -426,7 +426,7 @@ impl PolicyDefDao for PolicyDaoSqliteImpl {
             let rows = sqlx::query(
                 r#"
                 INSERT INTO policy_sets (
-                    id, name, kind, tree_json, output_kind, required_facts, domain_tags,
+                    id, name, kind, body, output_kind, required_facts, domain_tags,
                     description, version, status, created_at, updated_at, created_by, updated_by
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(name) DO NOTHING
@@ -435,7 +435,7 @@ impl PolicyDefDao for PolicyDaoSqliteImpl {
             .bind(&po.id)
             .bind(&po.name)
             .bind(&po.kind)
-            .bind(&po.tree_json)
+            .bind(&po.body)
             .bind(&po.output_kind)
             .bind(&po.required_facts)
             .bind(&po.domain_tags)

@@ -59,7 +59,12 @@
 - **policy_set! 声明宏**（消除 `Box::new` 样板，支持纯 OR / 纯 AND / 混合模式三层 DSL）
 - **策略脚本**（`policy_sets.kind='script'`，按名取用；内部判定全部下沉到脚本）
 
-内部策略判定已全部脚本化：策略配置中心 `policy_sets`（`kind='script'`，`tree_json` 存源码）是唯一权威，`src/pkg/policy/builtin_scripts.rs` 只是 seed 初始版本的唯一代码副本。启动时 `PolicyDal::seed_builtin` 补缺失、升级未手改的系统脚本，随后 `reload_script_registry` 全量编译进注册表；配置 save / disable 后立即重载。引擎运行期只按脚本名取用，**不存在静态规则表 / 代码常量兜底，也没有旧规则集兼容路径**。
+内部策略判定已全部脚本化：策略配置中心 `policy_sets`（`kind='script'`，`body` 存源码）是唯一权威，`src/pkg/policy/builtin_scripts.rs` 只是 seed 初始版本的唯一代码副本。启动时 `PolicyDal::seed_builtin` 补缺失、升级未手改的系统脚本，随后 `reload_script_registry` 全量编译进注册表；配置 save / disable 后立即重载。引擎运行期只按脚本名取用，**不存在静态规则表 / 代码常量兜底，也没有旧规则集兼容路径**。
+
+**可复用脚本片段**（`rule_fragments.kind='script'`，2026-12-08）：片段是纯函数库，`pkg/reflex/script::compile_module` 把它编译成 rhai 静态模块，再以 `register_static_module` 挂成命名空间，脚本里写 `命名空间::函数(...)` 调用。编译期与运行期都注册同一批模块（`ScriptProgram` 持有 `shared` 字段），所以片段表与脚本表必须同批装载（`script_registry::replace_from_sources(sets, fragments)`）。写入面是 4 个工具 `save_policy_fragment` / `list_policy_fragments` / `get_policy_fragment` / `disable_policy_fragment`（tags 含 `skill_management`，反射 Agent 可达）；命名空间必须是合法 rhai 标识符，`builtin.` 前缀系统保留、工具侧只读。
+
+> ⚠️ rhai **不在编译期解析命名空间**：引用未注册（或已停用）的片段能编译通过，运行期才报 `Module not found` 并降级。因此「停用片段」与「改引用它的脚本」有顺序要求。
+
 
 PolicyAction 三值枚举（Deny/Confirm/Audit）仍是引擎动作词汇；PolicyGroup 自动上浮首个命中动作的能力继续服务其它 Policy 组合，而 Shell / 门闩 / 路由 / 协作压力由脚本直接返回动作字符串，Rust 翻译成领域类型或 PolicyAction。
 
@@ -104,8 +109,10 @@ src/service/domain/system/
 | DecisionPolicy | src/pkg/policy/mod.rs | 决策型策略分支（super trait = Policy）；固定「问什么 → 读答案 → 判命中」骨架，场景只填 scene/request/judge |
 | 决策形态 | src/pkg/policy/forms/mod.rs | RankPolicy（Pick→有序保留集）/ PickOnePolicy（Pick→选中项）/ ScorePolicy（Grade→分数）/ PresencePolicy（Presence→概率）；`impl Policy` 由宏生成 |
 | 内置脚本源码 | src/pkg/policy/builtin_scripts.rs | 6 份脚本的唯一代码副本，脚本名统一 `builtin.` 前缀：think_exit / shell_policy / wake_gate / message_route / compaction / collaboration_pressure |
-| script_registry | src/pkg/policy/script_registry.rs | 进程级注册表：`install_source` / `get` / `replace_from_sources`；引擎按名 `evaluate(name, facts)`，未装载直接报错，不内置静态兜底 |
-| policy_sets（DB） | 策略配置中心 | 唯一权威：`kind='script'` + `tree_json` 存脚本源码；`PolicyDal::seed_builtin` 启动补缺失并升级未手改的系统脚本；save / disable 后 `reload_script_registry` 全量重载 |
+| script_registry | src/pkg/policy/script_registry.rs | 进程级注册表：`install_source` / `get` / `replace_from_sources(sets, fragments)` / `shared_modules()`；引擎按名 `evaluate(name, facts)`，未装载直接报错，不内置静态兜底 |
+| policy_sets（DB） | 策略配置中心 | 唯一权威：`kind='script'` + `body` 存脚本源码；`PolicyDal::seed_builtin` 启动补缺失并升级未手改的系统脚本；save / disable 后 `reload_script_registry` 全量重载 |
+| 脚本片段（DB） | `rule_fragments.kind='script'` | 可复用纯函数库；`compile_module` → `register_static_module` 挂成命名空间，脚本写 `ns::fn()`；与脚本同批装载，停用即从注册表移除 |
+| 片段工具 | src/handlers/system/policy/ | `save_policy_fragment` / `list_policy_fragments` / `get_policy_fragment` / `disable_policy_fragment`；命名空间须合法标识符，`builtin.` 只读 |
 | ShellRulePolicy | src/pkg/tool_registry/shell_policy.rs | 仅保留规则幂等元数据（`RULE_META`：rule id + idempotent），供授权融合层读取；判定逻辑全部在脚本里 |
 | 脚本事实预计算 | src/pkg/tool_registry/shell_policy.rs | `facts_of` 把路径边界 / 正则（灾难级 fs、破坏性 fs）/ git 子命令扫描预计算成 bool（`shell.*`），脚本只做优先级裁决 |
 | shell_policy::evaluate | src/pkg/tool_registry/shell_policy.rs | 适配层入口：`facts_of` → `script_registry::evaluate("builtin.shell_policy.script", facts)` → 阻断短路 + 放行场景收集 Audit；脚本缺失 / 运行错误 / 非法 action 一律 fail-closed（Deny） |

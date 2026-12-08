@@ -18,6 +18,7 @@ use crate::pkg::RequestContext;
 use crate::pkg::policy::Policy;
 use crate::pkg::policy::rule_set::{FactProvider, Facts, Judgement};
 use crate::pkg::policy::script::ScriptPolicy;
+use crate::pkg::policy::script_registry;
 use crate::pkg::reflex::script::ScriptProgram;
 use common::error::{Result, bail_err};
 use std::sync::Arc;
@@ -51,9 +52,13 @@ pub(crate) async fn load_exit_script(ctx: &RequestContext) -> Result<Arc<ScriptP
             po.kind
         );
     }
-    let program = ScriptProgram::compile(&po.tree_json).map_err(|e| {
-        common::error::Error::internal(format!("策略脚本 {} 编译失败：{e}", THINK_EXIT_SCRIPT_NAME))
-    })?;
+    let program = ScriptProgram::compile_with_shared(&po.body, &script_registry::shared_modules())
+        .map_err(|e| {
+            common::error::Error::internal(format!(
+                "策略脚本 {} 编译失败：{e}",
+                THINK_EXIT_SCRIPT_NAME
+            ))
+        })?;
     Ok(Arc::new(program))
 }
 

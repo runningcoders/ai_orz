@@ -48,8 +48,8 @@ pub fn validate_json(value: &str, label: &str) -> Result<()> {
 }
 
 /// 规则树必须是 JSON 对象（loader 的单键节点格式 / Behavior serde 格式皆然）
-pub fn validate_tree_json(tree_json: &str, label: &str) -> Result<()> {
-    let value = serde_json::from_str::<serde_json::Value>(tree_json)
+pub fn validate_tree_json(body: &str, label: &str) -> Result<()> {
+    let value = serde_json::from_str::<serde_json::Value>(body)
         .map_err(|e| err!(InvalidRequest, "{} 规则树不是合法 JSON: {}", label, e))?;
     if !value.is_object() {
         bail_err!(InvalidRequest, "{} 规则树必须是 JSON 对象", label);

@@ -97,3 +97,35 @@ fn evaluation_limits_block_infinite_loops() {
     .unwrap_err();
     assert!(matches!(err, ScriptError::Runtime(_)), "{err}");
 }
+
+/// 片段复用：片段编译成静态模块后，主脚本以 `命名空间::函数` 调用。
+#[test]
+fn shared_module_is_callable_from_script() {
+    let module = super::compile_module("fn parse(x) { x + 1 }").expect("片段应可编译");
+    let shared = vec![("frame_lib".to_string(), module)];
+    let program = ScriptProgram::compile_with_shared(
+        r#"
+        fn decide(input) {
+            #{ route: "act", actions: ["game_action_wait"], reason: frame_lib::parse(input.n).to_string() }
+        }
+        "#,
+        &shared,
+    )
+    .expect("引用了已注册片段的脚本应可编译");
+
+    let output = program.run(json!({"n": 7}), memory()).expect("应可执行");
+    assert_eq!(output.reason, "8");
+}
+
+/// 引用了未注册的命名空间：rhai 不在编译期拒绝（它把 `ns::fn` 当运行时解析），
+/// 所以在运行期以 Runtime 错误暴露，由调用方按「脚本失效」降级。
+#[test]
+fn unknown_namespace_fails_at_runtime() {
+    let program = ScriptProgram::compile_with_shared(
+        r#"fn decide(input) { #{ route: "act", actions: [missing_lib::f(1)] } }"#,
+        &[],
+    )
+    .expect("rhai 不在编译期解析命名空间");
+    let err = program.run(json!({}), memory()).unwrap_err();
+    assert!(matches!(err, ScriptError::Runtime(_)), "{err}");
+}

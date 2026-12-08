@@ -1,12 +1,13 @@
-//! 内置策略资产 seed：启动时同步进 `policy_sets`，**只补缺失、不覆盖**。
+//! 内置策略资产 seed：启动时同步进 `policy_sets`。
 //!
 //! ⚠️ 语义（用户 2026-11-30 拍板，2026-12-08 脚本化后沿用）：
-//! - DB 是策略资产的源头（改脚本即改行为），seed 只在记录缺失时插入；
-//! - 已存在的记录（含用户 / Agent 手改过的）一律保留，绝不回写覆盖。
+//! - DB 是策略资产的源头（改脚本即改行为），seed 在记录缺失时插入；
+//! - 未手改的系统脚本（`created_by='system'` 且 `updated_by IS NULL`）随版本升级源码；
+//! - 用户 / Agent 改过（`updated_by` 非空）或已停用（`status=0`）的记录一律保留，绝不覆盖。
 //!
-//! 分层：本模块只产出 PO 快照（数据），同步逻辑在 DAO，编排在 domain 的
-//! `init_base_data()`。脚本资产落在 `policy_sets`（`kind='script'`），
-//! `tree_json` 直接存脚本源码；运行时按名读取，不在代码里保留运行时副本。
+//! 分层：本模块只产出 PO 快照（数据），补缺失在 DAO、升级在 DAL 的 `seed_builtin`，
+//! 编排在 domain 的 `init_base_data()`。脚本资产落在 `policy_sets`（`kind='script'`），
+//! `body` 直接存脚本源码；运行时按名读取，不在代码里保留运行时副本。
 
 use crate::models::policy::PolicySetPo;
 use crate::pkg::policy::builtin_scripts as scripts;
@@ -25,7 +26,7 @@ fn script_set(name: &str, source: &str, output_kind: &str, description: &str) ->
         id: format!("seed-set-{name}"),
         name: name.to_string(),
         kind: "script".to_string(),
-        tree_json: source.to_string(),
+        body: source.to_string(),
         output_kind: output_kind.to_string(),
         required_facts: "[]".to_string(),
         domain_tags: RUNTIME_DOMAIN.to_string(),

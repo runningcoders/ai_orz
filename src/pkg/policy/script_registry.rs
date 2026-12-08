@@ -1,6 +1,9 @@
 //! 进程级策略脚本注册表：按名缓存编译后的 [`ScriptProgram`]。
 //!
-//! 策略脚本的唯一权威是策略配置中心（`policy_sets.kind='script'`）：
+//! 策略脚本的唯一权威是策略配置中心：
+//! - `policy_sets.kind='script'`：可独立 `evaluate` 的策略脚本；
+//! - `rule_fragments.kind='script'`：可复用片段，编译成静态模块后以 `ns::fn()` 调用。
+//!
 //! - 启动时由 system domain 的 `init_base_data` 从 DB 装载；
 //! - 配置写入 / 停用后立即重新装载（改脚本即改行为）；
 //! - 运行期引擎只按名取用，**不内置任何静态规则集兜底**。
@@ -13,12 +16,28 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use serde_json::Value;
 
-use crate::pkg::reflex::script::{ScriptError, ScriptMemory, ScriptProgram};
+use crate::pkg::reflex::script::{
+    ScriptError, ScriptMemory, ScriptProgram, SharedModule, compile_module,
+};
 
 /// 全局脚本表（进程内唯一）。
 fn table() -> &'static RwLock<HashMap<String, Arc<ScriptProgram>>> {
     static SCRIPTS: OnceLock<RwLock<HashMap<String, Arc<ScriptProgram>>>> = OnceLock::new();
     SCRIPTS.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// 全局片段模块表（与脚本表同批装载，保证编译期 / 运行期看到同一批命名空间）。
+fn shared_table() -> &'static RwLock<Vec<SharedModule>> {
+    static SHARED: OnceLock<RwLock<Vec<SharedModule>>> = OnceLock::new();
+    SHARED.get_or_init(|| RwLock::new(Vec::new()))
+}
+
+/// 当前可用片段模块快照。`Arc` 克隆，调用方拿到的是一份稳定视图。
+pub fn shared_modules() -> Vec<SharedModule> {
+    shared_table()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
 /// 安装（或覆盖）一条已编译脚本。
@@ -56,13 +75,28 @@ pub fn replace_all(programs: Vec<(String, Arc<ScriptProgram>)>) {
 }
 
 /// 批量编译并整表替换；返回编译失败的 `(name, error)`，由调用方记录告警。
+///
+/// 片段先编译成静态模块（失败只跳过该片段，不影响其他片段与脚本），再由脚本
+/// 带着这批模块编译——引用不存在命名空间的脚本会在**运行期**才报错（rhai 的
+/// 命名空间解析发生在调用时），因此片段启用状态要与调用方的预期保持一致。
 pub fn replace_from_sources(
     sources: impl IntoIterator<Item = (String, String)>,
+    fragments: impl IntoIterator<Item = (String, String)>,
 ) -> Vec<(String, String)> {
-    let mut programs = Vec::new();
     let mut failures = Vec::new();
+
+    let mut shared = Vec::new();
+    for (name, source) in fragments {
+        match compile_module(&source) {
+            Ok(module) => shared.push((name, module)),
+            Err(e) => failures.push((name, e.to_string())),
+        }
+    }
+    *shared_table().write().unwrap_or_else(|e| e.into_inner()) = shared.clone();
+
+    let mut programs = Vec::new();
     for (name, source) in sources {
-        match ScriptProgram::compile(&source) {
+        match ScriptProgram::compile_with_shared(&source, &shared) {
             Ok(program) => programs.push((name, Arc::new(program))),
             Err(e) => failures.push((name, e.to_string())),
         }

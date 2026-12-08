@@ -1161,12 +1161,12 @@ async fn test_publish_no_writeback_for_user_skill_and_installed_copy(pool: Sqlit
 
 // ==================== 反射技能 domain 调度 ====================
 
-/// 造一条脚本资产种子（策略三表里 `kind='script'`，tree_json 是脚本源码）。
+/// 造一条脚本资产种子（策略三表里 `kind='script'`，body 是脚本源码）。
 async fn seed_script(ctx: &RequestContext, name: &str) {
     let set = crate::models::policy::PolicySetPo {
         name: name.to_string(),
         kind: "script".to_string(),
-        tree_json: r#"fn decide(input) { #{ route: "wait" } }"#.to_string(),
+        body: r#"fn decide(input) { #{ route: "wait" } }"#.to_string(),
         output_kind: "actions".to_string(),
         status: 1,
         ..Default::default()
@@ -1299,7 +1299,7 @@ async fn reflex_skill_create_with_script_source_persists_asset(pool: SqlitePool)
             .unwrap()
             .expect("脚本资产应已落库");
     assert_eq!(asset.kind, "script");
-    assert_eq!(asset.tree_json, source);
+    assert_eq!(asset.body, source);
     let decl = domain
         .skill_manage()
         .get_skill(ctx.clone(), skill.id())
@@ -1426,7 +1426,7 @@ async fn bypass_script_source_update_persists_asset(pool: SqlitePool) {
             .unwrap()
             .expect("脚本资产应已更新");
     assert_eq!(asset.kind, "script");
-    assert_eq!(asset.tree_json, source);
+    assert_eq!(asset.body, source);
 }
 
 #[sqlx::test]

@@ -1342,6 +1342,20 @@ fn system_routes() -> Router {
             "/scene/projection",
             get(handlers::system::scene_projection::get_scene_projection_handler),
         )
+        // Policy script fragment routes - 可复用脚本片段（策略配置中心）
+        .route(
+            "/policy/fragments",
+            get(handlers::system::policy::list_policy_fragments_handler)
+                .post(handlers::system::policy::save_policy_fragment_handler),
+        )
+        .route(
+            "/policy/fragments/{name}",
+            get(handlers::system::policy::get_policy_fragment_handler),
+        )
+        .route(
+            "/policy/fragments/{name}/disable",
+            post(handlers::system::policy::disable_policy_fragment_handler),
+        )
         // Cache admin routes - 进程内 TTL 缓存概览 / 清空 / 清扫
         .route("/cache", get(handlers::system::cache::get_caches_handler))
         .route(

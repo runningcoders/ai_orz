@@ -1,8 +1,8 @@
 //! 策略配置中心的持久化对象。
 //!
 //! 三层：策略集（根树）→ 片段（子树）→ 策略定义（算子+参数）。
-//! `tree_json` / `params_json` 里的 `Ref(name)` 只在配置态存在，装载期展开后
-//! 交给引擎的是纯 Check/Policy/Act 树。
+//! 资产正文统一存 `body`，格式由 `kind` 决定：`ruleset` 是含 `Ref(name)` 的规则树
+//! JSON（只在配置态出现，装载期展开成纯 Check/Policy/Act 树），`script` 是脚本源码。
 
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
@@ -39,8 +39,8 @@ pub struct RuleFragmentPo {
     /// 记录类型：`ruleset`=规则树，`script`=动态脚本（空串按 ruleset 处理）
     #[serde(default)]
     pub kind: String,
-    /// 子树 JSON（组合节点 + Ref + Act）
-    pub tree_json: String,
+    /// 资产正文：`kind=ruleset` 时是子树 JSON（组合节点 + Ref + Act）
+    pub body: String,
     pub required_facts: String,
     pub domain_tags: String,
     pub description: String,
@@ -60,9 +60,9 @@ pub struct PolicySetPo {
     /// 记录类型：`ruleset`=规则树，`script`=动态脚本（空串按 ruleset 处理）
     #[serde(default)]
     pub kind: String,
-    /// 根树 JSON（`kind=script` 时存脚本源码）
-    pub tree_json: String,
-    /// 输出契约提示：bool / action / ids
+    /// 资产正文：`kind=ruleset` 时是根树 JSON，`kind=script` 时是脚本源码
+    pub body: String,
+    /// 输出契约提示：bool / actions / ids
     pub output_kind: String,
     pub required_facts: String,
     pub domain_tags: String,

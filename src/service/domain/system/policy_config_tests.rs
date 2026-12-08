@@ -48,7 +48,7 @@ async fn save_and_disable_set_roundtrip(pool: SqlitePool) -> Result<()> {
     // 只给业务字段，审计字段全空：domain 应兜底生成 id / 时间戳 / 操作者
     let mut po = PolicySetPo {
         name: "custom_exit".into(),
-        tree_json: r#"{"Action":{"Act":"UserCancel"}}"#.into(),
+        body: r#"{"Action":{"Act":"UserCancel"}}"#.into(),
         output_kind: "ids".into(),
         version: 1,
         status: 1,
@@ -60,7 +60,7 @@ async fn save_and_disable_set_roundtrip(pool: SqlitePool) -> Result<()> {
         .get_set(c.clone(), "custom_exit")
         .await?
         .expect("保存后应能按名取回");
-    assert_eq!(stored.tree_json, po.tree_json);
+    assert_eq!(stored.body, po.body);
     assert!(!stored.id.is_empty(), "domain 应为新记录生成 id");
     assert!(stored.created_at > 0 && stored.updated_at > 0);
     assert_eq!(stored.created_by.as_deref(), Some("system"));
@@ -90,7 +90,7 @@ async fn saving_set_invalidates_cached_blueprint(pool: SqlitePool) -> Result<()>
     let c = ctx(pool);
     let po = PolicySetPo {
         name: "cache_test".into(),
-        tree_json: r#"{"Select":[{"Act":"UserCancel"}]}"#.into(),
+        body: r#"{"Select":[{"Act":"UserCancel"}]}"#.into(),
         output_kind: "ids".into(),
         version: 1,
         status: 1,
@@ -126,7 +126,7 @@ async fn disabled_set_is_invisible_and_dal_errors(pool: SqlitePool) -> Result<()
     let c = ctx(pool);
     let po = PolicySetPo {
         name: "disabled_test".into(),
-        tree_json: r#"{"Select":[{"Act":"UserCancel"}]}"#.into(),
+        body: r#"{"Select":[{"Act":"UserCancel"}]}"#.into(),
         output_kind: "ids".into(),
         version: 1,
         status: 1,

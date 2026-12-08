@@ -25,7 +25,7 @@ pub struct DefinitionConfig {
 #[derive(Clone, Debug)]
 pub struct TreeConfig {
     pub name: String,
-    pub tree_json: String,
+    pub body: String,
 }
 
 /// 一次性装载的输入快照
@@ -85,12 +85,12 @@ pub fn expand<A: RuleOutput>(
     let sets: HashMap<&str, &str> = snapshot
         .sets
         .iter()
-        .map(|s| (s.name.as_str(), s.tree_json.as_str()))
+        .map(|s| (s.name.as_str(), s.body.as_str()))
         .collect();
     let frags: HashMap<&str, &str> = snapshot
         .fragments
         .iter()
-        .map(|f| (f.name.as_str(), f.tree_json.as_str()))
+        .map(|f| (f.name.as_str(), f.body.as_str()))
         .collect();
     let defs: HashMap<&str, &CheckSpec> = snapshot
         .definitions

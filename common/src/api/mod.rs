@@ -144,6 +144,7 @@ pub mod neural_tools;
 pub mod ontology;
 pub mod organization;
 pub mod organization_link;
+pub mod policy;
 pub mod project;
 #[cfg(test)]
 mod project_test;

@@ -27,6 +27,7 @@ use crate::models::reflex_artifact::{
 };
 use crate::pkg::RequestContext;
 use crate::pkg::adapter::game::GameProtocol;
+use crate::pkg::policy::script_registry;
 use crate::pkg::reflex::bridge::{ReflexArtifactStore, ReflexBrainHook};
 use crate::pkg::reflex::frame_buffer::ReflexKeyFrameBuffer;
 use crate::pkg::reflex::script::ScriptProgram;
@@ -415,8 +416,10 @@ fn finalize_artifact(
     if script_text.trim().is_empty() {
         return Err("决策脚本 script.rhai 缺失或为空，拒绝加载产物".to_string());
     }
+    // 带片段模块编译：反射脚本可 `ns::fn()` 复用策略配置中心里的脚本片段。
     let program =
-        ScriptProgram::compile(script_text).map_err(|e| format!("决策脚本无法编译: {e}"))?;
+        ScriptProgram::compile_with_shared(script_text, &script_registry::shared_modules())
+            .map_err(|e| format!("决策脚本无法编译: {e}"))?;
     artifact.script = Some(script_text.to_string());
     artifact.script_program = Some(Arc::new(program));
     artifact.build = compute_build(&artifact.manual, &artifact.game_manual, script_text);

@@ -34,10 +34,16 @@
 
 use std::sync::{Arc, Mutex};
 
-use rhai::{AST, Array, Dynamic, Engine, ImmutableString, Map, Scope};
+use rhai::{AST, Array, Dynamic, Engine, ImmutableString, Map, Module, Scope};
 use serde_json::Value;
 
 use super::memory::ScriptMemory;
+
+/// 一个共享片段模块：`(命名空间, 已编译模块)`。
+///
+/// 用于让多个脚本复用同一段函数：片段编译成静态模块后以 `ns::fn()` 调用。
+/// 命名空间必须与 `ns` 完全一致（rhai 用 `::` 分隔层级，这里一律单层）。
+pub type SharedModule = (String, Arc<Module>);
 
 /// 单次脚本执行的最大操作数：防止死循环把 tick 拖死。
 const MAX_OPERATIONS: u64 = 200_000;
@@ -193,6 +199,8 @@ impl ScriptOutput {
 pub struct ScriptProgram {
     source: String,
     ast: AST,
+    /// 编译期解析过的共享片段模块；运行期必须重新注册，否则 `ns::fn()` 找不到。
+    shared: Vec<SharedModule>,
 }
 
 impl std::fmt::Debug for ScriptProgram {
@@ -212,13 +220,23 @@ impl PartialEq for ScriptProgram {
 impl ScriptProgram {
     /// 编译脚本；语法错误直接返回，由加载侧拒绝替换产物（保留上一版）。
     pub fn compile(source: &str) -> Result<Self, ScriptError> {
-        let engine = base_engine();
+        Self::compile_with_shared(source, &[])
+    }
+
+    /// 带共享片段编译：片段先在引擎上注册为静态模块，脚本可写 `ns::fn(...)`。
+    ///
+    /// 片段在编译期解析（引用了不存在的模块 / 函数会直接编译失败），运行期
+    /// [`Self::call_json`] 会重新注册同一批模块，两侧必须一致。
+    pub fn compile_with_shared(source: &str, shared: &[SharedModule]) -> Result<Self, ScriptError> {
+        let mut engine = base_engine();
+        register_shared(&mut engine, shared);
         let ast = engine
             .compile(source)
             .map_err(|e| ScriptError::Compile(e.to_string()))?;
         Ok(Self {
             source: source.to_string(),
             ast,
+            shared: shared.to_vec(),
         })
     }
 
@@ -249,6 +267,7 @@ impl ScriptProgram {
         memory: Arc<Mutex<ScriptMemory>>,
     ) -> Result<Value, ScriptError> {
         let mut engine = base_engine();
+        register_shared(&mut engine, &self.shared);
         register_host_fns(&mut engine, memory);
         let mut scope = Scope::new();
         let result = engine
@@ -275,6 +294,27 @@ fn base_engine() -> Engine {
         engine.disable_symbol(symbol);
     }
     engine
+}
+
+/// 把片段源码编译成可注册的静态模块。
+///
+/// 片段是**纯函数库**：编译 / 运行都在同一沙箱里，命名空间隔离，同名函数不冲突。
+/// 模块在脚本编译期参与函数解析——引用不存在的片段命名空间会直接编译失败。
+pub fn compile_module(source: &str) -> Result<Arc<Module>, ScriptError> {
+    let engine = base_engine();
+    let ast = engine
+        .compile(source)
+        .map_err(|e| ScriptError::Compile(e.to_string()))?;
+    let module = Module::eval_ast_as_new(Scope::new(), &ast, &engine)
+        .map_err(|e| ScriptError::Compile(e.to_string()))?;
+    Ok(Arc::new(module))
+}
+
+/// 在引擎上注册共享片段模块；编译期与运行期必须调用同一份表。
+fn register_shared(engine: &mut Engine, shared: &[SharedModule]) {
+    for (name, module) in shared {
+        engine.register_static_module(name.as_str(), Arc::clone(module));
+    }
 }
 
 fn register_host_fns(engine: &mut Engine, memory: Arc<Mutex<ScriptMemory>>) {

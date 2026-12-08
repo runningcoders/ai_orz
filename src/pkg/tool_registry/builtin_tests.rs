@@ -703,3 +703,35 @@ fn probe_and_propose_stay_consistent_on_config_health() {
         }
     }
 }
+
+/// 护栏：脚本片段工具必须对**装了技能管理包**的 Agent 可达。
+///
+/// 背景与消息类工具同源（工具面 = 绑定工具 ∪ tag(`neural` ∪ `installed_tags`)）：
+/// 片段工具最初只挂 `policy` / `script`，这两个 tag 从未进 `BASE_AGENT_PACKS`、
+/// 也不在任何 Agent 的 `installed_tags` ⇒ 工具面里根本没有它们，Agent 只能继续
+/// 把同一段解析逻辑复制到每个脚本里 —— 静默失效，不报错。
+///
+/// 归 `skill_management` 而不是 `neural`：片段是**技能侧脚本资产**，与
+/// `update_skill_file_content` 同一条写链路；反射 Agent 出生自带该包（否则写不回技能），
+/// 因此四个工具的可达性天然一致。
+#[test]
+fn policy_fragment_tools_are_reachable_via_skill_management() {
+    let registry = crate::pkg::tool_registry::get_registry();
+    for id in [
+        "save_policy_fragment",
+        "list_policy_fragments",
+        "get_policy_fragment",
+        "disable_policy_fragment",
+    ] {
+        let factory = registry
+            .get_builtin_factory(id)
+            .unwrap_or_else(|| panic!("片段工具 {} 未注册", id));
+        let tags = factory.create_po().get_tags();
+        assert!(
+            tags.iter().any(|tag| tag == "skill_management"),
+            "{} 必须挂 skill_management，否则装了该包的 Agent 也看不到它：{:?}",
+            id,
+            tags
+        );
+    }
+}

@@ -25,7 +25,7 @@ enum TestAction {
 fn sample_set(name: &str) -> PolicySetPo {
     PolicySetPo {
         name: name.to_string(),
-        tree_json: r#"{"Select":[{"Act":"UserCancel"}]}"#.to_string(),
+        body: r#"{"Select":[{"Act":"UserCancel"}]}"#.to_string(),
         output_kind: "ids".to_string(),
         version: 1,
         status: 1,
@@ -213,20 +213,17 @@ async fn seed_builtin_is_insert_only_and_keeps_manual_edits(pool: SqlitePool) ->
         .await?
         .unwrap();
     assert_eq!(po.kind, "script", "seed 的退出脚本必须是脚本资产");
-    assert!(
-        po.tree_json.contains("fn evaluate"),
-        "tree_json 应存脚本源码"
-    );
+    assert!(po.body.contains("fn evaluate"), "body 应存脚本源码");
 
     // 用户 / Agent 手改脚本：DB 是源头，seed 不得覆盖
-    po.tree_json = r#"fn evaluate(m) { "user_cancel" }"#.to_string();
+    po.body = r#"fn evaluate(m) { "user_cancel" }"#.to_string();
     manager.save_set(ctx.clone(), &po).await?;
     assert_eq!(manager.seed_builtin(ctx.clone()).await?, 0);
     let stored = manager
         .get_set(ctx.clone(), "builtin.think_exit.script")
         .await?
         .unwrap();
-    assert_eq!(stored.tree_json, r#"fn evaluate(m) { "user_cancel" }"#);
+    assert_eq!(stored.body, r#"fn evaluate(m) { "user_cancel" }"#);
 
     // 停用后 seed 也不会复活（INSERT OR IGNORE 按 name 判重）
     assert!(
@@ -251,7 +248,7 @@ async fn seed_uses_new_script_id_and_keeps_legacy_ruleset(pool: SqlitePool) -> R
 
     // 模拟存量库：老 seed 已经把规则集写进 name='think_exit'
     let mut legacy = sample_set("think_exit");
-    legacy.tree_json = r#"{"Select":[{"Act":"UserCancel"}]}"#.into();
+    legacy.body = r#"{"Select":[{"Act":"UserCancel"}]}"#.into();
     manager.save_set(ctx.clone(), &legacy).await?;
 
     // 新 seed 必须能插入独立脚本 ID，而不是被老规则集行挡住
@@ -269,7 +266,7 @@ async fn seed_uses_new_script_id_and_keeps_legacy_ruleset(pool: SqlitePool) -> R
 
     let old = manager.get_set(ctx, "think_exit").await?.unwrap();
     assert_eq!(old.kind, "ruleset", "旧规则集行必须原样保留");
-    assert_eq!(old.tree_json, legacy.tree_json);
+    assert_eq!(old.body, legacy.body);
     Ok(())
 }
 
@@ -281,7 +278,7 @@ async fn seed_upgrades_untouched_system_script(pool: SqlitePool) -> Result<()> {
     let mut stale = sample_set(crate::pkg::policy::builtin_scripts::SHELL_POLICY_SCRIPT_NAME);
     stale.id = "stale-system-shell".into();
     stale.kind = "script".into();
-    stale.tree_json = r#"fn evaluate(f) { #{ action: "none" } }"#.into();
+    stale.body = r#"fn evaluate(f) { #{ action: "none" } }"#.into();
     stale.created_by = Some("system".into());
     stale.updated_by = None;
     base.upsert_set(ctx.clone(), &stale).await?;
@@ -298,7 +295,7 @@ async fn seed_upgrades_untouched_system_script(pool: SqlitePool) -> Result<()> {
         .await?
         .unwrap();
     assert_eq!(
-        stored.tree_json,
+        stored.body,
         crate::pkg::policy::builtin_scripts::SHELL_POLICY_SCRIPT
     );
     Ok(())
@@ -313,7 +310,7 @@ async fn seed_keeps_user_edited_system_script(pool: SqlitePool) -> Result<()> {
     let mut stale = sample_set(crate::pkg::policy::builtin_scripts::SHELL_POLICY_SCRIPT_NAME);
     stale.id = "edited-system-shell".into();
     stale.kind = "script".into();
-    stale.tree_json = edited.into();
+    stale.body = edited.into();
     stale.created_by = Some("system".into());
     stale.updated_by = Some("user-1".into());
     base.upsert_set(ctx.clone(), &stale).await?;
@@ -326,7 +323,7 @@ async fn seed_keeps_user_edited_system_script(pool: SqlitePool) -> Result<()> {
         )
         .await?
         .unwrap();
-    assert_eq!(stored.tree_json, edited, "用户手改必须保留");
+    assert_eq!(stored.body, edited, "用户手改必须保留");
     Ok(())
 }
 
@@ -362,16 +359,16 @@ async fn script_set_requires_compilable_source(pool: SqlitePool) -> Result<()> {
 
     let mut po = sample_set("bad_script");
     po.kind = "script".into();
-    po.tree_json = "fn evaluate(m) { (((".into();
+    po.body = "fn evaluate(m) { (((".into();
     assert!(
         manager.save_set(ctx.clone(), &po).await.is_err(),
         "编译失败必须拒绝"
     );
 
-    po.tree_json = r#"fn evaluate(m) { "timeout" }"#.into();
+    po.body = r#"fn evaluate(m) { "timeout" }"#.into();
     manager.save_set(ctx.clone(), &po).await?;
     let stored = manager.get_set(ctx, "bad_script").await?.unwrap();
     assert_eq!(stored.kind, "script");
-    assert_eq!(stored.tree_json, r#"fn evaluate(m) { "timeout" }"#);
+    assert_eq!(stored.body, r#"fn evaluate(m) { "timeout" }"#);
     Ok(())
 }

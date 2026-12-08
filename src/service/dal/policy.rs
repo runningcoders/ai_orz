@@ -20,6 +20,7 @@ use crate::pkg::policy::config_validate::{
 };
 use crate::pkg::policy::rule_set::loader::{ConfigSnapshot, DefinitionConfig, TreeConfig, expand};
 use crate::pkg::policy::rule_set::{CheckSpec, Comparison, Condition, RuleOutput, RuleSet};
+use crate::pkg::policy::script_registry;
 use crate::pkg::reflex::script::ScriptProgram;
 use crate::service::dao::policy::PolicyConfigSnapshot;
 use crate::service::dao::policy::PolicyDefDao;
@@ -30,7 +31,7 @@ use std::time::Duration;
 
 const CACHE_TTL_SECS: u64 = 300;
 
-/// 策略资产类型：`script` 的 `tree_json` 是脚本源码，其余按规则树处理。
+/// 策略资产类型：`script` 的 `body` 是脚本源码，其余按规则树处理。
 fn is_script(kind: &str) -> bool {
     kind.trim() == "script"
 }
@@ -164,10 +165,10 @@ impl PolicyDal {
             };
             let untouched_system_row =
                 existing.created_by.as_deref() == Some("system") && existing.updated_by.is_none();
-            if !untouched_system_row || existing.tree_json == seed.tree_json {
+            if !untouched_system_row || existing.body == seed.body {
                 continue;
             }
-            existing.tree_json = seed.tree_json.clone();
+            existing.body = seed.body.clone();
             existing.output_kind = seed.output_kind.clone();
             existing.required_facts = seed.required_facts.clone();
             existing.domain_tags = seed.domain_tags.clone();
@@ -206,10 +207,10 @@ impl PolicyDal {
         let mut po = po.clone();
         po.kind = normalize_kind(&po.kind).to_string();
         if is_script(&po.kind) {
-            ScriptProgram::compile(&po.tree_json)
+            ScriptProgram::compile(&po.body)
                 .map_err(|e| Error::internal(format!("规则片段 {} 脚本编译失败：{e}", po.name)))?;
         } else {
-            validate_tree_json(&po.tree_json, "规则片段")?;
+            validate_tree_json(&po.body, "规则片段")?;
         }
         self.normalize_fragment(&ctx, &mut po).await?;
         self.dao.upsert_fragment(ctx, &po).await?;
@@ -224,10 +225,11 @@ impl PolicyDal {
         po.kind = normalize_kind(&po.kind).to_string();
         if is_script(&po.kind) {
             // 脚本资产的合法性 = 能编译；不是 JSON 规则树，不能走 validate_tree_json。
-            ScriptProgram::compile(&po.tree_json)
+            // 带片段模块校验：脚本可以 `ns::fn()` 引用已启用的片段。
+            ScriptProgram::compile_with_shared(&po.body, &script_registry::shared_modules())
                 .map_err(|e| Error::internal(format!("策略集 {} 脚本编译失败：{e}", po.name)))?;
         } else {
-            validate_tree_json(&po.tree_json, "策略集")?;
+            validate_tree_json(&po.body, "策略集")?;
         }
         self.normalize_set(&ctx, &mut po).await?;
         self.dao.upsert_set(ctx, &po).await?;
@@ -451,7 +453,7 @@ fn to_config_snapshot(snapshot: &PolicyConfigSnapshot) -> Result<ConfigSnapshot>
         .filter(|po| !is_script(&po.kind))
         .map(|po| TreeConfig {
             name: po.name.clone(),
-            tree_json: po.tree_json.clone(),
+            body: po.body.clone(),
         })
         .collect();
     let sets = snapshot
@@ -460,7 +462,7 @@ fn to_config_snapshot(snapshot: &PolicyConfigSnapshot) -> Result<ConfigSnapshot>
         .filter(|po| !is_script(&po.kind))
         .map(|po| TreeConfig {
             name: po.name.clone(),
-            tree_json: po.tree_json.clone(),
+            body: po.body.clone(),
         })
         .collect();
     Ok(ConfigSnapshot {

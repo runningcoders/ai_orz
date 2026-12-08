@@ -22,12 +22,12 @@ fn snapshot(set_json: &str, frags: &[(&str, &str)], defs: &[(&str, CheckSpec)]) 
             .iter()
             .map(|(name, json)| TreeConfig {
                 name: (*name).to_string(),
-                tree_json: (*json).to_string(),
+                body: (*json).to_string(),
             })
             .collect(),
         sets: vec![TreeConfig {
             name: "root".to_string(),
-            tree_json: set_json.to_string(),
+            body: set_json.to_string(),
         }],
     }
 }
