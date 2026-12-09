@@ -38,6 +38,7 @@ pub mod model_provider_bubble;
 pub mod node_card;
 pub mod particles;
 pub mod process_detail;
+pub mod reflex_launch_modal;
 pub mod relation_graph;
 pub mod ring_progress;
 pub mod runtime_panel;

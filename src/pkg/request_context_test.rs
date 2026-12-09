@@ -179,3 +179,34 @@ fn test_context_project_id_setter() {
     let ctx = ctx.to_builder().project_id("project_001").build();
     assert_eq!(ctx.project_id, Some("project_001".to_string()));
 }
+
+/// 轻量档随 to_builder 在同链路透传，但绝不进 ContextCarrier（跨事件会污染下游）。
+#[test]
+fn test_call_profile_transparent_in_chain_isolated_across_events() {
+    use crate::pkg::request_context::CallProfile;
+
+    let storage = create_test_pool();
+    let base = crate::pkg::request_context_test_support::new_test_ctx("user1", storage);
+    assert_eq!(
+        base.call_profile(),
+        CallProfile::Standard,
+        "默认不改存量行为"
+    );
+
+    let light = base
+        .to_builder()
+        .call_profile(CallProfile::Lightweight)
+        .build();
+    assert_eq!(light.call_profile(), CallProfile::Lightweight);
+    // 进程内再派生仍带轻量档：工具内部调子工具时也静默。
+    let derived = light.to_builder().agent_id("agent_001").build();
+    assert_eq!(derived.call_profile(), CallProfile::Lightweight);
+
+    // ContextCarrier 显式列字段，不带 call_profile → 还原后回落到 Standard。
+    let restored = light.to_carrier().into_context();
+    assert_eq!(
+        restored.call_profile(),
+        CallProfile::Standard,
+        "跨事件不得继承轻量档"
+    );
+}

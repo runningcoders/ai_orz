@@ -34,12 +34,11 @@ use crate::pkg::think_path::{
     ContextKey, LoadDepth, NodeContract, NodeId, NodeOutcome, NodeSignal, PhaseId, ThinkBus,
     ThinkNode,
 };
+use crate::service::dal::brain::BrainDal;
 use crate::service::domain::runtime::inbox::{
     CollectOutcome, InjectedMessage, MAX_ABSORPTIONS_PER_WAKE,
 };
-use crate::service::domain::runtime::inbox_intent_shift::{
-    IntentShift, decide, decide_with_default_dao,
-};
+use crate::service::domain::runtime::inbox_intent_shift::{IntentShift, decide};
 use crate::service::domain::runtime::inbox_relevance::InboxJudgeContext;
 use async_trait::async_trait;
 use common::error::Result;
@@ -95,6 +94,9 @@ pub(crate) trait PollNodeInput: NodeBase {
     /// run 的轨迹出口：判定结果写穿到思考轨迹
     fn trace_sink(&self) -> crate::service::domain::runtime::think_trace::TraceSink;
 
+    /// 小脑判定 DAL（意图变更默认判据）；由装配期注入，图内不取全局单例
+    fn brain_dal(&self) -> Arc<dyn BrainDal>;
+
     /// 收集本挂点可注入的新输入
     async fn collect(&self, judge_ctx: &InboxJudgeContext) -> Result<CollectOutcome>;
 
@@ -141,6 +143,10 @@ impl PollNodeInput for AwakenDeps {
         AwakenDeps::trace_sink(self)
     }
 
+    fn brain_dal(&self) -> Arc<dyn BrainDal> {
+        Arc::clone(&self.brain_dal)
+    }
+
     async fn collect(&self, judge_ctx: &InboxJudgeContext) -> Result<CollectOutcome> {
         self.runtime
             .inbox_collect(&self.ctx, judge_ctx, self.agent.brain.as_ref())
@@ -167,8 +173,16 @@ impl PollNodeInput for AwakenDeps {
         match self.intent_shift_dal.as_deref() {
             Some(dal) => decide(&self.ctx, judge_ctx, batch, self.agent.brain.as_ref(), dal).await,
             None => {
-                decide_with_default_dao(&self.ctx, judge_ctx, batch, self.agent.brain.as_ref())
-                    .await
+                // 默认判据也走装配期注入的 brain DAL，不再回退全局单例
+                let dal = self.brain_dal();
+                decide(
+                    &self.ctx,
+                    judge_ctx,
+                    batch,
+                    self.agent.brain.as_ref(),
+                    dal.as_ref(),
+                )
+                .await
             }
         }
     }

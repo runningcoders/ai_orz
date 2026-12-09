@@ -5,6 +5,7 @@ use crate::models::skill::Skill;
 use crate::models::tool::Tool;
 use crate::pkg::RequestContext;
 use crate::pkg::agent_runtime_state::AgentRuntimeStateManager;
+use crate::pkg::reflex::ReflexHost;
 use crate::service::dao::agent::AgentQuery;
 use crate::service::domain::hr::agent_profile;
 use crate::service::domain::hr::{AgentManage, HrDomainImpl};
@@ -803,6 +804,8 @@ impl AgentManage for HrDomainImpl {
         // 运行时条目不受 DB 软删影响，必须显式注销；否则 list_runtime_agents
         // 会继续把它读成在役席位（展示层按 HR 名单过滤仅是兜底）。
         AgentRuntimeStateManager::global().remove(agent.id());
+        // 反射会话不随 DB 软删自动退出：显式停机，避免留下孤儿 tick 继续消费信号。
+        ReflexHost::global().stop(agent.id()).await;
         Ok(())
     }
 

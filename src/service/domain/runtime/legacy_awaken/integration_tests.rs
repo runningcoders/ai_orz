@@ -467,10 +467,11 @@ async fn max_rounds_exits_via_force_compact(pool: SqlitePool) {
 
 // ==================== 新拓扑全链路 ====================
 
-/// happy path（真意图版）：intent 带 key_terms → retrieve **真正查库**（visited 记账）
+/// happy path（真意图版）：intent 带 key_terms，但默认 retrieve 不再机械查库
 ///
 /// 与 `final_answer_walks_prepare_deliberate_consolidate`（空意图、retrieve 短路）
-/// 互补：那条锁走线，这条锁「有词可查时机械检索真的发生」（含 DAL 查询路径）。
+/// 互补：两条都锁「默认路径无 discover 新词 → retrieve 空词短路、不进 visited」。
+/// 真正的补查由 `discovery_loop_retrieves_again` 覆盖。
 #[sqlx::test]
 async fn happy_path_runs_intent_retrieve_deliberate(pool: SqlitePool) {
     let ctx = init_env(pool);
@@ -494,9 +495,10 @@ async fn happy_path_runs_intent_retrieve_deliberate(pool: SqlitePool) {
     assert_eq!(outcome.exit, EXIT_FINAL);
     assert_eq!(outcome.raw_output, "done");
     assert_eq!(backend.intent_calls.load(Ordering::SeqCst), 1);
-    // visited 记账证明 retrieve 真查了词（而非空意图短路）
+    // 默认路径不再按 key_terms 机械检索：visited 为空，retrieve 空词短路
     let queried = deps.runtime.queried_terms();
-    assert_eq!(queried, vec!["测试".to_string()]);
+    assert!(queried.is_empty());
+    assert_eq!(deps.runtime.retrieve_search_count(), 0);
 }
 
 /// 思考中收到同发送者的新消息：`poll_front` 收集并吸收
@@ -716,15 +718,15 @@ async fn discovery_loop_retrieves_again(pool: SqlitePool) {
     assert_eq!(outcome.exit, EXIT_FINAL);
     assert_eq!(outcome.raw_output, "recovered after loop");
     assert_eq!(backend.discover_calls.load(Ordering::SeqCst), 1);
-    // 回环新词被 retrieve 消费并记账（初始词 + 新线索各查一次）
+    // Phase 1 已自行检索；retrieve 只消费 discover 新线索，初始词不再进 visited。
     let queried = deps.runtime.queried_terms();
-    assert_eq!(queried, vec!["初始词".to_string(), "新线索".to_string()]);
-    // 检索发起次数：两次进入各发起一次（初始词一次、回环新词一次）。
-    // 差值能挡住两类回归：①短路却仍发检索（>2）②一次进入分多趟查（>2）。
+    assert_eq!(queried, vec!["新线索".to_string()]);
+    // 只有 discover 补查真正发起检索（初始那次 retrieve 空词短路）。
+    // 差值能挡住两类回归：①短路却仍发检索（>1）②一次进入分多趟查（>1）。
     assert_eq!(
         deps.runtime.retrieve_search_count(),
-        2,
-        "两次 retrieve 进入应各发起一次检索（已查词不重查、新词只查一次）"
+        1,
+        "只有 discover 新线索应发起一次补查（初始词不再机械检索）"
     );
     assert_eq!(
         deps.runtime.discovery_rounds(),
@@ -1020,16 +1022,16 @@ async fn retrieve_node_short_circuits_on_no_new_terms(pool: SqlitePool) {
     let ctx = init_env(pool);
     let deps = make_deps(ctx, ScriptedBackend::new(vec![]));
 
-    // 预置意图产物：全部关键词都已检索过
-    let ia = IntentAnalysis {
-        key_terms: vec!["已检索".to_string()],
+    // 预置 discover 过渡 pack：唯一新词也已检索过
+    let pack = RetrievalPack {
+        query_terms: vec!["已检索".to_string()],
         ..Default::default()
     };
     let mut bus = ThinkBus::new();
     bus.insert(
-        ContextKey::Intent,
+        ContextKey::Knowledge,
         LoadDepth::Full,
-        serde_json::to_value(&ia).expect("encode intent"),
+        serde_json::to_value(&pack).expect("encode discovery pack"),
     );
     deps.runtime.set_queried_terms(vec!["已检索".to_string()]);
 
@@ -1046,25 +1048,24 @@ async fn retrieve_node_short_circuits_on_no_new_terms(pool: SqlitePool) {
         .expect("bus[Knowledge] must be present");
     assert!(pack.query_terms.is_empty());
     assert!(pack.knowledge_hits.is_empty());
-    assert!(pack.method_skills.is_empty());
     assert!(pack.prior_thinking_summary.is_none());
 }
 
-/// 有新词 → 机械检索路径走通：查库（空库零命中合法）+ visited 记账
+/// discover 新词 → 补查路径走通：查库（空库零命中合法）+ visited 记账
 #[sqlx::test]
 async fn retrieve_node_records_new_terms_and_queries(pool: SqlitePool) {
     let ctx = init_env(pool);
     let deps = make_deps(ctx, ScriptedBackend::new(vec![]));
 
-    let ia = IntentAnalysis {
-        key_terms: vec!["新线索".to_string()],
+    let pack = RetrievalPack {
+        query_terms: vec!["新线索".to_string()],
         ..Default::default()
     };
     let mut bus = ThinkBus::new();
     bus.insert(
-        ContextKey::Intent,
+        ContextKey::Knowledge,
         LoadDepth::Full,
-        serde_json::to_value(&ia).expect("encode intent"),
+        serde_json::to_value(&pack).expect("encode discovery pack"),
     );
 
     let node = super::retrieve_node::RetrieveNode::new(
@@ -1081,7 +1082,6 @@ async fn retrieve_node_records_new_terms_and_queries(pool: SqlitePool) {
     assert_eq!(pack.query_terms, vec!["新线索".to_string()]);
     // 空库：零命中是合法结果（检索是增强，不是闸门）
     assert!(pack.knowledge_hits.is_empty());
-    assert!(pack.method_skills.is_empty());
     // visited 记账：同词下次差集为空 → 短路（上一条用例锁的行为）
     let queried = deps.runtime.queried_terms();
     assert_eq!(queried, vec!["新线索".to_string()]);
@@ -1089,29 +1089,23 @@ async fn retrieve_node_records_new_terms_and_queries(pool: SqlitePool) {
 
 // ==================== 节点级行为：queried_terms ②（K4-b 缺口） ====================
 
-/// `queried_terms` ②：跳过路径的原文进 visited；同一批词第二次进入**零检索发起**
+/// `queried_terms` ②：discover 新词进 visited；同一批词第二次进入**零检索发起**
 ///
-/// K4-b 定谳：跳过意图识别时 `key_terms` = 用户原文（整句、不拆词，语义召回弱于拆词
-/// 是已知代价，不在此优化）。本用例锁两件事：
+/// 本用例锁两件事：
+/// ① discover 新词经 `diff_terms → queried_terms.extend` 进 run 级 visited；
+/// ② 第二次进入 retrieve 时差集为空 → 走短路分支，一次检索都不发起。
 ///
-/// ① 原文经 `candidates → diff_terms → queried_terms.extend` 进**同一本** run 级 visited
-///    ——不是为跳过路径另开一套「跳过专用」记账（两套记账 = 差集失效 = 回环把同一句
-///    话反复送去检索）；
-/// ② 第二次进入 retrieve 时差集为空 → 走短路分支，**一次检索都不发起**。
-///
-/// ⚠️ 判据是 `retrieve_searches` 计数，**不是返回的 pack 长什么样**：短路写的空 pack
-/// 与「真查了但零命中」的空 pack 形态完全相同，用形态断言会假绿（把「没查」判成
-/// 「查了没结果」）。这也是本条缺口此前测不出来的原因。
+/// ⚠️ 判据是 `retrieve_searches` 计数，不是 pack 形态：短路空 pack 与「真查了但
+/// 零命中」形态相同，用形态断言会假绿。
 #[sqlx::test]
 async fn retrieve_second_pass_on_same_terms_issues_no_search(pool: SqlitePool) {
     let ctx = init_env(pool);
     let deps = make_deps(ctx, ScriptedBackend::new(vec![]));
 
-    // 跳过路径的产物形态：key_terms = 用户原文（整句）
     let original = deps.message.content().to_string();
     assert!(!original.trim().is_empty(), "fixture 消息内容不应为空");
-    let ia = IntentAnalysis {
-        key_terms: vec![original.clone()],
+    let pack = RetrievalPack {
+        query_terms: vec![original.clone()],
         ..Default::default()
     };
     let node = super::retrieve_node::RetrieveNode::new(
@@ -1120,38 +1114,36 @@ async fn retrieve_second_pass_on_same_terms_issues_no_search(pool: SqlitePool) {
 
     let mut first = ThinkBus::new();
     first.insert(
-        ContextKey::Intent,
+        ContextKey::Knowledge,
         LoadDepth::Full,
-        serde_json::to_value(&ia).expect("encode intent"),
+        serde_json::to_value(&pack).expect("encode discovery pack"),
     );
     node.run(&mut first).await.expect("first retrieve pass");
 
-    // ① 原文被登记进 run 级 visited，且确实发起过一次检索
     let queried = deps.runtime.queried_terms();
     assert_eq!(
         queried,
         vec![original.clone()],
-        "跳过路径的整句原文必须登记进 queried_terms（与 intent 路径同一本账）"
+        "discover 新词必须登记进 queried_terms"
     );
     assert_eq!(
         deps.runtime.retrieve_search_count(),
         1,
-        "首进有新词 → 必须真发起一次检索"
+        "首进有新词 → 必须真发起一次补查"
     );
 
-    // ② 同一批词第二次进入：差集为空 → 短路，检索发起次数不得增加
     let mut second = ThinkBus::new();
     second.insert(
-        ContextKey::Intent,
+        ContextKey::Knowledge,
         LoadDepth::Full,
-        serde_json::to_value(&ia).expect("encode intent"),
+        serde_json::to_value(&pack).expect("encode discovery pack"),
     );
     node.run(&mut second).await.expect("second retrieve pass");
 
     assert_eq!(
         deps.runtime.retrieve_search_count(),
         1,
-        "第二次进入差集为空必须短路：检索发起次数增加即差集机制失效（回环会重复查同一批词）"
+        "第二次进入差集为空必须短路：检索发起次数增加即差集机制失效"
     );
     let queried = deps.runtime.queried_terms();
     assert_eq!(queried, vec![original], "短路路径不得重复登记已查词");
@@ -1242,7 +1234,7 @@ async fn discover_node_writes_pack_and_yields_new_findings(pool: SqlitePool) {
         NodeSignal::Yield(tag) if tag == "new_findings"
     ));
     assert_eq!(backend.discover_calls.load(Ordering::SeqCst), 1);
-    // 过渡 pack：只有差集后的新词 + 思考摘要，命中/技能留空（retrieve 覆写）
+    // 过渡 pack：只有差集后的新词 + 思考摘要，命中留空（retrieve 覆写）
     let pack = read_bus::<RetrievalPack>(&bus, ContextKey::Knowledge)
         .expect("bus[Knowledge] must be present after discovery");
     assert_eq!(pack.query_terms, vec!["新线索".to_string()]);
@@ -1251,16 +1243,15 @@ async fn discover_node_writes_pack_and_yields_new_findings(pool: SqlitePool) {
         Some("已尝试检索并整理出三步方案")
     );
     assert!(pack.knowledge_hits.is_empty());
-    assert!(pack.method_skills.is_empty());
     // 轮次记账：new_findings 才计 1（软预算的递增点）
     let rounds = deps.runtime.discovery_rounds();
     assert_eq!(rounds, 1);
 }
 
-/// discover 回环词必须被 retrieve 真正检索：过渡 pack 的 query_terms 是唯一新息
+/// discover 回环词必须被 retrieve 真正检索：过渡 pack 的 query_terms 是唯一输入
 ///
-/// 这是回环接力的关键一环：retrieve 若只看 intent 关键词，discover 的新词
-/// 永远不会被检索（intent 词早已在 visited 里，差集恒空）——回环形同虚设。
+/// 这是回环接力的关键一环：默认 retrieve 不再看 intent 关键词，只有 discover
+/// 写出的新词才会触发补查；否则回环形同虚设。
 #[sqlx::test]
 async fn retrieve_node_consumes_discovery_pack_terms(pool: SqlitePool) {
     let ctx = init_env(pool);
@@ -1270,7 +1261,6 @@ async fn retrieve_node_consumes_discovery_pack_terms(pool: SqlitePool) {
     let discovery_pack = RetrievalPack {
         query_terms: vec!["回环新词".to_string()],
         knowledge_hits: Vec::new(),
-        method_skills: Vec::new(),
         prior_thinking_summary: Some("上一轮已整理三步方案".to_string()),
     };
     let mut bus = ThinkBus::new();
@@ -1279,16 +1269,7 @@ async fn retrieve_node_consumes_discovery_pack_terms(pool: SqlitePool) {
         LoadDepth::Full,
         serde_json::to_value(&discovery_pack).expect("encode discovery pack"),
     );
-    // intent 词已全部检索过：若无 pack 接力，差集为空 → 短路（上一组用例锁的行为）
-    let ia = IntentAnalysis {
-        key_terms: vec!["已查".to_string()],
-        ..Default::default()
-    };
-    bus.insert(
-        ContextKey::Intent,
-        LoadDepth::Full,
-        serde_json::to_value(&ia).expect("encode intent"),
-    );
+    // 已查词在 visited 里：差集只留下 discover pack 的新词，触发补查
     deps.runtime.set_queried_terms(vec!["已查".to_string()]);
 
     let node = super::retrieve_node::RetrieveNode::new(

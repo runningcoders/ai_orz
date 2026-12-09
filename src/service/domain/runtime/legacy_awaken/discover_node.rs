@@ -329,7 +329,6 @@ impl ThinkNode for DiscoverNode {
         let pack = RetrievalPack {
             query_terms: new_terms.clone(),
             knowledge_hits: Vec::new(),
-            method_skills: Vec::new(),
             prior_thinking_summary: Some(outcome.prior_thinking_summary),
         };
         let value = serde_json::to_value(&pack)

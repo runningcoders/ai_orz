@@ -137,6 +137,24 @@ async fn call_renders_placeholders_and_executes() {
 }
 
 #[tokio::test]
+async fn call_injects_platform_identity_env_by_default() {
+    // 声明式 Shell 工具与 shell_exec 同源：ctx.base_env() 默认注入当前用户/Agent 身份，
+    // 脚本按需取用（如需要登录态的游戏工具据此选用户身份还是 Agent 身份）。
+    let po = po_with_config(json!({
+        "program": "env",
+        "args_template": [],
+        "timeout_ms": 5000
+    }));
+    let tool = ShellCoreTool::from_po(po).unwrap();
+    let ctx = test_ctx("u-42", Some("agent-7"));
+    let out = tool.call(ctx, json!({"file": "x"})).await.unwrap();
+    assert_eq!(out["success"], json!(true));
+    let stdout = out["stdout"].as_str().unwrap();
+    assert!(stdout.contains("AI_ORZ_AGENT_ID=agent-7"), "{stdout}");
+    assert!(stdout.contains("AI_ORZ_USER_ID=u-42"), "{stdout}");
+}
+
+#[tokio::test]
 async fn call_rejects_missing_required_arg() {
     let po = po_with_config(config_value(json!(["{{args.file}}"])));
     let tool = ShellCoreTool::from_po(po).unwrap();

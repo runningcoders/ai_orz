@@ -39,7 +39,7 @@ related:
 | 层 | 实现 | 特征 |
 |----|------|------|
 | 模型侧软停止 | `NO_REPLY` 哨兵（全等词表）+ `AgentNotify` 知会 | 二值、单条、靠模型自觉 |
-| 硬墙 | `MAX_AGENT_REPLY_CHAIN = 5`，`ThresholdPolicy` 固化在 `OnceLock` | 编译期常量不可配；命中即 `EscalateToOwner`，`Ok(())` ack 终结，无过渡、无续接入口 |
+| 硬墙 | `MAX_AGENT_REPLY_CHAIN = 5`，`ThresholdPolicy` 固化在 `OnceLock`（均已移除） | 编译期常量不可配；命中即 `EscalateToOwner`，`Ok(())` ack 终结，无过渡、无续接入口 |
 
 实际症状：两个 Agent 正常协作到 5 轮被确定性掐断，用户侧只收到一条「已自动中止协作」告警。防浪费的目的达到了，但代价是协作被误伤且没有任何缓和余地。
 
@@ -64,9 +64,9 @@ related:
 
 - **零 I/O**：不读 DB、不发消息、不写日志、不读全局配置（除 `PressureConfig::from_system()` 这个显式便利构造函数）。
 - **零上层依赖**：不认识 `Message` / `MessagePo`。调用方把领域对象翻译成 `ChainHop { from_agent, novelty }` 两个语义标志；「什么算新信息、回多少血、是否重置窗口」留在组件内。
-- **判定复用策略引擎**：`STAGE_DEFS` 每条实现 `Policy`，由 `PolicyBuilder::or()` 组装，声明顺序即优先级；命中 id 由 `Metrics` 事实桶驱动，天然可记录、可打印。
+- **判定复用策略引擎**：`builtin.collaboration_pressure.script` 按声明顺序返回首个命中档位（`policy_id / stage / action / prompt_hint / recovery_hint`）；档位由 `collab.*` 事实驱动，天然可记录、可打印。Rust 只把脚本输出翻译成 `PressureStage` / `PressureAction`。
 
-文件分工：`mod.rs` 类型与累加器 / `policy.rs` 档位规则表 / `tests.rs` 护栏。
+文件分工：`mod.rs` 类型与累加器 / `policy.rs` 脚本适配与输出翻译 / `tests.rs` 护栏；档位脚本本身在 `src/pkg/policy/builtin_scripts.rs`（seed 初始版本）。
 
 ---
 
@@ -90,7 +90,7 @@ related:
 
 ## 五、档位规则表：判据 / 动作 / 提示词 / 回血话术同一行
 
-`policy.rs` 的 `STAGE_DEFS` 按优先级声明，`PolicyGroup(Or)` 的 `evaluate` 按声明序返回命中列表，取 `first()` 即最高档位：
+`builtin.collaboration_pressure.script` 按优先级声明四档，脚本按声明序返回第一个命中，即为最高档位：
 
 | 优先级 | 策略 id | 判据 | 档位 | 动作 |
 |:---:|---|---|---|---|
@@ -104,7 +104,7 @@ related:
 
 `Nudge` 不改变路由（仍 Peer），它的效力来自唤醒前注入的施压提示词；只有 `Escalate` 才改变路由：映射为 `CloseChainAsNotify`，把 Final 作为知会送达对方并终止链条（见 §5.1）。
 
-⚠️ **阈值不写进规则对象**：`FatigueAtLeast` / `WindowDepthAtLeast` 按 key 从 `Metrics` 双键读取，规则本身无状态，因此规则组可以安全 `OnceLock` 缓存而配置改动立即生效。旧 `chain_policy()` 把 `MAX_AGENT_REPLY_CHAIN` 固化进 `OnceLock<ThresholdPolicy>` 是明确反例。系统级配置在 `[agent].collab_*`（`common/config/ai_orz.toml`），`PressureConfig::sanitized()` 对非法配置回退默认值，避免一条坏配置把所有协作钉死在升级区；`max_fatigue` 自动抬到 `>= hard_fatigue`，否则把硬阈值放宽到 100 以上会被当成非法配置、连带软阈值与窗口一起静默回退（`hard_fatigue_above_default_max_is_not_silently_rejected`）。
+⚠️ **阈值不作为独立规则对象**：脚本直接读 `collab.*` 事实（`soft_fatigue` / `hard_fatigue` / `hard_window_depth`），改配置 / 改脚本立即生效。旧 `chain_policy()` 把 `MAX_AGENT_REPLY_CHAIN` 固化进 `OnceLock<ThresholdPolicy>` 已移除，禁止恢复这类缓存。系统级配置在 `[agent].collab_*`（`common/config/ai_orz.toml`），`PressureConfig::sanitized()` 对非法配置回退默认值，避免一条坏配置把所有协作钉死在升级区；`max_fatigue` 自动抬到 `>= hard_fatigue`，否则把硬阈值放宽到 100 以上会被当成非法配置、连带软阈值与窗口一起静默回退（`hard_fatigue_above_default_max_is_not_silently_rejected`）。
 
 ### 5.1 硬墙收口：终止链条，但不丢最后一轮信息
 
@@ -201,9 +201,9 @@ awaken → raw_output
 
 ## 八、红线
 
-1. **档位新增/修改只准改 `STAGE_DEFS` 一行**，动作、提示词、回血话术必须同行声明；禁止在 consumer 里另写一套压力判断。
+1. **档位新增/修改只准改 `builtin.collaboration_pressure.script` 的一个分支**，动作、提示词、回血话术必须同处声明；禁止在 consumer 里另写一套压力判断，也禁止新增 Rust 档位常量表。
 2. **回血必须重置 `window_depth`**，否则「新鲜感允许继续聊」失效；`fresh_input_lets_chain_outlive_hard_window` 与 `chain_route_escalates_at_pressure_wall_but_recovery_keeps_peer` 是双重护栏。
-3. **阈值必须从 `Metrics` 注入**，禁止固化进 `OnceLock` 策略对象或写死在分支里。
+3. **阈值必须从 `collab.*` 事实注入**，禁止写死在脚本外的 Rust 分支或恢复 `OnceLock` 策略对象。
 4. **压力观测必须在 awaken 之前**，否则本轮 Agent 看不到信号，只剩机械掐断。
 5. **查库失败 / 断链一律放行 Peer**，禁止改成 Err；升级也保持 `Ok(())` ack 终结。
 6. **`NO_REPLY` 哨兵恒在最前且只做归一化全等**，禁止 includes 子串匹配。

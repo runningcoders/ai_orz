@@ -32,13 +32,12 @@ use crate::models::events::AgentLoopEvent;
 use crate::models::memory::{MemoryCreateParams, MemoryTrace, ShortTermMemoryIndexPo};
 use crate::pkg::agent_runtime_state::AgentThinkRuntime;
 use crate::pkg::request_context::RequestContext;
-use crate::service::domain::runtime::{RuntimeDomain, RuntimeDomainImpl};
+use crate::service::domain::runtime::{RuntimeCompaction, RuntimeDomain, RuntimeDomainImpl};
 use common::enums::{MemoryRole, MemoryStatus, ThinkingScene};
 use common::error::Result;
 use std::sync::Arc;
 
 use super::awakening::build_scene_tool_descriptors;
-use super::think_loop::build_policy_for_scene;
 use crate::pkg::text_budget;
 use crate::pkg::tokens::{estimate_tokens, truncate_to_tokens};
 
@@ -160,7 +159,7 @@ pub(crate) fn estimate_turn_tokens(user_message: &str, reply: &str) -> usize {
 
 /// 一次唤醒收尾时的「链路规模」事实桶，喂给记忆分流策略组
 ///
-/// 键名与 `CompactionChainPolicy::required_metrics` 一一对应。
+/// 键名与 `builtin.compaction.script` 的输入字段一一对应。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct TurnChainMetrics {
     /// 用户原文 + 最终回复的估算 token（首尾两侧文本规模）
@@ -223,28 +222,62 @@ pub(crate) fn measure_turn_chain(
     }
 }
 
-/// 按给定文本阈值构造分流策略组（纯函数，便于单测）
+/// 分流脚本缺失时的兜底：宁可走 LLM 压缩，也不静默丢弃本轮工作。
+fn fallback_program() -> Arc<crate::pkg::reflex::script::ScriptProgram> {
+    static PROGRAM: std::sync::OnceLock<Arc<crate::pkg::reflex::script::ScriptProgram>> =
+        std::sync::OnceLock::new();
+    PROGRAM
+        .get_or_init(|| {
+            Arc::new(
+                crate::pkg::reflex::script::ScriptProgram::compile(
+                    r#"fn evaluate(f) { "compaction_fallback" }"#,
+                )
+                .expect("内置 fallback 压缩脚本必须可编译"),
+            )
+        })
+        .clone()
+}
+
+/// 按给定文本阈值构造分流策略（纯函数，便于单测）
 ///
-/// OR 组两条：文本规模兜底 + 链路复杂度。保留组形态是为了给「小脑」留位：
-/// `cerebellum_decision_strategy_design.md` 已把「记忆压缩阈值」列为 `Grade`
-/// 题型替换位，届时往 OR 组加第三条 `DecisionPolicy` 即可，调用方只管喂 Metrics。
+/// 判定逻辑在策略配置中心的 `builtin.compaction.script` 里：文本规模兜底 +
+/// 链路复杂度，脚本返回命中的策略 id 数组。Rust 只负责喂事实与阈值。
 pub(crate) fn compaction_policy_for(
     threshold_tokens: u64,
     min_tool_tokens: u64,
 ) -> Arc<dyn crate::pkg::policy::Policy> {
-    use crate::pkg::policy::builtin::{CompactionChainPolicy, CompactionThresholdPolicy};
-    use crate::pkg::policy::policy_set;
+    use crate::pkg::policy::Facts;
+    use crate::pkg::policy::script::ScriptPolicy;
+    use crate::pkg::policy::script_registry;
 
-    Arc::from(policy_set! {
-        OR {
-            CompactionThresholdPolicy(threshold_tokens),
-            CompactionChainPolicy(
-                COMPACTION_CHAIN_MIN_ROUNDS,
-                COMPACTION_CHAIN_MIN_TOOL_CALLS,
-                min_tool_tokens
-            ),
-        }
-    })
+    let program = script_registry::get(crate::pkg::policy::builtin_scripts::COMPACTION_SCRIPT_NAME)
+        .unwrap_or_else(fallback_program);
+    let mut init_facts = Facts::new();
+    init_facts.insert(
+        "cfg.threshold_tokens".to_string(),
+        serde_json::json!(threshold_tokens),
+    );
+    init_facts.insert(
+        "cfg.chain_min_rounds".to_string(),
+        serde_json::json!(COMPACTION_CHAIN_MIN_ROUNDS),
+    );
+    init_facts.insert(
+        "cfg.chain_min_tool_calls".to_string(),
+        serde_json::json!(COMPACTION_CHAIN_MIN_TOOL_CALLS),
+    );
+    init_facts.insert(
+        "cfg.min_tool_tokens".to_string(),
+        serde_json::json!(min_tool_tokens),
+    );
+    Arc::new(ScriptPolicy::new(
+        "compaction.script",
+        "记忆分流（脚本）",
+        format!(
+            "turn_tokens >= {threshold_tokens} 或 轮次 >= {COMPACTION_CHAIN_MIN_ROUNDS} 或 工具调用 >= {COMPACTION_CHAIN_MIN_TOOL_CALLS} 或 工具结果 token >= {min_tool_tokens}"
+        ),
+        program,
+        init_facts,
+    ))
 }
 
 /// 构造记忆分流策略组（命中 = 本轮值得走 LLM 压缩）
@@ -606,7 +639,6 @@ impl RuntimeDomainImpl {
             agent.po.id.clone(),
             trace_id.clone(),
         ));
-        let policy = build_policy_for_scene(agent, scene, think_runtime.cancel_flag());
 
         // 4. 发布循环启动事件
         let _ = crate::pkg::aop::publish(
@@ -632,8 +664,9 @@ impl RuntimeDomainImpl {
                     messages,
                     &tool_descriptors,
                 )
+                .with_brain_dal(self.brain_dal_handle())
                 .with_rounds(max_rounds, 0)
-                .with_monitoring(&think_runtime, &policy),
+                .with_monitoring(&think_runtime),
             )
             .await;
 
@@ -719,3 +752,27 @@ impl RuntimeDomainImpl {
 #[cfg(test)]
 #[path = "compaction_tests.rs"]
 mod tests;
+
+#[async_trait::async_trait]
+impl RuntimeCompaction for RuntimeDomainImpl {
+    async fn compact_context(
+        &self,
+        ctx: RequestContext,
+        work_messages: &[ChatMessage],
+        agent: &Agent,
+        parent_trace_id: &str,
+        trace_ids: &[String],
+        mode: CompactMode,
+    ) -> Result<CompactOutcome> {
+        RuntimeDomainImpl::compact_context(
+            self,
+            ctx,
+            work_messages,
+            agent,
+            parent_trace_id,
+            trace_ids,
+            mode,
+        )
+        .await
+    }
+}

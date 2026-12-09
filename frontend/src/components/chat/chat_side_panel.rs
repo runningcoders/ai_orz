@@ -58,8 +58,10 @@ use crate::components::hud::{HudPanel, HudProgress};
 use crate::components::identity_chip::IdentityChip;
 use crate::components::markdown::MarkdownRenderer;
 use crate::components::modal::Modal;
+use crate::components::reflex_launch_modal::is_reflex_project;
 use crate::components::state::Loading;
 use crate::components::stats::AgentStatsPanelCompact;
+use crate::store::reflex_launch::{ReflexLaunchRequest, use_reflex_launch};
 use crate::store::toast::{ToastState, use_toast};
 use crate::utils::dagre_layout::{DagreEdge, DagreNode, dagre_layout};
 use crate::utils::message::request_scope;
@@ -124,6 +126,18 @@ struct ArtifactPreviewScope {
     project_name: String,
     /// 当前打开的预览目标；`None` = 没有弹窗
     target: Signal<Option<ArtifactPreviewTarget>>,
+}
+
+/// 任务卡片上的交互回调集合。
+///
+/// 与 `ArtifactPreviewScope` 同理：把 toast 与「从任务卡片进入反射模式」回调打包
+/// 成单个 Copy 参数，避免 `tasks_tab` 越过 clippy 的 7 参数上限。
+#[derive(Clone, Copy)]
+struct TaskCardActions {
+    toast: ToastState,
+    /// 参数为 (agent_id, project_id, task_id)：投递统一反射入口弹窗并预选该任务。
+    /// project_id 必须一起带，弹窗据此锁定项目，避免靠项目名反查失败丢预选。
+    on_enter_reflex: Callback<(String, String, String)>,
 }
 
 /// 侧栏 Tab 序列（索引 ↔ 名称的唯一事实源）
@@ -250,8 +264,19 @@ pub fn ChatSidePanel(
     target_agent_id: Signal<Option<String>>,
 ) -> Element {
     let toast = use_toast();
+    let mut reflex_launch = use_reflex_launch();
     let mut project = use_signal(|| None::<GetProjectResponse>);
     let mut tasks = use_signal(Vec::<TaskListItem>::new);
+
+    // 任务卡片「⚡ 反射」：只投递统一入口弹窗并预选该任务。是否已在 Reflex、
+    // 是否需要选任务、冲突退出确认都由弹窗按后端只读上下文决定。
+    let on_enter_reflex = Callback::new(move |(aid, pid, tid): (String, String, String)| {
+        reflex_launch.set(Some(ReflexLaunchRequest::with_task(aid, pid, tid)));
+    });
+    let card_actions = TaskCardActions {
+        toast,
+        on_enter_reflex,
+    };
     // 在途请求数：项目详情与任务列表现在可被不同 Tab 独立刷新、也可能并发，
     // 用计数而不是 bool 承载顶部 spinner，避免先完成的一方提前把它关掉
     let mut pending = use_signal(|| 0u32);
@@ -594,7 +619,7 @@ pub fn ChatSidePanel(
                 task_cache,
                 loading_task_id,
                 graph_zoom_open,
-                toast,
+                card_actions,
                 ArtifactPreviewScope {
                     project_name: project_data
                         .as_ref()
@@ -650,7 +675,7 @@ pub fn ChatSidePanel(
                 task_cache,
                 loading_task_id,
                 graph_zoom_open,
-                toast,
+                card_actions,
                 ArtifactPreviewScope {
                     // 游离任务没有所属项目名：弹窗里不展示该行
                     project_name: String::new(),
@@ -999,12 +1024,18 @@ fn tasks_tab(
     mut task_cache: Signal<HashMap<String, GetTaskResponse>>,
     mut loading_task_id: Signal<Option<String>>,
     mut graph_zoom_open: Signal<bool>,
-    toast: ToastState,
+    actions: TaskCardActions,
     preview_scope: ArtifactPreviewScope,
 ) -> Element {
+    let TaskCardActions {
+        toast,
+        on_enter_reflex,
+    } = actions;
     if tasks.is_empty() {
         return empty_hint("暂无任务");
     }
+    // ⚡ 反射入口只出现在反射项目下：项目名由上层按 scope 注入，游离任务为空串。
+    let in_reflex_project = is_reflex_project(&preview_scope.project_name, &[]);
     // 缩略图与放大弹窗共用同一套图数据：仅画布尺寸不同
     let (graph_nodes, raw_edges) = build_task_graph_data(tasks, TASK_GRAPH_W, TASK_GRAPH_H, true);
     rsx! {
@@ -1045,6 +1076,14 @@ fn tasks_tab(
                     let assignee = t.assignee_id.clone();
                     // 分配对象类型（0=用户 1=Agent）→ 头像基调 / 名称目录 / 卡片形态
                     let assignee_tone = AvatarTone::from(AssigneeType::from_i32(t.assignee_type));
+                    // ⚡ 入口限定：反射项目 + Agent 负责人 + 有 project_id。
+                    // 用户负责的任务 / 游离任务 / 普通项目任务都不显示。
+                    // 三元组带上 project_id：与后端显式上下文成对契约一致，弹窗不再靠名称反查。
+                    let reflex_ctx = t
+                        .project_id
+                        .as_ref()
+                        .filter(|_| in_reflex_project && t.assignee_type == AssigneeType::Agent as i32)
+                        .map(|pid| (assignee.clone(), pid.clone(), tid.clone()));
                     let is_expanded = expanded_task_id() == Some(tid.clone());
                     let is_loading = loading_task_id() == Some(tid.clone());
                     rsx! {
@@ -1088,6 +1127,17 @@ fn tasks_tab(
                                     span { class: "{task_status_badge(status)}", "{task_status_text(status)}" }
                                     span { class: "font-medium text-sm flex-1 truncate", "{title}" }
                                     span { class: "text-xs text-base-content/60", "{progress}%" }
+                                    if let Some(ctx) = reflex_ctx {
+                                        button {
+                                            class: "btn hud-btn btn-ghost btn-xs flex-shrink-0",
+                                            title: "带本任务上下文进入该 Agent 的反射模式",
+                                            onclick: move |e| {
+                                                e.stop_propagation();
+                                                on_enter_reflex.call(ctx.clone());
+                                            },
+                                            "⚡ 反射"
+                                        }
+                                    }
                                     if is_expanded { "▲" } else { "▼" }
                                 }
                                 HudProgress { value: progress, tone: Some(progress_tone(progress).to_string()), show_value: Some(false), extra_class: Some("mt-1".to_string()) }

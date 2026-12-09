@@ -143,7 +143,7 @@ AOP 事件系统采用"生产者-消费者 + 事件总线"的解耦架构：
 - 生产者通过 `EventSink::emit` 发布事件，`EventSink` 校验 `event.kind() == 自身 topic` 后由框架序列化并注入元字段（event_id、kind、order_key、priority、created_at）。
 - 对于同步消费者，直接在发布线程调用 on_event 并经 `finish_consumption` 判定收尾；对于异步消费者，事件入队到对应消费者的内存队列，由 worker 拉取处理。
 - 收尾结论由 `finish_consumption` 单一判定：`Ok` → `on_consumed` → Ack；`Err` → `Consumer::decide_retry` 判定 `RetryDecision` → `Retry`(Nack)/`Discard`(Ack)。
-- 队列按 order_key 保证顺序性，全局堆按 priority 和 created_at 决定出队优先级。
+- `ordered` 订阅按 order_key 保证顺序性（整条留 key 队列），`global` 堆只放 ungated 并按 priority 和 created_at 决定出队优先级；worker 出队前还要过消费者门禁 `can_dequeue`。
 
 ```mermaid
 sequenceDiagram
@@ -290,24 +290,24 @@ Wait --> Loop
 - [src/pkg/aop/core/registry.rs#L343-L562](src/pkg/aop/core/registry.rs#L343-L562)
 
 ### 内存队列与顺序/优先级
-- InMemoryEventQueue 使用全局 BinaryHeap 按 (priority DESC, created_at ASC) 出队，保证高优先级优先。
-- 对非空 order_key 的事件，按 order_key 分组维护有序队列，确保同 key 顺序处理。
-- has_active_message 标记某 order_key 是否已有活动消息，避免重复入队导致死锁。
+- InMemoryEventQueue 的 `global` 堆只放 ungated 事件，按 (priority DESC, created_at ASC) 出队，保证高优先级优先。
+- `ordered` 订阅且 order_key 非空的事件整条留在 `gates[order_key]`，确保同 key 严格 FIFO；worker 只从空闲 key 的队首取，忙碌 / 门禁拒绝时消息安静等待。
+- has_active_message 标记某 order_key 是否已有在飞消息；门禁拒绝发生在出队前，不占标记、不涨 attempt、不触发退避。
 - 收尾结论由 `finish_consumption` 给出（Ack/Nack），队列侧 `ack`/`nack` 由 worker 在结论后调用。
 
 ```mermaid
 graph TB
-Enq["enqueue(event)"] --> CheckDup{"event_id 已存在?"}
+Enq["enqueue / enqueue_ungated"] --> CheckDup{"event_id 已存在?"}
 CheckDup --> |是| Return["直接返回"]
 CheckDup --> |否| Insert["插入 events"]
-Insert --> KeyCheck{"order_key 是否为空?"}
-KeyCheck --> |是| PushGlobal["push 全局堆"]
-KeyCheck --> |否| PushKey["push order_key 队列"]
-PushKey --> ActiveCheck{"was_empty && !has_active_message?"}
-ActiveCheck --> |是| Promote["pop top_ref -> global_heap<br/>has_active_message=true"]
-ActiveCheck --> |否| EndEnq["结束"]
-PushGlobal --> EndEnq
-Promote --> EndEnq
+Insert --> Gate{"gated 且 order_key 非空?"}
+Gate --> |否| PushGlobal["进 global（ungated）"]
+Gate --> |是| PushKey["整条进 gates[order_key]"]
+PushGlobal --> EndEnq["结束"]
+PushKey --> EndEnq
+Deq["dequeue_next_filtered"] --> Can{"can_dequeue 放行?"}
+Can --> |否| Quiet["留原队列，安静等待"]
+Can --> |是| Take["ungated 弹 global / gated 挑空闲 key 队首"]
 ```
 
 图表来源
@@ -365,8 +365,8 @@ MSGC --> DOMAIN["Domain 层"]
 - [src/consumer/message.rs#L1-L534](src/consumer/message.rs#L1-L534)
 
 ## 性能与优化
-- 顺序与并行：相同 order_key 顺序处理，不同 order_key 可并行，最大化吞吐。
-- 优先级：全局堆按 priority 与 created_at 排序，高优先级事件优先处理。
+- 顺序与并行：`ordered` 订阅下相同 order_key 顺序处理，不同 order_key 可并行；忙碌 / 门禁拒绝的 key 不参与出队扫描。
+- 优先级：global（ungated）与 gated 候选均按 priority 与 created_at 排序，高优先级事件优先处理。
 - 退避策略：空队列与错误重试分别配置 empty_queue_sleep_ms 与 error_retry_sleep_ms，避免紧密自旋。
 - 并发控制：消费者可设置 concurrency，调节 worker 数量以匹配负载。
 - 内存占用：队列仅存储事件 JSON 与引用，避免重复入队，减少内存压力。

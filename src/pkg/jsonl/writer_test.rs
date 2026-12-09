@@ -1,6 +1,6 @@
 //! Daily JSONL 单元测试
 
-use crate::pkg::jsonl::writer::DailyJsonlWriter;
+use crate::pkg::jsonl::writer::{DailyJsonlWriter, JsonlShardPolicy, shard_sequence};
 use serde::{Deserialize, Serialize};
 use tempfile::tempdir;
 
@@ -245,4 +245,53 @@ fn test_daily_jsonl_concurrent_append_keeps_one_record_per_line() -> anyhow::Res
     }
 
     Ok(())
+}
+
+/// 按大小分片：滚动只发生在行边界，首片仍是纯日期（兼容存量），索引坐标随分片归零。
+#[test]
+fn test_max_bytes_policy_rolls_at_line_boundary() -> anyhow::Result<()> {
+    let temp_dir = tempdir()?;
+    let writer = DailyJsonlWriter::with_policy(temp_dir.path(), JsonlShardPolicy::MaxBytes(80));
+    let date = chrono::Local::now().format("%Y%m%d").to_string();
+
+    let mut keys = Vec::new();
+    let mut offsets = Vec::new();
+    for id in 1..=4 {
+        let entry = TestLogEntry {
+            id,
+            message: "x".repeat(40),
+            value: id as f64,
+        };
+        let mut seen = None;
+        let key = writer.append_with_index(&entry, |_, offset, _| {
+            seen = Some(offset);
+            Ok(())
+        })?;
+        keys.push(key);
+        offsets.push(seen.expect("index callback must fire"));
+    }
+
+    assert_eq!(keys[0], date, "首片保持纯日期，存量文件可继续追加");
+    assert_eq!(keys[1], date, "未超阈值时继续写当前分片");
+    assert_eq!(keys[2], format!("{date}-002"), "超阈值后滚动到下一片");
+    assert_eq!(keys[3], format!("{date}-002"));
+    assert_eq!(offsets[0], 0);
+    assert!(offsets[1] > offsets[0]);
+    assert_eq!(offsets[2], 0, "新分片的字节坐标必须从 0 起算");
+
+    let first = std::fs::read_to_string(temp_dir.path().join(format!("{date}.jsonl")))?;
+    let second = std::fs::read_to_string(temp_dir.path().join(format!("{date}-002.jsonl")))?;
+    assert_eq!(first.lines().count(), 2);
+    assert_eq!(second.lines().count(), 2);
+    Ok(())
+}
+
+#[test]
+fn test_shard_sequence_recognizes_only_current_date_files() {
+    let date = "20261202";
+    assert_eq!(shard_sequence(&format!("{date}.jsonl"), date), Some(1));
+    assert_eq!(shard_sequence(&format!("{date}-002.jsonl"), date), Some(2));
+    assert_eq!(shard_sequence(&format!("{date}.jsonl.idx"), date), None);
+    assert_eq!(shard_sequence("20261201.jsonl", date), None);
+    assert_eq!(shard_sequence(&format!("{date}-abc.jsonl"), date), None);
 }

@@ -70,7 +70,7 @@
       <h3>工具与技能 · 组件级</h3>
       <p class="q">Agent 怎么「动手」：三层调用（think_loop → domain 编排 → DAL → Builtin / HTTP / MCP）+ 凭据编排 + 策略拦截与六态授权 + 技能包装配</p>
       <ul>
-        <li><a href="./diagrams/ai-orz-tools.html">打开专题子图</a><span class="desc">三层调用 · 策略与授权 · 注册与装配</span></li>
+        <li><a href="./diagrams/ai-orz-tools.html">打开专题子图</a><span class="desc">三层调用 · 策略判定（脚本注册表）与授权 · 注册与装配</span></li>
       </ul>
     </section>
 
@@ -86,7 +86,15 @@
       <h3>异步基建 · AOP 事件中心</h3>
       <p class="q">事件从哪来、谁消费：pkg/aop 六 Trait + Registry 单例 + 13 类业务消费者 + 3 类 tick 生产者 + context_carrier 链路贯穿</p>
       <ul>
-        <li><a href="./diagrams/ai-orz-aop.html">打开专题子图</a><span class="desc">一次事件流转 · 启动顺序 · 生产者与兜底（20 处注册）</span></li>
+        <li><a href="./diagrams/ai-orz-aop.html">打开专题子图</a><span class="desc">一次事件流转 · 启动顺序 · 生产者与兜底</span></li>
+      </ul>
+    </section>
+
+    <section class="card ">
+      <h3>反射模式（Reflex） · 组件级</h3>
+      <p class="q">快慢双环：三来源（用户 / Agent / 系统）走旁路大脑深思，其余开放来源走规则集快反射；上行刺激 → 纯函数分流 → 常驻 tick 会话 → 决策（gap 够大直返，否则升级小脑）→ 协议翻译成输入步骤 → 工具执行；关键帧只推三型（判定 > 变化 > 3 秒抽样）；三条硬前提：input 同步不排队不重试、会话表封在宿主私有字段、500ms 监督者只补状态不补历史</p>
+      <ul>
+        <li><a href="./diagrams/ai-orz-reflex.html">打开专题子图</a><span class="desc">五段主链路 · 脚本主路径（小脑是子调用）· 批量帧协议 · 三型关键帧 · 载体分工 · 主动拉取 · 动作组与元动作</span></li>
       </ul>
     </section>
 
@@ -125,7 +133,7 @@
       <h3>对话与消息 · 组件级</h3>
       <p class="q">消息怎么进来、怎么出去：渠道入站归一化 → 路由策略 → 入站过滤（规则门 + 小脑相关性门，渠道无关）→ MessageDomain（builder / delivery）→ 附件字节流与正文引用 → DAL/DAO → SSE 推送与 Agent 唤醒</p>
       <ul>
-        <li><a href="./diagrams/ai-orz-messaging.html">打开专题子图</a><span class="desc">入站与路由（写侧三身份归属）· 编排与投递（出站媒体分类）· 存储与唤醒（读侧按归属用户 / 双向参与者收窄）</span></li>
+        <li><a href="./diagrams/ai-orz-messaging.html">打开专题子图</a><span class="desc">入站与路由（写侧三身份归属 · 正文 @ 绑定会话上下文）· 编排与投递（出站媒体分类）· 存储与唤醒（读侧按归属用户 / 双向参与者收窄）· 无需回复哨兵下沉 common 单一协议</span></li>
       </ul>
     </section>
     <section class="card ">
@@ -160,7 +168,7 @@
       <h3>前端应用 · Dioxus WASM</h3>
       <p class="q">界面怎么搭：入口 → 路由与布局 → 页面模块 → HUD 组件与 API 客户端；build.rs 把 docs 与静态资源打进 dist</p>
       <ul>
-        <li><a href="./diagrams/ai-orz-frontend.html">打开专题子图</a><span class="desc">应用骨架 · 页面与组件（含聊天输入区单一实现、气泡身份视角四档（视角恒为当前用户，只有「我」用彩色）与 1v1 取数按双向参与者收窄 + 工作台现场化 + 缓存管理页 + 专注浮层实时中心：一轮思考跟真实轮次走、结果不被过程覆盖、标题行带思考强度、上下文水位改事件驱动（事件到即刷新，轮询降为兜底），专注浮层累计用量改事件账本（四项 usage 逐轮相加、无 TTL，只有从未收到事件才回落 60min 窗口；换 Agent 清账并丢弃错代事件），思考正文/意图按 Markdown 渲染、工具详情保持原文）· 数据与产物</span></li>
+        <li><a href="./diagrams/ai-orz-frontend.html">打开专题子图</a><span class="desc">应用骨架 · 页面与组件（含聊天输入区单一实现、气泡身份视角四档（视角恒为当前用户，只有「我」用彩色）与 1v1 取数按双向参与者收窄 + 工作台现场化 + 缓存管理页 + 专注浮层实时中心：一轮思考跟真实轮次走、结果不被过程覆盖、标题行带思考强度、上下文水位改事件驱动（事件到即刷新，轮询降为兜底），专注浮层累计用量改事件账本（四项 usage 逐轮相加、无 TTL，只有从未收到事件才回落 60min 窗口；换 Agent 清账并丢弃错代事件），思考正文/意图按 Markdown 渲染、工具详情保持原文）· 反射入口收敛为全局单弹窗 · 数据与产物</span></li>
       </ul>
     </section>
     <section class="card ">
@@ -276,7 +284,7 @@
     <ul>
       <li><a href="https://github.com/runningcoders/ai_orz">GitHub 仓库</a><span class="desc">源码、Issue 与提交历史</span></li>
       <li><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/modules">docs/modules/</a><span class="desc">知识库主体：15 个模块 × 三层</span></li>
-      <li><a href="https://github.com/runningcoders/ai_orz/tree/main/docs/diagrams">docs/diagrams/</a><span class="desc">17 张架构图源文件（自包含 HTML）+ 图目录清单 README</span></li>
+      <li><a href="https://github.com/runningcoders/ai_orz/tree/main/docs/diagrams">docs/diagrams/</a><span class="desc">19 张架构图源文件（自包含 HTML）+ 图目录清单 README</span></li>
     </ul>
   </div>
 

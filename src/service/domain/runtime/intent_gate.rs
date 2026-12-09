@@ -116,14 +116,18 @@ fn policy() -> PickOnePolicy {
 /// K4-b 定谳：跳过时只有用户原文可用，整句当检索词（不拆词）。整句的语义召回
 /// 低于拆词是已知代价 —— 但在这里拆词就等于在门里偷偷做一遍意图分析，本末倒置。
 fn skipped_analysis(text: &str) -> IntentAnalysis {
-    IntentAnalysis {
+    let mut analysis = IntentAnalysis {
         key_terms: if text.trim().is_empty() {
             Vec::new()
         } else {
             vec![text.to_string()]
         },
         ..Default::default()
-    }
+    };
+    // 跳过时没有大脑精选的知识集合，Phase 2 也不会按 key_terms 机械兜底，
+    // 必须显式提醒它自己检索（否则静默空跑）。
+    analysis.mark_unanalyzed();
+    analysis
 }
 
 /// 生产入口：判断本次是否该跳过意图分析（`None` = 走原逻辑）

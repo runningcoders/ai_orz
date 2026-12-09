@@ -110,13 +110,14 @@ fn build_intent_analyze_prompt_contains_sop_and_schema() {
         prompt.chars().take(500).collect::<String>()
     );
 
-    // 2. 包含全部 8 个字段名（JSON Schema 说明）
+    // 2. 包含全部 9 个字段名（JSON Schema 说明）
     let schema_fields = [
         "intent_type",
         "confidence",
         "key_terms",
         "resolutions",
         "retrieved_context",
+        "related_skills",
         "need_clarification",
         "direct_answer",
         "summary",
@@ -146,7 +147,11 @@ fn build_intent_analyze_prompt_contains_sop_and_schema() {
     assert!(prompt.contains("Step 1：意图识别"));
     assert!(prompt.contains("Step 2：指代与上下文消歧"));
     assert!(prompt.contains("Step 3：关键词抽取与联想扩展"));
-    assert!(prompt.contains("Step 4：多步语义检索与知识图谱关联分析"));
+    assert!(prompt.contains("Step 4：自主信息获取与知识 / 技能精选"));
+    assert!(prompt.contains("按【本体词表】组织检索"));
+    assert!(prompt.contains("只保留 3~5 条"));
+    assert!(prompt.contains("search_skills / search_skill"));
+    assert!(prompt.contains("skill_id={id}"));
     assert!(prompt.contains("Step 5：综合研判与总结"));
 
     // 5. 包含三条禁令标识（严禁执行/严禁编造/信息不足必须澄清）
@@ -223,6 +228,9 @@ fn render_intent_analysis_section_truncation_rules() {
         .collect();
     let huge_res: Vec<String> = (0..20).map(|i| format!("res-{} {}", i, long_str)).collect();
     let huge_ctx: Vec<String> = (0..20).map(|i| format!("ctx-{} {}", i, long_str)).collect();
+    let huge_skills: Vec<String> = (0..20)
+        .map(|i| format!("skill-{} {}", i, long_str))
+        .collect();
     let huge_clarify: Vec<String> = (0..20).map(|i| format!("q-{} {}", i, long_str)).collect();
     let huge_summary: String = (0..2000).map(|_| '总').collect();
 
@@ -232,6 +240,7 @@ fn render_intent_analysis_section_truncation_rules() {
         key_terms: huge_terms,
         resolutions: huge_res,
         retrieved_context: huge_ctx,
+        related_skills: huge_skills,
         need_clarification: huge_clarify,
         direct_answer: String::new(),
         summary: huge_summary,
@@ -245,11 +254,11 @@ fn render_intent_analysis_section_truncation_rules() {
     let output = builder.render_intent_analysis_section();
     assert!(!output.is_empty(), "理解区块不应为空");
 
-    // 1) 截断后的体量上限：4 个数组各 10 条 × 160 token ≈ 6.5k 字符 + 摘要 800
-    //    + 固定文字 ≈ 300 ⇒ 约 7.6k；未配容量时是 20*300*4 + 2000 = 26000 全量进入。
-    //    这里用 9000 作为安全上限，重点是「远小于原始体量」。
+    // 1) 截断后的体量上限：5 个数组各 10 条 × 160 token ≈ 8k 字符 + 摘要 800
+    //    + 固定文字 ≈ 300 ⇒ 约 9k；未配容量时是 20*300*5 + 2000 = 32000 全量进入。
+    //    这里用 11000 作为安全上限，重点是「远小于原始体量」。
     assert!(
-        output.chars().count() < 9000,
+        output.chars().count() < 11000,
         "截断后输出应远小于原始体量，当前字符数: {}",
         output.chars().count()
     );
@@ -294,6 +303,9 @@ fn build_prompt_contains_input_understanding_before_current_message() {
         key_terms: vec!["文档".into(), "修改".into()],
         resolutions: vec!["\"上次那个文档\" → doc_id=doc_789".into()],
         retrieved_context: vec!["2026-08-12 短期记忆：doc_789 版本 v2".into()],
+        related_skills: vec![
+            "skill_id=sk_doc | 名称：文档编辑流程 | 本轮用途：修改 doc_789 前按流程核对版本".into(),
+        ],
         need_clarification: vec![],
         direct_answer: String::new(),
         summary: "用户想修改 doc_789 文档".into(),
@@ -1399,7 +1411,7 @@ fn neural_only_orders_blocks_not_visibility() {
 
 // ==================== 思考图阶段相关上下文（Task 5）====================
 
-/// 空输入不渲染区块：三个 setter 空切片/空串输入时 render 均返回空串，
+/// 空输入不渲染区块：两个 setter 空切片/空串输入时 render 均返回空串，
 /// 完整 awaken 装配（build_initial_messages）的 User 部分也不出现对应区块头
 #[test]
 fn thinking_graph_sections_render_nothing_on_empty_inputs() {
@@ -1411,60 +1423,38 @@ fn thinking_graph_sections_render_nothing_on_empty_inputs() {
     builder.system_prompt(&agent);
     builder.current_message(&message);
     builder.retrieved_knowledge(&[]);
-    builder.method_skills(&[]);
     builder.prior_thinking_summary("");
 
-    // 三个 render 函数对空输入一律返回 ""
+    // 两个 render 函数对空输入一律返回 ""
     assert!(
         builder.render_retrieved_knowledge_section().is_empty(),
         "空知识命中不应渲染【相关知识】区块"
-    );
-    assert!(
-        builder.render_method_skills_section().is_empty(),
-        "空技能召回不应渲染【思维方法】区块"
     );
     assert!(
         builder.render_prior_thinking_summary_section().is_empty(),
         "空串摘要不应渲染【上一轮思考摘要】区块"
     );
 
-    // 完整 awaken 装配（角色分离版）同样不出现三个区块头
+    // 完整 awaken 装配（角色分离版）同样不出现两个区块头
     let messages = builder.build_initial_messages();
     let ChatMessage::User { content } = &messages[1] else {
         panic!("期望 User 消息");
     };
     assert!(!content.contains("【相关知识】"));
-    assert!(!content.contains("【思维方法】"));
     assert!(!content.contains("【上一轮思考摘要】"));
 }
 
-/// 有输入时输出含三个区块标题与内容行，且区块落在【当前消息】之前（重点前置）
+/// 有输入时输出含两个区块标题与内容行，且区块落在【当前消息】之前（重点前置）
 #[test]
 fn thinking_graph_sections_render_titles_and_content() {
-    use crate::models::skill::SkillPo;
-    use common::enums::skill::SkillAuthorType;
-
     let agent = make_simple_agent();
     let message = make_simple_message("上次那个方案结果呢？");
-
-    let method = SkillPo::new(
-        "method-001".to_string(),
-        "问题求解策略".to_string(),
-        "陌生域先检索再动手".to_string(),
-        vec!["thinking_method".to_string()],
-        "method".to_string(),
-        String::new(),
-        "agent-test-001".to_string(),
-        SkillAuthorType::Agent,
-        "skills/method-001".to_string(),
-    );
 
     let mut builder = DefaultPromptBuilder::new();
     builder.current_trace_id("trace-tg-full");
     builder.system_prompt(&agent);
     builder.current_message(&message);
     builder.retrieved_knowledge(&["2026-10-01 短期记忆：项目X 方案A 已评审通过".to_string()]);
-    builder.method_skills(&[method]);
     builder.prior_thinking_summary("已检索过「部署流程」，整理出三步方案");
 
     // 知识区块：标题 + 命中行
@@ -1476,16 +1466,6 @@ fn thinking_graph_sections_render_titles_and_content() {
     );
     assert!(knowledge.contains("- 2026-10-01 短期记忆：项目X 方案A 已评审通过"));
 
-    // 方法技能区块：标题 + name + description（to_prompt_summary 口径）
-    let methods = builder.render_method_skills_section();
-    assert!(
-        methods.contains("【思维方法】"),
-        "应包含【思维方法】标题。Output:\n{}",
-        methods
-    );
-    assert!(methods.contains("问题求解策略"));
-    assert!(methods.contains("陌生域先检索再动手"));
-
     // 思考摘要区块：标题 + 摘要正文
     let prior = builder.render_prior_thinking_summary_section();
     assert!(
@@ -1495,18 +1475,16 @@ fn thinking_graph_sections_render_titles_and_content() {
     );
     assert!(prior.contains("已检索过「部署流程」"));
 
-    // awaken 完整装配（角色分离版）：三个区块都进 User 消息，且位于【当前消息】之前
+    // awaken 完整装配（角色分离版）：两个区块都进 User 消息，且位于【当前消息】之前
     let messages = builder.build_initial_messages();
     let ChatMessage::User { content } = &messages[1] else {
         panic!("期望 User 消息");
     };
     let idx_knowledge = find_block(content, "【相关知识】").expect("应渲染【相关知识】区块头");
-    let idx_method = find_block(content, "【思维方法】").expect("应渲染【思维方法】区块头");
     let idx_prior =
         find_block(content, "【上一轮思考摘要】").expect("应渲染【上一轮思考摘要】区块头");
     let idx_msg = find_block(content, "【当前消息】").expect("应包含【当前消息】区块头");
     assert!(idx_knowledge < idx_msg, "【相关知识】应在【当前消息】之前");
-    assert!(idx_method < idx_msg, "【思维方法】应在【当前消息】之前");
     assert!(
         idx_prior < idx_msg,
         "【上一轮思考摘要】应在【当前消息】之前"

@@ -13,3 +13,6 @@ pub mod writer;
 
 #[cfg(test)]
 mod writer_test;
+
+#[cfg(test)]
+mod sidecar_test;

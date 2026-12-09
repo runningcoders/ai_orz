@@ -99,6 +99,21 @@ pub fn agent_quick_actions(agent_id: &str) -> Element {
                 }
                 span { class: "text-[11px] leading-none", "消息" }
             }
+            // 反射模式 = 专注模式页面的特殊版本：进入时由 Workspace 确保状态位为 reflex，
+            // 运行时信息 / 消息 / 事件中心全部复用专注视图，后续特殊需求再深化。
+            Link {
+                class: "btn hud-btn btn-ghost btn-sm flex-col h-14 w-16 gap-0.5",
+                title: "进入反射模式（专注）",
+                to: crate::pages::Route::Workspace {
+                    view: Some(format!("reflex:{aid}")),
+                },
+                svg {
+                    width: 18, height: 18, view_box: "0 0 24 24",
+                    fill: "none", stroke: "currentColor", stroke_width: 1.9,
+                    path { d: "M13 2L3 14h7l-1 8 10-12h-7l1-8z" }
+                }
+                span { class: "text-[11px] leading-none", "反射" }
+            }
         }
     }
 }
@@ -140,6 +155,14 @@ mod tests {
         assert!(
             quick_body.contains("M21 15a2 2 0 0 1-2 2H7l-4 4V5"),
             "快捷入口图标须与「消息」文案同为对话气泡语义"
+        );
+        assert!(
+            quick_body.contains("reflex:{aid}"),
+            "反射入口必须跳 reflex:<id> 视图（专注页的特殊版本）"
+        );
+        assert!(
+            quick_body.contains("M13 2L3 14h7l-1 8 10-12h-7l1-8z"),
+            "反射入口图标须为闪电语义"
         );
         assert!(
             !quick_body.contains("M8 3H5a2 2 0 0 0-2 2v3"),

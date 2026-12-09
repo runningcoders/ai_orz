@@ -22,6 +22,33 @@ pub(crate) const TRIGGER_SEPARATOR: &str = "必读全文";
 /// 既撑爆上下文又读不了二进制；暴露绝对路径后 Agent 能自由组合工具处理。
 pub const SKILL_MAIN_FILE: &str = common::api::SKILL_MAIN_FILE;
 
+/// 反射技能的分类值（开放字符串 category，不做强枚举）。
+///
+/// 只有 `category == reflex_manual` 的技能才由 domain 在基础技能更新之外
+/// 联动策略 DAL。其他类别（含 uncategorized）一律走普通技能路径。
+pub const REFLEX_SKILL_CATEGORY: &str = "reflex_manual";
+
+/// 反射技能的**脚本 id 声明**文件：内容是一行纯文本，指向策略三表里 `kind='script'` 的资产名。
+///
+/// 与 `reflex.script.rhai`（脚本源）分工：本文件只记「用哪份脚本资产」，
+/// 脚本正文由框架在写源文件时联动落库，技能目录里同时保留一份可读原文。
+/// 技能只做引用，资产本体在策略配置中心。
+pub const REFLEX_SCRIPT_DECL_FILE: &str = "reflex.script";
+
+/// 反射技能的**决策脚本源文件**：内容是 Rhai 源码，必须提供 `fn decide(input)`。
+///
+/// 这是反射脚本的 Agent 写入口：写它时 domain 会先编译校验，再 upsert 一份
+/// `kind='script'` 的策略资产，并自动回写 [`REFLEX_SCRIPT_DECL_FILE`] 声明。
+/// 编译失败拒绝落库，不会留下「声明指向坏脚本」的中间态。
+pub const REFLEX_SCRIPT_SOURCE_FILE: &str = "reflex.script.rhai";
+
+/// 游戏输入协议子文件名（IDL）：内容是声明式 JSON（见 `pkg::adapter::game::GameProtocol`）。
+///
+/// 它声明「决策脚本产出的 action_key 如何翻译成该游戏的输入」。协议是外部接口，
+/// 决策是内部语义；技能手册同时携带两者即可自行完成「感知 → 决策 → 输入」闭环。
+/// skill DAL 同样只当普通子文件落盘，不解析语义。
+pub const GAME_PROTOCOL_FILE: &str = "game.protocol.json";
+
 /// 判定 `filename` 是否为根引导文件 `skill.md`（**大小写不敏感**）。
 ///
 /// 为什么必须忽略大小写：外部技能包（如 Anthropic Agent Skills 规范）的主文件

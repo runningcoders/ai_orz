@@ -1,7 +1,7 @@
 //! 共享 think loop 引擎
 //!
 //! `run_think_loop` 是 awaken / sleep_and_settle / summary / intent_analyze
-//! 共用的多轮思考循环，封装：超时控制 + 小脑路由 + 轮级环图驱动。
+//! 共用的多轮思考循环，封装：超时控制 + 思考强度 + 轮级环图驱动。
 //!
 //! ## 轮级环图
 //!
@@ -17,18 +17,16 @@
 //! ```
 //!
 //! 拓扑定义在 [`think_round::blueprint`]，节点实现在 [`think_round::nodes`]。
-//! 本文件只保留小脑路由、超时控制与跨场景共用的策略/指标工具函数。
+//! 本文件只保留思考强度、超时控制与跨场景共用的策略/指标工具函数。
 
-use super::cerebellum_router::{self, RouteDecision};
 use super::think_round::{self, RoundRun};
 use super::thinking_strength;
 use super::types::ThinkLoopResult;
 use crate::models::agent::Agent;
 use crate::models::cortex_types::ChatMessage;
-use crate::pkg::agent_runtime_state::AgentRuntimeStateManager;
 use crate::service::domain::runtime::RuntimeDomainImpl;
+use crate::service::domain::runtime::RuntimeThink;
 use crate::service::domain::runtime::think_trace::{ThinkTraceCerebellum, TraceFinishGuard};
-use common::enums::ThinkingScene;
 use common::error::{Result, err};
 use std::sync::Arc;
 
@@ -58,10 +56,36 @@ pub(crate) fn round_metrics(
     metrics
 }
 
+/// 发一条策略执行事件（命中 / 未命中都发）。
+///
+/// ⚠️ 命中列表由调用方在策略评估处同步取得后传入，本函数**只发事件、不再评估**。
+/// 这样 `run_evaluate` 可以先在持锁状态同步裁决、释放锁后再 await 发布，
+/// 避免 `MutexGuard` 跨 await 导致 future 非 Send。
+/// 落库由 `PolicyExecStatsConsumer` 负责，热路径不等 DB。
+pub(crate) async fn publish_policy_exec(
+    ctx: &crate::pkg::request_context::RequestContext,
+    policy: &dyn crate::pkg::policy::Policy,
+    metrics: &crate::pkg::policy::Metrics,
+    triggered: &[String],
+) {
+    let result = triggered
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "none".to_string());
+    let event = crate::models::events::PolicyExecEvent::from_policy(
+        policy,
+        metrics,
+        result,
+        !triggered.is_empty(),
+    );
+    crate::pkg::aop::publish(ctx, event).await;
+}
+
 /// 策略裁决：评估当前 Metrics，命中则映射为退出结果，未命中返回 None（继续循环）
 ///
 /// think_loop 的统一退出裁决点：Final 完成 / 取消 / 溢出 / 预算耗尽等
 /// 所有退出情况都经此分派，优先级 = 策略组声明顺序。
+/// 返回 `(退出结果, 命中 id 列表)`：命中列表交给调用方在锁外发执行事件。
 pub(crate) fn policy_exit(
     ctx: &crate::pkg::request_context::RequestContext,
     policy: Option<&dyn crate::pkg::policy::Policy>,
@@ -70,10 +94,13 @@ pub(crate) fn policy_exit(
     round_number: usize,
     input_tokens: u64,
     final_content: Option<String>,
-) -> Option<ThinkLoopResult> {
-    let triggered = policy?.evaluate(metrics);
+) -> (Option<ThinkLoopResult>, Vec<String>) {
+    let Some(policy) = policy else {
+        return (None, Vec::new());
+    };
+    let triggered = policy.evaluate(metrics);
     if triggered.is_empty() {
-        return None;
+        return (None, triggered);
     }
     log_info!(
         ctx,
@@ -82,20 +109,23 @@ pub(crate) fn policy_exit(
         triggered,
         round_number
     );
-    Some(map_triggered_to_result(
-        &triggered,
-        messages.to_vec(),
-        round_number,
-        input_tokens,
-        final_content,
-    ))
+    (
+        Some(map_triggered_to_result(
+            &triggered,
+            messages.to_vec(),
+            round_number,
+            input_tokens,
+            final_content,
+        )),
+        triggered,
+    )
 }
 
 /// 将命中的策略 id 列表映射为 ThinkLoopResult
 ///
-/// 多个策略命中时按优先级取第一个匹配的——优先级 = `policy_set!`
-/// 声明顺序（见 `build_policy_for_scene`）：
-/// 用户取消 > Final 完成 > 上下文溢出 > 轮次上限 > 超时 > token 预算 > 无进展
+/// 多个策略命中时按优先级取第一个匹配的——优先级 = `builtin.think_exit.script` 里的
+/// 声明顺序：
+/// 用户取消 > Final 完成 > 上下文溢出 > 轮次上限 > 超时 > 无进展 > token 预算
 ///
 /// 兜底返回 MaxRoundsExceeded（不应发生，防御性）。
 pub(crate) fn map_triggered_to_result(
@@ -194,34 +224,19 @@ pub(crate) const TOOL_NUDGE_AFTER_CONSECUTIVE_ROUNDS: usize = 8;
 /// 下游 abort_summary 走无 LLM 兜底存档（异常总结路径）。
 pub(crate) const LLM_ERROR_RETRY_BUDGET: u64 = 3;
 
-/// 按场景构造策略组（Or 关系：任一策略命中即退出循环）
-///
-/// **声明顺序即优先级**（evaluate 按声明顺序返回命中，map_triggered_to_result
-/// 按列表顺序取首个可分派的）：
-/// 用户取消 > Final 完成 > 上下文溢出 > 轮次上限 > 超时 > 无进展 > token 预算 > LLM 错误预算
-///
-/// - UserCancelPolicy：始终注入，由 AgentThinkRuntime.cancel_flag() 驱动
-/// - FinalAnswerPolicy：模型输出 Final 即正常退出（正常完成也是策略裁决的一部分）
-/// - ContextOverflowPolicy：上下文溢出（基于 ModelProvider 配置，0 = 未启用）；
-///   优先于轮次/超时——溢出可恢复（沉淀压缩后重试），恢复动作更有价值
-/// - MaxRoundsPolicy：轮次上限，所有场景均启用
-/// - TimeoutPolicy：超时保护，所有场景均启用（0 = 不限制）
-/// - NoProgressPolicy：单工具累计调用上限（0 = 不启用），防同工具反复调用死循环
-/// - TokenBudgetPolicy：token 预算（0 = 不启用）
-/// - ConsecutiveLlmErrorsPolicy：LLM 连续失败预算（run_think_loop 的错误路径评估）
-pub(crate) fn build_policy_for_scene(
+/// 退出裁决脚本的参数投影（纯计算、无副作用）：
+/// 配置阈值走 init facts，动态工具上限走判定源。脚本只认这些 key、按优先级短路；
+/// 判定逻辑在策略配置中心的 `builtin.think_exit.script` 脚本里。
+pub(crate) fn exit_policy_inputs(
     agent: &Agent,
-    _scene: ThinkingScene,
-    cancel_flag: Arc<std::sync::atomic::AtomicBool>,
-) -> Arc<dyn crate::pkg::policy::Policy> {
+) -> (
+    crate::pkg::policy::Facts,
+    Arc<dyn crate::pkg::policy::Judgement>,
+) {
     use super::types::config_resolve;
-    use crate::pkg::policy::builtin::{
-        ConsecutiveLlmErrorsPolicy, ContextOverflowPolicy, FinalAnswerPolicy, MaxRoundsPolicy,
-        NoProgressPolicy, TimeoutPolicy, TokenBudgetPolicy, UserCancelPolicy,
-    };
-    use crate::pkg::policy::policy_set;
+    use crate::pkg::policy::builtin::NoProgressPolicy;
+    use crate::pkg::policy::{Facts, Judgement, PolicyJudgement};
 
-    let max_rounds = config_resolve::max_thinking_rounds(agent);
     let timeout_secs = config_resolve::think_timeout_secs(agent);
     // 无进展检测数据源：每个工具自身的运行时配置（po.config.no_progress_max_calls），
     // 未配置该键的工具不参与限制；token 预算 try_get 兜底（测试环境可能未初始化全局配置）
@@ -238,25 +253,24 @@ pub(crate) fn build_policy_for_scene(
         .map(|cfg| cfg.agent.token_budget)
         .unwrap_or(0);
 
-    let overflow_threshold = context_overflow_threshold(agent);
-    // 阈值同步进运行时内存（纯内存、不入库），供前端把上下文长度渲染成进度。
-    // 与 ContextOverflowPolicy 同源，避免两处各算一遍导致展示与裁决口径不一致。
-    AgentRuntimeStateManager::global()
-        .record_context_length_threshold(&agent.po.id, overflow_threshold.unwrap_or(0));
+    let overflow_threshold = context_overflow_threshold(agent).unwrap_or(0);
+    let mut init_facts = Facts::new();
+    init_facts.insert(
+        "cfg.context_overflow".into(),
+        serde_json::json!(overflow_threshold),
+    );
+    init_facts.insert("cfg.timeout_secs".into(), serde_json::json!(timeout_secs));
+    init_facts.insert("cfg.token_budget".into(), serde_json::json!(token_budget));
+    init_facts.insert(
+        "cfg.llm_error_budget".into(),
+        serde_json::json!(LLM_ERROR_RETRY_BUDGET),
+    );
 
-    // 转为 Arc：轮级环图节点需要 `'static` 共享同一策略组
-    Arc::from(policy_set! {
-        OR {
-            UserCancelPolicy(cancel_flag),
-            FinalAnswerPolicy(),
-            ContextOverflowPolicy(overflow_threshold.unwrap_or(0)),
-            MaxRoundsPolicy(max_rounds),
-            TimeoutPolicy(timeout_secs),
-            NoProgressPolicy(tool_limits),
-            TokenBudgetPolicy(token_budget),
-            ConsecutiveLlmErrorsPolicy(LLM_ERROR_RETRY_BUDGET),
-        }
-    })
+    // NoProgress 动态工具名无法静态写进规则树 → 作为算子经 Policy("no_progress") 复用
+    let judgement: Arc<dyn Judgement> = Arc::new(PolicyJudgement::new(vec![Arc::new(
+        NoProgressPolicy::new(tool_limits),
+    )]));
+    (init_facts, judgement)
 }
 
 /// 从 Agent 的 Brain 配置读出上下文压缩触发阈值（prompt token）。
@@ -304,11 +318,9 @@ impl RuntimeDomainImpl {
     /// 参数见 [`ThinkLoopParams`]：`start_round` 为本次循环的起始轮次编号（跨压缩累计），
     /// `max_rounds` 为总轮次上限（跨压缩累计二者详见调用方 awaken 的压缩循环）。
     ///
-    /// `params.think_runtime` / `params.policy` 为可选的策略引擎接入点：
-    /// - `think_runtime`：每轮上报运行时快照（供前端 cancel-thinking/runtime-status 查询）
-    /// - `policy`：每轮评估策略（用户取消/轮次上限/超时），命中即退出循环
-    ///
-    /// 两者都为 None 时退化为旧行为（仅靠 max_rounds + timeout_secs 控制）。
+    /// `params.think_runtime` 是唯一的策略接入点：
+    /// - `Some`：每轮上报运行时快照，并装载 `builtin.think_exit.script` 做退出裁决
+    /// - `None`：不做策略裁决，仅靠 max_rounds + timeout_secs 控制
     pub(crate) async fn run_think_loop(
         &self,
         params: super::types::ThinkLoopParams<'_>,
@@ -317,6 +329,7 @@ impl RuntimeDomainImpl {
         let super::types::ThinkLoopParams {
             ctx,
             agent,
+            brain_dal: _brain_dal,
             scene,
             trace_id,
             initial_messages,
@@ -325,18 +338,36 @@ impl RuntimeDomainImpl {
             start_round,
             timeout_secs,
             think_runtime,
-            policy,
             progress,
             thinking_intensity_offset,
             force_intensity,
             usage,
             runtime,
+            reflex_inbox,
             silent,
         } = params;
 
         // 唤醒级用量：None = 本次循环独立计量（compact / intent / settle）
         let usage = usage.unwrap_or_else(super::types::WakeUsage::shared);
         let base = super::types::WakeUsage::snapshot(&usage);
+
+        // 退出裁决完全由脚本决定：按名从策略配置中心读 `builtin.think_exit.script`（`kind=script`）
+        // 并编译。缺失 / 类型不对 / 编译失败一律报错，不回退代码常量或规则集。
+        let policy: Option<Arc<dyn crate::pkg::policy::Policy>> = match think_runtime.as_ref() {
+            Some(rt) => {
+                let program = super::think_loop_policy_rules::load_exit_script(&ctx).await?;
+                let (init_facts, judgement) = exit_policy_inputs(agent);
+                Some(Arc::from(
+                    super::think_loop_policy_rules::build_script_exit_policy(
+                        program,
+                        init_facts,
+                        rt.cancel_flag(),
+                        judgement,
+                    ),
+                ))
+            }
+            None => None,
+        };
 
         // brain 统一在此解析：四个场景取的都是 agent.brain，
         // 不必让每个调用点各自判空一遍「大脑未唤醒」。
@@ -409,129 +440,16 @@ impl RuntimeDomainImpl {
 
         let think_future = async {
             let messages = initial_messages;
-            // 最后一条用户消息：路由的唯一输入；思考强度**不再**只靠它，
-            // 下方另有 `StrengthNodeContext` 把整个节点现场传进去。
+            // 最后一条用户消息：思考强度**不再**只靠它，下方另有
+            // `StrengthNodeContext` 把整个节点现场传进去。
             // ⚠️ compact / summary / settle 的这条 User 其实是整份拼装 Prompt
             // （不是用户原话），已在强度装配里按容量截断并标注语义。
-            // 取 owned String：路由分支要提前 `return` 带走 `messages`，不能同时持有借用。
             let last_user_text: Option<String> = messages.iter().rev().find_map(|m| match m {
                 ChatMessage::User { content } => Some(content.clone()),
-                // 批4 披露②：带图消息取文本 part（防小脑快判断静默跳过）
+                // 带图消息取文本 part（强度装配需要文本）
                 ChatMessage::UserMultimodal { text, .. } => Some(text.clone()),
                 _ => None,
             });
-            // ---- B3 小脑快判断路由（单点接线；四场景自动全覆盖）----
-            // 三层降级全部收敛为「静默跳过 = 现状」：无启用小脑、
-            // 800ms 超时/调用失败、低置信。只有 Direct 会改变流程（提前返回）。
-            if let Some(cerebellum) = brain.cerebellum.as_ref() {
-                log_info!(
-                    &ctx,
-                    "think_loop",
-                    "cerebellum route start, agent={}, provider={}",
-                    agent.po.id,
-                    cerebellum.id,
-                );
-                let route = cerebellum_router::route_with_default_dao(
-                    &ctx,
-                    &brain,
-                    last_user_text.as_deref(),
-                )
-                .await;
-                // 门与池是两条独立轨迹，耗时也分两列（合成一个数字会丢掉「谁慢」）
-                let gate_latency_ms = route.gate_latency_ms;
-                let pool_latency_ms = route.pool_latency_ms;
-                let decision = route.decision;
-                // 小脑留痕：结论与降级都要能在思考轨迹里被追问（细因在日志）
-                let (route_decision, route_confidence, route_degraded, route_applied) =
-                    match &decision {
-                        RouteDecision::Direct { confidence, .. } => (
-                            cerebellum_router::CHOICE_TRIVIAL_DIRECT.to_string(),
-                            Some(*confidence),
-                            None,
-                            true,
-                        ),
-                        RouteDecision::Proceed { confidence } => (
-                            cerebellum_router::CHOICE_CORTEX_NEEDED.to_string(),
-                            Some(*confidence),
-                            None,
-                            false,
-                        ),
-                        RouteDecision::Skip { reason } => (
-                            "skip".to_string(),
-                            None,
-                            Some(reason.as_str().to_string()),
-                            false,
-                        ),
-                    };
-                scope.cerebellum(ThinkTraceCerebellum::new(
-                    cerebellum_router::ENTRY_GATE_SCENE,
-                    route_decision,
-                    route_confidence,
-                    route_degraded.as_deref(),
-                    route_applied,
-                    gate_latency_ms,
-                ));
-                log_info!(
-                    &ctx,
-                    "think_loop",
-                    "cerebellum route done, agent={}, direct={}, proceed={}, skip={}",
-                    agent.po.id,
-                    matches!(decision, RouteDecision::Direct { .. }),
-                    matches!(decision, RouteDecision::Proceed { .. }),
-                    matches!(decision, RouteDecision::Skip { .. }),
-                );
-                match decision {
-                    // 入口门判无价值 → 候选池直回：跳过主循环提前返回
-                    RouteDecision::Direct {
-                        content,
-                        confidence,
-                        pool,
-                    } => {
-                        // 第二个决策点留痕（K1）：选出来了记 pool_N，回退记 pool_fallback
-                        let pool_applied =
-                            matches!(&pool, cerebellum_router::PoolReply::Picked { .. });
-                        let (pool_decision, pool_confidence, pool_degraded) = match &pool {
-                            cerebellum_router::PoolReply::Picked { id, confidence } => {
-                                (id.clone(), Some(*confidence), None)
-                            }
-                            cerebellum_router::PoolReply::Fallback { .. } => (
-                                "fallback".to_string(),
-                                None,
-                                Some(cerebellum_router::POOL_FALLBACK_DEGRADED.to_string()),
-                            ),
-                        };
-                        scope.cerebellum(ThinkTraceCerebellum::new(
-                            cerebellum_router::ENTRY_POOL_SCENE,
-                            pool_decision,
-                            pool_confidence,
-                            pool_degraded.as_deref(),
-                            pool_applied,
-                            pool_latency_ms,
-                        ));
-                        log_info!(
-                            &ctx,
-                            "think_loop",
-                            "cerebellum entry pool short-circuit, confidence={}, pool_applied={}",
-                            confidence,
-                            pool_applied
-                        );
-                        trace_finish_guard.set_reason("cerebellum_direct");
-                        return Ok(ThinkLoopResult::Final {
-                            content,
-                            messages,
-                            // 小脑直回没跑思考轮次：绝对轮次停在起点
-                            rounds_used: start_round,
-                        });
-                    }
-                    // 有价值：判了，但没有可执行动作 —— 不注入、不改消息序列。
-                    //
-                    // 路由层不再向 Prompt 推任何内容（K3 删 Inject）：「有价值」本来
-                    // 就等于「按原逻辑跑」，多推一条 System 只会平白多付 token。
-                    RouteDecision::Proceed { .. } => {}
-                    // 静默跳过 = 现状
-                    RouteDecision::Skip { .. } => {}
-                }
-            }
 
             // ---- 思考强度：小脑给相对偏移、按配置基准折算成 0–100 分 ----
             //
@@ -671,6 +589,7 @@ impl RuntimeDomainImpl {
                     usage,
                     base,
                     runtime,
+                    reflex_inbox,
                     trace_sink: scope.clone(),
                     silent,
                 },
@@ -704,11 +623,24 @@ impl RuntimeDomainImpl {
     }
 }
 
+/// 「第 0 案」记账 scene：小脑**装配为空**时的留痕归类
+///
+/// 为什么单独开一个 scene 而不复用业务场景：装配缺失不是「某场景降级」，而是
+/// 「本 run 根本没有小脑」这一上层事实。混进任何业务场景都会把该场景的降级率
+/// 算脏（分母里塞进一批根本没调用过的样本）。
+const BOOTSTRAP_SCENE: &str = "bootstrap";
+
+/// 「第 0 案」记账结论：`brain.cerebellum == None`（未装配 / 未启用小脑模型）
+///
+/// 与「装配了但本场景未触发」严格区分：后者在任何业务 scene 下都不会出现本条，
+/// 前者必然出现 —— 这正是本条留痕要回答的唯一问题。
+const BOOTSTRAP_NOT_ASSEMBLED: &str = "not_assembled";
+
 /// 装配为空时该写的「第 0 案」记账条目（`None` = 装配正常，不写）
 ///
 /// ## 为什么抽成纯函数而不是内联 `if`
 ///
-/// 这条留痕的价值全在「取值对不对」上：scene 写成 `entry_gate` 会把装配缺失
+/// 这条留痕的价值全在「取值对不对」上：scene 写成某个业务场景会把装配缺失
 /// 混进真场景的降级率，`applied = true` 会把「没参与判断」记成「生效」。内联在
 /// `run_think_loop` 里，这些取值只能靠读代码相信 —— 而该函数要 `Brain` +
 /// `RoundDeps` 才能跑起来（`ModelProviderPo` 没有 `Default`，重型 mock 只会让
@@ -719,8 +651,8 @@ impl RuntimeDomainImpl {
 fn bootstrap_not_assembled_item<T>(cerebellum: Option<&T>) -> Option<ThinkTraceCerebellum> {
     cerebellum.is_none().then(|| {
         ThinkTraceCerebellum::new(
-            cerebellum_router::BOOTSTRAP_SCENE,
-            cerebellum_router::BOOTSTRAP_NOT_ASSEMBLED,
+            BOOTSTRAP_SCENE,
+            BOOTSTRAP_NOT_ASSEMBLED,
             None,
             None,
             false,
@@ -729,6 +661,15 @@ fn bootstrap_not_assembled_item<T>(cerebellum: Option<&T>) -> Option<ThinkTraceC
     })
 }
 
+#[async_trait::async_trait]
+impl RuntimeThink for RuntimeDomainImpl {
+    async fn run_think_loop(
+        &self,
+        params: super::types::ThinkLoopParams<'_>,
+    ) -> Result<ThinkLoopResult> {
+        RuntimeDomainImpl::run_think_loop(self, params).await
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -849,9 +790,6 @@ mod tests {
         );
         assert_eq!(item.confidence, None, "没有判断就没有置信度");
         assert_eq!(item.latency_ms, None, "没有调用就没有时延");
-        // scene 与既有业务场景不得重叠（否则该场景的降级率被算脏）
-        assert_ne!(item.scene, cerebellum_router::ENTRY_GATE_SCENE);
-        assert_ne!(item.scene, cerebellum_router::ENTRY_POOL_SCENE);
     }
 
     #[test]

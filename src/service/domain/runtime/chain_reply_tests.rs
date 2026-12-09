@@ -1571,32 +1571,30 @@ fn prompt_carries_window_depth_and_fatigue_as_auxiliary() {
     assert!(INSTRUCTIONS.contains("仅作辅助参考"));
 }
 
-/// 场景级超时覆盖：chain_reply 声明 5000ms（严格高于全局缺省），不改全局缺省
+/// 场景级超时声明：chain_reply 显式声明 5000ms，与全局缺省统一口径
 #[test]
-fn scene_declares_a_5s_timeout_override() {
+fn scene_declares_a_5s_timeout() {
     assert_eq!(SCENE_TIMEOUT_MS, 5_000, "AMan 定谳：本场景请求小脑 5 秒");
     let reqs = policy(&triggered_facts()).prepare(&metrics_for(&triggered_facts()));
     assert_eq!(
         reqs[0].timeout_ms,
         Some(SCENE_TIMEOUT_MS),
-        "超时必须由场景显式声明（否则落回全局缺省 3000ms，链内多拉上下文的预算被砍 2 秒）"
+        "超时必须由场景显式声明，链内多拉上下文的预算固定在场景侧"
     );
 
     // 三钉字面断言：全局缺省 / 场景声明 / 两者差值，三个数字全部写死。
-    // 不做「常量 vs 常量」的比较 —— 那样只证「两值不等」，证不了「缺省被顺手
+    // 不做「常量 vs 常量」的比较 —— 那样只证「两值相等/不等」，证不了「缺省被顺手
     // 改成了别的值」（`ea06affb` 把缺省误落成 800 那次，正是靠字面断言在下一轮
-    // 被抓出来）。缺省值已由 AMan 续令（`01a1c5c9`）改为 3000ms，原「统一 5 秒」
-    // 作废；本场景声明仍是 5000ms 且必须**严格高于**缺省（差值为 0 说明 override
-    // 被摘掉，负值说明缺省被抬过了场景声明）。
+    // 被抓出来）。AMan 2026-12-07 统一把缺省与场景都定为 5000ms。
     assert_eq!(
         crate::service::dao::cerebellum::DEFAULT_CEREBELLUM_TIMEOUT_MS,
-        3_000,
-        "全局缺省必须是 3000ms（AMan 01a1c5c9 续令）：本场景 5 秒属场景级覆盖"
+        5_000,
+        "全局缺省必须是 5000ms（AMan 2026-12-07「统一都调到 5 秒」）"
     );
     assert_eq!(
         SCENE_TIMEOUT_MS - crate::service::dao::cerebellum::DEFAULT_CEREBELLUM_TIMEOUT_MS,
-        2_000,
-        "场景覆盖必须严格高于全局缺省（差值 2000ms 字面成立，摘掉 override 时立刻红）"
+        0,
+        "场景声明与全局缺省统一为 5000ms"
     );
 }
 

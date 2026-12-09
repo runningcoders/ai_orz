@@ -13,7 +13,7 @@ use common::error::{Result, bail_err, err};
 #[register_handler_tool(
     id = "create_tool",
     name = "Create Custom Tool",
-    description = "Create a custom HTTP or Shell tool with a name, description, config, parameters schema, and tags. Returns the new tool's id and metadata. Built-in tools cannot be created via this API. Agent-created tools may not carry reserved tags (neural/internal/admin).",
+    description = "Create a custom HTTP or Shell tool with a name, description, config, parameters schema, and tags. Returns the new tool's id and metadata. Built-in tools cannot be created via this API. Agent-created tools may not carry reserved tags (neural/internal/admin). IMPORTANT: both config and parameters_schema MUST be JSON objects, NEVER JSON-encoded strings. parameters_schema needs a top-level \"type\":\"object\" (e.g. {\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\"}},\"required\":[\"op\"]}); a string is rejected as 'parameters_schema 必须是 JSON 对象'. For no-argument tools use {\"type\":\"object\",\"properties\":{}}. Shell config example: {\"program\":\"/path/to/bin\",\"args_template\":[\"call\",\"{{args.op}}\"],\"timeout_ms\":5000} — pass the object itself, not a quoted/escaped copy.",
     params = "common::api::CreateToolRequest",
     tags = "tool_management"
 )]
@@ -49,7 +49,11 @@ pub async fn create_tool(
     // 工具级凭据声明统一契约：顶层字段归并进 config（各协议存储位置不变，
     // 但创建任何协议的工具都走同一入口；MCP 有独立声明属主，明确拒绝
     // （Builtin 由本函数更早的协议闸门拒绝，不经此处））
-    let mut config = params.config.clone().unwrap_or_default();
+    // 模型可能把整个 config 传成转义 JSON 字符串（与 parameters_schema 同类问题）；
+    // 必须在凭据归并前还原，否则字符串会一路存进 DB，直到 shell_tool 反序列化才暴露。
+    let mut config = common::models::normalize_tool_config(params.config.as_ref())
+        .map_err(|msg| err!(InvalidRequest, "{}", msg))?
+        .unwrap_or_default();
     common::models::apply_credential_requirements(
         &mut config,
         params.credential_requirements.as_deref(),

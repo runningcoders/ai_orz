@@ -278,6 +278,49 @@ fn schedule_tools_are_neural_reachable() {
     }
 }
 
+/// 护栏：reflex 自切工具必须对所有 Agent 可达（neural + reflex）。
+///
+/// 它们只挂 `reflex` 时会掉进和日程工具一样的死工具陷阱：
+/// `reflex` 不在 `BASE_AGENT_PACKS` / `installed_tags` ⇒ 工具面里看不到；
+/// 而 `ThinkingScene::Reflex` 白名单也包含 neural，不冲突。
+#[test]
+fn reflex_self_switch_tools_are_reachable() {
+    let registry = crate::pkg::tool_registry::get_registry();
+    for id in ["enter_reflex", "exit_reflex"] {
+        let factory = registry
+            .get_builtin_factory(id)
+            .unwrap_or_else(|| panic!("builtin tool {} not registered", id));
+        let tags = factory.create_po().get_tags();
+        assert!(
+            tags.iter().any(|t| t == "neural") && tags.iter().any(|t| t == "reflex"),
+            "{id} 必须带 neural + reflex tag（否则 Agent 无法自行切换模式）。实际 tags={tags:?}"
+        );
+    }
+}
+
+/// 护栏：Reflex 产物链路的「写索引 + 注册发布」必须对同一批 Agent 可达。
+///
+/// `reflex_tail` 要求先 `fs_write` 落索引、再 `register_artifact_from_path`
+/// 注册触发编译发布。前者只带 `fs`；后者原先只带 `project_management`，
+/// 两个包在预置 Agent 上没有交集 ⇒ 发布步骤全是空引导且不报错（工具不在
+/// 工具面里）。给注册工具同挂 `fs` 后，装了 fs 包的 Agent 同时拿到两端。
+#[test]
+fn reflex_artifact_publish_chain_is_reachable_with_fs_pack() {
+    let registry = crate::pkg::tool_registry::get_registry();
+    // fs_* 由 `pkg::init()` 注册，单测单独跑时不会走初始化；这里显式补齐（幂等）。
+    crate::pkg::tool_registry::builtin::register_all(registry);
+    for id in ["fs_read", "fs_write", "register_artifact_from_path"] {
+        let factory = registry
+            .get_builtin_factory(id)
+            .unwrap_or_else(|| panic!("tool {id} not registered"));
+        let tags = factory.create_po().get_tags();
+        assert!(
+            tags.iter().any(|t| t == "fs"),
+            "{id} 必须带 fs tag（Reflex 产物链路：写文件 + 注册产物同包可达）。实际 tags={tags:?}"
+        );
+    }
+}
+
 #[test]
 fn message_tools_are_neural_reachable() {
     let registry = crate::pkg::tool_registry::get_registry();
@@ -658,5 +701,69 @@ fn probe_and_propose_stay_consistent_on_config_health() {
                 bin
             );
         }
+    }
+}
+
+/// 护栏：脚本片段工具必须对**装了技能管理包**的 Agent 可达。
+///
+/// 背景与消息类工具同源（工具面 = 绑定工具 ∪ tag(`neural` ∪ `installed_tags`)）：
+/// 片段工具最初只挂 `policy` / `script`，这两个 tag 从未进 `BASE_AGENT_PACKS`、
+/// 也不在任何 Agent 的 `installed_tags` ⇒ 工具面里根本没有它们，Agent 只能继续
+/// 把同一段解析逻辑复制到每个脚本里 —— 静默失效，不报错。
+///
+/// 归 `skill_management` 而不是 `neural`：片段是**技能侧脚本资产**，与
+/// `update_skill_file_content` 同一条写链路；`skill_management` 在 `BASE_AGENT_PACKS`
+/// 里（出生自带），因此四个工具的可达性天然一致。
+///
+/// 两个 tag 各自管一件事，缺一不可：
+/// - `skill_management`（在 `BASE_AGENT_PACKS`，出生自带）⇒ 进 Agent **工具面**；
+/// - `policy`（`ThinkingScene::Reflex` 白名单成员）⇒ 进**复盘期的场景过滤**。
+///   不用 `self_evolution` 复用：那是 Reflex 写回技能的最小集，而片段是**跨技能
+///   共享资产**，粒度不同，必须能分别演进（放开片段不该连带放开技能增删）。
+///
+/// 背景：写入侧只有 `policy_sets`（内置脚本，仅 seed 可写）和技能绑定的
+/// `<game_id>.script`（只服务单个技能）。片段是唯一的共享出口，复盘时若拿不到
+/// 这组工具，Agent 只能把同一段解析逻辑复制进每个脚本。
+#[test]
+fn policy_fragment_tools_are_reachable_via_skill_management() {
+    use common::enums::ThinkingScene;
+
+    let registry = crate::pkg::tool_registry::get_registry();
+    for id in [
+        "save_policy_fragment",
+        "list_policy_fragments",
+        "get_policy_fragment",
+        "disable_policy_fragment",
+    ] {
+        let factory = registry
+            .get_builtin_factory(id)
+            .unwrap_or_else(|| panic!("片段工具 {} 未注册", id));
+        let tags = factory.create_po().get_tags();
+        // 工具面（绑定 ∪ neural ∪ installed_tags）
+        assert!(
+            tags.iter().any(|tag| tag == "skill_management"),
+            "{} 必须挂 skill_management，否则装了该包的 Agent 也看不到它：{:?}",
+            id,
+            tags
+        );
+        // 场景过滤：复盘期要能沉淀片段，因此必须在 Reflex 白名单里
+        assert!(
+            tags.iter().any(|tag| tag == "policy"),
+            "{} 必须挂 policy，否则 Reflex 复盘场景会把它过滤掉（沉淀不回片段库）：{:?}",
+            id,
+            tags
+        );
+        assert!(
+            ThinkingScene::Reflex.is_tool_allowed(&tags),
+            "{} 必须在 Reflex 场景可用（复盘期沉淀可复用片段）：{:?}",
+            id,
+            tags
+        );
+        assert!(
+            ThinkingScene::Awaken.is_tool_allowed(&tags),
+            "{} 必须在作者期（Awaken，绑定即权限）可用：{:?}",
+            id,
+            tags
+        );
     }
 }

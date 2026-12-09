@@ -98,6 +98,7 @@ impl ToolCallDao for ToolCallDaoImpl {
         // ⚠️ 判定只看 `call_id`：它是一次调用的唯一身份（UUID v7），**不按 tool_id 收窄** ——
         // 收窄会让「同一 call_id 落在别的工具名下」的历史行查不到，等于把幂等做成半个。
         if business_specified
+            && !ctx.call_profile().is_lightweight()
             && let Ok(Some(history)) =
                 crate::pkg::tool_tracing::logger::ToolCallLogger::get().read_call_by_id(&call_id)
             && history.status == ToolCallStatus::Completed
@@ -115,7 +116,11 @@ impl ToolCallDao for ToolCallDaoImpl {
 
         // 运行时细节：调用开始事件（意图 + 入参），与结束的 ToolExecEvent 配对。
         // 仅 Agent 发起的调用才上报：用户直调没有思考图可挂。
-        if let Some(agent_id) = ctx.agent_id().cloned() {
+        // ⚠️ 轻量链路（Reflex 每 tick 调用）跳过：高频下几秒就能写满日志；
+        // entry 仍构造返回，调用方拿得到完整结果，只是不留 AOP 痕迹。
+        if !ctx.call_profile().is_lightweight()
+            && let Some(agent_id) = ctx.agent_id().cloned()
+        {
             let started_event = crate::models::events::tool_started::tool_started_event(
                 &agent_id,
                 &call_id,
@@ -197,14 +202,17 @@ impl ToolCallDao for ToolCallDaoImpl {
         }
 
         // 发布 AOP ToolExecEvent（同步消费：日志写入 + 统计记录）
-        let event = ToolExecEvent::new(
-            entry.clone(),
-            ctx.organization_id().cloned(),
-            ctx.user_id().cloned(),
-            args_len,
-            result_len,
-        );
-        crate::pkg::aop::publish(&ctx, event).await;
+        // 轻量链路跳过：无落盘记录，失败分支因此也不能挂 trace_ref（见下）。
+        if !ctx.call_profile().is_lightweight() {
+            let event = ToolExecEvent::new(
+                entry.clone(),
+                ctx.organization_id().cloned(),
+                ctx.user_id().cloned(),
+                args_len,
+                result_len,
+            );
+            crate::pkg::aop::publish(&ctx, event).await;
+        }
 
         match result {
             Ok(value) => Ok((value, entry)),
@@ -216,14 +224,17 @@ impl ToolCallDao for ToolCallDaoImpl {
                     error.to_string(),
                 )
                 .with_source(error);
-                // 失败时 entry 被 consume 构造 trace_ref，Error 已携带 trace_ref
-                let trace_ref = ToolCallTraceRef {
-                    tool_id: entry.tool_id.clone(),
-                    call_id: entry.call_id.clone(),
-                };
-                let mut field = common::error::ErrorField::new();
-                field.set_trace_ref(trace_ref);
-                err = err.with_field(field);
+                // 失败时 entry 被 consume 构造 trace_ref，Error 已携带 trace_ref。
+                // ⚠️ 轻量链路没落盘，挂 trace_ref 会指向不存在的记录（悬空引用）。
+                if !ctx.call_profile().is_lightweight() {
+                    let trace_ref = ToolCallTraceRef {
+                        tool_id: entry.tool_id.clone(),
+                        call_id: entry.call_id.clone(),
+                    };
+                    let mut field = common::error::ErrorField::new();
+                    field.set_trace_ref(trace_ref);
+                    err = err.with_field(field);
+                }
                 Err(err.into())
             }
         }

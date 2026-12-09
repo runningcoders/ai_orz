@@ -33,9 +33,20 @@ pub struct IntentAnalysis {
     /// 例如：["\"上次那个方案\" → project=proj_123, task=task_456"]
     #[serde(default)]
     pub resolutions: Vec<String>,
-    /// 检索补充上下文摘要（search_memory/recommend_seed_nodes 结果）
+    /// 大脑在意图阶段按本体组织检索后精选出的**最相关知识集合**。
+    ///
+    /// 每条是「结论 + 来源（node_id / message_id / 关系链）」的短摘要，只保留
+    /// 后续阶段真正用得上的部分；Phase 2 直接消费本字段，系统不再机械宽召回
+    /// 覆盖它。直答分支必须为空。
     #[serde(default)]
     pub retrieved_context: Vec<String>,
+    /// 大脑在意图阶段精选的**相关技能集合**。
+    ///
+    /// 每条是「skill_id + 名称 + 为什么本轮用得上」的短摘要，只保留后续阶段
+    /// 真正要读全文 / 要遵循的技能；Phase 2 直接消费本字段，系统不再机械
+    /// 召回 `thinking_method` 技能覆盖它。直答分支必须为空。
+    #[serde(default)]
+    pub related_skills: Vec<String>,
     /// 需要进一步追问澄清的问题（空列表 = 理解充分）
     #[serde(default)]
     pub need_clarification: Vec<String>,
@@ -54,6 +65,19 @@ impl IntentAnalysis {
     /// 是否在意图阶段就给出了最终答复（非空即直答）
     pub fn has_direct_answer(&self) -> bool {
         !self.direct_answer.trim().is_empty()
+    }
+
+    /// 标记「意图预分析未完成」并给 Phase 2 留一句自主检索提示。
+    ///
+    /// 用于 gate skip / 解析失败 / 小循环失败 / 修订失败等降级路径：这些路径下
+    /// `retrieved_context` / `related_skills` 为空，而 Phase 2 不再按 `key_terms`
+    /// 机械兜底检索，必须明确提醒大脑自己按本体词表取知识，否则会静默空跑。
+    /// 幂等：重复调用不叠加提示行；直答分支不调（它不进 Phase 2）。
+    pub fn mark_unanalyzed(&mut self) {
+        const HINT: &str = "⚠️ 本轮意图预分析未完成（成本门跳过或解析降级），未预取相关知识与技能；请按【本体词表】自行用 search_memory / search_skills 检索所需信息，不要假定系统已替你检索。";
+        if !self.retrieved_context.iter().any(|line| line == HINT) {
+            self.retrieved_context.push(HINT.to_string());
+        }
     }
 
     /// 意图识别产出的「后续阶段思考强度动态偏移」（分）
@@ -130,6 +154,35 @@ mod tests {
             confidence,
             ..Default::default()
         }
+    }
+
+    /// 降级提示：空集合补一行、幂等不叠加、正常集合不被污染。
+    #[test]
+    fn mark_unanalyzed_adds_one_hint_idempotently() {
+        let mut degraded = IntentAnalysis::default();
+        assert!(degraded.retrieved_context.is_empty());
+        degraded.mark_unanalyzed();
+        assert_eq!(degraded.retrieved_context.len(), 1);
+        assert!(degraded.retrieved_context[0].contains("search_memory"));
+        degraded.mark_unanalyzed();
+        assert_eq!(
+            degraded.retrieved_context.len(),
+            1,
+            "重复调用不叠加提示行（修订失败可能二次降级）"
+        );
+
+        let mut healthy = IntentAnalysis {
+            retrieved_context: vec!["大脑精选的知识".to_string()],
+            related_skills: vec!["sk_123".to_string()],
+            ..Default::default()
+        };
+        healthy.mark_unanalyzed();
+        assert_eq!(
+            healthy.retrieved_context.len(),
+            2,
+            "正常路径只补提示，不清空精选集合"
+        );
+        assert_eq!(healthy.retrieved_context[0], "大脑精选的知识");
     }
 
     /// 低置信优先：连意图都没把握时一律提强度（即使类型看着像闲聊）

@@ -7,7 +7,7 @@
 > 覆盖三个层：`A-设计`（为什么）· `B-落地方案`（要去哪）· `C-知识`（是什么）。
 > 机器可读版见 `INDEX.json`；Agent 实现需求请从 `docs/AGENT_GUIDE.md` 进入。
 
-**合计 683 篇 / 14,463,716 B**，分布于 15 个模块。
+**合计 684 篇 / 14,499,532 B**，分布于 15 个模块。
 
 ## 模块概览
 
@@ -15,15 +15,15 @@
 |---|---:|---:|---:|---:|---:|
 | [00-总览与架构](#00-总览与架构) | 0 | 2 | 35 | 37 | 652,418 |
 | [01-组织与权限](#01-组织与权限) | 4 | 7 | 36 | 47 | 906,320 |
-| [02-Agent运行时](#02-agent运行时) | 11 | 16 | 19 | 46 | 1,289,116 |
+| [02-Agent运行时](#02-agent运行时) | 11 | 17 | 19 | 47 | 1,311,193 |
 | [03-记忆系统](#03-记忆系统) | 1 | 4 | 13 | 18 | 385,379 |
-| [04-对话与消息](#04-对话与消息) | 8 | 9 | 21 | 38 | 914,283 |
+| [04-对话与消息](#04-对话与消息) | 8 | 9 | 21 | 38 | 916,405 |
 | [05-任务与项目](#05-任务与项目) | 7 | 11 | 53 | 71 | 1,289,911 |
-| [06-工具与技能](#06-工具与技能) | 11 | 14 | 52 | 77 | 1,824,062 |
+| [06-工具与技能](#06-工具与技能) | 11 | 14 | 52 | 77 | 1,824,748 |
 | [07-外部Agent(A2A)](#07-外部agenta2a) | 3 | 3 | 20 | 26 | 515,641 |
 | [08-搜索](#08-搜索) | 5 | 10 | 21 | 36 | 853,895 |
 | [09-统计与监控](#09-统计与监控) | 3 | 6 | 8 | 17 | 299,745 |
-| [10-异步基建(AOP)](#10-异步基建aop) | 3 | 3 | 32 | 38 | 787,861 |
+| [10-异步基建(AOP)](#10-异步基建aop) | 3 | 3 | 32 | 38 | 798,792 |
 | [11-前端应用](#11-前端应用) | 4 | 31 | 49 | 84 | 1,970,531 |
 | [12-基础设施与部署](#12-基础设施与部署) | 5 | 5 | 79 | 89 | 1,674,853 |
 | [13-数据模型](#13-数据模型) | 5 | 4 | 39 | 48 | 886,491 |
@@ -151,18 +151,18 @@
 | # | 页面 | 状态 | 字节 |
 |---:|---|---|---:|
 | 1 | [Agent 循环驱动引擎设计](<02-Agent运行时/A-设计/agent_loop_engine_design.md>) | 已废弃 | 36,120 |
-| 2 | [决策型策略设计（策略引擎承载小脑场景）](<02-Agent运行时/A-设计/cerebellum_decision_strategy_design.md>) | 现行 | 24,591 |
+| 2 | [决策型策略设计（策略引擎承载小脑场景）](<02-Agent运行时/A-设计/cerebellum_decision_strategy_design.md>) | 现行 | 24,633 |
 | 3 | [思考循环中的新输入收集与意图回退设计（可中断唤醒）](<02-Agent运行时/A-设计/inbox_poll_and_intent_revision_design.md>) | 现行 | 28,424 |
 | 4 | [意图感知两阶段唤醒设计](<02-Agent运行时/A-设计/intent_aware_two_stage_awaken_design.md>) | 已废弃 | 27,455 |
 | 5 | [运行时数据总线设计（收集、移交与写穿）](<02-Agent运行时/A-设计/runtime_data_bus_design.md>) | 现行 | 15,829 |
 | 6 | [Runtime Domain 设计](<02-Agent运行时/A-设计/runtime_design.md>) | 现行 | 143,315 |
 | 7 | [Runtime Domain 推进路线图](<02-Agent运行时/A-设计/runtime_domain_roadmap.md>) | 已废弃 | 31,664 |
 | 8 | [思考生命周期设计（Think Lifecycle）](<02-Agent运行时/A-设计/think_lifecycle_design.md>) | 现行 | 43,584 |
-| 9 | [思考图引擎改造设计（Awaken 主思考路径节点化）](<02-Agent运行时/A-设计/thinking_graph_engine_design.md>) | 落地中 | 10,207 |
+| 9 | [思考图引擎改造设计（Awaken 主思考路径节点化）](<02-Agent运行时/A-设计/thinking_graph_engine_design.md>) | 落地中 | 10,531 |
 | 10 | [Agent 思考运行时 + 策略引擎设计](<02-Agent运行时/A-设计/thinking_task_policy_engine_design.md>) | 现行 | 47,942 |
-| 11 | [两阶段唤醒 Prompt 追加化与前缀缓存设计](<02-Agent运行时/A-设计/two_stage_append_only_prompt_design.md>) | 现行 | 24,512 |
+| 11 | [两阶段唤醒 Prompt 追加化与前缀缓存设计](<02-Agent运行时/A-设计/two_stage_append_only_prompt_design.md>) | 现行 | 24,690 |
 
-#### B 落地方案（plan，16 篇）
+#### B 落地方案（plan，17 篇）
 
 | # | 页面 | 状态 | 字节 |
 |---:|---|---|---:|
@@ -170,18 +170,19 @@
 | 2 | [Agent 循环驱动引擎 Implementation Plan](<02-Agent运行时/B-落地方案/Agent 循环驱动引擎实施计划.md>) | 已完成 | 13,799 |
 | 3 | [AgentRuntimeInfo 业务上下文扩展 Implementation Plan](<02-Agent运行时/B-落地方案/AgentRuntimeInfo 业务上下文扩展（执行蓝图）.md>) | 已完成 | 18,189 |
 | 4 | [Agent运行时上下文扩展](<02-Agent运行时/B-落地方案/Agent运行时上下文扩展.md>) | 已完成 | 8,359 |
-| 5 | [Rig 0.34 → 0.41 Upgrade Implementation Plan](<02-Agent运行时/B-落地方案/Rig 0.34 → 0.41 Upgrade（执行蓝图）.md>) | 已完成 | 36,316 |
-| 6 | [Runtime API + exit_reason 持久化 Implementation Plan](<02-Agent运行时/B-落地方案/Runtime API + exit_reason 持久化（执行蓝图）.md>) | 已完成 | 27,084 |
-| 7 | [两阶段唤醒Prompt追加化](<02-Agent运行时/B-落地方案/两阶段唤醒Prompt追加化.md>) | 已完成 | 11,715 |
-| 8 | [两阶段唤醒：IntentAnalyze+Awaken正式执行](<02-Agent运行时/B-落地方案/两阶段唤醒：IntentAnalyze+Awaken正式执行.md>) | 已完成 | 12,615 |
-| 9 | [唤醒上下文注入 + 沉睡沉淀约束改造](<02-Agent运行时/B-落地方案/唤醒上下文与睡眠约束.md>) | 已完成 | 20,586 |
-| 10 | [思考图引擎改造实施计划](<02-Agent运行时/B-落地方案/思考图引擎改造.md>) | 进行中 | 34,989 |
-| 11 | [意图感知两阶段唤醒 Implementation Plan](<02-Agent运行时/B-落地方案/意图感知两阶段唤醒（执行蓝图）.md>) | 已完成 | 67,595 |
-| 12 | [移除 rig 依赖与 Cortex 层扁平化重构](<02-Agent运行时/B-落地方案/移除rig依赖与向量存储后端解耦.md>) | 已完成 | 19,703 |
-| 13 | [策略引擎 + AgentThinkRuntime Implementation Plan](<02-Agent运行时/B-落地方案/策略引擎 + AgentThinkRuntime（执行蓝图）.md>) | 已完成 | 37,226 |
-| 14 | [策略引擎与思考运行时策略增强](<02-Agent运行时/B-落地方案/策略引擎与思考运行时策略增强.md>) | 已完成 | 14,329 |
-| 15 | [运行时API可观测与退出原因字段](<02-Agent运行时/B-落地方案/运行时API可观测与退出原因字段.md>) | 已完成 | 14,562 |
-| 16 | [运行时问题修复](<02-Agent运行时/B-落地方案/运行时问题修复.md>) | 已完成 | 12,191 |
+| 5 | [Reflex 测试游戏包设计：CLI 网格游戏经 MCP 端到端验证](<02-Agent运行时/B-落地方案/Reflex 测试游戏包设计：CLI 网格游戏经 MCP 端到端验证.md>) | 进行中 | 9,934 |
+| 6 | [Rig 0.34 → 0.41 Upgrade Implementation Plan](<02-Agent运行时/B-落地方案/Rig 0.34 → 0.41 Upgrade（执行蓝图）.md>) | 已完成 | 36,316 |
+| 7 | [Runtime API + exit_reason 持久化 Implementation Plan](<02-Agent运行时/B-落地方案/Runtime API + exit_reason 持久化（执行蓝图）.md>) | 已完成 | 27,084 |
+| 8 | [两阶段唤醒Prompt追加化](<02-Agent运行时/B-落地方案/两阶段唤醒Prompt追加化.md>) | 已完成 | 11,715 |
+| 9 | [两阶段唤醒：IntentAnalyze+Awaken正式执行](<02-Agent运行时/B-落地方案/两阶段唤醒：IntentAnalyze+Awaken正式执行.md>) | 已完成 | 12,615 |
+| 10 | [唤醒上下文注入 + 沉睡沉淀约束改造](<02-Agent运行时/B-落地方案/唤醒上下文与睡眠约束.md>) | 已完成 | 20,586 |
+| 11 | [思考图引擎改造实施计划](<02-Agent运行时/B-落地方案/思考图引擎改造.md>) | 进行中 | 35,447 |
+| 12 | [意图感知两阶段唤醒 Implementation Plan](<02-Agent运行时/B-落地方案/意图感知两阶段唤醒（执行蓝图）.md>) | 已完成 | 67,595 |
+| 13 | [移除 rig 依赖与 Cortex 层扁平化重构](<02-Agent运行时/B-落地方案/移除rig依赖与向量存储后端解耦.md>) | 已完成 | 19,703 |
+| 14 | [策略引擎 + AgentThinkRuntime Implementation Plan](<02-Agent运行时/B-落地方案/策略引擎 + AgentThinkRuntime（执行蓝图）.md>) | 已完成 | 37,226 |
+| 15 | [策略引擎与思考运行时策略增强](<02-Agent运行时/B-落地方案/策略引擎与思考运行时策略增强.md>) | 已完成 | 14,329 |
+| 16 | [运行时API可观测与退出原因字段](<02-Agent运行时/B-落地方案/运行时API可观测与退出原因字段.md>) | 已完成 | 14,562 |
+| 17 | [运行时问题修复](<02-Agent运行时/B-落地方案/运行时问题修复.md>) | 已完成 | 12,191 |
 
 #### C 知识（wiki，19 篇）
 
@@ -196,16 +197,16 @@
 | 7 | [Intent 感知两阶段唤醒：IntentAnalyze Phase1 七字段意图分析 + 6 级 JSON 降级兜底 + Awaken Phase2](<02-Agent运行时/C-知识/Intent 感知两阶段唤醒：IntentAnalyze Phase1 七字段意图分析 + 6 级 JSON 降级兜底 + Awaken Phase2 正式执行串联/Intent 感知两阶段唤醒：IntentAnalyze Phase1 七字段意图分析 + 6 级 JSON 降级兜底 + Awaken Phase2 正式执行串联.md>) | 28,014 |
 | 8 | [ThinkTrace 轮级轨迹：JSONL 落盘 + query_think_traces 作用域守门 + 轮次时间线与轨迹面板](<02-Agent运行时/C-知识/ThinkTrace 轮级轨迹：JSONL 落盘 + query_think_traces 作用域守门 + 轮次时间线与轨迹面板/ThinkTrace 轮级轨迹：JSONL 落盘 + query_think_traces 作用域守门 + 轮次时间线与轨迹面板.md>) | 13,626 |
 | 9 | [小脑快判断（Cerebellum）：System One 协议 DTO + SystemOneCerebellumDao client + 默认小脑获取 + 运行时快判断路由三分类](<02-Agent运行时/C-知识/小脑快判断（Cerebellum）：System One 协议 DTO + SystemOneCerebellumDao client + 默认小脑获取 + 运行时快判断路由三分类/小脑快判断（Cerebellum）：System One 协议 DTO + SystemOneCerebellumDao client + 默认小脑获取 + 运行时快判断路由三分类.md>) | 18,042 |
-| 10 | [小脑快判断（System One）](<02-Agent运行时/C-知识/小脑快判断（System One）.md>) | 52,297 |
+| 10 | [小脑快判断（System One）](<02-Agent运行时/C-知识/小脑快判断（System One）.md>) | 53,977 |
 | 11 | [工具绑定管理](<02-Agent运行时/C-知识/工具绑定管理.md>) | 15,638 |
 | 12 | [思考循环异常退出兜底总结与错误上报结构化](<02-Agent运行时/C-知识/思考循环异常退出兜底总结与错误上报结构化/思考循环异常退出兜底总结与错误上报结构化.md>) | 4,735 |
 | 13 | [思考运行时前端观测：runtime-status cancel-thinking runtime-list 接口与 runtime_panel 组件](<02-Agent运行时/C-知识/思考运行时前端观测：runtime-status cancel-thinking runtime-list 接口与 runtime_panel 组件/思考运行时前端观测：runtime-status cancel-thinking runtime-list 接口与 runtime_panel 组件.md>) | 13,082 |
 | 14 | [技能包管理](<02-Agent运行时/C-知识/技能包管理.md>) | 30,369 |
-| 15 | [策略引擎与 Shell 拦截层](<02-Agent运行时/C-知识/策略引擎与 Shell 拦截层.md>) | 35,017 |
-| 16 | [策略引擎：Policy trait + PolicyGroup 嵌套组合 + policy_set! 宏声明式写法 + PolicyAction 动作上浮 + Shell 拦截层 + PolicyAction 动作上浮 + Shell 拦截层](<02-Agent运行时/C-知识/策略引擎：Policy trait + PolicyGroup 嵌套组合 + policy_set! 宏声明式写法 + PolicyAction 动作上浮 + Shell 拦截层/策略引擎：Policy trait + PolicyGroup 嵌套组合 + policy_set! 宏声明式写法 + PolicyAction 动作上浮 + Shell 拦截层.md>) | 15,003 |
+| 15 | [策略引擎与 Shell 拦截层](<02-Agent运行时/C-知识/策略引擎与 Shell 拦截层.md>) | 42,103 |
+| 16 | [策略引擎：Policy trait + PolicyGroup 嵌套组合 + policy_set! 宏声明式写法 + PolicyAction 动作上浮 + Shell 拦截层 + PolicyAction 动作上浮 + Shell 拦截层](<02-Agent运行时/C-知识/策略引擎：Policy trait + PolicyGroup 嵌套组合 + policy_set! 宏声明式写法 + PolicyAction 动作上浮 + Shell 拦截层/策略引擎：Policy trait + PolicyGroup 嵌套组合 + policy_set! 宏声明式写法 + PolicyAction 动作上浮 + Shell 拦截层.md>) | 17,139 |
 | 17 | [记忆系统管理](<02-Agent运行时/C-知识/记忆系统管理.md>) | 36,203 |
 | 18 | [运行时诊断工具注册为 Agent 可调用工具：runtime-status cancel-thinking runtime-list 三接口工具化](<02-Agent运行时/C-知识/运行时诊断工具注册为 Agent 可调用工具：runtime-status cancel-thinking runtime-list 三接口工具化/运行时诊断工具注册为 Agent 可调用工具：runtime-status cancel-thinking runtime-list 三接口工具化.md>) | 13,011 |
-| 19 | [运行时领域](<02-Agent运行时/C-知识/运行时领域.md>) | 59,272 |
+| 19 | [运行时领域](<02-Agent运行时/C-知识/运行时领域.md>) | 59,511 |
 
 ### 03-记忆系统
 
@@ -248,7 +249,7 @@
 
 | # | 页面 | 状态 | 字节 |
 |---:|---|---|---:|
-| 1 | [Agent 间协作压力（链深度 + 信息疲劳度）可复用组件设计](<04-对话与消息/A-设计/collaboration_pressure_design.md>) | 现行 | 18,872 |
+| 1 | [Agent 间协作压力（链深度 + 信息疲劳度）可复用组件设计](<04-对话与消息/A-设计/collaboration_pressure_design.md>) | 现行 | 19,154 |
 | 2 | [飞书（Lark）渠道集成设计 —— 长连接协议对齐版](<04-对话与消息/A-设计/lark_channel_integration_design.md>) | 现行 | 8,859 |
 | 3 | [lark-cli 集成与飞书渠道多应用化设计](<04-对话与消息/A-设计/lark_cli_integration.md>) | 已废弃 | 16,194 |
 | 4 | [消息渠道设计文档](<04-对话与消息/A-设计/message_channel_design.md>) | 已废弃 | 30,889 |
@@ -286,7 +287,7 @@
 | 9 | [实时推送](<04-对话与消息/C-知识/实时推送.md>) | 22,204 |
 | 10 | [微信 iLink 专属渠道](<04-对话与消息/C-知识/微信 iLink 专属渠道.md>) | 38,871 |
 | 11 | [微信 iLink 专属渠道闭环（wechat_dal + ilink_dao + inbound_state + 授权流程）](<04-对话与消息/C-知识/微信 iLink 专属渠道闭环：wechat_dal + ilink_dao + inbound_state + 授权流程/微信 iLink 专属渠道闭环：wechat_dal + ilink_dao + inbound_state + 授权流程.md>) | 23,805 |
-| 12 | [消息交互与SSE推送：MessageDomain双能力 + AgentLoopConsumer循环 + 多渠道出站5类](<04-对话与消息/C-知识/消息交互与SSE推送：MessageDomain双能力 + AgentLoopConsumer循环 + 多渠道出站5类/消息交互与SSE推送：MessageDomain双能力 + AgentLoopConsumer循环 + 多渠道出站5类.md>) | 46,104 |
+| 12 | [消息交互与SSE推送：MessageDomain双能力 + AgentLoopConsumer循环 + 多渠道出站5类](<04-对话与消息/C-知识/消息交互与SSE推送：MessageDomain双能力 + AgentLoopConsumer循环 + 多渠道出站5类/消息交互与SSE推送：MessageDomain双能力 + AgentLoopConsumer循环 + 多渠道出站5类.md>) | 46,320 |
 | 13 | [消息出站引用回复：thread_id 继承 + ReplyTarget 反查父消息 + 飞书 reply 端点 + 静默降级](<04-对话与消息/C-知识/消息出站引用回复：thread_id 继承 + ReplyTarget 反查父消息 + 飞书 reply 端点 + 静默降级/消息出站引用回复：thread_id 继承 + ReplyTarget 反查父消息 + 飞书 reply 端点 + 静默降级.md>) | 9,478 |
 | 14 | [消息处理核心](<04-对话与消息/C-知识/消息处理核心.md>) | 21,767 |
 | 15 | [消息渠道入站适配中台（MessageInboundAdapter + Registry + 生命周期）](<04-对话与消息/C-知识/消息渠道入站适配中台：MessageInboundAdapter trait + MessageAdapterRegistry 全局注册 + start_all stop_all 生命周期/消息渠道入站适配中台：MessageInboundAdapter trait + MessageAdapterRegistry 全局注册 + start_all stop_all 生命周期.md>) | 46,227 |
@@ -294,7 +295,7 @@
 | 17 | [消息渠道适配器](<04-对话与消息/C-知识/消息渠道适配器.md>) | 33,875 |
 | 18 | [消息管理](<04-对话与消息/C-知识/消息管理.md>) | 20,082 |
 | 19 | [消息系统（业务功能层）](<04-对话与消息/C-知识/消息系统.md>) | 22,683 |
-| 20 | [消息领域](<04-对话与消息/C-知识/消息领域.md>) | 44,613 |
+| 20 | [消息领域](<04-对话与消息/C-知识/消息领域.md>) | 46,237 |
 | 21 | [邮箱渠道全链路：SMTP 出站 + IMAP 入站 + EmailBot 身份凭证类型](<04-对话与消息/C-知识/邮箱渠道全链路：SMTP 出站 + IMAP 入站 + EmailBot 身份凭证类型/邮箱渠道全链路：SMTP 出站 + IMAP 入站 + EmailBot 身份凭证类型.md>) | 11,894 |
 
 ### 05-任务与项目
@@ -436,7 +437,7 @@
 | 8 | [MCP 协议工具](<06-工具与技能/C-知识/MCP 协议工具.md>) | 17,838 |
 | 9 | [MCP 工具集成（代码落地层）](<06-工具与技能/C-知识/MCP 工具集成.md>) | 15,825 |
 | 10 | [MCP 服务器集成](<06-工具与技能/C-知识/MCP 服务器集成.md>) | 19,624 |
-| 11 | [Shell 工具全链路：shell_exec 内置执行 + shell_policy 策略拦截 + shell_tool 声明式注册](<06-工具与技能/C-知识/Shell 工具全链路：shell_tool 注册 + shell_policy 拦截 + shell_exec 执行/Shell 工具全链路：shell_tool 注册 + shell_policy 拦截 + shell_exec 执行.md>) | 17,671 |
+| 11 | [Shell 工具全链路：shell_exec 内置执行 + shell_policy 策略拦截 + shell_tool 声明式注册](<06-工具与技能/C-知识/Shell 工具全链路：shell_tool 注册 + shell_policy 拦截 + shell_exec 执行/Shell 工具全链路：shell_tool 注册 + shell_policy 拦截 + shell_exec 执行.md>) | 18,357 |
 | 12 | [Shell 执行工具 (shell_exec)](<06-工具与技能/C-知识/Shell 执行工具 (shell_exec).md>) | 17,514 |
 | 13 | [Shell 执行工具（业务功能层）](<06-工具与技能/C-知识/Shell 执行工具.md>) | 28,491 |
 | 14 | [Shell执行工具](<06-工具与技能/C-知识/Shell执行工具.md>) | 20,365 |
@@ -640,29 +641,29 @@
 | 7 | [事件消费者](<10-异步基建(AOP)/C-知识/事件消费者.md>) | 19,146 |
 | 8 | [事件生产者](<10-异步基建(AOP)/C-知识/事件生产者.md>) | 22,483 |
 | 9 | [事件系统核心](<10-异步基建(AOP)/C-知识/事件系统核心.md>) | 19,511 |
-| 10 | [事件调度器](<10-异步基建(AOP)/C-知识/事件调度器.md>) | 20,162 |
-| 11 | [事件队列管理](<10-异步基建(AOP)/C-知识/事件队列管理.md>) | 20,149 |
-| 12 | [事件队列系统](<10-异步基建(AOP)/C-知识/事件队列系统.md>) | 19,796 |
+| 10 | [事件调度器](<10-异步基建(AOP)/C-知识/事件调度器.md>) | 20,797 |
+| 11 | [事件队列管理](<10-异步基建(AOP)/C-知识/事件队列管理.md>) | 20,432 |
+| 12 | [事件队列系统](<10-异步基建(AOP)/C-知识/事件队列系统.md>) | 23,674 |
 | 13 | [任务事件消费者（框架层）](<10-异步基建(AOP)/C-知识/任务事件消费者.md>) | 14,385 |
 | 14 | [唤醒前置门闩与依赖补发闭环：wake_gate_policy 策略化前置校验 + TaskEventConsumer 依赖就绪自动重发](<10-异步基建(AOP)/C-知识/唤醒前置门闩与依赖补发闭环：wake_gate_policy 策略化前置校验 + TaskEventConsumer 依赖就绪自动重发/唤醒前置门闩与依赖补发闭环：wake_gate_policy 策略化前置校验 + TaskEventConsumer 依赖就绪自动重发.md>) | 10,740 |
-| 15 | [AOP 事件系统（框架层）](<10-异步基建(AOP)/C-知识/基础设施/AOP 事件系统/AOP 事件系统.md>) | 22,985 |
+| 15 | [AOP 事件系统（框架层）](<10-异步基建(AOP)/C-知识/基础设施/AOP 事件系统/AOP 事件系统.md>) | 23,357 |
 | 16 | [定时任务和事件系统](<10-异步基建(AOP)/C-知识/定时任务和事件系统.md>) | 22,661 |
 | 17 | [定时任务消费者](<10-异步基建(AOP)/C-知识/定时任务消费者.md>) | 17,084 |
 | 18 | [定时触发生产者](<10-异步基建(AOP)/C-知识/定时触发生产者.md>) | 21,141 |
 | 19 | [工具执行消费者](<10-异步基建(AOP)/C-知识/工具执行消费者.md>) | 18,661 |
 | 20 | [思考退出原因 exit_reason 统计与 ThinkRoundEvent AOP 事件链路](<10-异步基建(AOP)/C-知识/思考退出原因 exit_reason 统计与 ThinkRoundEvent AOP 事件链路/思考退出原因 exit_reason 统计与 ThinkRoundEvent AOP 事件链路.md>) | 7,340 |
 | 21 | [核心概念与架构](<10-异步基建(AOP)/C-知识/核心概念与架构.md>) | 23,966 |
-| 22 | [AOP 事件系统（代码落地层）](<10-异步基建(AOP)/C-知识/核心模块/AOP 事件系统/AOP 事件系统.md>) | 22,934 |
+| 22 | [AOP 事件系统（代码落地层）](<10-异步基建(AOP)/C-知识/核心模块/AOP 事件系统/AOP 事件系统.md>) | 23,579 |
 | 23 | [任务事件消费者（代码落地层）](<10-异步基建(AOP)/C-知识/核心模块/AOP 事件系统/消费者框架/任务事件消费者.md>) | 22,665 |
-| 24 | [注册中心与调度器](<10-异步基建(AOP)/C-知识/注册中心与调度器.md>) | 21,035 |
+| 24 | [注册中心与调度器](<10-异步基建(AOP)/C-知识/注册中心与调度器.md>) | 21,406 |
 | 25 | [消息消费者（代码落地层）](<10-异步基建(AOP)/C-知识/消息消费者.md>) | 24,489 |
 | 26 | [消费者接口规范](<10-异步基建(AOP)/C-知识/消费者接口规范.md>) | 22,954 |
 | 27 | [消费者框架](<10-异步基建(AOP)/C-知识/消费者框架.md>) | 18,485 |
 | 28 | [生产者机制](<10-异步基建(AOP)/C-知识/生产者机制.md>) | 23,162 |
-| 29 | [生产者消费者模式](<10-异步基建(AOP)/C-知识/生产者消费者模式.md>) | 23,783 |
+| 29 | [生产者消费者模式](<10-异步基建(AOP)/C-知识/生产者消费者模式.md>) | 24,140 |
 | 30 | [监控与统计集成](<10-异步基建(AOP)/C-知识/监控与统计集成.md>) | 21,542 |
 | 31 | [调度器消费者](<10-异步基建(AOP)/C-知识/调度器消费者.md>) | 18,154 |
-| 32 | [队列实现](<10-异步基建(AOP)/C-知识/队列实现.md>) | 19,964 |
+| 32 | [队列实现](<10-异步基建(AOP)/C-知识/队列实现.md>) | 24,354 |
 
 ### 11-前端应用
 

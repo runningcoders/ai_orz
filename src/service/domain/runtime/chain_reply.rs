@@ -292,11 +292,10 @@ const DEGRADED_CEILING_FORCED: &str = "ceiling_forced";
 /// （`collect_chain_pressure` 那一趟批量查询）发生在 `dal.decide` **之外**，
 /// 天然不计入。
 ///
-/// 为什么仍要做成场景级（而不是跟着全局缺省走）：`DEFAULT_CEREBELLUM_TIMEOUT_MS`
-/// 是整批共享的一份预算且作用于全部已接 scene，AMan 续令（`01a1c5c9`）已把它抬到
-/// 3000ms；本场景需要的是 5000ms（整条链最多 32 条消息一次读入，读的量比其他场景
-/// 大得多），比缺省多出的 2 秒只应花在链内多读上下文上，不能让 `entry_gate`
-/// （每条入站消息都过）在端点挂掉时也跟着白等。
+/// 为什么仍显式声明场景级：`DEFAULT_CEREBELLUM_TIMEOUT_MS` 是整批共享的一份预算且
+/// 作用于全部已接 scene；AMan 2026-12-07 已把全局缺省统一到 5000ms，本场景同为
+/// 5000ms。保留显式声明是为了让「整条链最多 32 条消息一次读入、读的量比其他场景大」
+/// 这个预算语义固定在场景侧，不随全局缺省日后调整而漂移。
 pub(crate) const SCENE_TIMEOUT_MS: u64 = 5_000;
 
 /// 绝对天花板：`window_depth` 达到它即**无论小脑说什么都强制收口**

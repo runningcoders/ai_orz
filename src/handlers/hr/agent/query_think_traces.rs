@@ -10,8 +10,9 @@ use crate::service::domain::runtime::domain;
 use crate::service::domain::runtime::think_trace::{ThinkTraceEntry, ThinkTraceQuery};
 use ai_orz_macros::{generate_http_handler, register_handler_tool};
 use common::api::{
-    PagedResult, QueryThinkTracesRequest, ThinkTraceCerebellumDto, ThinkTraceListItem,
-    ThinkTraceOccurrenceDto, ThinkTraceRoundDto, ThinkTraceRouteDto, ThinkTraceToolCallDto,
+    PagedResult, QueryThinkTracesRequest, ReflexHitStatsDto, ThinkTraceCerebellumDto,
+    ThinkTraceListItem, ThinkTraceOccurrenceDto, ThinkTraceRoundDto, ThinkTraceRouteDto,
+    ThinkTraceToolCallDto,
 };
 use common::error::Result;
 
@@ -63,6 +64,15 @@ fn to_list_item(entry: ThinkTraceEntry) -> ThinkTraceListItem {
         // 对外的「是否结束」= 内部落盘粒度 `partial` 的反义：
         // 收尾行到达后 `merge_into` 会把 partial 置 false，此处天然跟随
         finished: !entry.partial,
+        close_reason: entry.close_reason,
+        reflex_total_decisions: entry.reflex_total_decisions,
+        reflex_hit_stats: entry.reflex_hit_stats.map(|s| ReflexHitStatsDto {
+            session_id: s.session_id,
+            decisions: s.decisions,
+            elapsed_ms: s.elapsed_ms,
+            avg_qps: s.avg_qps,
+            hits: s.hits,
+        }),
         project_id: entry.project_id,
         task_id: entry.task_id,
         // run 级小脑留痕：收尾行的全量 + chain_reply 补丁行补的那批（查询侧
@@ -106,6 +116,7 @@ fn to_list_item(entry: ThinkTraceEntry) -> ThinkTraceListItem {
                 duration_ms: r.duration_ms,
                 decision: r.decision,
                 thinking_intensity: r.thinking_intensity,
+                reflex: r.reflex,
             })
             .collect(),
         occurrences: entry
@@ -151,6 +162,56 @@ mod tests {
             ..Default::default()
         });
         assert!(done.finished, "收尾行到达后即为已结束");
+    }
+
+    #[test]
+    fn close_reason_maps_into_dto_for_interrupted_traces() {
+        let interrupted = to_list_item(ThinkTraceEntry {
+            close_reason: Some("reflex_session_interrupted: tick panicked: boom".to_string()),
+            ..Default::default()
+        });
+        assert_eq!(
+            interrupted.close_reason.as_deref(),
+            Some("reflex_session_interrupted: tick panicked: boom"),
+            "中断原因漏映射会让前端把异常退出显示成正常结束"
+        );
+    }
+
+    #[test]
+    fn reflex_total_decisions_maps_into_dto_for_sampled_traces() {
+        let dto = to_list_item(ThinkTraceEntry {
+            reflex_total_decisions: Some(823),
+            ..Default::default()
+        });
+        assert_eq!(
+            dto.reflex_total_decisions,
+            Some(823),
+            "抽样后展开帧数少于实际决策数，总数漏映射会让前端把样本当全量"
+        );
+    }
+
+    #[test]
+    fn reflex_hit_stats_map_into_dto_for_frontend_display() {
+        let mut hits = std::collections::BTreeMap::new();
+        hits.insert("notice#0".to_string(), 12);
+        let dto = to_list_item(ThinkTraceEntry {
+            reflex_hit_stats: Some(
+                crate::service::domain::runtime::think_trace::ReflexHitStats {
+                    session_id: "sid".to_string(),
+                    decisions: 100,
+                    elapsed_ms: 5_000,
+                    avg_qps: Some(20.0),
+                    hits: hits.clone(),
+                },
+            ),
+            ..Default::default()
+        });
+        let stats = dto
+            .reflex_hit_stats
+            .expect("命中统计漏映射，前端看不到命中数/QPS");
+        assert_eq!(stats.decisions, 100);
+        assert_eq!(stats.avg_qps, Some(20.0));
+        assert_eq!(stats.hits, hits);
     }
 
     #[test]

@@ -8,18 +8,21 @@ use crate::service::dal::cron_trigger as cron_trigger_dal;
 use crate::service::dal::cron_trigger::CronTriggerDal;
 use crate::service::dal::log_query as log_query_dal;
 use crate::service::dal::log_query::{LogQuery as LogQueryParam, LogQueryDal, QueryLogsResponse};
+use crate::service::dal::policy::PolicyDal;
 use crate::service::dao::cron_trigger::CronTriggerQuery;
 use common::enums::{TriggerBehavior, TriggerType};
 use common::error::{Result, bail_err, err};
 use std::sync::{Arc, OnceLock};
 
 mod aop_monitor;
+pub(crate) mod policy_config;
 mod process;
 pub mod scene_projection;
 pub(crate) mod schedule_mutation;
 pub(crate) mod schedule_query;
 pub mod seed;
 
+pub use policy_config::PolicyConfigManager;
 pub use process::ProcessStatusDetail;
 pub use schedule_mutation::ScheduleUpdate;
 pub use schedule_query::ScheduleQuery;
@@ -35,6 +38,7 @@ pub fn init() {
         cron_trigger_dal::dal(),
         backup_dal::dal(),
         log_query_dal::dal(),
+        policy_config::new(PolicyDal::new(crate::service::dao::policy::sqlite::dao())),
     ));
 }
 
@@ -46,6 +50,15 @@ pub fn init() {
 /// - 基础数据失败不影响模块本身已注册可用，记录 warn 即可。
 pub async fn init_base_data() {
     let ctx = RequestContext::new_system();
+    match domain().policy_config().seed_builtin(ctx.clone()).await {
+        Ok(0) => {}
+        Ok(inserted) => {
+            sys_info!("system domain 基础数据初始化完成（策略 seed/升级: {inserted} 条）")
+        }
+        Err(e) => sys_warn!("system domain 基础数据初始化失败（策略 seed）: {}", e),
+    }
+    // seed 之后把 DB 里的脚本资产编译进进程注册表（引擎运行期只按名取用）。
+    policy_config::reload_script_registry(&ctx).await;
     match ensure_system_cron_triggers(&ctx).await {
         Ok(()) => sys_info!("system domain 基础数据初始化完成（cron triggers）"),
         Err(e) => sys_warn!("system domain 基础数据初始化失败（cron triggers）: {}", e),
@@ -56,11 +69,13 @@ pub fn new(
     cron_trigger_dal: Arc<dyn CronTriggerDal>,
     backup_dal: Arc<dyn BackupDal + Send + Sync>,
     log_query_dal: Arc<dyn LogQueryDal + Send + Sync>,
+    policy_config: Arc<dyn PolicyConfigManager>,
 ) -> Arc<dyn SystemDomain> {
     Arc::new(SystemDomainImpl::new(
         cron_trigger_dal,
         backup_dal,
         log_query_dal,
+        policy_config,
     ))
 }
 
@@ -71,6 +86,7 @@ pub(crate) fn new_for_test() -> Arc<dyn SystemDomain> {
         cron_trigger_dal::new(crate::service::dao::cron_trigger::new(), None),
         backup_dal::new(),
         log_query_dal::new(),
+        policy_config::new(PolicyDal::new(crate::service::dao::policy::sqlite::new())),
     )
 }
 
@@ -78,6 +94,7 @@ struct SystemDomainImpl {
     cron_trigger_dal: Arc<dyn CronTriggerDal>,
     backup_dal: Arc<dyn BackupDal + Send + Sync>,
     log_query_dal: Arc<dyn LogQueryDal + Send + Sync>,
+    policy_config: Arc<dyn PolicyConfigManager>,
 }
 
 impl SystemDomainImpl {
@@ -85,11 +102,13 @@ impl SystemDomainImpl {
         cron_trigger_dal: Arc<dyn CronTriggerDal>,
         backup_dal: Arc<dyn BackupDal + Send + Sync>,
         log_query_dal: Arc<dyn LogQueryDal + Send + Sync>,
+        policy_config: Arc<dyn PolicyConfigManager>,
     ) -> Self {
         Self {
             cron_trigger_dal,
             backup_dal,
             log_query_dal,
+            policy_config,
         }
     }
 }
@@ -114,6 +133,10 @@ impl SystemDomain for SystemDomainImpl {
     fn process_manager(&self) -> &dyn ProcessManager {
         self
     }
+
+    fn policy_config(&self) -> &dyn PolicyConfigManager {
+        self.policy_config.as_ref()
+    }
 }
 
 pub trait SystemDomain: Send + Sync {
@@ -122,6 +145,8 @@ pub trait SystemDomain: Send + Sync {
     fn log_query(&self) -> &dyn LogQuery;
     fn aop_monitor(&self) -> &dyn AopMonitor;
     fn process_manager(&self) -> &dyn ProcessManager;
+    /// 策略配置中心（系统级配置，runtime 侧只按名消费）
+    fn policy_config(&self) -> &dyn PolicyConfigManager;
     /// 通用后台任务注册中心（委托 pkg 全局单例）
     fn background_task_registry(
         &self,

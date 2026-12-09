@@ -19,7 +19,6 @@ use crate::models::cortex_types::ToolDescriptor;
 use crate::models::memory::MemoryTrace;
 use crate::models::skill::SkillPo;
 use crate::pkg::agent_runtime_state::AgentThinkRuntime;
-use crate::pkg::policy::Policy;
 use crate::pkg::request_context::RequestContext;
 use crate::pkg::think_path::{
     ContextKey, ContextProvider, LoadDepth, LoadFailureMode, ProviderSet, Stimulus,
@@ -28,6 +27,7 @@ use crate::service::dal::brain::BrainDal;
 use crate::service::domain::runtime::RuntimeDomainImpl;
 use crate::service::domain::runtime::awakening::build_scene_tool_descriptors;
 use crate::service::domain::runtime::inbox::{InboxAnchor, InboxState};
+use crate::service::domain::runtime::lifecycle::LifecycleRuntime;
 use crate::service::domain::runtime::types::{ThinkLoopProgress, ThinkingOptions};
 use crate::{models::agent::Agent, models::message::Message};
 use common::enums::ThinkingScene;
@@ -37,18 +37,18 @@ use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-/// 检索产物（总线 ContextKey::Knowledge 分区的载荷）
+/// 按需补查产物（总线 ContextKey::Knowledge 分区的载荷）
 ///
-/// retrieve 写入完整字段；discover 回环时先写入「新词 + 思考摘要」，
-/// 由下一次 retrieve 覆写为完整产物——两写者按节点顺序串行，无并发。
+/// 默认检索与技能精选已在 Phase 1 由大脑完成，写入
+/// `IntentAnalysis.retrieved_context` / `related_skills`；这里只承载 discover
+/// 明确发现新线索后的补查：discover 先写「新词 + 思考摘要」，下一次 retrieve
+/// 覆写为完整产物。两写者按节点顺序串行，无并发。
 #[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct RetrievalPack {
     /// 本次实际用于检索的词（差集后的新词）
     pub query_terms: Vec<String>,
     /// 知识命中摘要行（每条一行，已截断）
     pub knowledge_hits: Vec<String>,
-    /// 命中的思维方法技能（category=thinking_method）
-    pub method_skills: Vec<SkillPo>,
     /// discover 产出的上一轮思考摘要（首轮为 None）
     pub prior_thinking_summary: Option<String>,
 }
@@ -67,7 +67,10 @@ pub struct DiscoveryOutcome {
 /// 节点通过持有它拿到「不可进总线」的强类型依赖。它是 Conductor 与节点之间
 /// 唯一的旁路通道——**只有无法 JSON 化的东西才放这里**，其余一律走总线。
 pub(crate) struct AwakenDeps {
-    pub domain: Arc<RuntimeDomainImpl>,
+    /// 生命周期内部服务（domain 的最小能力视图）
+    ///
+    /// 图与轮级循环只通过 `LifecycleRuntime` 取数 / 思考，不直接依赖具体 domain。
+    pub domain: Arc<dyn LifecycleRuntime>,
     /// LLM 触碰点（思考 / 压缩）的可替换后端
     ///
     /// 生产注入 `LegacyBackend`；集成测试替换为脚本后端，从而在**不打模型**
@@ -79,7 +82,6 @@ pub(crate) struct AwakenDeps {
     pub options: Arc<ThinkingOptions>,
     pub trace_id: String,
     pub think_runtime: Arc<AgentThinkRuntime>,
-    pub policy: Arc<dyn Policy>,
     pub progress: ThinkLoopProgress,
     pub trace: Mutex<MemoryTrace>,
     /// 图级运行总线实例：持有收件箱、检索状态、业务产出、压缩槽位、Phase1 快照等
@@ -90,9 +92,14 @@ pub(crate) struct AwakenDeps {
     pub shadow: bool,
     /// 意图变更二选一判据的可替换 DAL（与 `backend` 同一 hook 范式）
     ///
-    /// 生产为 `None`（poll 节点走 `brain::dal()` 默认单例）；集成测试注入
-    /// scripted DAL，从而在**不打模型**的前提下驱动 reinterpret / supplement 两条边。
+    /// 生产为 `None`（poll 节点走注入的 `brain_dal`）；集成测试注入 scripted DAL，
+    /// 从而在**不打模型**的前提下驱动 reinterpret / supplement 两条边。
     pub intent_shift_dal: Option<Arc<dyn BrainDal>>,
+    /// 小脑判定 DAL：唤醒门 / 总结门 / 意图变更默认走它
+    ///
+    /// 装配期从 `RuntimeDomainImpl` 克隆（该实例本身已是外部注入的 DAL 容器），
+    /// 图内节点不再直接取 `brain::dal()` 全局单例。
+    pub brain_dal: Arc<dyn BrainDal>,
     pub started_at: Instant,
 }
 
@@ -373,6 +380,26 @@ pub(crate) fn build_deps_with_backend(
     backend: Arc<dyn super::backend::ThinkBackend>,
     input: AwakenInput,
 ) -> Arc<AwakenDeps> {
+    build_deps_with_dals(backend, input, AwakenDals::default())
+}
+
+/// 图内数据源的可替换句柄
+///
+/// `None` 时使用生产默认：`brain` 从 `RuntimeDomainImpl` 克隆（该实例本身已是
+/// 外部注入的 DAL 容器）。集成测试 / 多实例可显式传入替身，做到图内节点
+/// **不再直接摸全局单例**。
+#[derive(Default)]
+pub(crate) struct AwakenDals {
+    pub brain: Option<Arc<dyn BrainDal>>,
+    pub message: Option<Arc<dyn crate::service::dal::message::MessageDal>>,
+}
+
+/// 同 [`build_deps_with_backend`]，但可显式注入图内数据源
+pub(crate) fn build_deps_with_dals(
+    backend: Arc<dyn super::backend::ThinkBackend>,
+    input: AwakenInput,
+    dals: AwakenDals,
+) -> Arc<AwakenDeps> {
     let AwakenInput {
         domain,
         ctx,
@@ -382,6 +409,9 @@ pub(crate) fn build_deps_with_backend(
         trace,
         shadow,
     } = input;
+    let brain_dal = dals.brain.unwrap_or_else(|| Arc::clone(&domain.brain_dal));
+    // 具体 domain 只留在装配期；进入 deps 后统一收敛为最小能力视图
+    let domain: Arc<dyn LifecycleRuntime> = domain;
     let trace_id = trace.id.clone();
     let mut inbox_state = InboxState::new(InboxAnchor::from_message(&agent.po.id, &message));
     // 注入预算按模型上下文容量占比派生一次，存进 InboxState 作为整个唤醒的
@@ -391,15 +421,19 @@ pub(crate) fn build_deps_with_backend(
         super::super::think_loop::context_overflow_threshold(&agent),
         crate::pkg::text_budget::share::INBOX_BATCH_BP,
     ));
-    let runtime = Arc::new(super::super::graph_runtime::GraphRuntime::new(
-        Arc::new(Mutex::new(inbox_state)),
-        crate::service::domain::runtime::RoundCollected::shared(),
-    ));
-    let (think_runtime, policy) = super::super::awakening::init_think_runtime_and_policy(
-        &agent,
-        common::enums::ThinkingScene::Awaken,
-        &trace_id,
+    // 收件箱判定 / 取数也走装配期注入，避免图内回退全局单例
+    let runtime = Arc::new(
+        super::super::graph_runtime::GraphRuntime::new(
+            Arc::new(Mutex::new(inbox_state)),
+            crate::service::domain::runtime::RoundCollected::shared(),
+        )
+        .with_judge_dal(Arc::clone(&brain_dal))
+        .with_message_dal(
+            dals.message
+                .unwrap_or_else(crate::service::dal::message::dal),
+        ),
     );
+    let think_runtime = super::super::awakening::init_think_runtime(&agent, &trace_id);
     Arc::new(AwakenDeps {
         domain,
         backend,
@@ -409,12 +443,12 @@ pub(crate) fn build_deps_with_backend(
         options: Arc::new(options),
         trace_id,
         think_runtime,
-        policy,
         progress: ThinkLoopProgress::new(),
         trace: Mutex::new(trace),
         runtime,
         shadow,
         intent_shift_dal: None,
+        brain_dal,
         started_at: Instant::now(),
     })
 }

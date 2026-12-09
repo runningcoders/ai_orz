@@ -87,6 +87,12 @@ enum FeedKind {
     Think,
     Tool,
     Cerebellum,
+    /// 反射规则集直返的抽样帧（轻量心跳）
+    ReflexSample,
+    /// 反射明显变化帧：刺激 kind 突变 / 决策动作切换
+    ReflexChange,
+    /// 反射真判定帧：升级小脑 / 降级 / 不可用 / 待反思
+    ReflexDecision,
 }
 
 impl FeedKind {
@@ -97,6 +103,9 @@ impl FeedKind {
             FeedKind::Think => "∴",
             FeedKind::Tool => "⌁",
             FeedKind::Cerebellum => "○",
+            FeedKind::ReflexSample => "◌",
+            FeedKind::ReflexChange => "◑",
+            FeedKind::ReflexDecision => "◍",
         }
     }
 
@@ -107,6 +116,9 @@ impl FeedKind {
             FeedKind::Think => "思考",
             FeedKind::Tool => "工具",
             FeedKind::Cerebellum => "小脑",
+            FeedKind::ReflexSample => "反射抽样",
+            FeedKind::ReflexChange => "反射变化",
+            FeedKind::ReflexDecision => "反射判定",
         }
     }
 
@@ -117,6 +129,9 @@ impl FeedKind {
             FeedKind::Think => "text-primary",
             FeedKind::Tool => "text-accent",
             FeedKind::Cerebellum => "text-success",
+            FeedKind::ReflexSample => "text-warning",
+            FeedKind::ReflexChange => "text-success",
+            FeedKind::ReflexDecision => "text-info",
         }
     }
 }
@@ -342,6 +357,11 @@ impl LiveState {
             "agent.cerebellum.decided" => {
                 if let Ok(ev) = serde_json::from_value::<CerebellumDecidedEvent>(value) {
                     self.apply_cerebellum(ev);
+                }
+            }
+            "agent.reflex.output" => {
+                if let Ok(ev) = serde_json::from_value::<ReflexOutputWire>(value) {
+                    self.apply_reflex(ev);
                 }
             }
             // 服务端广播溢出：中间事件已丢失，图状态不再可信，就地复位
@@ -953,6 +973,45 @@ impl LiveState {
         );
     }
 
+    /// 反射关键帧入流：只接 `reflex_sample` / `reflex_change` / `reflex_decision` 三型，其余忽略。
+    /// 同型短时合并计数（`push_feed` 的 key 语义），刷新不会刷屏。
+    fn apply_reflex(&mut self, ev: ReflexOutputWire) {
+        let Some((kind, title)) = reflex_feed_kind(&ev.output_kind) else {
+            return;
+        };
+        let action = ev.action_key.clone().unwrap_or_default();
+        let source = ev
+            .payload
+            .get("decision")
+            .and_then(|d| d.get("source"))
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        let change_reason = ev
+            .payload
+            .get("change")
+            .and_then(|c| c.get("reason"))
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        let detail = if action.is_empty() {
+            "决策不可用".to_string()
+        } else if !change_reason.is_empty() {
+            format!("{action} · 变化:{change_reason}")
+        } else if source.is_empty() {
+            action
+        } else {
+            format!("{action} · {source}")
+        };
+        // 同型合并：高频判定帧折叠成一条带计数的记录，避免刷屏。
+        let key = format!("reflex:{}", ev.output_kind);
+        self.push_feed(
+            kind,
+            &key,
+            title.to_string(),
+            detail,
+            FeedMeta::payload(pretty(&ev)),
+        );
+    }
+
     fn upsert_node(&mut self, id: &str, phase: &str, purpose: &str) {
         if let Some(node) = self.nodes.iter_mut().find(|n| n.id == id) {
             if !phase.is_empty() {
@@ -995,7 +1054,7 @@ impl LiveState {
         {
             let mut item = self.feed.remove(pos);
             item.at = now;
-            item.delta_ms = (now - self.last_at).max(0);
+            item.delta_ms = feed_delta_ms(now, self.last_at);
             item.kind = kind;
             item.title = title;
             item.detail = detail;
@@ -1008,11 +1067,15 @@ impl LiveState {
             }
             // 同一次调用的 started/executed、同一轮的 reasoning/content 只算一条；
             // 只有小脑决策是真正可重复的同一类事件，保留累计次数。
-            item.count = if kind == FeedKind::Cerebellum {
-                item.count + 1
-            } else {
-                1
-            };
+            // 小脑决策与反射关键帧是可重复的同类事件，保留累计次数。
+            let repeatable = matches!(
+                kind,
+                FeedKind::Cerebellum
+                    | FeedKind::ReflexSample
+                    | FeedKind::ReflexChange
+                    | FeedKind::ReflexDecision
+            );
+            item.count = if repeatable { item.count + 1 } else { 1 };
             item.call_id = call_id;
             let id = item.id;
             self.feed.push(item);
@@ -1022,7 +1085,7 @@ impl LiveState {
 
         self.seq += 1;
         let id = self.seq;
-        let delta_ms = (now - self.last_at).max(0);
+        let delta_ms = feed_delta_ms(now, self.last_at);
         self.last_at = now;
         self.feed.push(FeedItem {
             id,
@@ -1085,6 +1148,27 @@ fn accumulate_token_usage(
         cached: prev.cached.saturating_add(wire.cached_tokens),
         reasoning: prev.reasoning.saturating_add(wire.reasoning_tokens),
     }
+}
+
+/// 反射输出类型 → feed 档位。非关键帧（含通道自检/丢弃）返回 None，不入流。
+fn reflex_feed_kind(output_kind: &str) -> Option<(FeedKind, &'static str)> {
+    match output_kind {
+        "reflex_sample" => Some((FeedKind::ReflexSample, "反射抽样")),
+        "reflex_change" => Some((FeedKind::ReflexChange, "反射变化")),
+        "reflex_decision" => Some((FeedKind::ReflexDecision, "反射判定")),
+        _ => None,
+    }
+}
+
+/// 反射关键帧输出（`agent.reflex.output`），只展示两类：抽样帧 / 判定帧。
+#[derive(Debug, Clone, Deserialize, Serialize)]
+struct ReflexOutputWire {
+    #[serde(default)]
+    output_kind: String,
+    #[serde(default)]
+    action_key: Option<String>,
+    #[serde(default)]
+    payload: serde_json::Value,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -1988,6 +2072,22 @@ fn feed_dot(kind: FeedKind) -> &'static str {
         FeedKind::Think => "bg-primary",
         FeedKind::Tool => "bg-accent",
         FeedKind::Cerebellum => "bg-success",
+        FeedKind::ReflexSample => "bg-warning",
+        FeedKind::ReflexChange => "bg-success",
+        FeedKind::ReflexDecision => "bg-info",
+    }
+}
+
+/// 相对上一条事件的间隔（毫秒）。
+///
+/// ⚠️ `last_at <= 0` 是哨兵：`LiveState::default()` 初值为 0，重进页面 / 换 Agent
+/// 后首条事件若直接 `now - 0`，会把当前 Unix 时间戳当成毫秒差（实测显示
+/// `+499048h 13m`）。首条事件没有「相对上一条」的语义，一律返回 0 → 渲染 `·`。
+fn feed_delta_ms(now: i64, last_at: i64) -> i64 {
+    if last_at <= 0 {
+        0
+    } else {
+        (now - last_at).max(0)
     }
 }
 
@@ -2038,7 +2138,18 @@ fn entry_payload(entry: &ToolEntryWire) -> serde_json::Value {
 
 #[cfg(test)]
 mod context_usage_wire_tests {
-    use super::{ThinkRoundWire, accumulate_token_usage};
+    use super::{ThinkRoundWire, accumulate_token_usage, feed_delta_ms};
+
+    #[test]
+    fn first_event_after_reentry_has_zero_delta() {
+        // 重进页面 / 换 Agent 后 last_at 是 Default 的 0：首条事件不能把当前
+        // Unix 时间戳（~1.7e12 ms）当成间隔，否则显示 +499048h 这种荒谬值。
+        assert_eq!(feed_delta_ms(1_765_000_000_000, 0), 0);
+        assert_eq!(feed_delta_ms(1_765_000_000_000, -1), 0);
+        // 正常后续事件仍按真实间隔算，时钟回拨夹到 0。
+        assert_eq!(feed_delta_ms(1_765_000_000_126, 1_765_000_000_000), 126);
+        assert_eq!(feed_delta_ms(1_764_999_999_900, 1_765_000_000_000), 0);
+    }
 
     #[test]
     fn wire_reads_threshold_and_defaults_to_zero() {
@@ -2078,5 +2189,38 @@ mod context_usage_wire_tests {
             (twice.input, twice.output, twice.cached, twice.reasoning),
             (2500, 500, 2000, 120)
         );
+    }
+
+    #[test]
+    fn reflex_output_maps_three_key_frame_kinds_and_ignores_rest() {
+        assert_eq!(
+            super::reflex_feed_kind("reflex_sample"),
+            Some((super::FeedKind::ReflexSample, "反射抽样"))
+        );
+        assert_eq!(
+            super::reflex_feed_kind("reflex_change"),
+            Some((super::FeedKind::ReflexChange, "反射变化"))
+        );
+        assert_eq!(
+            super::reflex_feed_kind("reflex_decision"),
+            Some((super::FeedKind::ReflexDecision, "反射判定"))
+        );
+        // 通道自检 / 丢弃 / 旧 action_decided 都不是关键帧，不刷 feed
+        for kind in ["signal_observed", "signal_dropped", "action_decided", ""] {
+            assert_eq!(
+                super::reflex_feed_kind(kind),
+                None,
+                "非关键帧 {kind} 不该入 feed"
+            );
+        }
+    }
+
+    #[test]
+    fn reflex_output_wire_tolerates_missing_fields() {
+        let wire: super::ReflexOutputWire =
+            serde_json::from_str(r#"{"output_kind":"reflex_decision"}"#).expect("wire");
+        assert_eq!(wire.output_kind, "reflex_decision");
+        assert!(wire.action_key.is_none());
+        assert!(wire.payload.is_null());
     }
 }

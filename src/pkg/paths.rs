@@ -38,11 +38,19 @@ pub fn user_project_workspace(base_data_path: &Path, user_id: &str, project_id: 
     user_project_root(base_data_path, user_id, project_id).join("workspace")
 }
 
-pub fn user_agent_workspace(base_data_path: &Path, user_id: &str, agent_id: &str) -> PathBuf {
+/// `{base}/users/{uid}/agents/{aid}` — 用户维度下某 Agent 的私有根目录。
+///
+/// `fs_write` 的落点是其下的 `work/`（`user_agent_workspace`）；以 `work/...`
+/// 开头的相对路径（如产物锚点 `work/reflex/artifact.json`）应相对本根解析，
+/// 而不是相对系统维度的 `agents/{aid}/`（`agent_data_dir`）。
+pub fn user_agent_data_dir(base_data_path: &Path, user_id: &str, agent_id: &str) -> PathBuf {
     user_home(base_data_path, user_id)
         .join("agents")
         .join(agent_id)
-        .join("work")
+}
+
+pub fn user_agent_workspace(base_data_path: &Path, user_id: &str, agent_id: &str) -> PathBuf {
+    user_agent_data_dir(base_data_path, user_id, agent_id).join("work")
 }
 
 // ====================================================================

@@ -46,10 +46,11 @@ use dioxus_router::use_navigator;
 
 use crate::Route;
 use common::api::{
-    GetReceptionAgentResponse, GetWorkspaceMetricsRequest, WorkspaceMetricsResponse,
+    GetReceptionAgentResponse, GetWorkspaceMetricsRequest, RuntimeStatusRequest,
+    WorkspaceMetricsResponse,
 };
 
-use crate::api::hr::get_reception_agent;
+use crate::api::hr::{get_reception_agent, get_runtime_status};
 use crate::api::message::{load_latest_messages, load_older_messages, send_message_to_agent};
 use crate::api::project::{list_project_tasks, query_tasks};
 use crate::api::system::get_workspace_metrics;
@@ -59,6 +60,7 @@ use crate::hooks::use_attachments::{compose_outbound_content, use_attachment_com
 use crate::hooks::use_workspace_data::use_workspace_data;
 use crate::layouts::app_layout::AppLayout;
 use crate::store::auth::use_auth_state;
+use crate::store::reflex_launch::{ReflexLaunchRequest, use_reflex_launch};
 use crate::store::toast::use_toast;
 use crate::utils::mention::MentionKind;
 use crate::utils::{
@@ -81,7 +83,8 @@ mod source;
 
 use helpers::{
     RUNTIME_METRICS_WINDOW_MINUTES, context_agent_filter, filter_in_context,
-    private_chat_participants, resolve_chat_context, view_from_query, view_to_query,
+    private_chat_participants, reflex_target_from_query, resolve_chat_context,
+    should_normalize_reflex_url, view_from_query, view_to_query,
 };
 use scene::SceneField;
 use scene::seats::SEAT_COUNT;
@@ -124,6 +127,33 @@ pub fn Workspace(view: Option<String>) -> Element {
     let toast = use_toast();
     // 附件上传：与对话页共用同一套状态机（回形针 / 粘贴 / 拖放）
     let attachments = use_attachment_composer(toast);
+
+    // 反射模式紧凑入口（?view=reflex:<id>）：投递启动请求，但已在反射时跳过。
+    // ⚠️ 深链 ?view= 本质是「视图状态」（刷新/分享恢复），不是「主动进入反射」的动作。
+    // 弹窗进入成功后会 navigate 到 reflex: 深链，若这里无条件弹窗，就会出现
+    // 「刚进入反射 → 跳转 → 又弹一个『正在反射模式中，请先退出』」的重复弹窗。
+    // 因此先查 get_runtime_status：已在 Reflex 就直接展示视图，不再投递；只有
+    // 尚未进入时才弹启动窗（锁项目 / 选任务 / 留空新建）。
+    // 主动入口（任务卡片 ⚡ / runtime_panel / dock）各自投递，不依赖本 effect。
+    // reflex_entry 记住「当前 URL 是不是 reflex 深链」：专注页切回常规时据此把
+    // URL 改写为 agent:<id>，否则刷新又会被本 effect 弹窗。
+    let mut reflex_entry = use_signal(|| reflex_target_from_query(&view));
+    let mut reflex_launch = use_reflex_launch();
+    use_effect(use_reactive!(|view| {
+        let target = reflex_target_from_query(&view);
+        reflex_entry.set(target.clone());
+        if let Some(aid) = target {
+            spawn(async move {
+                let already = get_runtime_status(RuntimeStatusRequest { id: aid.clone() })
+                    .await
+                    .map(|s| s.mode == "reflex")
+                    .unwrap_or(false);
+                if !already {
+                    reflex_launch.set(Some(ReflexLaunchRequest::new(aid)));
+                }
+            });
+        }
+    }));
 
     // 场景聚焦：点击席位只切换「景深层」的对话对象，不改路由。
     // `effective_view` 是页面内所有对话相关推导的唯一入口：
@@ -787,6 +817,16 @@ pub fn Workspace(view: Option<String>) -> Element {
             view: view_to_query(&target),
         });
     });
+    // 专注页切回常规：只有 URL 仍是同 Agent 的 reflex 深链才改写成 agent:<id>，
+    // 否则刷新时 reflex 入口 effect 会把用户刚退出的模式又切回来。
+    // 普通 agent: 深链、聚焦席位上的其他 Agent 都不动，避免抢走用户导航。
+    let on_exited_reflex = Callback::new(move |aid: String| {
+        if should_normalize_reflex_url(reflex_entry.peek().as_deref(), &aid) {
+            navigator.push(Route::Workspace {
+                view: view_to_query(&WorkspaceView::AgentDetail(aid)),
+            });
+        }
+    });
     // 席位场点击 → 就地聚焦该 Agent（对话在底部横幅完成，不跳路由）；
     // 点空白 / 空席 → 退出聚焦回到全景
     let mut agent_unread = agent_unread;
@@ -977,6 +1017,7 @@ pub fn Workspace(view: Option<String>) -> Element {
                     show_receiver,
                     agent_focus,
                     on_exit_focus,
+                    on_exited_reflex,
                     chat_messages,
                     chat_focused,
                     chat_is_typing,

@@ -104,13 +104,18 @@ pub(crate) mod share {
         + INBOUND_RECENT_MEMORY_BP
         + INBOUND_CURRENT_BP;
 
+    // Reflex 小脑请求：局面与关键上下文由脚本自己给（`ask`），框架只拼通用部分。
+    /// Reflex 战术手册（活判据，按模型容量给足）
+    pub(crate) const REFLEX_MANUAL_BP: u32 = 2_000;
+
     /// 基准：10_000 bp = 100%
     pub(crate) const BASIS: u32 = 10_000;
     /// 占比总和（自校验锚点，见 [`validate_share_sum`]）
     pub(crate) const TOTAL_BP: u32 = FRAME_BP + PENDING_REPLY_BP + BODY_BP;
 }
 
-// 入站判定是正文池的**子分配**，不得越过 `BODY_BP`（否则会挤占判据骨架）
+// 入站判定 / Reflex 判据都是正文池的**子分配**，不得越过 `BODY_BP`
+// （否则会挤占判据骨架）
 const _: () = assert!(share::INBOUND_TOTAL_BP <= share::BODY_BP);
 
 // 骨架预留不再有绝对上限：AMan 2026-11-11 终裁删掉 500。骨架 = 输入 × `share::FRAME_BP`

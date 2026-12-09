@@ -101,6 +101,72 @@ fn build_scene_tool_descriptors_keeps_all_bound_tools_on_awaken() {
     assert_eq!(compact_tools, vec!["search_memory".to_string()]);
 }
 
+/// Reflex 场景只把白名单内工具拼进传给大脑的 ToolDescriptor 集合：
+/// 白名单外工具即便绑定在 Agent 上也不下发，省掉 Prompt / schema 体积。
+/// 特别是 skill_management 单独出现的读 / 删 / 卸载工具不能混进来；
+/// create_skill / update_skill 因带 self_evolution 才是写回技能的最小集。
+/// ontology 读认知面（图谱 + 本体只读）要下发供大脑提升认知，纯 ontology_management
+/// 写治理面（create/update/retire class 等）即便绑定也必须挡住。
+#[test]
+fn build_scene_tool_descriptors_drops_non_whitelisted_tools_on_reflex() {
+    use super::build_scene_tool_descriptors;
+    use crate::models::tool::{Tool, ToolPo};
+    use common::enums::{ThinkingScene, ToolProtocol};
+
+    let tool = |name: &str, tags: &[&str]| {
+        Tool::from_po_for_management(ToolPo::new(
+            name.to_string(),
+            name.to_string(),
+            String::new(),
+            ToolProtocol::Builtin,
+            serde_json::Value::Null,
+            None,
+            tags.iter().map(|t| t.to_string()).collect(),
+            None,
+        ))
+    };
+    let agent = Agent::from_po_with_tools(
+        AgentPo::new(
+            "reflex".to_string(),
+            vec!["reflex".to_string()],
+            String::new(),
+            Vec::new(),
+            String::new(),
+            String::new(),
+            "test".to_string(),
+        ),
+        vec![
+            tool("fs_write", &["fs"]),
+            tool("create_skill", &["skill_management", "self_evolution"]),
+            tool("get_skill", &["skill_management", "neural"]),
+            tool("delete_skill", &["skill_management"]),
+            tool("send_message", &["messaging"]),
+            tool("search_memory", &["neural"]),
+            tool("get_knowledge_graph", &["memory", "ontology"]),
+            tool(
+                "list_ontology_classes",
+                &["ontology_management", "ontology"],
+            ),
+            tool("create_ontology_class", &["ontology_management"]),
+        ],
+    );
+    let names: Vec<String> = build_scene_tool_descriptors(&agent, ThinkingScene::Reflex)
+        .into_iter()
+        .map(|d| d.name)
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            "fs_write".to_string(),
+            "create_skill".to_string(),
+            "get_skill".to_string(),
+            "search_memory".to_string(),
+            "get_knowledge_graph".to_string(),
+            "list_ontology_classes".to_string(),
+        ]
+    );
+}
+
 #[test]
 fn truncate_reason_respects_limit_and_trims() {
     // 长文本：超过上限应被截断并追加 "..."
@@ -295,7 +361,14 @@ impl BrainDal for FailingBrainDal {
 async fn init_awaken_test_env(pool: SqlitePool) -> RequestContext {
     crate::pkg::storage::test_support::init_for_test().await;
     crate::pkg::request_context_test_support::init_service_for_test();
-    crate::pkg::request_context_test_support::new_test_ctx("test-user", pool)
+    let ctx = crate::pkg::request_context_test_support::new_test_ctx("test-user", pool);
+    // think_loop 的退出裁决脚本按名从策略配置中心读取：测试库必须先 seed，
+    // 否则会在进入模型调用前就报「builtin.think_exit.script 不存在」。
+    crate::service::dal::policy::PolicyDal::new(crate::service::dao::policy::sqlite::new())
+        .seed_builtin(ctx.clone())
+        .await
+        .expect("seed builtin.think_exit.script 脚本");
+    ctx
 }
 
 /// 创建带 Brain 的测试 Agent
@@ -705,6 +778,9 @@ fn intent_analysis_json_roundtrip() {
         key_terms: vec!["项目X".into(), "方案A".into(), "进度".into()],
         resolutions: vec!["\"上次那个方案\" → project=123, task=456".into()],
         retrieved_context: vec!["2026-08-10 方案 A/B 比较结论，推荐方案 A（相似度 0.88）".into()],
+        related_skills: vec![
+            "skill_id=sk_review | 名称：方案评审流程 | 本轮用途：比较方案 A/B 时逐项核对".into(),
+        ],
         need_clarification: vec![],
         direct_answer: String::new(),
         summary: "用户想知道项目 X 方案 A 的当前推进进度".into(),
@@ -718,6 +794,7 @@ fn intent_analysis_json_roundtrip() {
     assert_eq!(ia.key_terms, ia2.key_terms);
     assert_eq!(ia.resolutions, ia2.resolutions);
     assert_eq!(ia.retrieved_context, ia2.retrieved_context);
+    assert_eq!(ia.related_skills, ia2.related_skills);
     assert_eq!(ia.need_clarification, ia2.need_clarification);
     assert_eq!(ia.summary, ia2.summary);
 }
@@ -737,6 +814,7 @@ fn parse_intent_analysis_json_level4_fallback() {
 "key_terms": ["项目X", "方案A", "进度", "上次那个方案"],
 "resolutions": ["\"上次那个方案\" → project=proj_123, task=task_456"],
 "retrieved_context": ["通过 search_memory 查到 2026-08-10 记忆：推荐方案 A"],
+"related_skills": ["skill_id=sk_review | 名称：方案评审流程 | 本轮用途：评审方案 A", 42],
 "need_clarification": [],
 "summary": "用户想知道项目 X 中方案 A 的推进情况"
 }
@@ -751,6 +829,9 @@ fn parse_intent_analysis_json_level4_fallback() {
     assert_eq!(ia.key_terms.len(), 4);
     assert_eq!(ia.key_terms[0], "项目X");
     assert_eq!(ia.resolutions.len(), 1);
+    assert_eq!(ia.related_skills.len(), 2);
+    assert!(ia.related_skills[0].contains("skill_id=sk_review"));
+    assert_eq!(ia.related_skills[1], "42");
     assert!(ia.need_clarification.is_empty());
     assert_eq!(ia.summary, "用户想知道项目 X 中方案 A 的推进情况");
 }
@@ -815,15 +896,24 @@ mod vision_resource_tests {
 
     #[test]
     fn image_admission_accepts_within_limits() {
-        assert!(image_part_admission("image/png", 1024, 0).is_ok());
-        assert!(image_part_admission("image/jpeg", 10 * 1024 * 1024, 3).is_ok());
+        // 命中白名单时返回归一后的规范 MIME，发送侧不得再使用别名 / 大写
+        assert_eq!(image_part_admission("image/png", 1024, 0), Ok("image/png"));
+        assert_eq!(
+            image_part_admission("image/jpeg", common::mime::MAX_VISION_IMAGE_BYTES, 3),
+            Ok("image/jpeg")
+        );
+        assert_eq!(image_part_admission("image/jpg", 1024, 0), Ok("image/jpeg"));
     }
 
     #[test]
     fn image_admission_degrades_beyond_limits() {
-        // 非 image/* mime / 超单图 10MB / 超单条 4 张 —— 均降级占位不中断
+        // 非视觉白名单 / 超单图上限 / 超单条上限 —— 均降级占位不中断
         assert!(image_part_admission("application/pdf", 100, 0).is_err());
-        assert!(image_part_admission("image/png", 10 * 1024 * 1024 + 1, 0).is_err());
+        assert!(image_part_admission("image/svg+xml", 100, 0).is_err());
+        assert!(image_part_admission("image/bmp", 100, 0).is_err());
+        assert!(
+            image_part_admission("image/png", common::mime::MAX_VISION_IMAGE_BYTES + 1, 0).is_err()
+        );
         assert!(image_part_admission("image/png", 100, 4).is_err());
     }
 }

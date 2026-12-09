@@ -89,12 +89,12 @@ intent ──done/degraded──▶ retrieve ──done──▶ prepare ──d
 
 累计轮次口径：`BudgetState.total_rounds` 仍然跨周期累计（溢出/耗尽/取消都累加本周期用量），但只用于收尾回复与统计（Trace `rounds_used`、兜底存档），**不回灌成下一周期的起始限制**。
 
-### 3.6 数据源：thinking_method 元技能
+### 3.6 数据源：技能由 Phase 1 大脑自主精选
 
-- 不新增实体：思维方法 = `category = "thinking_method"` 的技能（SkillPo.category 为 String，src/models/skill.rs#L39）。
-- 新增预置技能（seed skills 目录 + sync_seed_skill 同步），首个：问题求解策略（熟悉域→规划执行 / 陌生域→检索先行）。
-- 图谱登记约定：settle 沉淀技能节点时 `node_tags` 携带 category（含 thinking_method），检索侧按 tag/category 可召回。
-- 技能检索入口复用 HR 域 search_skills 背后的技能 DAL（runtime 域经 DAL 层访问，遵守分层单向）。
+- 不新增实体：思维方法仍以 `category = "thinking_method"` 的技能表达（SkillPo.category 为 String，src/models/skill.rs#L39），但**不再由 retrieve 节点机械召回**。
+- Phase 1 意图阶段按本体词表与任务需要，用 `search_skills` / `search_skill` 自主检索技能库，把最多 3 条最相关技能写进 `IntentAnalysis.related_skills`（`skill_id + 名称 + 本轮用途`），Phase 2 直接消费并按 `skill_id` 自行 `get_skill` 读全文。
+- 预置技能（seed skills 目录 + sync_seed_skill 同步）继续提供方法论素材，首个：问题求解策略（熟悉域→规划执行 / 陌生域→检索先行）。
+- 图谱登记约定保留：settle 沉淀技能节点时 `node_tags` 携带 category（含 thinking_method），供大脑检索时按 tag/category 定位。
 
 ### 3.7 观测
 
@@ -107,7 +107,7 @@ intent ──done/degraded──▶ retrieve ──done──▶ prepare ──d
 - ❌ 不新增「思维链」实体，不做 Agent 运行时改图结构（静态骨架 + 动态路由，自发性来自循环边与路由信号）。
 - ❌ 不做灰度/影子对比开关（旧实现在 git 历史可回溯）。
 - ❌ 不重构 think_round 轮级图、不动 settle 图（settle 不加意图识别，目标明确）。
-- ❌ IntentAnalysis 七字段不加字段；discover 产物是独立小契约。
+- ❌ IntentAnalysis 除 `retrieved_context` / `related_skills` 外不再扩张检索类字段；discover 产物是独立小契约。
 - ❌ v1 候选裁剪不上模型。
 
 ## 5. 影响面

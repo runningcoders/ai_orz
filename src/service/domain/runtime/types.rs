@@ -200,14 +200,16 @@ impl WakeUsage {
 /// `too_many_arguments`，也让调用点难以核对，故收敛为结构体。
 ///
 /// # 关于 brain
-/// 不作为入参：四个场景取的都是 `agent.brain`，改由 `run_think_loop` 内部解析，
-/// 省去每个调用点重复写一遍「大脑未唤醒」的判空。
+/// `Brain` 实体不作为入参：四个场景取的都是 `agent.brain`，改由 `run_think_loop`
+/// 内部解析，省去每个调用点重复写一遍「大脑未唤醒」的判空。
+/// 但轮级小脑路由需要 `BrainDal`，由调用方经 [`with_brain_dal`](Self::with_brain_dal)
+/// 显式注入，循环内不再回退全局单例。
 ///
 /// # 典型用法
 /// ```rust,ignore
 /// let params = ThinkLoopParams::new(ctx, agent, scene, trace_id, initial_messages, &tools)
 ///     .with_rounds(max_rounds, start_round)
-///     .with_monitoring(&think_runtime, &policy);
+///     .with_monitoring(&think_runtime);
 /// let result = self.run_think_loop(params).await?;
 /// ```
 pub struct ThinkLoopParams<'a> {
@@ -215,6 +217,8 @@ pub struct ThinkLoopParams<'a> {
     pub ctx: crate::pkg::request_context::RequestContext,
     /// 执行思考的 Agent（brain 在循环内部由其解析）
     pub agent: &'a Agent,
+    /// 小脑路由 DAL：轮级快判走显式注入，循环内不取全局单例
+    pub brain_dal: Option<Arc<dyn crate::service::dal::brain::BrainDal>>,
     /// 思考场景：决定事件 scene 字段与策略组
     pub scene: ThinkingScene,
     /// 本次思考的 trace id（事件与运行时快照上报用）
@@ -238,8 +242,6 @@ pub struct ThinkLoopParams<'a> {
     ///
     /// 持有所有权：轮级环图的节点是 `'static`，必须能脱离 `params` 借用存活。
     pub think_runtime: Option<Arc<AgentThinkRuntime>>,
-    /// 策略引擎接入点（None = 退化为旧行为，仅靠 max_rounds + timeout 控制）
-    pub policy: Option<Arc<dyn crate::pkg::policy::Policy>>,
     /// 进度快照收集点（None = 不记录）
     ///
     /// 传入后循环每轮会把「做了什么」写进快照。异常中断（`Err` / 超时）时
@@ -270,6 +272,11 @@ pub struct ThinkLoopParams<'a> {
     /// 节点通过总线方法读写共享数据，不再直接摸 `Mutex<InboxState>`。
     /// `None` 时拓扑保持不变（intent 单轮 / settle / summary / discover 等）。
     pub runtime: Option<Arc<super::graph_runtime::GraphRuntime>>,
+    /// Reflex 增量收件箱（仅 Reflex 旁路大脑传入）
+    ///
+    /// 正文在 messages 表，锚点只带游标；`Some` 时 `run_think` 每轮调模型前按
+    /// `(agent + 游标)` 查库拉增量追加到对话尾部。`None` 时零开销，常规场景等价。
+    pub reflex_inbox: Option<super::reflex_inbox::ReflexInbox>,
     /// 静默运行：不发布任何实时观测事件（影子模式 / 对照跑）
     ///
     /// 与 `deps.shadow` 同源：影子跑不能引入新副作用（AOP 事件也算）。
@@ -294,6 +301,7 @@ impl<'a> ThinkLoopParams<'a> {
         Self {
             ctx,
             agent,
+            brain_dal: None,
             scene,
             trace_id,
             initial_messages,
@@ -302,12 +310,12 @@ impl<'a> ThinkLoopParams<'a> {
             start_round: 0,
             timeout_secs: config_resolve::think_timeout_secs(agent),
             think_runtime: None,
-            policy: None,
             progress: None,
             thinking_intensity_offset: 0,
             force_intensity: None,
             usage: None,
             runtime: None,
+            reflex_inbox: None,
             silent: false,
         }
     }
@@ -315,6 +323,18 @@ impl<'a> ThinkLoopParams<'a> {
     /// 接入图级运行总线实例（启用轮级 `poll_round`）
     pub fn with_runtime(mut self, runtime: &Arc<super::graph_runtime::GraphRuntime>) -> Self {
         self.runtime = Some(Arc::clone(runtime));
+        self
+    }
+
+    /// 接入小脑路由 DAL：轮级快判走它，循环内不取全局单例
+    pub fn with_brain_dal(mut self, dal: Arc<dyn crate::service::dal::brain::BrainDal>) -> Self {
+        self.brain_dal = Some(dal);
+        self
+    }
+
+    /// 接入 Reflex 增量收件箱：每轮调模型前按游标查 messages 表拉增量指导。
+    pub fn with_reflex_inbox(mut self, inbox: &super::reflex_inbox::ReflexInbox) -> Self {
+        self.reflex_inbox = Some(inbox.clone());
         self
     }
 
@@ -338,17 +358,12 @@ impl<'a> ThinkLoopParams<'a> {
         self
     }
 
-    /// 接入思考运行时快照上报 + 策略引擎
+    /// 接入思考运行时快照上报
     ///
-    /// 两者通常成对出现：策略的 cancel_flag 由 think_runtime 提供，
-    /// 命中策略时也需要 runtime 上报最后一轮快照。
-    pub fn with_monitoring(
-        mut self,
-        think_runtime: &Arc<AgentThinkRuntime>,
-        policy: &Arc<dyn crate::pkg::policy::Policy>,
-    ) -> Self {
+    /// 退出裁决脚本在 `run_think_loop` 内按名从策略配置中心装载；这里只提供
+    /// cancel_flag 与运行时上报点。
+    pub fn with_monitoring(mut self, think_runtime: &Arc<AgentThinkRuntime>) -> Self {
         self.think_runtime = Some(Arc::clone(think_runtime));
-        self.policy = Some(Arc::clone(policy));
         self
     }
 

@@ -554,7 +554,7 @@ async fn nudge_does_not_clear_backoff_of_other_order_keys() {
             .await
             .unwrap();
     }
-    // 先让 b1 进 in_progress，再 nack 进退避；a1 还没被 dequeue，仍在 global（无退避）
+    // 先让 b1 进 in_progress，再 nack 进退避；a1 还没被 dequeue，仍在自己的 key 队列
     let first = queue.dequeue_next(ctx.clone()).await.unwrap().unwrap();
     assert_eq!(first["event_id"], "a1");
     queue.ack(ctx.clone(), "a1").await.unwrap();
@@ -1000,4 +1000,146 @@ async fn ack_clears_stale_nudge_marker() {
         queue.dequeue_next(ctx).await.unwrap().is_none(),
         "旧催促指向 e1，ack 后不得让 e2 免退避"
     );
+}
+
+/// 门禁拒绝的 Agent 事件安静留在自己的 key 队列里：不 nack、不退避、不挡别的 Agent。
+#[tokio::test]
+async fn gated_head_waits_quietly_when_dequeue_gate_rejects_it() {
+    let queue = new_queue().await;
+    let ctx = RequestContext::new_system();
+    for (id, key, at) in [("busy-1", "agent-busy", 1), ("idle-1", "agent-idle", 2)] {
+        queue
+            .enqueue(ctx.clone(), envelope(id, "message.created", key, at))
+            .await
+            .unwrap();
+    }
+    let idle_only = |event: &serde_json::Value| event["order_key"] != "agent-busy";
+
+    let first = queue
+        .dequeue_next_filtered(ctx.clone(), &idle_only)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first["event_id"], "idle-1", "忙碌 Agent 不得出队");
+
+    // 条件恢复后原事件仍在队列里，且没有 attempt 退避痕迹
+    let all = |_: &serde_json::Value| true;
+    let second = queue
+        .dequeue_next_filtered(ctx.clone(), &all)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(second["event_id"], "busy-1");
+    assert_eq!(second["attempt"], 1, "门禁拒绝不算失败，attempt 不涨");
+
+    // 同 key 后继仍按 FIFO 等 ack
+    queue
+        .enqueue(
+            ctx.clone(),
+            envelope("busy-2", "message.created", "agent-busy", 3),
+        )
+        .await
+        .unwrap();
+    assert!(
+        queue
+            .dequeue_next_filtered(ctx.clone(), &all)
+            .await
+            .unwrap()
+            .is_none(),
+        "同 key 在飞时后继不可出队"
+    );
+    queue.ack(ctx.clone(), "busy-1").await.unwrap();
+    let third = queue
+        .dequeue_next_filtered(ctx, &all)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(third["event_id"], "busy-2");
+}
+
+/// 回归：ungated 事件被门禁拒绝时，不能「放回堆顶 → 立刻再次弹出」自旋。
+///
+/// 旧实现把拒绝项 upsert 回 `global` 后 continue，而它仍是堆顶，下一轮
+/// `pop_where` 又会返回同一条 —— 持锁死循环，整条消费者队列被拖死。
+#[tokio::test]
+async fn rejected_global_event_does_not_spin_forever() {
+    let queue = new_queue().await;
+    let ctx = RequestContext::new_system();
+    queue
+        .enqueue_ungated(ctx.clone(), envelope("g1", "policy.exec", "policy-x", 1))
+        .await
+        .unwrap();
+
+    let reject_all = |_: &serde_json::Value| false;
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        queue.dequeue_next_filtered(ctx.clone(), &reject_all),
+    )
+    .await
+    .expect("门禁拒绝不得自旋")
+    .unwrap();
+    assert!(outcome.is_none(), "被拒事件不得出队，但也必须让出扫描");
+    assert!(queue.contains("g1"), "拒绝不是丢弃，事件应原样留在队列");
+
+    // 门禁放行后仍可正常出队，且拒绝动作不污染 attempt
+    let accept_all = |_: &serde_json::Value| true;
+    let taken = queue
+        .dequeue_next_filtered(ctx, &accept_all)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(taken["event_id"], "g1");
+    assert_eq!(taken["attempt"], 1);
+}
+
+/// 回归：同一 order_key 下，队首被门禁拒绝不得把整条链卡死。
+///
+/// 典型场景：Agent 处于 Reflex 模式，绑定上下文是 C_r；此时来了一条其他上下文
+/// 的消息（门禁拒绝、应留在队里等模式回退），随后又来了本上下文的指导消息。
+/// 若严格「队首被拒就整 key 跳过」，后一条会永远出不了队（饥饿）。
+#[tokio::test]
+async fn gated_rejected_head_does_not_block_successor_on_same_key() {
+    let queue = new_queue().await;
+    let ctx = RequestContext::new_system();
+    let foreign = json!({
+        "event_id": "foreign-1",
+        "kind": "message.created",
+        "order_key": "agent-r",
+        "priority": 0,
+        "created_at": 1,
+        "project_id": "p-other",
+    });
+    let local = json!({
+        "event_id": "local-1",
+        "kind": "message.created",
+        "order_key": "agent-r",
+        "priority": 0,
+        "created_at": 2,
+        "project_id": "p-reflex",
+    });
+    queue.enqueue(ctx.clone(), foreign).await.unwrap();
+    queue.enqueue(ctx.clone(), local).await.unwrap();
+
+    // 只放行本上下文的指导消息
+    let local_only = |event: &serde_json::Value| event["project_id"] == "p-reflex";
+    let taken = queue
+        .dequeue_next_filtered(ctx.clone(), &local_only)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        taken["event_id"], "local-1",
+        "异上下文队首不得阻塞同 key 后继"
+    );
+
+    // 被拒的队首仍在队列里，且没有退避 / attempt 污染
+    assert!(queue.contains("foreign-1"), "门禁拒绝不是丢弃");
+    queue.ack(ctx.clone(), "local-1").await.unwrap();
+    let taken = queue
+        .dequeue_next_filtered(ctx.clone(), &|_: &serde_json::Value| true)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(taken["event_id"], "foreign-1");
+    assert_eq!(taken["attempt"], 1, "门禁拒绝不算失败，attempt 不涨");
 }

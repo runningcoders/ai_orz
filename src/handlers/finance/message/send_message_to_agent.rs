@@ -11,6 +11,11 @@
 //!
 //! ⚠️ `project_id` 传「默认会话哨兵」等同于不传：入口处先用
 //! `common::constants::message::normalize_project_id` 折叠回 `None`，再走上面第 3 条路由。
+//!
+//! ⚠️ **@ 指定上下文**（直接对话无上下文时）：正文里 `@任务` / `@项目` 等价于指定会话
+//! 上下文。仅当 project_id 与 task_id 都为空时生效（已有上下文绝不覆盖）；按正文顺序
+//! 取第一个 Task/Project mention（Agent 忽略）；`@任务` 用 task.id + task.project_id 一起
+//! 填，`@项目` 用 project.id 填 project_id。解析规则见 `common::mention::first_context_mention`。
 
 use crate::pkg::RequestContext;
 use crate::service::domain::hr::domain as hr_domain;
@@ -53,7 +58,46 @@ pub async fn send_message_to_agent(
     // 写路径归一化：默认会话哨兵（`__default__`）折叠回 None。否则它会被当成真实
     // project id 送去查项目（直接 404），或原样落库污染 `messages.project_id`。
     // 见 `common::constants::message::DEFAULT_CONVERSATION_PROJECT_ID`。
-    let project_id = common::constants::message::normalize_project_id(params.project_id.as_deref());
+    let normalized_project =
+        common::constants::message::normalize_project_id(params.project_id.as_deref());
+
+    // 最终落库 / 路由用的上下文：owned String，方便 @ 绑定时填入新值。
+    // task_id 同样把空串折叠回 None（模型经工具调用时可能传 ""），否则会被误判
+    // 为「已有上下文」而挡住 @ 绑定。
+    let mut bound_project_id: Option<String> = normalized_project.map(str::to_string);
+    let mut bound_task_id: Option<String> = params
+        .task_id
+        .as_deref()
+        .filter(|id| !id.is_empty())
+        .map(str::to_string);
+
+    // @ 指定上下文：直接对话（工作台专注态 / 默认对话框）本身不带 project/task，
+    // 用户在正文 @ 任务或 @ 项目即等价于指定会话上下文。仅当两个上下文都为空时
+    // 生效——项目/任务会话里已显式带上上下文的，绝不覆盖。
+    //
+    // 规则：按正文顺序取第一个可绑定的 Task/Project mention（Agent 忽略）；
+    // @任务 → task.id + task.project_id 一起填；@项目 → project.id 填 project_id。
+    if bound_project_id.is_none() && bound_task_id.is_none() {
+        use common::mention::{ContextMention, extract_mentions, first_context_mention};
+        if let Some(target) = first_context_mention(&extract_mentions(&params.content)) {
+            match target {
+                // @项目：直接用该项目填充 project_id。
+                ContextMention::Project { id } => {
+                    bound_project_id = Some(id);
+                }
+                // @任务：用该任务及其对应项目 ID 填充。任务查不到时静默降级为
+                // 无上下文——mention 只是便捷指定，不该让一次普通发消息失败。
+                ContextMention::Task { id } => {
+                    if let Ok(Some(task)) =
+                        project_domain().task_manage().get(ctx.clone(), &id).await
+                    {
+                        bound_project_id = task.po.project_id.clone();
+                        bound_task_id = Some(task.po.id);
+                    }
+                }
+            }
+        }
+    }
 
     // 路由 to_agent_id（协作关系类比）：
     // 1. 显式指定优先（用户在前端选定 Agent）
@@ -68,7 +112,7 @@ pub async fn send_message_to_agent(
         Some(id) if !id.is_empty() => id.to_string(),
         _ => {
             // 优先从 project.owner_agent_id 取（Project 对话框场景）
-            if let Some(pid) = project_id {
+            if let Some(pid) = bound_project_id.as_deref() {
                 let project = project_domain()
                     .project_manage()
                     .get(ctx.clone(), pid)
@@ -107,8 +151,8 @@ pub async fn send_message_to_agent(
         from_role,
         to_agent_id: &to_agent_id,
         content: &params.content,
-        project_id,
-        task_id: params.task_id.as_deref(),
+        project_id: bound_project_id.as_deref(),
+        task_id: bound_task_id.as_deref(),
         reply_to_id: reply_to_id.as_deref(),
         external: Default::default(),
         attachment_ids: params.attachment_ids.as_deref(),

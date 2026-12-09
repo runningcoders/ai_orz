@@ -57,10 +57,13 @@ fn destructive_benign_commands_pass() {
 #[test]
 fn destructive_catastrophic_priority_over_confirm() {
     // 双命中回归：越界工作目录（Confirm）+ 灾难级命令（Deny）→ Deny 必须先上浮，
-    // 否则 Confirm 留下可解锁通路（红线①）。Deny 规则必须置于 RULE_DEFS 最前。
+    // 否则 Confirm 留下可解锁通路（红线①）。Deny 分支必须是脚本的第一条。
     let v = evaluate(input(MK_SAMPLE1, "/tmp/outside"));
     assert!(matches!(v.blocking, Some(PolicyAction::Deny(_))));
-    assert_eq!(v.blocking_rule, Some("destructive_fs_catastrophic"));
+    assert_eq!(
+        v.blocking_rule.as_deref(),
+        Some("destructive_fs_catastrophic")
+    );
 }
 
 #[test]
@@ -68,7 +71,7 @@ fn destructive_rm_broad_still_confirm() {
     // 拆分后宽泛目标删除保持 Confirm 可审批，规则 id 不变（授权通路保留）
     let v = evaluate(input(RM_SAMPLE1, "/data/.ai_orz/users/u1/agents/a1/work"));
     assert!(matches!(v.blocking, Some(PolicyAction::Confirm(_))));
-    assert_eq!(v.blocking_rule, Some("destructive_fs"));
+    assert_eq!(v.blocking_rule.as_deref(), Some("destructive_fs"));
 }
 
 #[test]
@@ -79,7 +82,10 @@ fn destructive_catastrophic_denied_at_source() {
             matches!(v.blocking, Some(PolicyAction::Deny(_))),
             "should deny at source: {cmd}"
         );
-        assert_eq!(v.blocking_rule, Some("destructive_fs_catastrophic"));
+        assert_eq!(
+            v.blocking_rule.as_deref(),
+            Some("destructive_fs_catastrophic")
+        );
     }
 }
 
@@ -131,7 +137,7 @@ fn compound_command_blocking_wins_over_audit() {
         "/data/.ai_orz/users/u1/agents/a1/work",
     ));
     assert!(v.blocking.is_some());
-    assert_eq!(v.blocking_rule, Some("destructive_fs"));
+    assert_eq!(v.blocking_rule.as_deref(), Some("destructive_fs"));
     assert!(v.audits.is_empty());
 }
 
@@ -225,4 +231,48 @@ fn missing_identity_keeps_original_semantics() {
     inp.user_id = None;
     inp.agent_id = None;
     assert!(evaluate(inp).blocking.is_none());
+}
+
+// ==================== 脚本输出契约（fail-closed） ====================
+//
+// 这些是纯函数路径，避开进程级脚本注册表：并行单测里清空/替换全局表
+// 会让其他用例随机失败，所以非法输出与脚本不可用都在翻译层直接钉。
+
+#[test]
+fn unknown_action_is_fail_closed() {
+    let v = translate_verdict(&serde_json::json!({
+        "action": "denyy",
+        "rule": "destructive_fs",
+        "reason": "typo"
+    }));
+    assert!(matches!(v.blocking, Some(PolicyAction::Deny(_))));
+    assert_eq!(v.blocking_rule.as_deref(), Some("policy_script_invalid"));
+}
+
+#[test]
+fn confirm_without_rule_falls_back_to_unknown() {
+    let v = translate_verdict(&serde_json::json!({
+        "action": "confirm",
+        "reason": "缺少 rule 字段"
+    }));
+    assert!(matches!(v.blocking, Some(PolicyAction::Confirm(_))));
+    assert_eq!(v.blocking_rule.as_deref(), Some("unknown"));
+}
+
+#[test]
+fn explicit_none_is_pass() {
+    let v = translate_verdict(&serde_json::json!({ "action": "none" }));
+    assert!(v.blocking.is_none());
+    assert!(v.blocking_rule.is_none());
+    assert!(v.audits.is_empty());
+}
+
+#[test]
+fn unavailable_script_denies() {
+    let v = unavailable_verdict();
+    assert!(matches!(v.blocking, Some(PolicyAction::Deny(_))));
+    assert_eq!(
+        v.blocking_rule.as_deref(),
+        Some("policy_script_unavailable")
+    );
 }

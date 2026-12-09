@@ -14,7 +14,7 @@ use common::error::{Result, bail_err, err};
 #[register_handler_tool(
     id = "update_tool",
     name = "Update Tool",
-    description = "Update a custom tool's name, description, config, parameters schema, tags, or enabled state; only provided fields change. Built-in tools accept config edits only. Returns the updated tool detail; fails if the tool does not exist.",
+    description = "Update a custom tool's name, description, config, parameters schema, tags, or enabled state; only provided fields change. Built-in tools accept config edits only. Returns the updated tool detail; fails if the tool does not exist. config and parameters_schema MUST be JSON objects, never JSON-encoded strings (strings are repaired on write but do not rely on it).",
     params = "common::api::UpdateToolRequest",
     tags = "admin"
 )]
@@ -55,7 +55,11 @@ pub async fn update_tool(
         tool.po.control_mode = control_mode;
     }
     let mut config = tool.po.config.clone();
-    if let Some(new_config) = params.config {
+    if let Some(new_config) = params.config.as_ref() {
+        // 同 create_tool：模型可能把 config 传成转义 JSON 字符串，先还原再校验/归并。
+        let new_config = common::models::normalize_tool_config(Some(new_config))
+            .map_err(|msg| err!(InvalidRequest, "{}", msg))?
+            .unwrap_or_default();
         // Builtin config 轻量校验（D28：CLI 命令与行为参数为运维所有权字段，
         // sync 保留现场）；未知字段宽松保留，规则见 validate_builtin_config
         if matches!(tool.po.protocol, ToolProtocol::Builtin) {

@@ -153,9 +153,9 @@ pub fn FinanceModelProviders() -> Element {
                 } else {
                     new_access_mode()
                 }),
-                // 批5-P2：vision 能力开关随创建上送；checkbox 仅 capability==Agent 显示，
-                // 隐藏态（Embedding/Decision）保守上送 false（沿 access_mode 先例防隐藏态残留）
-                supports_vision: Some(is_agent_cap && new_supports_vision()),
+                // 批5-P2：vision 能力开关随创建上送；对话模型与决策模型（小脑）
+                // 都可能接收图像，Embedding 隐藏并保守上送 false（沿 access_mode 先例防隐藏态残留）
+                supports_vision: Some((is_agent_cap || is_decision_cap) && new_supports_vision()),
                 // 协议口味只对对话模型有意义：Embedding 走 /embeddings、Decision 走小脑链路。
                 // 非 Agent 下传 None（不落盘），避免把无关配置写进 config 后被误读——
                 // 历史缺陷正是「Embedding 也写 api_flavor=Responses」导致向量化被路由错协议。
@@ -630,7 +630,10 @@ pub fn FinanceModelProviders() -> Element {
                         on_toggle: move |v| new_thinking_intensity_enabled.set(v),
                         on_score: move |v| new_thinking_intensity.set(v),
                     }
-                    // 批5-P2：vision 能力开关（仅对话模型显示；Embedding/Decision 隐藏，独立分支防 Decision 误显）
+                }
+                // vision 能力位：对话模型与决策模型（小脑）都可能接收图像；
+                // Embedding 不参与视觉输入，独立分支避免随 Agent 专属项误显。
+                if is_agent_cap || is_decision_cap {
                     label { class: "flex cursor-pointer select-none items-center gap-2",
                         input {
                             class: "checkbox checkbox-sm checkbox-primary",
@@ -875,14 +878,19 @@ mod batch5_p2_tests {
             .find("checked: new_supports_vision(),")
             .expect("vision checkbox");
         assert!(hint_pos < cb_pos, "vision checkbox 应位于访问模式块之后");
-        // Agent 分支恰 2（类型选项分组 + 表单独立分支，防 Decision 误显）
+        // Agent 分支恰 2（类型选项分组 + 表单独立分支）
         assert_eq!(code.matches("if is_agent_cap {").count(), 2);
         // 列表徽标：图像 badge 恰 1（true 显 false 隐）
         assert_eq!(code.matches("if p.supports_vision {").count(), 1);
         assert_eq!(code.matches("\"图像\"").count(), 1);
-        // 提交上送恰 1 且带 Agent 守卫
+        // 提交上送恰 1：对话 + 决策都可开 vision，Embedding 保守上送 false
         assert_eq!(code.matches("supports_vision: Some(").count(), 1);
-        assert!(code.contains("is_agent_cap && new_supports_vision()"));
+        assert!(code.contains("(is_agent_cap || is_decision_cap) && new_supports_vision()"));
+        // 复选框独立分支：不随 Agent 专属项隐藏，Decision 也可配置
+        assert_eq!(
+            code.matches("if is_agent_cap || is_decision_cap {").count(),
+            1
+        );
         // P1 机械接线注释已由 P2 接管
         assert!(!code.contains("批5-P1 机械接线"));
     }

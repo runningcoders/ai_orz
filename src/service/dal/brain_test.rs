@@ -4,7 +4,9 @@
 use crate::models::{agent::AgentPo, memory::*, model_provider::*};
 use crate::pkg::policy::{DecisionValue, QuestionSpec};
 use crate::pkg::request_context::RequestContext;
-use crate::service::dal::brain::{BrainDal, to_decision_value, to_protocol};
+use crate::service::dal::brain::{
+    BrainDal, downgrade_state_without_vision, to_decision_value, to_protocol,
+};
 use crate::service::dao::cortex;
 use common::api::cerebellum::{CerebellumAnswer, QuestionCriteria, QuestionType};
 use common::enums::{AgentKind, ModelCapability, ProviderType};
@@ -565,4 +567,46 @@ fn decision_request_with_timeout(timeout_ms: u64) -> crate::pkg::policy::Decisio
     let mut req = decision_request();
     req.timeout_ms = Some(timeout_ms);
     req
+}
+
+#[test]
+fn vision_downgrade_strips_image_parts_and_keeps_text() {
+    let state = serde_json::json!([
+        {"type": "text", "text": "当前态势"},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,BBBB"}}
+    ]);
+    let (state, dropped) = downgrade_state_without_vision(state);
+    assert_eq!(dropped, 2);
+    let parts = state.as_array().expect("降级后仍是 content parts");
+    assert_eq!(parts.len(), 1);
+    assert_eq!(parts[0]["type"], serde_json::json!("text"));
+    let text = parts[0]["text"].as_str().unwrap();
+    assert!(text.starts_with("当前态势"), "原判据必须保留");
+    assert!(text.contains("共 2 张未展示"), "模型应感知到有图片被跳过");
+    assert!(!text.contains("base64"), "trace 化正文不得残留 base64");
+}
+
+#[test]
+fn vision_downgrade_leaves_text_only_state_untouched() {
+    let original = serde_json::json!({"context": "纯文本状态"});
+    let (state, dropped) = downgrade_state_without_vision(original.clone());
+    assert_eq!(dropped, 0);
+    assert_eq!(state, original, "无图 state 不得被改写");
+
+    let parts = serde_json::json!([{"type": "text", "text": "现状"}]);
+    let (state, dropped) = downgrade_state_without_vision(parts.clone());
+    assert_eq!(dropped, 0);
+    assert_eq!(state, parts);
+}
+
+#[test]
+fn vision_downgrade_turns_image_only_state_into_placeholder() {
+    let state = serde_json::json!([
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+    ]);
+    let (state, dropped) = downgrade_state_without_vision(state);
+    assert_eq!(dropped, 1);
+    let text = state.as_str().expect("只剩图片时降级为占位文本");
+    assert!(text.contains("共 1 张未展示"));
 }

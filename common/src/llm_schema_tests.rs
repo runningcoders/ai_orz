@@ -327,3 +327,49 @@ fn take_call_intent_truncates_by_chars() {
     );
     assert!(out.ends_with('…'));
 }
+
+#[test]
+fn create_tool_schema_for_llm_marks_parameters_schema_as_object() {
+    let schema = schema_for_llm::<crate::api::tool::CreateToolRequest>();
+    let params = schema
+        .get("properties")
+        .and_then(|props| props.get("parameters_schema"))
+        .expect("create_tool 必须向模型暴露 parameters_schema 字段");
+    let kinds = params.get("type").and_then(|t| t.as_array()).cloned();
+    let allowed = kinds.unwrap_or_else(|| {
+        params
+            .get("type")
+            .and_then(|t| t.as_str())
+            .map(|s| vec![serde_json::json!(s)])
+            .unwrap_or_default()
+    });
+    assert!(
+        allowed.iter().any(|k| k == "object") && !allowed.iter().any(|k| k == "string"),
+        "模型看到的 type 必须含 object 且禁止 string（可空来自 Option）；\
+         否则会把整个 schema 传成转义 JSON 字符串，\
+         被 create_tool 的 validate_tool_parameters_schema 拒绝: {params}"
+    );
+}
+
+#[test]
+fn create_tool_schema_for_llm_marks_config_as_object() {
+    let schema = schema_for_llm::<crate::api::tool::CreateToolRequest>();
+    let config = schema
+        .get("properties")
+        .and_then(|props| props.get("config"))
+        .expect("create_tool 必须向模型暴露 config 字段");
+    let kinds = config.get("type").and_then(|t| t.as_array()).cloned();
+    let allowed = kinds.unwrap_or_else(|| {
+        config
+            .get("type")
+            .and_then(|t| t.as_str())
+            .map(|s| vec![serde_json::json!(s)])
+            .unwrap_or_default()
+    });
+    assert!(
+        allowed.iter().any(|k| k == "object") && !allowed.iter().any(|k| k == "string"),
+        "模型看到的 config.type 必须含 object 且禁止 string（可空来自 Option）；\
+         否则会把整个配置传成转义 JSON 字符串，\
+         直到 shell_tool 反序列化才报 invalid type: string: {config}"
+    );
+}

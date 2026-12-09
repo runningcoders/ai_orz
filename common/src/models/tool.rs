@@ -741,6 +741,40 @@ fn schema_type_names(kind: &serde_json::Value) -> Option<Vec<&str>> {
         _ => None,
     }
 }
+
+/// 把模型误传的「转义 JSON 字符串」config 兜底还原为对象。
+///
+/// 背景：`CreateToolRequest.config` / `UpdateToolRequest.config` 是无类型 `Value`，
+/// 模型可能把整个配置对象序列化成字符串传进来。字符串会一路存进 DB，直到
+/// `shell_tool.rs` 反序列化才报 `invalid type: string ..., expected struct
+/// ShellToolConfig`——创建接口返回成功，工具却不可用。这里在写入口统一还原：
+/// 合法对象原样返回，字符串尝试解析为对象，其他类型明确拒绝。
+///
+/// ⚠️ 必须在 `apply_credential_requirements` 之前调用：后者遇到非对象 config
+/// 会静默重置为空对象，凭据声明也随之丢失。
+pub fn normalize_tool_config(
+    config: Option<&serde_json::Value>,
+) -> Result<Option<serde_json::Value>, String> {
+    let Some(config) = config else {
+        return Ok(None);
+    };
+    match config {
+        serde_json::Value::Object(_) => Ok(Some(config.clone())),
+        serde_json::Value::String(raw) => {
+            let parsed: serde_json::Value = serde_json::from_str(raw).map_err(|e| {
+                format!("config 必须是 JSON 对象，不是 JSON 字符串（解析失败: {e}）")
+            })?;
+            if parsed.is_object() {
+                Ok(Some(parsed))
+            } else {
+                Err(format!(
+                    "config 必须是 JSON 对象，字符串内解析出的是 {parsed}"
+                ))
+            }
+        }
+        other => Err(format!("config 必须是 JSON 对象，当前是 {other}")),
+    }
+}
 #[cfg(test)]
 #[path = "tool_tests.rs"]
 mod tests;

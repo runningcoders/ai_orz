@@ -335,3 +335,69 @@ fn execution_segment_carries_turn_guidance_and_reply_tail() {
         "{segment}"
     );
 }
+
+/// 过程中指导 / 退出复盘是两套不同的场景词，不是同一段里的一句话开关。
+/// 复盘必须包含「先固化产物 + 再总结沉淀」两步，且不再出现过程中专用的即时落地指令。
+#[test]
+fn reflex_tail_splits_guidance_and_review_scenes() {
+    use crate::models::prompt_builder::ReflexPromptScene;
+
+    let guidance = reflex_tail("/a", "/b", "proj", "task", ReflexPromptScene::Guidance);
+    let review = reflex_tail("/a", "/b", "proj", "task", ReflexPromptScene::Review);
+
+    // 公共块：两套都带编译产物索引与本体认知；但都不要求 Final 重复输出索引 JSON
+    for text in [&guidance, &review] {
+        assert!(text.contains("reflex/manual.md"), "{text}");
+        assert!(text.contains("用本体提升认知"), "{text}");
+        assert!(text.contains("不含继承链与边的类约束"), "{text}");
+        assert!(text.contains("search_memory"), "{text}");
+        assert!(text.contains("search_skills"), "{text}");
+        assert!(text.contains("get_skill"), "{text}");
+        assert!(text.contains("user_context"), "{text}");
+        assert!(text.contains("编译发布（必须，按顺序）"), "{text}");
+        assert!(text.contains("protocol.json"), "{text}");
+        assert!(text.contains("最终回答"), "{text}");
+        assert!(
+            !text.contains("REFLEX_ARTIFACT_START"),
+            "Final 不该再输出 JSON 锚点: {text}"
+        );
+        assert!(
+            !text.contains("并用下面两个锚点包裹"),
+            "Final 不该再输出 JSON 锚点: {text}"
+        );
+        // 脚本契约：cerebellum 是「问一个问题」，答案回填 `input.brain` 后同帧重放。
+        assert!(text.contains("input.brain"), "{text}");
+        assert!(text.contains("`ask`"), "{text}");
+        assert!(text.contains("timeout_ms"), "{text}");
+        assert!(text.contains("兜底动作"), "{text}");
+        assert!(
+            !text.contains("不再做动作兜底"),
+            "小脑不可用已改为按兜底动作继续，旧表述会让脚本盲目升大脑: {text}"
+        );
+        assert!(
+            !text.contains("写进 `hint`"),
+            "`hint` 已更名 `ask`，旧表述会让脚本写错字段: {text}"
+        );
+    }
+
+    // 过程中：只讲即时贴补丁，不讲复盘沉淀
+    assert!(guidance.contains("本次是**过程中指导**"), "{guidance}");
+    assert!(guidance.contains("本次任务：判断并即时落地"), "{guidance}");
+    assert!(!guidance.contains("本次任务：复盘总结与沉淀"), "{guidance}");
+
+    // 复盘：是及时反思的延伸，两步都做，且不带过程中的即时落地指令
+    assert!(review.contains("本次是**退出复盘**"), "{review}");
+    assert!(review.contains("及时反思的延伸"), "{review}");
+    assert!(review.contains("本次任务：复盘总结与沉淀"), "{review}");
+    assert!(review.contains("先固化产物"), "{review}");
+    assert!(review.contains("再总结沉淀"), "{review}");
+    assert!(review.contains("fs_write"), "{review}");
+    assert!(review.contains("update_skill_file_content"), "{review}");
+    assert!(review.contains("复盘报告"), "{review}");
+    // 公共库：写脚本前查片段、复盘时把通用函数沉淀成片段（两条路径都要有，否则能力只有读过技能才会被想起）
+    assert!(guidance.contains("list_policy_fragments"), "{guidance}");
+    assert!(review.contains("list_policy_fragments"), "{review}");
+    assert!(review.contains("save_policy_fragment"), "{review}");
+    assert!(!review.contains("本次任务：判断并即时落地"), "{review}");
+    assert!(guidance != review, "两套场景词不应相同");
+}

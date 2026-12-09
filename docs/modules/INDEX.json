@@ -2,8 +2,8 @@
   "generated_by": "tools/wiki_index.py",
   "schema": 1,
   "note": "机器可读知识库索引，由 `make wiki-index` 重建，请勿手工编辑。path 相对 docs/modules/；status 只从文档显式信号推导，未标注表示需人工确认。",
-  "total": 683,
-  "total_bytes": 14463716,
+  "total": 684,
+  "total_bytes": 14499532,
   "modules": [
     {
       "id": "00-总览与架构",
@@ -688,10 +688,10 @@
       "id": "02-Agent运行时",
       "counts": {
         "A-设计": 11,
-        "B-落地方案": 16,
+        "B-落地方案": 17,
         "C-知识": 19
       },
-      "total": 46,
+      "total": 47,
       "docs": [
         {
           "tier": "A-设计",
@@ -708,7 +708,7 @@
           "path": "02-Agent运行时/A-设计/cerebellum_decision_strategy_design.md",
           "name": "cerebellum_decision_strategy_design",
           "title": "决策型策略设计（策略引擎承载小脑场景）",
-          "bytes": 24591,
+          "bytes": 24633,
           "status": "现行",
           "scope": [
             "src/pkg/policy/mod.rs",
@@ -847,7 +847,7 @@
           "path": "02-Agent运行时/A-设计/thinking_graph_engine_design.md",
           "name": "thinking_graph_engine_design",
           "title": "思考图引擎改造设计（Awaken 主思考路径节点化）",
-          "bytes": 10207,
+          "bytes": 10531,
           "status": "落地中",
           "scope": [],
           "related": []
@@ -881,7 +881,7 @@
           "path": "02-Agent运行时/A-设计/two_stage_append_only_prompt_design.md",
           "name": "two_stage_append_only_prompt_design",
           "title": "两阶段唤醒 Prompt 追加化与前缀缓存设计",
-          "bytes": 24512,
+          "bytes": 24690,
           "status": "现行",
           "scope": [
             "src/service/domain/runtime/intent_analyze.rs",
@@ -949,6 +949,16 @@
         },
         {
           "tier": "B-落地方案",
+          "path": "02-Agent运行时/B-落地方案/Reflex 测试游戏包设计：CLI 网格游戏经 MCP 端到端验证.md",
+          "name": "Reflex 测试游戏包设计：CLI 网格游戏经 MCP 端到端验证",
+          "title": "Reflex 测试游戏包设计：CLI 网格游戏经 MCP 端到端验证",
+          "bytes": 9934,
+          "status": "进行中",
+          "scope": [],
+          "related": []
+        },
+        {
+          "tier": "B-落地方案",
           "path": "02-Agent运行时/B-落地方案/Rig 0.34 → 0.41 Upgrade（执行蓝图）.md",
           "name": "Rig 0.34 → 0.41 Upgrade（执行蓝图）",
           "title": "Rig 0.34 → 0.41 Upgrade Implementation Plan",
@@ -1002,7 +1012,7 @@
           "path": "02-Agent运行时/B-落地方案/思考图引擎改造.md",
           "name": "思考图引擎改造",
           "title": "思考图引擎改造实施计划",
-          "bytes": 34989,
+          "bytes": 35447,
           "status": "进行中",
           "scope": [],
           "related": []
@@ -1135,7 +1145,7 @@
           "path": "02-Agent运行时/C-知识/小脑快判断（System One）.md",
           "name": "小脑快判断（System One）",
           "title": "小脑快判断（System One）",
-          "bytes": 52297
+          "bytes": 53977
         },
         {
           "tier": "C-知识",
@@ -1170,14 +1180,14 @@
           "path": "02-Agent运行时/C-知识/策略引擎与 Shell 拦截层.md",
           "name": "策略引擎与 Shell 拦截层",
           "title": "策略引擎与 Shell 拦截层",
-          "bytes": 35017
+          "bytes": 42103
         },
         {
           "tier": "C-知识",
           "path": "02-Agent运行时/C-知识/策略引擎：Policy trait + PolicyGroup 嵌套组合 + policy_set! 宏声明式写法 + PolicyAction 动作上浮 + Shell 拦截层/策略引擎：Policy trait + PolicyGroup 嵌套组合 + policy_set! 宏声明式写法 + PolicyAction 动作上浮 + Shell 拦截层.md",
           "name": "策略引擎：Policy trait + PolicyGroup 嵌套组合 + policy_set! 宏声明式写法 + PolicyAction 动作上浮 + Shell 拦截层",
           "title": "策略引擎：Policy trait + PolicyGroup 嵌套组合 + policy_set! 宏声明式写法 + PolicyAction 动作上浮 + Shell 拦截层 + PolicyAction 动作上浮 + Shell 拦截层",
-          "bytes": 15003
+          "bytes": 17139
         },
         {
           "tier": "C-知识",
@@ -1198,7 +1208,7 @@
           "path": "02-Agent运行时/C-知识/运行时领域.md",
           "name": "运行时领域",
           "title": "运行时领域",
-          "bytes": 59272
+          "bytes": 59511
         }
       ]
     },
@@ -1368,7 +1378,7 @@
           "path": "04-对话与消息/A-设计/collaboration_pressure_design.md",
           "name": "collaboration_pressure_design",
           "title": "Agent 间协作压力（链深度 + 信息疲劳度）可复用组件设计",
-          "bytes": 18872,
+          "bytes": 19154,
           "status": "现行",
           "scope": [
             "common/config/ai_orz.toml",
@@ -1758,7 +1768,7 @@
           "path": "04-对话与消息/C-知识/消息交互与SSE推送：MessageDomain双能力 + AgentLoopConsumer循环 + 多渠道出站5类/消息交互与SSE推送：MessageDomain双能力 + AgentLoopConsumer循环 + 多渠道出站5类.md",
           "name": "消息交互与SSE推送：MessageDomain双能力 + AgentLoopConsumer循环 + 多渠道出站5类",
           "title": "消息交互与SSE推送：MessageDomain双能力 + AgentLoopConsumer循环 + 多渠道出站5类",
-          "bytes": 46104
+          "bytes": 46320
         },
         {
           "tier": "C-知识",
@@ -1814,7 +1824,7 @@
           "path": "04-对话与消息/C-知识/消息领域.md",
           "name": "消息领域",
           "title": "消息领域",
-          "bytes": 44613
+          "bytes": 46237
         },
         {
           "tier": "C-知识",
@@ -2858,7 +2868,7 @@
           "path": "06-工具与技能/C-知识/Shell 工具全链路：shell_tool 注册 + shell_policy 拦截 + shell_exec 执行/Shell 工具全链路：shell_tool 注册 + shell_policy 拦截 + shell_exec 执行.md",
           "name": "Shell 工具全链路：shell_tool 注册 + shell_policy 拦截 + shell_exec 执行",
           "title": "Shell 工具全链路：shell_exec 内置执行 + shell_policy 策略拦截 + shell_tool 声明式注册",
-          "bytes": 17671
+          "bytes": 18357
         },
         {
           "tier": "C-知识",
@@ -4075,21 +4085,21 @@
           "path": "10-异步基建(AOP)/C-知识/事件调度器.md",
           "name": "事件调度器",
           "title": "事件调度器",
-          "bytes": 20162
+          "bytes": 20797
         },
         {
           "tier": "C-知识",
           "path": "10-异步基建(AOP)/C-知识/事件队列管理.md",
           "name": "事件队列管理",
           "title": "事件队列管理",
-          "bytes": 20149
+          "bytes": 20432
         },
         {
           "tier": "C-知识",
           "path": "10-异步基建(AOP)/C-知识/事件队列系统.md",
           "name": "事件队列系统",
           "title": "事件队列系统",
-          "bytes": 19796
+          "bytes": 23674
         },
         {
           "tier": "C-知识",
@@ -4110,7 +4120,7 @@
           "path": "10-异步基建(AOP)/C-知识/基础设施/AOP 事件系统/AOP 事件系统.md",
           "name": "AOP 事件系统",
           "title": "AOP 事件系统（框架层）",
-          "bytes": 22985
+          "bytes": 23357
         },
         {
           "tier": "C-知识",
@@ -4159,7 +4169,7 @@
           "path": "10-异步基建(AOP)/C-知识/核心模块/AOP 事件系统/AOP 事件系统.md",
           "name": "AOP 事件系统",
           "title": "AOP 事件系统（代码落地层）",
-          "bytes": 22934
+          "bytes": 23579
         },
         {
           "tier": "C-知识",
@@ -4173,7 +4183,7 @@
           "path": "10-异步基建(AOP)/C-知识/注册中心与调度器.md",
           "name": "注册中心与调度器",
           "title": "注册中心与调度器",
-          "bytes": 21035
+          "bytes": 21406
         },
         {
           "tier": "C-知识",
@@ -4208,7 +4218,7 @@
           "path": "10-异步基建(AOP)/C-知识/生产者消费者模式.md",
           "name": "生产者消费者模式",
           "title": "生产者消费者模式",
-          "bytes": 23783
+          "bytes": 24140
         },
         {
           "tier": "C-知识",
@@ -4229,7 +4239,7 @@
           "path": "10-异步基建(AOP)/C-知识/队列实现.md",
           "name": "队列实现",
           "title": "队列实现",
-          "bytes": 19964
+          "bytes": 24354
         }
       ]
     },

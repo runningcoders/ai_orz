@@ -57,6 +57,21 @@ pub enum ThinkingScene {
     /// 工具约束：严格禁止执行类工具
     /// 最终输出：IntentAnalysis 结构化 JSON
     IntentAnalyze,
+    /// 反射旁路大脑： Reflex 模式下处理用户指导的异步思考
+    ///
+    /// 思考目标：识别当前玩哪款游戏、要加载哪些技能、是否需要更新规则集 / IDL，
+    /// 把结论写成结构化 JSON 产物（见 models::reflex_artifact）。产物落盘后由
+    /// 宿主检测到变更并重载技能 / 协议 / 规则集，供主路径快反射读取。
+    /// 工具约束：放通 reflex / fs / artifact / project_management / neural /
+    /// ontology / self_evolution —— 旁路大脑先用 FS 工具把索引与三份编译产物写到
+    /// 固定锚点，再用产物工具注册为任务产物；**思考过程中**用 ontology 读图谱、
+    /// 读本体（get_knowledge_graph / search_memory / list_* 等）提升认知、校验动作；
+    /// 复盘确认后用 self_evolution 写回技能正文与规则集引用、用 ontology 写图谱。
+    /// ⚠️ 不放通整个 skill_management（删除 / 卸载 / 发布）与 ontology_management
+    /// 单独面（本体 class/property/relation 的 create/update/retire 等写治理）——
+    /// 读工具带 `ontology` 尾缀会被放通，纯写治理工具只有 ontology_management 天然挡住。
+    /// 最终输出：ReflexArtifact 索引 JSON + 三份产物文件
+    Reflex,
 }
 
 impl ThinkingScene {
@@ -68,6 +83,7 @@ impl ThinkingScene {
             ThinkingScene::Summary => "summary",
             ThinkingScene::Compact => "compact",
             ThinkingScene::IntentAnalyze => "intent-analyze",
+            ThinkingScene::Reflex => "reflex",
         }
     }
 
@@ -84,6 +100,7 @@ impl ThinkingScene {
     ///   等小脑接管后由其按上下文动态给出偏移）
     /// - Summary：0（总结质量直接影响用户可见结果，保持基准）
     /// - Compact：0（压缩要保持信息完整，保持基准）
+    /// - Reflex：0（旁路大脑要快速产出可解析产物，保持基准）
     pub fn thinking_intensity_offset(&self) -> i32 {
         match self {
             ThinkingScene::Awaken => 0,
@@ -91,6 +108,7 @@ impl ThinkingScene {
             ThinkingScene::Settle => 30,
             ThinkingScene::Summary => 0,
             ThinkingScene::Compact => 0,
+            ThinkingScene::Reflex => 0,
         }
     }
 
@@ -102,6 +120,19 @@ impl ThinkingScene {
     /// - Compact 场景：只有 tags 含 "neural" 或 "memory" 的工具可用（比 Settle 更窄）
     /// - Summary 场景：允许 neural / memory / messaging / project_management
     /// - IntentAnalyze 场景：允许 tags 包含 neural/memory/query/search/analyze（理解类工具）
+    /// - Reflex 场景：允许 reflex / fs / artifact / project_management / neural /
+    ///   ontology（读图谱 + 读本体提升认知）/ self_evolution（复盘写回技能）/
+    ///   policy（复盘时把通用解析/判定沉淀成可复用脚本片段，供多个脚本
+    ///   `namespace::fn` 调用，而不是每局复制一份）/
+    ///   browser + desktop + shell（旁路大脑接管开局/匹配/结算等非游戏内操作时，
+    ///   需要看浏览器/桌面画面、跑 CLI 才能理解并执行）；
+    ///   不放通整个 skill_management 与 messaging 等破坏性面，也不放通纯
+    ///   ontology_management 写治理面（本体 class/property/relation 的增删改）。
+    ///
+    /// ⚠️ 白名单只决定「允许进 Prompt / 可执行」，工具能否进入 Agent 工具面仍取决于
+    ///   `neural ∪ (tool.tags ∩ installed_tags)`。Reflex 产物发布链路的
+    ///   `register_artifact_from_path` 因此同时带 `project_management` + `fs`，
+    ///   与 `fs_read` / `fs_write` 的 `fs` 包对齐，预置 Agent 默认均装有 fs 包。
     ///
     /// ⚠️ 本函数同时被用于**技能过滤**（`legacy_settle/context.rs` 的 build_providers）：
     /// 给 Settle 加 tag 会连带把同 tag 的技能加载进沉淀 Prompt。当前库内
@@ -124,6 +155,22 @@ impl ThinkingScene {
                     || t.contains("query")
                     || t.contains("search")
                     || t.contains("analyze")
+            }),
+            ThinkingScene::Reflex => tags.iter().any(|t| {
+                t == "reflex"
+                    || t == "fs"
+                    || t == "artifact"
+                    || t == "project_management"
+                    || t == "neural"
+                    || t == "ontology"
+                    || t == "self_evolution"
+                    // 策略脚本片段：复盘期沉淀可复用函数库（save/list/get/disable）。
+                    // 用独立 tag 而不是复用 self_evolution：后者是 Reflex 写回技能的
+                    // 最小集，片段是**跨技能共享的资产**，权限粒度不同，需可分别演进。
+                    || t == "policy"
+                    || t == "browser"
+                    || t == "desktop"
+                    || t == "shell"
             }),
         }
     }
@@ -209,5 +256,61 @@ mod tests {
         assert_eq!(ThinkingScene::Settle.thinking_intensity_offset(), 30);
         assert_eq!(ThinkingScene::Summary.thinking_intensity_offset(), 0);
         assert_eq!(ThinkingScene::Compact.thinking_intensity_offset(), 0);
+        assert_eq!(ThinkingScene::Reflex.thinking_intensity_offset(), 0);
+    }
+
+    /// Reflex 旁路大脑要用 FS 写锚点、用产物工具注册任务产物、用项目任务工具取上下文，
+    /// 思考过程中要用 ontology 读图谱 / 读本体提升认知，复盘确认后还要写回技能；
+    /// 接管开局/匹配/结算等非游戏内操作时要看浏览器/桌面画面、跑 CLI，
+    /// 因此放行 reflex / fs / artifact / project_management / neural / ontology /
+    /// self_evolution / browser / desktop / shell；但全量 skill_management /
+    /// 消息发送类工具即便绑定也不得进入旁路 Prompt（后者含删除 / 卸载等不可逆动作）。
+    /// ⚠️ 这里只放场景白名单；工具本身能否进 Agent 工具面仍取决于 installed_tags
+    /// （browser/desktop/shell 三个内置工具需预置 Agent 装包才真正可用）。
+    #[test]
+    fn reflex_allows_work_artifact_cognition_self_evolution_and_observation_tools() {
+        let scene = ThinkingScene::Reflex;
+        for tag in [
+            "reflex",
+            "fs",
+            "artifact",
+            "project_management",
+            "neural",
+            "ontology",
+            "self_evolution",
+            "browser",
+            "desktop",
+            "shell",
+        ] {
+            assert!(
+                scene.is_tool_allowed(&[tag.to_string()]),
+                "Reflex 场景应放通 {tag}"
+            );
+        }
+        // create_skill / update_skill 实际带这两个 tag，必须能通过白名单
+        assert!(
+            scene.is_tool_allowed(&["skill_management".to_string(), "self_evolution".to_string()])
+        );
+        // 图谱四件套（save/search/update_memory、get_knowledge_graph）带 ontology；
+        // 本体只读工具（list_*/get_skeleton 等）带 ontology_management + ontology。
+        // 二者都要能通过 any 匹配命中 ontology 放通，旁路才能真正「用本体提升认知」。
+        assert!(scene.is_tool_allowed(&["ontology".to_string()]));
+        assert!(
+            scene.is_tool_allowed(&["ontology_management".to_string(), "ontology".to_string()])
+        );
+        for tags in [
+            vec![],
+            vec!["skill_management".to_string()],
+            vec!["messaging".to_string()],
+            // 本体写治理（create_class / update_property / retire_* 等）只带
+            // ontology_management：必须挡住，否则旁路会拿到改本体的不可逆治理面。
+            vec!["ontology_management".to_string()],
+        ] {
+            assert!(
+                !scene.is_tool_allowed(&tags),
+                "Reflex 场景不应放通未列入白名单的工具: {tags:?}"
+            );
+        }
+        assert_eq!(ThinkingScene::Reflex.as_str(), "reflex");
     }
 }

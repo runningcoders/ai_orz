@@ -20,9 +20,39 @@
 /// 无法识别时的泛型 MIME。
 pub const OCTET_STREAM: &str = "application/octet-stream";
 
+/// 视觉模型（Cortex chat / 决策 System One）可接收的图像格式白名单。
+///
+/// 与 OpenAI vision `image_url` 支持集一致：png / jpeg / gif / webp。
+/// 正常唤醒与反射快通道的图片注入共用这一张表，禁止各自维护。
+pub const VISION_IMAGE_MIMES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+
+/// 单条视觉输入的最大图片数（正常唤醒与反射快通道共用）。
+pub const MAX_VISION_IMAGES: usize = 4;
+
+/// 单张图像原始字节上限（10 MB，正常唤醒按附件大小校验）。
+pub const MAX_VISION_IMAGE_BYTES: i64 = 10 * 1024 * 1024;
+
+/// 单张图像 base64 长度上限（由原始字节上限推导，反射刺激按此校验）。
+pub const MAX_VISION_IMAGE_BASE64_LEN: usize = (MAX_VISION_IMAGE_BYTES as usize).div_ceil(3) * 4;
+
 /// 去掉 MIME 参数并 trim（`"image/png; charset=binary"` → `"image/png"`）。
 pub fn normalize(mime_type: &str) -> &str {
     mime_type.split(';').next().unwrap_or_default().trim()
+}
+
+/// 归一并校验视觉图像 MIME：命中返回规范类型，未命中返回 `None`。
+///
+/// 大小写不敏感、忽略 `; charset=...` 参数；`image/jpg` 归一为 `image/jpeg`。
+/// 返回规范类型而不是 `bool`：两条注入路径必须用同一份归一结果，避免
+/// 「校验用小写、发送用原值」造成大小写 / 别名漂移。
+pub fn vision_image_mime(mime_type: &str) -> Option<&'static str> {
+    match normalize(mime_type).to_ascii_lowercase().as_str() {
+        "image/png" => Some("image/png"),
+        "image/jpeg" | "image/jpg" => Some("image/jpeg"),
+        "image/gif" => Some("image/gif"),
+        "image/webp" => Some("image/webp"),
+        _ => None,
+    }
 }
 
 /// 是否是「没有信息量」的类型：空值或 `application/octet-stream`。

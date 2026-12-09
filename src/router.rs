@@ -706,6 +706,15 @@ fn hr_routes() -> Router {
             "/agents/{id}/cancel-thinking",
             post(handlers::hr::agent::cancel_thinking_handler),
         )
+        // 反射模式切换（正交状态位 + ReflexHost 会话启停）
+        .route(
+            "/agents/{id}/enter-reflex",
+            post(handlers::hr::agent::enter_reflex_handler),
+        )
+        .route(
+            "/agents/{id}/exit-reflex",
+            post(handlers::hr::agent::exit_reflex_handler),
+        )
         .route(
             "/agents/{agent_id}/tool-packs",
             get(handlers::hr::agent::list_installed_tool_packs_handler),
@@ -1332,6 +1341,20 @@ fn system_routes() -> Router {
         .route(
             "/scene/projection",
             get(handlers::system::scene_projection::get_scene_projection_handler),
+        )
+        // Policy script fragment routes - 可复用脚本片段（策略配置中心）
+        .route(
+            "/policy/fragments",
+            get(handlers::system::policy::list_policy_fragments_handler)
+                .post(handlers::system::policy::save_policy_fragment_handler),
+        )
+        .route(
+            "/policy/fragments/{name}",
+            get(handlers::system::policy::get_policy_fragment_handler),
+        )
+        .route(
+            "/policy/fragments/{name}/disable",
+            post(handlers::system::policy::disable_policy_fragment_handler),
         )
         // Cache admin routes - 进程内 TTL 缓存概览 / 清空 / 清扫
         .route("/cache", get(handlers::system::cache::get_caches_handler))

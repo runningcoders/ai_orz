@@ -353,9 +353,10 @@ mod tests {
         assert_eq!(snapshot.model_providers.len(), 2);
         // 预置 3 个基础员工：前台接待 / 招聘官 / 图谱专家
         assert_eq!(snapshot.agents.len(), 3);
-        // 预置 13 个技能（8 个 neural + 1 个 project_management + 1 个 git_branch_workflow
-        // + 1 个 agent_recruitment + 1 个 user_reception + 1 个 thinking_method）
-        assert_eq!(snapshot.skills.len(), 13);
+        // 预置 14 个技能（8 个 neural + 1 个 project_management + 1 个 git_branch_workflow
+        // + 1 个 agent_recruitment + 1 个 user_reception + 1 个 thinking_method
+        // + 1 个 skill/game 的 GAME_ONBOARDING_GUIDE 元技能）
+        assert_eq!(snapshot.skills.len(), 14);
         assert_eq!(
             snapshot.agents[0].model_provider_id,
             "TEMPLATE_CHAT_PROVIDER"
@@ -438,6 +439,57 @@ mod tests {
         }
     }
 
+    /// 预置 Agent 必须持有 `fs` 工具包，才能跑通 Reflex 产物发布链路。
+    ///
+    /// `reflex_tail` 的「fs_write 落索引 → register_artifact_from_path 注册发布」
+    /// 两端都靠 `fs` 包授权（注册工具同时带 project_management + fs）。缺 fs 时
+    /// 提示词里的发布步骤会静默变成做不到的指令，且不会有任何报错。
+    #[test]
+    fn test_preset_agents_have_fs_pack_for_reflex_artifacts() {
+        let snapshot = crate::service::domain::system::seed::default::embedded_default_snapshot();
+        for agent in &snapshot.agents {
+            let cfg: serde_json::Value = serde_json::from_str(&agent.runtime_config)
+                .unwrap_or_else(|e| {
+                    panic!("预置 Agent {} 的 runtime_config 非法 JSON: {e}", agent.id)
+                });
+            let tags = cfg
+                .get("installed_tags")
+                .and_then(|v| v.as_array())
+                .unwrap_or_else(|| panic!("预置 Agent {} 缺少 installed_tags", agent.id));
+            assert!(
+                tags.iter().any(|t| t.as_str() == Some("fs")),
+                "预置 Agent {} 缺少 fs 工具包：Reflex 产物发布链路会变成空引导",
+                agent.id
+            );
+        }
+    }
+
+    /// 预置 Agent 必须默认装 `browser` 工具包。
+    ///
+    /// 背景：Agent 默认拥有浏览器观察能力——Reflex 旁路大脑接管开局/匹配/结算等
+    /// 非游戏内操作时需要看浏览器/桌面画面才能理解并调用工具。工具面 =
+    /// `neural ∪ (tool.tags ∩ installed_tags)`，browser/desktop 工具带 `browser` tag，
+    /// 不装包则场景白名单放行了也拿不到工具；这条断言防止同步预置 Agent 时回退。
+    #[test]
+    fn test_preset_agents_have_browser_pack_by_default() {
+        let snapshot = crate::service::domain::system::seed::default::embedded_default_snapshot();
+        for agent in &snapshot.agents {
+            let cfg: serde_json::Value = serde_json::from_str(&agent.runtime_config)
+                .unwrap_or_else(|e| {
+                    panic!("预置 Agent {} 的 runtime_config 非法 JSON: {e}", agent.id)
+                });
+            let tags = cfg
+                .get("installed_tags")
+                .and_then(|v| v.as_array())
+                .unwrap_or_else(|| panic!("预置 Agent {} 缺少 installed_tags", agent.id));
+            assert!(
+                tags.iter().any(|t| t.as_str() == Some("browser")),
+                "预置 Agent {} 缺少 browser 工具包：默认浏览器观察能力会失效",
+                agent.id
+            );
+        }
+    }
+
     /// 预置 Agent 的 id 必须是 `TEMPLATE_*` 规范 id。
     ///
     /// **本护栏防的回归**：seed 与运行库的匹配键是 **id**（见 `sync_preset_agents`
@@ -510,6 +562,7 @@ mod tests {
         // 思维方法元技能（category=thinking_method，检索侧按该 tag 召回，设计 §3.6）
         assert!(ids.contains(&"TEMPLATE_PROBLEM_SOLVING"));
         assert!(ids.contains(&"TEMPLATE_SCHEDULE_MANAGEMENT"));
+        assert!(ids.contains(&"GAME_ONBOARDING_GUIDE"));
 
         // 下列神经技能必须包含 neural tag（含日程管理：工具侧 neural 保证可达，
         // 技能侧 neural 保证出生自带，两侧缺一不可）
@@ -692,10 +745,11 @@ mod tests {
     fn test_default_snapshot_ontology_lexicon() {
         let snapshot = crate::service::domain::system::seed::default::embedded_default_snapshot();
         let lex = &snapshot.ontology;
-        // 4 认知类 + 8 领域类（AI Orz 自身实体建模）= 12 节点类、21 规范关系词、3 预置同义映射
-        assert_eq!(lex.classes.len(), 12);
-        assert_eq!(lex.relation_types.len(), 21);
-        assert_eq!(lex.synonym_mappings.len(), 3);
+        // 12 基础类（4 认知 + 8 领域）+ 14 游戏类（game 根及分支）
+        // = 26 节点类、26 规范关系词、15 预置同义映射
+        assert_eq!(lex.classes.len(), 26);
+        assert_eq!(lex.relation_types.len(), 26);
+        assert_eq!(lex.synonym_mappings.len(), 15);
 
         let class_keys: Vec<&str> = lex.classes.iter().map(|c| c.term_key.as_str()).collect();
         for key in [
@@ -711,9 +765,35 @@ mod tests {
             "task",
             "project",
             "tool",
+            "game",
+            "game_genre",
+            "game_worldview",
+            "game_plot",
+            "game_rule",
+            "game_entity",
+            "game_character",
+            "game_item",
+            "game_state",
+            "game_action",
+            "game_action_move",
+            "game_action_interact",
+            "game_action_wait",
+            "game_goal",
         ] {
             assert!(class_keys.contains(&key), "节点类 {} 缺失", key);
         }
+
+        // 游戏本体继承链：game 挂全局根 concept，game_action 是 game 的分支而非平级根
+        let parent_of = |key: &str| {
+            lex.classes
+                .iter()
+                .find(|c| c.term_key == key)
+                .and_then(|c| c.parent_term_key.as_deref())
+        };
+        assert_eq!(parent_of("game"), Some("concept"));
+        assert_eq!(parent_of("game_action"), Some("game"));
+        assert_eq!(parent_of("game_action_move"), Some("game_action"));
+        assert_eq!(parent_of("game_character"), Some("game_entity"));
 
         // 5 组 inverse 对偶必须双向互引且自洽
         let by_key: HashMap<&str, &PresetOntologyRelationType> = lex
@@ -721,13 +801,14 @@ mod tests {
             .iter()
             .map(|r| (r.term_key.as_str(), r))
             .collect();
-        assert_eq!(by_key.len(), 21);
+        assert_eq!(by_key.len(), 26);
         for (fwd_key, rev_key) in [
             ("contains", "contained_by"),
             ("depends", "depended_by"),
             ("causes", "caused_by"),
             ("owns", "owned_by"),
             ("uses", "used_by"),
+            ("belongs_to_genre", "has_genre"),
         ] {
             let fwd = by_key
                 .get(fwd_key)
@@ -757,11 +838,23 @@ mod tests {
             .iter()
             .map(|s| (s.raw_term.as_str(), s))
             .collect();
-        assert_eq!(by_raw.len(), 3);
+        assert_eq!(by_raw.len(), 15);
         for (raw, kind, target) in [
             ("llm", TermKind::Class, "model"),
             ("bot", TermKind::Class, "agent"),
             ("todo", TermKind::Class, "task"),
+            ("游戏", TermKind::Class, "game"),
+            ("游戏类型", TermKind::Class, "game_genre"),
+            ("世界观", TermKind::Class, "game_worldview"),
+            ("剧情", TermKind::Class, "game_plot"),
+            ("玩法", TermKind::Class, "game_rule"),
+            ("角色", TermKind::Class, "game_character"),
+            ("道具", TermKind::Class, "game_item"),
+            ("操作", TermKind::Class, "game_action"),
+            ("移动", TermKind::Class, "game_action_move"),
+            ("交互", TermKind::Class, "game_action_interact"),
+            ("等待", TermKind::Class, "game_action_wait"),
+            ("目标", TermKind::Class, "game_goal"),
         ] {
             let s = by_raw
                 .get(raw)

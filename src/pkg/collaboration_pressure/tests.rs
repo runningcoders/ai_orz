@@ -5,7 +5,6 @@
 //! 2. 阈值从 Metrics 注入，不固化进规则对象（否则配置改了不生效）；
 //! 3. 每个档位的行为动作与配套提示词来自**同一行规则**（防止改动作忘改提示词）。
 
-use super::policy::STAGE_DEFS;
 use super::*;
 
 fn plain() -> ChainHop {
@@ -173,22 +172,23 @@ fn every_hit_binds_action_and_prompt_to_the_same_rule() {
         decisions.push(pressure.judge());
     }
 
-    let mut saw_table_hit = false;
+    let mut saw_hit = false;
     for decision in &decisions {
-        if let Some(rule) = STAGE_DEFS.iter().find(|r| r.id == decision.policy_id) {
-            saw_table_hit = true;
-            assert_eq!(rule.stage, decision.stage);
-            assert_eq!(rule.action, decision.action);
-            assert_eq!(rule.prompt_hint, decision.prompt_hint);
-            assert_eq!(rule.recovery_hint, decision.recovery_hint);
-        }
+        saw_hit |= !decision.policy_hits.is_empty();
         let lines = decision.prompt_lines();
         assert_eq!(lines.len(), 4);
         assert!(lines[0].contains("【协作压力】"));
         assert!(lines[1].contains(decision.action.label()));
         assert!(decision.log_line().contains("collab_pressure"));
+        // 文案与动作同源：施压档必须给出收敛指引，回血档必须说明回血机制
+        if decision.action == PressureAction::Nudge {
+            assert!(decision.prompt_hint.contains("NO_REPLY"));
+        }
+        if decision.stage == PressureStage::Recovered {
+            assert!(decision.recovery_hint.contains("回血"));
+        }
     }
-    assert!(saw_table_hit);
+    assert!(saw_hit);
 }
 
 /// 硬墙不是「静默丢弃」：动作是收口为知会，配套文案必须说清「本轮仍会送达」
@@ -198,29 +198,44 @@ fn every_hit_binds_action_and_prompt_to_the_same_rule() {
 /// 重复投递或干脆不说清楚——两种都会把收口的价值抵消掉。
 #[test]
 fn exhausted_stage_prompt_matches_chain_close_behavior() {
-    let walled: Vec<_> = STAGE_DEFS
-        .iter()
-        .filter(|rule| rule.action == PressureAction::Escalate)
-        .collect();
-    assert_eq!(walled.len(), 2, "两条硬墙规则都应标记为收口动作");
-    for rule in walled {
-        assert_eq!(rule.stage, PressureStage::Exhausted);
+    // 窗口硬墙
+    let mut pressure = ChainPressure::default();
+    for _ in 0..8 {
+        pressure.observe(plain());
+    }
+    let window = pressure.judge();
+    assert_eq!(window.policy_id, "pressure_window_exhausted");
+
+    // 疲劳度硬墙：把 hard_fatigue 调低，一跳即触顶
+    let tight = PressureConfig {
+        soft_fatigue: 1,
+        hard_fatigue: 2,
+        ..PressureConfig::default()
+    };
+    let mut pressured = ChainPressure::new(tight);
+    pressured.observe(plain());
+    let fatigue = pressured.judge();
+    assert_eq!(fatigue.policy_id, "pressure_fatigue_exhausted");
+
+    for decision in [window, fatigue] {
+        assert_eq!(decision.stage, PressureStage::Exhausted);
+        assert_eq!(decision.action, PressureAction::Escalate);
         assert!(
-            rule.prompt_hint.contains("知会"),
+            decision.prompt_hint.contains("知会"),
             "硬墙文案必须说明 Final 会作为知会送达：{}",
-            rule.prompt_hint
+            decision.prompt_hint
         );
         for forbidden in ["暂停", "不回发你的"] {
             assert!(
-                !rule.prompt_hint.contains(forbidden),
+                !decision.prompt_hint.contains(forbidden),
                 "硬墙文案残留旧口径「{forbidden}」：{}",
-                rule.prompt_hint
+                decision.prompt_hint
             );
         }
         assert!(
-            rule.recovery_hint.contains("主动") && rule.recovery_hint.contains("新消息"),
+            decision.recovery_hint.contains("主动") && decision.recovery_hint.contains("新消息"),
             "续接话术必须指向「主动发新消息开新链」：{}",
-            rule.recovery_hint
+            decision.recovery_hint
         );
     }
 }
@@ -396,4 +411,21 @@ fn hard_fatigue_above_default_max_is_not_silently_rejected() {
     assert_eq!(pressure.config().max_fatigue, 150, "疲劳度上限跟随硬阈值");
     assert_eq!(pressure.config().soft_fatigue, 36, "其余配置不被连带回退");
     assert_eq!(pressure.config().hard_window_depth, 8);
+}
+
+/// 兜底档位是「未命中」：脚本必然返回 `pressure_fresh`，但它不能进命中率统计
+#[test]
+fn fresh_fallback_is_not_counted_as_policy_hit() {
+    let pressure = ChainPressure::default();
+    let decision = pressure.judge();
+    let event = pressure.exec_event();
+
+    assert_eq!(decision.stage, PressureStage::Fresh);
+    assert_eq!(decision.policy_id, super::policy::FALLBACK_POLICY_ID);
+    assert!(decision.policy_hits.is_empty(), "fresh 不应产生命中 id");
+    assert!(!event.hit, "fresh 不应记为命中");
+    assert_eq!(
+        event.result, "none",
+        "事件结果应为 none 而不是 pressure_fresh"
+    );
 }

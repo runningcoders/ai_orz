@@ -437,3 +437,16 @@ result   = base.offset_with_headroom(delta, 50)        （最终下发值）
 **边界**：题型 `score`、`LEVELS`(-50…+50)、`offset_with_headroom`、配额/超时/降级链、`force_intensity`、Provider 能力开关、轨迹 `decision` 值域全部不动；生产库配置未改
 **护栏**（新增/改写 8 条）：`strength_fallback_includes_scene_and_intent_offsets` / `fallback_does_not_fold_into_the_judgment_anchor`（76 vs 旧 94 的反事实）/ `instructions_use_raw_base_and_report_fallback_as_advice` / `select_folds_delta_on_raw_base_and_reports_fallback` / `shallow_judgment_beats_the_default_advice`（fallback=100 却下发 30）/ `scene_importance_explains_the_default_offset`（五阶段去重）/ `instructions_declare_current_base_and_the_ceiling` / `baseline_block_separates_judgment_base_from_default_advice`；`runner_tests` 的「小脑值即最终值」与降级兜底断言保留
 **验证状态**：聚焦 `thinking_strength` **36 passed**、`runner` **13 passed**；全量门禁与 wiki 校验见本日工作日志
+
+---
+
+### 更新摘要（2026-12-09，删除入口门 / 入口池路由）【现行口径】
+**主题**：移除 `entry_gate` / `entry_pool` 两个决策点（`cerebellum_router.rs` 整模块），节省每次思考循环固定多付的一次小脑调用
+**触发**：入口门只对「在线性询问 / 连通性测试 / 纯标点」三类判无价值，其余全部 `Proceed`（空操作）；它挂在 `run_think_loop` 上，而 compact / summary / settle / intent / reflex 也共用该函数，这些场景的「最后一条 User」是整份拼装 Prompt，判据几乎必然 `Proceed`，属纯浪费。同时它与 `wake_gate`（浅答 = 1 轮真回答）功能重叠，误判成本却更高（用户只收到固定话术），并与 `thinking_strength` / `memory_relevance` 抢同一本 per-run 配额
+**关键变更**：
+1. 删除 `src/service/domain/runtime/cerebellum_router.rs` 与其单测；`run_think_loop` 去掉入口门 / 池接线（约 110 行）及 `brain_dal` 的强制取用
+2. `bootstrap`（装配为空）留痕常量内联到 `think_loop.rs`，语义与取值不变
+3. 前端的 `entry_gate` / `entry_pool` 场景文案保留，仅用于渲染历史轨迹；新轨迹不再产生这两个 scene
+4. 琐碎消息的「省成本」职责由 `wake_gate` 浅答承接：仍是 1 轮真实回复，而不是固定话术
+**边界**：`thinking_strength` / `memory_relevance` / `inbox_*` / `chain_reply` / `relevance_gate` / `reflex_decision` 全部保留，题型、超时、配额与降级链不动
+**验证**：`cargo check -p ai_orz --lib`、`make clippy`、`make fmt-check`、`make docs-lint` 全通过；`cargo test -p ai_orz --lib think_loop` **24 passed**

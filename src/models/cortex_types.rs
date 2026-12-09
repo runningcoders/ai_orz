@@ -242,7 +242,8 @@ pub enum ChatMessage {
     UserMultimodal {
         /// 文本 part（原完整 user 文本，各文本区块照旧）
         text: String,
-        /// 图像 parts（内置参数：≤4 张/单条，单图原始字节 ≤10MB，mime 白名单 image/*）
+        /// 图像 parts（内置参数：≤4 张/单条，单图原始字节 ≤10MB，
+        /// mime 白名单为视觉模型支持集 png/jpeg/gif/webp，统一取 `common::mime`）
         images: Vec<ImagePart>,
     },
     /// 推理项（Responses 协议专用：模型上一轮产出的 reasoning item，需原样回传）

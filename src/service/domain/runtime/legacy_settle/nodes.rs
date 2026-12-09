@@ -24,18 +24,15 @@ use crate::pkg::think_path::{
     ContextKey, LoadDepth, NodeContract, NodeId, NodeOutcome, NodeSignal, PhaseId, ThinkBus,
     ThinkNode,
 };
-use crate::service::domain::runtime::RuntimeDomainImpl;
-use crate::service::domain::runtime::awakening::{
-    init_think_runtime_and_policy, mount_ontology_lexicon,
-};
+use crate::service::domain::runtime::awakening::{init_think_runtime, mount_ontology_lexicon};
 use crate::service::domain::runtime::legacy_awaken::context::{NodeBase, read_bus};
 use crate::service::domain::runtime::legacy_awaken::nodes::{
     EXIT_CANCELLED, EXIT_OVERFLOW, PromptPack, WorkspacePaths,
 };
+use crate::service::domain::runtime::lifecycle::LifecycleRuntime;
 use crate::service::domain::runtime::types::ThinkLoopResult;
-use crate::service::domain::runtime::{RuntimeDomain, RuntimeMemory};
 use async_trait::async_trait;
-use common::enums::{MemoryRole, ThinkingScene};
+use common::enums::MemoryRole;
 use common::error::Result;
 use std::sync::Arc;
 use std::time::Instant;
@@ -68,7 +65,7 @@ pub(crate) trait SettlePrepareNodeInput: NodeBase {
     fn budget_tokens(&self) -> usize;
     fn item_cap(&self) -> usize;
     fn trace_ids(&self) -> &[String];
-    fn domain(&self) -> &RuntimeDomainImpl;
+    fn domain(&self) -> &dyn LifecycleRuntime;
     /// 首个批次登记为本 run 的锚点；返回是否为首批
     fn register_run_anchor(&self, trace_id: &str) -> bool;
     /// 写入当前批次，交给 `SettleNode` 消费
@@ -85,7 +82,7 @@ pub(crate) trait SettleNodeInput: NodeBase {
     fn mark_blocked(&self, reason: &str);
     fn trace_ids(&self) -> &[String];
     fn max_rounds(&self) -> usize;
-    fn domain(&self) -> &RuntimeDomainImpl;
+    fn domain(&self) -> &dyn LifecycleRuntime;
     /// 执行一轮沉淀思考
     async fn think(
         &self,
@@ -125,8 +122,8 @@ impl SettlePrepareNodeInput for SettleDeps {
         &self.trace_ids
     }
 
-    fn domain(&self) -> &RuntimeDomainImpl {
-        &self.domain
+    fn domain(&self) -> &dyn LifecycleRuntime {
+        self.domain.as_ref()
     }
 
     fn register_run_anchor(&self, trace_id: &str) -> bool {
@@ -193,8 +190,8 @@ impl SettleNodeInput for SettleDeps {
         self.options.effective_max_rounds()
     }
 
-    fn domain(&self) -> &RuntimeDomainImpl {
-        &self.domain
+    fn domain(&self) -> &dyn LifecycleRuntime {
+        self.domain.as_ref()
     }
 
     async fn think(
@@ -308,8 +305,7 @@ impl ThinkNode for PrepareNode {
             ctx.task_id().cloned(),
         );
         let trace_id = trace.id.clone();
-        let (think_runtime, policy) =
-            init_think_runtime_and_policy(input.agent(), ThinkingScene::Settle, &trace_id);
+        let think_runtime = init_think_runtime(input.agent(), &trace_id);
 
         // 首个批次成为本次 run 的锚点：AOP started 只发一次
         let is_first = input.register_run_anchor(&trace_id);
@@ -357,7 +353,6 @@ impl ThinkNode for PrepareNode {
             trace,
             ids: ids.clone(),
             think_runtime,
-            policy,
         });
 
         crate::log_info!(

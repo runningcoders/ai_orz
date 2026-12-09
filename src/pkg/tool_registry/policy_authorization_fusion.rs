@@ -34,7 +34,7 @@ pub enum ConfirmOutcome {
         pending_id: String,
         /// true=新建 / false=复用既有 Pending（防通知风暴）
         created: bool,
-        blocked_by: &'static str,
+        blocked_by: String,
         reason: String,
     },
 }
@@ -45,7 +45,7 @@ pub enum ConfirmOutcome {
 pub async fn confirm_with_authorization(
     ctx: &RequestContext,
     gate: Option<&Arc<dyn AuthorizationGate>>,
-    blocked_by: &'static str,
+    blocked_by: &str,
     reason: String,
     command_signature: &str,
 ) -> Result<ConfirmOutcome> {
@@ -54,7 +54,7 @@ pub async fn confirm_with_authorization(
         return Ok(ConfirmOutcome::Pending {
             pending_id: String::new(),
             created: false,
-            blocked_by,
+            blocked_by: blocked_by.to_string(),
             reason,
         });
     };
@@ -122,7 +122,7 @@ pub async fn confirm_with_authorization(
             Ok(ConfirmOutcome::Pending {
                 pending_id: pending.authorization_id,
                 created: true,
-                blocked_by,
+                blocked_by: blocked_by.to_string(),
                 reason,
             })
         }
@@ -138,7 +138,7 @@ pub async fn confirm_with_authorization(
             Ok(ConfirmOutcome::Pending {
                 pending_id: String::new(),
                 created: false,
-                blocked_by,
+                blocked_by: blocked_by.to_string(),
                 reason,
             })
         }
@@ -166,6 +166,7 @@ pub fn blocking_response(reason: &str, pending_id: Option<&str>) -> serde_json::
 pub fn blocked_rule_idempotent(verdict: &ShellPolicyVerdict) -> bool {
     verdict
         .blocking_rule
+        .as_deref()
         .and_then(rule_def)
         .map(|r| r.idempotent)
         .unwrap_or(false)

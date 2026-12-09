@@ -1,20 +1,20 @@
-//! 压力档位规则表：**策略判据 + 行为动作 + 配套提示词 + 回血话术** 的单一真相
+//! 压力档位判定：**判据 + 行为动作 + 配套提示词 + 回血话术** 的单一真相
 //!
-//! 照 `message_route_policy::STATIC_ROUTE_DEFS` 先例：规则按 Or 组合，
-//! 声明顺序即优先级（`evaluate` 返回全部命中，取 `first()` 即最高优先级档位）。
+//! 判定逻辑在策略配置中心的 `builtin.collaboration_pressure.script` 里：
+//! 脚本按声明顺序返回第一个命中的档位（policy_id / stage / action / 提示词）。
+//! 阈值来自 [`Metrics`]，所以改配置立刻生效，不需要重启缓存。
 //!
-//! ⚠️ 阈值**不写进规则对象**：`FatigueAtLeast` / `WindowDepthAtLeast` 从
-//! [`Metrics`] 里按 key 双键读取，规则本身无状态。因此规则组可以安全地
-//! `OnceLock` 缓存，而系统配置改了阈值立刻生效（旧 `chain_policy()` 把
-//! `MAX_AGENT_REPLY_CHAIN` 固化进 `OnceLock<ThresholdPolicy>` 是反例）。
-
-use std::sync::OnceLock;
+//! 本文件只负责把脚本输出翻译成领域枚举与 [`StageOutcome`]。
 
 use serde::Serialize;
 
-use crate::pkg::policy::{Metrics, Policy, PolicyBuilder};
+use crate::models::events::{PolicyExecEvent, summary_from_metrics};
+use crate::pkg::policy::Metrics;
+use crate::pkg::policy::script_registry;
 
-use super::keys;
+/// 脚本的兜底档位 id：脚本必然返回它，但它代表「未命中任何压力规则」，
+/// 不能计入命中率（见 `docs/modules/04-对话与消息/A-设计/collaboration_pressure_design.md`）。
+pub(super) const FALLBACK_POLICY_ID: &str = "pressure_fresh";
 
 /// 压力档位（记录与提示词共用的语义标签）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -65,186 +65,107 @@ impl PressureAction {
     }
 }
 
-/// 档位判据（全部读 [`Metrics`]，无构造期阈值）
-#[derive(Debug, Clone, Copy)]
-pub(super) enum Matcher {
-    /// `fatigue >= metrics[threshold_key]`；阈值 0 = 未启用
-    FatigueAtLeast(&'static str),
-    /// `window_depth >= metrics[HARD_WINDOW_DEPTH]`
-    WindowDepthAtLeast,
-    /// 发生过有效回血
-    Recovered,
-    /// 兜底规则不参与判定
-    Never,
-}
-
-impl Matcher {
-    fn matches(self, metrics: &Metrics) -> bool {
-        match self {
-            Matcher::FatigueAtLeast(threshold_key) => {
-                let threshold = metrics.get_u64(threshold_key).unwrap_or(0);
-                threshold > 0 && metrics.get_u64(keys::FATIGUE).unwrap_or(0) >= threshold
-            }
-            Matcher::WindowDepthAtLeast => {
-                let hard = metrics.get_u64(keys::HARD_WINDOW_DEPTH).unwrap_or(0);
-                hard > 0 && metrics.get_u64(keys::WINDOW_DEPTH).unwrap_or(0) >= hard
-            }
-            Matcher::Recovered => metrics.get_u64(keys::RECOVERY_COUNT).unwrap_or(0) > 0,
-            Matcher::Never => false,
-        }
-    }
-
-    fn required(self) -> Vec<String> {
-        match self {
-            Matcher::FatigueAtLeast(key) => {
-                vec![keys::FATIGUE.to_string(), key.to_string()]
-            }
-            Matcher::WindowDepthAtLeast => vec![
-                keys::WINDOW_DEPTH.to_string(),
-                keys::HARD_WINDOW_DEPTH.to_string(),
-            ],
-            Matcher::Recovered => vec![keys::RECOVERY_COUNT.to_string()],
-            Matcher::Never => vec![],
-        }
-    }
-}
-
-/// 一条档位规则：判据、动作、提示词、回血话术**同行声明**
-#[derive(Debug, Clone, Copy)]
-pub(super) struct StageRule {
-    pub(super) id: &'static str,
-    pub(super) name: &'static str,
-    pub(super) condition_desc: &'static str,
-    pub(super) matcher: Matcher,
-    pub(super) stage: PressureStage,
-    pub(super) action: PressureAction,
-    /// 给模型的本轮指引
-    pub(super) prompt_hint: &'static str,
-    /// 回血机制说明（与提示词成对维护，避免「动作改了提示词没改」）
-    pub(super) recovery_hint: &'static str,
-}
-
-impl Policy for StageRule {
-    fn id(&self) -> &str {
-        self.id
-    }
-
-    fn name(&self) -> &str {
-        self.name
-    }
-
-    fn condition_desc(&self) -> &str {
-        self.condition_desc
-    }
-
-    fn required_metrics(&self) -> Vec<String> {
-        self.matcher.required()
-    }
-
-    fn evaluate(&self, metrics: &Metrics) -> Vec<String> {
-        if self.matcher.matches(metrics) {
-            vec![self.id.to_string()]
-        } else {
-            Vec::new()
-        }
-    }
-}
-
-/// 档位规则表（声明顺序 = 优先级：硬红线在最前，回血态在未命中压力时兜底）
-pub(super) static STAGE_DEFS: &[StageRule] = &[
-    StageRule {
-        id: "pressure_fatigue_exhausted",
-        name: "疲劳度触顶",
-        condition_desc: "fatigue >= hard_fatigue",
-        matcher: Matcher::FatigueAtLeast(keys::HARD_FATIGUE),
-        stage: PressureStage::Exhausted,
-        action: PressureAction::Escalate,
-        prompt_hint: "协作已连续多轮无有效新信息、疲劳度触顶。本轮是本链最后一跳：Final 仍会作为**知会**完整送达来源方（对方不会再自动回发，框架也不会再唤醒你），请一次性给出可独立读懂的最终结论，不要期待下一轮，也不要把上一轮换个说法重发；若后续工作与来源 Agent 无关，让 Final 恰好只输出 NO_REPLY（那就不发知会）。",
-        recovery_hint: "只有用户补充、工具/任务结果或新参与方注入才能开启新窗口；确需继续这段讨论，由一方主动重新发起新消息（新链从第 1 跳重新计数），而不是在旧链上回发。",
-    },
-    StageRule {
-        id: "pressure_window_exhausted",
-        name: "连续窗口触顶",
-        condition_desc: "window_depth >= hard_window_depth",
-        matcher: Matcher::WindowDepthAtLeast,
-        stage: PressureStage::Exhausted,
-        action: PressureAction::Escalate,
-        prompt_hint: "连续无新信息窗口已达上限，本轮回发会**收口为知会**（本链最后一跳，结果照常送达对方）。请直接给出完整结论；若来源是 Agent 且后续无关，让 Final 恰好只输出 NO_REPLY。",
-        recovery_hint: "回血会把连续窗口清零，因此带新信息的往返不会撞这条硬墙；收口后要续接，请主动发起新消息重新开链。",
-    },
-    StageRule {
-        id: "pressure_nudge",
-        name: "信息疲劳施压",
-        condition_desc: "fatigue >= soft_fatigue",
-        matcher: Matcher::FatigueAtLeast(keys::SOFT_FATIGUE),
-        stage: PressureStage::Pressured,
-        action: PressureAction::Nudge,
-        prompt_hint: "信息疲劳度偏高：连续往返尚未引入新信息。请优先给出结论或引入新事实，不要把上一轮换个说法再发一次；若来源是 Agent 且后续工作与来源 Agent 无关，让 Final 恰好只输出 NO_REPLY。",
-        recovery_hint: "本轮若带来工具/任务结果或新参与方，疲劳度回血且连续窗口清零，协作可以合法继续；纯文本重复往返会继续累积疲劳度。",
-    },
-    StageRule {
-        id: "pressure_recovered",
-        name: "新信息回血",
-        condition_desc: "recovery_count > 0",
-        matcher: Matcher::Recovered,
-        stage: PressureStage::Recovered,
-        action: PressureAction::Continue,
-        prompt_hint: "本轮已注入新信息，疲劳度回血、连续窗口重新计数，可以继续协作；但请只在确实有新结论或新事实时才回复。",
-        recovery_hint: "已发生回血，当前连续窗口从 0 重新计数；再次进入纯文本往返会重新累积疲劳度。",
-    },
-];
-
-/// 未命中任何规则的兜底档位（不参与规则组判定）
-const FALLBACK: StageRule = StageRule {
-    id: "pressure_fresh",
-    name: "正常协作",
-    condition_desc: "fatigue < soft_fatigue && window_depth < hard_window_depth",
-    matcher: Matcher::Never,
-    stage: PressureStage::Fresh,
-    action: PressureAction::Continue,
-    prompt_hint: "协作链刚开始，正常回复即可；若来源是 Agent 且后续工作与来源 Agent 无关，让 Final 恰好只输出 NO_REPLY。",
-    recovery_hint: "引入工具/任务结果、新参与方或用户输入会降低疲劳度并重置连续窗口，允许在硬墙之外继续协作。",
-};
-
-/// 规则组：Or 组合，阈值来自 Metrics 所以规则对象无状态、可安全缓存
-fn ruleset() -> &'static dyn Policy {
-    static RULESET: OnceLock<Box<dyn Policy>> = OnceLock::new();
-    RULESET
-        .get_or_init(|| {
-            let mut builder = PolicyBuilder::new();
-            for rule in STAGE_DEFS {
-                builder = builder.with_policy(*rule);
-            }
-            builder.or()
-        })
-        .as_ref()
-}
+/// 压力档位脚本在策略配置中心的名字。
+pub const SCRIPT_NAME: &str =
+    crate::pkg::policy::builtin_scripts::COLLABORATION_PRESSURE_SCRIPT_NAME;
 
 /// 一次裁决的档位产出（父模块据此组装 [`super::PressureDecision`]）
 pub(super) struct StageOutcome {
     pub stage: PressureStage,
     pub action: PressureAction,
-    pub policy_id: &'static str,
-    pub condition_desc: &'static str,
-    pub prompt_hint: &'static str,
-    pub recovery_hint: &'static str,
+    pub policy_id: String,
+    pub condition_desc: String,
+    pub prompt_hint: String,
+    pub recovery_hint: String,
     pub policy_hits: Vec<String>,
 }
 
-/// 跑策略引擎，取声明序最高的命中档位
-pub(super) fn judge_stage(metrics: &Metrics) -> StageOutcome {
-    let hits = ruleset().evaluate(metrics);
-    let rule = hits
-        .first()
-        .and_then(|id| STAGE_DEFS.iter().find(|r| r.id == id))
-        .unwrap_or(&FALLBACK);
-    StageOutcome {
-        stage: rule.stage,
-        action: rule.action,
-        policy_id: rule.id,
-        condition_desc: rule.condition_desc,
-        prompt_hint: rule.prompt_hint,
-        recovery_hint: rule.recovery_hint,
-        policy_hits: hits,
+fn field<'a>(value: &'a serde_json::Value, key: &str) -> &'a str {
+    value
+        .get(key)
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+}
+
+fn stage_of(label: &str) -> PressureStage {
+    match label {
+        "exhausted" => PressureStage::Exhausted,
+        "pressured" => PressureStage::Pressured,
+        "recovered" => PressureStage::Recovered,
+        _ => PressureStage::Fresh,
     }
+}
+
+fn action_of(label: &str) -> PressureAction {
+    match label {
+        "escalate" => PressureAction::Escalate,
+        "nudge" => PressureAction::Nudge,
+        _ => PressureAction::Continue,
+    }
+}
+
+/// 脚本不可用时的兜底档位：放行（宁可少施压，也不误收口）。
+fn fallback_outcome() -> StageOutcome {
+    StageOutcome {
+        stage: PressureStage::Fresh,
+        action: PressureAction::Continue,
+        policy_id: FALLBACK_POLICY_ID.to_string(),
+        condition_desc: "fatigue < soft_fatigue && window_depth < hard_window_depth".to_string(),
+        prompt_hint: "协作链刚开始，正常回复即可；若来源是 Agent 且后续工作与来源 Agent 无关，让 Final 恰好只输出 NO_REPLY。".to_string(),
+        recovery_hint: "引入工具/任务结果、新参与方或用户输入会降低疲劳度并重置连续窗口，允许在硬墙之外继续协作。".to_string(),
+        policy_hits: Vec::new(),
+    }
+}
+
+/// 跑脚本，取声明序最高的命中档位；缺失 / 出错按 Fresh 兜底并告警。
+pub(super) fn judge_stage(metrics: &Metrics) -> StageOutcome {
+    judge_stage_with_event(metrics).0
+}
+
+/// 同 [`judge_stage`]，额外产出执行事件供 async 调用方发布。
+pub(super) fn judge_stage_with_event(metrics: &Metrics) -> (StageOutcome, PolicyExecEvent) {
+    let facts = serde_json::to_value(metrics.to_facts()).unwrap_or(serde_json::Value::Null);
+    let value = match script_registry::evaluate(SCRIPT_NAME, facts) {
+        Ok(value) => value,
+        Err(e) => {
+            crate::sys_warn!("协作压力脚本不可用，按 Fresh 放行：{}", e);
+            return (
+                fallback_outcome(),
+                PolicyExecEvent::new(SCRIPT_NAME, summary_from_metrics(metrics), "error", false)
+                    .with_meta("script", 0, "[]"),
+            );
+        }
+    };
+
+    let policy_id = field(&value, "policy_id").to_string();
+    // 兜底档位代表「未命中」：脚本总会返回它，不能按非空 id 记成命中。
+    let hit = !policy_id.is_empty() && policy_id != FALLBACK_POLICY_ID;
+    let event = PolicyExecEvent::new(
+        SCRIPT_NAME,
+        summary_from_metrics(metrics),
+        if hit {
+            policy_id.clone()
+        } else {
+            "none".to_string()
+        },
+        hit,
+    )
+    .with_meta("script", 0, "[]");
+    let policy_hits = if hit {
+        vec![policy_id.clone()]
+    } else {
+        Vec::new()
+    };
+    (
+        StageOutcome {
+            stage: stage_of(field(&value, "stage")),
+            action: action_of(field(&value, "action")),
+            policy_id,
+            condition_desc: field(&value, "condition").to_string(),
+            prompt_hint: field(&value, "prompt_hint").to_string(),
+            recovery_hint: field(&value, "recovery_hint").to_string(),
+            policy_hits,
+        },
+        event,
+    )
 }

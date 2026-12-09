@@ -326,9 +326,9 @@ DAL 侧收敛的四道门 + 一件事：
 | 图节点选路 | `Pick`（候选节点） | `RouteAdvisor`（arbiter L2），替换现在的空位 |
 | 产物相关性 | `Grade` / `Presence` | 依赖产物判断的调用点 |
 | 检索是否再挖 | `Presence` | `discover` 节点（现为一次完整 cortex 调用） |
-| 记忆压缩阈值 | `Grade` | `CompactionThresholdPolicy` 的策略组替换位 |
+| 记忆压缩阈值 | `Grade` | `builtin.compaction.script` 的判据替换位 |
 
-`CompactionThresholdPolicy` 的注释早已预告这条路：「后续换『小脑』判断时只需替换策略组，调用方不动」——这正是决策型策略想要的性质。
+`builtin.compaction.script` 已把「文本规模 / 链路复杂度」判据做成可配置脚本——后续换「小脑」判断时只需在脚本里加一条判据，调用方不动。这正是决策型策略想要的性质。
 
 ## 七、实施顺序
 

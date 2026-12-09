@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use common::error::{Result, err};
 
 use super::RoundCollected;
-use super::inbox::{CollectOutcome, InboxState, InjectedMessage, collect};
+use super::inbox::{CollectOutcome, InboxState, InjectedMessage, collect_with_dal};
 use super::inbox_relevance::InboxJudgeContext;
 use crate::models::brain::Brain;
 use crate::models::cortex_types::ChatMessage;
@@ -59,9 +59,12 @@ pub(crate) struct GraphRuntime {
     inbox: Arc<Mutex<InboxState>>,
     /// run 级业务产出收集器：dispatch 写入、跨周期累计、随结果移交消费侧
     collected: Arc<Mutex<RoundCollected>>,
-    /// 小脑判定 DAL：`None` = 生产走真实单例；`Some` = 测试注入脚本替身
+    /// 小脑判定 DAL：装配期经 `with_judge_dal` 注入
+    /// `None` 仅出现在纯状态单测（不会调用 `inbox_collect`）。
     /// ⚠️ 只为隔离外部模型，非跨节点共享数据；不参与 Debug 输出
     judge_dal: Option<Arc<dyn crate::service::dal::brain::BrainDal>>,
+    /// 收件箱取数 DAL：装配期注入，图内不取 `message::dal()` 全局单例
+    message_dal: Option<Arc<dyn crate::service::dal::message::MessageDal>>,
     /// run 级检索状态：visited 词集合 + discover 轮次软预算
     retrieval: Mutex<RetrievalState>,
     /// 本 run 真正发起检索的次数（短路不计）
@@ -81,6 +84,10 @@ impl std::fmt::Debug for GraphRuntime {
                 "judge_dal",
                 &self.judge_dal.as_ref().map(|_| "<dyn BrainDal>"),
             )
+            .field(
+                "message_dal",
+                &self.message_dal.as_ref().map(|_| "<dyn MessageDal>"),
+            )
             .field("retrieval", &self.retrieval)
             .field("retrieve_searches", &self.retrieve_searches)
             .field("compaction", &self.compaction)
@@ -97,6 +104,8 @@ impl GraphRuntime {
             inbox,
             collected,
             judge_dal: None,
+            // 装配期显式注入；纯状态单测可不注入，只有 inbox_collect 需要
+            message_dal: None,
             retrieval: Mutex::new(RetrievalState::default()),
             retrieve_searches: AtomicUsize::new(0),
             compaction: Mutex::new(CompactionSlot::default()),
@@ -161,7 +170,25 @@ impl GraphRuntime {
         }
     }
 
-    /// 注入小脑判定替身（仅集成测试用；生产恒 `None`）
+    /// 装配期注入小脑判定 DAL：生产 / 测试统一走显式注入，图内不回退全局单例
+    pub(crate) fn with_judge_dal(
+        mut self,
+        dal: Arc<dyn crate::service::dal::brain::BrainDal>,
+    ) -> Self {
+        self.judge_dal = Some(dal);
+        self
+    }
+
+    /// 装配期注入收件箱取数 DAL（多实例 / 测试替身）
+    pub(crate) fn with_message_dal(
+        mut self,
+        dal: Arc<dyn crate::service::dal::message::MessageDal>,
+    ) -> Self {
+        self.message_dal = Some(dal);
+        self
+    }
+
+    /// 注入小脑判定替身（仅集成测试用）
     #[cfg(test)]
     pub(crate) fn set_judge_dal(&mut self, dal: Arc<dyn crate::service::dal::brain::BrainDal>) {
         self.judge_dal = Some(dal);
@@ -212,6 +239,11 @@ impl GraphRuntime {
         judge_ctx: &InboxJudgeContext,
         brain: Option<&Brain>,
     ) -> Result<CollectOutcome> {
+        // 图内取数必须显式注入：缺失说明装配漏了，不能静默回退全局单例
+        let message_dal = self
+            .message_dal
+            .as_deref()
+            .ok_or_else(|| err!(Internal, "graph runtime: message_dal 未注入"))?;
         let (anchor, cursor, judged, remaining) = {
             let state = self
                 .inbox
@@ -224,8 +256,9 @@ impl GraphRuntime {
                 state.remaining_inbox_tokens(),
             )
         };
-        collect(
+        collect_with_dal(
             ctx,
+            message_dal,
             &anchor,
             &cursor,
             &judged,

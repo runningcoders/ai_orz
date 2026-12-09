@@ -578,3 +578,29 @@ fn restricted_packs_are_also_forbidden_as_agent_created_tags() {
         );
     }
 }
+
+/// 模型把整个 config 传成转义 JSON 字符串时必须还原为对象，
+/// 否则会一路存进 DB 直到 shell_tool 反序列化才报 invalid type: string。
+#[test]
+fn normalize_tool_config_repairs_escaped_json_string() {
+    let object = json!({
+        "program": "/path/to/bin",
+        "args_template": ["agent", "grid", "call", "{{args.op}}"],
+        "timeout_ms": 5000
+    });
+    let escaped = json!(object.to_string());
+    assert_eq!(
+        normalize_tool_config(Some(&escaped)).unwrap(),
+        Some(object.clone())
+    );
+    assert_eq!(normalize_tool_config(Some(&object)).unwrap(), Some(object));
+    assert_eq!(normalize_tool_config(None).unwrap(), None);
+}
+
+#[test]
+fn normalize_tool_config_rejects_non_object() {
+    assert!(normalize_tool_config(Some(&json!("not-json"))).is_err());
+    assert!(normalize_tool_config(Some(&json!("[1,2]"))).is_err());
+    assert!(normalize_tool_config(Some(&json!(42))).is_err());
+    assert!(normalize_tool_config(Some(&json!(null))).is_err());
+}

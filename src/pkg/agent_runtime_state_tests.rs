@@ -440,3 +440,157 @@ fn cerebellum_guard_survives_busy_idle_resting_transitions() {
         "set_resting 不得清零熔断计数"
     );
 }
+
+// ==================== 运行模式（Standard / Reflex 正交维度） ====================
+
+#[test]
+fn reflex_mode_is_independent_from_state_transitions() {
+    let mgr = AgentRuntimeStateManager::new();
+
+    // 默认 Standard
+    assert_eq!(mgr.get_mode("a"), AgentRuntimeMode::Standard);
+
+    // 进入 reflex 后，state 转换不触碰 mode
+    assert!(mgr.enter_reflex("a", None, None));
+    assert_eq!(mgr.get_mode("a"), AgentRuntimeMode::Reflex);
+
+    mgr.set_busy("a", "msg-1", None, None);
+    assert_eq!(mgr.get_state("a"), AgentRuntimeState::Busy);
+    assert_eq!(
+        mgr.get_mode("a"),
+        AgentRuntimeMode::Reflex,
+        "Busy + Reflex 合法组合"
+    );
+
+    mgr.set_idle("a");
+    assert_eq!(mgr.get_state("a"), AgentRuntimeState::Idle);
+    assert_eq!(
+        mgr.get_mode("a"),
+        AgentRuntimeMode::Reflex,
+        "set_idle 不得清 mode"
+    );
+
+    mgr.set_resting("a");
+    assert_eq!(
+        mgr.get_mode("a"),
+        AgentRuntimeMode::Reflex,
+        "set_resting 不得清 mode"
+    );
+}
+
+#[test]
+fn reflex_mode_does_not_gate_busy_preemption() {
+    let mgr = AgentRuntimeStateManager::new();
+    mgr.enter_reflex("a", None, None);
+
+    // reflex 不占用「一次性认知 run」的状态位 ⇒ 仍可被消息抢占
+    assert!(mgr.try_set_busy("a", "msg-1", None, None));
+    assert_eq!(mgr.get_state("a"), AgentRuntimeState::Busy);
+    assert_eq!(mgr.get_mode("a"), AgentRuntimeMode::Reflex);
+}
+
+#[test]
+fn enter_exit_reflex_are_idempotent() {
+    let mgr = AgentRuntimeStateManager::new();
+
+    assert!(mgr.enter_reflex("a", None, None), "首次进入应返回 true");
+    assert!(!mgr.enter_reflex("a", None, None), "重复进入应返回 false");
+    assert_eq!(mgr.get_mode("a"), AgentRuntimeMode::Reflex);
+
+    assert!(mgr.exit_reflex("a"), "首次退出应返回 true");
+    assert!(!mgr.exit_reflex("a"), "重复退出应返回 false");
+    assert_eq!(mgr.get_mode("a"), AgentRuntimeMode::Standard);
+}
+
+#[test]
+fn exit_reflex_does_not_cancel_ongoing_thinking() {
+    let mgr = AgentRuntimeStateManager::new();
+    mgr.set_busy("a", "msg-1", None, None);
+    let runtime = Arc::new(AgentThinkRuntime::new(
+        "a".to_string(),
+        "trace-1".to_string(),
+    ));
+    mgr.set_think_runtime("a", runtime);
+
+    mgr.enter_reflex("a", None, None);
+    mgr.exit_reflex("a");
+
+    assert_eq!(
+        mgr.get_state("a"),
+        AgentRuntimeState::Busy,
+        "退出 reflex 不改 state"
+    );
+    assert!(mgr.cancel_thinking("a"), "退出 reflex 不取消慢通道思考");
+}
+
+#[test]
+fn reflex_locks_business_context_through_idle_and_busy() {
+    let mgr = AgentRuntimeStateManager::new();
+
+    // 进入时随模式锁定 task/project
+    assert!(mgr.enter_reflex("a", Some("t-locked"), Some("p-locked")));
+    assert_eq!(mgr.get("a").unwrap().task_id.as_deref(), Some("t-locked"));
+    assert_eq!(
+        mgr.get("a").unwrap().project_id.as_deref(),
+        Some("p-locked")
+    );
+
+    // set_idle / set_resting 不清锁定上下文（复盘收尾、BusyGuard drop 都走这里）
+    mgr.set_busy("a", "msg-1", None, None);
+    mgr.set_idle("a");
+    let info = mgr.get("a").unwrap();
+    assert_eq!(info.task_id.as_deref(), Some("t-locked"));
+    assert_eq!(info.project_id.as_deref(), Some("p-locked"));
+
+    // 游离消息带空上下文进 Busy，不得抹掉锁定值
+    assert!(mgr.try_set_busy("a", "msg-2", None, None));
+    let info = mgr.get("a").unwrap();
+    assert_eq!(info.state, AgentRuntimeState::Busy);
+    assert_eq!(info.current_message_id.as_deref(), Some("msg-2"));
+    assert_eq!(info.task_id.as_deref(), Some("t-locked"));
+    assert_eq!(info.project_id.as_deref(), Some("p-locked"));
+
+    // 复盘带同上下文进 Busy，保持锁定值
+    mgr.set_busy("a", "review", Some("t-locked"), Some("p-locked"));
+    let info = mgr.get("a").unwrap();
+    assert_eq!(info.task_id.as_deref(), Some("t-locked"));
+    assert_eq!(info.project_id.as_deref(), Some("p-locked"));
+}
+
+#[test]
+fn reflex_reenter_does_not_overwrite_locked_context() {
+    let mgr = AgentRuntimeStateManager::new();
+    assert!(mgr.enter_reflex("a", Some("t1"), Some("p1")));
+    // 已在 Reflex 时重复进入（同任务幂等 / 换任务已被上层拦下）：不覆盖锁定值
+    assert!(!mgr.enter_reflex("a", Some("t2"), Some("p2")));
+    let info = mgr.get("a").unwrap();
+    assert_eq!(info.task_id.as_deref(), Some("t1"));
+    assert_eq!(info.project_id.as_deref(), Some("p1"));
+}
+
+#[test]
+fn standard_busy_context_follows_message_not_locked_value() {
+    let mgr = AgentRuntimeStateManager::new();
+    // 常规模式：上下文跟消息走，来一条带 task/project 的消息就写入
+    mgr.set_busy("a", "msg-1", Some("t-msg"), Some("p-msg"));
+    let info = mgr.get("a").unwrap();
+    assert_eq!(info.task_id.as_deref(), Some("t-msg"));
+    assert_eq!(info.project_id.as_deref(), Some("p-msg"));
+
+    // 常规模式 set_idle 清空上下文（与反射锁定语义相反）
+    mgr.set_idle("a");
+    let info = mgr.get("a").unwrap();
+    assert_eq!(info.task_id, None);
+    assert_eq!(info.project_id, None);
+}
+
+#[test]
+fn exit_reflex_unlocks_business_context() {
+    let mgr = AgentRuntimeStateManager::new();
+    mgr.enter_reflex("a", Some("t1"), Some("p1"));
+    assert!(mgr.exit_reflex("a"));
+    let info = mgr.get("a").unwrap();
+    assert_eq!(info.mode, AgentRuntimeMode::Standard);
+    assert_eq!(info.task_id, None, "退出反射即解锁，上下文重新跟消息走");
+    assert_eq!(info.project_id, None);
+}

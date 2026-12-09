@@ -13,10 +13,11 @@ use crate::models::agent::Agent;
 use crate::models::memory::MemoryTrace;
 use crate::models::skill::SkillPo;
 use crate::pkg::agent_runtime_state::AgentThinkRuntime;
-use crate::pkg::policy::Policy;
 use crate::pkg::request_context::RequestContext;
 use crate::pkg::think_path::{ProviderSet, Stimulus};
+use crate::service::dal::brain::BrainDal;
 use crate::service::domain::runtime::RuntimeDomainImpl;
+use crate::service::domain::runtime::lifecycle::LifecycleRuntime;
 use crate::service::domain::runtime::types::ThinkingOptions;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -30,7 +31,6 @@ pub(crate) struct PendingBatch {
     /// 本批记忆 id（仅 `Final` 才标记 Settled）
     pub ids: Vec<String>,
     pub think_runtime: Arc<AgentThinkRuntime>,
-    pub policy: Arc<dyn Policy>,
 }
 
 impl std::fmt::Debug for PendingBatch {
@@ -64,7 +64,10 @@ pub(crate) struct SettleAggregate {
 
 /// 一次 legacy_settle 的全部运行依赖
 pub(crate) struct SettleDeps {
-    pub domain: Arc<RuntimeDomainImpl>,
+    /// 生命周期内部服务（domain 的最小能力视图）
+    pub domain: Arc<dyn LifecycleRuntime>,
+    /// 轮级小脑路由使用的 Brain DAL（装配期注入）
+    pub brain_dal: Arc<dyn BrainDal>,
     /// LLM 触碰点（思考）的可替换后端
     ///
     /// 生产注入 `LegacySettleBackend`；集成测试替换为脚本后端，从而在**不打模型**
@@ -148,8 +151,12 @@ pub(crate) fn build_deps_with_backend(
         settle_limit,
     } = input;
     let budget_tokens = settle_budget_tokens(&agent);
+    let brain_dal = domain.brain_dal_handle();
+    // 具体 domain 只留在装配期；进入 deps 后统一收敛为最小能力视图
+    let domain: Arc<dyn LifecycleRuntime> = domain;
     Arc::new(SettleDeps {
         domain,
+        brain_dal,
         backend,
         ctx,
         agent: Arc::new(agent),

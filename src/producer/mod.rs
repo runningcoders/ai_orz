@@ -3,6 +3,7 @@ pub mod cron_dispatch_queue;
 pub mod cron_trigger;
 pub mod inbound_filter;
 pub mod message_channel;
+pub mod reflex;
 
 use crate::pkg::aop;
 use common::error::Result;
@@ -18,6 +19,14 @@ pub async fn init() -> Result<()> {
     aop::registry().register_consumer(cron)?;
 
     aop::registry().register_producer(Arc::new(a2a_polling::A2aPollingProducer::new()))?;
+
+    // 反射快通道：input 网关（同时是路由消费者）+ output 生产者。
+    // 同一 input Arc 双身份，与 cron producer 的同构范式一致。
+    let reflex_host = crate::pkg::reflex::ReflexHost::global();
+    let reflex_input = Arc::new(reflex::ReflexInputProducer::new(Arc::clone(&reflex_host)));
+    aop::registry().register_producer(reflex_input.clone())?;
+    aop::registry().register_consumer(reflex_input)?;
+    aop::registry().register_producer(Arc::new(reflex::ReflexOutputProducer::new(reflex_host)))?;
 
     sys_info!("all business producers registered");
 

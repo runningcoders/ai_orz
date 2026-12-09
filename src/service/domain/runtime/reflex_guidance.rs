@@ -1,0 +1,200 @@
+//! 反射旁路大脑：一次 `ThinkingScene::Reflex` 场景的唤醒
+//!
+//! 与 `awakening` / `legacy_settle` / `intent_analyze` 平级的一组 domain 实现。
+//! 本文件只保留入口与输入值对象；真正的场景编排已收敛到
+//! [`lifecycle::reflex::ReflexLifecycle`](super::lifecycle::reflex::ReflexLifecycle)，
+//! 由 [`TurnRunner`](super::lifecycle::TurnRunner) 统一驱动
+//! `prepare → execute → finish`，与常规唤醒共用同一套生命周期协议。
+//!
+//! ⚠️ 产物是**编译产物**（索引 + 四份文件）：索引给 game_id / skills 与 build 号，
+//! 四份文件是 manual.md（战术理念）/ game_manual.md（操作全集）/ script.rhai（唯一决策入口）/
+//! protocol.json（框架编译的输入协议快照）。
+//! 产物正文**不进 Prompt**——只注入编号 + 相对路径，大脑需要时自己 `fs_read`；改产物
+//! 即 `fs_write` 覆盖（贴补丁），写完下一帧快通道直接加载。快判侧由 `reflex_decision.rs`
+//! 只读产物内联脚本，不回退规则集或技能表。一个 Agent 同一时刻只服务一款游戏。
+//!
+//! ⚠️ 思考过程中大脑可用 ontology 工具读图谱 / 读本体提升认知、校验动作合法性；
+//! 退出复盘时写回技能（self_evolution）与知识图谱（ontology 写工具）。
+//!
+//! ⚠️ 流式追加：连发的多条指导不各起一个思考，而是进同一 `GuidanceStream` 锚点，
+//! 由单 worker 跑一次思考图、每轮 LLM 前 drain 注入（见 `run_think`）；不查 messages
+//! 表——信号已经过 reflex session 规划。宿主 `enqueue_guidance` 负责单飞与接力，
+//! 退出状态不打断已启动的思考，复盘消息也走同一锚点。
+//!
+//! 入口：`ReflexBridgeImpl::handle_guidance` → `run_reflex_guidance_impl`。
+
+use std::sync::Arc;
+
+use crate::models::prompt_builder::ReflexPromptScene;
+use crate::pkg::RequestContext;
+use crate::service::domain::runtime::RuntimeDomainImpl;
+use crate::service::domain::runtime::lifecycle;
+use crate::service::domain::runtime::lifecycle::reflex::ReflexLifecycle;
+use common::constants::reply::is_no_reply_sentinel;
+use common::enums::{MessageRole, MessageType, ThinkingScene};
+use common::error::Result;
+
+/// 指导正文送入 Prompt 前的长度上限（防止一条巨消息撑爆旁路上下文）。
+const MAX_GUIDANCE_CHARS: usize = 4000;
+
+/// 触发本次旁路思考的来源消息身份（Final 自动回写用）。
+///
+/// 内部指导（退出复盘 / 调参）没有来源消息，传 `None`：Final 回写任务 owner
+/// （`root_user_id`）。有来源时 Final 正文即答复，由 bridge 按来源角色投递。
+#[derive(Debug, Clone)]
+pub(crate) struct ReflexReplyTarget {
+    pub from_id: String,
+    pub from_role: MessageRole,
+    pub message_type: MessageType,
+    /// 回发时挂的 `reply_to_id`，让用户在会话里看到这是一条针对原消息的答复。
+    pub reply_to_id: String,
+}
+
+impl ReflexReplyTarget {
+    /// Final 是否需要回发给该来源。
+    ///
+    /// 与常规 Consumer 的静态路由同口径：哨兵 / 系统来源 / 自触发 / 知会类消息
+    /// 都不回发；其余来源的 Final 正文即答复。
+    pub(crate) fn needs_reply(&self, content: &str, agent_id: &str) -> bool {
+        if content.trim().is_empty() || is_no_reply_sentinel(content) {
+            return false;
+        }
+        if self.from_role == MessageRole::System || self.from_id == agent_id {
+            return false;
+        }
+        !matches!(
+            self.message_type,
+            MessageType::AgentNotify | MessageType::TaskCompleted | MessageType::TaskPendingReview
+        )
+    }
+}
+
+/// 一次旁路思考的输入包：正文 + 任务上下文 + 场景词 + 增量收件箱。
+/// 收成值对象避免 `run_reflex_guidance_impl` 参数超过 clippy 上限。
+pub(crate) struct ReflexGuidanceInput<'a> {
+    pub guidance: &'a str,
+    /// 由上层编排用 HR domain 加载的 Agent（含 tools + skills）。
+    ///
+    /// ⚠️ 不能在这里退回 `RuntimeDomainImpl.agent_dal`：DAL 的 `get_agent` 不处理
+    /// `with_tools/with_skills`，会静默产出 0 工具的 Agent，模型只能把工具调用写成
+    /// 纯文本。装配必须走 HR domain，由调用方作为参数传入（域之间只通过参数交互）。
+    pub agent: crate::models::agent::Agent,
+    pub project_id: &'a str,
+    pub task_id: &'a str,
+    pub inbox: Option<&'a super::reflex_inbox::ReflexInbox>,
+    pub scene: ReflexPromptScene,
+    /// 本次旁路思考的轨迹 run_id。
+    ///
+    /// ⚠️ 必须每次唯一：轨迹查询按 `(agent_id, run_id, scene)` 合并，用常量会把
+    /// 同一个 Agent 的历次指导并成一条 run，轮次无限累加。
+    pub run_id: &'a str,
+    /// 当帧视觉输入（游戏画面等）：作为多模态 part 注入当前消息。
+    pub images: &'a [crate::models::cortex_types::ImagePart],
+    /// 外部指导的真实触发消息 ID：生命周期据此登记 Busy 的 `current_message_id`，
+    /// 撤回该消息可按消息反查到正在思考的 Agent；内部复盘 / 调参传 None。
+    pub busy_message_id: Option<&'a str>,
+}
+
+impl RuntimeDomainImpl {
+    /// 跑一次 Reflex 场景的思考生命周期。
+    ///
+    /// 产物文件由 Agent 经 FS 工具写到固定锚点、经产物工具注册为任务产物；
+    /// 框架不手写产物，也不从 Final 兜底写入。
+    ///
+    /// 返回 Final 正文交给 bridge 回写触发者（`None` = 未产出 Final / 内部指令
+    /// 无需回写）。回写判定与投递不放在生命周期里，保持「思考只产出结论」。
+    pub(crate) async fn run_reflex_guidance_impl(
+        &self,
+        ctx: RequestContext,
+        agent_id: &str,
+        input: ReflexGuidanceInput<'_>,
+    ) -> Result<Option<String>> {
+        let ReflexGuidanceInput {
+            guidance,
+            agent,
+            project_id,
+            task_id,
+            inbox,
+            scene,
+            run_id,
+            images,
+            busy_message_id,
+        } = input;
+        let guidance: String = guidance.chars().take(MAX_GUIDANCE_CHARS).collect();
+        if guidance.trim().is_empty() {
+            return Ok(None);
+        }
+
+        // 借用视角 → 生命周期需要的所有权；之后由 runner 统一驱动。
+        // ⚠️ 上层 HR domain 已装配 tools + skills，这里只把结果透传进去。
+        let turn = lifecycle::LifecycleTurn::new(ctx, ThinkingScene::Reflex)
+            .with_run_id(run_id.to_string())
+            .with_agent(agent);
+        let mut lifecycle = ReflexLifecycle::new(
+            Arc::new(self.clone()),
+            agent_id.to_string(),
+            guidance,
+            project_id.to_string(),
+            task_id.to_string(),
+            inbox.cloned(),
+            scene,
+            images.to_vec(),
+            busy_message_id.map(str::to_string),
+        );
+        lifecycle::TurnRunner::new(&mut lifecycle, turn)
+            .run()
+            .await?;
+        Ok(lifecycle.take_final_content())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn target(role: MessageRole, from_id: &str, message_type: MessageType) -> ReflexReplyTarget {
+        ReflexReplyTarget {
+            from_id: from_id.to_string(),
+            from_role: role,
+            message_type,
+            reply_to_id: "msg-1".to_string(),
+        }
+    }
+
+    /// Final 回写判定与常规 Consumer 静态路由同口径：哨兵独占全文才吞，
+    /// 正文里提到「无需回复」仍是合法答复。
+    #[test]
+    fn final_reply_respects_sentinel() {
+        let user = target(MessageRole::User, "user-1", MessageType::Text);
+        assert!(user.needs_reply("已按新规则更新产物，下一帧开始执行", "agent-1"));
+        assert!(user.needs_reply("这条消息无需回复，但我还有个问题", "agent-1"));
+        assert!(!user.needs_reply("NO_REPLY", "agent-1"));
+        assert!(!user.needs_reply("**无需回复**。", "agent-1"));
+        assert!(!user.needs_reply("   ", "agent-1"));
+    }
+
+    /// 系统来源 / 自触发 / 知会类消息不回发，避免自唤醒循环与空洞转发。
+    #[test]
+    fn final_reply_respects_source_rules() {
+        assert!(
+            !target(MessageRole::System, "system", MessageType::Text)
+                .needs_reply("巡检结论", "agent-1")
+        );
+        assert!(
+            !target(MessageRole::User, "agent-1", MessageType::Text)
+                .needs_reply("自触发", "agent-1")
+        );
+        assert!(
+            !target(MessageRole::Agent, "agent-2", MessageType::AgentNotify)
+                .needs_reply("知会", "agent-1")
+        );
+        assert!(
+            !target(MessageRole::Agent, "agent-2", MessageType::TaskCompleted)
+                .needs_reply("完成回执", "agent-1")
+        );
+        assert!(
+            target(MessageRole::Agent, "agent-2", MessageType::Text)
+                .needs_reply("结论已同步", "agent-1")
+        );
+    }
+}

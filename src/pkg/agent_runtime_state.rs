@@ -5,6 +5,7 @@
 
 use crate::models::events::AgentStateEvent;
 use crate::pkg::RequestContext;
+use common::enums::AgentRuntimeMode;
 use common::enums::AgentRuntimeState;
 use common::enums::ThinkingScene;
 use dashmap::DashMap;
@@ -41,13 +42,23 @@ pub enum CerebellumGuardVerdict {
 #[derive(Debug, Clone)]
 pub struct AgentRuntimeInfo {
     pub state: AgentRuntimeState,
+    /// 运行模式（与 state 正交）
+    ///
+    /// ⚠️ `Reflex` 是常驻的：不随 `set_idle` / `set_busy` / `set_resting` 变化，
+    /// 只由 `enter_reflex` / `exit_reflex` 显式切换。Busy + Reflex 合法（边打边想）。
+    pub mode: AgentRuntimeMode,
     /// 当前处理的消息 ID（仅 Busy 时有效）
     pub current_message_id: Option<String>,
     /// 状态开始时间戳（毫秒）
     pub state_started_at: i64,
-    /// 当前关联的任务 ID（set_busy 时设置，set_idle 时清空，set_resting 时保留）
+    /// 当前关联的任务 ID
+    ///
+    /// 常规模式：跟消息走——`set_busy` 写入、`set_idle` 清空、`set_resting` 保留。
+    /// 反射模式：进入时随模式一并**锁定**（沉浸于单一上下文，跟模式走而非跟消息走），
+    /// `set_idle` 不清空、`set_busy` 不被消息上下文改写，直到退出反射后的状态收尾才释放。
+    /// 工作台据此在反射空闲期也能常驻展示关联任务。
     pub task_id: Option<String>,
-    /// 当前关联的项目 ID（同上）
+    /// 当前关联的项目 ID（语义同 [`Self::task_id`]）
     pub project_id: Option<String>,
     /// 思考运行时（仅 Busy 时有值）
     pub think_runtime: Option<Arc<AgentThinkRuntime>>,
@@ -88,6 +99,7 @@ impl Default for AgentRuntimeInfo {
     fn default() -> Self {
         Self {
             state: AgentRuntimeState::Idle,
+            mode: AgentRuntimeMode::Standard,
             current_message_id: None,
             state_started_at: 0,
             task_id: None,
@@ -296,8 +308,13 @@ impl AgentRuntimeStateManager {
         let mut entry = self.states.entry(agent_id.to_string()).or_default();
         entry.state = AgentRuntimeState::Idle;
         entry.current_message_id = None;
-        entry.task_id = None;
-        entry.project_id = None;
+        // 反射模式的业务上下文是「锁定」的（进入时绑定，跟模式走而非跟消息走），
+        // 空闲不等于退出——复盘结束 / BusyGuard 收尾都会走到这里，不能清掉关联项目/任务，
+        // 否则工作台在反射空闲期显示「（未关联）」。常规模式沿用 set_idle 清空语义。
+        if entry.mode != AgentRuntimeMode::Reflex {
+            entry.task_id = None;
+            entry.project_id = None;
+        }
         entry.think_runtime = None;
         entry.state_started_at = common::constants::utils::current_timestamp_ms();
         drop(entry); // 释放 dashmap 借用
@@ -443,10 +460,32 @@ impl AgentRuntimeStateManager {
         self.notify_state_change(agent_id, state_str(from_state), "resting", None);
     }
 
+    /// 解析 Busy 时写入的业务上下文。
+    ///
+    /// 常规模式：完全用消息带来的 task/project（跟消息走）。
+    /// 反射模式：上下文是进入时锁定的，游离消息（不带 project/task）不该抹掉它——
+    /// 只在锁定值为空时才用消息值兜底（兼容尚未写入锁定的竞态窗口）。
+    fn busy_context(
+        mode: AgentRuntimeMode,
+        locked: (Option<&str>, Option<&str>),
+        incoming: (Option<&str>, Option<&str>),
+    ) -> (Option<String>, Option<String>) {
+        let (locked_task, locked_project) = locked;
+        let (task, project) = incoming;
+        if mode == AgentRuntimeMode::Reflex {
+            (
+                locked_task.or(task).map(str::to_string),
+                locked_project.or(project).map(str::to_string),
+            )
+        } else {
+            (task.map(str::to_string), project.map(str::to_string))
+        }
+    }
+
     /// 设置 Agent 为忙碌状态
     ///
     /// task_id / project_id 为业务上下文，整个 Busy 期间不变，
-    /// 用于前端按任务/项目视角过滤运行中 Agent。
+    /// 用于前端按任务/项目视角过滤运行中 Agent。反射模式下改用锁定上下文（见 [`Self::busy_context`]）。
     pub fn set_busy(
         &self,
         agent_id: &str,
@@ -459,8 +498,13 @@ impl AgentRuntimeStateManager {
         let mut entry = self.states.entry(agent_id.to_string()).or_default();
         entry.state = AgentRuntimeState::Busy;
         entry.current_message_id = Some(msg_id.clone());
-        entry.task_id = task_id.map(|s| s.to_string());
-        entry.project_id = project_id.map(|s| s.to_string());
+        let (task, project) = Self::busy_context(
+            entry.mode,
+            (entry.task_id.as_deref(), entry.project_id.as_deref()),
+            (task_id, project_id),
+        );
+        entry.task_id = task;
+        entry.project_id = project;
         entry.state_started_at = common::constants::utils::current_timestamp_ms();
         drop(entry);
         self.notify_state_change(agent_id, state_str(from_state), "busy", Some(msg_id));
@@ -490,8 +534,13 @@ impl AgentRuntimeStateManager {
             from_state = entry.state;
             entry.state = AgentRuntimeState::Busy;
             entry.current_message_id = Some(msg_id.clone());
-            entry.task_id = task_id.map(|s| s.to_string());
-            entry.project_id = project_id.map(|s| s.to_string());
+            let (task, project) = Self::busy_context(
+                entry.mode,
+                (entry.task_id.as_deref(), entry.project_id.as_deref()),
+                (task_id, project_id),
+            );
+            entry.task_id = task;
+            entry.project_id = project;
             entry.state_started_at = common::constants::utils::current_timestamp_ms();
         }
         self.notify_state_change(agent_id, state_str(from_state), "busy", Some(msg_id));
@@ -525,6 +574,72 @@ impl AgentRuntimeStateManager {
         }
         self.notify_state_change(agent_id, state_str(from_state), "resting", None);
         true
+    }
+
+    /// 进入反射模式（常驻快通道），并**锁定**业务上下文。
+    ///
+    /// 与 [`try_set_busy`](Self::try_set_busy) 的区别：mode 是**正交维度**，不做
+    /// `is_unavailable()` 抢占判定——反射不占用「一次性认知 run」的状态位。
+    /// 因此 Busy + Reflex 是合法组合（慢通道唤醒不打断快通道 tick）。
+    ///
+    /// 反射是「先锁定上下文再沉浸其中」：`task_id/project_id` 随模式一并写入，
+    /// 之后 `set_idle` 不清、`set_busy` 不改写，工作台据此常驻展示关联项目/任务。
+    /// 这与常规模式「上下文跟消息走」相反。
+    ///
+    /// 返回 true 表示模式确实发生了变化（Standard → Reflex）；已经是 Reflex 时为 false。
+    /// ⚠️ 已是 Reflex 时**不覆盖**已锁定的上下文（同任务重复点幂等；换任务的冲突在
+    /// Domain 层已拦下并走「退出 → 重进」，不会带着新 target 走到这里）。
+    /// ⚠️ 不触碰 state / think_runtime，也不发 state 变更事件。
+    pub fn enter_reflex(
+        &self,
+        agent_id: &str,
+        task_id: Option<&str>,
+        project_id: Option<&str>,
+    ) -> bool {
+        let mut entry = self.states.entry(agent_id.to_string()).or_default();
+        if entry.mode == AgentRuntimeMode::Reflex {
+            return false;
+        }
+        entry.mode = AgentRuntimeMode::Reflex;
+        entry.task_id = task_id.map(str::to_string);
+        entry.project_id = project_id.map(str::to_string);
+        true
+    }
+
+    /// 退出反射模式，回到常规模式
+    ///
+    /// 返回 true 表示模式确实发生了变化（Reflex → Standard）。
+    /// ⚠️ 不触碰 state，不取消正在跑的慢通道思考。
+    /// 与 `enter_reflex` 对称：解锁业务上下文——退出后不再沉浸于锁定任务，
+    /// 上下文重新「跟消息走」。复盘挂着的 BusyGuard 收尾会再走常规 set_idle 清空。
+    pub fn exit_reflex(&self, agent_id: &str) -> bool {
+        let mut entry = self.states.entry(agent_id.to_string()).or_default();
+        if entry.mode == AgentRuntimeMode::Standard {
+            return false;
+        }
+        entry.mode = AgentRuntimeMode::Standard;
+        entry.task_id = None;
+        entry.project_id = None;
+        true
+    }
+
+    /// 获取 Agent 运行模式（条目不存在时为 Standard）
+    pub fn get_mode(&self, agent_id: &str) -> AgentRuntimeMode {
+        self.states
+            .get(agent_id)
+            .map(|entry| entry.mode)
+            .unwrap_or(AgentRuntimeMode::Standard)
+    }
+
+    /// 列出处于 reflex 模式的 Agent（供会话监督者读期望态）
+    ///
+    /// ⚠️ 只读 id，不克隆运行时快照；不存在的条目天然不在集合内。
+    pub fn list_reflex_agents(&self) -> Vec<String> {
+        self.states
+            .iter()
+            .filter(|entry| entry.value().mode == AgentRuntimeMode::Reflex)
+            .map(|entry| entry.key().clone())
+            .collect()
     }
 
     /// 获取 Agent 运行时信息

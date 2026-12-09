@@ -91,6 +91,17 @@ pub trait EventQueue: Send + Sync + std::fmt::Debug + 'static {
     ) -> Result<()>;
     async fn dequeue_next(&self, ctx: RequestContext) -> Result<Option<serde_json::Value>>;
 
+    /// 带出队门禁的取数：门禁拒绝的事件保持原位，worker 继续找下一条可处理的。
+    ///
+    /// 默认退化为普通出队，只有需要「安静暂缓」的消费者才由队列实现真正过滤。
+    async fn dequeue_next_filtered(
+        &self,
+        ctx: RequestContext,
+        _can_take: &(dyn for<'a> Fn(&'a serde_json::Value) -> bool + Send + Sync),
+    ) -> Result<Option<serde_json::Value>> {
+        self.dequeue_next(ctx).await
+    }
+
     /// 该 event_id 是否**仍在队列里**（待出队 / 退避重试中 / 正在消费，三者均算）
     ///
     /// 这是「事件有没有丢」的唯一真相源，**数据库状态不能替代它**：前者是队列视角，

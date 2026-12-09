@@ -7,6 +7,7 @@ use crate::models::events::MessageCreatedEvent;
 use crate::models::message::{Message, MessagePo};
 use crate::models::vector::{VectorIndexParams, Vectorizable};
 use crate::pkg::RequestContext;
+use crate::pkg::agent_runtime_state::AgentRuntimeStateManager;
 use crate::pkg::aop::{self, Producer, RetryDecision};
 use crate::pkg::background_task::TaskProgressCounter;
 use crate::service::dao::cortex::CortexDao;
@@ -16,7 +17,9 @@ use crate::service::dao::message::{
 use crate::service::dao::model_provider::ModelProviderDao;
 use crate::service::dao::organization::OrganizationDao;
 use common::enums::VectorRebuildMode;
-use common::enums::{EventTopic, MessageStatus, MessageType};
+use common::enums::{
+    AgentRuntimeMode, AgentRuntimeState, EventTopic, MessageRole, MessageStatus, MessageType,
+};
 use common::error::Result;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
@@ -262,7 +265,14 @@ pub(crate) struct MessageDalImpl {
 impl MessageDal for MessageDalImpl {
     async fn save_message(&self, ctx: RequestContext, message: &Message) -> Result<()> {
         self.message_dao.insert(ctx.clone(), &message.po).await?;
-        publish_message_created(&ctx, message).await;
+
+        // 反射模式 = 实时对话：直接投递到该 Agent 的会话队列，不走强消息队列。
+        // ⚠️ 状态保持 Pending —— 等旁路真正把消息拉进循环时才翻 Processed
+        // （`handle_guidance` / `ReflexInbox::drain`）。没被消费的消息会保持 Pending，
+        // 由补投生产者重新发布，交给消费者分路器兜底（仍在反射就改道，否则正常唤醒）。
+        if !try_deliver_to_reflex(&ctx, message).await {
+            publish_message_created(&ctx, message).await;
+        }
 
         // 组织级开关：默认不构建消息向量索引（enable_message_vector 默认 false）。
         // 配置经组织 DAO 的缓存读取；关闭时连 Embedding Provider 都不查，
@@ -924,6 +934,10 @@ impl Producer for MessageDalImpl {
 
     /// 已被消费侧领走 → 消息置 `Processing`
     ///
+    /// ⚠️ 直投快通道的反射消息不经过本回调（写路径不发布 `message.created`），因此
+    /// 保持 `Pending`，由旁路循环真正消费时再翻终态（见 `handle_guidance` /
+    /// `ReflexInbox::drain`）；经强队列的竞态消息照常置 `Processing`。
+    ///
     /// 补上这一端后，`messages.status` 才真正四态齐全：「排队中」与「正在跑」在库里
     /// 可区分（`recall_message` 判撤回路径、重投扫描、运维排障都依赖这个区分）。
     ///
@@ -940,11 +954,13 @@ impl Producer for MessageDalImpl {
         // 终态守卫（第三条必经路径）：`update_status` 是无条件的 UPDATE，
         // 若不挡，`Recalled`（撤回竞态）与 `Processed`（重投撞车）会被覆盖掉。
         // 项目里 `on_consumed` / `on_failed` 已各守一道，这里是第三个写入点。
-        if let Some(message) = self
+        let Some(message) = self
             .find_by_id_with_recalled(ctx.clone(), message_id)
             .await?
-            && message.po.status.is_terminal()
-        {
+        else {
+            return Ok(());
+        };
+        if message.po.status.is_terminal() {
             log_info!(
                 ctx,
                 "message_terminal",
@@ -992,30 +1008,12 @@ impl Producer for MessageDalImpl {
         Ok(())
     }
 
-    /// 事件生命周期**终结**（成功消费 **或** 被放弃）→ 消息置为 `Processed`
+    /// 框架事件生命周期终结（成功 **或** 被放弃）——**不再写消息状态**。
     ///
-    /// ⚠️ 框架在 `queue.ack` **之前**调用，且 `Discard` 后还会再回调一次
-    /// → 必须幂等（写同一个状态值，幂等成立）。
-    async fn on_consumed(&self, ctx: &RequestContext, event: &serde_json::Value) -> Result<()> {
-        let Some(message_id) = Self::message_id_of(event) else {
-            // 理论不可达（publish 必注入 event_id）。缺了便无从收尾，但「收尾失败」
-            // 不该影响投递结论（框架只记日志）→ 直接返回，让事件正常 ack。
-            return Ok(());
-        };
-
-        // 撤回是终态：不得被「消费完成」覆盖（否则撤回痕迹消失，见 `is_recalled`）
-        if self.is_recalled(ctx, message_id).await? {
-            log_info!(
-                ctx,
-                "message_recalled",
-                message_id = %message_id,
-                "消息已撤回，跳过 on_consumed 的 Processed 写入"
-            );
-            return Ok(());
-        }
-
-        self.update_status(ctx.clone(), message_id, MessageStatus::Processed)
-            .await
+    /// 终态由真正处理的那条业务路径负责：正常唤醒完成、旁路循环拉取、用户投递成功。
+    /// 框架 ack 只表示「事件处理完了」，不能把「送达快通道」误当成「已消费」。
+    async fn on_consumed(&self, _ctx: &RequestContext, _event: &serde_json::Value) -> Result<()> {
+        Ok(())
     }
 
     /// 本次尝试失败：**按消费者给出的结论**决定底层数据怎么改
@@ -1024,8 +1022,7 @@ impl Producer for MessageDalImpl {
     /// 回答（默认策略：永久性错误码 / 累计 8 次），本方法只收结论：
     /// - `Retry` → 消息置回 `Pending`：否则它会停在 `Processing` 上，本轮的
     ///   `recover`（启动恢复）能救它，但当轮之内就是死路一条；
-    /// - `Discard` → **不**置回 `Pending`：否则下一轮启动恢复 / 重投会把它复活。
-    ///   框架随后回调 `on_consumed` → 消息置为 `Processed`，并留下 error 日志 + 独立埋点。
+    /// - `Discard` → 消息置 `Failed`（终态）：不再依赖 ack 收尾，也不会被启动恢复复活。
     async fn on_failed(
         &self,
         ctx: &RequestContext,
@@ -1035,6 +1032,18 @@ impl Producer for MessageDalImpl {
         _attempt: u32,
     ) -> Result<()> {
         if decision == RetryDecision::Discard {
+            if let Some(message_id) = Self::message_id_of(event) {
+                // 非终态才落 `Failed`：覆盖 Pending / Processing（on_started 写库失败时
+                // 仍是 Pending），已 Recalled / Processed 的不覆盖。
+                if let Some(message) = self
+                    .find_by_id_with_recalled(ctx.clone(), message_id)
+                    .await?
+                    && !message.po.status.is_terminal()
+                {
+                    self.update_status(ctx.clone(), message_id, MessageStatus::Failed)
+                        .await?;
+                }
+            }
             return Ok(());
         }
 
@@ -1076,4 +1085,71 @@ async fn publish_message_created(ctx: &RequestContext, message: &Message) {
         created_at: message.created_at(),
     };
     aop::publish(ctx, event).await;
+}
+
+/// 反射快通道直投：Agent 处于反射模式时，把消息作为上行指导信号直接投进会话队列。
+///
+/// 快通道是**实时对话**语义（best-effort）：没有会话 / 队列满就丢，不重投；
+/// 旁路每轮调 LLM 前会按游标拉最新消息兜底，所以丢的只是「触发信号」不是消息本身。
+/// 命中返回 true —— 调用方应跳过 `message.created`（强队列）；消息状态不改，
+/// 等旁路真正消费时再翻 `Processed`（见 `handle_guidance` / `ReflexInbox::drain`）。
+async fn try_deliver_to_reflex(ctx: &RequestContext, message: &Message) -> bool {
+    if message.to_role() != MessageRole::Agent {
+        return false;
+    }
+    let agent_id = message.to_id();
+    if AgentRuntimeStateManager::global().get_mode(agent_id) != AgentRuntimeMode::Reflex {
+        return false;
+    }
+    // 沉淀（Resting）是一次完整 LLM 会话，旁路不与它并发：回退强队列，由
+    // `MessageConsumer::can_dequeue_for` 暂缓到沉淀结束（与强链路同一道门禁）。
+    if AgentRuntimeStateManager::global().get_state(agent_id) == AgentRuntimeState::Resting {
+        return false;
+    }
+    // 只有**落在反射会话上下文内**的消息才算该 Agent 的实时消息，走 best-effort
+    // 快通道；其它上下文（别的项目/任务、IM 等异步消息）仍走普通强链路，
+    // 由出队门禁暂缓到会话结束再处理。判据与 `MessageConsumer::can_dequeue_for`
+    // 完全一致，避免两条路径口径漂移。
+    let Some(binding) = crate::pkg::reflex::ReflexHost::global().context(agent_id) else {
+        return false;
+    };
+    if !binding.accepts(message.project_id(), message.task_id()) {
+        return false;
+    }
+    // 跨组织委派仍走强队列：它要转交远端 Agent，不是本地实时对话。
+    if message.from_role() == MessageRole::User {
+        use common::mention::{MentionKind, extract_mentions};
+        let federated = extract_mentions(message.content())
+            .into_iter()
+            .any(|m| m.kind == MentionKind::Agent && m.org.is_some());
+        if federated {
+            return false;
+        }
+    }
+    match crate::pkg::reflex::ReflexHost::global()
+        .relay_message_guidance(
+            ctx,
+            agent_id,
+            message.id(),
+            message.from_id(),
+            message.from_role(),
+            message.project_id(),
+            message.task_id(),
+        )
+        .await
+    {
+        Ok(()) => true,
+        Err(e) => {
+            // 快通道不可用（input producer 未启动等）：回退强队列，保持原有可达性
+            log_warn!(
+                ctx,
+                "reflex_input_relay_failed",
+                agent_id = %agent_id,
+                message_id = %message.id(),
+                err = %e,
+                "反射消息直投失败，回退强队列"
+            );
+            false
+        }
+    }
 }

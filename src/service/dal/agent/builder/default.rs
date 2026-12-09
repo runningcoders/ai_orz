@@ -32,6 +32,7 @@ use crate::models::memory::{
     MEMORY_INDEX_NOMINAL_CONTEXT_TOKENS, Memory, MemoryIndexPlan, memory_index_budget_tokens,
 };
 use crate::models::message::Message;
+use crate::models::prompt_builder::ReflexPromptInput;
 use crate::models::skill::SkillPo;
 use crate::models::user::UserPo;
 use crate::pkg::text_budget::{self, tokens_of};
@@ -146,8 +147,6 @@ pub struct DefaultPromptBuilder {
     pub intent_analysis: Option<crate::models::intent_analysis::IntentAnalysis>,
     /// 检索命中知识摘要行（仅 awaken 场景：思考图 retrieve 节点产出，重点前置）
     retrieved_knowledge_lines: Vec<String>,
-    /// 命中的思维方法技能（仅 awaken 场景：retrieve 节点召回的 thinking_method 类技能）
-    method_skills: Vec<SkillPo>,
     /// 上一轮思考摘要（仅 awaken 场景：思考图 discover 回环产出的衔接线索）
     prior_thinking_summary: Option<String>,
     /// 意图增量修订入参（上次结论 + 新增输入，仅修订 Prompt 尾部区块使用）
@@ -689,7 +688,7 @@ impl crate::models::prompt_builder::PromptBuilder for DefaultPromptBuilder {
     /// 姿态：反复强调"仅供参考，以你当下判断为准"，避免 Agent 被前置结论带偏。
     ///
     /// 截断规则（防止 Prompt 过长超 token，CRITICAL）：
-    /// - key_terms / resolutions / retrieved_context / need_clarification：
+    /// - key_terms / resolutions / retrieved_context / related_skills / need_clarification：
     ///   每项最多 150 字符，每个数组最多 10 项，超出 "... 及 N 项已省略"
     /// - summary：最多 800 字符
     ///
@@ -767,8 +766,17 @@ impl crate::models::prompt_builder::PromptBuilder for DefaultPromptBuilder {
         }
 
         if !ia.retrieved_context.is_empty() {
-            s.push_str("📚 **检索补充上下文摘要**：\n");
-            let (content, _) = format_array(&ia.retrieved_context, "-", "检索摘要");
+            s.push_str("📚 **最相关知识集合**（上一阶段按本体检索后精选，直接可用）：\n");
+            let (content, _) = format_array(&ia.retrieved_context, "-", "知识");
+            s.push_str(&content);
+            s.push('\n');
+        }
+
+        if !ia.related_skills.is_empty() {
+            s.push_str(
+                "🛠️ **相关技能集合**（上一阶段精选，Phase 2 可按需 `get_skill` 读全文）：\n",
+            );
+            let (content, _) = format_array(&ia.related_skills, "-", "技能");
             s.push_str(&content);
             s.push('\n');
         }
@@ -807,26 +815,6 @@ impl crate::models::prompt_builder::PromptBuilder for DefaultPromptBuilder {
         for line in &self.retrieved_knowledge_lines {
             s.push_str("- ");
             s.push_str(line);
-            s.push('\n');
-        }
-        s.push('\n');
-        s
-    }
-
-    /// 渲染【思维方法】区块（retrieve 节点召回的 thinking_method 类技能）
-    ///
-    /// 方法技能教「怎么想」，与知识区块同属阶段相关上下文；渲染复用
-    /// `SkillPo::to_prompt_summary`（与技能区块同一口径，含 id 便于按需读全文）。
-    /// 空切片 → 不渲染任何区块，返回 ""。
-    fn render_method_skills_section(&self) -> String {
-        if self.method_skills.is_empty() {
-            return String::new();
-        }
-        let mut s = String::new();
-        s.push_str("【思维方法】\n");
-        s.push_str("以下是本轮召回的思维方式技能，动手前建议先参考：\n");
-        for skill in &self.method_skills {
-            s.push_str(&skill.to_prompt_summary());
             s.push('\n');
         }
         s.push('\n');
@@ -1156,16 +1144,12 @@ impl crate::models::prompt_builder::PromptBuilder for DefaultPromptBuilder {
         if !intent_section.is_empty() {
             s.push_str(&intent_section);
         }
-        // 思考图阶段相关上下文（design §3.2 重点前置）：retrieve 节点命中的知识与
-        // 方法技能、discover 产出的上一轮思考摘要——紧随意图区块同段，置于易变区块
+        // 思考图阶段相关上下文（design §3.2 重点前置）：retrieve 节点补查命中的
+        // 知识、discover 产出的上一轮思考摘要——紧随意图区块同段，置于易变区块
         // （警告/Trace/当前消息）之前，与「稳定性递减」的排布口径一致
         let retrieved_section = self.render_retrieved_knowledge_section();
         if !retrieved_section.is_empty() {
             s.push_str(&retrieved_section);
-        }
-        let method_section = self.render_method_skills_section();
-        if !method_section.is_empty() {
-            s.push_str(&method_section);
         }
         let prior_section = self.render_prior_thinking_summary_section();
         if !prior_section.is_empty() {
@@ -1422,10 +1406,6 @@ impl crate::models::prompt_builder::PromptBuilder for DefaultPromptBuilder {
         self.retrieved_knowledge_lines = hits.to_vec();
     }
 
-    fn method_skills(&mut self, skills: &[SkillPo]) {
-        self.method_skills = skills.to_vec();
-    }
-
     fn prior_thinking_summary(&mut self, summary: &str) {
         self.prior_thinking_summary = Some(summary.to_string());
     }
@@ -1452,8 +1432,9 @@ impl crate::models::prompt_builder::PromptBuilder for DefaultPromptBuilder {
 
     /// Phase 2 执行段：追加在 Phase 1 初始消息（seed）之后
     ///
-    /// 顺序固定：切换语 → 本次新消息（当前消息 + 吸收批次）→ 知识/方法/摘要 →
-    /// 执行要求。历史对话、消息链、资源行、视觉 parts 已在 base 中，不重复。
+    /// 顺序固定：切换语 → 本次新消息（当前消息 + 吸收批次）→ 补查知识/摘要 →
+    /// 执行要求。技能集合已在意图结论里，历史对话、消息链、资源行、视觉 parts
+    /// 已在 base 中，不重复。
     fn build_execution_segment(&self) -> String {
         let mut s = String::new();
         s.push_str("以上为意图识别部分。下面开始真正处理本次新消息。\n\n");
@@ -1465,10 +1446,6 @@ impl crate::models::prompt_builder::PromptBuilder for DefaultPromptBuilder {
         let knowledge = self.render_retrieved_knowledge_section();
         if !knowledge.is_empty() {
             s.push_str(&knowledge);
-        }
-        let method = self.render_method_skills_section();
-        if !method.is_empty() {
-            s.push_str(&method);
         }
         let prior = self.render_prior_thinking_summary_section();
         if !prior.is_empty() {
@@ -1610,6 +1587,33 @@ impl crate::models::prompt_builder::PromptBuilder for DefaultPromptBuilder {
             ]
         }
     }
+
+    fn build_reflex_initial_messages(&self, input: ReflexPromptInput<'_>) -> Vec<ChatMessage> {
+        let system = self.awaken_system_part();
+        // 直接吃 base 的 User 区块：人设/技能/词表/画像/项目/任务/工作空间/
+        // 历史对话/消息链/当前消息都在这里，指导正文由【当前消息】渲染，不重复拼。
+        let mut user = self.awaken_user_part();
+        let _ = input.guidance;
+        push_reflex_section(
+            &mut user,
+            "当前 Reflex 编译产物索引（正文按需 fs_read）",
+            input.artifact_index,
+        );
+        push_reflex_section(
+            &mut user,
+            "已装 Reflex 技能索引（复盘写回用）",
+            input.skill_index,
+        );
+        push_reflex_section(&mut user, "同上下文消息与记忆", input.context_lines);
+        user.push_str(&reflex_tail(
+            input.fs_path,
+            input.source_path,
+            input.project_id,
+            input.task_id,
+            input.scene,
+        ));
+        vec![ChatMessage::system(system), ChatMessage::user(user)]
+    }
 }
 
 impl DefaultPromptBuilder {
@@ -1635,7 +1639,7 @@ impl DefaultPromptBuilder {
             "4. 无法判断是否改变意图时，保守地清空 `direct_answer`，让流程回到完整链路；\n",
         );
         out.push_str("5. 始终输出完整的 IntentAnalysis JSON（不是增量补丁），并按锚点格式包裹。\n");
-        out.push_str("注意：`direct_answer` / `need_clarification` / `retrieved_context` 是针对上一条消息的终态判断，新输入一到即失效，必须重新计算。\n");
+        out.push_str("注意：`direct_answer` / `need_clarification` / `retrieved_context` / `related_skills` 是针对上一条消息的终态判断，新输入一到即失效，必须重新计算。\n");
     }
 
     /// 渲染「对话过程中追加的输入」尾部区块
@@ -1831,6 +1835,243 @@ fn intent_analyze_tail(builder: &DefaultPromptBuilder) -> String {
     out
 }
 
+/// Reflex 专属区块：有内容才拼，标题风格与 base 区块一致。
+///
+/// 空正文整块跳过——不产出「标题 + 空 body」这种对模型是噪音、对排查是误导的块。
+fn push_reflex_section(out: &mut String, title: &str, body: &str) {
+    let body = body.trim();
+    if body.is_empty() {
+        return;
+    }
+    out.push_str("\n\n===== 【");
+    out.push_str(title);
+    out.push_str("】 =====\n");
+    out.push_str(body);
+    out.push('\n');
+}
+
+/// Reflex 旁路大脑场景指令尾块（追加在 base User 区块之后）。
+///
+/// 场景词告诉 Agent 五件事：现在是旁路反思阶段（过程中贴补丁 / 退出时复盘）、当前
+/// 项目任务、编译产物只给编号+地址（正文按需 fs_read）、用 ontology 工具读图谱与
+/// 本体提升认知、索引 JSON 怎么落盘归档。
+/// 工具集由 `ThinkingScene::Reflex` 白名单收敛（FS / 产物 / 项目任务 / neural /
+/// ontology / self_evolution），这里只声明任务，不重复列举工具实现细节。
+fn reflex_tail(
+    fs_path: &str,
+    source_path: &str,
+    project_id: &str,
+    task_id: &str,
+    scene: crate::models::prompt_builder::ReflexPromptScene,
+) -> String {
+    let mut out = String::new();
+    out.push_str("\n\n===== 【Reflex 旁路思考阶段约束】 =====\n\n");
+    out.push_str("你当前处于 reflex 快速响应模式的**旁路反思阶段**。常规唤醒主循环此刻未运行。\n");
+    match scene {
+        crate::models::prompt_builder::ReflexPromptScene::Guidance => {
+            out.push_str("本次是**过程中指导**：给编译产物贴补丁，让快判下一帧就按新内容执行。\n\n")
+        }
+        crate::models::prompt_builder::ReflexPromptScene::Review => out.push_str(
+            "本次是**退出复盘**：在已有产物基础上总结规律、沉淀知识，它是及时反思的延伸。\n\n",
+        ),
+    }
+
+    out.push_str("## 编译产物（正文不进你的上下文，按需自查）\n");
+    out.push_str("【当前 Reflex 编译产物索引】只给了 build 号、平台侧基础操作与文件相对路径。");
+    out.push_str("**不要把产物正文当成上下文**——需要时用 `fs_read` 读对应文件，");
+    out.push_str("改完 `fs_write` 覆盖写回即贴补丁：\n");
+    out.push_str("- `reflex/script.rhai`：**动态决策脚本（主路径，必须写）**。运行时把一拍积压的游戏帧整批放进 `input.signals[]` 原样交给它，");
+    out.push_str("由脚本自己解析并返回**动作列表**；框架不再替游戏解析字段。契约见 GAME_ONBOARDING_GUIDE §3.2：");
+    out.push_str("`fn decide(input) -> #{ route, actions, ... }`，`route` 取 act / cerebellum / brain / wait；");
+    out.push_str(
+        "`cerebellum` 是**问一个问题**：给 `ask`（问题 + 关键上下文）+ `actions`（兜底动作），\
+         答案回填 `input.brain` 后框架带**同一批帧**重跑 `decide`，由脚本自己消费结论；\
+         `timeout_ms` 按游戏节奏声明（800~5000，实时游戏调低）。",
+    );
+    out.push_str(
+        "宿主函数 `mem_*` 保存跨批观察；所有判断都显式写在脚本里，不要依赖任何隐式兜底。\n",
+    );
+    out.push_str("- `reflex/manual.md`：**战术手册**（理念 / 打法思路），写脚本前先读它；\n");
+    out.push_str("- `reflex/game_manual.md`：**游戏说明书**，列出这款游戏的**全部操作**，");
+    out.push_str("  脚本 `actions` 只能取这里定义过的动作；\n");
+    out.push_str("- `reflex/protocol.json`：**输入协议快照**（框架从技能 `game.protocol.json` ");
+    out.push_str("编译生成），`bindings` 的 key 就是**平台侧基础操作键**（索引里已列出）；");
+    out.push_str(
+        "**只读**，不要手改。发现 IDL 有问题时，用 `update_skill_file_content` 改对应技能的 ",
+    );
+    out.push_str(
+        "`game.protocol.json`：框架会自动重编译快照并刷新执行注册表，无需重新注册索引。\n",
+    );
+    out.push_str("⚠️ 动作写法：脚本 `actions` 用协议 key（如 `game_action_move.up`）；**脚本是唯一主路径**。\n");
+    out.push_str("build 号由框架自动更新，你不用维护；改哪份就覆盖写哪份，未改的别动。\n");
+    out.push_str("脚本的结算结果（route、动作、判据、记忆快照）已由快判写进 trace，");
+    out.push_str("复盘看结果即可，不必把正文整份读进思考。\n\n");
+
+    out.push_str("## 用本体提升认知（过程中随时可用）\n");
+    out.push_str("base 里的【本体词表】给出实体类 / 关系词 / 属性 / 同义的规范词，但**不含继承链与边的类约束**；");
+    out.push_str("要知道某类是否属于另一类、某条关系允许哪两类节点，用 ontology 工具现查骨架，别按字面推断。\n");
+    out.push_str("- **校验动作**：查游戏的动作本体 / term_key / 概念关系，核对 `game_manual.md` 的操作是否与本体一致、");
+    out.push_str("脚本里的动作是否是合法协议 key。**读优先于猜**：写新动作 / 新规则前先查本体，别凭字面编造 term_key。\n");
+    out.push_str("- **按需取知识**：用 `search_memory` / `query_memory` 按本体实体类与关系词组织检索（不是拿整句原文去搜），");
+    out.push_str("命中知识节点后用 `get_knowledge_graph` 或 `search_memory(seed_node_ids=[...], traversal_depth=1)` 沿关系边展开；");
+    out.push_str("查某个用户的认知时，用户 id 在 `node_name` 末尾全角括号 `（{user_id}）` 里，要精确比对（别用裸 contains，");
+    out.push_str(
+        "`123` 会误命中 `user_123`），并看 `user_context` / `user_preference` 等维度 tag。",
+    );
+    out.push_str("只把最相关的 3~5 条**结论 + 来源 node_id / 关系链**用于本次判断，不要把检索流水或原始 JSON 塞进产物。\n");
+    out.push_str("- **按需取技能**：先核对【已装 Reflex 技能索引】有没有现成战术；要找库里更好的打法就用 `search_skills` / `search_skill` ");
+    out.push_str(
+        "按关键词检索，再用 `get_skill` 读全文（含 `skill.md`）。复盘沉淀前先搜一次同题技能，",
+    );
+    out.push_str("避免造重复的；需要新动作时优先复用游戏说明书里已有的操作。\n");
+    out.push_str("退出复盘时还可以把抽象知识 / 关系写回图谱。\n\n");
+
+    out.push_str("## 主动拉取：读不读、多快读，由你写在产物里\n");
+    out.push_str("多数游戏不会主动推状态。需要实时决策的对局，在下面要写入的产物 JSON **顶层**加 `poll` 段，");
+    out.push_str(
+        "会话内就按间隔调平台工具读状态，包成决策信号（`source` / `kind` 由你定）投进快通道：\n",
+    );
+    out.push_str(
+        "```json\n\"poll\": {\n  \"enabled\": true,\n  \"tool_name\": \"game_read_state\",\n",
+    );
+    out.push_str("  \"args\": {\"game_id\": \"chess\"},\n  \"interval_ms\": 1000,\n");
+    out.push_str("  \"signal\": {\"source\": \"game\", \"kind\": \"state\", \"payload_pointer\": \"/body/state\"}\n}\n```\n");
+    out.push_str("- `tool_name` 写工具的**全局唯一 name**（不是运行时 id）；工具要先在常规唤醒里用 `create_tool` ");
+    out.push_str(
+        "注册并挂 `reflex` tag。⚠️ Reflex 场景不放通 `tool_management`，**不要在旁路里造工具**。\n",
+    );
+    out.push_str(
+        "- 工具不存在 / 未绑定 / 未挂 `reflex` tag 时**立即停**：用 `send_message` 给发起用户发一条完整清单（工具名、协议、配置、参数 schema、tag `reflex`、绑定到本 Agent），等用户回复「已创建并绑定」后再继续；不要用 shell/browser 绕过，不要循环重试或伪造 binding。拿不到 user_id 就把同一段作为本轮最终答复。\n",
+    );
+    out.push_str("- `interval_ms` 钳在 100~60000ms：开局前用慢间隔（如 3000ms）看界面找开局按钮；");
+    out.push_str(
+        "确认进入对局后按游戏给出的节奏调——象棋这类慢节奏 3000~5000ms，实时帧游戏读状态里的 `recommended_poll_ms`（如 150ms/帧）并按 `frame` 增量自检跳帧，别写死 500ms。\n",
+    );
+    out.push_str("- 改完 `poll`（间隔 / 工具 / 开关）随产物发布立即生效，不必重启会话；`enabled: false` 暂停拉取。");
+    out.push_str("低频场景（私信 / 游戏内消息）不要开 poll，走消息路由让旁路思考主导即可。\n");
+    out.push_str("- 拉取失败只告警、不产信号、不改会话；外部信号入口仍可推状态，别把 poll 当成唯一状态源。\n");
+    out.push_str("### 节奏由脚本动态控制\n");
+    out.push_str("- `poll.interval_ms` 只是**初始基线**；脚本在 `decide` 返回 `poll_interval_ms` 即直接改会话拉取间隔");
+    out.push_str("（`0` = 暂停），不需要旧的 `poll_tune` 场景表 / 小脑调参。");
+    out.push_str(
+        "用 `mem_*` 记住当前阶段，脚本自己决定下一段读多快（登录 → 匹配 → 加载 → 对局 → 结算）。\n",
+    );
+    out.push_str(
+        "- 需要停下来等大脑处理流程操作时返回 `route: \"brain\"`，**同时给 `actions` 兜底动作**：",
+    );
+    out.push_str(
+        "大脑思考期间框架照常下发它们，场面不会停住；确实什么都不该动，就往 `actions` 里放 wait 类元动作。\n",
+    );
+    out.push_str("- 策略本身失效（反复绕圈、动作都试过）时返回 `route: \"brain\"` + `brain_reason: \"strategy\"`，");
+    out.push_str("并把**具体问题与场景诉求**写进 `ask`——大脑只需拿着你的结论和诉求去改脚本，不再靠框架猜字段；");
+    out.push_str("策略更新完成即推进策略轮次。\n");
+    out.push_str(
+        "- 小脑不可用（超时 / 未绑定）时框架直接按你给的 `actions` 继续，**不会**升级大脑。\n\n",
+    );
+
+    out.push_str("## 当前任务上下文（本条消息所属，直接使用）\n");
+    out.push_str(&format!("- project_id: `{}`\n", project_id));
+    out.push_str(&format!("- task_id: `{}`\n", task_id));
+    out.push_str(
+        "这是前端项目/任务对话框带来的真实上下文（默认对话则由本次 reflex 会话绑定兜底），",
+    );
+    out.push_str("不是查询哨兵，本次产物归到上面的 task_id。\n");
+    out.push_str("⚠️ 一个 Reflex Agent 同一时刻只服务一款游戏：锚点文件只有一份，");
+    out.push_str("后一次反思覆盖前一次。用户要换游戏时先退出 reflex 再重新进入。\n\n");
+
+    match scene {
+        crate::models::prompt_builder::ReflexPromptScene::Guidance => {
+            out.push_str("## 本次任务：判断并即时落地\n");
+            out.push_str("1. 用户要玩的是哪款游戏（game_id / game_name）；\n");
+            out.push_str("2. 要加载哪些 reflex 技能（skills：技能 name 列表）；\n");
+            out.push_str(
+                "3. 用 `fs_write` 写/改 `reflex/script.rhai`（主路径，覆盖写即补丁）；需要时同步 ",
+            );
+            out.push_str("`manual.md` / `game_manual.md`。可复用的判断抽成脚本内函数；需要跨对局复用时从技能 ");
+            out.push_str(
+                "`reflex.script.rhai` 复制；**跨游戏通用**的（帧解析 / 缓存去重 / 网格判定）先用 ",
+            );
+            out.push_str(
+                "`list_policy_fragments` 查策略中心的现成片段、以 `ns::fn(...)` 引用，别复制粘贴。",
+            );
+            out.push_str("写脚本前先 `fs_read` 说明书与本体确认动作合法；\n");
+            out.push_str(
+                "   需要实时读状态时，把 `poll` 段一并写进产物 JSON（见上方口径）；脚本用 ",
+            );
+            out.push_str("`poll_interval_ms` 直接控制下一段节奏。\n");
+            out.push_str("4. 结论写进 reflection（本次改动 / 下一帧怎么走）。它**不参与快判**，");
+            out.push_str("只供退出复盘时参考。\n");
+            out.push_str("5. 最终回答给用户一份简短说明：本次改了哪些产物、下一帧按什么执行；");
+            out.push_str("**不要在最终回答里重复输出索引 JSON**——它已由上面的 fs_write 落盘。\n");
+            out.push_str("## 给用户答复的方式（二选一）\n");
+            out.push_str(
+                "- 方式一：思考中用 `send_to_user`（Send Chat Message 工具）主动把话发给用户；\n",
+            );
+            out.push_str("- 方式二：直接把要保留 / 发给用户的话写清楚在最终响应里，框架会像常规流程的 final 一样，把 Final 正文自动回一条消息：有来源消息就回发送者；内部指令（无来源消息）回任务 owner。\n");
+            out.push_str("⚠️ 两种方式不要重复投递同一份内容。确实无需回复时，最终响应恰好只输出 `NO_REPLY`（独占全文、不加标点或解释），框架不会回发。\n\n");
+        }
+        crate::models::prompt_builder::ReflexPromptScene::Review => {
+            out.push_str("## 本次任务：复盘总结与沉淀\n");
+            out.push_str("复盘是及时反思的延伸，分两步，**两步都要做**：\n");
+            out.push_str("1. **先固化产物**：把本次会话里验证过的更好战术 / 打法思路 / 决策逻辑，");
+            out.push_str("用 `fs_write` 覆盖写回对应产物文件（手册写 `manual.md`、动作写 ");
+            out.push_str("`game_manual.md`、定稿决策逻辑写 `script.rhai`）；发现更好的就写进去，");
+            out.push_str("写前 `fs_read` 现有正文与本体校验，不确定的不要硬编；\n");
+            out.push_str("2. **再总结沉淀**：结合产物正文与【已装 Reflex 技能索引】，");
+            out.push_str("总结规律、找到更好的知识与解决方案，把可复用的打法思路写回技能 ");
+            out.push_str(
+                "`skill.md`，可复用的决策脚本写回技能 `reflex.script.rhai`（原文保存，供后续产物复用），",
+            );
+            out.push_str("抽象知识 / 关系写进知识图谱（ontology 工具）。用 ");
+            out.push_str(
+                "`update_skill_file_content`：skill_id 取【已装 Reflex 技能索引】条目的 id，",
+            );
+            out.push_str("filename 用 `skill.md` / `reflex.script.rhai` / `game.protocol.json`；");
+            out.push_str("写 `reflex.script.rhai` 会先编译、再落脚本资产并自动回写 `reflex.script` 声明（编译失败会被拒）；");
+            out.push_str("拿不到 expected_updated_at 传 null。\n");
+            out.push_str(
+                "   其中**跨游戏通用**的纯函数（帧解析 / 缓存去重 / 网格与坐标 / 动作组拼装）不要只留在游戏脚本里：",
+            );
+            out.push_str(
+                "先 `list_policy_fragments` 查有没有现成的，没有就 `save_policy_fragment(name, body, description)` 注册到策略中心，",
+            );
+            out.push_str(
+                "脚本改用 `ns::fn(...)`；`description` 写「用途 + 导出函数签名 + 中英文关键词」，它同时是 `keyword` 的检索面。",
+            );
+            out.push_str("游戏专有的规则函数留在该游戏脚本，别污染公共库；旧片段只加函数、别改已有签名（改了只有运行期才报错）。\n");
+            out.push_str("3. 最终回答给用户一份**复盘报告**：本次改了哪些产物 / 动作 / 战术、");
+            out.push_str("总结了哪些规律、沉淀了哪些知识与技能，让用户据此确认；");
+            out.push_str("**不要在最终回答里重复输出索引 JSON**——它已由上面的 fs_write 落盘。\n");
+            out.push_str("⚠️ 复盘虽由内部指令触发、没有对话发送者：Final 正文仍会自动回一条消息给本任务的归属用户（owner），框架不改写一个字；确实无需回复时最终响应只输出 `NO_REPLY`（独占全文）。\n\n");
+        }
+    }
+
+    out.push_str("## 编译发布（必须，按顺序）\n");
+    out.push_str(&format!(
+        "1. 用 `fs_write` 把下面的索引 JSON 写入 `{}`（路径相对你的工作目录）；\n",
+        fs_path
+    ));
+    out.push_str(&format!(
+        "2. 用 `register_artifact_from_path` 把索引注册为任务产物：source_path=`{}`，name=`reflex-artifact`，project_id / task_id 就用上面【当前任务上下文】的两个 id，不要再查；\n",
+        source_path
+    ));
+    out.push_str(
+        "   ⚠️ 这一步就是**编译发布**：框架会把工作区的 `manual.md` / `game_manual.md` / ",
+    );
+    out.push_str("`script.rhai` 与从技能协议编译出的 `protocol.json` 一并登记到同一任务产物，");
+    out.push_str("并从任务产物重载生效快照。\n");
+    out.push_str(
+        "3. 工作区 `reflex/` 只是**编译前暂存**：可以自由改，但只有重新注册索引才会发布生效；",
+    );
+    out.push_str("四份正文与协议快照**无需单独注册**（单独注册也不会触发编译发布）。\n");
+    out.push_str("4. 索引只存 game_id / skills 与说明，正文由你用 FS 工具直接管；");
+    out.push_str("game_id / skills 至少给出一个，否则主路径认为未加载技能。\n");
+    out.push_str(
+        "若指导不足以判断游戏，就把 game_id / skills 留空，并在 reflection 写明需要补充什么。\n",
+    );
+    out
+}
+
 /// 意图识别专用指令块（完全静态，盲插在 base 之后即可）
 fn push_intent_analyze_instructions(result: &mut String) {
     // ==================== 阶段一：输入理解专用指令（核心）====================
@@ -1843,7 +2084,7 @@ fn push_intent_analyze_instructions(result: &mut String) {
     result.push_str(
         "   1. 在思考中严格按下方「理解 SOP 五步走」执行一遍，每一步都要有实质思考，不要跳过\n",
     );
-    result.push_str("   2. 必须执行多步检索：至少调用一次 search_memory（关键词语义检索，traversal_depth>0 时同步展开知识图谱关联网络）+ 一次 query_memory 或 recommend_seed_nodes（「直答前置判断」命中时全额豁免；100% 全新无历史的闲聊可豁免，但必须在思考中明确说明理由）\n");
+    result.push_str("   2. 必须执行多步检索：至少调用一次 search_memory（关键词语义检索，traversal_depth>0 时同步展开知识图谱关联网络）+ 一次 query_memory 或 recommend_seed_nodes；按任务需要用 search_skills / search_skill 查一次技能库（「直答前置判断」命中时全额豁免；100% 全新无历史的闲聊可豁免记忆检索，但必须在思考中明确说明理由）\n");
     result.push_str("   3. 关键词联想要充分展开，联想扩展词与基础关键词一起写入 key_terms\n");
     result.push_str("   4. 最终输出严格的 JSON 对象，字段完整可被解析\n");
     result.push_str("   5. 「直答前置判断」命中时，直接把给用户的答复写进 direct_answer，并跳过下方 Step 1~5\n\n");
@@ -1859,7 +2100,7 @@ fn push_intent_analyze_instructions(result: &mut String) {
     result.push_str("- 不需要调用任何工具（不查库、不读写文件、不发消息、不改状态）\n");
     result.push_str("- 没有指代歧义，无需向用户澄清\n");
     result.push_str("- 你能用 1~3 句话给出确定、完整、无需后续跟进的答复\n\n");
-    result.push_str("命中时：跳过下方 Step 1~5，把答复写进 direct_answer，其余字段按真实判断填写（key_terms / retrieved_context / need_clarification 留空，summary 写一句话理解结论）；不要为了凑字段编造检索结果。\n");
+    result.push_str("命中时：跳过下方 Step 1~5，把答复写进 direct_answer，其余字段按真实判断填写（key_terms / retrieved_context / related_skills / need_clarification 留空，summary 写一句话理解结论）；不要为了凑字段编造检索结果。\n");
     result.push_str(
         "只要有任何一条不满足（包括「把握不准」），direct_answer 必须留空，正常走 Step 1~5。\n\n",
     );
@@ -1898,44 +2139,28 @@ fn push_intent_analyze_instructions(result: &mut String) {
     result.push_str("3.3 把基础关键词 + 联想扩展词都写进 key_terms 数组（5~12 个），\n");
     result.push_str("这些词将直接用于 Step 4 的多角度检索，越丰富检索越全面。\n\n");
 
-    result.push_str("### Step 4：多步语义检索与知识图谱关联分析（强制执行，本阶段核心价值所在）\n");
-    result.push_str("本步直接决定后续执行阶段的信息完备性。宁可多检索一步，不要遗漏关键上下文。\n");
-    result.push_str("你的检索策略应该是有层次的，不是随机调工具：\n\n");
-    result.push_str("4.1 短期记忆检索（search_memory）——第一轮：\n");
-    result.push_str("- 用 Step 3 的核心关键词组合成 query，调用 search_memory\n");
-    result.push_str("- 如果第一批结果不够相关，换一组关键词组合再搜一轮（不要一次不中就放弃）\n");
-    result.push_str("- 示例：用户问上次那个方案进度 → 先搜「方案 进度」，再搜「方案A 项目X」\n\n");
+    result.push_str("### Step 4：自主信息获取与知识 / 技能精选（本阶段完成全部信息获取）\n");
+    result.push_str("本步直接决定后续执行阶段的信息完备性：**下游不会再按 key_terms 机械宽召回，也不会机械召回方法技能**，只会消费你写进 retrieved_context 的知识集合与 related_skills 的技能集合。因此检索要一次做到位，输出要宁缺毋滥。\n\n");
+    result.push_str("4.1 按【本体词表】组织检索，而不是随机试词：\n");
+    result.push_str("- 实体类决定 node_type 口径，关系词决定图谱遍历方向，属性定义决定可比较事实怎么取；同义映射用于归并扩展词\n");
+    result.push_str("- 语义检索命中后沿关系边展开（search_memory(query=核心概念, traversal_depth=1~2) 或 seed_node_ids=[节点id]）；关系链本身就是信息：A 依赖 B、A 衍生自 C、A 取代了 D\n");
+    result.push_str("- 结构化条件用 query_memory（tags / node_type / task_id / 属性过滤）精确定位；冷启动用 recommend_seed_nodes(topic=用户问题主题) 拿种子再展开\n");
+    result.push_str("- 用户认知：user_id 在 node_name 末尾的全角括号里；先 search_memory(keyword=user_id 用户认知, tags=[\"user_context\"], node_type=concept/preference)，再按相关关系展开；user_id 必须精确匹配，别把 user_123 当成 123\n\n");
+    result.push_str("4.2 多轮检索：\n");
+    result.push_str("- 用 Step 3 的关键词组合检索短期记忆与知识图谱；第一批不够相关就换组关键词再搜一轮，不要一次不中就放弃\n");
+    result
+        .push_str("- 必要时用 list_messages 补最近对话中用户的类似需求与你之前给过的承诺或结论\n");
+    result.push_str("- 如果判定无历史可检索（100% 全新话题），必须在思考中说明理由，且 retrieved_context 留空\n\n");
+    result.push_str("4.3 只保留最相关的知识集合（写入 retrieved_context）：\n");
+    result.push_str("- **只保留 3~5 条**你确认后续阶段真正用得上的知识；宁缺毋滥，不要贴检索流水、低相关索引行或整段原始 JSON\n");
+    result.push_str("- 每条 1~2 句：结论 + 来源（[记忆]/[图谱]/[对话] + node_id / message_id / 关键关系链），后续阶段拿到就能直接用\n");
+    result.push_str("- 去重并按价值排序，最相关的放前面；用户认知与当前任务强相关的优先\n");
+    result.push_str("- 写进 retrieved_context 数组；直答分支必须为空数组\n\n");
+    result.push_str("4.4 只保留最相关的技能集合（写入 related_skills）：\n");
+    result.push_str("- 按任务需要用 search_skills（语义/混合检索）或 search_skill（关键词/tag）查技能库；只有后续阶段确实要按其方法执行的技能才留下，不要因为搜到了就塞满\n");
+    result.push_str("- **最多 3 条**，每条 1 句：`skill_id={id} | 名称：{name} | 本轮用途：{为什么要用它 / 用在哪一步}`；Phase 2 会按 skill_id 自行 `get_skill` 读全文\n");
     result.push_str(
-            "4.2 知识图谱探索（search_memory 遍历模式 + query_memory / recommend_seed_nodes）——第二轮：\n",
-        );
-    result.push_str(
-            "- 语义检索命中知识节点后，用 search_memory(query=核心概念, traversal_depth=1~2) 沿关系边展开关联网络：起点节点一定在结果里，每条边两端节点一起返回，不会出现半条边\n",
-        );
-    result.push_str(
-            "- 已知节点 id 时可做纯图谱遍历：search_memory(seed_node_ids=[节点id], traversal_depth=1~2)，追溯前置/因果链（traversal_strategy=depth_first）或看全貌（breadth_first）\n",
-        );
-    result.push_str(
-            "- 无任何已知节点时（冷启动）：先调用 recommend_seed_nodes(agent_id=你自己的 Agent ID, topic=用户问题主题, limit=5) 拿种子节点——topic 是真正的语义检索查询，命中按相关性优先、不足 limit 才按连接度补齐；只有用户明确要查全蜂巢共享知识时才省略 agent_id。拿到种子（含一跳邻居）后，再用上面的遍历模式展开\n",
-        );
-    result.push_str(
-            "- query_memory 按结构化条件精确定位：如 query_memory(tags=[\"user_preference\"]) 找用户偏好节点，也可按 agent_id / memory_type / task_id 筛选\n",
-        );
-    result.push_str(
-        "- 重点关注：用户偏好节点（user_preference tag）、历史决策节点、相关项目/任务节点\n",
-    );
-    result.push_str("- 知识图谱中的关系链路本身就是信息：A 依赖 B、A 衍生自 C、A 取代了 D\n\n");
-    result.push_str("4.3 历史对话补充（list_messages，可选第三轮）：\n");
-    result.push_str("- 如果短期记忆和知识图谱都不够，调用 list_messages 上拉最近对话记录\n");
-    result.push_str("- 特别关注：用户最近提过的类似需求、Agent 之前给过的承诺或结论\n\n");
-    result.push_str("4.4 检索结果整理：\n");
-    result.push_str(
-        "- 把所有检索命中的高相关内容**你自己概括为短摘要**（1~2 句每条，不要贴原始 JSON）\n",
-    );
-    result.push_str("- 每条摘要注明来源类型：[记忆]/[图谱]/[对话]\n");
-    result.push_str("- 按相关度排序，最相关的放前面\n");
-    result.push_str("- 写进 retrieved_context 数组\n\n");
-    result.push_str(
-        "如果跳过了 4.1 或 4.2，必须在思考中明确说明理由（如：100%全新话题，无历史可检索）。\n\n",
+        "- 没有相关技能就写空数组，并在思考中说明「本轮无需加载技能」；直答分支必须为空数组\n\n",
     );
 
     result.push_str("### Step 5：综合研判与总结\n");
@@ -1959,7 +2184,7 @@ fn push_intent_analyze_instructions(result: &mut String) {
     result.push_str("## 最终输出规范（必须严格遵守）\n\n");
     result.push_str("你输出的【最终 Final 内容】必须严格符合以下格式：\n");
     result.push_str("- Final block MUST start with `--- INTENT_ANALYSIS_START ---` followed by pure JSON and end with `--- INTENT_ANALYSIS_END ---`\n");
-    result.push_str("- 中间 JSON 对象必须严格符合以下 schema（8 个字段全包含，不要省略）：\n\n");
+    result.push_str("- 中间 JSON 对象必须严格符合以下 schema（9 个字段全包含，不要省略）：\n\n");
     result.push_str("JSON Schema 字段说明：\n");
     result.push_str("- intent_type：字符串，取值为 Question | TaskRequest | Confirm | FollowUp | ClarificationResponse | Chat | Mixed\n");
     result.push_str("- confidence：数字，0.0 到 1.0，你对自己意图判断的置信度\n");
@@ -1967,7 +2192,8 @@ fn push_intent_analyze_instructions(result: &mut String) {
     result.push_str(
         "- resolutions：字符串数组，指代消歧映射结果，每条格式 \"\\\"XXX\\\" → 具体对象\"\n",
     );
-    result.push_str("- retrieved_context：字符串数组，search_memory / recommend_seed_nodes 等命中结果的你自己概括的短摘要（不要原始 JSON）\n");
+    result.push_str("- retrieved_context：字符串数组，你自主检索后精选的 3~5 条最相关知识（结论 + 来源 id / 关系链）；不是检索日志，也不要原始 JSON\n");
+    result.push_str("- related_skills：字符串数组，最多 3 条相关技能；每条 `skill_id={id} | 名称：{name} | 本轮用途：{为什么要用 / 用在哪一步}`；没有就空数组，直答分支必须为空数组\n");
     result.push_str(
         "- need_clarification：字符串数组，需要向用户澄清的具体问题（空列表 = 理解充分）\n",
     );
@@ -1982,7 +2208,8 @@ fn push_intent_analyze_instructions(result: &mut String) {
     result.push_str(
         "  \"resolutions\": [\"\\\"上次那个方案\\\" → project=proj_123, task=task_456\"],\n",
     );
-    result.push_str("  \"retrieved_context\": [\"2026-08-10 短期记忆：项目X 方案 A/B 比较，推荐方案 A（相似度 0.88）\"],\n");
+    result.push_str("  \"retrieved_context\": [\"[图谱] 项目X 方案 A 已定稿并依赖任务 task_456（node_id=kn_789 → related → task_456）\", \"[记忆] 用户上次明确要求结论先给、细节后补\"],\n");
+    result.push_str("  \"related_skills\": [\"skill_id=sk_review | 名称：代码评审流程 | 本轮用途：评审方案 A 的落地代码时按该流程逐项检查\"],\n");
     result.push_str("  \"need_clarification\": [],\n");
     result.push_str("  \"direct_answer\": \"\",\n");
     result.push_str(

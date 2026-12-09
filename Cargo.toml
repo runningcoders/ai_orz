@@ -42,6 +42,12 @@ jsonwebtoken = "9.3"
 cookie = "0.18"
 uuid = { version = "1.23.0", features = ["v4", "v7", "serde"] }
 dyn-clone = "1.0.14"
+# 反射手册的规则执行引擎（行为树；Behavior 蓝图可 serde，State 游标按 run 隔离）
+bonsai-bt = { version = "0.14", features = ["serde"] }
+# 反射动态决策脚本（胶水层）：一面朝我们的固定输入输出协议，一面由脚本自己解析游戏输出。
+# sync：让 AST/Engine 可跨 await 持有；脚本在沙箱里跑（禁用 IO/网络/时间/随机，限制操作数与容器大小）。
+# 固定小版本：引导技能 GAME_ONBOARDING_GUIDE 锚定 1.27.0 的脚本语法，避免 `cargo update` 漂移。
+rhai = { version = "=1.27.0", features = ["sync"] }
 futures-util = "0.3.32"
 tokio-stream = { version = "0.1", features = ["sync"] }
 common = { path = "./common", features = ["sqlx", "axum-integration", "bincode-integration", "toml-integration", "reqwest-integration", "tokio-integration"] }
