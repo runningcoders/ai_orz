@@ -11,79 +11,104 @@ use common::enums::ontology::PropertyTargetType;
 use common::error::{Result, err};
 use common::ontology_property::{PropertyEntry, PropertyFilter, PropertySaveReport};
 
+/// 把当前消息正文与前序消息拼成语义召回的检索词。
+///
+/// 指代型消息（「就按刚才那个」）正文本身没有检索信息，答案却藏在前序对话里；
+/// 前序消息按时间正序拼接、去空去重，且整体封顶，避免把整段历史塞进检索词。
+/// `message` 放最前保留「当前语义优先」的权重，前序只做上下文补充。
+pub(crate) fn recall_keyword_with_prior(
+    message: &crate::models::message::Message,
+    prior: &[String],
+) -> String {
+    /// 与入站锚点正文口径一致（`inbox_relevance::ANCHOR_SNIPPET_CHARS = 1000`）：
+    /// 正常文本消息远小于此，封顶只防病态长文本把检索词撑爆。
+    const MESSAGE_MAX_CHARS: usize = 1000;
+    /// 前序只做上下文补充，不必与正文等量，维持 600 避免检索词过长。
+    const PRIOR_MAX_CHARS: usize = 600;
+    let current = message.content().trim().chars().take(MESSAGE_MAX_CHARS);
+    let mut out: String = current.collect();
+    let mut used = 0usize;
+    let mut seen = std::collections::HashSet::new();
+    let mut extra = String::new();
+    for line in prior {
+        let line = line.trim();
+        if line.is_empty() || !seen.insert(line) {
+            continue;
+        }
+        let remaining = PRIOR_MAX_CHARS.saturating_sub(used);
+        if remaining == 0 {
+            break;
+        }
+        let take = line.chars().take(remaining).collect::<String>();
+        used += take.chars().count();
+        extra.push(' ');
+        extra.push_str(&take);
+    }
+    out.push_str(&extra);
+    out
+}
+
 impl RuntimeDomainImpl {
-    /// **按需翻页**取「记忆索引候选集」：从 T0 往过去一页页查，预算装满就停，
-    /// 不够才查下一页（不再一次性预取固定上限的候选集）。
+    /// 正常唤醒按当前消息正文 + 前序消息语义召回少量短期记忆摘要
     ///
-    /// 每取满一页，用与生产装配**完全相同**的预算 / T0 / `estimate_tokens`
-    /// 重算一次 `MemoryIndexPlan`；`needs_more() == false` 表示最后一档配额
-    /// 已经耗尽，再翻更早的页也不可能多留一行，立刻收手。预算没装满则继续
-    /// 翻页 —— 大窗口模型不会因固定页数被截断，小窗口模型也不白读一行。
-    ///
-    /// 返回**时间正序**（旧 → 新）。已过滤 `created_at > T0`（未来记忆 ⇒ 同一次
-    /// 唤醒链内索引块逐字节冻结）。时间**不参与分档**、也不设遗忘地平线：
-    /// 保留多少条始终由 `MemoryIndexPlan::build` 按字符预算从新往旧累加裁决。
-    /// 页数硬上限只防病态数据下的失控扫描，**不是保留条数上限**。
-    pub(crate) async fn load_memory_index_window(
+    /// 宽召回固定 20 条（FTS 路 `limit` 与向量路 `top_k` 同时给，否则候选池脱钩），
+    /// 再按 T0 过滤未来记忆并按相关度截断到 `top_k`。失败只记 warn、降级为空，
+    /// 不阻断唤醒。`prior` 是指代型消息的上下文补充（见 [`recall_keyword_with_prior`]）。
+    pub(crate) async fn recall_message_memories(
         &self,
         ctx: RequestContext,
         agent_id: &str,
-        anchor_ts: i64,
-        budget_tokens: usize,
-    ) -> Result<Vec<Memory>> {
-        use crate::models::memory::{
-            MEMORY_INDEX_MAX_PAGES, MEMORY_INDEX_PAGE_SIZE, MemoryIndexPlan, MemoryPo,
-            normalize_timestamp_secs,
-        };
-        use crate::service::dao::memory::MemorySortOrder;
+        message: &crate::models::message::Message,
+        prior: &[String],
+        top_k: usize,
+    ) -> Vec<String> {
+        use crate::models::memory::{MemoryPo, normalize_timestamp_secs};
         use common::enums::MemoryType;
 
-        let scoped = ctx.to_builder().agent_id(agent_id).build();
-        let anchor = normalize_timestamp_secs(anchor_ts);
-        // `created_at DESC, rowid DESC` 的分页次序在 DAO 里已固定，跨页相对次序确定，
-        // 不会因同秒写入而漏行或乱序（见 short_term.rs / MemorySortOrder 的注释）。
-        let mut picked: Vec<Memory> = Vec::new(); // DESC 页序
-
-        for page in 0..MEMORY_INDEX_MAX_PAGES {
-            let mut rows = self
-                .memory_dal
-                .query(
-                    scoped.clone(),
-                    MemoryQuery {
+        const RECALL_WIDTH: usize = 20;
+        let keyword = recall_keyword_with_prior(message, prior);
+        if keyword.trim().is_empty() || top_k == 0 {
+            return Vec::new();
+        }
+        let anchor = normalize_timestamp_secs(message.po.created_at);
+        let search_ctx = ctx.to_builder().agent_id(agent_id).build();
+        match self
+            .memory_dal
+            .search(
+                search_ctx,
+                MemorySearch {
+                    keyword: Some(keyword),
+                    top_k: Some(RECALL_WIDTH as i32),
+                    filters: MemoryQuery {
                         agent_id: Some(agent_id.to_string()),
                         memory_type: Some(MemoryType::ShortTerm),
-                        limit: Some(MEMORY_INDEX_PAGE_SIZE),
-                        offset: Some(page * MEMORY_INDEX_PAGE_SIZE),
-                        order: MemorySortOrder::RecentFirst,
+                        limit: Some(RECALL_WIDTH),
                         ..Default::default()
                     },
-                )
-                .await?;
-            let page_len = rows.len();
-            rows.retain(|memory| match &memory.po {
-                MemoryPo::ShortTerm(st) => normalize_timestamp_secs(st.created_at) <= anchor,
-                _ => false,
-            });
-            picked.extend(rows);
-            if page_len < MEMORY_INDEX_PAGE_SIZE {
-                break; // DB 已翻到头，再查也是空
-            }
-            // 计划要求时间正序；这里翻成旧→新视图再算。候选集最多 1000 行，
-            // 每页一次纯内存重算的代价远小于多查一页 DB。
-            let ascending: Vec<Memory> = picked.iter().rev().cloned().collect();
-            let plan = MemoryIndexPlan::build(
-                &ascending,
-                Some(anchor),
-                budget_tokens,
-                crate::pkg::tokens::estimate_tokens,
-            );
-            if !plan.needs_more() {
-                break;
+                    ..Default::default()
+                },
+            )
+            .await
+        {
+            Ok(memories) => memories
+                .iter()
+                .filter(|m| match &m.po {
+                    MemoryPo::ShortTerm(st) => normalize_timestamp_secs(st.created_at) <= anchor,
+                    _ => false,
+                })
+                .filter_map(|m| m.to_prompt_summary())
+                .take(top_k)
+                .collect(),
+            Err(e) => {
+                crate::log_warn!(
+                    &ctx,
+                    "awaken",
+                    error = ?e,
+                    "语义召回短期记忆失败，跳过参考区块"
+                );
+                Vec::new()
             }
         }
-
-        picked.reverse(); // DESC 页序 → 时间正序：新增记忆落在纯尾部追加
-        Ok(picked)
     }
 }
 
@@ -489,15 +514,15 @@ impl RuntimeMemoryContext for RuntimeDomainImpl {
         RuntimeDomainImpl::query_settled_reference(self, ctx, agent_id).await
     }
 
-    async fn load_memory_index_window(
+    async fn recall_message_memories(
         &self,
         ctx: RequestContext,
         agent_id: &str,
-        anchor_ts: i64,
-        budget_tokens: usize,
-    ) -> Result<Vec<Memory>> {
-        RuntimeDomainImpl::load_memory_index_window(self, ctx, agent_id, anchor_ts, budget_tokens)
-            .await
+        message: &crate::models::message::Message,
+        prior: &[String],
+        top_k: usize,
+    ) -> Vec<String> {
+        RuntimeDomainImpl::recall_message_memories(self, ctx, agent_id, message, prior, top_k).await
     }
 
     async fn persist_turn_memory(
@@ -629,5 +654,60 @@ mod tests {
         };
 
         assert!(extract_written_terms(&ctx, &params).is_none());
+    }
+
+    fn message_with_content(content: &str) -> crate::models::message::Message {
+        let po = crate::models::message::MessagePo {
+            content: content.to_string(),
+            ..Default::default()
+        };
+        crate::models::message::Message::from_po(po)
+    }
+
+    /// 指代型消息：正文无检索信息时，前序消息补出可检索的实体词
+    #[test]
+    fn recall_keyword_uses_prior_for_anaphoric_message() {
+        let msg = message_with_content("就按刚才那个");
+        let prior = vec![
+            "user: 我们上一轮定下来了，用方案 A 做索引".to_string(),
+            "agent: 好的，方案 A".to_string(),
+        ];
+        let keyword = recall_keyword_with_prior(&msg, &prior);
+        assert!(keyword.starts_with("就按刚才那个"));
+        assert!(keyword.contains("方案 A"), "前序里的实体词必须进检索词");
+    }
+
+    /// 前序为空 / 重复 / 空白时：不追加冗余，且不产生多余空格
+    #[test]
+    fn recall_keyword_skips_empty_and_duplicate_prior() {
+        let msg = message_with_content("继续");
+        let prior = vec!["  ".to_string(), "同一句".to_string(), "同一句".to_string()];
+        let keyword = recall_keyword_with_prior(&msg, &prior);
+        assert_eq!(keyword, "继续 同一句", "重复与空白只算一次");
+        assert_eq!(
+            recall_keyword_with_prior(&msg, &[]),
+            "继续",
+            "无前序时退化为纯正文"
+        );
+    }
+
+    /// 正文与前序都封顶：超长输入不会把整段历史塞进检索词
+    #[test]
+    fn recall_keyword_caps_message_and_prior_chars() {
+        let msg = message_with_content(&"消".repeat(1200));
+        // 两条不同内容共 800 字，去重不会误伤；正文封顶 1000，前序整体封顶 600
+        let prior = vec!["前".repeat(400), "后".repeat(400)];
+        let keyword = recall_keyword_with_prior(&msg, &prior);
+        assert_eq!(keyword.chars().filter(|c| *c == '消').count(), 1000);
+        assert_eq!(keyword.chars().filter(|c| *c == '前').count(), 400);
+        assert_eq!(keyword.chars().filter(|c| *c == '后').count(), 200);
+    }
+
+    /// 正常消息（未到封顶）完整保留，不为截断而丢字
+    #[test]
+    fn recall_keyword_keeps_normal_length_message() {
+        let msg = message_with_content(&"消".repeat(1000));
+        let keyword = recall_keyword_with_prior(&msg, &[]);
+        assert_eq!(keyword.chars().count(), 1000, "1000 字恰好不截断");
     }
 }

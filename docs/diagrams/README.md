@@ -1418,3 +1418,46 @@ frontend 几何：`properCrossings=0 / resolvedCrossovers=1 / maxBends=3 / route
 **既有腐坏登记（本轮未刷的图）**：无新增。上一轮已登记的 `reflex` 图 `ruleset` 节点证据（`rule_set/loader.rs`）本轮已随重刷保留——该模块未删除，仍是反射手册的通用行为树引擎；真正删除的是 `src/pkg/reflex/frame_buffer.rs`、`poll_tune_clock.rs`、`src/models/reflex_ruleset_source.rs`、`src/service/domain/runtime/reflex_ruleset.rs`，这四处**从未进入任何图的 evidence 清单**（19 张图 MISSING=0 即证明），故不构成腐坏。
 
 **未做人眼视觉复核**：只跑自动化四道门禁 + 回读 composition 信号；本轮 reflex 卡片文案变动较大（14 张里 5 张重写 + 1 张去重），未在浏览器目视确认排版观感。
+
+### 2026-12-09 增量同步（第 2 批：3 张重渲染，revision → `241dc1a4`）
+
+**本批主题**：Agent 每次唤醒的**上下文注入链路**重构 —— 把「整块【历史对话】记忆索引 + `MemoryIndexPlan` 四档预算阶梯」换成「【前序消息】+【相关记忆（摘要）】语义召回」，并把反射链路的上下文块收敛到同一个共享渲染入口（`60a8eccb`）；随后清掉因此失效的 `MemoryIndexPlan` 与 `message_thread` 两条死代码线（`241dc1a4`，净删 709 行）。
+
+**求交基数与来源命令**：`git diff --name-only origin/main...HEAD | wc -l` = **33**（PR 全量，无 rename）；图内路径集从每张 HTML 的 `archify-source-evidence-data` 的 `nodes{}` 展开（不是 `sources[]`）。19 张图合计 `SUM_TOUCHED = 18`，命中 11 张。
+
+| 图 | 全量 touched | 档位 | 一句话理由 |
+|---|---|---|---|
+| **think-path** | 5 | **真需刷** | 命中 `awakening`（本批重写它的上下文装配与取数入口）、`think_loop`（删 `memory_index_budget_for`）、`graph_runtime` / `trigger` 机械适配；且 `cerebellum_router` 组件的证据路径 `src/service/domain/runtime/cerebellum_router.rs` 已被上一批删除 → **既有腐坏**，本轮一并修正 |
+| **memory** | 4 | **真需刷** | 卡片「短期记忆索引分层（预算驱动）」正是本批删除的机制本体，仍宣传「预算＝压缩阈值×10%、四档 4:3:2:1」→ **主语被重写**，属必刷；`prompt` 组件副标同步 |
+| **reflex** | 1 | **真需刷** | `lifecycle` 组件命中 `lifecycle/reflex.rs`，本批把它自渲染的「同上下文最近消息 / 相关短期记忆」块整段删掉改为复用共享 builder 区块 → 反射侧注入面语义变更 |
+| architecture | 1 | 机械适配 | 命中 `runtime` 组件的 `awakening.rs`；总图只表达「7 域 · 运行时在 domain 层」，本批改的是域内装配细节，未改域划分 |
+| messaging | 1 | 机械适配 | `wake` 组件命中 `awakening.rs`；该图讲的是消息来源 / 状态机 / SSE，唤醒上下文组成不在其主轴 |
+| infra | 1 | 机械适配 | `cfg` 组件命中 `common/src/config.rs`，本批只新增两个 `[agent]` 配置项与默认值，配置装载机制未变 |
+| frontend | 1 | 机械适配 | `hr` 组件命中 `agent_detail.rs` 的两行字段透传（`prior_messages_limit: 0` / `memory_recall_top_k: 0`），页面语义未变 |
+| ontology / search | 1 / 1 | 机械适配 | 均只命中 `handlers/hr/agent/mod.rs` 的 `build_status_response` 两行字段回显 |
+| task-project / tools | 1 / 1 | 机械适配 | 均只命中 `think_loop.rs` 的「删除 `memory_index_budget_for` 函数」；两张图讲的是任务 DAG 与工具编排，与记忆预算入口无关 |
+| a2a / aop / data-model / org-federation / schedule / stats / testing / tool-context | 0 | 零命中 | 本批 33 条路径与这些图的 evidence 集无交集 |
+
+**本批改了什么（按图）**
+
+- **think-path（18 组件 / 17 连线 / 16 卡片 / 4 视图，几何 `0 / 2 / 0 / 1.0 / 60 / 0 / 0`）**：`cerebellum_router` 组件由「小脑路由器 · 策略形态声明」改为 **「小脑决策点 · 浅答成本门 · 入口门与池已删」**，证据路径从已删除的 `cerebellum_router.rs` 换成 `legacy_awaken/wake_gate.rs`（存活体检从 1 MISSING → 0）；三条相关连线 label 相应收敛（`唤醒后成本门` / `判深答走主循环` / `浅答压 1 轮强度 0`）；`awakening` 副标补「注入前序消息+召回」；卡片「小脑决策契约与场景矩阵」里「规则集直返」改为「决策脚本直返」（规则集已退场）；**新增卡片**「唤醒注入面：前序消息 + 语义召回（本批替换）」承接五条口径。组件 / 连线 / 视图数量零变更。
+- **memory（13 组件 / 16 连线 / 5 卡片 / 3 视图，几何 `0 / 2 / 0 / 1.0 / 73 / 0 / 0`）**：`prompt` 副标 `Core 全拼 + 检索包` → **`前序消息 + 召回摘要`**；卡片「短期记忆索引分层（预算驱动）」整张重写为 **「上下文注入：前序消息 + 语义召回（本批替换）」**，五条 items 全换（旧口径退场 / 前序消息取数 / 召回摘要 / 摘要不是原文 / 保留项边界）。组件 / 连线 / 视图零变更。
+- **reflex（16 组件 / 15 连线 / 15 卡片 / 5 视图，几何 `0 / 3 / 1 / 1.164 / 24 / 0 / 0`）**：`lifecycle` 副标补「上下文共用」；**新增卡片**「反射上下文与正常唤醒共用一套区块（本批新增）」承接五条口径（不再重复渲染 / 取数口径仍专属 / 引导词共享 / 检索引导常驻 / 小脑不吃这段文本）。组件 / 连线 / 视图零变更。
+
+**门禁（串行单进程，全部现测）**
+
+| 图 | validate | finalize（deliver / check / browser-check） | diagnostics | 产物 | sha256 前 16 |
+|---|---|---|---|---|---|
+| memory | pass | pass / pass / pass | 0 | 859,693 B | `9ea23afd21fb3fcc` |
+| reflex | pass | pass / pass / pass | 0 | 871,076 B | `362a89071a488f72` |
+| think-path | pass | pass / pass / pass | 0 | 877,748 B | `63cc28a25ecbd75e` |
+
+`--out-dir` 各独立（`fin1`，三张各一份），未复用已绑定 browser 证据的旧目录；finalize 生成的 `*.delivery.json` 收据已清除，`docs/diagrams/*.json` 实测 **0**。几何与各自上一轮基线逐项持平：memory `0 / 2 / 0 / 1.0 / 73 / 0 / 0`、reflex `0 / 3 / 1 / 1.164 / 24 / 0 / 0`、think-path `0 / 2 / 0 / 1.0 / 60 / 0 / 0`（think-path 的 `minProjectedNodeTextPx = 6.73` 高于硬底 6、低于建议 7.5，属**改动前既有**的可读性 advisory，本轮未扩画布未缩字号）。
+
+**母本对齐**：think-path 复用 `diagrams-sync-r45`（与仓内产物同源，`revision` 与组件集合逐项相等）、memory 复用 `diagrams-sync-r22`、reflex 复用 `diagrams-sync-r48`（其后无产物变更）。三张均**改字段重编译，未从 HTML 逆向**。
+
+**入口三处已同步**：`docs/index.html` 两处 desc（think-path 补「上下文注入改前序消息 + 语义召回」；memory 补注入面）、`docs/ARCHITECTURE.md` 图清单表 2 行、本节。
+
+**存活体检（不可省）**：19 张图 evidence 路径 **240 条**全部命中（`MISSING_TOTAL = 0`，本轮修复 think-path 的 1 条既有 MISSING）。
+
+**未做人眼视觉复核**：只跑自动化四道门禁 + 回读 composition 信号。

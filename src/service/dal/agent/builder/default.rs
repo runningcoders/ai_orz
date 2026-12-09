@@ -10,11 +10,10 @@
 //! 5. 【用户画像】          ← 随用户变化，对话中相对稳定
 //! 6. 【项目上下文】+【任务上下文】 ← 业务上下文，随消息变化
 //! 7. 【工作空间与路径约定】 ← 静态路径配置
-//! 8. 【历史对话】          ← 随对话增长（追加式，前缀稳定）
-//! 9. 【输入理解结果】+【相关知识】/【思维方法】/【上一轮思考摘要】+【消息链上下文】
+//! 8. 【输入理解结果】+【相关知识】/【思维方法】/【上一轮思考摘要】+【前序消息】
 //!    ← 会话内恒定/阶段相关上下文，置于易变区块前保前缀缓存
-//! 10. 【工具失败警告】      ← 低频统计快照
-//! 11. 【trace_id + 当前消息】← 每次变化
+//! 9. 【工具失败警告】      ← 低频统计快照
+//! 10. 【trace_id + 当前消息】← 每次变化
 //!
 //! 场景专属 Prompt（沉淀 build_sleep_prompt / 总结 build_summary_prompt / 意图分析
 //! build_intent_analyze_prompt）同样按「稳定性递减」排布：完全静态的指令块在前，
@@ -28,11 +27,8 @@
 
 use crate::models::agent::Agent;
 use crate::models::cortex_types::{ChatMessage, ImagePart};
-use crate::models::memory::{
-    MEMORY_INDEX_NOMINAL_CONTEXT_TOKENS, Memory, MemoryIndexPlan, memory_index_budget_tokens,
-};
 use crate::models::message::Message;
-use crate::models::prompt_builder::ReflexPromptInput;
+use crate::models::prompt_builder::{PriorMessageScope, ReflexPromptInput};
 use crate::models::skill::SkillPo;
 use crate::models::user::UserPo;
 use crate::pkg::text_budget::{self, tokens_of};
@@ -62,13 +58,6 @@ const _: () = assert!(
         <= text_budget::share::BASIS
 );
 
-/// 【历史对话】区块头：4 条装配路径（awaken / build / 总结 / 意图）共用，禁止各写一份。
-///
-/// 索引行只保留摘要片段，`[...]` 内的 ID 是按需展开的把手 —— 引导必须随区块头
-/// 一起出现，否则模型看到压缩行却不知道能按 ID 反查全文，代词消歧会静默降级。
-const HISTORY_SECTION_HEADER: &str = "【历史对话】（记忆索引：越靠近当前时间点的条目越完整；元信息里的「当天 / 昨天 / N天前」以本次消息时间为基准，`[...]` 内为记忆 ID）\n\
-     远处条目可能只有半句摘要；需要完整内容时用 `query_memory` 的 `ids` 按 ID 精确取回。\n";
-
 /// 默认 Prompt 构建器（Local Agent 使用）
 ///
 /// 统一注入 skills，build() 时按 tag 自动分块拼装：
@@ -80,11 +69,10 @@ const HISTORY_SECTION_HEADER: &str = "【历史对话】（记忆索引：越靠
 /// 5. 【用户画像】          ← 随用户变化，对话中相对稳定
 /// 6. 【项目上下文】+【任务上下文】 ← 业务上下文，随消息变化
 /// 7. 【工作空间与路径约定】 ← 静态路径配置
-/// 8. 【历史对话】          ← 随对话增长（追加式，前缀稳定）
-/// 9. 【输入理解结果】+【相关知识】/【思维方法】/【上一轮思考摘要】+【消息链上下文】
+/// 8. 【输入理解结果】+【相关知识】/【思维方法】/【上一轮思考摘要】+【前序消息】
 ///    ← 会话内恒定/阶段相关上下文，置于易变区块前保前缀缓存
-/// 10. 【工具失败警告】      ← 低频统计快照
-/// 11. 【trace_id + 当前消息】← 每次变化
+/// 9. 【工具失败警告】      ← 低频统计快照
+/// 10. 【trace_id + 当前消息】← 每次变化
 ///
 /// 技能区块的判据是「**Agent 是否已安装该副本**」，不是 tag 匹配：
 /// `self.skills` 已经是 Agent 私有技能副本池（`resolve_agent_skills`：author_id =
@@ -97,8 +85,8 @@ const HISTORY_SECTION_HEADER: &str = "【历史对话】（记忆索引：越靠
 /// - 工具列表（name/description/parameters）→ OpenAI tools API 字段（协议层）
 /// - Prompt 文本层不再包含任何工具描述（工具调用对模型透明，由 awakening 层根据 control_mode 分发）
 ///
-/// build_sleep_prompt() 与 build() 对称，复用 1-7 区块（人设 + 技能 + 词表 + 画像 + 项目/任务 + 工作空间；
-/// 不含【历史对话】、工具失败警告与当前消息），
+/// build_sleep_prompt() 与 build() 对称，复用稳定区块（人设 + 技能 + 词表 + 画像 + 项目/任务 + 工作空间；
+/// 不含工具失败警告与当前消息），
 /// 加上沉淀约束章节 + 待沉淀记忆摘要，用于 sleep_and_settle 场景。
 #[derive(Debug, Clone, Default)]
 pub struct DefaultPromptBuilder {
@@ -112,10 +100,6 @@ pub struct DefaultPromptBuilder {
     project_context: Option<String>,
     /// 任务上下文摘要（消息关联的任务实体，有值即拼装）
     task_context: Option<String>,
-    /// 历史对话记忆
-    history: Vec<String>,
-    /// 由 domain 层算好的记忆索引计划（字符预算档位 + T0 锚点）；None = 名义预算兜底
-    memory_index_plan: Option<MemoryIndexPlan>,
     /// provider 上下文容量（token）：由 domain 工厂在 `prompt_builder()` 里注入，
     /// 供按占比派生的区块预算使用（词表注入 / 意图区块）。None = 未配置 ⇒ 不裁。
     context_capacity_tokens: Option<u64>,
@@ -125,8 +109,14 @@ pub struct DefaultPromptBuilder {
     compacted_context: Option<String>,
     /// 更早的记忆参考条目（仅 awaken 场景，压缩后的轮次补充连续性）
     past_memories: Vec<String>,
-    /// 消息链参考条目（仅 awaken 场景：首条=链头消息，其余=链内最近几条）
-    message_thread: Vec<String>,
+    /// 前序消息参考条目（正常唤醒统一入口：链内或同会话最近 N 条）
+    prior_messages: Vec<String>,
+    /// 前序消息取数口径（决定提示词文案）
+    prior_scope: PriorMessageScope,
+    /// 最早一条前序消息的时间（毫秒），供 `list_messages(before_timestamp)` 前翻
+    prior_oldest_ts_ms: Option<i64>,
+    /// 相关记忆（摘要）渲染行（正常唤醒：按当前消息语义召回）
+    memory_recall: Vec<String>,
     /// 当前用户消息
     current_message: Option<String>,
     /// 当前消息视觉图像 parts（仅 awaken 场景：awakening 预解析注入，
@@ -394,33 +384,6 @@ impl crate::models::prompt_builder::PromptBuilder for DefaultPromptBuilder {
         self.system_prompt = Some(agent.to_system_prompt());
     }
 
-    fn set_memory_index_plan(&mut self, plan: MemoryIndexPlan) {
-        self.memory_index_plan = Some(plan);
-    }
-
-    fn history(&mut self, memories: &[Memory]) {
-        // 档位、预算、锚点**全部由 domain 层算好注入**：builder 手里只有 &[Memory]，
-        // 既拿不到 Agent 的压缩阈值，也没有入站消息时间 T0，不配做分档判断。
-        // 未注入计划时按名义预算兜底（无锚点 = 不标相对时间），保证不丢行。
-        let plan = self.memory_index_plan.clone().unwrap_or_else(|| {
-            MemoryIndexPlan::fallback(
-                memories,
-                memory_index_budget_tokens(MEMORY_INDEX_NOMINAL_CONTEXT_TOKENS),
-                |line: &str| line.chars().count(),
-            )
-        });
-        for (index, memory) in memories.iter().enumerate() {
-            let Some(tier) = plan.tier_at(index) else {
-                continue; // 预算耗尽 / T0 之后的新记忆 → 本轮不进索引块
-            };
-            if let Some(line) =
-                memory.to_index_prompt_at(tier, tier.segment_chars(), plan.anchor_ts)
-            {
-                self.history.push(line);
-            }
-        }
-    }
-
     fn settled_reference(&mut self, items: &[String]) {
         self.settled_reference.extend_from_slice(items);
     }
@@ -433,9 +396,21 @@ impl crate::models::prompt_builder::PromptBuilder for DefaultPromptBuilder {
         self.past_memories.extend_from_slice(items);
     }
 
-    fn message_thread(&mut self, items: &[String]) {
-        self.message_thread.clear();
-        self.message_thread.extend_from_slice(items);
+    fn prior_messages(
+        &mut self,
+        items: &[String],
+        scope: PriorMessageScope,
+        oldest_ts_ms: Option<i64>,
+    ) {
+        self.prior_messages.clear();
+        self.prior_messages.extend_from_slice(items);
+        self.prior_scope = scope;
+        self.prior_oldest_ts_ms = oldest_ts_ms;
+    }
+
+    fn memory_recall(&mut self, items: &[String]) {
+        self.memory_recall.clear();
+        self.memory_recall.extend_from_slice(items);
     }
 
     fn current_message(&mut self, message: &Message) {
@@ -863,10 +838,11 @@ impl crate::models::prompt_builder::PromptBuilder for DefaultPromptBuilder {
         s.push_str("§0. 先审题再回答（3 步必走，用时 <1% 注意力）：\n");
         s.push_str("   ① 理解意图 + 消歧：判断用户当前这句话在问什么/想做什么。\n");
         s.push_str(
-            "      若出现「这、它、那个、上次、之前」这类代词，去【历史对话】/【上下文】区块里找对应的具体对象，\n",
+            "      若出现「这、它、那个、上次、之前」这类代词，去【前序消息】/【相关记忆（摘要）】/【上下文】区块里找对应的具体对象，\n",
         );
         s.push_str(
-            "      索引行只保留摘要片段，定位到条目后用 `query_memory` 的 `ids` 按 `[...]` 内 ID 展开全文。\n",
+            "      区块只给最近窗口：更早的消息原文用 `list_messages` / `search_messages` 查，\n\
+                 记忆摘要用 `search_memory` / `query_memory`，定位后按 `[...]` 内 ID 展开全文。\n",
         );
         s.push_str("      没找到就问用户澄清，不要猜。\n");
         s.push_str(
@@ -1054,34 +1030,76 @@ impl crate::models::prompt_builder::PromptBuilder for DefaultPromptBuilder {
         out.push('\n');
     }
 
-    /// 渲染【消息链上下文】参考区块（awaken 场景专用）
-    ///
-    /// 条目由调用方（awakening）装配：首条=链头消息（话题起点，信息量最大），
-    /// 其余=链内最近几条（时间正序）。区块显式说清消息来源与查询方式：
-    /// Agent 需要链内未列出的消息时，用 list_messages 工具按 root_id 查询整条链
-    /// （root_id 见当前消息的【消息链】字段）。
-    fn push_message_thread(&self, out: &mut String) {
-        if self.message_thread.is_empty() {
+    /// 渲染【前序消息】区块（正常唤醒专用，链 / 同会话两套文案）
+    fn push_prior_messages(&self, out: &mut String) {
+        if self.prior_messages.is_empty() {
             return;
         }
-        out.push_str("【消息链上下文（话题讨论区）】\n");
-        out.push_str(&format!(
-            "当前消息属于一条消息链，以下是链内消息的节选，共 {} 条：\
-             第一条是链头消息（话题起点，包含话题的完整背景，信息量最大），\
-             其余是链内最近的若干条消息（按时间正序排列）。\n\
-             如需查看链内未列出的其它消息，用 list_messages 工具传 \
-             root_id（取【当前消息】中的【消息链】字段值）查询整条链。\n\n",
-            self.message_thread.len()
-        ));
-        for (idx, item) in self.message_thread.iter().enumerate() {
-            if idx == 0 {
-                out.push_str("〔链头消息〕\n");
-            } else if idx == 1 {
-                out.push_str("〔链内近期消息〕\n");
+        match self.prior_scope {
+            PriorMessageScope::Chain => {
+                out.push_str("【前序消息（消息链上下文）】\n");
+                out.push_str(&format!(
+                    "当前消息属于一条消息链，以下是链内消息的节选，共 {} 条：\
+                     第一条是链头消息（话题起点，包含话题的完整背景，信息量最大），\
+                     其余是链内最近的若干条消息（按时间正序排列）。\n\
+                     如需查看链内未列出的其它消息，用 list_messages 工具传 \
+                     root_id（取【当前消息】中的【消息链】字段值）查询整条链；\
+                     按主题找同类讨论用 search_messages。\n\n",
+                    self.prior_messages.len()
+                ));
+                for (idx, item) in self.prior_messages.iter().enumerate() {
+                    if idx == 0 {
+                        out.push_str("〔链头消息〕\n");
+                    } else if idx == 1 {
+                        out.push_str("〔链内近期消息〕\n");
+                    }
+                    out.push_str(item);
+                    out.push_str("\n\n");
+                }
             }
-            out.push_str(item);
-            out.push_str("\n\n");
+            PriorMessageScope::Conversation => {
+                out.push_str("【前序消息（同会话最近消息）】\n");
+                out.push_str(&format!(
+                    "以下是同会话最近 {} 条前序消息（按时间正序排列）。\
+                     更早的消息**没有**注入，不要假定自己已经看到完整历史。\n\
+                     需要继续往前翻：用 list_messages 传 before_timestamp={}\
+                     （并保持当前会话的过滤条件：project_id / task_id / participants），\
+                     分页向前取更早消息；\
+                     按主题找历史消息用 search_messages。\n\
+                     注意：消息原文只能用 list_messages / search_messages 查；\
+                     记忆是摘要，用 search_memory / query_memory 查。\n\n",
+                    self.prior_messages.len(),
+                    self.prior_oldest_ts_ms
+                        .map(|ts| ts.to_string())
+                        .unwrap_or_else(|| "<最早一条消息的 created_at 毫秒>".to_string())
+                ));
+                for item in &self.prior_messages {
+                    out.push_str(item);
+                    out.push_str("\n\n");
+                }
+            }
         }
+    }
+
+    /// 渲染【相关记忆（摘要）】区块（正常唤醒专用）
+    fn push_memory_recall(&self, out: &mut String) {
+        if self.memory_recall.is_empty() {
+            return;
+        }
+        out.push_str("【相关记忆（摘要）】\n");
+        out.push_str(&format!(
+            "以下是根据【当前消息】语义召回的 {} 条记忆摘要（按相关度排序）。\
+             它们**是摘要，不是消息原文**，只作辅助判断，不是当前待办。\n\
+             需要更多记忆时用 search_memory 检索、query_memory 按条件精确查询；\
+             需要原文细节时用 list_messages / search_messages 查消息。\n\n",
+            self.memory_recall.len()
+        ));
+        for item in &self.memory_recall {
+            out.push_str("- ");
+            out.push_str(item);
+            out.push('\n');
+        }
+        out.push('\n');
     }
 
     /// Awaken 场景的 System 部分：人设 + 技能方法论 + 回复规则指引
@@ -1100,8 +1118,8 @@ impl crate::models::prompt_builder::PromptBuilder for DefaultPromptBuilder {
     fn awaken_user_part(&self) -> String {
         let mut s = String::new();
         s.push_str(&self.build_common_context_sections());
-        // 压缩结果与【历史对话】互斥：有压缩结果时调用方不会装配 history
-        // （内容都已在摘要里，再查一遍纯属重复占用预算）
+        // 正常唤醒：语义召回的记忆摘要（reflex 不传该区块，行为不变）
+        self.push_memory_recall(&mut s);
         if let Some(summary) = &self.compacted_context {
             s.push_str("【上一轮工作压缩结果】\n");
             s.push_str(
@@ -1130,14 +1148,6 @@ impl crate::models::prompt_builder::PromptBuilder for DefaultPromptBuilder {
             }
             s.push('\n');
         }
-        if !self.history.is_empty() {
-            s.push_str(HISTORY_SECTION_HEADER);
-            for h in &self.history {
-                s.push_str(h);
-                s.push('\n');
-            }
-            s.push('\n');
-        }
         // 意图理解参考：Phase 1 产出后会话内恒定，前移到易变区块（警告/Trace）之前保前缀缓存
         // （与 build() 的区块顺序保持一致，避免两条拼装路径各排各的）
         let intent_section = self.render_intent_analysis_section();
@@ -1155,8 +1165,8 @@ impl crate::models::prompt_builder::PromptBuilder for DefaultPromptBuilder {
         if !prior_section.is_empty() {
             s.push_str(&prior_section);
         }
-        // 消息链上下文：紧贴【当前消息】语义群，链头稳定、尾部追加
-        self.push_message_thread(&mut s);
+        // 统一前序消息区块：有链=链头+N-1，无链=同会话最近 N 条
+        self.push_prior_messages(&mut s);
         if !self.tool_failures.is_empty() {
             s.push_str("【工具失败警告】\n");
             s.push_str("以下工具近期失败次数较多，请谨慎使用或考虑替代方案：\n");
@@ -1197,27 +1207,13 @@ impl crate::models::prompt_builder::PromptBuilder for DefaultPromptBuilder {
         // 4-7. 通用上下文区块（词表 + 画像 + 项目上下文 + 任务上下文 + 工作空间，有值即拼装）
         result.push_str(&self.build_common_context_sections());
 
-        // 8. 历史对话记忆
-        if !self.history.is_empty() {
-            result.push_str(HISTORY_SECTION_HEADER);
-            for h in &self.history {
-                result.push_str(h);
-                result.push('\n');
-            }
-            result.push('\n');
-        }
-
         // 9. 【输入理解结果】区块（Phase 1 IntentAnalyze 阶段产出，Task 4：A+ P3 串联）
-        // 位置：历史之后、易变区块（警告/Trace/当前消息）之前——意图理解在会话内
-        // 只产出一次、之后恒定，前移使其随历史一起命中前缀缓存；None 时无输出
+        // 位置：通用上下文之后、易变区块（警告/Trace/当前消息）之前——意图理解在会话内
+        // 只产出一次、之后恒定，前移使其随上下文一起命中前缀缓存；None 时无输出
         let intent_section = self.render_intent_analysis_section();
         if !intent_section.is_empty() {
             result.push_str(&intent_section);
         }
-
-        // 10. 【消息链上下文】区块：链头消息（话题起点）稳定、尾部追加，
-        // 置于每轮变化区块之前可保会话内前缀缓存
-        self.push_message_thread(&mut result);
 
         // 11. 工具失败警告（有失败工具时才显示；低频统计快照，变化时仅作废其后的易变区块）
         if !self.tool_failures.is_empty() {
@@ -1273,9 +1269,9 @@ impl crate::models::prompt_builder::PromptBuilder for DefaultPromptBuilder {
         // 场景化沉淀 → 保留 project/task_context，沉淀出的经验自带场景标签
         result.push_str(&self.build_common_context_sections());
 
-        // 8. 近期已沉淀记忆（少量参考，不是【历史对话】全量）
+        // 8. 近期已沉淀记忆（少量参考）
         //
-        // 沉淀场景**不放**【历史对话】：它与文末的【待沉淀的短期记忆】大面积重复
+        // 沉淀场景不注入消息原文：它与文末的【待沉淀的短期记忆】大面积重复
         // （Active ≤ 20 条时完全重复），白白吃掉上下文预算。
         // 图谱里已有什么、曾经沉淀过什么，技能已要求 Agent 用 search_memory 按需检索，
         // 这里只给少量「顺手可见」的线索，用于衔接上次被截断的沉淀。
@@ -1309,7 +1305,7 @@ impl crate::models::prompt_builder::PromptBuilder for DefaultPromptBuilder {
     }
     /// 总结退出场景扁平 Prompt
     ///
-    /// 区块按稳定性递减排序：人设→技能→上下文→历史对话→**完全静态的指令块**（触发头 +
+    /// 区块按稳定性递减排序：人设→技能→上下文→**完全静态的指令块**（触发头 +
     /// 任务 + 约束，跨次总结运行逐字节相同），每轮变化的 Trace ID、轮次数、工作摘要、
     /// 依赖 trace 列表统一收尾。
     fn build_summary_prompt(
@@ -1331,16 +1327,6 @@ impl crate::models::prompt_builder::PromptBuilder for DefaultPromptBuilder {
 
         // 4-7. 通用上下文区块（保留 project/task_context 帮助 Agent 理解任务背景）
         result.push_str(&self.build_common_context_sections());
-
-        // 8. 历史对话记忆
-        if !self.history.is_empty() {
-            result.push_str(HISTORY_SECTION_HEADER);
-            for h in &self.history {
-                result.push_str(h);
-                result.push('\n');
-            }
-            result.push('\n');
-        }
 
         // 9. 总结退出指令块（触发头 + 任务 + 约束，完全静态，置于易变数据之前）
         result.push_str("【总结退出模式触发】\n\n");
@@ -1414,7 +1400,7 @@ impl crate::models::prompt_builder::PromptBuilder for DefaultPromptBuilder {
 
     /// Awaken 场景：真正的 System + User 角色拆分
     /// System = 人设 + 技能方法论 + 【最终回复指引】（P0 核心修复）
-    /// User   = 用户画像/项目/任务 + 历史对话 + 警告 + Trace ID + 意图理解 + 当前消息
+    /// User   = 用户画像/项目/任务 + 相关记忆 + 警告 + Trace ID + 意图理解 + 前序消息 + 当前消息
     fn build_initial_messages(&self) -> Vec<ChatMessage> {
         let system = self.awaken_system_part();
         let user = self.awaken_user_part();
@@ -1433,7 +1419,7 @@ impl crate::models::prompt_builder::PromptBuilder for DefaultPromptBuilder {
     /// Phase 2 执行段：追加在 Phase 1 初始消息（seed）之后
     ///
     /// 顺序固定：切换语 → 本次新消息（当前消息 + 吸收批次）→ 补查知识/摘要 →
-    /// 执行要求。技能集合已在意图结论里，历史对话、消息链、资源行、视觉 parts
+    /// 执行要求。技能集合已在意图结论里，前序消息、相关记忆、资源行、视觉 parts
     /// 已在 base 中，不重复。
     fn build_execution_segment(&self) -> String {
         let mut s = String::new();
@@ -1494,8 +1480,7 @@ impl crate::models::prompt_builder::PromptBuilder for DefaultPromptBuilder {
 
         let mut user = String::new();
         user.push_str(&self.build_common_context_sections());
-        // 沉淀场景**不放**【历史对话】：它与【待沉淀的短期记忆】大面积重复
-        // （Active ≤ 20 条时完全重复），白白吃掉上下文预算。
+        // 沉淀场景不注入消息原文：它与【待沉淀的短期记忆】大面积重复，白白吃掉上下文预算。
         // 图谱里已有什么由 Agent 用 search_memory 按需检索，这里只给少量参考线索。
         self.push_settled_reference(&mut user);
         if let Some(trace_id) = &self.current_trace_id {
@@ -1539,14 +1524,6 @@ impl crate::models::prompt_builder::PromptBuilder for DefaultPromptBuilder {
 
         let mut user = String::new();
         user.push_str(&self.build_common_context_sections());
-        if !self.history.is_empty() {
-            user.push_str(HISTORY_SECTION_HEADER);
-            for h in &self.history {
-                user.push_str(h);
-                user.push('\n');
-            }
-            user.push('\n');
-        }
         if let Some(trace_id) = &self.current_trace_id {
             user.push_str(&format!("【思考 Trace ID】{}\n\n", trace_id));
         }
@@ -1591,7 +1568,7 @@ impl crate::models::prompt_builder::PromptBuilder for DefaultPromptBuilder {
     fn build_reflex_initial_messages(&self, input: ReflexPromptInput<'_>) -> Vec<ChatMessage> {
         let system = self.awaken_system_part();
         // 直接吃 base 的 User 区块：人设/技能/词表/画像/项目/任务/工作空间/
-        // 历史对话/消息链/当前消息都在这里，指导正文由【当前消息】渲染，不重复拼。
+        // 前序消息/相关记忆/当前消息都在这里，指导正文由【当前消息】渲染，不重复拼。
         let mut user = self.awaken_user_part();
         let _ = input.guidance;
         push_reflex_section(
@@ -2118,7 +2095,8 @@ fn push_intent_analyze_instructions(result: &mut String) {
     result.push_str("意图类型写入 intent_type 字段；置信度 0.0~1.0 自己打分写入 confidence。\n\n");
 
     result.push_str("### Step 2：指代与上下文消歧\n");
-    result.push_str("1. 仔细读【历史对话】+【项目/任务上下文】+【用户画像】\n");
+    result
+        .push_str("1. 仔细读【前序消息】+【相关记忆（摘要）】+【项目/任务上下文】+【用户画像】\n");
     result.push_str("2. 找【当前消息】中的指代短语：这/那/上次/那个/他/按之前定的来 等\n");
     result.push_str("3. 在思考中把每个指代对应到具体对象（project_id/task_id/message_id/某个人物…），写进 resolutions 数组，每条格式：\"\\\"XXX\\\" → YYY\"\n");
     result.push_str("4. 读完所有上下文仍无法确定 → 写进 need_clarification，不要硬猜\n\n");
@@ -2147,6 +2125,7 @@ fn push_intent_analyze_instructions(result: &mut String) {
     result.push_str("- 结构化条件用 query_memory（tags / node_type / task_id / 属性过滤）精确定位；冷启动用 recommend_seed_nodes(topic=用户问题主题) 拿种子再展开\n");
     result.push_str("- 用户认知：user_id 在 node_name 末尾的全角括号里；先 search_memory(keyword=user_id 用户认知, tags=[\"user_context\"], node_type=concept/preference)，再按相关关系展开；user_id 必须精确匹配，别把 user_123 当成 123\n\n");
     result.push_str("4.2 多轮检索：\n");
+    result.push_str("- **工具分工**：消息原文只能靠 `list_messages`（按时间线继续前翻）/ `search_messages`（语义 / 关键词）查；记忆摘要用 `search_memory` / `query_memory`，再按 `[...]` 内 ID 展开全文。两者不是一回事，别拿记忆摘要当消息原文\n");
     result.push_str("- 用 Step 3 的关键词组合检索短期记忆与知识图谱；第一批不够相关就换组关键词再搜一轮，不要一次不中就放弃\n");
     result
         .push_str("- 必要时用 list_messages 补最近对话中用户的类似需求与你之前给过的承诺或结论\n");

@@ -111,7 +111,8 @@ fn compact_instruction_forbids_compressing_boilerplate() {
     assert!(s.contains("【项目上下文】"));
     assert!(s.contains("【任务上下文】"));
     assert!(s.contains("【工作空间与路径约定】"));
-    assert!(s.contains("【历史对话】"));
+    assert!(s.contains("【前序消息】"));
+    assert!(s.contains("【相关记忆（摘要）】"));
     // 给出可执行的判断标准
     assert!(s.contains("下一轮还会原样出现"));
     // 框架落库：不再要求模型调工具

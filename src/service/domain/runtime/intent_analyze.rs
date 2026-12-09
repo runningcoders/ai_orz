@@ -21,7 +21,6 @@ use super::awakening::{
     PromptBaseInput, build_scene_tool_descriptors, fetch_message_business_blocks, fill_prompt_base,
     init_think_runtime,
 };
-use super::think_loop::memory_index_budget_for;
 use super::types::config_resolve;
 use super::types::{IntentAnalysis, ThinkingOptions};
 
@@ -85,21 +84,30 @@ impl RuntimeDomainImpl {
         let mut analyze_opts = options.clone();
         analyze_opts.scene = ThinkingScene::IntentAnalyze;
 
-        // 2. 分页向前多查一批短期记忆做上下文（保证 Agent 有历史可读做消歧）
-        //    ⚠️ T0 = 入站消息时间：同一次唤醒链内固定，Phase 1 快照与 Phase 2
-        //    重建的 base 必须取到逐字节一致的记忆集合，否则前缀缓存整段失配。
-        let recent_memories = self
-            .load_memory_index_window(
+        // 2. 全量技能 + 业务块：与正式装配同一来源，保证 base 逐字节一致。
+        //    前序消息先取，供下方语义召回拼接检索词（指代型消息靠它补上下文）。
+        let skills: Vec<SkillPo> = agent.skills().iter().map(|s| s.po.clone()).collect();
+        let blocks = fetch_message_business_blocks(
+            &ctx,
+            &agent.po.id,
+            message,
+            extra.extra_attachment_ids,
+            config_resolve::prior_messages_limit(agent),
+        )
+        .await;
+
+        // 3. 按当前消息 + 前序消息语义召回少量短期记忆摘要（替代整块【历史对话】索引）
+        //    ⚠️ 同一次唤醒链内 Phase 1 快照与 Phase 2 重建必须取同一份召回结果：
+        //    Local Agent 的 seed 路径直接复用 Phase 1 初始消息，不再重算。
+        let memory_recall = self
+            .recall_message_memories(
                 ctx.clone(),
                 &agent.po.id,
-                message.po.created_at,
-                memory_index_budget_for(agent),
+                message,
+                &blocks.prior.items,
+                config_resolve::memory_recall_top_k(agent),
             )
-            .await?;
-
-        // 3. 全量技能 + 业务块：与正式装配同一来源，保证 base 逐字节一致
-        let skills: Vec<SkillPo> = agent.skills().iter().map(|s| s.po.clone()).collect();
-        let blocks = fetch_message_business_blocks(&ctx, message, extra.extra_attachment_ids).await;
+            .await;
 
         // 4. 唯一 base 装配（System + 公共上下文 + 历史 + 消息链 + 资源/视觉 + 当前消息）
         let mut builder = self.prompt_builder(agent);
@@ -111,11 +119,11 @@ impl RuntimeDomainImpl {
                 message,
                 options: &analyze_opts,
                 trace_id,
-                recent_memories: &recent_memories,
+                memory_recall: &memory_recall,
+                prior_messages: &blocks.prior,
                 skills: &skills,
                 compacted: None,
                 past_memories: &[],
-                message_thread: &blocks.thread,
                 resource_lines: &blocks.resource_lines,
                 vision_parts: &blocks.vision_parts,
             },

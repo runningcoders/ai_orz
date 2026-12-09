@@ -289,17 +289,6 @@ pub(crate) fn context_overflow_threshold(agent: &Agent) -> Option<u64> {
         .and_then(|po| po.config().recommended_context_length_tokens())
 }
 
-/// 记忆索引块的 token 预算 = 压缩阈值 × 10%。
-///
-/// ⚠️ **唯一入口**：Phase 1 装配、C 路径重建、分页取数三处必须拿到同一个数，
-/// 否则 Phase 1 快照与 Phase 2 重建的【历史对话】会逐字节不一致，整段前缀
-/// 缓存失配。调用方不要再自己 `unwrap_or(0)` + 乘 10%。
-pub(crate) fn memory_index_budget_for(agent: &Agent) -> usize {
-    crate::models::memory::memory_index_budget_tokens(
-        context_overflow_threshold(agent).unwrap_or(0) as usize,
-    )
-}
-
 // ==================== 共享 think loop ====================
 
 impl RuntimeDomainImpl {

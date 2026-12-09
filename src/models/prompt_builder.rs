@@ -10,7 +10,6 @@
 //! builder.current_trace_id(&trace_id);
 //! builder.system_prompt(&agent);
 //! builder.skills(&skills);
-//! builder.history(&memories);
 //! builder.current_message(&message);
 //! let prompt = builder.build();
 //! ```
@@ -25,7 +24,6 @@
 use crate::models::agent::Agent;
 use crate::models::cortex_types::{ChatMessage, ImagePart};
 use crate::models::intent_analysis::IntentAnalysis;
-use crate::models::memory::{Memory, MemoryIndexPlan};
 use crate::models::message::Message;
 use crate::models::skill::SkillPo;
 use crate::models::user::UserPo;
@@ -39,6 +37,16 @@ pub enum ReflexPromptScene {
     #[default]
     Guidance,
     Review,
+}
+
+/// 前序消息的取数口径（决定提示词里如何引导 Agent 继续翻找）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum PriorMessageScope {
+    /// 当前消息属于一条消息链：首条是链头，其余是链内最近消息
+    #[default]
+    Chain,
+    /// 无消息链：同会话最近 N 条前序消息
+    Conversation,
 }
 
 /// 把同一次场景编排的所有上下文收在一个值对象里，既避免 trait 方法参数膨胀，
@@ -76,23 +84,6 @@ pub trait PromptBuilder: Send + Sync {
     ///
     /// 同时缓存 agent 的 roles + installed_tags 作为后续技能分块的匹配键。
     fn system_prompt(&mut self, agent: &Agent);
-
-    /// 设置历史对话记忆
-    fn history(&mut self, memories: &[Memory]);
-
-    /// 注入由 domain 层算好的**记忆索引计划**（字符预算倒序累加的档位 + T0 锚点）。
-    ///
-    /// 必须在 [`Self::history`] 之前调用：builder 自己只有 `&[Memory]`，拿不到
-    /// Agent 的上下文压缩阈值、入站消息时间 T0，也不能分页查库，所以档位不能
-    /// 在这里算。未注入时 `DefaultPromptBuilder` 按名义预算兜底（无锚点、不标
-    /// 相对时间），保证旧调用方与单测不丢行，但生产路径必须显式注入。
-    ///
-    /// 默认空实现只适用于「不渲染索引块」的实现；任何包装
-    /// `DefaultPromptBuilder` 的实现（如 `FlatPromptBuilder` / A2A / Codex）
-    /// **必须显式转发**，否则会静默退回兜底计划，预算分层与相对时间标注整体失效。
-    fn set_memory_index_plan(&mut self, plan: MemoryIndexPlan) {
-        let _ = plan;
-    }
 
     /// 注入 provider 的**上下文容量**（token），供按占比派生的区块预算使用
     /// （本体词表注入预算 / 意图分析区块的单条与摘要上限 / discover 轨迹行）。
@@ -147,12 +138,30 @@ pub trait PromptBuilder: Send + Sync {
     /// 设置当前用户消息
     fn current_message(&mut self, message: &Message);
 
-    /// 设置「消息链上下文」（话题讨论区，仅 awaken 场景）
+    /// 设置【前序消息】参考区块（正常唤醒专用）
     ///
-    /// 当前消息属于某条消息链（有 root_id）时，由调用方注入链内消息的渲染条目：
-    /// 第一条恒为链头消息（话题起点，信息量最大），其余为链内最近几条（时间正序）。
-    /// 默认实现为空（不影响 sleep / summary 等场景）。
-    fn message_thread(&mut self, items: &[String]) {
+    /// 统一入口，`scope` 决定文案：有消息链走链（链头 + 最近 N-1），无链走同会话最近 N 条。
+    /// `oldest_ts_ms` 是最早一条前序消息的时间，供提示词引导 Agent 用
+    /// `list_messages(before_timestamp=...)` 继续前翻。
+    ///
+    /// 默认实现为空（reflex / settle / summary 不渲染该区块）。
+    fn prior_messages(
+        &mut self,
+        items: &[String],
+        scope: PriorMessageScope,
+        oldest_ts_ms: Option<i64>,
+    ) {
+        let _ = (items, scope, oldest_ts_ms);
+    }
+
+    /// 设置【相关记忆（摘要）】区块（正常唤醒专用）
+    ///
+    /// 当前消息语义召回的少量短期记忆摘要。必须让模型明确：这是摘要不是消息原文，
+    /// 更多记忆用 `search_memory` / `query_memory`，原文用 `list_messages` /
+    /// `search_messages`。
+    ///
+    /// 默认实现为空（reflex / settle / summary 不渲染该区块）。
+    fn memory_recall(&mut self, items: &[String]) {
         let _ = items;
     }
 
@@ -288,11 +297,11 @@ pub trait PromptBuilder: Send + Sync {
     /// 默认实现为空（不影响 awaken / summary 等场景）。
     fn push_settled_reference(&self, _out: &mut String) {}
 
-    /// 渲染【消息链上下文】参考区块（awaken 场景专用）
-    ///
-    /// 消息链（话题讨论区）的头消息 + 最近几条消息，放在【当前消息】之前。
-    /// 默认实现为空（其他 Builder 不渲染此区块）。
-    fn push_message_thread(&self, _out: &mut String) {}
+    /// 正常唤醒【前序消息】区块渲染（默认空：reflex / settle / summary 不渲染）
+    fn push_prior_messages(&self, _out: &mut String) {}
+
+    /// 正常唤醒【相关记忆（摘要）】区块渲染（默认空）
+    fn push_memory_recall(&self, _out: &mut String) {}
 
     /// Awaken 场景的 System 部分：人设 + 技能方法论 + 回复规则指引
     ///

@@ -228,6 +228,14 @@ impl AgentLifecycle for ReflexLifecycle {
             .iter()
             .map(|s| s.po.clone())
             .collect();
+        // 与正常唤醒共用【前序消息】/【相关记忆（摘要）】区块及其引导词：
+        // 本场景只负责取数口径（消息按 to_id+项目/任务隔离、记忆按游戏/技能关键词召回），
+        // 渲染与「窗口外怎么查」的文案全部交给共享 builder，避免两套口径漂移。
+        let prior = crate::service::domain::runtime::awakening::PriorMessages {
+            scope: crate::models::prompt_builder::PriorMessageScope::Conversation,
+            items: pack.recent_messages.clone(),
+            oldest_ts_ms: pack.recent_oldest_ts_ms,
+        };
         fill_prompt_base(
             builder.as_mut(),
             PromptBaseInput {
@@ -236,11 +244,11 @@ impl AgentLifecycle for ReflexLifecycle {
                 message: turn.message()?,
                 options: &turn.options,
                 trace_id: "reflex-guidance",
-                recent_memories: &pack.short_term,
+                memory_recall: &pack.short_term_summaries,
+                prior_messages: &prior,
                 skills: &skills,
                 compacted: None,
                 past_memories: &[],
-                message_thread: &pack.recent_messages,
                 resource_lines: &[],
                 vision_parts: &self.images,
             },

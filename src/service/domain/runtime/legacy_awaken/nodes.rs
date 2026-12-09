@@ -11,7 +11,6 @@ use super::context::{AwakenDeps, NodeBase, read_bus};
 use super::summary_gate;
 use super::wake_gate;
 use crate::models::cortex_types::{ChatMessage, ImagePart};
-use crate::models::memory::MemoryIndexPlan;
 use crate::models::memory::MemoryTrace;
 use crate::models::message::Message;
 use crate::pkg::stats::AgentAwakeEvent;
@@ -20,13 +19,13 @@ use crate::pkg::think_path::{
     ThinkNode,
 };
 use crate::service::dal::brain::BrainDal;
+use crate::service::domain::runtime::awakening::PriorMessages;
 use crate::service::domain::runtime::compaction::{CompactMode, CompactOutcome};
 use crate::service::domain::runtime::graph_runtime::GraphRuntime;
 use crate::service::domain::runtime::lifecycle::LifecycleRuntime;
-use crate::service::domain::runtime::think_loop::memory_index_budget_for;
 use crate::service::domain::runtime::think_trace::TraceSink;
 use crate::service::domain::runtime::types::{
-    IntentAnalysis, ThinkLoopProgress, ThinkLoopResult, ThinkingOptions, WakeUsage,
+    IntentAnalysis, ThinkLoopProgress, ThinkLoopResult, ThinkingOptions, WakeUsage, config_resolve,
 };
 use async_trait::async_trait;
 use common::error::Result;
@@ -108,7 +107,9 @@ pub struct WorkspacePaths {
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct BusinessContext {
-    pub message_thread: Vec<String>,
+    /// 统一前序消息（链 / 同会话）
+    #[serde(default)]
+    pub prior: PriorMessages,
     pub resource_lines: Vec<String>,
     pub vision_parts: Vec<crate::models::cortex_types::ImagePart>,
     /// 仅本批吸收消息贡献的图像：seed / 续跑追加时只补这些，避免重复注入
@@ -522,29 +523,6 @@ impl ThinkNode for PrepareNode {
         );
 
         let slot = input.runtime().compaction_slot();
-        // 唯二之一不能进总线的取数：短期记忆实体（`builder.history` 要 `&[Memory]`）
-        let recent: Vec<crate::models::memory::Memory> = if slot.summary.is_some() {
-            Vec::new()
-        } else {
-            // T0 = 入站消息时间：与 Phase 1 同源，分页窗口与索引计划都据此冻结
-            input
-                .domain()
-                .load_memory_index_window(
-                    ctx.clone(),
-                    &input.agent().po.id,
-                    input.message().po.created_at,
-                    memory_index_budget_for(input.agent()),
-                )
-                .await?
-        };
-
-        crate::log_info!(
-            ctx,
-            "legacy_awaken",
-            "recent context loaded, agent_id={}, n={}",
-            input.agent().po.id,
-            recent.len()
-        );
 
         let ws = read_bus::<WorkspacePaths>(bus, ContextKey::Runtime)?;
         let skills = read_bus::<Vec<crate::models::skill::SkillPo>>(bus, ContextKey::Skills)?;
@@ -556,11 +534,13 @@ impl ThinkNode for PrepareNode {
         if !absorbed.is_empty() {
             let fresh = super::super::awakening::fetch_message_business_blocks(
                 ctx,
+                &input.agent().po.id,
                 input.message(),
                 &absorbed,
+                config_resolve::prior_messages_limit(input.agent()),
             )
             .await;
-            biz.message_thread = fresh.thread;
+            biz.prior = fresh.prior;
             biz.resource_lines = fresh.resource_lines;
             biz.vision_parts = fresh.vision_parts;
             biz.injected_vision_parts = fresh.injected_vision_parts;
@@ -703,15 +683,21 @@ impl ThinkNode for PrepareNode {
             builder.user_profile(user);
         }
         super::super::awakening::mount_ontology_lexicon(ctx, builder.as_mut()).await;
-        // C 路径是手工装配（不经过 fill_prompt_base），必须显式注入同一份计划，
-        // 否则会退回兜底预算与「无锚点」，与 Phase 1 的 seed 逐字节不一致。
-        builder.set_memory_index_plan(MemoryIndexPlan::build(
-            &recent,
-            Some(input.message().po.created_at),
-            memory_index_budget_for(input.agent()),
-            crate::pkg::tokens::estimate_tokens,
-        ));
-        builder.history(&recent);
+        // 正常唤醒：按当前消息语义召回少量短期记忆摘要；压缩回环沿用现状，
+        // 只保留【上一轮工作压缩结果】与【更早的记忆】，不召回。
+        if slot.summary.is_none() {
+            let recalled = input
+                .domain()
+                .recall_message_memories(
+                    ctx.clone(),
+                    &input.agent().po.id,
+                    input.message(),
+                    &biz.prior.items,
+                    config_resolve::memory_recall_top_k(input.agent()),
+                )
+                .await;
+            builder.memory_recall(&recalled);
+        }
         // 重建路径保留「重点前置」的短聚焦装配：意图理解（含大脑精选的
         // retrieved_context / related_skills）+ 上一轮思考摘要；空集合跳过。
         // 机械检索命中的 knowledge_hits 不再注入，避免与意图 JSON 里的知识集合重复。
@@ -737,7 +723,8 @@ impl ThinkNode for PrepareNode {
             builder.set_current_message_vision(biz.vision_parts);
         }
         builder.current_message(input.message());
-        builder.message_thread(&biz.message_thread);
+        // 统一前序消息
+        builder.prior_messages(&biz.prior.items, biz.prior.scope, biz.prior.oldest_ts_ms);
         if !pending.is_empty() {
             builder.injected_inputs(&pending);
         }

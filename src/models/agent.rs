@@ -78,6 +78,18 @@ pub struct AgentRuntimeConfig {
     #[serde(default = "default_compaction_threshold_tokens")]
     pub compaction_threshold_tokens: usize,
 
+    /// 正常唤醒默认注入的前序消息条数（有消息链时含链头）
+    ///
+    /// 0 = 使用系统配置（[agent].prior_messages_limit）。
+    #[serde(default)]
+    pub prior_messages_limit: usize,
+
+    /// 正常唤醒按当前消息语义召回的短期记忆条数
+    ///
+    /// 0 = 使用系统配置（[agent].memory_recall_top_k）。
+    #[serde(default)]
+    pub memory_recall_top_k: usize,
+
     // 小脑开关（原 `enable_cerebellum_route` / `cerebellum_trivial_direct` /
     // `enable_memory_rerank` / `enable_skill_rerank`）已于 2026-11-09 整体取消：
     // 所有接线点默认启用，降级由「小脑内部失败 → 业务走原逻辑」保证，不再需要
@@ -151,6 +163,8 @@ impl Default for AgentRuntimeConfig {
             summary_max_rounds: 0,
             think_timeout_secs: 0,
             compaction_threshold_tokens: common::config::DEFAULT_COMPACTION_THRESHOLD_TOKENS,
+            prior_messages_limit: 0,
+            memory_recall_top_k: 0,
             enable_round_reflect: false,
             external_config: None,
             thinking_intensity: None,

@@ -984,9 +984,18 @@ mod attachment_resource_tests {
 // ==================== 消息链窗口选择 ====================
 
 mod message_thread_selection {
-    use super::super::select_thread_items;
+    use super::super::select_thread_items_with_keep;
     use crate::models::message::MessagePo;
     use common::enums::MessageStatus;
+
+    /// 老链路固定保留 6 条；新链路按配置传入，这里用 6 复刻同一口径。
+    fn select_thread_items(
+        head: Option<MessagePo>,
+        recent_desc: Vec<MessagePo>,
+        anchor: &MessagePo,
+    ) -> Vec<String> {
+        select_thread_items_with_keep(head, recent_desc, anchor, 6)
+    }
 
     fn po(id: &str, created_at: i64) -> MessagePo {
         MessagePo {
@@ -1075,5 +1084,159 @@ mod message_thread_selection {
         let items = select_thread_items(Some(head), recent_desc, &anchor);
         assert_eq!(items.len(), 3);
         assert_eq!(ids(&items).iter().filter(|i| i.contains("root")).count(), 1);
+    }
+}
+
+// ==================== 前序消息统一取数（正常唤醒） ====================
+
+mod prior_message_selection {
+    use super::super::{
+        build_prior_message_query, select_conversation_items, select_thread_items_with_keep,
+    };
+    use crate::models::message::{Message, MessagePo};
+    use common::enums::MessageStatus;
+
+    fn po(id: &str, created_at: i64) -> MessagePo {
+        MessagePo {
+            id: id.to_string(),
+            created_at,
+            ..Default::default()
+        }
+    }
+
+    /// 会话分支必须保留最近 N 条且时间正序，oldest 指向窗口最早一条。
+    #[test]
+    fn conversation_window_keeps_recent_n_in_ascending_order() {
+        let anchor = po("anchor", 100);
+        let desc: Vec<_> = (0..10)
+            .rev()
+            .map(|i| po(&format!("m{i}"), 90 + i))
+            .collect();
+        let (items, oldest) = select_conversation_items(desc, &anchor, 4);
+        assert_eq!(items.len(), 4);
+        assert!(items[0].contains("m6"), "窗口最早一条");
+        assert!(items[3].contains("m9"), "窗口最近一条");
+        assert_eq!(oldest, Some(96));
+    }
+
+    /// 锚点自身、晚于锚点的消息与已撤回消息都不进窗口。
+    #[test]
+    fn conversation_window_excludes_anchor_future_and_recalled() {
+        let anchor = po("anchor", 100);
+        let mut recalled = po("recalled", 98);
+        recalled.status = MessageStatus::Recalled;
+        let desc = vec![
+            po("future", 101),
+            po("same_late", 100),
+            recalled,
+            po("m0", 90),
+        ];
+        let (items, _) = select_conversation_items(desc, &anchor, 6);
+        assert_eq!(items.len(), 1);
+        assert!(items[0].contains("m0"));
+    }
+
+    /// 同毫秒按 id 裁定先后，重复 id 只留一条。
+    #[test]
+    fn conversation_window_dedups_and_sorts_same_ms_by_id() {
+        let anchor = po("anchor", 100);
+        let desc = vec![po("zz", 100), po("aa", 100), po("m0", 99), po("m0", 99)];
+        let (items, _) = select_conversation_items(desc, &anchor, 6);
+        assert_eq!(items.len(), 2);
+        assert!(items[0].contains("m0"));
+        assert!(items[1].contains("aa"), "aa < anchor，zz > anchor");
+    }
+
+    #[test]
+    fn query_chat_id_scope_is_narrowest() {
+        let mut p = po("anchor", 100);
+        p.chat_id = Some("oc_1".to_string());
+        p.project_id = Some("proj".to_string());
+        // 群聊里各成员 root_user_id 不同，叠加身份过滤会切掉他人发言
+        p.root_user_id = "user_1".to_string();
+        p.from_id = "user_1".to_string();
+        p.to_id = "agent_a".to_string();
+        let q = build_prior_message_query(&Message::from_po(p), "agent_a", 3, 7);
+        assert_eq!(q.chat_id.as_deref(), Some("oc_1"));
+        assert_eq!(q.project_id, None, "chat_id 命中后不再叠加 project 条件");
+        assert_eq!(q.root_user_id, None, "chat_id 会话边界内不加归属用户过滤");
+        assert_eq!(q.participants, None, "chat_id 会话边界内不加双向参与者过滤");
+        assert_eq!(q.offset, Some(3));
+        assert_eq!(q.limit, Some(7));
+    }
+
+    #[test]
+    fn query_project_scope_uses_task_or_task_is_null() {
+        let mut p = po("anchor", 100);
+        p.organization_id = Some("org".to_string());
+        p.project_id = Some("proj".to_string());
+        p.root_user_id = "user_1".to_string();
+        p.from_id = "user_1".to_string();
+        p.to_id = "agent_a".to_string();
+        let q = build_prior_message_query(&Message::from_po(p), "agent_a", 0, 7);
+        assert_eq!(q.project_id.as_deref(), Some("proj"));
+        assert!(q.task_id_is_null);
+        assert_eq!(q.organization_id.as_deref(), Some("org"));
+        assert_eq!(q.root_user_id.as_deref(), Some("user_1"));
+        assert_eq!(
+            q.participants,
+            Some(vec!["agent_a".to_string(), "user_1".to_string()])
+        );
+
+        let mut p2 = po("anchor2", 100);
+        p2.project_id = Some("proj".to_string());
+        p2.task_id = Some("task".to_string());
+        p2.root_user_id = "user_2".to_string();
+        p2.from_id = "agent_a".to_string();
+        p2.to_id = "agent_b".to_string();
+        let q2 = build_prior_message_query(&Message::from_po(p2), "agent_a", 0, 7);
+        assert_eq!(q2.task_id.as_deref(), Some("task"));
+        assert!(!q2.task_id_is_null);
+        // 发送方是当前 Agent 时对端取 to_id
+        assert_eq!(q2.root_user_id.as_deref(), Some("user_2"));
+        assert_eq!(
+            q2.participants,
+            Some(vec!["agent_a".to_string(), "agent_b".to_string()])
+        );
+    }
+
+    #[test]
+    fn query_default_scope_uses_default_project_root_user_and_participants() {
+        let mut p = po("anchor", 100);
+        p.root_user_id = "user_1".to_string();
+        p.from_id = "user_1".to_string();
+        p.to_id = "agent_a".to_string();
+        let q = build_prior_message_query(&Message::from_po(p), "agent_a", 0, 7);
+        assert_eq!(q.project_id.as_deref(), Some("__default__"));
+        assert_eq!(q.root_user_id.as_deref(), Some("user_1"));
+        assert_eq!(
+            q.participants,
+            Some(vec!["agent_a".to_string(), "user_1".to_string()])
+        );
+
+        // 发送方就是当前 Agent 时对端取 to_id
+        let mut p2 = po("anchor2", 100);
+        p2.from_id = "agent_a".to_string();
+        p2.to_id = "user_1".to_string();
+        let q2 = build_prior_message_query(&Message::from_po(p2), "agent_a", 0, 7);
+        assert_eq!(
+            q2.participants,
+            Some(vec!["agent_a".to_string(), "user_1".to_string()])
+        );
+    }
+
+    /// 链分支按显式 limit 保留链头 + N-1 条，不写死反射的 6 条。
+    #[test]
+    fn chain_branch_respects_explicit_limit() {
+        let head = po("root", 0);
+        let desc: Vec<_> = (0..10)
+            .rev()
+            .map(|i| po(&format!("m{i}"), 90 + i))
+            .collect();
+        let anchor = po("anchor", 100);
+        let items = select_thread_items_with_keep(Some(head), desc, &anchor, 2);
+        assert_eq!(items.len(), 3, "链头 + 2 条");
+        assert!(items[0].contains("root"));
+        assert!(items[1].contains("m8"));
     }
 }

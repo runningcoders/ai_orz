@@ -19,25 +19,3 @@ pub use flat::FlatPromptBuilder;
 mod default_test;
 #[cfg(test)]
 mod prompt_builder_test;
-
-use crate::models::agent::Agent;
-use crate::models::memory::Memory;
-use crate::models::message::Message;
-
-/// 便捷函数：快速构建 Agent 对话 Prompt
-///
-/// 封装了最常用的组合：Trace ID + Agent 人设 + 历史记忆 + 当前消息
-pub fn build_conversation_prompt(
-    trace_id: &str,
-    agent: &Agent,
-    recent_memories: &[Memory],
-    current_message: &Message,
-) -> String {
-    use crate::models::prompt_builder::PromptBuilder;
-    let mut builder = DefaultPromptBuilder::new();
-    builder.current_trace_id(trace_id);
-    builder.system_prompt(agent);
-    builder.history(recent_memories);
-    builder.current_message(current_message);
-    builder.build()
-}

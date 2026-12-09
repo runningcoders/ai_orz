@@ -510,6 +510,34 @@ pub(crate) mod config_resolve {
         }
         config::get().agent.compaction_threshold_tokens
     }
+
+    /// 正常唤醒默认注入的前序消息条数（有消息链时含链头）
+    pub fn prior_messages_limit(agent: &Agent) -> usize {
+        let rc = agent.po.get_runtime_config();
+        if rc.prior_messages_limit > 0 {
+            return rc.prior_messages_limit;
+        }
+        let limit = config::get().agent.prior_messages_limit;
+        if limit > 0 {
+            limit
+        } else {
+            common::config::DEFAULT_PRIOR_MESSAGES_LIMIT
+        }
+    }
+
+    /// 正常唤醒按当前消息语义召回的短期记忆条数
+    pub fn memory_recall_top_k(agent: &Agent) -> usize {
+        let rc = agent.po.get_runtime_config();
+        if rc.memory_recall_top_k > 0 {
+            return rc.memory_recall_top_k;
+        }
+        let top_k = config::get().agent.memory_recall_top_k;
+        if top_k > 0 {
+            top_k
+        } else {
+            common::config::DEFAULT_MEMORY_RECALL_TOP_K
+        }
+    }
 }
 
 // ==================== 场景选项 ====================
@@ -605,3 +633,53 @@ impl ThinkingOptions {
 /// `models → domain` / `dal → domain` 两条反向边。此处转出以保持
 /// 既有调用路径（`runtime::awakening::IntentAnalysis` 等）不变。
 pub use crate::models::intent_analysis::IntentAnalysis;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::agent::AgentPo;
+
+    fn agent_with_limits(prior: usize, recall: usize) -> Agent {
+        let mut po = AgentPo::new(
+            "test".to_string(),
+            vec![],
+            String::new(),
+            vec![],
+            String::new(),
+            String::new(),
+            "user_1".to_string(),
+        );
+        let mut rc = po.get_runtime_config();
+        rc.prior_messages_limit = prior;
+        rc.memory_recall_top_k = recall;
+        po.set_runtime_config(&rc);
+        Agent {
+            po,
+            brain: None,
+            tools: Vec::new(),
+            skills: Vec::new(),
+            runtime_info: None,
+            stats: None,
+            model_call_stats: None,
+            search_match: None,
+        }
+    }
+
+    #[test]
+    fn config_resolve_agent_override_wins() {
+        let agent = agent_with_limits(9, 7);
+        assert_eq!(config_resolve::prior_messages_limit(&agent), 9);
+        assert_eq!(config_resolve::memory_recall_top_k(&agent), 7);
+    }
+
+    /// 0 = 跟随系统：Agent 默认值必须是 0，兜底常量必须是 6 / 3。
+    /// 不直接调 config_resolve 的 0 分支——它读全局配置，未初始化的测试环境会 panic。
+    #[test]
+    fn config_resolve_zero_means_follow_system() {
+        let rc = crate::models::agent::AgentRuntimeConfig::default();
+        assert_eq!(rc.prior_messages_limit, 0);
+        assert_eq!(rc.memory_recall_top_k, 0);
+        assert_eq!(common::config::DEFAULT_PRIOR_MESSAGES_LIMIT, 6);
+        assert_eq!(common::config::DEFAULT_MEMORY_RECALL_TOP_K, 3);
+    }
+}
