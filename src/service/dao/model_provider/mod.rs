@@ -65,6 +65,76 @@ pub trait ModelProviderDao: Send + Sync {
         &self,
         ctx: RequestContext,
     ) -> Result<Option<ModelProviderPo>>;
+
+    // ==================== 能力参数化默认取法（P0a 语音五官） ====================
+    //
+    // 下面两个方法是 **trait 默认实现**：body 只调 `self.query(...)`，因此
+    // sqlite impl 与全仓 8 处 mock impl（dal/tool_test.rs、dal/memory/test_support.rs
+    // 的 :79 与 :279、dal/skill/test_support.rs、dal/message_test.rs、
+    // dal/agent/agent_test.rs、dal/project_test.rs、dal/task_test.rs）
+    // **一行都不用改**。若改成强制方法，这 8 处必须同步实现——只剩成本没有收益。
+    //
+    // 形参化后还能覆盖未来任何新能力：以后加「眼睛」之类不必再加一对方法。
+    // 既有四个方法（embedding / cerebellum 各一 default + 各一 enabled）
+    // 保持原样不动：它们已被 8 处 mock 实现，动它们就要删 8 处同名方法。
+
+    /// 按能力取默认 provider：第一个 `status=Normal` 且 `api_key` 非空的记录
+    ///
+    /// 与 `get_default_embedding_provider` / `get_default_cerebellum_provider`
+    /// 完全同口径：取候选列表后过滤掉 api_key 为空的记录（空 key 无法调用模型
+    /// API，不应被选为「默认可用」），limit 100 足以覆盖绝大多数组织规模。
+    /// 无可用记录返回 `None`（合法，由调用方决定降级策略）。
+    async fn get_default_provider_by_capability(
+        &self,
+        ctx: RequestContext,
+        capability: ModelCapability,
+    ) -> Result<Option<ModelProviderPo>> {
+        let page = self
+            .query(
+                ctx,
+                ModelProviderQuery {
+                    capability: Some(capability),
+                    status: Some(ModelProviderStatus::Normal),
+                    pagination: common::api::PaginationParams {
+                        limit: Some(100),
+                        offset: None,
+                    },
+                    ..Default::default()
+                },
+            )
+            .await?;
+        Ok(page
+            .items
+            .into_iter()
+            .find(|p| !p.api_key.trim().is_empty()))
+    }
+
+    /// 按能力取当前启用的 provider（单启用守卫用）：第一个 `status=Normal` 记录
+    ///
+    /// 与 `find_enabled_embedding_provider` / `find_enabled_decision_provider`
+    /// 同口径（limit 1，**不**过滤 api_key——守卫关心的是「有没有第二条被标成
+    /// 启用的记录」，空 key 也算占了启用位，否则会出现两条 Normal 并存的破窗）。
+    async fn find_enabled_provider_by_capability(
+        &self,
+        ctx: RequestContext,
+        capability: ModelCapability,
+    ) -> Result<Option<ModelProviderPo>> {
+        let page = self
+            .query(
+                ctx,
+                ModelProviderQuery {
+                    capability: Some(capability),
+                    status: Some(ModelProviderStatus::Normal),
+                    pagination: common::api::PaginationParams {
+                        limit: Some(1),
+                        offset: None,
+                    },
+                    ..Default::default()
+                },
+            )
+            .await?;
+        Ok(page.items.into_iter().next())
+    }
 }
 
 /// ModelProvider 统计查询参数（统一结构体，覆盖所有查询场景）

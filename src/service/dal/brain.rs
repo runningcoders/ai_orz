@@ -719,6 +719,19 @@ impl BrainDal for BrainDalImpl {
                     ThinkResult::ToolCall { content, .. } => Ok(content.unwrap_or_default()),
                 }
             }
+            // 语音五官（P0a）：**显式拒绝**，不按 Agent 路径发 chat 探测。
+            //
+            // 本分支必须存在而不是靠 `_` 兜底：加变体后这段是穷尽 match，漏了
+            // 编译就不过——强制作者回答「这个新能力怎么探活」。而 Asr / Tts 的真实
+            // 探活需要一个音频输入（ASR）或一段文本 + 音色（TTS），其出站客户端属
+            // 下一阶段（adapter/audio）才落地；在此之前按 Agent 发 chat 只会在上游
+            // 换来一个与配置无关的 400，把「配置对不对」误报成「模型不可用」。
+            ModelCapability::Asr | ModelCapability::Tts => Err(err!(
+                InvalidRequest,
+                "语音模型（{}）暂不支持连通性测试：ASR / TTS 出站客户端尚未实现（下一阶段 adapter/audio），\
+                 当前请通过实际录音/播报验证配置",
+                provider.capability()
+            )),
         }
     }
 

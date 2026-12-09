@@ -79,6 +79,20 @@ pub struct ModelProviderConfig {
     /// 存量 config JSON 缺字段自动兼容，无 migration。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thinking_intensity: Option<ThinkingIntensity>,
+    /// TTS 音色（仅 Tts 能力消费；ASR / Agent / Embedding / Decision 忽略此字段）
+    ///
+    /// 语义：语音合成使用的音色标识，随请求体 `input.voice` 下发（下游必填）。
+    /// **与 model_name 的版本系必须匹配**：3.0 系模型配 3.0 系音色列表、3.1 系配
+    /// 3.1 系，跨系不通用。平台不复制一份音色清单（清单在服务端，复制=漂移），
+    /// 故本字段只做透传，不做取值校验。
+    ///
+    /// None=未配置（adapter 尚未实现，本期只补配置位）；存量 config JSON 缺字段
+    /// 自动兼容，无 migration（同 `timeout_ms` / `supports_vision` 先例）。
+    ///
+    /// 本期**只加这一个**语音字段：`format` / `sample_rate` / `max_input_seconds`
+    /// 等一律不加——adapter 还没写，加了就是没人读的配置（反过度工程）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub voice: Option<String>,
 }
 
 impl ModelProviderConfig {
@@ -435,6 +449,40 @@ mod access_mode_config_tests {
         let cfg: ModelProviderConfig =
             serde_json::from_str(r#"{"max_context_length":128000}"#).expect("legacy config");
         assert_eq!(cfg.thinking_intensity, None);
+    }
+
+    /// 语音五官（P0a）：voice 未设置时不得序列化（存量 JSON 零污染），
+    /// 设置后 serde 往返相等
+    #[test]
+    fn voice_none_is_not_serialized_and_some_roundtrips() {
+        // None：key 完全不出现在 JSON 里
+        let empty = ModelProviderConfig::default();
+        let json = serde_json::to_string(&empty).unwrap();
+        assert!(
+            !json.contains("voice"),
+            "未设置时不得序列化 voice 字段，实际：{json}"
+        );
+
+        // Some：往返相等
+        for voice in ["Cherry", "longxiaochun_v2"] {
+            let cfg = ModelProviderConfig {
+                voice: Some(voice.to_string()),
+                ..Default::default()
+            };
+            let json = serde_json::to_string(&cfg).unwrap();
+            assert!(json.contains("\"voice\""), "json: {json}");
+            let back: ModelProviderConfig = serde_json::from_str(&json).unwrap();
+            assert_eq!(back.voice.as_deref(), Some(voice));
+        }
+    }
+
+    /// 语音五官（P0a）：存量 config JSON（无 voice 字段）反序列化零变化兼容
+    #[test]
+    fn legacy_config_without_voice_deserializes_to_none() {
+        let cfg: ModelProviderConfig =
+            serde_json::from_str(r#"{"max_context_length":128000}"#).expect("legacy config");
+        assert_eq!(cfg.voice, None);
+        assert_eq!(cfg.max_context_length, Some(128_000));
     }
 
     /// thinking_intensity 仅在已设置时序列化，且 roundtrip 按分数保形

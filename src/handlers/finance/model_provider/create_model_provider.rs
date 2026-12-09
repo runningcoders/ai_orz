@@ -23,13 +23,21 @@ pub async fn create_model_provider(
     ctx: RequestContext,
     params: CreateModelProviderRequest,
 ) -> Result<CreateModelProviderResponse> {
-    // 上下文长度：对话类模型**必填**。
+    // 上下文长度：**Agent / Decision 模型**必填。
     // 缺失 → ContextOverflowPolicy 退化为 threshold=0（恒不命中）→ Agent 永不压缩，
     // 只能撑到模型硬上限报错或 token 预算耗尽。这里 fail-fast 挡住，避免静默降级。
-    // Embedding 无对话上下文概念，跳过校验。
-    if !params.capability.is_embedding() && params.max_context_length.is_none_or(|v| v <= 0) {
+    //
+    // ⚠️ 判据走 `ModelCapability::requires_context_window()` 这唯一事实源，
+    // 不写 `!is_embedding()`：后者是两态推论，只要不是 Embedding 就一律当成
+    // 「对话类」。语音五官（Asr / Tts）没有 token 上下文窗口概念——ASR 的实际上限
+    // 是音频**时长**（≤5 分钟 / ≤2GB），TTS 的上限是**字符数**（且是计费口径、
+    // 非硬限制）——被两态推论误伤后，第一次配置语音模型就会卡在这条校验上。
+    // 快照导入校验（seed/diff.rs）共用同一判据，避免「能创建但导不进去」。
+    if params.capability.requires_context_window()
+        && params.max_context_length.is_none_or(|v| v <= 0)
+    {
         return Err(common::error::Error::bad_request(
-            "max_context_length 为必填项：对话类模型必须填写上下文窗口长度，\
+            "max_context_length 为必填项：Agent / Decision 模型必须填写上下文窗口长度，\
              否则无法计算压缩触发阈值，Agent 将永远不会压缩上下文",
         ));
     }

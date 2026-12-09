@@ -302,6 +302,182 @@ mod decision_single_enable_guard_tests {
         assert_eq!(saved.name, "小脑-A-改名");
     }
 
+    // ==================== 语音五官（P0a）：Asr / Tts 同构守卫 ====================
+    // 复用与 Decision 完全相同的 helper（demote_if_capability_enabled /
+    // disable_previous_enabled），此处验证「不同 capability 走同一条逻辑」，
+    // 而不是各写一份同义代码。
+
+    fn voice_provider(
+        name: &str,
+        capability: ModelCapability,
+        status: ModelProviderStatus,
+    ) -> ModelProvider {
+        let (provider_type, model_name) = match capability {
+            ModelCapability::Asr => (ProviderType::Qwen, "qwen-audio-3.0-asr-flash"),
+            ModelCapability::Tts => (ProviderType::Qwen, "qwen-audio-3.0-tts-plus"),
+            _ => (ProviderType::OpenAI, "unused"),
+        };
+        let mut po = ModelProviderPo::new(
+            name.to_string(),
+            provider_type,
+            capability,
+            model_name.to_string(),
+            "sk-voice".to_string(),
+            Some("https://example.invalid/v1".to_string()),
+            None,
+            "test".to_string(),
+        );
+        po.status = status;
+        ModelProvider::from_po(po)
+    }
+
+    /// Asr（耳朵）：首个直接 Normal；同能力第二条创建时静默降级 Disabled
+    #[sqlx::test]
+    async fn test_asr_create_demotes_when_enabled_exists(pool: SqlitePool) {
+        let (domain, dao, ctx) = init_test_env(pool).await;
+
+        let first = voice_provider("耳朵-A", ModelCapability::Asr, ModelProviderStatus::Normal);
+        domain
+            .model_provider_manage()
+            .create_model_provider(ctx.clone(), &first)
+            .await
+            .unwrap();
+        let saved = dao
+            .find_by_id(ctx.clone(), first.po.id.as_str())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            saved.status,
+            ModelProviderStatus::Normal,
+            "首个 Asr 应直接启用"
+        );
+
+        let second = voice_provider("耳朵-B", ModelCapability::Asr, ModelProviderStatus::Normal);
+        domain
+            .model_provider_manage()
+            .create_model_provider(ctx.clone(), &second)
+            .await
+            .unwrap();
+        let saved_second = dao
+            .find_by_id(ctx.clone(), second.po.id.as_str())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            saved_second.status,
+            ModelProviderStatus::Disabled,
+            "已有启用 Asr 时新创建必须降级 Disabled"
+        );
+
+        // 唯一启用者仍是 first（能力参数化取法可当守卫断言用）
+        let enabled = dao
+            .find_enabled_provider_by_capability(ctx.clone(), ModelCapability::Asr)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(enabled.id, first.po.id);
+    }
+
+    /// Tts（嘴巴）：切换到启用态时静默自动停用旧启用者（无 409 / 无 switch modal）
+    #[sqlx::test]
+    async fn test_tts_update_auto_disables_previous(pool: SqlitePool) {
+        let (domain, dao, ctx) = init_test_env(pool).await;
+
+        let first = voice_provider("嘴巴-A", ModelCapability::Tts, ModelProviderStatus::Normal);
+        domain
+            .model_provider_manage()
+            .create_model_provider(ctx.clone(), &first)
+            .await
+            .unwrap();
+        // 第二条创建时被降级为 Disabled
+        let backup = voice_provider("嘴巴-B", ModelCapability::Tts, ModelProviderStatus::Normal);
+        domain
+            .model_provider_manage()
+            .create_model_provider(ctx.clone(), &backup)
+            .await
+            .unwrap();
+
+        // 切换：update backup → Normal，first 应被静默自动停用
+        let mut enable_backup = backup.clone();
+        enable_backup.po.status = ModelProviderStatus::Normal;
+        domain
+            .model_provider_manage()
+            .update_model_provider(ctx.clone(), &enable_backup)
+            .await
+            .unwrap();
+
+        let first_after = dao
+            .find_by_id(ctx.clone(), first.po.id.as_str())
+            .await
+            .unwrap()
+            .unwrap();
+        let backup_after = dao
+            .find_by_id(ctx.clone(), backup.po.id.as_str())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            backup_after.status,
+            ModelProviderStatus::Normal,
+            "切换目标必须启用"
+        );
+        assert_eq!(
+            first_after.status,
+            ModelProviderStatus::Disabled,
+            "旧启用者必须被静默自动停用（无 409、无 switch modal）"
+        );
+    }
+
+    /// 能力隔离：启用 Asr 不得影响 Tts 的启用位（helper 按 capability 取，不串桶）
+    #[sqlx::test]
+    async fn test_voice_guard_does_not_cross_capability(pool: SqlitePool) {
+        let (domain, dao, ctx) = init_test_env(pool).await;
+
+        let asr = voice_provider("耳朵-A", ModelCapability::Asr, ModelProviderStatus::Normal);
+        domain
+            .model_provider_manage()
+            .create_model_provider(ctx.clone(), &asr)
+            .await
+            .unwrap();
+
+        // Asr 已启用 → 新建 Tts 仍应直接 Normal（不同能力互不占位）
+        let tts = voice_provider("嘴巴-A", ModelCapability::Tts, ModelProviderStatus::Normal);
+        domain
+            .model_provider_manage()
+            .create_model_provider(ctx.clone(), &tts)
+            .await
+            .unwrap();
+        let tts_saved = dao
+            .find_by_id(ctx.clone(), tts.po.id.as_str())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            tts_saved.status,
+            ModelProviderStatus::Normal,
+            "Asr 的启用位不得影响 Tts（能力隔离）"
+        );
+
+        // 两者各自都是唯一启用者
+        assert_eq!(
+            dao.find_enabled_provider_by_capability(ctx.clone(), ModelCapability::Asr)
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            asr.po.id
+        );
+        assert_eq!(
+            dao.find_enabled_provider_by_capability(ctx.clone(), ModelCapability::Tts)
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            tts.po.id
+        );
+    }
+
     /// 停用启用者（update → Disabled）合法且不触发守卫副作用
     #[sqlx::test]
     async fn test_decision_update_to_disabled_is_allowed(pool: SqlitePool) {

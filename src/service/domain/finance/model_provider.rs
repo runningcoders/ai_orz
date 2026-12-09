@@ -3,11 +3,79 @@
 use crate::models::model_provider::ModelProvider;
 use crate::pkg::RequestContext;
 use crate::service::domain::finance::{FinanceDomainImpl, ModelProviderManage};
-use common::enums::ModelProviderStatus;
+use common::enums::{ModelCapability, ModelProviderStatus};
 use common::error::{Error, ErrorCode, ErrorField, Result};
 use serde_json::json;
 
 use crate::enrich_ctx;
+
+/// 单启用守卫的共享实现（Decision / Asr / Tts 三类能力复用同一段逻辑）
+///
+/// 为什么抽出来：create 的「静默降级」与 update 的「静默停旧」原本在 Decision 上
+/// 各写了一遍，语音五官（Asr / Tts）引入后若不抽就是四份同义代码——同一语义多处
+/// 出现 = 漂移（改一处漏一处，且漏的那处不会编译报错）。
+///
+/// 为什么用枚举白名单而不是 `!is_embedding()`：后者是两态推论，新增任何能力都会被
+/// 静默纳入（Asr/Tts 就会被强制走「已有启用者则降级」而无人审过），编译不报错。
+/// 白名单是显式的：新能力要不要单启用守卫，必须由作者主动回答。
+impl FinanceDomainImpl {
+    /// 是否需要「同能力单启用」语义的能力集合
+    ///
+    /// Embedding 不在此列：它的 create 守卫虽同构，但 update 语义是 **409 +
+    /// switch modal + 向量重建确认**（另一条路径，见上方 update 的 embedding 分支），
+    /// 合并会让两条语义不同的路径耦合。Agent 不需要守卫（可多启用）。
+    fn wants_single_enabled(capability: ModelCapability) -> bool {
+        matches!(
+            capability,
+            ModelCapability::Decision | ModelCapability::Asr | ModelCapability::Tts
+        )
+    }
+
+    /// create 守卫：同能力已有启用者 → 新记录静默降级 Disabled（首个直接 Normal）
+    async fn demote_if_capability_enabled(
+        &self,
+        ctx: RequestContext,
+        provider: &mut ModelProvider,
+    ) -> Result<()> {
+        if !Self::wants_single_enabled(provider.po.capability)
+            || provider.po.status != ModelProviderStatus::Normal
+        {
+            return Ok(());
+        }
+        if self
+            .model_provider_dal
+            .find_enabled_provider_by_capability(ctx, provider.po.capability)
+            .await?
+            .is_some()
+        {
+            provider.po.status = ModelProviderStatus::Disabled;
+        }
+        Ok(())
+    }
+
+    /// update 守卫：切到启用态时静默停用旧的启用者（不做 409 / 无 switch modal / 无重建）
+    async fn disable_previous_enabled(
+        &self,
+        ctx: RequestContext,
+        provider: &ModelProvider,
+    ) -> Result<()> {
+        if !Self::wants_single_enabled(provider.po.capability)
+            || provider.po.status != ModelProviderStatus::Normal
+        {
+            return Ok(());
+        }
+        if let Some(mut current) = self
+            .model_provider_dal
+            .find_enabled_provider_by_capability(ctx.clone(), provider.po.capability)
+            .await?
+            && current.po.id != provider.po.id
+        {
+            current.po.status = ModelProviderStatus::Disabled;
+            self.model_provider_dal.update(ctx, &current).await?;
+        }
+        Ok(())
+    }
+}
 
 #[async_trait::async_trait]
 impl ModelProviderManage for FinanceDomainImpl {
@@ -32,20 +100,12 @@ impl ModelProviderManage for FinanceDomainImpl {
             provider.po.status = ModelProviderStatus::Disabled;
         }
 
-        // Decision（小脑）单启用：与 Embedding 同构的「创建不阻塞」，已有启用者时
-        // 新记录静默降级 Disabled；首个 Decision 直接 Normal 启用。
+        // Decision（小脑）/ Asr（耳朵）/ Tts（嘴巴）**单启用**：与 Embedding 同构的
+        // 「创建不阻塞」，已有同能力启用者时新记录静默降级 Disabled；首个直接 Normal。
         // 切换形态见 update 守卫：静默自动停用旧记录（无 409 / 无 switch modal /
-        // 无重建——小脑切换零重建成本，选路逻辑下次自然选到新模型）。
-        if provider.po.capability.is_decision()
-            && provider.po.status == ModelProviderStatus::Normal
-            && self
-                .model_provider_dal
-                .find_enabled_decision_provider(ctx.clone())
-                .await?
-                .is_some()
-        {
-            provider.po.status = ModelProviderStatus::Disabled;
-        }
+        // 无重建——这三类模型切换零重建成本，选路逻辑下次自然选到新模型）。
+        self.demote_if_capability_enabled(ctx.clone(), &mut provider)
+            .await?;
 
         let ctx = enrich_ctx!(&ctx, &provider);
         self.model_provider_dal.create(ctx, &provider).await
@@ -108,22 +168,10 @@ impl ModelProviderManage for FinanceDomainImpl {
             .with_field(field));
         }
 
-        // Decision（小脑）「随时切换零额外操作」（AMan 澄清口径）：启用某条
-        // Decision 记录时，静默自动停用旧的启用记录——不做 409 / switch modal /
-        // 全量重建（小脑切换零重建成本，选路逻辑下次选到新模型即可）。
-        if provider.po.capability.is_decision()
-            && provider.po.status == ModelProviderStatus::Normal
-            && let Some(mut current) = self
-                .model_provider_dal
-                .find_enabled_decision_provider(ctx.clone())
-                .await?
-            && current.po.id != provider.po.id
-        {
-            current.po.status = ModelProviderStatus::Disabled;
-            self.model_provider_dal
-                .update(ctx.clone(), &current)
-                .await?;
-        }
+        // Decision（小脑）/ Asr（耳朵）/ Tts（嘴巴）「随时切换零额外操作」
+        // （AMan 澄清口径）：启用某条记录时，静默自动停用旧的启用记录——不做
+        // 409 / switch modal / 全量重建（切换零重建成本，选路逻辑下次选到新模型即可）。
+        self.disable_previous_enabled(ctx.clone(), provider).await?;
 
         let ctx = enrich_ctx!(&ctx, provider);
         self.model_provider_dal.update(ctx, provider).await

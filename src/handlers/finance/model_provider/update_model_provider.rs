@@ -62,13 +62,18 @@ pub async fn update_model_provider(
     if let Some(status) = params.status {
         provider.po.status = ModelProviderStatus::from_i32(status);
     }
-    // 对话类模型的上下文长度**不允许清除**（与创建时必填同源）：
+    // **Agent / Decision 模型**的上下文长度不允许清除（与创建时必填同源）：
     // 清成 None 会让 ContextOverflowPolicy 退化为 threshold=0（恒不命中），
     // Agent 永不压缩 —— 这条静默降级路径必须在入口挡住。
-    // Embedding 无对话上下文概念，允许清除。
-    if !provider.po.capability.is_embedding() && params.max_context_length.is_some_and(|v| v <= 0) {
+    //
+    // ⚠️ 正向白名单，不写 `!is_embedding()`：Embedding 之外，语音五官
+    // （Asr / Tts）同样没有 token 上下文窗口（ASR 限音频时长、TTS 限字符数），
+    // 被两态推论误伤后连「清空」这种无害操作都会被拒。
+    if provider.po.capability.requires_context_window()
+        && params.max_context_length.is_some_and(|v| v <= 0)
+    {
         return Err(common::error::Error::bad_request(
-            "max_context_length 不能清除：对话类模型必须保留上下文窗口长度，\
+            "max_context_length 不能清除：Agent / Decision 模型必须保留上下文窗口长度，\
              否则压缩触发阈值失效，Agent 将永远不会压缩上下文",
         ));
     }

@@ -99,6 +99,27 @@ pub trait ModelProviderDal: Send + Sync {
         ctx: RequestContext,
     ) -> Result<Option<ModelProvider>>;
 
+    /// 按能力取当前启用的 Provider（能力参数化单启用守卫用）
+    ///
+    /// 守卫在 **domain 层调 DAL 而不是 DAO**（分层红线：domain 不见 DAO），
+    /// 所以要在这里补一对转发。语音五官（Asr / Tts）的单启用守卫复用本方法，
+    /// 未来新能力同样不必再加方法。
+    async fn find_enabled_provider_by_capability(
+        &self,
+        ctx: RequestContext,
+        capability: ModelCapability,
+    ) -> Result<Option<ModelProvider>>;
+
+    /// 按能力取默认 Provider（第一个 `status=Normal` 且 api_key 非空的记录）
+    ///
+    /// 与 `find_enabled_provider_by_capability` 成对：前者回答「启用位有没有人占」，
+    /// 本方法回答「该调哪一个」。语音（Asr / Tts）运行时选路用。
+    async fn get_default_provider_by_capability(
+        &self,
+        ctx: RequestContext,
+        capability: ModelCapability,
+    ) -> Result<Option<ModelProvider>>;
+
     // ==================== 统计查询 ====================
 
     /// 获取 ModelProvider 统计数据（按 options 控制返回哪些维度）
@@ -252,6 +273,30 @@ impl ModelProviderDal for ModelProviderDalImpl {
         }
     }
 
+    async fn find_enabled_provider_by_capability(
+        &self,
+        ctx: RequestContext,
+        capability: ModelCapability,
+    ) -> Result<Option<ModelProvider>> {
+        let po = self
+            .model_provider_dao
+            .find_enabled_provider_by_capability(ctx, capability)
+            .await?;
+        Ok(po.map(ModelProvider::from_po))
+    }
+
+    async fn get_default_provider_by_capability(
+        &self,
+        ctx: RequestContext,
+        capability: ModelCapability,
+    ) -> Result<Option<ModelProvider>> {
+        let po = self
+            .model_provider_dao
+            .get_default_provider_by_capability(ctx, capability)
+            .await?;
+        Ok(po.map(ModelProvider::from_po))
+    }
+
     // ==================== 统计查询 ====================
 
     async fn get_stats(
@@ -344,6 +389,12 @@ fn call_kind_for_capability(capability: ModelCapability) -> &'static str {
         ModelCapability::Agent => "chat",
         ModelCapability::Embedding => "embedding",
         ModelCapability::Decision => DECISION_CALL_KIND,
+        // 语音五官（P0a）：Asr / Tts 各自独立计费桶。**不得并入 chat**——
+        // 语音调用的计价维度是音频秒数与合成字符数，混进对话 token 统计会把
+        // 「每 token 成本」彻底算歪。adapter 尚未实现，桶先占位（取值即
+        // Display 契约值，录制侧将来直接复用同一字符串）。
+        ModelCapability::Asr => "asr",
+        ModelCapability::Tts => "tts",
     }
 }
 
@@ -351,7 +402,7 @@ fn call_kind_for_capability(capability: ModelCapability) -> &'static str {
 mod call_kind_tests {
     use super::*;
 
-    /// 三种 capability 各自映射到自己的桶，一个都不能落进 chat
+    /// 五种 capability 各自映射到自己的桶，一个都不能落进 chat
     #[test]
     fn call_kind_maps_each_capability_to_its_own_bucket() {
         assert_eq!(call_kind_for_capability(ModelCapability::Agent), "chat");
@@ -363,17 +414,29 @@ mod call_kind_tests {
             call_kind_for_capability(ModelCapability::Decision),
             "decision"
         );
+        // 语音五官（P0a）：Asr / Tts 必须是自己的桶，不得落进 chat
+        assert_eq!(call_kind_for_capability(ModelCapability::Asr), "asr");
+        assert_eq!(call_kind_for_capability(ModelCapability::Tts), "tts");
     }
 
     /// 两两不等：专防「将来有人把 Decision 也映射成 chat」——
     /// 那种改动在逐条字面断言下看起来「对」，实际上把小脑调用灌进对话口径。
+    ///
+    /// 扩到五种能力全覆盖（含 Asr / Tts）：语音调用混进对话桶会把
+    /// 「每 token 成本」算歪，混进彼此则音频入/出无法分账。
     #[test]
     fn call_kind_values_are_pairwise_distinct() {
-        let agent = call_kind_for_capability(ModelCapability::Agent);
-        let embedding = call_kind_for_capability(ModelCapability::Embedding);
-        let decision = call_kind_for_capability(ModelCapability::Decision);
-        assert_ne!(agent, embedding);
-        assert_ne!(agent, decision);
-        assert_ne!(embedding, decision);
+        let all = [
+            call_kind_for_capability(ModelCapability::Agent),
+            call_kind_for_capability(ModelCapability::Embedding),
+            call_kind_for_capability(ModelCapability::Decision),
+            call_kind_for_capability(ModelCapability::Asr),
+            call_kind_for_capability(ModelCapability::Tts),
+        ];
+        for i in 0..all.len() {
+            for j in (i + 1)..all.len() {
+                assert_ne!(all[i], all[j], "能力桶取值必须两两不同：{all:?}");
+            }
+        }
     }
 }

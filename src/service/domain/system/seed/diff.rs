@@ -254,16 +254,23 @@ pub fn validate_sensitive_fields(
     Ok(())
 }
 
-/// 校验对话类（非 Embedding）模型都带 `max_context_length`（纯函数）
+/// 校验 **Agent / Decision** 模型都带 `max_context_length`（纯函数）
 ///
 /// 该字段是上下文压缩触发阈值的唯一来源：缺失会让 Provider 落库成 `threshold=0`，
 /// `ContextOverflowPolicy` 恒不命中 → Agent 永不压缩上下文，等效于模型信息不完整。
 /// 因此导入时与敏感字段同级 fail-fast，而不是静默落库一个残缺配置。
 ///
-/// Embedding 无对话上下文概念，豁免。
+/// 豁免：Embedding（无对话上下文概念）与语音五官 **Asr / Tts**（上限分别是音频
+/// 时长与合成字符数，都不是 token 上下文）。
+///
+/// ⚠️ 判据统一走 `ModelCapability::requires_context_window()` 这唯一事实源，
+/// 不写 `!is_embedding()`：后者是两态推论，会把新能力静默当成「对话类」强制
+/// 要求上下文窗口，且编译不报错。与 handler 侧 `create_model_provider` /
+/// `update_model_provider` **同源同口径**，否则会出现「能创建但导不进去」。
 pub fn validate_provider_context_length(snapshot: &SeedSnapshot) -> Result<(), String> {
     for p in &snapshot.model_providers {
-        if common::enums::ModelCapability::from_i32(p.capability).is_embedding() {
+        let capability = common::enums::ModelCapability::from_i32(p.capability);
+        if !capability.requires_context_window() {
             continue;
         }
         let has_threshold = serde_json::from_str::<ModelProviderConfig>(&p.config)
@@ -272,7 +279,7 @@ pub fn validate_provider_context_length(snapshot: &SeedSnapshot) -> Result<(), S
             .is_some_and(|v| v > 0);
         if !has_threshold {
             return Err(format!(
-                "对话模型「{}」缺少 max_context_length：上下文压缩阈值无法计算，\
+                "Agent / Decision 模型「{}」缺少 max_context_length：上下文压缩阈值无法计算，\
                  请在快照中补全后重新导入",
                 p.name
             ));

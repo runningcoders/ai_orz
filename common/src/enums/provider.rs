@@ -53,6 +53,23 @@ pub enum ModelCapability {
     /// 用途维度：标记「决策/快判断」用途，区别于 Agent（对话思考）与
     /// Embedding（向量化）。调度与展示按用途过滤（T1 报告 §3.2）。
     Decision = 2,
+    /// Asr 类型 - 「耳朵」：语音识别（ASR，audio → text）
+    ///
+    /// 用途维度：语音输入转写。与 Agent（对话思考）/ Embedding（向量化）/
+    /// Decision（快判断）互斥。**语音模型没有上下文窗口概念**：ASR 的实际上限是
+    /// 音频时长（如 qwen-audio-3.0-asr-flash ≤5 分钟 / ≤2GB），不是 token 上下文，
+    /// 故 `max_context_length` 校验对它豁免（handler 侧正向白名单）。
+    ///
+    /// `#[repr(i32)]` 尾部追加变体，免 DB migration（沿 ProviderType::Jev = 8 先例）。
+    Asr = 3,
+    /// Tts 类型 - 「嘴巴」：语音合成（TTS，text → audio）
+    ///
+    /// 用途维度：文本转语音播报。与 Asr 对称。TTS 的上限是**字符数**（且为计费口径、
+    /// 非硬限制），同样没有 token 上下文概念，`max_context_length` 一并豁免。
+    /// 音色走 `ModelProviderConfig::voice`（仅 Tts 消费）。
+    ///
+    /// `#[repr(i32)]` 尾部追加变体，免 DB migration。
+    Tts = 4,
 }
 
 impl From<i32> for ProviderType {
@@ -118,6 +135,8 @@ impl From<i32> for ModelCapability {
             0 => ModelCapability::Agent,
             1 => ModelCapability::Embedding,
             2 => ModelCapability::Decision,
+            3 => ModelCapability::Asr,
+            4 => ModelCapability::Tts,
             _ => ModelCapability::default(),
         }
     }
@@ -148,6 +167,31 @@ impl ModelCapability {
     pub fn is_decision(&self) -> bool {
         matches!(self, ModelCapability::Decision)
     }
+
+    /// Check if it's Asr capability（耳朵：语音识别）
+    pub fn is_asr(&self) -> bool {
+        matches!(self, ModelCapability::Asr)
+    }
+
+    /// Check if it's Tts capability（嘴巴：语音合成）
+    pub fn is_tts(&self) -> bool {
+        matches!(self, ModelCapability::Tts)
+    }
+
+    /// 该能力是否**需要 token 上下文窗口**（`max_context_length` 必填）
+    ///
+    /// 判据的唯一事实源：创建/更新 handler 的校验与快照导入校验都调本方法，
+    /// 禁止各处自己写 `!is_embedding()`——那是两态推论，每次新增能力都会把
+    /// 新能力静默归入「需要上下文窗口」，且编译不报错。
+    ///
+    /// - Agent / Decision：**需要**。该值是上下文压缩阈值的唯一来源，缺失会让
+    ///   `ContextOverflowPolicy` 恒不命中、Agent 永不压缩。
+    /// - Embedding：不需要（无对话上下文概念）。
+    /// - Asr（耳朵）：不需要。实际上限是音频**时长**（如 ≤5 分钟 / ≤2GB）。
+    /// - Tts（嘴巴）：不需要。上限是**字符数**（且为计费口径、非硬限制）。
+    pub fn requires_context_window(&self) -> bool {
+        matches!(self, ModelCapability::Agent | ModelCapability::Decision)
+    }
 }
 
 impl fmt::Display for ModelCapability {
@@ -156,6 +200,8 @@ impl fmt::Display for ModelCapability {
             ModelCapability::Agent => write!(f, "agent"),
             ModelCapability::Embedding => write!(f, "embedding"),
             ModelCapability::Decision => write!(f, "decision"),
+            ModelCapability::Asr => write!(f, "asr"),
+            ModelCapability::Tts => write!(f, "tts"),
         }
     }
 }
@@ -313,5 +359,113 @@ mod cerebellum_variant_tests {
         let s = serde_json::to_string(&ModelCapability::Decision).unwrap();
         let back: ModelCapability = serde_json::from_str(&s).unwrap();
         assert_eq!(back, ModelCapability::Decision);
+    }
+
+    /// 语音五官（P0a）：Asr=3 / Tts=4 的 i32 往返 + Display 契约 + 既有变体不漂移
+    #[test]
+    fn voice_capability_roundtrip_and_no_drift() {
+        // roundtrip：3↔Asr、4↔Tts
+        assert_eq!(ModelCapability::Asr.to_i32(), 3);
+        assert_eq!(ModelCapability::Tts.to_i32(), 4);
+        assert_eq!(ModelCapability::from_i32(3), ModelCapability::Asr);
+        assert_eq!(ModelCapability::from_i32(4), ModelCapability::Tts);
+        assert_eq!(ModelCapability::from(3_i64), ModelCapability::Asr);
+        assert_eq!(ModelCapability::from(4_i64), ModelCapability::Tts);
+        assert_eq!(i32::from(ModelCapability::Asr), 3);
+        assert_eq!(i32::from(ModelCapability::Tts), 4);
+
+        // Display 契约（前端徽章直接渲染它；走 `_` 通配会静默显示错词）
+        assert_eq!(ModelCapability::Asr.to_string(), "asr");
+        assert_eq!(ModelCapability::Tts.to_string(), "tts");
+
+        // 既有变体不漂移：0/1/2 语义不变
+        assert_eq!(ModelCapability::Agent.to_i32(), 0);
+        assert_eq!(ModelCapability::Embedding.to_i32(), 1);
+        assert_eq!(ModelCapability::Decision.to_i32(), 2);
+        assert_eq!(ModelCapability::from_i32(0), ModelCapability::Agent);
+        assert_eq!(ModelCapability::from_i32(1), ModelCapability::Embedding);
+        assert_eq!(ModelCapability::from_i32(2), ModelCapability::Decision);
+        // 未知值兜底 default，不 panic
+        assert_eq!(ModelCapability::from_i32(5), ModelCapability::default());
+        assert_eq!(ModelCapability::from_i32(-1), ModelCapability::default());
+    }
+
+    /// 语音五官（P0a）：Asr / Tts 与其他能力互斥，谓词不得互相污染
+    #[test]
+    fn voice_capability_predicates_are_mutually_exclusive() {
+        // Asr：只认 is_asr
+        assert!(ModelCapability::Asr.is_asr());
+        assert!(!ModelCapability::Asr.is_tts());
+        assert!(!ModelCapability::Asr.is_agent());
+        assert!(!ModelCapability::Asr.is_embedding());
+        assert!(!ModelCapability::Asr.is_decision());
+
+        // Tts：只认 is_tts
+        assert!(ModelCapability::Tts.is_tts());
+        assert!(!ModelCapability::Tts.is_asr());
+        assert!(!ModelCapability::Tts.is_agent());
+        assert!(!ModelCapability::Tts.is_embedding());
+        assert!(!ModelCapability::Tts.is_decision());
+
+        // 反向：既有变体都不认语音谓词
+        for cap in [
+            ModelCapability::Agent,
+            ModelCapability::Embedding,
+            ModelCapability::Decision,
+        ] {
+            assert!(!cap.is_asr(), "{cap:?} 不得被判为 Asr");
+            assert!(!cap.is_tts(), "{cap:?} 不得被判为 Tts");
+        }
+    }
+
+    /// 语音五官（P0a）：`requires_context_window` 是「max_context_length 必填」
+    /// 判据的唯一事实源。Asr / Tts 必须豁免——否则第一次配置语音模型就会被
+    /// 「对话类模型必须填写上下文窗口」挡住（真两态推论踩过的坑）。
+    #[test]
+    fn requires_context_window_only_for_agent_and_decision() {
+        assert!(ModelCapability::Agent.requires_context_window());
+        assert!(ModelCapability::Decision.requires_context_window());
+        assert!(!ModelCapability::Embedding.requires_context_window());
+        // 语音五官没有 token 上下文概念：ASR 限音频时长，TTS 限合成字符数
+        assert!(
+            !ModelCapability::Asr.requires_context_window(),
+            "Asr 无 token 上下文窗口，必须豁免（上限是音频时长）"
+        );
+        assert!(
+            !ModelCapability::Tts.requires_context_window(),
+            "Tts 无 token 上下文窗口，必须豁免（上限是合成字符数）"
+        );
+    }
+
+    /// 语音五官（P0a）：serde roundtrip 与线上取值契约
+    ///
+    /// ⚠️ 两条通道的编码**不同**，别混：
+    /// - **DB**（`#[cfg_attr(feature = "sqlx", derive(Type))]` + `repr(i32)`）：
+    ///   存判别值 `3` / `4`（零 migration 的依据）。
+    /// - **JSON / API / 前端**（serde derive 无 rename）：存**变体名**
+    ///   `"Asr"` / `"Tts"`，与既有 `"Agent"` / `"Embedding"` / `"Decision"` 一致。
+    ///
+    /// 本测试锁的是 JSON 通道；DB 通道由 roundtrip 的 `to_i32` / `from_i32` 覆盖。
+    #[test]
+    fn voice_capability_serde_roundtrip() {
+        for cap in [ModelCapability::Asr, ModelCapability::Tts] {
+            let s = serde_json::to_string(&cap).unwrap();
+            let back: ModelCapability = serde_json::from_str(&s).unwrap();
+            assert_eq!(back, cap);
+        }
+        // JSON 契约：变体名（与既有变体同一条 serde 路径）
+        assert_eq!(
+            serde_json::to_string(&ModelCapability::Asr).unwrap(),
+            "\"Asr\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ModelCapability::Tts).unwrap(),
+            "\"Tts\""
+        );
+        // 既有变体的 JSON 取值不得漂移
+        assert_eq!(
+            serde_json::to_string(&ModelCapability::Decision).unwrap(),
+            "\"Decision\""
+        );
     }
 }

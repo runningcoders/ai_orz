@@ -247,6 +247,183 @@ async fn test_find_enabled_decision_provider(pool: SqlitePool) {
     assert!(got.is_none(), "唯一启用者停用后应返回 None");
 }
 
+// ==================== 能力参数化默认取法（P0a 语音五官） ====================
+// 与上面 cerebellum 三例同构：验证 trait 默认实现（capacity 参数化）在 sqlite impl
+// 上走通「query → 过滤 api_key → 取首个」这条路径，且能力维度严格隔离。
+// 这两个方法是 trait 默认实现，sqlite impl 与全仓 9 处 mock impl 零改动。
+
+/// 创建测试 Asr（耳朵）ModelProviderPo
+fn create_test_asr_provider(name: &str, api_key: &str) -> ModelProviderPo {
+    ModelProviderPo::new(
+        name.to_string(),
+        ProviderType::Qwen,
+        ModelCapability::Asr,
+        "qwen-audio-3.0-asr-flash".to_string(),
+        api_key.to_string(),
+        Some("https://example.invalid/v1".to_string()),
+        Some(format!("{} 语音识别", name)),
+        "test".to_string(),
+    )
+}
+
+/// 创建测试 Tts（嘴巴）ModelProviderPo
+fn create_test_tts_provider(name: &str, api_key: &str) -> ModelProviderPo {
+    ModelProviderPo::new(
+        name.to_string(),
+        ProviderType::Qwen,
+        ModelCapability::Tts,
+        "qwen-audio-3.0-tts-plus".to_string(),
+        api_key.to_string(),
+        Some("https://example.invalid/v1".to_string()),
+        Some(format!("{} 语音合成", name)),
+        "test".to_string(),
+    )
+}
+
+/// 无启用语音记录时返回 None；其他能力的启用记录不得命中
+#[sqlx::test]
+async fn test_get_default_provider_by_capability_none(pool: SqlitePool) {
+    let dao = init_test_env();
+
+    // 造 Agent / Embedding / Decision 三条启用记录：都不该命中 Asr 查询
+    let agent = create_test_provider("Agent", ProviderType::OpenAI, "k-agent");
+    dao.insert(new_ctx("test", pool.clone()), &agent)
+        .await
+        .unwrap();
+    let mut embedding = create_test_provider("Embedding", ProviderType::OpenAI, "k-emb");
+    embedding.capability = ModelCapability::Embedding;
+    dao.insert(new_ctx("test", pool.clone()), &embedding)
+        .await
+        .unwrap();
+    let mut decision = create_test_decision_provider("小脑", "k-dec");
+    decision.status = ModelProviderStatus::Normal;
+    dao.insert(new_ctx("test", pool.clone()), &decision)
+        .await
+        .unwrap();
+
+    let got = dao
+        .get_default_provider_by_capability(new_ctx("test", pool), ModelCapability::Asr)
+        .await
+        .unwrap();
+    assert!(got.is_none(), "无 Asr 记录时必须返回 None");
+}
+
+/// 多条语音记录：取第一个 api_key 非空的启用记录（同构 embedding/cerebellum 口径）
+#[sqlx::test]
+async fn test_get_default_provider_by_capability_first_available(pool: SqlitePool) {
+    let dao = init_test_env();
+
+    // 记录 1：启用但 api_key 为空（应被跳过）
+    let mut empty_key = create_test_asr_provider("耳朵-空key", "");
+    empty_key.status = ModelProviderStatus::Normal;
+    dao.insert(new_ctx("test", pool.clone()), &empty_key)
+        .await
+        .unwrap();
+
+    // 记录 2：启用且 api_key 非空（应命中）
+    let mut ok = create_test_asr_provider("耳朵-可用", "sk-asr");
+    ok.status = ModelProviderStatus::Normal;
+    dao.insert(new_ctx("test", pool.clone()), &ok)
+        .await
+        .unwrap();
+
+    // 记录 3：启用且 key 非空但创建更晚（find 语义=第一个可用，不是最新）
+    let mut later = create_test_asr_provider("耳朵-更晚", "sk-later");
+    later.status = ModelProviderStatus::Normal;
+    dao.insert(new_ctx("test", pool.clone()), &later)
+        .await
+        .unwrap();
+
+    let got = dao
+        .get_default_provider_by_capability(new_ctx("test", pool), ModelCapability::Asr)
+        .await
+        .unwrap()
+        .expect("应命中可用记录");
+    assert_ne!(got.id, empty_key.id, "空 api_key 记录必须被跳过");
+    assert!(!got.api_key.trim().is_empty(), "命中记录必须有 api_key");
+    assert_eq!(got.capability, ModelCapability::Asr);
+    assert_eq!(got.status, ModelProviderStatus::Normal);
+}
+
+/// 停用的语音记录不参与默认获取；Asr 与 Tts 能力维度隔离（互不串桶）
+#[sqlx::test]
+async fn test_get_default_provider_by_capability_filters_status_and_capability(pool: SqlitePool) {
+    let dao = init_test_env();
+
+    // 停用的 Asr：不应命中
+    let mut disabled = create_test_asr_provider("耳朵-停用", "sk-x");
+    disabled.status = ModelProviderStatus::Disabled;
+    dao.insert(new_ctx("test", pool.clone()), &disabled)
+        .await
+        .unwrap();
+
+    // 启用的 Tts：能力维度不同，不应命中 Asr 查询
+    let mut tts = create_test_tts_provider("嘴巴-启用", "sk-tts");
+    tts.status = ModelProviderStatus::Normal;
+    dao.insert(new_ctx("test", pool.clone()), &tts)
+        .await
+        .unwrap();
+
+    let got_asr = dao
+        .get_default_provider_by_capability(new_ctx("test", pool.clone()), ModelCapability::Asr)
+        .await
+        .unwrap();
+    assert!(got_asr.is_none(), "停用 Asr 与启用 Tts 都不应命中 Asr 查询");
+
+    // 反向：Tts 查询命中自己那条，证明能力维度隔离是双向的
+    let got_tts = dao
+        .get_default_provider_by_capability(new_ctx("test", pool), ModelCapability::Tts)
+        .await
+        .unwrap()
+        .expect("启用的 Tts 应被 Tts 查询命中");
+    assert_eq!(got_tts.id, tts.id);
+    assert_eq!(got_tts.capability, ModelCapability::Tts);
+}
+
+/// find_enabled_provider_by_capability：守卫用的唯一启用者判定（能力参数化）
+#[sqlx::test]
+async fn test_find_enabled_provider_by_capability(pool: SqlitePool) {
+    let dao = init_test_env();
+
+    let mut enabled = create_test_tts_provider("嘴巴-启用", "sk-a");
+    enabled.status = ModelProviderStatus::Normal;
+    dao.insert(new_ctx("test", pool.clone()), &enabled)
+        .await
+        .unwrap();
+
+    let mut disabled = create_test_tts_provider("嘴巴-备用", "sk-b");
+    disabled.status = ModelProviderStatus::Disabled;
+    dao.insert(new_ctx("test", pool.clone()), &disabled)
+        .await
+        .unwrap();
+
+    // 另一能力的启用记录不得干扰 Tts 的守卫判定
+    let mut asr = create_test_asr_provider("耳朵-启用", "sk-c");
+    asr.status = ModelProviderStatus::Normal;
+    dao.insert(new_ctx("test", pool.clone()), &asr)
+        .await
+        .unwrap();
+
+    let got = dao
+        .find_enabled_provider_by_capability(new_ctx("test", pool.clone()), ModelCapability::Tts)
+        .await
+        .unwrap()
+        .expect("应找到唯一启用的 Tts");
+    assert_eq!(got.id, enabled.id, "必须命中启用的那条，不是停用的");
+
+    // 启用者停用后返回 None（守卫据此放行「切换」）
+    let mut off = got;
+    off.status = ModelProviderStatus::Disabled;
+    dao.update(new_ctx("test", pool.clone()), &off)
+        .await
+        .unwrap();
+    let after = dao
+        .find_enabled_provider_by_capability(new_ctx("test", pool), ModelCapability::Tts)
+        .await
+        .unwrap();
+    assert!(after.is_none(), "唯一启用者停用后应返回 None");
+}
+
 /// config JSON 含 timeout_ms 字段时可正常落库/读出（零 migration 兼容）
 #[sqlx::test]
 async fn test_decision_provider_config_timeout_ms_roundtrip(pool: SqlitePool) {
