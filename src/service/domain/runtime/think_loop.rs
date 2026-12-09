@@ -1,7 +1,7 @@
 //! 共享 think loop 引擎
 //!
 //! `run_think_loop` 是 awaken / sleep_and_settle / summary / intent_analyze
-//! 共用的多轮思考循环，封装：超时控制 + 小脑路由 + 轮级环图驱动。
+//! 共用的多轮思考循环，封装：超时控制 + 思考强度 + 轮级环图驱动。
 //!
 //! ## 轮级环图
 //!
@@ -17,9 +17,8 @@
 //! ```
 //!
 //! 拓扑定义在 [`think_round::blueprint`]，节点实现在 [`think_round::nodes`]。
-//! 本文件只保留小脑路由、超时控制与跨场景共用的策略/指标工具函数。
+//! 本文件只保留思考强度、超时控制与跨场景共用的策略/指标工具函数。
 
-use super::cerebellum_router::{self, RouteDecision};
 use super::think_round::{self, RoundRun};
 use super::thinking_strength;
 use super::types::ThinkLoopResult;
@@ -330,7 +329,7 @@ impl RuntimeDomainImpl {
         let super::types::ThinkLoopParams {
             ctx,
             agent,
-            brain_dal,
+            brain_dal: _brain_dal,
             scene,
             trace_id,
             initial_messages,
@@ -441,129 +440,16 @@ impl RuntimeDomainImpl {
 
         let think_future = async {
             let messages = initial_messages;
-            // 最后一条用户消息：路由的唯一输入；思考强度**不再**只靠它，
-            // 下方另有 `StrengthNodeContext` 把整个节点现场传进去。
+            // 最后一条用户消息：思考强度**不再**只靠它，下方另有
+            // `StrengthNodeContext` 把整个节点现场传进去。
             // ⚠️ compact / summary / settle 的这条 User 其实是整份拼装 Prompt
             // （不是用户原话），已在强度装配里按容量截断并标注语义。
-            // 取 owned String：路由分支要提前 `return` 带走 `messages`，不能同时持有借用。
             let last_user_text: Option<String> = messages.iter().rev().find_map(|m| match m {
                 ChatMessage::User { content } => Some(content.clone()),
-                // 批4 披露②：带图消息取文本 part（防小脑快判断静默跳过）
+                // 带图消息取文本 part（强度装配需要文本）
                 ChatMessage::UserMultimodal { text, .. } => Some(text.clone()),
                 _ => None,
             });
-            // ---- B3 小脑快判断路由（单点接线；四场景自动全覆盖）----
-            // 三层降级全部收敛为「静默跳过 = 现状」：无启用小脑、
-            // 800ms 超时/调用失败、低置信。只有 Direct 会改变流程（提前返回）。
-            if let Some(cerebellum) = brain.cerebellum.as_ref() {
-                log_info!(
-                    &ctx,
-                    "think_loop",
-                    "cerebellum route start, agent={}, provider={}",
-                    agent.po.id,
-                    cerebellum.id,
-                );
-                // 数据源由装配期注入：缺失说明调用方漏配，不能静默回退全局单例
-                let dal = brain_dal.clone().ok_or_else(|| {
-                    err!(Internal, "think_loop: brain_dal 未注入，无法执行小脑路由")
-                })?;
-                let route =
-                    cerebellum_router::route(&ctx, dal, &brain, last_user_text.as_deref()).await;
-                // 门与池是两条独立轨迹，耗时也分两列（合成一个数字会丢掉「谁慢」）
-                let gate_latency_ms = route.gate_latency_ms;
-                let pool_latency_ms = route.pool_latency_ms;
-                let decision = route.decision;
-                // 小脑留痕：结论与降级都要能在思考轨迹里被追问（细因在日志）
-                let (route_decision, route_confidence, route_degraded, route_applied) =
-                    match &decision {
-                        RouteDecision::Direct { confidence, .. } => (
-                            cerebellum_router::CHOICE_TRIVIAL_DIRECT.to_string(),
-                            Some(*confidence),
-                            None,
-                            true,
-                        ),
-                        RouteDecision::Proceed { confidence } => (
-                            cerebellum_router::CHOICE_CORTEX_NEEDED.to_string(),
-                            Some(*confidence),
-                            None,
-                            false,
-                        ),
-                        RouteDecision::Skip { reason } => (
-                            "skip".to_string(),
-                            None,
-                            Some(reason.as_str().to_string()),
-                            false,
-                        ),
-                    };
-                scope.cerebellum(ThinkTraceCerebellum::new(
-                    cerebellum_router::ENTRY_GATE_SCENE,
-                    route_decision,
-                    route_confidence,
-                    route_degraded.as_deref(),
-                    route_applied,
-                    gate_latency_ms,
-                ));
-                log_info!(
-                    &ctx,
-                    "think_loop",
-                    "cerebellum route done, agent={}, direct={}, proceed={}, skip={}",
-                    agent.po.id,
-                    matches!(decision, RouteDecision::Direct { .. }),
-                    matches!(decision, RouteDecision::Proceed { .. }),
-                    matches!(decision, RouteDecision::Skip { .. }),
-                );
-                match decision {
-                    // 入口门判无价值 → 候选池直回：跳过主循环提前返回
-                    RouteDecision::Direct {
-                        content,
-                        confidence,
-                        pool,
-                    } => {
-                        // 第二个决策点留痕（K1）：选出来了记 pool_N，回退记 pool_fallback
-                        let pool_applied =
-                            matches!(&pool, cerebellum_router::PoolReply::Picked { .. });
-                        let (pool_decision, pool_confidence, pool_degraded) = match &pool {
-                            cerebellum_router::PoolReply::Picked { id, confidence } => {
-                                (id.clone(), Some(*confidence), None)
-                            }
-                            cerebellum_router::PoolReply::Fallback { .. } => (
-                                "fallback".to_string(),
-                                None,
-                                Some(cerebellum_router::POOL_FALLBACK_DEGRADED.to_string()),
-                            ),
-                        };
-                        scope.cerebellum(ThinkTraceCerebellum::new(
-                            cerebellum_router::ENTRY_POOL_SCENE,
-                            pool_decision,
-                            pool_confidence,
-                            pool_degraded.as_deref(),
-                            pool_applied,
-                            pool_latency_ms,
-                        ));
-                        log_info!(
-                            &ctx,
-                            "think_loop",
-                            "cerebellum entry pool short-circuit, confidence={}, pool_applied={}",
-                            confidence,
-                            pool_applied
-                        );
-                        trace_finish_guard.set_reason("cerebellum_direct");
-                        return Ok(ThinkLoopResult::Final {
-                            content,
-                            messages,
-                            // 小脑直回没跑思考轮次：绝对轮次停在起点
-                            rounds_used: start_round,
-                        });
-                    }
-                    // 有价值：判了，但没有可执行动作 —— 不注入、不改消息序列。
-                    //
-                    // 路由层不再向 Prompt 推任何内容（K3 删 Inject）：「有价值」本来
-                    // 就等于「按原逻辑跑」，多推一条 System 只会平白多付 token。
-                    RouteDecision::Proceed { .. } => {}
-                    // 静默跳过 = 现状
-                    RouteDecision::Skip { .. } => {}
-                }
-            }
 
             // ---- 思考强度：小脑给相对偏移、按配置基准折算成 0–100 分 ----
             //
@@ -737,11 +623,24 @@ impl RuntimeDomainImpl {
     }
 }
 
+/// 「第 0 案」记账 scene：小脑**装配为空**时的留痕归类
+///
+/// 为什么单独开一个 scene 而不复用业务场景：装配缺失不是「某场景降级」，而是
+/// 「本 run 根本没有小脑」这一上层事实。混进任何业务场景都会把该场景的降级率
+/// 算脏（分母里塞进一批根本没调用过的样本）。
+const BOOTSTRAP_SCENE: &str = "bootstrap";
+
+/// 「第 0 案」记账结论：`brain.cerebellum == None`（未装配 / 未启用小脑模型）
+///
+/// 与「装配了但本场景未触发」严格区分：后者在任何业务 scene 下都不会出现本条，
+/// 前者必然出现 —— 这正是本条留痕要回答的唯一问题。
+const BOOTSTRAP_NOT_ASSEMBLED: &str = "not_assembled";
+
 /// 装配为空时该写的「第 0 案」记账条目（`None` = 装配正常，不写）
 ///
 /// ## 为什么抽成纯函数而不是内联 `if`
 ///
-/// 这条留痕的价值全在「取值对不对」上：scene 写成 `entry_gate` 会把装配缺失
+/// 这条留痕的价值全在「取值对不对」上：scene 写成某个业务场景会把装配缺失
 /// 混进真场景的降级率，`applied = true` 会把「没参与判断」记成「生效」。内联在
 /// `run_think_loop` 里，这些取值只能靠读代码相信 —— 而该函数要 `Brain` +
 /// `RoundDeps` 才能跑起来（`ModelProviderPo` 没有 `Default`，重型 mock 只会让
@@ -752,8 +651,8 @@ impl RuntimeDomainImpl {
 fn bootstrap_not_assembled_item<T>(cerebellum: Option<&T>) -> Option<ThinkTraceCerebellum> {
     cerebellum.is_none().then(|| {
         ThinkTraceCerebellum::new(
-            cerebellum_router::BOOTSTRAP_SCENE,
-            cerebellum_router::BOOTSTRAP_NOT_ASSEMBLED,
+            BOOTSTRAP_SCENE,
+            BOOTSTRAP_NOT_ASSEMBLED,
             None,
             None,
             false,
@@ -891,9 +790,6 @@ mod tests {
         );
         assert_eq!(item.confidence, None, "没有判断就没有置信度");
         assert_eq!(item.latency_ms, None, "没有调用就没有时延");
-        // scene 与既有业务场景不得重叠（否则该场景的降级率被算脏）
-        assert_ne!(item.scene, cerebellum_router::ENTRY_GATE_SCENE);
-        assert_ne!(item.scene, cerebellum_router::ENTRY_POOL_SCENE);
     }
 
     #[test]

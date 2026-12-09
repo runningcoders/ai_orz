@@ -354,7 +354,7 @@ pub fn think_trace_has_memory_entry(scene: &str) -> bool {
 /// 「判了但没改变下游」，`latency_ms` 是 p95 时延的唯一回收点。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ThinkTraceCerebellumDto {
-    /// 场景（entry_gate / entry_pool / thinking_strength.* / memory_relevance /
+    /// 场景（thinking_strength.* / memory_relevance /
     /// skill_relevance / inbox_relevance / chain_reply / bootstrap）
     pub scene: String,
     /// 决策结论（选中的选项 / 分数 / fallback / not_assembled）

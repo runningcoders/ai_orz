@@ -8,7 +8,7 @@
 - [src/pkg/policy/decision/mod.rs](src/pkg/policy/decision/mod.rs) — 决策契约：DecisionRequest / QuestionSpec / DecisionValue / DecisionAnswers / Metrics（含 decisions 答案口）
 - [src/pkg/policy/forms/mod.rs](src/pkg/policy/forms/mod.rs) — 四种决策形态实现类：RankPolicy / PickOnePolicy / ScorePolicy / PresencePolicy（+ Candidate）
 - [src/service/dal/brain.rs](src/service/dal/brain.rs) — BrainDal::decide（唯一执行点：请求 → 协议 → 答案，永不 Err）
-- [src/service/domain/runtime/cerebellum_router.rs](src/service/domain/runtime/cerebellum_router.rs) — PickOnePolicy 的第一个生产用例（三分类翻译）
+- [src/service/domain/runtime/thinking_strength.rs](src/service/domain/runtime/thinking_strength.rs) — `ScorePolicy` 的生产用例（思考强度相对偏移）
 - [src/service/domain/runtime/legacy_awaken/memory_relevance.rs](src/service/domain/runtime/legacy_awaken/memory_relevance.rs) — RankPolicy 的第一个生产用例（检索结果精选）
 - [src/pkg/policy/builtin_scripts.rs](src/pkg/policy/builtin_scripts.rs) — 6 份内置策略脚本源码的唯一代码副本（`builtin.think_exit.script` / `builtin.shell_policy.script` / `builtin.wake_gate.script` / `builtin.message_route.script` / `builtin.compaction.script` / `builtin.collaboration_pressure.script`）
 - [src/pkg/policy/script_registry.rs](src/pkg/policy/script_registry.rs) — 进程级脚本注册表：启动装载、写后全量重载、引擎按名取用
@@ -432,7 +432,7 @@ pub trait DecisionPolicy: Policy {
 | 场景 | 形态 | 业务侧剩余代码 |
 |------|------|----------------|
 | 检索结果精选（`legacy_awaken/memory_relevance.rs`） | `RankPolicy` | `Memory → Candidate` 与 `id → Memory` 两头映射 |
-| 琐碎请求路由（`cerebellum_router.rs`） | `PickOnePolicy` | 选中项 → `Direct` / `Inject` / `Skip` 三分类翻译 |
+| 思考强度（`thinking_strength.rs`） | `ScorePolicy` | 相对偏移 → 按配置基准折算绝对强度 |
 
 > 历史用例：方法技能精选原由 `legacy_awaken/skill_relevance.rs` 承担（与知识精选同为 `RankPolicy`，`WEIGHT_THRESHOLD=0.08` + `keep` 截断）。**该模块已删除**：技能选择已上移到 Phase 1 大脑——意图阶段按本体与任务需要调用 `search_skills` / `search_skill`，精选最多 3 条写进 `IntentAnalysis.related_skills`，Phase 2 按 `skill_id` 自行 `get_skill` 读全文。retrieve 节点不再做技能召回与小脑排序，避免机械填充与意图 JSON 重复。
 

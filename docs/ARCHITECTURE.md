@@ -237,7 +237,7 @@ data/
 |------|------|------|----------|
 | **Brain（容器）** | 聚合根：把「模型能力 + 思考编排 + 记忆」装配成一次可执行的思考环境 | [src/models/brain.rs](src/models/brain.rs#L16-L31) | 持有 model_provider（外部 Cli/Remote 型为 Option）、cerebellum、memories |
 | **Cortex（慢思考 / System Two）** | 多轮工具调用 + 上下文装配 + 收敛判断，真正的「想清楚再动手」 | [src/service/dao/cortex/](src/service/dao/cortex/)（3,797 行 / 9 文件） | 受三层思考预算约束；每轮产出可观测的阶段轨迹 |
-| **Cerebellum（快思考 / System One）** | 首轮模型调用**之前**的亚秒级预判：这条消息要不要惊动 Cortex | [src/service/dao/cerebellum/](src/service/dao/cerebellum/)（563 行）、[src/service/domain/runtime/cerebellum_router.rs](src/service/domain/runtime/cerebellum_router.rs)（519 行） | 两个决策点串行：`entry_gate` 入口门 + `entry_pool` 入口池（只在门判「无价值」时才问）；决策超时缺省 **3000ms**（`chain_reply` 场景级覆盖 5000ms），两个决策点置信阈值各 **0.9**（旧路由的 0.85 随判据重写作废）；降级一律**静默跳过** |
+| **Cerebellum（快思考 / System One）** | 亚秒级结构化判断，按场景给受约束结论（思考强度 / 记忆精选 / 收件箱相关性 / 链深收口） | [src/service/dao/cerebellum/](src/service/dao/cerebellum/)（563 行）、[src/pkg/policy/forms/](src/pkg/policy/forms/) | 场景以 `DecisionPolicy` 形态声明「问什么」，统一走 `BrainDal::decide`；决策超时缺省 **3000ms**（`chain_reply` 场景级覆盖 5000ms）；降级一律**静默走原逻辑** |
 | **Reflex（反射弧）** | 零 I/O 短路：命中即返回，不装载上下文、不调模型 | [src/pkg/think_path/types.rs](src/pkg/think_path/types.rs)（PhaseId） | 七相位之一，属「不思考也能答」的最廉价通道 |
 
 **三层思考预算**（2026-10-31 重构）是这套分层的时间刻度，分别约束三个不同量级的轮次：
@@ -302,7 +302,7 @@ data/
 
 ### 一次唤醒的轨迹链路
 
-触发（QQ / 飞书 / REST / A2A / 定时）→ 两阶段唤醒 → 小脑路由快判断（决定是否惊动 Cortex）→ `think_loop` 轮次循环 → `think_path` 阶段编排（七相位 + 十分区）→ **轮级落盘** → `query_think_traces` 读回 → 前端时间线与轨迹图。
+触发（QQ / 飞书 / REST / A2A / 定时）→ 两阶段唤醒 → 小脑思考强度判断 → `think_loop` 轮次循环 → `think_path` 阶段编排（七相位 + 十分区）→ **轮级落盘** → `query_think_traces` 读回 → 前端时间线与轨迹图。
 
 | 环节 | 落点 | 备注 |
 |------|------|------|
