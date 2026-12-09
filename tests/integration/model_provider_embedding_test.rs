@@ -38,6 +38,8 @@ fn embedding_req(name: &str) -> CreateModelProviderRequest {
         api_flavor: None,
         // Embedding 无推理强度概念：走缺省（= 能力开关关闭）
         thinking_intensity: None,
+        // Embedding 无音色概念：走缺省
+        voice: None,
     }
 }
 

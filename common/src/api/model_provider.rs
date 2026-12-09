@@ -16,7 +16,7 @@ pub struct CreateModelProviderRequest {
     pub name: String,
     /// Provider type
     pub provider_type: ProviderType,
-    /// Model capability (0=Agent 对话/思考, 1=Embedding 向量, 2=Decision 小脑决策)
+    /// Model capability (0=Agent 对话/思考, 1=Embedding 向量, 2=Decision 小脑决策, 3=Asr 语音识别, 4=Tts 语音合成)
     pub capability: ModelCapability,
     /// Model name
     pub model_name: String,
@@ -32,10 +32,11 @@ pub struct CreateModelProviderRequest {
     pub description: Option<String>,
     /// 上下文窗口长度（模型支持的最大 token 数）
     ///
-    /// 用于运行时上下文压缩检测的基准值。**对话类（非 Embedding）模型必填**——
+    /// 用于运行时上下文压缩检测的基准值。**Agent / Decision 模型必填**
+    /// （判据唯一事实源＝`ModelCapability::requires_context_window()`）——
     /// 缺失时压缩阈值无从计算，`ContextOverflowPolicy` 会退化为 threshold=0
     /// （恒不命中），Agent 将永远不会因上下文过长而压缩，只能撑到模型报错。
-    /// Embedding 模型无对话上下文概念，可不填。
+    /// Embedding 与语音模型（Asr / Tts）无 token 上下文窗口，可不填。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_context_length: Option<i32>,
     /// 推荐上下文长度（建议的工作上下文上限，优先作为压缩触发阈值）
@@ -66,6 +67,12 @@ pub struct CreateModelProviderRequest {
     /// 只应对支持该字段的端点配置；具体下发值由平台按下游支持形式转换。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thinking_intensity: Option<ThinkingIntensity>,
+    /// 音色标识（仅 Tts 能力使用，如 `Cherry`；由下游 TTS 服务定义）
+    ///
+    /// 选填：缺省时不落 config，运行时按下游默认音色。仅 Tts 有意义，
+    /// 单值 varchar，无 migration。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub voice: Option<String>,
 }
 
 /// Create Model Provider response
@@ -105,7 +112,7 @@ pub struct ModelProviderListItem {
     pub name: String,
     /// Provider type
     pub provider_type: ProviderType,
-    /// Model capability (0=Agent 对话/思考, 1=Embedding 向量, 2=Decision 小脑决策)
+    /// Model capability (0=Agent 对话/思考, 1=Embedding 向量, 2=Decision 小脑决策, 3=Asr 语音识别, 4=Tts 语音合成)
     pub capability: ModelCapability,
     /// Model name
     pub model_name: String,
@@ -159,7 +166,7 @@ pub struct GetModelProviderResponse {
     pub name: String,
     /// Provider type
     pub provider_type: ProviderType,
-    /// Model capability (0=Agent 对话/思考, 1=Embedding 向量, 2=Decision 小脑决策)
+    /// Model capability (0=Agent 对话/思考, 1=Embedding 向量, 2=Decision 小脑决策, 3=Asr 语音识别, 4=Tts 语音合成)
     pub capability: ModelCapability,
     /// Model name
     pub model_name: String,
@@ -190,6 +197,11 @@ pub struct GetModelProviderResponse {
     /// 默认思考强度（0–100 分，后端读取 config；None = 未配置，不启用该字段）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thinking_intensity: Option<ThinkingIntensity>,
+    /// 音色标识（后端读取 config；None = 未配置）
+    ///
+    /// 仅 Tts 能力有意义；取值由下游 TTS 服务定义，平台只透传不校验。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub voice: Option<String>,
 }
 
 /// Update Model Provider request
@@ -218,8 +230,10 @@ pub struct UpdateModelProviderRequest {
     pub status: Option<i32>,
     /// 上下文窗口长度（模型支持的最大 token 数）
     ///
-    /// None 表示不修改；传入 0 表示清除配置——**对话类（非 Embedding）模型不允许
-    /// 清除**（原因同创建：清除后压缩阈值退化为 0，压缩机制失效），会被拒绝。
+    /// None 表示不修改；传入 0 表示清除配置——**Agent / Decision 模型不允许清除**
+    /// （原因同创建：清除后压缩阈值退化为 0，压缩机制失效），会被拒绝。
+    /// 判据同创建侧，唯一事实源＝`ModelCapability::requires_context_window()`；
+    /// Embedding 与语音模型（Asr / Tts）无 token 上下文窗口，允许清除。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_context_length: Option<i32>,
     /// 推荐上下文长度（建议的工作上下文上限，优先作为压缩触发阈值）
@@ -250,6 +264,13 @@ pub struct UpdateModelProviderRequest {
     /// 存量行为），编辑 UI 恒传当前选值，故不做「None=不变更」语义。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thinking_intensity: Option<ThinkingIntensity>,
+    /// 音色标识（仅 Tts 能力使用）
+    ///
+    /// None 表示不变更（沿 access_mode / supports_vision 先例，**不丢数据**）；
+    /// 传入 trim 后为空的字符串表示清除配置（与本结构 max_context_length 的
+    /// `Some(0)`=清除同构，不引入新语义）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub voice: Option<String>,
 }
 
 /// Update Model Provider response
@@ -261,7 +282,7 @@ pub struct UpdateModelProviderResponse {
     pub name: String,
     /// Provider type
     pub provider_type: ProviderType,
-    /// Model capability (0=Agent 对话/思考, 1=Embedding 向量, 2=Decision 小脑决策)
+    /// Model capability (0=Agent 对话/思考, 1=Embedding 向量, 2=Decision 小脑决策, 3=Asr 语音识别, 4=Tts 语音合成)
     pub capability: ModelCapability,
     /// Model name
     pub model_name: String,
@@ -362,7 +383,7 @@ pub struct ModelProviderQueryRequest {
     /// 按提供方类型查询
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider_type: Option<ProviderType>,
-    /// 按能力类型查询 (0=Agent 对话/思考, 1=Embedding 向量, 2=Decision 小脑决策)
+    /// 按能力类型查询 (0=Agent 对话/思考, 1=Embedding 向量, 2=Decision 小脑决策, 3=Asr 语音识别, 4=Tts 语音合成)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub capability: Option<ModelCapability>,
     /// 按状态查询

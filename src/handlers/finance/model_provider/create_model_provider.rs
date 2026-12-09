@@ -14,7 +14,7 @@ use std::sync::Arc;
 #[register_handler_tool(
     id = "create_model_provider",
     name = "Add Model Provider",
-    description = "Register a model provider (type, capability, model name, api_key, base_url, context lengths) for AI inference and return its id and status. base_url is REQUIRED for every provider except FastEmbed (local embedding): domains differ by billing channel / proxy, so the backend has no default domain. max_context_length is REQUIRED for chat (non-embedding) models: it is the basis of the context-compaction threshold, and omitting it makes the agent never compact its context. An embedding provider may come back Disabled when another embedding provider is already active.",
+    description = "Register a model provider (type, capability, model name, api_key, base_url, context lengths) for AI inference and return its id and status. base_url is REQUIRED for every provider except FastEmbed (local embedding): domains differ by billing channel / proxy, so the backend has no default domain. max_context_length is REQUIRED for Agent / Decision models: it is the basis of the context-compaction threshold, and omitting it makes the agent never compact its context. Embedding and voice models (Asr / Tts) have no token context window, so they are exempt. An embedding provider may come back Disabled when another embedding provider is already active.",
     params = "common::api::CreateModelProviderRequest",
     tags = "admin"
 )]
@@ -80,6 +80,11 @@ pub async fn create_model_provider(
         api_flavor: params.api_flavor,
         // 思考强度（0–100）落 config；None=不启用（请求体不下发该字段，保持存量行为）
         thinking_intensity: params.thinking_intensity,
+        // 音色落 config（仅 Tts 有意义）；空白串视为未配置
+        voice: params
+            .voice
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty()),
         ..Default::default()
     };
     provider_po.set_config(&config);
@@ -127,3 +132,7 @@ pub async fn create_model_provider(
         recommended_context_length: config.recommended_context_length,
     })
 }
+
+#[cfg(test)]
+#[path = "create_model_provider_tests.rs"]
+mod tests;

@@ -32,6 +32,8 @@ fn chat_req(name: &str, access_mode: Option<ModelAccessMode>) -> CreateModelProv
         api_flavor: None,
         // 推理强度不参与本文件断言：走缺省（None = 不下发）
         thinking_intensity: None,
+        // 音色属于 Tts 专属配置，本文件不涉及：走缺省
+        voice: None,
     }
 }
 

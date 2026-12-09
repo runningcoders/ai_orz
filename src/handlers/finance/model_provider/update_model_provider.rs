@@ -13,7 +13,7 @@ use crate::enrich_ctx;
 #[register_handler_tool(
     id = "update_model_provider",
     name = "Update Provider Config",
-    description = "Update a model provider's name, model_name, api_key, base_url, status, or context lengths; only provided fields change. base_url cannot be cleared (except FastEmbed local embedding): the backend has no default domain, so an empty value makes every request fail. For chat (non-embedding) models max_context_length cannot be cleared (it backs the context-compaction threshold). Editing config never triggers a vector rebuild; to change the active embedding model, switch embedding providers explicitly (that path rebuilds vectors). Fails if not found.",
+    description = "Update a model provider's name, model_name, api_key, base_url, status, or context lengths; only provided fields change. base_url cannot be cleared (except FastEmbed local embedding): the backend has no default domain, so an empty value makes every request fail. For Agent / Decision models max_context_length cannot be cleared (it backs the context-compaction threshold); Embedding and voice models (Asr / Tts) have no token context window, so clearing is allowed. Editing config never triggers a vector rebuild; to change the active embedding model, switch embedding providers explicitly (that path rebuilds vectors). Fails if not found.",
     params = "common::api::UpdateModelProviderRequest",
     tags = "admin"
 )]
@@ -130,6 +130,19 @@ pub async fn update_model_provider(
     provider.po.update_config(|cfg| {
         cfg.thinking_intensity = params.thinking_intensity;
     });
+    // 音色 partial update：None=不变更（不丢数据）；Some(trim 后为空)=清除
+    // （与 max_context_length 的 Some(0)=清除同构）。capability 在 update 请求里
+    // 不可变更，故不按能力拒绝——写入对非 Tts 模型无害且不可达。
+    if let Some(voice) = params.voice {
+        let trimmed = voice.trim().to_string();
+        provider.po.update_config(|cfg| {
+            cfg.voice = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            };
+        });
+    }
     // Update modified_by and updated_at
     provider.po.modified_by = ctx.uid();
     provider.po.updated_at = common::constants::utils::current_timestamp_ms();
