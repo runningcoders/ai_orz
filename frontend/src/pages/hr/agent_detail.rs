@@ -2216,6 +2216,8 @@ pub fn HrAgentDetail(id: String) -> Element {
                                                     summary_max_rounds,
                                                     think_timeout_secs,
                                                     compaction_threshold_tokens,
+                                                    prior_messages_limit: 0,
+                                                    memory_recall_top_k: 0,
                                                     // 思考强度整体替换：开关关闭显式回传 None（清空覆盖）
                                                     thinking_intensity: edit_thinking_intensity_enabled()
                                                         .then(|| ThinkingIntensity::new(edit_thinking_intensity())),

@@ -86,6 +86,11 @@ token_budget = 0
 #    src/service/domain/runtime/compaction.rs 的 COMPACTION_CHAIN_* 常量），
 #    这里只兜「回复本身极长」的情况，别再当成总结频率的唯一旋钮。
 compaction_threshold_tokens = 1024
+# 正常唤醒默认注入的前序消息条数（有消息链时含链头）
+# 只给最近窗口；更早的消息由 Agent 用 list_messages 继续前翻 / search_messages 语义检索
+prior_messages_limit = 6
+# 正常唤醒按当前消息语义召回的短期记忆条数（记忆是摘要，不是消息原文）
+memory_recall_top_k = 3
 # 协作压力（Agent 间互发防乒乓：慢性红线 + 新信息回血，见 pkg/collaboration_pressure）
 # 每跳累积 12 点疲劳度；纯文本重复往返第 3 跳进入压力带（随回复注入施压提示词）
 collab_soft_fatigue = 36

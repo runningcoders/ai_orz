@@ -133,6 +133,20 @@ pub struct AgentConfig {
     #[serde(default = "default_agent_compaction_threshold_tokens")]
     pub compaction_threshold_tokens: usize,
 
+    /// 正常唤醒默认注入的前序消息条数（有消息链时含链头）
+    ///
+    /// 只给最近窗口：更早的消息由 Agent 用 `list_messages` 按时间线继续前翻、
+    /// 或 `search_messages` 按语义检索，不再整块预注入。
+    #[serde(default = "default_agent_prior_messages_limit")]
+    pub prior_messages_limit: usize,
+
+    /// 正常唤醒按当前消息语义召回的短期记忆条数
+    ///
+    /// 记忆是摘要而不是消息原文；召回只作辅助判断，更多内容由 Agent 用
+    /// `search_memory` / `query_memory` 自行检索。
+    #[serde(default = "default_agent_memory_recall_top_k")]
+    pub memory_recall_top_k: usize,
+
     /// 协作压力：信息疲劳度软阈值（>= 该值开始随回复注入施压提示词）
     ///
     /// 实际取值看 `common/config/ai_orz.toml` 的 `[agent].collab_soft_fatigue`；
@@ -161,6 +175,8 @@ impl Default for AgentConfig {
             think_timeout_secs: 0,
             token_budget: 0,
             compaction_threshold_tokens: DEFAULT_COMPACTION_THRESHOLD_TOKENS,
+            prior_messages_limit: DEFAULT_PRIOR_MESSAGES_LIMIT,
+            memory_recall_top_k: DEFAULT_MEMORY_RECALL_TOP_K,
             collab_soft_fatigue: 36,
             collab_hard_fatigue: 100,
             collab_hard_window_depth: 8,
@@ -178,6 +194,20 @@ fn default_agent_intent_analyze_max_rounds() -> usize {
 
 fn default_agent_summary_max_rounds() -> usize {
     3
+}
+
+/// 前序消息默认条数：与反射模式同口径
+pub const DEFAULT_PRIOR_MESSAGES_LIMIT: usize = 6;
+
+/// 记忆召回默认条数：与反射模式同口径
+pub const DEFAULT_MEMORY_RECALL_TOP_K: usize = 3;
+
+fn default_agent_prior_messages_limit() -> usize {
+    DEFAULT_PRIOR_MESSAGES_LIMIT
+}
+
+fn default_agent_memory_recall_top_k() -> usize {
+    DEFAULT_MEMORY_RECALL_TOP_K
 }
 
 fn default_agent_collab_soft_fatigue() -> u64 {

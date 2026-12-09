@@ -401,3 +401,53 @@ fn reflex_tail_splits_guidance_and_review_scenes() {
     assert!(!review.contains("本次任务：判断并即时落地"), "{review}");
     assert!(guidance != review, "两套场景词不应相同");
 }
+
+/// 正常唤醒的两种前序口径必须给出各自可执行的继续查询方式。
+#[test]
+fn prior_messages_scope_renders_distinct_guidance() {
+    let mut chain = DefaultPromptBuilder::default();
+    chain.prior_messages(
+        &["ROOT".to_string(), "M1".to_string()],
+        PriorMessageScope::Chain,
+        None,
+    );
+    let chain_text = chain.awaken_user_part();
+    assert!(
+        chain_text.contains("【前序消息（消息链上下文）】"),
+        "{chain_text}"
+    );
+    assert!(
+        chain_text.contains("root_id"),
+        "链分支应引导按 root_id 查整链"
+    );
+    assert!(chain_text.contains("〔链头消息〕"), "{chain_text}");
+
+    let mut conv = DefaultPromptBuilder::default();
+    conv.prior_messages(
+        &["M1".to_string()],
+        PriorMessageScope::Conversation,
+        Some(12345),
+    );
+    let conv_text = conv.awaken_user_part();
+    assert!(
+        conv_text.contains("【前序消息（同会话最近消息）】"),
+        "{conv_text}"
+    );
+    assert!(conv_text.contains("before_timestamp=12345"), "{conv_text}");
+    assert!(conv_text.contains("list_messages"));
+    assert!(conv_text.contains("search_messages"));
+}
+
+/// 记忆摘要必须显式区别消息原文，避免模型把摘要当成完整对话。
+#[test]
+fn memory_recall_block_explains_summary_vs_raw_messages() {
+    let mut builder = DefaultPromptBuilder::default();
+    builder.memory_recall(&["[m1] 某条摘要".to_string()]);
+    let text = builder.awaken_user_part();
+    assert!(text.contains("【相关记忆（摘要）】"), "{text}");
+    assert!(text.contains("摘要，不是消息原文"), "{text}");
+    assert!(text.contains("search_memory"));
+    assert!(text.contains("query_memory"));
+    assert!(text.contains("list_messages"));
+    assert!(text.contains("search_messages"));
+}

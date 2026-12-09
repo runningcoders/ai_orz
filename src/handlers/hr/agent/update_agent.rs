@@ -114,6 +114,8 @@ pub async fn update_agent(
             summary_max_rounds: rc.summary_max_rounds,
             think_timeout_secs: rc.think_timeout_secs,
             compaction_threshold_tokens: rc.compaction_threshold_tokens,
+            prior_messages_limit: rc.prior_messages_limit,
+            memory_recall_top_k: rc.memory_recall_top_k,
             thinking_intensity: rc.thinking_intensity,
         })
     };

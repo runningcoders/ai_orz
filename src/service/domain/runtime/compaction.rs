@@ -369,7 +369,7 @@ fn compact_instruction(with_user_reply: bool) -> String {
     s.push_str("- System 区块：你的**人设 / 灵魂 / 技能方法论 / 回复规则指引**\n");
     s.push_str("- User 区块里的**通用上下文**：【用户画像】、【项目上下文】、【任务上下文】、\n");
     s.push_str("  【工作空间与路径约定】、【思考 Trace ID】\n");
-    s.push_str("- 【历史对话】里的既有记忆条目\n");
+    s.push_str("- 【前序消息】与【相关记忆（摘要）】里的既有条目\n");
     s.push_str("- 任何与**当前这一轮工作**无关的固定说明文字\n\n");
     s.push_str("判断标准很简单：**如果这段内容下一轮还会原样出现，就不要压缩它。**\n\n");
 

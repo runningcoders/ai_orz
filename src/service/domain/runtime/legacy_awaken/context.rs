@@ -28,7 +28,7 @@ use crate::service::domain::runtime::RuntimeDomainImpl;
 use crate::service::domain::runtime::awakening::build_scene_tool_descriptors;
 use crate::service::domain::runtime::inbox::{InboxAnchor, InboxState};
 use crate::service::domain::runtime::lifecycle::LifecycleRuntime;
-use crate::service::domain::runtime::types::{ThinkLoopProgress, ThinkingOptions};
+use crate::service::domain::runtime::types::{ThinkLoopProgress, ThinkingOptions, config_resolve};
 use crate::{models::agent::Agent, models::message::Message};
 use common::enums::ThinkingScene;
 use common::error::Result;
@@ -307,8 +307,10 @@ impl ContextProvider for BusinessProvider {
         let extra_attachment_ids = deps.runtime.inbox_absorbed_attachment_ids();
         let blocks = super::super::awakening::fetch_message_business_blocks(
             &ctx,
+            &deps.agent.po.id,
             &deps.message,
             &extra_attachment_ids,
+            config_resolve::prior_messages_limit(&deps.agent),
         )
         .await;
 
@@ -336,6 +338,7 @@ impl ContextProvider for BusinessProvider {
 
         Ok(json!({
             "message_thread": blocks.thread,
+            "prior": blocks.prior,
             "resource_lines": blocks.resource_lines,
             "vision_parts": blocks.vision_parts,
             "injected_vision_parts": blocks.injected_vision_parts,

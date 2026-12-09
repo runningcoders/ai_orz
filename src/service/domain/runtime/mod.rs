@@ -522,14 +522,15 @@ pub(crate) trait RuntimeMemoryContext: RuntimeMemory {
     /// 沉淀 Prompt 的「近期已沉淀记忆」参考
     async fn query_settled_reference(&self, ctx: RequestContext, agent_id: &str) -> Vec<String>;
 
-    /// 按锚点时间加载短期记忆索引窗口
-    async fn load_memory_index_window(
+    /// 正常唤醒按当前消息 + 前序消息语义召回的短期记忆摘要
+    async fn recall_message_memories(
         &self,
         ctx: RequestContext,
         agent_id: &str,
-        anchor_ts: i64,
-        budget_tokens: usize,
-    ) -> Result<Vec<Memory>>;
+        message: &crate::models::message::Message,
+        prior: &[String],
+        top_k: usize,
+    ) -> Vec<String>;
 
     /// 简单轮次原文记账（返回写入的记忆 id）
     async fn persist_turn_memory(

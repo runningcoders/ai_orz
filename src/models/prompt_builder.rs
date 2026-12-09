@@ -41,6 +41,16 @@ pub enum ReflexPromptScene {
     Review,
 }
 
+/// 前序消息的取数口径（决定提示词里如何引导 Agent 继续翻找）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum PriorMessageScope {
+    /// 当前消息属于一条消息链：首条是链头，其余是链内最近消息
+    #[default]
+    Chain,
+    /// 无消息链：同会话最近 N 条前序消息
+    Conversation,
+}
+
 /// 把同一次场景编排的所有上下文收在一个值对象里，既避免 trait 方法参数膨胀，
 /// 也让新增上下文块时调用方与实现方的改动集中在一处。字段均为借用，不拥有数据。
 #[derive(Debug, Clone, Default)]
@@ -153,6 +163,34 @@ pub trait PromptBuilder: Send + Sync {
     /// 第一条恒为链头消息（话题起点，信息量最大），其余为链内最近几条（时间正序）。
     /// 默认实现为空（不影响 sleep / summary 等场景）。
     fn message_thread(&mut self, items: &[String]) {
+        let _ = items;
+    }
+
+    /// 设置【前序消息】参考区块（正常唤醒专用）
+    ///
+    /// 与 [`Self::message_thread`] 的区别：这里是统一入口，`scope` 决定文案——
+    /// 有消息链走链（链头 + 最近 N-1），无链走同会话最近 N 条。
+    /// `oldest_ts_ms` 是最早一条前序消息的时间，供提示词引导 Agent 用
+    /// `list_messages(before_timestamp=...)` 继续前翻。
+    ///
+    /// 默认实现为空（reflex / settle / summary 不渲染该区块）。
+    fn prior_messages(
+        &mut self,
+        items: &[String],
+        scope: PriorMessageScope,
+        oldest_ts_ms: Option<i64>,
+    ) {
+        let _ = (items, scope, oldest_ts_ms);
+    }
+
+    /// 设置【相关记忆（摘要）】区块（正常唤醒专用）
+    ///
+    /// 当前消息语义召回的少量短期记忆摘要。必须让模型明确：这是摘要不是消息原文，
+    /// 更多记忆用 `search_memory` / `query_memory`，原文用 `list_messages` /
+    /// `search_messages`。
+    ///
+    /// 默认实现为空（reflex / settle / summary 不渲染该区块）。
+    fn memory_recall(&mut self, items: &[String]) {
         let _ = items;
     }
 
@@ -293,6 +331,12 @@ pub trait PromptBuilder: Send + Sync {
     /// 消息链（话题讨论区）的头消息 + 最近几条消息，放在【当前消息】之前。
     /// 默认实现为空（其他 Builder 不渲染此区块）。
     fn push_message_thread(&self, _out: &mut String) {}
+
+    /// 正常唤醒【前序消息】区块渲染（默认空：reflex / settle / summary 不渲染）
+    fn push_prior_messages(&self, _out: &mut String) {}
+
+    /// 正常唤醒【相关记忆（摘要）】区块渲染（默认空）
+    fn push_memory_recall(&self, _out: &mut String) {}
 
     /// Awaken 场景的 System 部分：人设 + 技能方法论 + 回复规则指引
     ///

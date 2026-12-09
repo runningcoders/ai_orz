@@ -5,13 +5,16 @@
 //! - 消息按“发给本 Agent + `(project_id, task_id)`”过滤取最近几条：旁路上下文按
 //!   Agent 隔离，别的主体的对话不混进来；需要更早/更多消息由 Agent 自己调
 //!   `list_messages` 等 neural 工具按需查询；
-//! - 短期记忆走 `MemorySearch` 的 FTS5 + 向量融合召回，替代主唤醒的纯 RecentFirst
-//!   时间窗——「最近」不等于「相关」，快决策尤其需要相关片段；
+//! - 前序消息 / 相关短期记忆与正常唤醒**共用同一套 builder 区块与引导词**：
+//!   本模块只负责取数并喂给 `fill_prompt_base`，不再自己渲染同上下文消息/记忆块，
+//!   避免同一批数据在 base 与专属 section 各渲染一遍；
+//! - 短期记忆走 `MemorySearch` 的 FTS5 + 向量融合召回（关键词来自游戏名/技能名/
+//!   刺激文本），宽召回 20 条候选池、最终保留 `SHORT_TERM_TOP_K` 条；
 //! - 长期知识按游戏名 / 技能名关键词 + tags 过滤 `KnowledgeNode`，关联知识取
 //!   `Relation` 类型；game_id 不在记忆表里，不为此加字段（关键词/tags 已够）。
 //!
-//! 两条链路消费同一份数据但渲染不同：旁路大脑吃 base 区块 + 专属区块，小脑吃
-//! `ContextBundle` 的分块文本并按容量自截（手册是核心判据，注册在最前）。
+//! `render_lines()` 只渲染反射独有的知识/关联块，进旁路大脑的专属 section；
+//! 小脑走脚本 `mem_*`，不吃这段文本。
 
 use crate::models::memory::Memory;
 use crate::pkg::RequestContext;
@@ -30,46 +33,57 @@ const KNOWLEDGE_TOP_K: usize = 5;
 /// 关键词最多取几个（再多只会稀释召回）
 const MAX_KEYWORDS: usize = 6;
 
+/// 反射专项知识块的检索引导：告诉旁路大脑知识/关联块只是线索，更多用工具展开。
+///
+/// 前序消息 / 相关记忆已走正常链路的共享区块（含各自的「窗口外怎么查」引导），
+/// 这里只补反射独有的知识/关联块该怎么追，避免同一句工具说明重复两遍。
+const RETRIEVAL_HINT: &str = "\
+## 按需检索（知识/关联）
+上面只给了少量相关线索，不是全量。\
+【前序消息】按「发给我 + 当前项目/任务」取最近节选，前翻请保持 to_id / project_id / task_id 过滤；\
+要按实体/关系展开图谱用 `search_memory`（seed_node_ids / traversal_depth）；\
+要按条件精确取条目用 `query_memory`（按 `[...]` 内 ID）。";
+
 /// 反射上下文数据包：渲染好的行，调用方按场景消费
 #[derive(Debug, Default, Clone)]
 pub(crate) struct ReflexContextPack {
     /// 发给本 Agent 的同 `(project_id, task_id)` 最近消息（时间正序，渲染成行）
+    ///
+    /// 交给共享 builder 的 `prior_messages` 区块渲染，与正常唤醒同文案。
     pub(crate) recent_messages: Vec<String>,
-    /// 相关性过滤后的短期记忆（保留原始值，供 base 的记忆索引档位渲染）
-    pub(crate) short_term: Vec<Memory>,
-    /// 当前游戏 / 技能相关的长期知识行
+    /// 最早一条前序消息的时间（毫秒），供 `list_messages(before_timestamp)` 前翻
+    pub(crate) recent_oldest_ts_ms: Option<i64>,
+    /// 相关性过滤后的短期记忆摘要行（交给共享 builder 的 `memory_recall` 区块）
+    pub(crate) short_term_summaries: Vec<String>,
+    /// 当前游戏 / 技能相关的长期知识行（反射独有）
     pub(crate) knowledge: Vec<String>,
-    /// 关联知识（图谱 Relation）行
+    /// 关联知识（图谱 Relation）行（反射独有）
     pub(crate) related: Vec<String>,
 }
 
 impl ReflexContextPack {
-    /// 短期记忆的渲染行（供小脑按块注册，容量不足时整块可砍）
-    pub(crate) fn short_term_lines(&self) -> Vec<String> {
-        memory_lines(&self.short_term, SHORT_TERM_TOP_K)
-    }
-
-    /// 渲染成小脑 `state` 可消费的分块文本（不含手册，手册由决策层前置注册）
+    /// 渲染反射**独有**的知识/关联块（前序消息与相关记忆已交由共享 builder 区块渲染）
+    ///
+    /// 只进旁路大脑的「同上下文消息与记忆」section；小脑走脚本 `mem_*`，不吃这段文本。
     pub(crate) fn render_lines(&self) -> String {
         let mut blocks: Vec<(&str, &[String])> = Vec::new();
-        if !self.recent_messages.is_empty() {
-            blocks.push(("同上下文最近消息", &self.recent_messages));
-        }
-        let short_lines = self.short_term_lines();
-        if !short_lines.is_empty() {
-            blocks.push(("相关短期记忆", &short_lines));
-        }
         if !self.knowledge.is_empty() {
             blocks.push(("相关长期知识", &self.knowledge));
         }
         if !self.related.is_empty() {
             blocks.push(("关联知识", &self.related));
         }
-        blocks
+        let mut text = blocks
             .into_iter()
             .map(|(title, lines)| format!("## {title}\n{}", lines.join("\n")))
             .collect::<Vec<_>>()
-            .join("\n\n")
+            .join("\n\n");
+        // 引导恒在：即使两块取数都降级为空，大脑也要知道该用哪个工具现查。
+        if !text.is_empty() {
+            text.push_str("\n\n");
+        }
+        text.push_str(RETRIEVAL_HINT);
+        text
     }
 }
 
@@ -140,6 +154,9 @@ impl RuntimeDomainImpl {
             .query(ctx.clone(), msg_query)
             .await
         {
+            // 最早一条（正序后首条）的时间，供共享【前序消息】块的前翻引导使用。
+            // 注意在 rev 之前取——查询是 created_at DESC，末条才是窗口内最早的。
+            pack.recent_oldest_ts_ms = messages.last().map(|m| m.po.created_at);
             pack.recent_messages = messages
                 .into_iter()
                 .rev() // 倒序取、正序渲染
@@ -170,7 +187,13 @@ impl RuntimeDomainImpl {
                 )
                 .await
             {
-                pack.short_term = memories;
+                // 摘要行交给共享【相关记忆（摘要）】区块渲染，不再走老【历史对话】索引块。
+                // 宽召回 20 条是候选池，最终保留 SHORT_TERM_TOP_K 条（与正常链路 top_k 同口径）。
+                pack.short_term_summaries = memories
+                    .iter()
+                    .filter_map(|m| m.to_prompt_summary())
+                    .take(SHORT_TERM_TOP_K)
+                    .collect();
             }
 
             // 3. 长期知识 + 4. 关联知识：game 关键词 + 技能名 tags 过滤
@@ -233,17 +256,36 @@ mod tests {
     }
 
     #[test]
-    fn render_lines_skips_empty_blocks() {
+    fn render_lines_only_keeps_reflex_specific_blocks() {
         let pack = ReflexContextPack {
             recent_messages: vec!["- user: 往前走".to_string()],
-            short_term: Vec::new(),
+            recent_oldest_ts_ms: Some(123),
+            short_term_summaries: vec!["- 摘要 A".to_string()],
             knowledge: vec!["- 知识节点 A".to_string()],
             related: Vec::new(),
         };
         let text = pack.render_lines();
-        assert!(text.contains("## 同上下文最近消息"));
         assert!(text.contains("## 相关长期知识"));
         assert!(!text.contains("## 关联知识"), "空块不能产出裸标题");
-        assert!(!text.contains("## 相关短期记忆"));
+        // 消息 / 短期记忆已交由共享 builder 区块渲染，这里绝不能再出现一遍
+        assert!(!text.contains("同上下文最近消息"));
+        assert!(!text.contains("相关短期记忆"));
+        assert!(!text.contains("摘要 A"));
+        assert!(!text.contains("往前走"));
+        // 引导只补反射独有的知识/关联块，不重复共享块已写的工具说明
+        assert!(text.contains("## 按需检索（知识/关联）"));
+        assert!(text.contains("`search_memory`"));
+        assert!(text.contains("`query_memory`"));
+        assert!(!text.contains("`list_messages`"));
+    }
+
+    #[test]
+    fn render_lines_keeps_retrieval_hint_when_all_blocks_empty() {
+        let text = ReflexContextPack::default().render_lines();
+        assert!(
+            text.contains("## 按需检索（知识/关联）"),
+            "取数全降级为空时也要留下检索引导"
+        );
+        assert!(!text.contains("## 相关长期知识"));
     }
 }

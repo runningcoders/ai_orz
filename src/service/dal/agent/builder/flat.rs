@@ -180,6 +180,21 @@ impl crate::models::prompt_builder::PromptBuilder for FlatPromptBuilder {
         self.inner.history(memories);
     }
 
+    /// 正常唤醒的前序消息与语义召回必须转发：`build()` 走 `inner.awaken_user_part()`，
+    /// 走 trait 默认空实现会让 Cli / Remote Agent 静默丢掉这两个区块。
+    fn prior_messages(
+        &mut self,
+        items: &[String],
+        scope: crate::models::prompt_builder::PriorMessageScope,
+        oldest_ts_ms: Option<i64>,
+    ) {
+        self.inner.prior_messages(items, scope, oldest_ts_ms);
+    }
+
+    fn memory_recall(&mut self, items: &[String]) {
+        self.inner.memory_recall(items);
+    }
+
     /// 记忆索引计划必须转发：`build()` 用的是 `inner.awaken_user_part()`，
     /// 走 trait 默认空实现会让 A2A / Codex Agent 静默退回名义预算兜底
     /// （无 T0 锚点、不标相对时间、按字符而非 token 计价），索引块形状与
@@ -473,5 +488,29 @@ mod tests {
             prompt.contains("追加：先给我大纲"),
             "追加输入必须转发进扁平 Prompt"
         );
+    }
+
+    /// 外部 Agent（Cli / Remote）也必须看到正常链路的前序消息与记忆摘要：
+    /// FlatPromptBuilder 走 trait 默认空实现会静默吞掉这两个区块。
+    #[test]
+    fn forwards_prior_messages_and_memory_recall_into_flat_prompt() {
+        use crate::models::prompt_builder::{PriorMessageScope, PromptBuilder};
+
+        let mut builder = FlatPromptBuilder::new();
+        builder.prior_messages(
+            &["MSG1".to_string()],
+            PriorMessageScope::Conversation,
+            Some(99),
+        );
+        builder.memory_recall(&["[m1] 摘要".to_string()]);
+        let prompt = builder.build();
+        assert!(
+            prompt.contains("【前序消息（同会话最近消息）】"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("MSG1"), "{prompt}");
+        assert!(prompt.contains("before_timestamp=99"), "{prompt}");
+        assert!(prompt.contains("【相关记忆（摘要）】"), "{prompt}");
+        assert!(prompt.contains("[m1] 摘要"), "{prompt}");
     }
 }

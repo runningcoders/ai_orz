@@ -54,6 +54,8 @@ fn build_rc_info(rounds: usize) -> AgentRuntimeConfigInfo {
         summary_max_rounds: 3,
         think_timeout_secs: 120,
         compaction_threshold_tokens: common::config::DEFAULT_COMPACTION_THRESHOLD_TOKENS,
+        prior_messages_limit: 0,
+        memory_recall_top_k: 0,
         thinking_intensity: Some(common::enums::ThinkingIntensity::MAX),
     }
 }

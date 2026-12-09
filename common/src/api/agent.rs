@@ -199,6 +199,12 @@ pub struct AgentRuntimeConfigInfo {
     /// 判据不依赖该字段，调大它不会让有工具链的轮次退化成全部原文记账。
     #[serde(default = "default_compaction_threshold_tokens")]
     pub compaction_threshold_tokens: usize,
+    /// 正常唤醒默认注入的前序消息条数（0 = 使用系统配置）
+    #[serde(default)]
+    pub prior_messages_limit: usize,
+    /// 正常唤醒语义召回的记忆条数（0 = 使用系统配置）
+    #[serde(default)]
+    pub memory_recall_top_k: usize,
     /// 思考强度覆盖（0–100 分，None = 跟随 Provider 基准）
     ///
     /// 仅在 Provider 已配置 `thinking_intensity` 时生效（Provider 未配置视为

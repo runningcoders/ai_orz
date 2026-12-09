@@ -32,7 +32,7 @@ use crate::models::memory::{
     MEMORY_INDEX_NOMINAL_CONTEXT_TOKENS, Memory, MemoryIndexPlan, memory_index_budget_tokens,
 };
 use crate::models::message::Message;
-use crate::models::prompt_builder::ReflexPromptInput;
+use crate::models::prompt_builder::{PriorMessageScope, ReflexPromptInput};
 use crate::models::skill::SkillPo;
 use crate::models::user::UserPo;
 use crate::pkg::text_budget::{self, tokens_of};
@@ -127,6 +127,14 @@ pub struct DefaultPromptBuilder {
     past_memories: Vec<String>,
     /// 消息链参考条目（仅 awaken 场景：首条=链头消息，其余=链内最近几条）
     message_thread: Vec<String>,
+    /// 前序消息参考条目（正常唤醒统一入口：链内或同会话最近 N 条）
+    prior_messages: Vec<String>,
+    /// 前序消息取数口径（决定提示词文案）
+    prior_scope: PriorMessageScope,
+    /// 最早一条前序消息的时间（毫秒），供 `list_messages(before_timestamp)` 前翻
+    prior_oldest_ts_ms: Option<i64>,
+    /// 相关记忆（摘要）渲染行（正常唤醒：按当前消息语义召回）
+    memory_recall: Vec<String>,
     /// 当前用户消息
     current_message: Option<String>,
     /// 当前消息视觉图像 parts（仅 awaken 场景：awakening 预解析注入，
@@ -436,6 +444,23 @@ impl crate::models::prompt_builder::PromptBuilder for DefaultPromptBuilder {
     fn message_thread(&mut self, items: &[String]) {
         self.message_thread.clear();
         self.message_thread.extend_from_slice(items);
+    }
+
+    fn prior_messages(
+        &mut self,
+        items: &[String],
+        scope: PriorMessageScope,
+        oldest_ts_ms: Option<i64>,
+    ) {
+        self.prior_messages.clear();
+        self.prior_messages.extend_from_slice(items);
+        self.prior_scope = scope;
+        self.prior_oldest_ts_ms = oldest_ts_ms;
+    }
+
+    fn memory_recall(&mut self, items: &[String]) {
+        self.memory_recall.clear();
+        self.memory_recall.extend_from_slice(items);
     }
 
     fn current_message(&mut self, message: &Message) {
@@ -863,10 +888,11 @@ impl crate::models::prompt_builder::PromptBuilder for DefaultPromptBuilder {
         s.push_str("§0. 先审题再回答（3 步必走，用时 <1% 注意力）：\n");
         s.push_str("   ① 理解意图 + 消歧：判断用户当前这句话在问什么/想做什么。\n");
         s.push_str(
-            "      若出现「这、它、那个、上次、之前」这类代词，去【历史对话】/【上下文】区块里找对应的具体对象，\n",
+            "      若出现「这、它、那个、上次、之前」这类代词，去【前序消息】/【相关记忆（摘要）】/【上下文】区块里找对应的具体对象，\n",
         );
         s.push_str(
-            "      索引行只保留摘要片段，定位到条目后用 `query_memory` 的 `ids` 按 `[...]` 内 ID 展开全文。\n",
+            "      区块只给最近窗口：更早的消息原文用 `list_messages` / `search_messages` 查，\n\
+                 记忆摘要用 `search_memory` / `query_memory`，定位后按 `[...]` 内 ID 展开全文。\n",
         );
         s.push_str("      没找到就问用户澄清，不要猜。\n");
         s.push_str(
@@ -1054,7 +1080,79 @@ impl crate::models::prompt_builder::PromptBuilder for DefaultPromptBuilder {
         out.push('\n');
     }
 
-    /// 渲染【消息链上下文】参考区块（awaken 场景专用）
+    /// 渲染【前序消息】区块（正常唤醒专用，链 / 同会话两套文案）
+    fn push_prior_messages(&self, out: &mut String) {
+        if self.prior_messages.is_empty() {
+            return;
+        }
+        match self.prior_scope {
+            PriorMessageScope::Chain => {
+                out.push_str("【前序消息（消息链上下文）】\n");
+                out.push_str(&format!(
+                    "当前消息属于一条消息链，以下是链内消息的节选，共 {} 条：\
+                     第一条是链头消息（话题起点，包含话题的完整背景，信息量最大），\
+                     其余是链内最近的若干条消息（按时间正序排列）。\n\
+                     如需查看链内未列出的其它消息，用 list_messages 工具传 \
+                     root_id（取【当前消息】中的【消息链】字段值）查询整条链；\
+                     按主题找同类讨论用 search_messages。\n\n",
+                    self.prior_messages.len()
+                ));
+                for (idx, item) in self.prior_messages.iter().enumerate() {
+                    if idx == 0 {
+                        out.push_str("〔链头消息〕\n");
+                    } else if idx == 1 {
+                        out.push_str("〔链内近期消息〕\n");
+                    }
+                    out.push_str(item);
+                    out.push_str("\n\n");
+                }
+            }
+            PriorMessageScope::Conversation => {
+                out.push_str("【前序消息（同会话最近消息）】\n");
+                out.push_str(&format!(
+                    "以下是同会话最近 {} 条前序消息（按时间正序排列）。\
+                     更早的消息**没有**注入，不要假定自己已经看到完整历史。\n\
+                     需要继续往前翻：用 list_messages 传 before_timestamp={}\
+                     （并保持当前会话的过滤条件：project_id / task_id / participants），\
+                     分页向前取更早消息；\
+                     按主题找历史消息用 search_messages。\n\
+                     注意：消息原文只能用 list_messages / search_messages 查；\
+                     记忆是摘要，用 search_memory / query_memory 查。\n\n",
+                    self.prior_messages.len(),
+                    self.prior_oldest_ts_ms
+                        .map(|ts| ts.to_string())
+                        .unwrap_or_else(|| "<最早一条消息的 created_at 毫秒>".to_string())
+                ));
+                for item in &self.prior_messages {
+                    out.push_str(item);
+                    out.push_str("\n\n");
+                }
+            }
+        }
+    }
+
+    /// 渲染【相关记忆（摘要）】区块（正常唤醒专用）
+    fn push_memory_recall(&self, out: &mut String) {
+        if self.memory_recall.is_empty() {
+            return;
+        }
+        out.push_str("【相关记忆（摘要）】\n");
+        out.push_str(&format!(
+            "以下是根据【当前消息】语义召回的 {} 条记忆摘要（按相关度排序）。\
+             它们**是摘要，不是消息原文**，只作辅助判断，不是当前待办。\n\
+             需要更多记忆时用 search_memory 检索、query_memory 按条件精确查询；\
+             需要原文细节时用 list_messages / search_messages 查消息。\n\n",
+            self.memory_recall.len()
+        ));
+        for item in &self.memory_recall {
+            out.push_str("- ");
+            out.push_str(item);
+            out.push('\n');
+        }
+        out.push('\n');
+    }
+
+    /// 渲染【消息链上下文】参考区块（reflex / 历史调用方专用；正常唤醒走 prior_messages）
     ///
     /// 条目由调用方（awakening）装配：首条=链头消息（话题起点，信息量最大），
     /// 其余=链内最近几条（时间正序）。区块显式说清消息来源与查询方式：
@@ -1100,6 +1198,8 @@ impl crate::models::prompt_builder::PromptBuilder for DefaultPromptBuilder {
     fn awaken_user_part(&self) -> String {
         let mut s = String::new();
         s.push_str(&self.build_common_context_sections());
+        // 正常唤醒：语义召回的记忆摘要（reflex 不传该区块，行为不变）
+        self.push_memory_recall(&mut s);
         // 压缩结果与【历史对话】互斥：有压缩结果时调用方不会装配 history
         // （内容都已在摘要里，再查一遍纯属重复占用预算）
         if let Some(summary) = &self.compacted_context {
@@ -1156,7 +1256,10 @@ impl crate::models::prompt_builder::PromptBuilder for DefaultPromptBuilder {
             s.push_str(&prior_section);
         }
         // 消息链上下文：紧贴【当前消息】语义群，链头稳定、尾部追加
+        // （仅 reflex / 历史调用方传值；正常唤醒走下方 unified prior_messages）
         self.push_message_thread(&mut s);
+        // 正常唤醒统一前序消息区块：有链=链头+N-1，无链=同会话最近 N 条
+        self.push_prior_messages(&mut s);
         if !self.tool_failures.is_empty() {
             s.push_str("【工具失败警告】\n");
             s.push_str("以下工具近期失败次数较多，请谨慎使用或考虑替代方案：\n");
@@ -2118,7 +2221,8 @@ fn push_intent_analyze_instructions(result: &mut String) {
     result.push_str("意图类型写入 intent_type 字段；置信度 0.0~1.0 自己打分写入 confidence。\n\n");
 
     result.push_str("### Step 2：指代与上下文消歧\n");
-    result.push_str("1. 仔细读【历史对话】+【项目/任务上下文】+【用户画像】\n");
+    result
+        .push_str("1. 仔细读【前序消息】+【相关记忆（摘要）】+【项目/任务上下文】+【用户画像】\n");
     result.push_str("2. 找【当前消息】中的指代短语：这/那/上次/那个/他/按之前定的来 等\n");
     result.push_str("3. 在思考中把每个指代对应到具体对象（project_id/task_id/message_id/某个人物…），写进 resolutions 数组，每条格式：\"\\\"XXX\\\" → YYY\"\n");
     result.push_str("4. 读完所有上下文仍无法确定 → 写进 need_clarification，不要硬猜\n\n");
@@ -2147,6 +2251,7 @@ fn push_intent_analyze_instructions(result: &mut String) {
     result.push_str("- 结构化条件用 query_memory（tags / node_type / task_id / 属性过滤）精确定位；冷启动用 recommend_seed_nodes(topic=用户问题主题) 拿种子再展开\n");
     result.push_str("- 用户认知：user_id 在 node_name 末尾的全角括号里；先 search_memory(keyword=user_id 用户认知, tags=[\"user_context\"], node_type=concept/preference)，再按相关关系展开；user_id 必须精确匹配，别把 user_123 当成 123\n\n");
     result.push_str("4.2 多轮检索：\n");
+    result.push_str("- **工具分工**：消息原文只能靠 `list_messages`（按时间线继续前翻）/ `search_messages`（语义 / 关键词）查；记忆摘要用 `search_memory` / `query_memory`，再按 `[...]` 内 ID 展开全文。两者不是一回事，别拿记忆摘要当消息原文\n");
     result.push_str("- 用 Step 3 的关键词组合检索短期记忆与知识图谱；第一批不够相关就换组关键词再搜一轮，不要一次不中就放弃\n");
     result
         .push_str("- 必要时用 list_messages 补最近对话中用户的类似需求与你之前给过的承诺或结论\n");
