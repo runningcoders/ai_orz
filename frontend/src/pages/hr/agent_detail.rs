@@ -464,6 +464,9 @@ pub fn HrAgentDetail(id: String) -> Element {
     let mut edit_summary_max_rounds = use_signal(String::new);
     let mut edit_think_timeout_secs = use_signal(String::new);
     let mut edit_compaction_threshold_tokens = use_signal(String::new);
+    // 前序消息注入条数 / 语义记忆召回条数（0 = 跟随系统配置；回填 Agent 覆盖现值，不恒写 0）
+    let mut edit_prior_messages_limit = use_signal(String::new);
+    let mut edit_memory_recall_top_k = use_signal(String::new);
     // 思考强度覆盖（未启用 = 不覆盖，跟随 Provider 基准）
     let mut edit_thinking_intensity_enabled = use_signal(|| false);
     let mut edit_thinking_intensity = use_signal(|| ThinkingIntensity::DEFAULT.score());
@@ -1041,6 +1044,14 @@ pub fn HrAgentDetail(id: String) -> Element {
                                     );
                                     edit_compaction_threshold_tokens.set(
                                         rc.map(|r| r.compaction_threshold_tokens.to_string()).unwrap_or_else(|| "1024".to_string()),
+                                    );
+                                    // 回填两项现值：读 Agent 自己的 runtime_config（未覆盖时后端给 0 = 跟随系统），
+                                    // 不再恒写常量 0，否则任何一次保存都会静默清掉 Agent 级覆盖
+                                    edit_prior_messages_limit.set(
+                                        rc.map(|r| r.prior_messages_limit.to_string()).unwrap_or_else(|| "0".to_string()),
+                                    );
+                                    edit_memory_recall_top_k.set(
+                                        rc.map(|r| r.memory_recall_top_k.to_string()).unwrap_or_else(|| "0".to_string()),
                                     );
                                     // 回显思考强度：未覆盖 = 开关关闭，滑块落在平台默认分
                                     let intensity = rc.and_then(|r| r.thinking_intensity);
@@ -2201,6 +2212,16 @@ pub fn HrAgentDetail(id: String) -> Element {
                                                 .trim()
                                                 .parse::<usize>()
                                                 .unwrap_or(0);
+                                            // 两项同样取表单状态：未覆盖时表单里就是 0（= 跟随系统），
+                                            // 有覆盖时是回填的现值 —— 用户没碰也原样保留，不再恒写 0
+                                            let prior_messages_limit = edit_prior_messages_limit()
+                                                .trim()
+                                                .parse::<usize>()
+                                                .unwrap_or(0);
+                                            let memory_recall_top_k = edit_memory_recall_top_k()
+                                                .trim()
+                                                .parse::<usize>()
+                                                .unwrap_or(0);
                                             let req = UpdateAgentRequest {
                                                 id: id_for_submit.clone(),
                                                 name: Some(name),
@@ -2216,8 +2237,8 @@ pub fn HrAgentDetail(id: String) -> Element {
                                                     summary_max_rounds,
                                                     think_timeout_secs,
                                                     compaction_threshold_tokens,
-                                                    prior_messages_limit: 0,
-                                                    memory_recall_top_k: 0,
+                                                    prior_messages_limit,
+                                                    memory_recall_top_k,
                                                     // 思考强度整体替换：开关关闭显式回传 None（清空覆盖）
                                                     thinking_intensity: edit_thinking_intensity_enabled()
                                                         .then(|| ThinkingIntensity::new(edit_thinking_intensity())),
@@ -2420,75 +2441,105 @@ pub fn HrAgentDetail(id: String) -> Element {
                                         }
                                     }
                                 }
-                                // 运行时配置分区
-                                div { class: "pt-2 border-t border-base-300" }
-                                div { class: "form-control w-full",
-                                    label { class: "label",
-                                        span { class: "label-text font-medium", "单任务唤醒次数" }
-                                        span { class: "label-text-alt text-base-content/60", "单任务内唤醒次数上限" }
+                                // 运行时配置：Agent 级覆盖统一归拢为一个默认收起的独立区块
+                                // ——收起只影响可见性：控件仍在同一表单模型里，收起态保存同样提交
+                                details { class: "collapse collapse-arrow bg-base-200 rounded-lg",
+                                    summary { class: "collapse-title text-sm min-h-0 py-2",
+                                        span { class: "font-medium", "运行时配置 · Agent 覆盖" }
+                                        span { class: "ml-2 text-xs font-normal text-base-content/60",
+                                            "唤醒 {edit_max_thinking_depth} · 思考总轮次 {edit_max_thinking_rounds} · 前序消息 {edit_prior_messages_limit} · 记忆召回 {edit_memory_recall_top_k}（0 = 跟随系统）"
+                                        }
                                     }
-                                    input { class: "input input-bordered w-full", r#type: "number",
-                                        value: "{edit_max_thinking_depth}",
-                                        oninput: move |e| edit_max_thinking_depth.set(e.value()),
-                                        placeholder: "365" }
-                                }
-                                div { class: "form-control w-full",
-                                    label { class: "label",
-                                        span { class: "label-text font-medium", "思考总轮次（单次唤醒累计）" }
-                                        span { class: "label-text-alt text-base-content/60", "0 = 系统默认" }
+                                    div { class: "collapse-content space-y-4",
+                                        div { class: "form-control w-full",
+                                            label { class: "label",
+                                                span { class: "label-text font-medium", "单任务唤醒次数" }
+                                                span { class: "label-text-alt text-base-content/60", "单任务内唤醒次数上限" }
+                                            }
+                                            input { class: "input input-bordered w-full", r#type: "number",
+                                                value: "{edit_max_thinking_depth}",
+                                                oninput: move |e| edit_max_thinking_depth.set(e.value()),
+                                                placeholder: "365" }
+                                        }
+                                        div { class: "form-control w-full",
+                                            label { class: "label",
+                                                span { class: "label-text font-medium", "思考总轮次（单次唤醒累计）" }
+                                                span { class: "label-text-alt text-base-content/60", "0 = 系统默认" }
+                                            }
+                                            input { class: "input input-bordered w-full", r#type: "number",
+                                                value: "{edit_max_thinking_rounds}",
+                                                oninput: move |e| edit_max_thinking_rounds.set(e.value()),
+                                                placeholder: "0 = 使用系统配置" }
+                                        }
+                                        div { class: "form-control w-full",
+                                            label { class: "label",
+                                                span { class: "label-text font-medium", "意图识别轮次" }
+                                                span { class: "label-text-alt text-base-content/60", "0 = 系统默认" }
+                                            }
+                                            input { class: "input input-bordered w-full", r#type: "number",
+                                                value: "{edit_intent_analyze_max_rounds}",
+                                                oninput: move |e| edit_intent_analyze_max_rounds.set(e.value()),
+                                                placeholder: "0 = 使用系统配置" }
+                                        }
+                                        div { class: "form-control w-full",
+                                            label { class: "label",
+                                                span { class: "label-text font-medium", "收尾总结轮次" }
+                                                span { class: "label-text-alt text-base-content/60", "0 = 系统默认" }
+                                            }
+                                            input { class: "input input-bordered w-full", r#type: "number",
+                                                value: "{edit_summary_max_rounds}",
+                                                oninput: move |e| edit_summary_max_rounds.set(e.value()),
+                                                placeholder: "0 = 使用系统配置" }
+                                        }
+                                        div { class: "form-control w-full",
+                                            label { class: "label",
+                                                span { class: "label-text font-medium", "思考超时秒数" }
+                                                span { class: "label-text-alt text-base-content/60", "0 = 不限制" }
+                                            }
+                                            input { class: "input input-bordered w-full", r#type: "number",
+                                                value: "{edit_think_timeout_secs}",
+                                                oninput: move |e| edit_think_timeout_secs.set(e.value()),
+                                                placeholder: "0 = 不限制" }
+                                        }
+                                        div { class: "form-control w-full",
+                                            label { class: "label",
+                                                span { class: "label-text font-medium", "记忆分流阈值（长文本兜底）" }
+                                                span { class: "label-text-alt text-base-content/60", "仅兜极长问答；链路复杂度自动判断，0 = 跟随系统" }
+                                            }
+                                            input { class: "input input-bordered w-full", r#type: "number",
+                                                value: "{edit_compaction_threshold_tokens}",
+                                                oninput: move |e| edit_compaction_threshold_tokens.set(e.value()),
+                                                placeholder: "1024" }
+                                        }
+                                        div { class: "form-control w-full",
+                                            label { class: "label",
+                                                span { class: "label-text font-medium", "前序消息注入条数" }
+                                                span { class: "label-text-alt text-base-content/60", "正常唤醒注入的历史消息条数（有消息链时含链头）；0 = 跟随系统（默认 6）" }
+                                            }
+                                            input { class: "input input-bordered w-full", r#type: "number",
+                                                value: "{edit_prior_messages_limit}",
+                                                oninput: move |e| edit_prior_messages_limit.set(e.value()),
+                                                placeholder: "0 = 跟随系统（默认 6）" }
+                                        }
+                                        div { class: "form-control w-full",
+                                            label { class: "label",
+                                                span { class: "label-text font-medium", "语义记忆召回条数" }
+                                                span { class: "label-text-alt text-base-content/60", "正常唤醒按当前消息语义召回的短期记忆条数；0 = 跟随系统（默认 3）" }
+                                            }
+                                            input { class: "input input-bordered w-full", r#type: "number",
+                                                value: "{edit_memory_recall_top_k}",
+                                                oninput: move |e| edit_memory_recall_top_k.set(e.value()),
+                                                placeholder: "0 = 跟随系统（默认 3）" }
+                                        }
+                                        ThinkingIntensityField {
+                                            enabled: edit_thinking_intensity_enabled(),
+                                            score: edit_thinking_intensity(),
+                                            label: "思考强度覆盖".to_string(),
+                                            testid: "agent-edit-thinking-intensity".to_string(),
+                                            on_toggle: move |v| edit_thinking_intensity_enabled.set(v),
+                                            on_score: move |v| edit_thinking_intensity.set(v),
+                                        }
                                     }
-                                    input { class: "input input-bordered w-full", r#type: "number",
-                                        value: "{edit_max_thinking_rounds}",
-                                        oninput: move |e| edit_max_thinking_rounds.set(e.value()),
-                                        placeholder: "0 = 使用系统配置" }
-                                }
-                                div { class: "form-control w-full",
-                                    label { class: "label",
-                                        span { class: "label-text font-medium", "意图识别轮次" }
-                                        span { class: "label-text-alt text-base-content/60", "0 = 系统默认" }
-                                    }
-                                    input { class: "input input-bordered w-full", r#type: "number",
-                                        value: "{edit_intent_analyze_max_rounds}",
-                                        oninput: move |e| edit_intent_analyze_max_rounds.set(e.value()),
-                                        placeholder: "0 = 使用系统配置" }
-                                }
-                                div { class: "form-control w-full",
-                                    label { class: "label",
-                                        span { class: "label-text font-medium", "收尾总结轮次" }
-                                        span { class: "label-text-alt text-base-content/60", "0 = 系统默认" }
-                                    }
-                                    input { class: "input input-bordered w-full", r#type: "number",
-                                        value: "{edit_summary_max_rounds}",
-                                        oninput: move |e| edit_summary_max_rounds.set(e.value()),
-                                        placeholder: "0 = 使用系统配置" }
-                                }
-                                div { class: "form-control w-full",
-                                    label { class: "label",
-                                        span { class: "label-text font-medium", "思考超时秒数" }
-                                        span { class: "label-text-alt text-base-content/60", "0 = 不限制" }
-                                    }
-                                    input { class: "input input-bordered w-full", r#type: "number",
-                                        value: "{edit_think_timeout_secs}",
-                                        oninput: move |e| edit_think_timeout_secs.set(e.value()),
-                                        placeholder: "0 = 不限制" }
-                                }
-                                div { class: "form-control w-full",
-                                    label { class: "label",
-                                        span { class: "label-text font-medium", "记忆分流阈值（长文本兜底）" }
-                                        span { class: "label-text-alt text-base-content/60", "仅兜极长问答；链路复杂度自动判断，0 = 跟随系统" }
-                                    }
-                                    input { class: "input input-bordered w-full", r#type: "number",
-                                        value: "{edit_compaction_threshold_tokens}",
-                                        oninput: move |e| edit_compaction_threshold_tokens.set(e.value()),
-                                        placeholder: "1024" }
-                                }
-                                ThinkingIntensityField {
-                                    enabled: edit_thinking_intensity_enabled(),
-                                    score: edit_thinking_intensity(),
-                                    label: "思考强度覆盖".to_string(),
-                                    testid: "agent-edit-thinking-intensity".to_string(),
-                                    on_toggle: move |v| edit_thinking_intensity_enabled.set(v),
-                                    on_score: move |v| edit_thinking_intensity.set(v),
                                 }
                             }
                         }
@@ -2777,5 +2828,122 @@ mod no_chat_input_tests {
         // 任一侧未就绪都宁可不发请求，避免只带一侧把双向 AND 滤空
         assert_eq!(super::dm_participants("a1", ""), None);
         assert_eq!(super::dm_participants("", "u1"), None);
+    }
+
+    /// 两项 Agent 级运行时覆盖（前序消息条数 / 语义记忆召回条数）必须走「回填 → 表单 → 提交」
+    /// 的完整闭环，不允许再被硬编码成 0：一旦硬编码，任何 Agent 从详情页改一次任意运行时
+    /// 配置，这两项覆盖值都会被静默重置为「跟随系统」，且用户完全看不到。
+    #[test]
+    fn runtime_overrides_are_not_hardcoded_to_zero() {
+        let src = include_str!("agent_detail.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or_default();
+
+        // 反例：保存路径不得把任一项写死成 0
+        for needle in ["prior_messages_limit: 0", "memory_recall_top_k: 0"] {
+            assert!(
+                !src.contains(needle),
+                "runtime override must not be hardcoded to 0 ({needle})"
+            );
+        }
+
+        // 正例：三项证据缺一不可 —— 回填读数、控件绑定、提交取值
+        for needle in [
+            // ① 回填：从 Agent 自己的 runtime_config 读现值
+            "edit_prior_messages_limit.set(",
+            "edit_memory_recall_top_k.set(",
+            // ② 控件：受控输入框绑定到同一 signal
+            "value: \"{edit_prior_messages_limit}\"",
+            "value: \"{edit_memory_recall_top_k}\"",
+            // ③ 提交：从表单状态取值后装进 DTO
+            "let prior_messages_limit = edit_prior_messages_limit()",
+            "let memory_recall_top_k = edit_memory_recall_top_k()",
+        ] {
+            assert!(
+                src.contains(needle),
+                "runtime override write path is incomplete ({needle})"
+            );
+        }
+    }
+
+    /// 回填反事实：表单回填的是「Agent 覆盖值」，不是平台默认值。
+    /// 未覆盖时 DTO 给 0（= 跟随系统），有覆盖时给覆盖值本身 —— 控件不能把它显示成 6 / 3。
+    #[test]
+    fn filled_override_is_agent_value_not_platform_default() {
+        use common::api::AgentRuntimeConfigInfo;
+
+        // ① 有覆盖（prior=12 / recall=7，都不是平台默认的 6 / 3）⇒ 解析出来就是覆盖值
+        let json = r#"{"max_thinking_depth":365,"max_thinking_rounds":0,
+            "intent_analyze_max_rounds":0,"summary_max_rounds":0,"think_timeout_secs":0,
+            "compaction_threshold_tokens":1024,"prior_messages_limit":12,
+            "memory_recall_top_k":7}"#;
+        let with_override: AgentRuntimeConfigInfo =
+            serde_json::from_str(json).expect("有覆盖的 DTO 应能解析");
+        assert_eq!(with_override.prior_messages_limit, 12);
+        assert_eq!(with_override.memory_recall_top_k, 7);
+        // 前端回填即 to_string()，必须原样是 12 / 7
+        assert_eq!(with_override.prior_messages_limit.to_string(), "12");
+        assert_eq!(with_override.memory_recall_top_k.to_string(), "7");
+
+        // ② 未覆盖（这两项字段缺失）⇒ serde default 给 0（= 跟随系统），而不是默认 6 / 3
+        // 注：只省这两项 —— 其余字段（max_thinking_rounds 等）在 DTO 上无 serde default，必须齐备
+        let json = r#"{"max_thinking_depth":365,"max_thinking_rounds":0,
+            "intent_analyze_max_rounds":0,"summary_max_rounds":0,"think_timeout_secs":0,
+            "compaction_threshold_tokens":1024}"#;
+        let no_override: AgentRuntimeConfigInfo =
+            serde_json::from_str(json).expect("缺字段的 DTO 应能解析");
+        assert_eq!(
+            no_override.prior_messages_limit, 0,
+            "未覆盖必须回填 0（跟随系统），不能回填平台默认值"
+        );
+        assert_eq!(no_override.memory_recall_top_k, 0);
+    }
+
+    /// 写回反事实：只改另一个字段后提交，两项覆盖值必须原样保留（不被重置为 0）。
+    #[test]
+    fn saving_other_field_keeps_existing_overrides() {
+        use common::api::AgentRuntimeConfigInfo;
+
+        // 打开详情页时读到的现值（Agent 已有覆盖）
+        let loaded_json = r#"{"max_thinking_depth":365,"max_thinking_rounds":0,
+            "intent_analyze_max_rounds":0,"summary_max_rounds":0,"think_timeout_secs":0,
+            "compaction_threshold_tokens":1024,"prior_messages_limit":12,
+            "memory_recall_top_k":7}"#;
+        let loaded: AgentRuntimeConfigInfo =
+            serde_json::from_str(loaded_json).expect("现值应能解析");
+
+        // 表单回填：两项取现值（与 agent_detail.rs 回填分支同语义）
+        let edit_prior = loaded.prior_messages_limit.to_string();
+        let edit_recall = loaded.memory_recall_top_k.to_string();
+
+        // 用户只改 max_thinking_rounds，其余不动
+        let mut next = loaded.clone();
+        next.max_thinking_rounds = 40;
+
+        // 提交：两项取自表单状态（与保存分支同语义：trim + parse::<usize>）
+        next.prior_messages_limit = edit_prior.trim().parse::<usize>().unwrap_or(0);
+        next.memory_recall_top_k = edit_recall.trim().parse::<usize>().unwrap_or(0);
+
+        // 落库往返后仍是原值 —— 未被重置为 0
+        let round_trip: AgentRuntimeConfigInfo =
+            serde_json::from_str(&serde_json::to_string(&next).expect("应能序列化"))
+                .expect("应能反序列化");
+        assert_eq!(
+            round_trip.prior_messages_limit, 12,
+            "保存后 prior_messages_limit 被重置了"
+        );
+        assert_eq!(
+            round_trip.memory_recall_top_k, 7,
+            "保存后 memory_recall_top_k 被重置了"
+        );
+        assert_eq!(
+            round_trip.max_thinking_rounds, 40,
+            "本次真正修改的字段应生效"
+        );
+
+        // 边界：负数 / 非数字解析失败 ⇒ 0（= 跟随系统），与后端 usize 口径一致，前端不另造钳制
+        assert_eq!("-1".trim().parse::<usize>().unwrap_or(0), 0);
+        assert_eq!("abc".trim().parse::<usize>().unwrap_or(0), 0);
     }
 }
