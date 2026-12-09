@@ -10,7 +10,6 @@
 //! builder.current_trace_id(&trace_id);
 //! builder.system_prompt(&agent);
 //! builder.skills(&skills);
-//! builder.history(&memories);
 //! builder.current_message(&message);
 //! let prompt = builder.build();
 //! ```
@@ -25,7 +24,6 @@
 use crate::models::agent::Agent;
 use crate::models::cortex_types::{ChatMessage, ImagePart};
 use crate::models::intent_analysis::IntentAnalysis;
-use crate::models::memory::{Memory, MemoryIndexPlan};
 use crate::models::message::Message;
 use crate::models::skill::SkillPo;
 use crate::models::user::UserPo;
@@ -87,23 +85,6 @@ pub trait PromptBuilder: Send + Sync {
     /// 同时缓存 agent 的 roles + installed_tags 作为后续技能分块的匹配键。
     fn system_prompt(&mut self, agent: &Agent);
 
-    /// 设置历史对话记忆
-    fn history(&mut self, memories: &[Memory]);
-
-    /// 注入由 domain 层算好的**记忆索引计划**（字符预算倒序累加的档位 + T0 锚点）。
-    ///
-    /// 必须在 [`Self::history`] 之前调用：builder 自己只有 `&[Memory]`，拿不到
-    /// Agent 的上下文压缩阈值、入站消息时间 T0，也不能分页查库，所以档位不能
-    /// 在这里算。未注入时 `DefaultPromptBuilder` 按名义预算兜底（无锚点、不标
-    /// 相对时间），保证旧调用方与单测不丢行，但生产路径必须显式注入。
-    ///
-    /// 默认空实现只适用于「不渲染索引块」的实现；任何包装
-    /// `DefaultPromptBuilder` 的实现（如 `FlatPromptBuilder` / A2A / Codex）
-    /// **必须显式转发**，否则会静默退回兜底计划，预算分层与相对时间标注整体失效。
-    fn set_memory_index_plan(&mut self, plan: MemoryIndexPlan) {
-        let _ = plan;
-    }
-
     /// 注入 provider 的**上下文容量**（token），供按占比派生的区块预算使用
     /// （本体词表注入预算 / 意图分析区块的单条与摘要上限 / discover 轨迹行）。
     ///
@@ -157,19 +138,9 @@ pub trait PromptBuilder: Send + Sync {
     /// 设置当前用户消息
     fn current_message(&mut self, message: &Message);
 
-    /// 设置「消息链上下文」（话题讨论区，仅 awaken 场景）
-    ///
-    /// 当前消息属于某条消息链（有 root_id）时，由调用方注入链内消息的渲染条目：
-    /// 第一条恒为链头消息（话题起点，信息量最大），其余为链内最近几条（时间正序）。
-    /// 默认实现为空（不影响 sleep / summary 等场景）。
-    fn message_thread(&mut self, items: &[String]) {
-        let _ = items;
-    }
-
     /// 设置【前序消息】参考区块（正常唤醒专用）
     ///
-    /// 与 [`Self::message_thread`] 的区别：这里是统一入口，`scope` 决定文案——
-    /// 有消息链走链（链头 + 最近 N-1），无链走同会话最近 N 条。
+    /// 统一入口，`scope` 决定文案：有消息链走链（链头 + 最近 N-1），无链走同会话最近 N 条。
     /// `oldest_ts_ms` 是最早一条前序消息的时间，供提示词引导 Agent 用
     /// `list_messages(before_timestamp=...)` 继续前翻。
     ///
@@ -325,12 +296,6 @@ pub trait PromptBuilder: Send + Sync {
     /// 这些条目**已完成沉淀**，只作为延续/补充关系的参考线索，不是待处理对象。
     /// 默认实现为空（不影响 awaken / summary 等场景）。
     fn push_settled_reference(&self, _out: &mut String) {}
-
-    /// 渲染【消息链上下文】参考区块（awaken 场景专用）
-    ///
-    /// 消息链（话题讨论区）的头消息 + 最近几条消息，放在【当前消息】之前。
-    /// 默认实现为空（其他 Builder 不渲染此区块）。
-    fn push_message_thread(&self, _out: &mut String) {}
 
     /// 正常唤醒【前序消息】区块渲染（默认空：reflex / settle / summary 不渲染）
     fn push_prior_messages(&self, _out: &mut String) {}

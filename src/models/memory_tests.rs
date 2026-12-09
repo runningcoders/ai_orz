@@ -593,145 +593,12 @@ fn budget_is_ten_percent_of_context_threshold() {
     );
 }
 
-/// 四档配额守恒且近档优先：4:3:2:1，余数补近档
-#[test]
-fn tier_quotas_sum_to_budget_and_favor_recent() {
-    assert_eq!(MEMORY_INDEX_TIER_WEIGHTS, [4, 3, 2, 1]);
-    for budget in [500, 800, 2_000, 12_800] {
-        let quotas = memory_index_tier_quotas(budget);
-        assert_eq!(
-            quotas.iter().sum::<usize>(),
-            budget,
-            "配额之和必须等于预算: budget={budget} quotas={quotas:?}"
-        );
-        assert!(
-            quotas.windows(2).all(|w| w[0] >= w[1]),
-            "越近配额越多: budget={budget} quotas={quotas:?}"
-        );
-    }
-}
-
 /// 常量自洽：时间戳归一化（消息毫秒 / 记忆秒）不能有第二套口径
 #[test]
 fn timestamp_normalization_is_shared() {
     assert_eq!(normalize_timestamp_secs(FIXED_TS), FIXED_TS);
     assert_eq!(normalize_timestamp_secs(FIXED_TS * 1000), FIXED_TS);
     assert_eq!(MEMORY_INDEX_DAY_SECS, 86_400);
-}
-
-/// 构造距 FIXED_TS 往前 `days` 天的短期记忆（时间正序：下标越大越新）
-fn short_term_days_ago(days: i64, summary: &str) -> Memory {
-    let mut memory = short_term(summary);
-    if let MemoryPo::ShortTerm(st) = &mut memory.po {
-        st.created_at = FIXED_TS - days * MEMORY_INDEX_DAY_SECS;
-    }
-    memory
-}
-
-fn count_tiers(plan: &MemoryIndexPlan) -> [usize; 4] {
-    let mut counts = [0usize; 4];
-    for tier in plan.tiers.iter().flatten() {
-        counts[tier.ordinal()] += 1;
-    }
-    counts
-}
-
-/// 造一批有正文体积的候选；单测用字符数计价（生产注入 estimate_tokens）
-fn bulk_memories(n: usize) -> Vec<Memory> {
-    (0..n)
-        .map(|i| short_term_days_ago(0, &format!("第{i}条：{}", "讨论".repeat(30))))
-        .collect()
-}
-
-fn char_cost(line: &str) -> usize {
-    line.chars().count()
-}
-
-/// 核心：从最新往最旧按字符数累加，`4` 份配额用满切 `3` 份，以此类推；
-/// 档位随新近度单调，四档都会被用到。
-#[test]
-fn plan_cascades_by_accumulated_line_cost() {
-    let memories = bulk_memories(60);
-    let plan = MemoryIndexPlan::build(&memories, Some(FIXED_TS), 2_000, char_cost);
-    let counts = count_tiers(&plan);
-    assert!(counts.iter().all(|&c| c > 0), "四档都应被用到: {counts:?}");
-    assert_eq!(
-        plan.tier_at(59),
-        Some(MemoryIndexTier::Full),
-        "最新一条全文"
-    );
-
-    // 时间正序（旧→新）：ordinal 只能递减或持平
-    let ordinals: Vec<_> = plan.tiers.iter().flatten().map(|t| t.ordinal()).collect();
-    assert!(
-        ordinals.windows(2).all(|w| w[0] >= w[1]),
-        "越近越高保真: {ordinals:?}"
-    );
-    assert_eq!(plan.anchor_ts, Some(FIXED_TS));
-}
-
-/// 不设条数上限：预算够大就全进，预算小就累加到耗尽为止；
-/// 预算耗尽是「停止翻更早的记忆」，保留区间必须连续，不能中间挖洞。
-#[test]
-fn plan_has_no_fixed_count_cap() {
-    let memories = bulk_memories(60);
-    let small = MemoryIndexPlan::build(&memories, Some(FIXED_TS), 500, char_cost);
-    let large = MemoryIndexPlan::build(&memories, Some(FIXED_TS), 20_000, char_cost);
-    let kept_small = small.tiers.iter().flatten().count();
-    let kept_large = large.tiers.iter().flatten().count();
-    assert_eq!(kept_large, 60, "预算充足时 60 条全部进块，无条数上限");
-    assert!(kept_small < kept_large, "小预算必须裁掉更早的记忆");
-    assert!(
-        small.tiers.iter().any(Option::is_none),
-        "预算耗尽后更早的记忆为 None"
-    );
-    let first_kept = small.tiers.iter().position(Option::is_some).unwrap();
-    assert!(
-        small.tiers[first_kept..].iter().all(Option::is_some),
-        "保留区间必须是从最新起连续的一段"
-    );
-}
-
-/// 成本函数可注入：同一预算下，计价越贵保留越少；单行超所有配额时只保底最新一条
-#[test]
-fn plan_respects_injected_cost_function() {
-    let memories = bulk_memories(20);
-    let cheap = MemoryIndexPlan::build(&memories, Some(FIXED_TS), 1_000, |_| 1);
-    let expensive = MemoryIndexPlan::build(&memories, Some(FIXED_TS), 1_000, |_| 1_000);
-    assert!(cheap.tiers.iter().flatten().count() > expensive.tiers.iter().flatten().count());
-    assert!(
-        expensive.tiers.iter().flatten().count() <= 1,
-        "单行超所有配额时只保底落地最新一条"
-    );
-}
-
-/// 时间不参与分档：40 天前的记忆不因年龄降级；T0 只做冻结锚点
-#[test]
-fn plan_freezes_at_t0_and_age_does_not_decide_tier() {
-    let mut memories = vec![
-        short_term_days_ago(40, "很老"),
-        short_term_days_ago(10, "较老"),
-        short_term_days_ago(0, "今天"),
-    ];
-    let mut future = short_term("未来");
-    if let MemoryPo::ShortTerm(s) = &mut future.po {
-        s.created_at = FIXED_TS + MEMORY_INDEX_DAY_SECS;
-    }
-    memories.push(future);
-
-    let plan = MemoryIndexPlan::build(&memories, Some(FIXED_TS), 20_000, char_cost);
-    assert_eq!(plan.tier_at(3), None, "T0 之后的新记忆不能进冻结索引块");
-    assert_eq!(plan.tier_at(2), Some(MemoryIndexTier::Full), "最新一条全文");
-    assert_eq!(
-        plan.tier_at(0),
-        Some(MemoryIndexTier::Full),
-        "40 天前也不能因年龄被降级或丢弃"
-    );
-    // T0 用毫秒传入结果必须一致（消息 created_at 是毫秒，记忆是秒）
-    assert_eq!(
-        plan,
-        MemoryIndexPlan::build(&memories, Some(FIXED_TS * 1000), 20_000, char_cost)
-    );
 }
 
 /// 相对时间标签：以 T0 为锚点的离散天数桶，不做分钟级漂移
@@ -792,24 +659,6 @@ fn index_line_carries_relative_and_absolute_time() {
             .unwrap();
         assert!(line.contains("（当天）"), "{tier:?} 元信息不分级: {line}");
     }
-}
-
-/// 空窗口 / 单条 / 无锚点兜底都不能 panic 或丢行
-#[test]
-fn plan_handles_empty_and_falls_back_without_anchor() {
-    assert!(
-        MemoryIndexPlan::build(&[], Some(FIXED_TS), 2_000, char_cost)
-            .tiers
-            .is_empty()
-    );
-    let one = vec![short_term_days_ago(0, "唯一")];
-    assert_eq!(
-        MemoryIndexPlan::build(&one, Some(FIXED_TS), 2_000, char_cost).tier_at(0),
-        Some(MemoryIndexTier::Full)
-    );
-    let fallback = MemoryIndexPlan::fallback(&one, 2_000, char_cost);
-    assert_eq!(fallback.anchor_ts, None, "兜底计划没有 T0");
-    assert_eq!(fallback.tier_at(0), Some(MemoryIndexTier::Full));
 }
 
 /// 元信息不分级：四档共用同一前缀，只有摘要正文变短
@@ -973,34 +822,5 @@ fn unified_prompt_entry_dispatches_both_entity_types() {
         knowledge.to_index_prompt_at(MemoryIndexTier::OnePart, 8, Some(FIXED_TS)),
         knowledge.to_index_prompt(MemoryIndexTier::OnePart, 8),
         "知识节点元信息不含相对时间，锚点不能让它漂移"
-    );
-}
-
-/// 按需翻页信号：预算装满 = 停；候选集吃光仍未装满 = 再查一页
-#[test]
-fn plan_saturation_drives_paging() {
-    let memories = bulk_memories(60);
-    let small = MemoryIndexPlan::build(&memories, Some(FIXED_TS), 500, char_cost);
-    assert!(small.saturated, "小预算应装满并提前收尾");
-    assert!(!small.needs_more(), "装满后不许再翻页");
-
-    let large = MemoryIndexPlan::build(&memories, Some(FIXED_TS), 20_000, char_cost);
-    assert_eq!(large.tiers.iter().flatten().count(), 60);
-    assert!(!large.saturated, "预算远大于候选集 → 还要更早的记忆");
-    assert!(large.needs_more());
-}
-
-/// 翻页单调性：多查一页更早的记忆，不能改写已加载（较新）那批的档位
-#[test]
-fn paging_does_not_rewrite_tiers_of_already_loaded_rows() {
-    let memories = bulk_memories(60);
-    let first_page = MemoryIndexPlan::build(&memories[40..], Some(FIXED_TS), 5_000, char_cost);
-    let two_pages = MemoryIndexPlan::build(&memories[20..], Some(FIXED_TS), 5_000, char_cost);
-
-    assert!(first_page.needs_more(), "第一页还喂不饱预算");
-    assert_eq!(
-        &two_pages.tiers[20..],
-        first_page.tiers.as_slice(),
-        "补进更早的行后，原有 20 条的档位必须逐字节不变"
     );
 }

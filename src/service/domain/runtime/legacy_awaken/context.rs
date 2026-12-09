@@ -317,9 +317,8 @@ impl ContextProvider for BusinessProvider {
         crate::log_info!(
             &ctx,
             "legacy_awaken",
-            "business context loaded, agent_id={}, thread={}, resource_lines={}, vision_parts={}",
+            "business context loaded, agent_id={}, resource_lines={}, vision_parts={}",
             deps.agent.po.id,
-            blocks.thread.len(),
             blocks.resource_lines.len(),
             blocks.vision_parts.len()
         );
@@ -337,7 +336,6 @@ impl ContextProvider for BusinessProvider {
         };
 
         Ok(json!({
-            "message_thread": blocks.thread,
             "prior": blocks.prior,
             "resource_lines": blocks.resource_lines,
             "vision_parts": blocks.vision_parts,

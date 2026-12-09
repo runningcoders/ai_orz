@@ -561,9 +561,6 @@ pub const MEMORY_INDEX_DAY_SECS: i64 = 86_400;
 /// 索引块占用的「脑容量」份额（%）：上下文压缩阈值的十分之一
 pub const MEMORY_INDEX_CONTEXT_SHARE_PERCENT: usize = 10;
 
-/// 四档 token 预算权重，**由近到远** `4:3:2:1`；从远往近数即 `1:2:3:4`
-pub const MEMORY_INDEX_TIER_WEIGHTS: [usize; 4] = [4, 3, 2, 1];
-
 /// 未配置压缩阈值时的名义基准（prompt token）
 pub const MEMORY_INDEX_NOMINAL_CONTEXT_TOKENS: usize = 20_000;
 
@@ -585,32 +582,6 @@ pub const fn memory_index_budget_tokens(threshold_tokens: usize) -> usize {
     }
 }
 
-/// 预算 → 四档 token 配额；除不尽的余数优先补给更近的档位
-pub const fn memory_index_tier_quotas(budget_tokens: usize) -> [usize; 4] {
-    let mut weight_sum = 0;
-    let mut i = 0;
-    while i < 4 {
-        weight_sum += MEMORY_INDEX_TIER_WEIGHTS[i];
-        i += 1;
-    }
-    let mut quotas = [0usize; 4];
-    let mut assigned = 0;
-    let mut i = 0;
-    while i < 4 {
-        quotas[i] = budget_tokens * MEMORY_INDEX_TIER_WEIGHTS[i] / weight_sum;
-        assigned += quotas[i];
-        i += 1;
-    }
-    let mut rest = budget_tokens - assigned;
-    let mut i = 0;
-    while rest > 0 {
-        quotas[i % 4] += 1;
-        rest -= 1;
-        i += 1;
-    }
-    quotas
-}
-
 /// 层间衰减系数 r：越远一档，单段保留字符数按 1/r 递减
 pub const MEMORY_INDEX_DECAY_RATIO: usize = 2;
 
@@ -623,8 +594,7 @@ pub const MEMORY_INDEX_SEGMENT_MIN_CHARS: usize = 24;
 /// 全文档安全阀：单条压缩摘要再长也不整条灌进索引（需要全文用 `query_memory` 反查）
 ///
 /// ⚠️ 这里是**字符口径**，只约束「单条索引行长什么样」，不是输入预算：总量由
-/// `MemoryIndexPlan::build` 的 `budget_tokens`（压缩阈值派生的 token 份额）加
-/// `line_cost` 逐行计价裁决；小脑侧的摘要另走 `snippet_budget` 的 token 占比。
+/// 调用方按 token 预算逐行计价裁决；小脑侧的摘要另走 `snippet_budget` 的 token 占比。
 /// 保持绝对值是有意的 —— 索引行是 `query_memory(ids)` 反查的稳定把手，同一条
 /// 记忆不该在不同容量 provider 上渲染成不同文本。别当成「字符预算漏改」改成占比。
 pub const MEMORY_INDEX_FULL_MAX_CHARS: usize = 512;
@@ -708,118 +678,6 @@ fn relative_age_label(created_secs: i64, anchor_secs: i64) -> Option<String> {
 /// 阈值 1e11（约公元 5138 年）足以分清两种量级，又不会误伤正常的秒级时间。
 pub fn normalize_timestamp_secs(ts: i64) -> i64 {
     if ts > 100_000_000_000 { ts / 1000 } else { ts }
-}
-
-/// 上层算好的记忆索引计划：与 `&[Memory]`（**时间正序**）一一对应的档位。
-///
-/// `None` = 本轮不进索引块（预算耗尽 / 锚点之后的新记忆 / 空摘要）。
-/// 计划是纯函数产物：不读时钟、不查库，只依赖调用方给出的预算、锚点与成本函数。
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct MemoryIndexPlan {
-    pub tiers: Vec<Option<MemoryIndexTier>>,
-    /// 相对时间标签的锚点 T0（秒）；`None` = 无锚点兜底（不标注相对时间）
-    pub anchor_ts: Option<i64>,
-    /// 预算是否已装满：`true` = 最后一档配额耗尽、`build` 提前收尾；
-    /// `false` = 候选集全被消费完仍未装满 ⇒ 还需要更早的记忆（翻页信号）。
-    pub saturated: bool,
-}
-
-impl MemoryIndexPlan {
-    /// 分页信号：当前候选集还喂不饱预算 ⇒ 该再查一页更早的记忆。
-    ///
-    /// ⚠️ 只能由「预算未装满」驱动，不能由「不足 N 条」驱动：条数不是上限，
-    /// 一条超长摘要就能填满预算，而 100 条短摘要可能仍未装满。
-    pub fn needs_more(&self) -> bool {
-        !self.saturated
-    }
-
-    /// 字符预算驱动的阶梯式加载：从最新往最旧累加，`4` 份配额用满切 `3` 份，
-    /// 再满切 `2` 份、`1` 份，最后一档也满即停止（更早的记忆不进块）。
-    ///
-    /// - `anchor_ts`：T0，通常是触发本次唤醒的入站消息时间（毫秒/秒均可）。
-    ///   `created_at > T0` 一律不进块 ⇒ 同一次唤醒链内索引块逐字节冻结。
-    /// - `budget_tokens`：`memory_index_budget_tokens(压缩阈值)`。
-    /// - `line_cost`：**总结阶段抽出的统一 token 估算口径**（`estimate_tokens`），
-    ///   由 domain 层注入；Models 层不反向依赖 service，也不自带第二套估算。
-    ///
-    /// ⚠️ 单行可能超出所在档配额（极长摘要 + 极小窗口）：此时仍让这一行落地，
-    /// 随后立即切档/停止，绝不跳过它 —— 否则最新一条会凭空消失。
-    pub fn build<F>(
-        memories: &[Memory],
-        anchor_ts: Option<i64>,
-        budget_tokens: usize,
-        line_cost: F,
-    ) -> Self
-    where
-        F: Fn(&str) -> usize,
-    {
-        let anchor = anchor_ts.map(normalize_timestamp_secs);
-        let quotas = memory_index_tier_quotas(budget_tokens);
-        let mut tiers = vec![None; memories.len()];
-        let mut ordinal = 0usize;
-        let mut used = 0usize;
-
-        for index in (0..memories.len()).rev() {
-            let memory = &memories[index];
-            let MemoryPo::ShortTerm(st) = &memory.po else {
-                continue;
-            };
-            if anchor.is_some_and(|a| normalize_timestamp_secs(st.created_at) > a) {
-                continue;
-            }
-
-            loop {
-                let tier = MemoryIndexTier::ALL[ordinal];
-                let Some(line) = memory
-                    .po
-                    .to_index_prompt_at(tier, tier.segment_chars(), anchor)
-                else {
-                    break; // 空摘要：不占预算，也不阻塞后续条目
-                };
-                let cost = line_cost(&line);
-                if used + cost > quotas[ordinal] {
-                    if ordinal + 1 < MemoryIndexTier::ALL.len() {
-                        ordinal += 1;
-                        used = 0;
-                        continue; // 同一行在新档重新渲染、重新计价
-                    }
-                    // 最后一档：该档还没落地任何行时仍放这一条，避免整块为空
-                    // （极小预算 / 单行超配额场景）；随后立即停止翻更早的记忆。
-                    if used == 0 {
-                        tiers[index] = Some(tier);
-                    }
-                    return Self {
-                        tiers,
-                        anchor_ts: anchor,
-                        saturated: true, // 预算装满：不必再翻更早的页
-                    };
-                }
-                tiers[index] = Some(tier);
-                used += cost;
-                break;
-            }
-        }
-
-        Self {
-            tiers,
-            anchor_ts: anchor,
-            saturated: false, // 候选集被吃光了：还需要更早的记忆才可能装满
-        }
-    }
-
-    /// 未注入计划时的兜底：同样按预算累加，只是没有 T0（不冻结、不标注相对时间）。
-    /// 生产路径必须走 [`Self::build`]；这里只保证旧调用方与单测不丢行。
-    pub fn fallback<F>(memories: &[Memory], budget_tokens: usize, line_cost: F) -> Self
-    where
-        F: Fn(&str) -> usize,
-    {
-        Self::build(memories, None, budget_tokens, line_cost)
-    }
-
-    /// 第 `index` 条的档位；缺项按「不进索引块」处理
-    pub fn tier_at(&self, index: usize) -> Option<MemoryIndexTier> {
-        self.tiers.get(index).copied().flatten()
-    }
 }
 
 /// 按字符切分摘要：保留 `parts` 段，每段 `unit` 字符，段间以 `…` 标注省略。

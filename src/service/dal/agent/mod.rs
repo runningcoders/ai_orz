@@ -34,7 +34,7 @@ use common::models::{AgentStats, ModelCallStats, StatsFetchOptions, StatsInterva
 use std::sync::{Arc, OnceLock};
 
 pub use a2a::A2aAgentDal;
-pub use builder::{DefaultPromptBuilder, FlatPromptBuilder, build_conversation_prompt};
+pub use builder::{DefaultPromptBuilder, FlatPromptBuilder};
 pub use codex::CodexAgentDal;
 pub use runtime::{AgentRuntimeDal, AgentRuntimeDalImpl};
 

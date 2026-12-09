@@ -676,24 +676,6 @@ fn flat_builder_build_matches_initial_messages() {
 
 // ==================== 沉淀 Prompt 区块顺序 ====================
 
-/// 构造一条短期记忆（history 只渲染 ShortTerm 的摘要）
-fn make_short_term_memory(summary: &str) -> crate::models::memory::Memory {
-    crate::models::memory::Memory::new(crate::models::memory::MemoryPo::ShortTerm(
-        crate::models::memory::ShortTermMemoryIndexPo {
-            id: "mem-1".to_string(),
-            agent_id: "agent-test-001".to_string(),
-            task_id: None,
-            role: "user".to_string(),
-            summary: summary.to_string(),
-            tags: "[]".to_string(),
-            trace_ids: "[]".to_string(),
-            status: common::enums::MemoryStatus::Active,
-            created_at: 0,
-            updated_at: 0,
-        },
-    ))
-}
-
 /// 区块顺序（扁平化文本）：System 静态规则 → 通用上下文 →【近期已沉淀记忆】
 /// → Trace ID → 待沉淀内容
 #[test]
@@ -729,30 +711,19 @@ fn sleep_prompt_section_order() {
     assert!(prompt.contains("上一段沉淀到一半"));
 }
 
-/// 沉淀场景**不渲染**【历史对话】
+/// 沉淀场景不渲染【当前消息】，只保留待沉淀摘要
 ///
-/// 即便调用方误挂载 history 也不渲染：它与【待沉淀的短期记忆】大面积重复
-/// （Active ≤ 20 条时完全重复），会白白吃掉上下文预算。
+/// 历史消息原文与【待沉淀的短期记忆】大面积重复，沉淀场景不再注入。
 /// 已沉淀过什么由 Agent 用 `search_memory` 按需检索。
 #[test]
-fn sleep_prompt_omits_history_block() {
+fn sleep_prompt_omits_current_message() {
     let agent = make_simple_agent();
-    let memories = vec![make_short_term_memory("之前聊过退款政策")];
 
     let mut builder = FlatPromptBuilder::new();
     builder.system_prompt(&agent);
-    builder.history(&memories);
     builder.current_message(&make_simple_message("帮我查下订单"));
     let prompt = builder.build_sleep_prompt("待沉淀摘要", &[]);
 
-    assert!(
-        !prompt.contains("【历史对话】"),
-        "沉淀场景不应渲染【历史对话】——它与待沉淀列表重复"
-    );
-    assert!(
-        !prompt.contains("之前聊过退款政策"),
-        "history 内容不应出现在沉淀 prompt 中"
-    );
     assert!(
         !prompt.contains("【当前消息】"),
         "沉淀场景不应渲染【当前消息】区块"
@@ -827,45 +798,33 @@ fn awaken_prompt_past_memories_marked_as_historical() {
     assert!(prompt.contains("上上周整理过报销流程"));
 }
 
-/// 未压缩时不渲染「更早的记忆」（走常规【历史对话】路径）
+/// 未压缩时不渲染「更早的记忆」
 #[test]
 fn awaken_prompt_omits_past_memories_when_absent() {
     let agent = make_simple_agent();
 
     let mut builder = FlatPromptBuilder::new();
     builder.system_prompt(&agent);
-    builder.history(&[make_short_term_memory("之前聊过退款政策")]);
     let prompt = builder.build();
 
     assert!(
         find_block(&prompt, "【更早的记忆（仅供参考，非当前工作）】").is_none(),
         "未压缩不应渲染【更早的记忆】区块头"
     );
-    // 按行首区块头匹配，避免命中 System 指引里的同名措辞
-    assert!(
-        find_block(&prompt, "【历史对话】").is_some(),
-        "常规路径应渲染【历史对话】区块头"
-    );
 }
 
-/// 未压缩时不渲染该区块（走常规【历史对话】路径）
+/// 未压缩时不渲染该区块
 #[test]
 fn awaken_prompt_omits_compacted_context_when_absent() {
     let agent = make_simple_agent();
 
     let mut builder = FlatPromptBuilder::new();
     builder.system_prompt(&agent);
-    builder.history(&[make_short_term_memory("之前聊过退款政策")]);
     let prompt = builder.build();
 
     assert!(
         find_block(&prompt, "【上一轮工作压缩结果】").is_none(),
         "未压缩不应渲染【上一轮工作压缩结果】区块头"
-    );
-    // 按行首区块头匹配，避免命中 System 指引里的同名措辞
-    assert!(
-        find_block(&prompt, "【历史对话】").is_some(),
-        "常规路径应渲染【历史对话】区块头"
     );
 }
 

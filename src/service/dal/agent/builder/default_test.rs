@@ -4,7 +4,7 @@
 //! `prompt_builder_test.rs`：`mod.rs` 里 `#[cfg(test)] mod xxx_test;`。
 //!
 //! 覆盖批4「vision 携带机制」的核心口径：
-//! - **仅当前消息升级**为 `UserMultimodal`，消息链/历史保持纯文本
+//! - **仅当前消息升级**为 `UserMultimodal`，前序消息保持纯文本
 //! - **sleep / summary / intent_analyze 场景零改动**，即使缓存了 vision parts 也不升级
 //! - **base64 不进 `build()` 输出**（token 裁剪，trace 保持纯文本）
 //! - 资源上下文块（`【资源上下文】`）渲染进当前消息
@@ -104,11 +104,15 @@ fn resource_context_block_rendered_into_current_message() {
 }
 
 #[test]
-fn thread_and_history_stay_text_with_vision_parts() {
-    // token 裁剪口径：消息链/历史为纯文本，仅当前消息携带图像 part
+fn prior_messages_stay_text_with_vision_parts() {
+    // token 裁剪口径：前序消息为纯文本，仅当前消息携带图像 part
     let mut b = DefaultPromptBuilder::new();
     b.set_current_message_vision(vec![make_image("image/png")]);
-    b.message_thread(&["链头消息".to_string(), "链内回复".to_string()]);
+    b.prior_messages(
+        &["链头消息".to_string(), "链内回复".to_string()],
+        crate::models::prompt_builder::PriorMessageScope::Chain,
+        None,
+    );
     b.current_message(&make_text_message("hi"));
     let msgs = b.build_initial_messages();
     assert_eq!(msgs.len(), 2);

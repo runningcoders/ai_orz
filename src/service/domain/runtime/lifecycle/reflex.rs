@@ -244,13 +244,11 @@ impl AgentLifecycle for ReflexLifecycle {
                 message: turn.message()?,
                 options: &turn.options,
                 trace_id: "reflex-guidance",
-                recent_memories: &[], // 不再走老【历史对话】整块索引
                 memory_recall: &pack.short_term_summaries,
                 prior_messages: &prior,
                 skills: &skills,
                 compacted: None,
                 past_memories: &[],
-                message_thread: &[], // 不再走老【消息链上下文】块
                 resource_lines: &[],
                 vision_parts: &self.images,
             },

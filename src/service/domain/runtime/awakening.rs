@@ -15,7 +15,6 @@
 use crate::enrich_ctx;
 use crate::models::agent::Agent;
 use crate::models::cortex_types::{ImagePart, ToolDescriptor};
-use crate::models::memory::{Memory, MemoryIndexPlan};
 use crate::models::message::Message;
 use crate::models::prompt_builder::{PriorMessageScope, PromptBuilder};
 use crate::models::skill::SkillPo;
@@ -31,7 +30,7 @@ use common::enums::{MemoryStatus, MemoryType};
 use common::error::Result;
 use std::sync::Arc;
 
-use super::think_loop::{context_overflow_threshold, memory_index_budget_for};
+use super::think_loop::context_overflow_threshold;
 
 /// 单条多模态用户消息的视觉 part 上限（锚点 + 本批注入消息共用）
 ///
@@ -670,7 +669,6 @@ pub(crate) struct PromptBaseInput<'a> {
     pub options: &'a ThinkingOptions,
     /// 两阶段都用主 trace_id；`intent-{trace}` 只用于事件子轨迹
     pub trace_id: &'a str,
-    pub recent_memories: &'a [Memory],
     /// 正常唤醒语义召回的记忆摘要（reflex 传空，行为不变）
     pub memory_recall: &'a [String],
     /// 正常唤醒统一前序消息（reflex 传空，行为不变）
@@ -681,7 +679,6 @@ pub(crate) struct PromptBaseInput<'a> {
     pub compacted: Option<&'a str>,
     /// 更早记忆参考（仅在已压缩时由正式装配传入）
     pub past_memories: &'a [String],
-    pub message_thread: &'a [String],
     pub resource_lines: &'a [String],
     pub vision_parts: &'a [ImagePart],
 }
@@ -712,17 +709,6 @@ pub(crate) async fn fill_prompt_base(builder: &mut dyn PromptBuilder, input: Pro
     }
     // 本体词表（记忆图谱用词约定），三场景共用挂载点
     mount_ontology_lexicon(input.ctx, builder).await;
-    // reflex 仍走原「索引计划 + 历史对话」口径；正常唤醒传空数组，不再灌整块记忆索引。
-    // 索引计划预算 = Agent 压缩阈值 × 10%，T0 取入站消息时间 —— 两阶段同源。
-    if !input.recent_memories.is_empty() {
-        builder.set_memory_index_plan(MemoryIndexPlan::build(
-            input.recent_memories,
-            Some(input.message.po.created_at),
-            memory_index_budget_for(input.agent),
-            crate::pkg::tokens::estimate_tokens,
-        ));
-        builder.history(input.recent_memories);
-    }
     // 正常唤醒：语义召回摘要 + 统一前序消息（链 / 同会话）
     builder.memory_recall(input.memory_recall);
     if !input.prior_messages.is_empty() {
@@ -752,7 +738,6 @@ pub(crate) async fn fill_prompt_base(builder: &mut dyn PromptBuilder, input: Pro
         builder.set_current_message_vision(input.vision_parts.to_vec());
     }
     builder.current_message(input.message);
-    builder.message_thread(input.message_thread);
 }
 
 /// 当前消息业务上下文：消息链 + 资源行 + 视觉 parts
@@ -760,8 +745,6 @@ pub(crate) async fn fill_prompt_base(builder: &mut dyn PromptBuilder, input: Pro
 /// 意图识别与正式装配都从这里取同一份数据，避免两阶段各查一次、结果漂移。
 /// 四块都是可选增强：查询失败只记日志并降级为空，不阻断唤醒主流程。
 pub(crate) struct MessageBusinessBlocks {
-    /// 消息链上下文（reflex 专用；正常唤醒不再消费）
-    pub thread: Vec<String>,
     /// 正常唤醒统一前序（链 / 同会话）
     pub prior: PriorMessages,
     pub resource_lines: Vec<String>,
@@ -773,9 +756,6 @@ pub(crate) struct MessageBusinessBlocks {
 
 /// `extra_attachment_ids` 来自 [`super::inbox::InboxState::absorbed_attachment_ids`]：
 /// 同批带图补充消息的图片在这里合并进锚点的视觉输入，而不是另起一条多模态消息。
-///
-/// `thread` 与 `prior` 同源取数、两处消费：reflex 只认 `thread`，正常唤醒只认 `prior`，
-/// 这样反射口径零改动，正常链路也不会再把整块历史记忆灌进 Prompt。
 pub(crate) async fn fetch_message_business_blocks(
     ctx: &RequestContext,
     agent_id: &str,
@@ -783,25 +763,11 @@ pub(crate) async fn fetch_message_business_blocks(
     extra_attachment_ids: &[String],
     prior_limit: usize,
 ) -> MessageBusinessBlocks {
-    let thread = match fetch_message_thread(ctx, message).await {
-        Ok(items) => items,
-        Err(e) => {
-            log_warn!(
-                ctx,
-                "awaken",
-                "fetch message thread failed (message_id={}): {:?}",
-                message.po.id,
-                e
-            );
-            Vec::new()
-        }
-    };
     let prior = fetch_prior_messages(ctx, message, agent_id, prior_limit).await;
     let (mut resource_lines, vision_parts, injected_vision_parts) =
         resolve_message_resources(ctx, message, extra_attachment_ids).await;
     append_attachment_description_guidance(message, &mut resource_lines);
     MessageBusinessBlocks {
-        thread,
         prior,
         resource_lines,
         vision_parts,
@@ -831,102 +797,6 @@ fn append_attachment_description_guidance(message: &Message, lines: &mut Vec<Str
         ),
         message.po.id
     ));
-}
-
-/// 消息链上下文：尾部最多保留的近期消息条数（链头永远保留，见 fetch_message_thread）。
-const MESSAGE_THREAD_RECENT_KEEP: usize = 6;
-
-/// 尾部窗口每页扫描条数：比 K 多 1，给当前消息 / 被过滤项留出推进空间。
-///
-/// 单页不足 K 条时继续按 `offset` 向更早翻页，直到凑满 K 条或链已耗尽。
-const MESSAGE_THREAD_SCAN_PAGE: usize = MESSAGE_THREAD_RECENT_KEEP + 1;
-
-/// 拉取当前消息所属消息链的上下文条目（供 PromptBuilder 注入【消息链上下文】区块）。
-///
-/// 组装策略：链头消息（root，话题起点）信息量最大，永远保留；
-/// 尾部保留最近 [`MESSAGE_THREAD_RECENT_KEEP`] 条（时间正序，紧邻当前消息）；
-/// 中间被截断的部分由区块文案引导 Agent 用 list_messages 按 root_id 自行查询。
-/// 当前消息自身已由【当前消息】区块承载，这里排除避免重复。
-///
-/// ⚠️ 两个必须同时成立的口径（否则「最近」会静默退化成「最早」）：
-/// 1. **锚点上界**：只取 `created_at <= 当前消息` 的链内消息，晚于锚点的消息
-///    属于本轮新输入，只能由收件箱走执行段追加，不能混进 base 前缀；
-/// 2. **倒序取 K 再反转**：旧实现 `created_at ASC + LIMIT 60` 拿到的是**最早**
-///    60 条，长链下尾部 6 条根本不是最近 6 条。
-pub(crate) async fn fetch_message_thread(
-    ctx: &RequestContext,
-    message: &Message,
-) -> Result<Vec<String>> {
-    use crate::service::dao::message::MessageQuery;
-
-    let Some(root_id) = message.po.root_id.as_deref() else {
-        return Ok(Vec::new());
-    };
-    let dal = crate::service::dal::message::dal();
-
-    // 链头单独按 id 取：稳定、且不会被尾部窗口挤掉
-    let head = if root_id == message.po.id {
-        None
-    } else {
-        dal.query(
-            ctx.clone(),
-            MessageQuery {
-                id: Some(root_id.to_string()),
-                organization_id: message.po.organization_id.clone(),
-                ..Default::default()
-            },
-        )
-        .await?
-        .into_iter()
-        .next()
-    };
-
-    // `created_before` 是开区间：`created_at + 1` 把锚点同毫秒消息也纳入，
-    // 同毫秒的先后再由 id 在 `select_thread_items` 里裁定。
-    //
-    // 不能只取一页 K+1：链内可能夹着当前消息、同毫秒且 id 更大的消息或 Recalled，
-    // 这些都会被过滤掉。这里按 offset 向更早翻页，直到凑满 K 条或链已耗尽，
-    // 保证「最近 K 条」是真正的最近 K 条有效消息。
-    let mut recent_desc: Vec<crate::models::message::MessagePo> =
-        Vec::with_capacity(MESSAGE_THREAD_RECENT_KEEP);
-    let mut offset = 0usize;
-    loop {
-        let batch = dal
-            .query(
-                ctx.clone(),
-                MessageQuery {
-                    root_id: Some(root_id.to_string()),
-                    organization_id: message.po.organization_id.clone(),
-                    created_before: Some(message.po.created_at.saturating_add(1)),
-                    // 同毫秒用 id 兜底排序：反向 + 再在内存反转后正好是 (created_at, id) 正序，
-                    // 与 `select_thread_items` 的过滤裁定口径一致。
-                    order_by: Some("created_at DESC, id DESC".to_string()),
-                    limit: Some(MESSAGE_THREAD_SCAN_PAGE),
-                    offset: Some(offset),
-                    ..Default::default()
-                },
-            )
-            .await?;
-        let batch_len = batch.len();
-        for m in batch {
-            if thread_message_precedes_anchor(&m.po, &message.po) {
-                recent_desc.push(m.po);
-                if recent_desc.len() >= MESSAGE_THREAD_RECENT_KEEP {
-                    break;
-                }
-            }
-        }
-        if recent_desc.len() >= MESSAGE_THREAD_RECENT_KEEP || batch_len < MESSAGE_THREAD_SCAN_PAGE {
-            break;
-        }
-        offset += batch_len;
-    }
-
-    Ok(select_thread_items(
-        head.map(|m| m.po),
-        recent_desc,
-        &message.po,
-    ))
 }
 
 /// 正常唤醒统一消费的前序消息上下文
@@ -1210,16 +1080,7 @@ fn select_conversation_items(
 /// 纯函数：从「链头 + 倒序尾部窗口」选出最终注入的消息（时间正序）。
 ///
 /// 单独抽出来是为了能在不打 DB 的前提下验证两个边界：
-/// 锚点之后（同毫秒按 id）的消息必须被剔除；超长链保留的是**最近** K 条。
-fn select_thread_items(
-    head: Option<crate::models::message::MessagePo>,
-    recent_desc: Vec<crate::models::message::MessagePo>,
-    anchor: &crate::models::message::MessagePo,
-) -> Vec<String> {
-    select_thread_items_with_keep(head, recent_desc, anchor, MESSAGE_THREAD_RECENT_KEEP)
-}
-
-/// 可指定尾部保留条数的版本：正常唤醒按配置走链分支时复用，reflex 仍走固定 6 条。
+/// 锚点之后（同毫秒按 id）的消息必须被剔除；超长链保留的是**最近** `tail_keep` 条。
 fn select_thread_items_with_keep(
     head: Option<crate::models::message::MessagePo>,
     recent_desc: Vec<crate::models::message::MessagePo>,

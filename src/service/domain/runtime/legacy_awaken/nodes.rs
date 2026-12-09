@@ -107,8 +107,7 @@ pub struct WorkspacePaths {
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct BusinessContext {
-    pub message_thread: Vec<String>,
-    /// 正常唤醒统一前序消息（链 / 同会话），reflex 不消费
+    /// 统一前序消息（链 / 同会话）
     #[serde(default)]
     pub prior: PriorMessages,
     pub resource_lines: Vec<String>,
@@ -541,7 +540,6 @@ impl ThinkNode for PrepareNode {
                 config_resolve::prior_messages_limit(input.agent()),
             )
             .await;
-            biz.message_thread = fresh.thread;
             biz.prior = fresh.prior;
             biz.resource_lines = fresh.resource_lines;
             biz.vision_parts = fresh.vision_parts;
@@ -725,7 +723,7 @@ impl ThinkNode for PrepareNode {
             builder.set_current_message_vision(biz.vision_parts);
         }
         builder.current_message(input.message());
-        // 统一前序消息：正常唤醒只消费这一处，message_thread 留给 reflex
+        // 统一前序消息
         builder.prior_messages(&biz.prior.items, biz.prior.scope, biz.prior.oldest_ts_ms);
         if !pending.is_empty() {
             builder.injected_inputs(&pending);

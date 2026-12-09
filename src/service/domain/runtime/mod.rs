@@ -691,7 +691,7 @@ mod cerebellum_log_tests;
 mod tool_execution_test;
 
 // DefaultPromptBuilder 已迁移到 dal/agent.rs，由 AgentDal.prompt_builder() 提供
-pub use crate::service::dal::agent::{DefaultPromptBuilder, build_conversation_prompt};
+pub use crate::service::dal::agent::DefaultPromptBuilder;
 pub use cancel::CancelOutcome;
 pub use collected::RoundCollected;
 pub use relevance_gate::{NoulOutcome, context_capacity, judge_relevance};

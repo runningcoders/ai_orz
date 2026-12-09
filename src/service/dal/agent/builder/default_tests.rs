@@ -179,7 +179,6 @@ fn intent_initial_messages_reuse_awaken_base_as_prefix() {
         ..Default::default()
     };
     builder.skills.push(SkillPo::default());
-    builder.history.push("H1".to_string());
     builder.current_message = Some("CURRENT".to_string());
 
     let base_system = builder.awaken_system_part();
@@ -214,7 +213,6 @@ fn guidance_block_is_append_only_and_preserves_stable_prefix() {
         system_prompt: Some("PERSONA".to_string()),
         ..Default::default()
     };
-    builder.history.push("H1".to_string());
     // 直接给出 current_message 渲染后的文本形态（含【资源上下文】区块），
     // 本护栏测的是 build 层装配顺序，不需要再构造 Message 领域对象
     builder.current_message =

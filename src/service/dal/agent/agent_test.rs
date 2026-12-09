@@ -1048,7 +1048,6 @@ fn prompt_builder_excludes_all_tool_descriptions() {
 #[test]
 fn prompt_builder_trait_chained_calls_build_complete_prompt() {
     use crate::models::agent::AgentPo;
-    use crate::models::memory::Memory;
     use crate::models::message::Message;
 
     let agent_po = AgentPo::new(
@@ -1061,7 +1060,6 @@ fn prompt_builder_trait_chained_calls_build_complete_prompt() {
         "tester".to_string(),
     );
     let agent = Agent::from_po(agent_po);
-    let memories: Vec<Memory> = vec![];
     let message = Message::new_with_context(
         "msg-1".to_string(),
         None,
@@ -1083,7 +1081,6 @@ fn prompt_builder_trait_chained_calls_build_complete_prompt() {
     let mut builder: Box<dyn PromptBuilder> = Box::new(DefaultPromptBuilder::new());
     builder.current_trace_id("trace-001");
     builder.system_prompt(&agent);
-    builder.history(&memories);
     builder.current_message(&message);
 
     let prompt = builder.build();

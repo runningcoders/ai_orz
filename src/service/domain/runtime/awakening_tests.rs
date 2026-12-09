@@ -984,9 +984,18 @@ mod attachment_resource_tests {
 // ==================== 消息链窗口选择 ====================
 
 mod message_thread_selection {
-    use super::super::select_thread_items;
+    use super::super::select_thread_items_with_keep;
     use crate::models::message::MessagePo;
     use common::enums::MessageStatus;
+
+    /// 老链路固定保留 6 条；新链路按配置传入，这里用 6 复刻同一口径。
+    fn select_thread_items(
+        head: Option<MessagePo>,
+        recent_desc: Vec<MessagePo>,
+        anchor: &MessagePo,
+    ) -> Vec<String> {
+        select_thread_items_with_keep(head, recent_desc, anchor, 6)
+    }
 
     fn po(id: &str, created_at: i64) -> MessagePo {
         MessagePo {
