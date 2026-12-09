@@ -66,6 +66,14 @@ pub fn FinanceModelProviders() -> Element {
     let is_agent_cap = new_capability() == ModelCapability::Agent as i32;
     let is_embedding_cap = new_capability() == ModelCapability::Embedding as i32;
     let is_decision_cap = new_capability() == ModelCapability::Decision as i32;
+    // 语音五官（P0c）：耳朵（ASR）/ 嘴巴（TTS）。二者与 Agent/Embedding/Decision 互斥，
+    // 且都没有对话上下文、vision、协议口味、思考强度这些「对话类」专属配置。
+    let is_asr_cap = new_capability() == ModelCapability::Asr as i32;
+    let is_tts_cap = new_capability() == ModelCapability::Tts as i32;
+    // 「是否需要上下文窗口」的唯一前端判据（与后端 ModelCapability::requires_context_window()
+    // 同口径）：只有 Agent / Decision 需要。用它替代原 `!is_embedding` 两态推论——否则
+    // Asr/Tts 会被当成对话类被强制要求填上下文长度，第一次配置就卡死。
+    let requires_context_window = is_agent_cap || is_decision_cap;
     // Base URL 占位符随类型变化：只填根路径。域名因付费渠道/代理网关而异，
     // 不再给出任何具体域名示例，避免把用户引向错误的服务地址。
     let base_url_placeholder = match provider_type() {
@@ -113,13 +121,15 @@ pub fn FinanceModelProviders() -> Element {
             }
             // 对话模型必填上下文长度：缺失 → 压缩阈值算不出来 → Agent 永不压缩（静默降级）
             let is_embedding = is_embedding_cap;
-            if !is_embedding
+            // 正向白名单：只有 Agent / Decision 需要上下文窗口。Asr/Tts 的上限是音频时长 /
+            // 字符数（非 token 上下文），Embedding 不参与压缩 —— 三者一并豁免。
+            if requires_context_window
                 && max_context_length()
                     .trim()
                     .parse::<i32>()
                     .map_or(true, |v| v <= 0)
             {
-                toast.error("请填写最大上下文长度（对话模型必填，正整数 token 数）");
+                toast.error("请填写最大上下文长度（Agent / Decision 模型必填，正整数 token 数）");
                 return;
             }
             // Base URL 必填（FastEmbed 纯本地嵌入除外）：域名随付费渠道/网关而异，
@@ -148,7 +158,8 @@ pub fn FinanceModelProviders() -> Element {
                 max_context_length: max_context_length().trim().parse::<i32>().ok(),
                 recommended_context_length: recommended_context_length().trim().parse::<i32>().ok(),
                 // 访问模式：Create 恒传（T2 §4.1/S3）；Embedding 隐藏时强制 stream 保持语义干净
-                access_mode: Some(if is_embedding {
+                // 语音模型（Asr/Tts）没有 SSE 会话，与 Embedding 一样隐藏并强制 stream
+                access_mode: Some(if is_embedding || is_asr_cap || is_tts_cap {
                     ModelAccessMode::Stream
                 } else {
                     new_access_mode()
@@ -163,6 +174,11 @@ pub fn FinanceModelProviders() -> Element {
                 // 思考强度（仅对话模型有意义）：非 Agent 或未启用均传 None（不启用该能力开关）
                 thinking_intensity: (is_agent_cap && new_thinking_intensity_enabled())
                     .then(|| ThinkingIntensity::new(new_thinking_intensity())),
+                // 音色（voice）是语音合成（Tts）参数，本期创建表单不开放输入——
+                // 恒传 None（不配置），创建后再到详情页编辑设置。
+                // 注意这里是**常量**，不是 Detail 侧那条带 editing_is_tts 门的表达式：
+                // 创建表单没有音色输入框，不存在「为空 vs 未改」的歧义。
+                voice: None,
             };
             match create_model_provider(req).await {
                 Ok(resp) => {
@@ -430,6 +446,13 @@ pub fn FinanceModelProviders() -> Element {
                                                                 ModelCapability::Agent => {
                                                                     "你好，请介绍一下自己".to_string()
                                                                 }
+                                                                // 语音模型没有对话端点，用能体现该能力的最小探测文本
+                                                                ModelCapability::Asr => {
+                                                                    "这是一段语音识别连通性测试".to_string()
+                                                                }
+                                                                ModelCapability::Tts => {
+                                                                    "这是一次语音合成连通性测试".to_string()
+                                                                }
                                                             });
                                                             test_response.set(String::new());
                                                             show_test_modal.set(true);
@@ -526,6 +549,10 @@ pub fn FinanceModelProviders() -> Element {
                             option { value: "jev", "Jev（小脑决策模型）" }
                             option { value: "qwen", "通义千问" }
                         }
+                        // 语音模型（耳朵/嘴巴）都在 qwen 系：只开这一个提供方
+                        if is_asr_cap || is_tts_cap {
+                            option { value: "qwen", "通义千问" }
+                        }
                     }
                 }
                 div { class: "form-control w-full",
@@ -567,12 +594,21 @@ pub fn FinanceModelProviders() -> Element {
                                             provider_type.set(ProviderType::Doubao);
                                         }
                                     }
+                                    // 语音模型（耳朵/嘴巴）目前只有 qwen 系一个合法提供方：
+                                    // 无条件设回 Qwen。与 Decision 不同——那里有 Jev/Qwen 两个
+                                    // 合法选项才用「都不是才锁回」，这里只有一个，留旧值会造成
+                                    // 「下拉只显示 qwen、提交却存旧类型」的静默错配。
+                                    ModelCapability::Asr | ModelCapability::Tts => {
+                                        provider_type.set(ProviderType::Qwen);
+                                    }
                                 }
                             }
                         },
                         option { value: "0", "Agent（对话 / 思考）" }
                         option { value: "1", "Embedding（向量化 / 语义搜索）" }
                         option { value: "2", "小脑/决策" }
+                        option { value: "3", "耳朵（语音识别）" }
+                        option { value: "4", "嘴巴（语音合成）" }
                     }
                 }
                 if !is_embedding_cap {
@@ -681,34 +717,38 @@ pub fn FinanceModelProviders() -> Element {
                     input { class: "input input-bordered w-full", value: "{description}",
                         oninput: move |e| description.set(e.value()), placeholder: "可选" }
                 }
-                div { class: "grid grid-cols-2 gap-4",
-                    div { class: "form-control w-full",
-                        label { class: "label",
-                            span { class: "label-text font-medium",
-                                if is_embedding_cap {
-                                    "最大上下文长度"
-                                } else {
-                                    "最大上下文长度 *"
+                // 语音模型（Asr/Tts）没有 token 上下文概念，整块面板隐藏，
+                // 避免给「嘴巴」渲染一屏与它无关的 token 配置
+                if !is_asr_cap && !is_tts_cap {
+                    div { class: "grid grid-cols-2 gap-4",
+                        div { class: "form-control w-full",
+                            label { class: "label",
+                                span { class: "label-text font-medium",
+                                    if requires_context_window {
+                                        "最大上下文长度 *"
+                                    } else {
+                                        "最大上下文长度"
+                                    }
                                 }
                             }
+                            input { class: "input input-bordered w-full", r#type: "number",
+                                value: "{max_context_length}",
+                                oninput: move |e| max_context_length.set(e.value()),
+                                placeholder: "如：128000" }
                         }
-                        input { class: "input input-bordered w-full", r#type: "number",
-                            value: "{max_context_length}",
-                            oninput: move |e| max_context_length.set(e.value()),
-                            placeholder: "如：128000" }
-                    }
-                    div { class: "form-control w-full",
-                        label { class: "label",
-                            span { class: "label-text font-medium", "推荐上下文长度" }
+                        div { class: "form-control w-full",
+                            label { class: "label",
+                                span { class: "label-text font-medium", "推荐上下文长度" }
+                            }
+                            input { class: "input input-bordered w-full", r#type: "number",
+                                value: "{recommended_context_length}",
+                                oninput: move |e| recommended_context_length.set(e.value()),
+                                placeholder: "留空按最大值 60% 计算" }
                         }
-                        input { class: "input input-bordered w-full", r#type: "number",
-                            value: "{recommended_context_length}",
-                            oninput: move |e| recommended_context_length.set(e.value()),
-                            placeholder: "留空按最大值 60% 计算" }
                     }
-                }
-                p { class: "text-xs text-base-content/60",
-                    "最大上下文长度为模型支持的 token 上限，对话模型必填——压缩触发阈值以它为基准；推荐上下文长度可留空，届时按最大值 60% 自动计算"
+                    p { class: "text-xs text-base-content/60",
+                        "最大上下文长度为模型支持的 token 上限，Agent / Decision 模型必填——压缩触发阈值以它为基准；推荐上下文长度可留空，届时按最大值 60% 自动计算"
+                    }
                 }
             }
         }
@@ -1062,6 +1102,108 @@ mod decision_provider_option_tests {
                 .count(),
             1,
             "锁回 Jev 只应保留条件分支内一处"
+        );
+    }
+}
+
+#[cfg(test)]
+mod voice_capability_tests {
+    /// 语音五官接线守卫（P0c）：耳朵/嘴巴必须在能力下拉出现，
+    /// 且两处 match 已补齐 Asr/Tts 分支（穷尽 match 的后端等价物）。
+    #[test]
+    fn voice_capability_options_and_matches_present() {
+        let src = include_str!("model_providers.rs");
+        let code = src.split("#[cfg(test)]").next().expect("code region");
+
+        // 能力下拉 +2 项，各恰 1
+        assert_eq!(
+            code.matches("option { value: \"3\", \"耳朵（语音识别）\" }")
+                .count(),
+            1,
+            "能力下拉必须出现「耳朵（语音识别）」"
+        );
+        assert_eq!(
+            code.matches("option { value: \"4\", \"嘴巴（语音合成）\" }")
+                .count(),
+            1,
+            "能力下拉必须出现「嘴巴（语音合成）」"
+        );
+        // 两处 match 的 Asr/Tts 分支（调用测试 prompt + 能力→类型纠正）
+        //
+        // 计数口径说明：合并 arm `ModelCapability::Asr | ModelCapability::Tts => {`
+        // 里含有 `ModelCapability::Tts => {` 这个子串，直接数它会把「合并 arm」
+        // 误算成「独立 arm」（首轮实测 2 vs 1 就是踩的这个坑）。故独立分支的
+        // 存在性用**各分支独有的文案**作锚点：合并 arm 没有分支体，文案不可能
+        // 从其内部出现，因此文案唯一即等价于「独立 arm 存在」。
+        assert!(
+            code.contains("ModelCapability::Asr => {"),
+            "调用测试 prompt match 必须含独立 Asr 分支"
+        );
+        assert!(
+            code.contains("ModelCapability::Tts => {"),
+            "调用测试 prompt match 必须含独立 Tts 分支"
+        );
+        assert_eq!(
+            code.matches("\"这是一段语音识别连通性测试\"").count(),
+            1,
+            "Asr 独立分支体必须存在且唯一"
+        );
+        assert_eq!(
+            code.matches("\"这是一次语音合成连通性测试\"").count(),
+            1,
+            "Tts 独立分支体必须存在且唯一"
+        );
+        assert_eq!(
+            code.matches("ModelCapability::Asr | ModelCapability::Tts =>")
+                .count(),
+            1,
+            "能力→类型纠正必须合并处理 Asr/Tts"
+        );
+        // 两态布尔旁新增 asr/tts 两态
+        assert!(code.contains("let is_asr_cap = new_capability() == ModelCapability::Asr as i32;"));
+        assert!(code.contains("let is_tts_cap = new_capability() == ModelCapability::Tts as i32;"));
+        // 语音归 qwen 组（能力→类型纠正用的是 `is_asr_cap || is_tts_cap` 的另一形态，不冲突）
+        assert_eq!(
+            code.matches("if is_asr_cap || is_tts_cap {").count(),
+            1,
+            "类型选项组必须有语音独立分组"
+        );
+    }
+
+    /// 两态谓词改正向守卫（P0c）：上下文长度必填与面板显隐必须走
+    /// `requires_context_window`（Agent/Decision 正向白名单），
+    /// 禁止残留「非 Embedding 即对话类」的两态推论 —— 那会让 Asr/Tts 被要求填 token 上限。
+    #[test]
+    fn context_window_uses_positive_whitelist() {
+        let src = include_str!("model_providers.rs");
+        let code = src.split("#[cfg(test)]").next().expect("code region");
+
+        assert_eq!(
+            code.matches("let requires_context_window = is_agent_cap || is_decision_cap;")
+                .count(),
+            1,
+            "正向白名单判据必须存在且唯一"
+        );
+        assert_eq!(
+            code.matches("if requires_context_window").count(),
+            2,
+            "提交校验 + 标签显隐各一处"
+        );
+        // 旧两态形态必须消失
+        assert!(
+            !code.contains("if !is_embedding\n"),
+            "handle_create 不得残留 `if !is_embedding` 的两态推断"
+        );
+        // 上下文面板对语音隐藏
+        assert_eq!(
+            code.matches("if !is_asr_cap && !is_tts_cap {").count(),
+            1,
+            "上下文长度面板必须对语音隐藏"
+        );
+        // 语音强制 stream（防隐藏态残留）
+        assert!(
+            code.contains("if is_embedding || is_asr_cap || is_tts_cap {"),
+            "access_mode 必须对语音强制 stream"
         );
     }
 }

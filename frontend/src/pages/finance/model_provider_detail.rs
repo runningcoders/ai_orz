@@ -74,6 +74,27 @@ fn api_flavor_label(f: &ChatApiFlavor) -> &'static str {
     }
 }
 
+/// 音色输入 → Update 请求值：**恒返回 `Some(trimmed)`**，空串 / 纯空白映射成
+/// `Some("")` 而不是 `None`。
+///
+/// 为什么空串不能映射成 `None`：`UpdateModelProviderRequest.voice` 的三态是
+/// 「不传 key = 不变更 / 传值 = 写入 / 传空串 = 清除」。若把空输入框映射成 `None`，
+/// 用户清空音色就变成了「不变更」——音色永远清不掉（枚举型 `access_mode` 踩过同一个坑）。
+///
+/// 能力门（只有 Tts 才该发这个字段）**不在这里，而在调用处**：详情页编辑 Modal 是
+/// Agent / Embedding / Decision / Asr / Tts 五种能力**共用一个提交构造点**，其余四类
+/// 根本没有音色输入框；若本函数被无条件调用，那四类每次保存都会发 `Some("")` =
+/// 显式清除已配音色。故调用处写作
+/// `voice: if editing_is_tts { voice_update_value(&edit_voice()) } else { None }`。
+fn voice_update_value(input: &str) -> Option<String> {
+    Some(input.trim().to_string())
+}
+
+/// 音色展示文案（详情页只读信息格）：未配置时显示「跟随模型默认」
+fn voice_display(voice: &Option<String>) -> String {
+    voice.clone().unwrap_or_else(|| "跟随模型默认".to_string())
+}
+
 #[component]
 pub fn FinanceModelProviderDetail(id: String) -> Element {
     // 方案 B：响应式 rid + use_resource，拉取仅在 :id 变化时触发
@@ -129,6 +150,8 @@ pub fn FinanceModelProviderDetail(id: String) -> Element {
     // 思考强度（编辑 Modal 回显；默认不启用 = 请求体不下发该字段）
     let mut edit_thinking_intensity_enabled = use_signal(|| false);
     let mut edit_thinking_intensity = use_signal(|| ThinkingIntensity::DEFAULT.score());
+    // 音色（编辑 Modal 回显；仅 Tts 能力使用，其余能力不显示该输入框）
+    let mut edit_voice = use_signal(String::new);
     let mut saving_meta = use_signal(|| false);
 
     // 当前提供商是否 Embedding：编辑表单的上下文长度必填校验与标签用它。
@@ -152,6 +175,26 @@ pub fn FinanceModelProviderDetail(id: String) -> Element {
         .as_ref()
         .and_then(|r| r.as_ref().ok())
         .is_some_and(|p| p.capability == ModelCapability::Decision);
+
+    // 当前提供商是否语音能力（耳朵/嘴巴）：二者无对话上下文、无 vision、无协议口味、
+    // 无思考强度，也没有对话端点 —— 与 Embedding 同属「非对话类」
+    let editing_is_voice = provider_res
+        .read()
+        .as_ref()
+        .and_then(|r| r.as_ref().ok())
+        .is_some_and(|p| p.capability.is_asr() || p.capability.is_tts());
+
+    // 当前提供商是否语音合成（Tts）：音色输入只在「嘴巴」下出现，Asr（耳朵）没有音色概念
+    let editing_is_tts = provider_res
+        .read()
+        .as_ref()
+        .and_then(|r| r.as_ref().ok())
+        .is_some_and(|p| p.capability.is_tts());
+
+    // 对话类（Agent / Decision）的唯一正面判据，与后端 requires_context_window() 同口径。
+    // 替代原「!is_embedding 即对话类」的两态推论：语音能力会被压平成对话类，
+    // 给「嘴巴」弹出一堆无意义的 token / vision 面板。
+    let editing_is_chat_like = editing_is_agent || editing_is_decision;
 
     // Base URL 占位符随类型变化：只填根路径。域名因付费渠道/代理网关而异，
     // 不再给出任何具体域名示例，避免把用户引向错误的服务地址。
@@ -249,6 +292,10 @@ pub fn FinanceModelProviderDetail(id: String) -> Element {
                 None => rsx! { Loading {} },
                 Some(Ok(p)) => {
                     let p = p.clone();
+                    // 对话类（Agent/Decision）正面判据，与 editing_is_chat_like 同口径。
+                    // 必须在此处（rsx! 之外）派生：rsx! 里每个 `{}` 是独立作用域，
+                    // 在按钮块内声明会看不到下面四处信息格面板。
+                    let p_is_chat_like = p.capability.is_agent() || p.capability.is_decision();
                     rsx! {
                 HudPanel {
                     title: p.name.clone(),
@@ -281,6 +328,7 @@ pub fn FinanceModelProviderDetail(id: String) -> Element {
                                     let edit_supports_vision_init = p.supports_vision; // 批5-P2：回显（Get 恒返回 bool 无 None 态）
                                     let edit_api_flavor_init = api_flavor_key(&p.api_flavor).to_string();
                                     let edit_thinking_intensity_init = p.thinking_intensity;
+                                    let edit_voice_init = p.voice.clone().unwrap_or_default();
                                     rsx! {
                                         if is_enabled {
                                             button { class: "btn hud-btn btn-outline btn-sm",
@@ -377,6 +425,7 @@ pub fn FinanceModelProviderDetail(id: String) -> Element {
                                                     edit_thinking_intensity_init
                                                         .map_or(ThinkingIntensity::DEFAULT.score(), |v| v.score()),
                                                 );
+                                                edit_voice.set(edit_voice_init.clone()); // 回显音色（未配置 = 空串）
                                                 show_edit_modal.set(true);
                                             },
                                             "✏️ 编辑"
@@ -396,15 +445,21 @@ pub fn FinanceModelProviderDetail(id: String) -> Element {
                                             },
                                             "测试连接"
                                         }
-                                        // 向量模型没有对话端点：「测试连接」已是完整的向量化探针，
+                                        // 向量与语音模型都没有对话端点：「测试连接」已是完整的探针，
                                         // 不再重复提供语义等价的「调用测试」入口
-                                        if !is_embedding {
+                                        if p_is_chat_like {
                                             button { class: "btn hud-btn btn-outline btn-sm",
                                                 onclick: move |_| {
                                                     test_capability.set(provider_capability);
                                                     test_prompt.set(match provider_capability {
                                                         ModelCapability::Decision => {
                                                             "这是一次连通性测试".to_string()
+                                                        }
+                                                        ModelCapability::Asr => {
+                                                            "这是一段语音识别连通性测试".to_string()
+                                                        }
+                                                        ModelCapability::Tts => {
+                                                            "这是一次语音合成连通性测试".to_string()
                                                         }
                                                         _ => "你好，请介绍一下自己".to_string(),
                                                     });
@@ -461,7 +516,17 @@ pub fn FinanceModelProviderDetail(id: String) -> Element {
                                     }
                                 }
                             }
-                            if !p.capability.is_embedding() {
+                            // 音色：只在「嘴巴（Tts）」下有语义，未配置显示「跟随模型默认」。
+                            // 走 is_tts() 单点门：chat_like 是「对话类」判据，Tts 不在其中。
+                            if p.capability.is_tts() {
+                                div {
+                                    label { class: "label",
+                                        span { class: "label-text font-medium", "音色" }
+                                    }
+                                    div { class: "font-mono", "{voice_display(&p.voice)}" }
+                                }
+                            }
+                            if p_is_chat_like {
                                 div {
                                     label { class: "label",
                                         span { class: "label-text font-medium", "访问模式" }
@@ -473,7 +538,7 @@ pub fn FinanceModelProviderDetail(id: String) -> Element {
                                     }
                                 }
                             }
-                            if !p.capability.is_embedding() {
+                            if p_is_chat_like {
                                 div {
                                     label { class: "label",
                                         span { class: "label-text font-medium", "调用协议" }
@@ -486,7 +551,7 @@ pub fn FinanceModelProviderDetail(id: String) -> Element {
                                 }
                             }
                             // 思考强度仅对话模型展示；未配置（能力开关关闭）不显示
-                            if !p.capability.is_embedding() {
+                            if p_is_chat_like {
                                 if let Some(intensity) = p.thinking_intensity {
                                     div {
                                         label { class: "label",
@@ -500,8 +565,8 @@ pub fn FinanceModelProviderDetail(id: String) -> Element {
                                     }
                                 }
                             }
-                            // 向量模型不参与视觉输入，徽标即便存量 supports_vision=true 也不展示
-                            if !p.capability.is_embedding() && p.supports_vision {
+                            // 仅对话类展示视觉输入徽标，徽标即便存量 supports_vision=true 也不展示
+                            if p_is_chat_like && p.supports_vision {
                                 div {
                                     label { class: "label",
                                         span { class: "label-text font-medium", "图像输入" }
@@ -746,8 +811,8 @@ pub fn FinanceModelProviderDetail(id: String) -> Element {
                                     .unwrap_or(0);
                                 // 对话模型不允许清空最大上下文长度：清掉后压缩阈值无从计算，
                                 // Agent 会静默地永不压缩（后端同样拒绝，这里前置提示）
-                                if !editing_is_embedding && max_ctx <= 0 {
-                                    toast.error("最大上下文长度不能为空（对话模型必填）");
+                                if editing_is_chat_like && max_ctx <= 0 {
+                                    toast.error("最大上下文长度不能为空（Agent / Decision 模型必填）");
                                     return;
                                 }
                                 let rec_ctx = edit_recommended_context_length()
@@ -770,8 +835,7 @@ pub fn FinanceModelProviderDetail(id: String) -> Element {
                                     // 批5-P2：vision 开关随保存上送；对话模型与决策模型（小脑）
                                     // 都可能接收图像，Embedding 不参与视觉输入，隐藏并保守上送 false
                                     supports_vision: Some(
-                                        (editing_is_agent || editing_is_decision)
-                                            && edit_supports_vision(),
+                                        editing_is_chat_like && edit_supports_vision(),
                                     ),
                                     // 协议口味只对对话模型有意义：Embedding 走 /embeddings、Decision 走小脑链路，
                                     // 非 Agent 传 None（不落盘），避免把无关配置写进 config 后被误读
@@ -780,6 +844,16 @@ pub fn FinanceModelProviderDetail(id: String) -> Element {
                                     thinking_intensity: (editing_is_agent
                                         && edit_thinking_intensity_enabled())
                                     .then(|| ThinkingIntensity::new(edit_thinking_intensity())),
+                                    // 音色：能力门在调用处——五种能力共用同一个提交构造点，
+                                    // 非 Tts 页面根本没有音色输入框，若无条件恒传 Some 就会把
+                                    // 已配音色当「清除」发出去。Tts 下恒传当前输入值（trim 后），
+                                    // 清空即空串 = 清除；不做「没改就不传」的 diff 优化
+                                    // （edit Modal 全量提交是本仓既有口径，diff 优化会重引入 None 歧义）。
+                                    voice: if editing_is_tts {
+                                        voice_update_value(&edit_voice())
+                                    } else {
+                                        None
+                                    },
                                 };
                                 saving_meta.set(true);
                                 let reload_id = id_for_submit.clone();
@@ -841,7 +915,7 @@ pub fn FinanceModelProviderDetail(id: String) -> Element {
                             }
                         }
                     }
-                    if !editing_is_embedding {
+                    if editing_is_chat_like {
                         div { class: "form-control w-full",
                             label { class: "label", span { class: "label-text font-medium", "访问模式" } }
                             select {
@@ -884,8 +958,8 @@ pub fn FinanceModelProviderDetail(id: String) -> Element {
                         }
                     }
                     // vision 能力位：对话模型与决策模型（小脑）都可能接收图像；
-                    // Embedding 不参与视觉输入。Decision 的开关由小脑链路消费。
-                    if editing_is_agent || editing_is_decision {
+                    // Embedding 与语音能力不参与视觉输入。Decision 的开关由小脑链路消费。
+                    if editing_is_chat_like {
                         label { class: "flex cursor-pointer select-none items-center gap-2",
                             input {
                                 class: "checkbox checkbox-sm checkbox-primary",
@@ -919,35 +993,59 @@ pub fn FinanceModelProviderDetail(id: String) -> Element {
                         textarea { class: "textarea textarea-bordered w-full", value: "{edit_description}",
                             oninput: move |e| edit_description.set(e.value()) }
                     }
-                    div { class: "grid grid-cols-2 gap-4",
-                        div { class: "form-control w-full",
-                            label { class: "label",
-                                span { class: "label-text font-medium",
-                                    if editing_is_embedding {
-                                        "最大上下文长度"
-                                    } else {
-                                        "最大上下文长度 *"
+                    // 语音能力（Asr/Tts）没有 token 上下文概念，整块面板隐藏
+                    if !editing_is_voice {
+                        div { class: "grid grid-cols-2 gap-4",
+                            div { class: "form-control w-full",
+                                label { class: "label",
+                                    span { class: "label-text font-medium",
+                                        if editing_is_chat_like {
+                                            "最大上下文长度 *"
+                                        } else {
+                                            "最大上下文长度"
+                                        }
                                     }
                                 }
+                                input { class: "input input-bordered w-full", r#type: "number",
+                                    value: "{edit_max_context_length}",
+                                    oninput: move |e| edit_max_context_length.set(e.value()),
+                                    placeholder: "如：128000" }
                             }
-                            input { class: "input input-bordered w-full", r#type: "number",
-                                value: "{edit_max_context_length}",
-                                oninput: move |e| edit_max_context_length.set(e.value()),
-                                placeholder: "如：128000" }
+                            div { class: "form-control w-full",
+                                label { class: "label", span { class: "label-text font-medium", "推荐上下文长度" } }
+                                input { class: "input input-bordered w-full", r#type: "number",
+                                    value: "{edit_recommended_context_length}",
+                                    oninput: move |e| edit_recommended_context_length.set(e.value()),
+                                    placeholder: "留空按最大值 60% 计算" }
+                            }
                         }
-                        div { class: "form-control w-full",
-                            label { class: "label", span { class: "label-text font-medium", "推荐上下文长度" } }
-                            input { class: "input input-bordered w-full", r#type: "number",
-                                value: "{edit_recommended_context_length}",
-                                oninput: move |e| edit_recommended_context_length.set(e.value()),
-                                placeholder: "留空按最大值 60% 计算" }
+                        p { class: "text-xs text-base-content/60",
+                            if editing_is_chat_like {
+                                "最大上下文长度必填——压缩触发阈值以它为基准（推荐值缺省时取 60%），清空会让 Agent 永不压缩；推荐上下文长度可留空自动计算"
+                            } else {
+                                "Embedding 模型不参与上下文压缩，两项均可留空"
+                            }
                         }
                     }
-                    p { class: "text-xs text-base-content/60",
-                        if editing_is_embedding {
-                            "Embedding 模型不参与上下文压缩，两项均可留空"
-                        } else {
-                            "最大上下文长度必填——压缩触发阈值以它为基准（推荐值缺省时取 60%），清空会让 Agent 永不压缩；推荐上下文长度可留空自动计算"
+                    // 音色（voice）：只在「嘴巴（Tts）」下出现——音色是语音合成参数，
+                    // 耳朵（Asr）没有音色概念。必须放在 `if !editing_is_voice` 块的
+                    // **兄弟层级**：Tts 的 editing_is_voice 为 true，塞进上面那个块
+                    // 会被一并挡掉（上下文面板正确隐藏、Tts 却看不到音色框的假绿）。
+                    // 自由文本不做下拉：音色清单在下游服务端，平台只透传不校验，
+                    // 做下拉就是一份会随下游漂移的副本。
+                    if editing_is_tts {
+                        div { class: "form-control w-full",
+                            label { class: "label",
+                                span { class: "label-text font-medium", "音色（voice）" }
+                            }
+                            input { class: "input input-bordered w-full",
+                                "data-testid": "mp-edit-voice",
+                                value: "{edit_voice}",
+                                oninput: move |e| edit_voice.set(e.value()),
+                                placeholder: "如 Cherry；需与模型版本系匹配" }
+                            p { class: "text-xs text-base-content/60",
+                                "留空表示清除音色（回到模型默认），保存后只读区显示「跟随模型默认」"
+                            }
                         }
                     }
                 }
@@ -1020,26 +1118,29 @@ mod batch5_p2_tests {
                 .count(),
             1
         );
-        // 保存：对话模型与决策模型都可落盘，Embedding 隐藏并保守上送 false
+        // 保存：对话类（Agent/Decision）可落盘，Embedding 与语音隐藏并保守上送 false
         assert_eq!(
-            code.matches("(editing_is_agent || editing_is_decision)")
+            code.matches("editing_is_chat_like && edit_supports_vision(),")
                 .count(),
-            1
+            1,
+            "vision 提交必须走对话类正向判据"
         );
         assert_eq!(
             code.matches("edit_supports_vision()").count(),
             2,
             "回显 checked + 保存取值各一处"
         );
-        // 复选框对编辑中的决策模型也可见
+        // 对话类正向判据在编辑表单共 4 处：访问模式面板 / vision 复选框 /
+        // 上下文长度标签的必填星号 / 上下文长度提示文案。
+        // 语音能力（Asr/Tts）下这四处全部不成立，故 token 与 vision 面板一并隐藏。
         assert_eq!(
-            code.matches("if editing_is_agent || editing_is_decision {")
-                .count(),
-            1
+            code.matches("if editing_is_chat_like {").count(),
+            4,
+            "编辑表单四处面板必须全部走对话类正向判据"
         );
-        // 信息格徽标恰 1（true 显 false 隐，且向量模型不展示）
+        // 信息格徽标恰 1（true 显 false 隐，且仅对话类展示）
         assert_eq!(
-            code.matches("if !p.capability.is_embedding() && p.supports_vision {")
+            code.matches("if p_is_chat_like && p.supports_vision {")
                 .count(),
             1
         );
@@ -1198,6 +1299,282 @@ mod decision_provider_option_tests {
                 && !code.contains("value: \"FastEmbed\""),
             "option value 不得残留 Debug 名"
         );
+    }
+}
+
+#[cfg(test)]
+mod voice_capability_tests {
+    /// 两态谓词改正向守卫（P0c）：详情页原「!is_embedding 即对话类」四处
+    /// （访问模式 / 调用协议 / 思考强度 / 图像输入）必须改为显式对话类判据，
+    /// 否则 Asr/Tts 会被压平成对话类，给「嘴巴」弹一屏 token / vision 面板。
+    #[test]
+    fn chat_like_predicate_replaces_two_state_inference() {
+        let src = include_str!("model_provider_detail.rs");
+        let code = src.split("#[cfg(test)]").next().expect("code region");
+
+        // 正面判据存在且唯一
+        assert_eq!(
+            code.matches("let p_is_chat_like =").count(),
+            1,
+            "只读区对话类判据必须存在"
+        );
+        assert_eq!(
+            code.matches("let editing_is_chat_like = editing_is_agent || editing_is_decision;")
+                .count(),
+            1,
+            "编辑区对话类判据必须存在且唯一"
+        );
+        // 旧两态形态必须消失（四处只读面板全部改正向）
+        assert!(
+            !code.contains("if !p.capability.is_embedding() {"),
+            "只读面板不得残留 `!p.capability.is_embedding()` 两态推断"
+        );
+        // 只读区四个面板各走一次正向判据（访问模式/调用协议/思考强度/调用测试入口）
+        assert_eq!(
+            code.matches("if p_is_chat_like {").count(),
+            4,
+            "只读区四处面板必须全部改正向判据"
+        );
+    }
+
+    /// 语音面板显隐守卫（P0c）：Asr/Tts 下上下文长度 / 推荐上下文长度 / vision 全部隐藏，
+    /// 编辑保存不得被「上下文长度必填」卡死。
+    #[test]
+    fn voice_hides_context_and_vision_panels() {
+        let src = include_str!("model_provider_detail.rs");
+        let code = src.split("#[cfg(test)]").next().expect("code region");
+
+        assert_eq!(
+            code.matches("let editing_is_voice =").count(),
+            1,
+            "语音判据必须存在"
+        );
+        assert_eq!(
+            code.matches("if !editing_is_voice {").count(),
+            1,
+            "编辑上下文长度面板必须对语音隐藏"
+        );
+        // 必填校验改正向：语音不再被要求填 token 上限
+        assert!(
+            code.contains("if editing_is_chat_like && max_ctx <= 0 {"),
+            "上下文长度必填校验必须走对话类正向判据"
+        );
+        assert!(
+            !code.contains("if !editing_is_embedding && max_ctx <= 0 {"),
+            "旧两态必填校验必须消失"
+        );
+        // 能力回显 match 补齐语音分支（调用测试 prompt）
+        assert_eq!(code.matches("ModelCapability::Asr =>").count(), 1);
+        assert_eq!(code.matches("ModelCapability::Tts =>").count(), 1);
+    }
+}
+
+#[cfg(test)]
+mod voice_input_tests {
+    use super::*;
+
+    /// 与其它模块同口径：先切出 code 区再计数。
+    /// 全文 grep 会把断言自身的字面量算进去（断言自计数），数字不可复现。
+    fn code_region(src: &str) -> &str {
+        src.split("#[cfg(test)]").next().expect("code region")
+    }
+
+    /// 纯函数：字符串 → Update 三态值。恒 `Some(trimmed)`，**空串不映射成 None**。
+    /// 空串 → None 等于「不变更」，用户将永远清不掉音色（枚举型 access_mode 踩过的坑）。
+    #[test]
+    fn voice_update_value_keeps_empty_as_clear() {
+        assert_eq!(voice_update_value(""), Some(String::new()));
+        assert_eq!(voice_update_value("   "), Some(String::new()));
+        assert_eq!(voice_update_value("\t \n "), Some(String::new()));
+    }
+
+    /// 纯函数：写入侧 trim（两侧空白剥掉，中间保留）
+    #[test]
+    fn voice_update_value_trims_surrounding_whitespace() {
+        assert_eq!(voice_update_value(" Cherry "), Some("Cherry".to_string()));
+        assert_eq!(
+            voice_update_value("  longxiaochun_v2\n"),
+            Some("longxiaochun_v2".to_string())
+        );
+    }
+
+    /// 只读区展示：未配置显示「跟随模型默认」，已配置原样展示
+    #[test]
+    fn voice_display_falls_back_to_model_default() {
+        assert_eq!(voice_display(&None), "跟随模型默认");
+        assert_eq!(voice_display(&Some("Cherry".to_string())), "Cherry");
+    }
+
+    /// Tts 单点谓词：必须存在、唯一，且夹在 editing_is_voice 与 editing_is_chat_like 之间。
+    /// editing_is_voice 精确形态（`let editing_is_voice =` / `if !editing_is_voice {` 各 1）
+    /// 与 editing_is_chat_like 整行都是既有断言的锚点，本单只追加、不重构。
+    #[test]
+    fn editing_is_tts_predicate_declared_between_voice_and_chat_like() {
+        let src = include_str!("model_provider_detail.rs");
+        let code = code_region(src);
+
+        assert_eq!(
+            code.matches("let editing_is_tts =").count(),
+            1,
+            "Tts 单点谓词必须存在且唯一"
+        );
+        assert_eq!(
+            code.matches(".is_some_and(|p| p.capability.is_tts());")
+                .count(),
+            1,
+            "Tts 判决必须走 is_tts() 单点（不写新的 match 臂）"
+        );
+        let voice_at = code
+            .find("let editing_is_voice =")
+            .expect("editing_is_voice");
+        let tts_at = code.find("let editing_is_tts =").expect("editing_is_tts");
+        let chat_at = code
+            .find("let editing_is_chat_like = editing_is_agent || editing_is_decision;")
+            .expect("editing_is_chat_like");
+        assert!(
+            voice_at < tts_at && tts_at < chat_at,
+            "editing_is_tts 必须声明在 editing_is_voice 之后、editing_is_chat_like 之前"
+        );
+        // 既有锚点不被本单改动
+        assert_eq!(code.matches("let editing_is_voice =").count(), 1);
+        assert_eq!(code.matches("if !editing_is_voice {").count(), 1);
+        assert_eq!(
+            code.matches("let editing_is_chat_like = editing_is_agent || editing_is_decision;")
+                .count(),
+            1
+        );
+    }
+
+    /// AC 3a：音色块必须是 `if !editing_is_voice` 块的**兄弟**，不能嵌在块内。
+    /// Tts 的 editing_is_voice == true，嵌进去会被一并挡掉：上下文面板正确隐藏、
+    /// 计数断言也绿，但 Tts 自己看不到音色框 —— 典型的假绿。
+    #[test]
+    fn voice_block_is_sibling_of_context_window_block() {
+        let src = include_str!("model_provider_detail.rs");
+        let code = code_region(src);
+
+        let start = code.find("if !editing_is_voice {").expect("上下文面板块");
+        let mut depth = 0i32;
+        let mut end = start;
+        for (off, ch) in code[start..].char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = start + off;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(end > start, "上下文面板块未闭合");
+        let ctx_block = &code[start..=end];
+
+        assert!(
+            !ctx_block.contains("mp-edit-voice"),
+            "音色输入框不得嵌进 `if !editing_is_voice` 块内（Tts 下整块被挡，假绿）"
+        );
+        assert!(code.contains("mp-edit-voice"), "音色输入框必须存在");
+        // 编辑区音色块：行首唯一（借用/注释行不算）
+        assert_eq!(
+            code.lines()
+                .filter(|l| l.trim_start().starts_with("if editing_is_tts {"))
+                .count(),
+            1,
+            "编辑区音色块必须恰 1 处"
+        );
+    }
+
+    /// 编辑 Modal：prefill 自 Get 响应 + 恒传当前值 + 能力门在调用处。
+    #[test]
+    fn voice_edit_modal_prefills_and_submits_with_gate() {
+        let src = include_str!("model_provider_detail.rs");
+        let code = code_region(src);
+
+        // signal 与 prefill 链（init → set 各恰 1，防「打开编辑不回显 → 保存覆盖成空」）
+        assert_eq!(code.matches("let mut edit_voice =").count(), 1);
+        assert!(
+            code.contains("let edit_voice_init = p.voice.clone().unwrap_or_default();"),
+            "prefill 必须取自 GetModelProviderResponse.voice（未配置 = 空串）"
+        );
+        assert_eq!(
+            code.matches("edit_voice.set(edit_voice_init.clone());")
+                .count(),
+            1,
+            "打开编辑必须回显音色"
+        );
+
+        // 输入框：自由文本、不做下拉；占位与 testid 各恰 1
+        assert_eq!(
+            code.matches("\"data-testid\": \"mp-edit-voice\",").count(),
+            1
+        );
+        assert_eq!(
+            code.matches("placeholder: \"如 Cherry；需与模型版本系匹配\"")
+                .count(),
+            1,
+            "占位文案必须是定稿形态"
+        );
+        assert_eq!(
+            code.matches("oninput: move |e| edit_voice.set(e.value()),")
+                .count(),
+            1
+        );
+
+        // 提交：能力门在调用处，Tts 下恒传（含空串清除），其余能力恒 None
+        // 注意：纯函数文档注释里也出现了 `voice_update_value(&edit_voice())` 这段文本，
+        // 直接数它会把注释算进去（断言自计数的变体）。改用带换行的调用形态锚定真调用点。
+        assert_eq!(
+            code.matches("voice_update_value(&edit_voice())\n").count(),
+            1,
+            "提交必须走纯函数映射，且只在调用处一次"
+        );
+        let req_at = code
+            .find("let req = UpdateModelProviderRequest {")
+            .expect("Update 构造点");
+        let tail = &code[req_at..];
+        let tail_end = tail.find("saving_meta.set(true);").expect("构造点收尾");
+        let req_block = &tail[..tail_end];
+        assert!(
+            req_block.contains("voice: if editing_is_tts {"),
+            "Update 构造点的 voice 必须带能力门；实际切片：{req_block}"
+        );
+        assert!(
+            req_block.contains("} else {\n                                        None\n                                    },"),
+            "非 Tts 必须恒传 None（不变更），否则那四类保存会清掉已配音色；实际切片：{req_block}"
+        );
+    }
+
+    /// 只读区回显：走 is_tts() 门，不复用 p_is_chat_like；未配置显示「跟随模型默认」。
+    /// 两条 chat_like 计数断言（只读区 4 / 编辑区 4）都不因本单改动。
+    #[test]
+    fn voice_readonly_cell_uses_tts_gate() {
+        let src = include_str!("model_provider_detail.rs");
+        let code = code_region(src);
+
+        assert_eq!(
+            code.matches("if p.capability.is_tts() {").count(),
+            1,
+            "只读音色格必须走 is_tts() 单点门"
+        );
+        assert_eq!(code.matches("\"{voice_display(&p.voice)}\"").count(), 1);
+        assert!(code.contains("\"跟随模型默认\""));
+        // chat_like 判据（对话类 = Agent/Decision）计数不受本单影响
+        assert_eq!(
+            code.matches("if p_is_chat_like {").count(),
+            4,
+            "只读区 chat_like 面板仍恰 4 处（Tts 不在其中）"
+        );
+        assert_eq!(
+            code.matches("if editing_is_chat_like {").count(),
+            4,
+            "编辑区 chat_like 面板仍恰 4 处（Tts 不在其中）"
+        );
+        // Asr 没有音色概念：能力臂计数不动（不新增 match 臂）
+        assert_eq!(code.matches("ModelCapability::Asr =>").count(), 1);
+        assert_eq!(code.matches("ModelCapability::Tts =>").count(), 1);
     }
 }
 
