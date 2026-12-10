@@ -21,7 +21,15 @@ dioxus = { version = "0.7.10", features = ["web", "router"] }
 reqwest = { version = "0.13.4", features = ["json"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-web-sys = { version = "0.3.103", features = ["Window", "Performance", "Storage", "EventSource", "MessageEvent", "Event", "Request", "RequestInit", "RequestCredentials", "Response", "FormData", "HtmlInputElement", "FileList", "File", "Blob", "BlobPropertyBag", "HtmlElement", "Navigator", "Clipboard", "MediaQueryList", "MediaQueryListEvent", "HtmlCanvasElement", "CanvasRenderingContext2d", "CanvasGradient", "Element", "DomRect", "TextMetrics", "HtmlDialogElement", "MouseEvent", "ClipboardEvent", "DataTransfer", "FileReader", "History"] }
+# 语音五官二期（V3）：以下 14 个 feature 是 components/voice/runtime.rs 的直接承载物，
+# 无一个是「顺手加的」——AudioContext 音频图根 / AudioBuffer 解码容器 /
+# AudioBufferSourceNode 播放单元与 stop() 落点 / AudioDestinationNode 接扬声器 /
+# AudioNode connect 签名（this 与 destination 都是 &AudioNode）/
+# AudioScheduledSourceNode start 绑定（AudioBufferSourceNode 只做转发）/ AnalyserNode 能量分析 / MediaStream 麦克风流 /
+# MediaStreamAudioSourceNode 麦克风接入音频图 / MediaDevices getUserMedia 入口 /
+# MediaRecorder 分片采集 / MediaRecorderOptions mimeType / BlobEvent 分片事件 /
+# MediaStreamConstraints 约束对象。web-sys 0.3.103 自带对应绑定，无需新增 crate 依赖。
+web-sys = { version = "0.3.103", features = ["AudioContext", "AudioBuffer", "AudioBufferSourceNode", "AudioDestinationNode", "AudioNode", "AudioScheduledSourceNode", "AnalyserNode", "MediaStream", "MediaStreamAudioSourceNode", "MediaDevices", "MediaRecorder", "MediaRecorderOptions", "BlobEvent", "MediaStreamConstraints", "Window", "Performance", "Storage", "EventSource", "MessageEvent", "Event", "Request", "RequestInit", "RequestCredentials", "Response", "FormData", "HtmlInputElement", "FileList", "File", "Blob", "BlobPropertyBag", "HtmlElement", "Navigator", "Clipboard", "MediaQueryList", "MediaQueryListEvent", "HtmlCanvasElement", "CanvasRenderingContext2d", "CanvasGradient", "Element", "DomRect", "TextMetrics", "HtmlDialogElement", "MouseEvent", "ClipboardEvent", "DataTransfer", "FileReader", "History"] }
 wasm-bindgen = "0.2"
 tracing = "0.1"
 common = { path = "../common" }

@@ -1,0 +1,299 @@
+//! 浏览器音频接线：**本模块是全前端唯一碰 `web_sys` 音频 API 的地方**（判据 P7）
+//!
+//! # 为什么单独拆一个文件
+//!
+//! `AudioContext` / `getUserMedia` / `MediaRecorder` 在 host（native）上**能编译
+//! 但一调用就 panic**（`cannot call wasm-bindgen imported functions on non-wasm targets`）。
+//! 把它们与判定逻辑（VAD / 回声 / 队列）分开，才能既让判定在 host 上真跑单测
+//! （判据 P8），又不把真机接线降级成没人写的空壳。
+//!
+//! # 本期接线的边界
+//!
+//! - **只做**：把麦克风接进 `AnalyserNode` 算能量、把 `AudioChunk` 解成
+//!   `AudioBuffer` 排队播放、`stop()` 立即断、按 `timeslice` 切片上行。
+//! - **不做**：AEC（回声消除）、音量、进度条、淡入淡出 —— 见设计文档 §7 不做清单。
+//!
+//! # 未标定的两处
+//!
+//! VAD 能量阈值与回声 300ms 窗口都是**起点值不是校准结论**，真机阈值标定归
+//! 联调阶段（§九.5「联调待补-3」，P-57 硬件校准红线）。
+
+use common::api::voice::AudioChunk;
+use wasm_bindgen::JsCast;
+use wasm_bindgen::prelude::*;
+use web_sys::{
+    AnalyserNode, AudioBuffer, AudioBufferSourceNode, AudioContext, MediaRecorder,
+    MediaRecorderOptions, MediaStream, MediaStreamAudioSourceNode,
+};
+
+use super::player::PlayQueue;
+
+/// 采集分片时长（毫秒）：按这个间隔把 `MediaRecorder` 的 blob 切片上行。
+///
+/// 250ms 是「VAD 判停能在 300ms 内反应」与「单片不要太小导致请求爆炸」之间的折中。
+pub const RECORDER_TIMESLICE_MS: i32 = 250;
+
+/// 音频接线错误
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RuntimeError {
+    /// 浏览器对象构造失败（Web Audio 不可用 / 已被系统限制）
+    AudioContextUnavailable(String),
+    /// 麦克风授权被拒或设备不可用
+    MicrophoneUnavailable(String),
+    /// createMediaStreamSource / createAnalyser / connect 失败
+    GraphBuildFailed(String),
+    /// AudioContext 解码音频失败（多为分片不完整）
+    DecodeFailed(String),
+    /// MediaRecorder 启动失败
+    RecorderStartFailed(String),
+}
+
+impl std::fmt::Display for RuntimeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::AudioContextUnavailable(m) => write!(f, "AudioContext 不可用：{m}"),
+            Self::MicrophoneUnavailable(m) => write!(f, "麦克风不可用：{m}"),
+            Self::GraphBuildFailed(m) => write!(f, "音频图构建失败：{m}"),
+            Self::DecodeFailed(m) => write!(f, "音频解码失败：{m}"),
+            Self::RecorderStartFailed(m) => write!(f, "采集器启动失败：{m}"),
+        }
+    }
+}
+
+/// `JsValue` → 可读错误串（浏览器抛的多是 `DOMException`，`as_string` 拿不到时退回 Debug）
+fn js_err(e: impl Into<JsValue>) -> String {
+    let v: JsValue = e.into();
+    v.as_string().unwrap_or_else(|| format!("{v:?}"))
+}
+
+// ─────────────────────────── 播放器 ───────────────────────────
+
+/// 播放器：队列 + `AudioBufferSourceNode` 薄驱动。
+///
+/// 队列语义全在 [`PlayQueue`]（纯数据结构，可单测）；本结构只负责
+/// 「把队首那块喂给浏览器」和「打断时立刻 stop」。
+pub struct Player {
+    ctx: AudioContext,
+    queue: PlayQueue,
+    /// 正在发声的 source。打断时就是它被 `stop()`
+    current: Option<AudioBufferSourceNode>,
+}
+
+impl Player {
+    /// 建一个接到扬声器的播放器
+    pub fn new() -> Result<Self, RuntimeError> {
+        let ctx =
+            AudioContext::new().map_err(|e| RuntimeError::AudioContextUnavailable(js_err(e)))?;
+        Ok(Self {
+            ctx,
+            queue: PlayQueue::new(),
+            current: None,
+        })
+    }
+
+    /// 队列入队；返回 `false` 表示是终结帧（不入队，只表示流结束）
+    pub fn push(&mut self, chunk: AudioChunk) -> bool {
+        self.queue.push(chunk)
+    }
+
+    /// 队列里还剩几块（不含正在播的那块——它在 `current` 里）
+    pub fn queued(&self) -> usize {
+        self.queue.len()
+    }
+
+    /// 空闲判定：队列空且没有正在播的 source
+    pub fn is_idle(&self) -> bool {
+        self.queue.is_empty() && self.current.is_none()
+    }
+
+    /// 播放队首一块（`decodeAudioData` 是异步的，因此这里是 async）。
+    ///
+    /// ⚠️ **打断路径绝不走这里**：打断不 await 解码、不等播放——那是
+    /// [`Player::clear`]，同步一步到位的 `stop()`（红线 1 的零延迟）。
+    pub async fn play_next(&mut self) -> Result<bool, RuntimeError> {
+        let Some(chunk) = self.queue.next() else {
+            return Ok(false);
+        };
+        let array = js_sys::Uint8Array::from(chunk.bytes.as_slice());
+        let buffer = wasm_bindgen_futures::JsFuture::from(
+            self.ctx
+                .decode_audio_data(&array.buffer())
+                .map_err(|e| RuntimeError::DecodeFailed(js_err(e)))?,
+        )
+        .await
+        .map_err(|e| RuntimeError::DecodeFailed(js_err(e)))?
+        .dyn_into::<AudioBuffer>()
+        .map_err(|e| RuntimeError::DecodeFailed(js_err(e)))?;
+
+        let source = self
+            .ctx
+            .create_buffer_source()
+            .map_err(|e| RuntimeError::GraphBuildFailed(js_err(e)))?;
+        source.set_buffer(Some(&buffer));
+        source
+            .connect_with_audio_node(&self.ctx.destination())
+            .map_err(|e| RuntimeError::GraphBuildFailed(js_err(e)))?;
+        // AudioScheduledSourceNode::start 由 AudioBufferSourceNode 转发
+        source
+            .start()
+            .map_err(|e| RuntimeError::GraphBuildFailed(js_err(e)))?;
+        self.current = Some(source);
+        Ok(true)
+    }
+
+    /// **L0 打断**：立刻停 + 清空队列，**无淡出**。
+    ///
+    /// `stop()` 是同步的、没有过渡 —— 正是设计文档 §5「不留尾音」要的效果。
+    /// 若这里改成渐弱（`gain.linear_ramp_to_value_at_time`），人耳仍会听到
+    /// 「还在说」，打断就不再像打断。
+    ///
+    /// 返回被丢弃的排队块数（不含正在播的那块），供上报。
+    pub fn clear(&mut self) -> usize {
+        if let Some(source) = self.current.take() {
+            // 已停止的 source 再 stop 会抛 InvalidStateError；这里丢弃错误是**有意的**：
+            // 打断的语义是「确保静音」，本来就可能重复触发。
+            #[allow(deprecated)] // web-sys 把 stop 标 deprecated（建议 AudioScheduledSourceNode），
+            // 但打断要的就是「同步一步停」，不引转换层
+            let _ = source.stop();
+        }
+        self.queue.clear()
+    }
+
+    /// 底层 AudioContext（需要采样率等参数时用）
+    pub fn context(&self) -> &AudioContext {
+        &self.ctx
+    }
+}
+
+// ─────────────────────────── 采集器 ───────────────────────────
+
+/// 麦克风采集：`getUserMedia` + `AnalyserNode`（能量）+ `MediaRecorder`（上行分片）
+pub struct MicCapture {
+    stream: MediaStream,
+    analyser: AnalyserNode,
+    /// 能量读数缓冲（复用同一块，避免每帧分配）
+    energy_buf: Vec<f32>,
+    recorder: Option<MediaRecorder>,
+    /// 必须持有：一旦 drop，`create_media_stream_source` 建立的连接会被回收
+    _source: MediaStreamAudioSourceNode,
+}
+
+impl MicCapture {
+    /// 请求麦克风并接好分析图。
+    ///
+    /// ⚠️ 必须在**用户手势**里调用（浏览器权限 / autoplay 策略要求），
+    /// 在 `use_effect` 里静默调用会被拒。
+    pub async fn start(ctx: &AudioContext) -> Result<Self, RuntimeError> {
+        let window = web_sys::window()
+            .ok_or_else(|| RuntimeError::MicrophoneUnavailable("无 window".to_string()))?;
+        let devices = window
+            .navigator()
+            .media_devices()
+            .map_err(|e| RuntimeError::MicrophoneUnavailable(js_err(e)))?;
+
+        let constraints = web_sys::MediaStreamConstraints::new();
+        constraints.set_audio(&JsValue::from_bool(true));
+        // 本期不做视频链路：显式关掉，避免浏览器顺带申请摄像头权限吓人
+        constraints.set_video(&JsValue::from_bool(false));
+
+        // 返回类型是 js_sys::Promise；靠类型推断交给 JsFuture，不必在源码里具名
+        let stream = wasm_bindgen_futures::JsFuture::from(
+            devices
+                .get_user_media_with_constraints(&constraints)
+                .map_err(|e| RuntimeError::MicrophoneUnavailable(js_err(e)))?,
+        )
+        .await
+        .map_err(|e| RuntimeError::MicrophoneUnavailable(js_err(e)))?
+        .dyn_into::<MediaStream>()
+        .map_err(|e| RuntimeError::MicrophoneUnavailable(js_err(e)))?;
+
+        let source = ctx
+            .create_media_stream_source(&stream)
+            .map_err(|e| RuntimeError::GraphBuildFailed(js_err(e)))?;
+        let analyser = ctx
+            .create_analyser()
+            .map_err(|e| RuntimeError::GraphBuildFailed(js_err(e)))?;
+        // 128 点足够算 RMS，且每帧开销极小
+        analyser.set_fft_size(128);
+        source
+            .connect_with_audio_node(&analyser)
+            .map_err(|e| RuntimeError::GraphBuildFailed(js_err(e)))?;
+
+        // ⚠️ 麦克风**不接 destination**：一接就会自己听自己，形成正反馈啸叫
+        Ok(Self {
+            stream,
+            analyser,
+            energy_buf: vec![0.0; 128],
+            recorder: None,
+            _source: source,
+        })
+    }
+
+    /// 读一帧能量（RMS），返回 0.0~1.0。
+    ///
+    /// 用**时间域**波形而不是频域：`getByteFrequencyData` 的刻度是 dB 映射，
+    /// 拿它当阈值判据要额外做对数换算，反而更难标定。
+    pub fn read_energy(&mut self) -> f32 {
+        self.analyser
+            .get_float_time_domain_data(&mut self.energy_buf);
+        let sum: f32 = self.energy_buf.iter().map(|v| v * v).sum();
+        (sum / self.energy_buf.len() as f32).sqrt()
+    }
+
+    /// 启动分片采集；每片的**真实字节**通过回调交给上行通道。
+    ///
+    /// `Blob.array_buffer()` 是异步的，所以走 `spawn_local`：切片到达后读成
+    /// `Vec<u8>` 再回调。⚠️ 本期**只切分、不封装协议**——真正的 ASR 请求体
+    /// 构造在 V2 的 gateway，这里交出裸字节。
+    pub fn start_recorder(
+        &mut self,
+        on_slice: impl Fn(Vec<u8>) + 'static,
+    ) -> Result<(), RuntimeError> {
+        let options = MediaRecorderOptions::new();
+        // 采集侧用浏览器普遍支持的 webm/opus（TTS 侧的 mp3 与此无关）
+        options.set_mime_type("audio/webm;codecs=opus");
+        let recorder =
+            MediaRecorder::new_with_media_stream_and_media_recorder_options(&self.stream, &options)
+                .map_err(|e| RuntimeError::RecorderStartFailed(js_err(e)))?;
+
+        // ondataavailable 会被多次调用 ⇒ 闭包必须 FnMut，回调本体只能用 Rc 共享出去
+        let on_slice = std::rc::Rc::new(on_slice);
+        let cb = Closure::<dyn FnMut(web_sys::BlobEvent)>::new(move |ev: web_sys::BlobEvent| {
+            let Some(blob) = ev.data() else {
+                return;
+            };
+            // 空片（如 stop() 时补发的那一片）直接丢，省一次无意义的请求
+            if blob.size() <= 0.0 {
+                return;
+            }
+            let on_slice = std::rc::Rc::clone(&on_slice);
+            wasm_bindgen_futures::spawn_local(async move {
+                if let Ok(buf) = wasm_bindgen_futures::JsFuture::from(blob.array_buffer()).await {
+                    let bytes = js_sys::Uint8Array::new(&buf).to_vec();
+                    on_slice(bytes);
+                }
+            });
+        });
+        recorder.set_ondataavailable(Some(cb.as_ref().unchecked_ref()));
+        // 回调要活到采集结束：`forget` 是 web-sys 惯用法（本组件生命周期内不回收）
+        cb.forget();
+
+        recorder
+            .start_with_time_slice(RECORDER_TIMESLICE_MS)
+            .map_err(|e| RuntimeError::RecorderStartFailed(js_err(e)))?;
+        self.recorder = Some(recorder);
+        Ok(())
+    }
+
+    /// 显式停止采集（用户关麦 / 离开页面）。**L0 打断不走这里**（判据 P5）
+    pub fn stop_recorder(&mut self) {
+        if let Some(rec) = self.recorder.take() {
+            let _ = rec.stop();
+        }
+    }
+
+    /// 底层流（调试 / 后续接 AEC 时用）
+    pub fn stream(&self) -> &MediaStream {
+        &self.stream
+    }
+}
