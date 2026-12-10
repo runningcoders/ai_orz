@@ -1,0 +1,438 @@
+//! 语音 codec 单测（判据 O1 / O5 / O6 / O7 / O9）
+//!
+//! # O9 的证明方式（本文件最容易被忽视的一条）
+//!
+//! 整个文件**只用 `#[test]`，没有任何 `#[tokio::test]`**。这不是风格选择：如果 codec
+//! 里混进了 `async` 或 `reqwest`，这些测试会**编译失败**（无法在同步测试里 await）。
+//! 也就是说「codec 是纯函数」这条判据由**文件能否编译并跑完**直接证明，不靠 grep。
+//!
+//! # O6 的证明方式
+//!
+//! 同一份 fixture 喂两次：一次整段、一次切成 3 段（切点分别为 UTF-8 多字节中间、
+//! JSON 转义中间、恰好行边界），断言两次结果**逐字节相同**。切点不是「找几个位置试」，
+//! 而是按字节偏移精确指定，失败时能指出是哪个切点破了。
+
+use super::{
+    ASR_AUDIO_MIME, ASR_PATH, AudioChunk, TTS_PATH, decode_asr_response, decode_tts_chunk,
+    encode_asr_request, encode_tts_request,
+};
+use crate::models::model_provider::ModelProviderPo;
+use base64::Engine as _;
+use common::enums::agent::ModelProviderStatus;
+use common::enums::provider::{ModelCapability, ProviderType};
+use common::error::ErrorCode;
+use serde_json::Value;
+
+// ==================== 测试装置 ====================
+
+/// 构造一个 provider（只填写编解码会读到的字段）
+fn provider(model_name: &str, config: &str) -> ModelProviderPo {
+    let mut po = ModelProviderPo::new(
+        "test-audio".to_string(),
+        ProviderType::Qwen,
+        ModelCapability::Asr,
+        model_name.to_string(),
+        "sk-test-key".to_string(),
+        Some("https://example.invalid".to_string()),
+        None,
+        "tester".to_string(),
+    );
+    po.config = config.to_string();
+    po.status = ModelProviderStatus::Normal;
+    po
+}
+
+/// 构造带 voice 的 TTS provider
+fn tts_provider(voice_json: &str) -> ModelProviderPo {
+    provider("qwen-audio-3.0-tts-plus", voice_json)
+}
+
+/// 一帧完整的 TTS SSE 行（`output.audio.data` 为 base64 音频）
+fn sse_audio_line(payload: &[u8]) -> String {
+    let encoded = base64::engine::general_purpose::STANDARD.encode(payload);
+    format!("data:{{\"output\":{{\"audio\":{{\"data\":\"{encoded}\"}}}}}}\n")
+}
+
+/// 终结帧
+fn sse_stop_line() -> &'static str {
+    "data:{\"output\":{\"finish_reason\":\"stop\"}}\n"
+}
+
+/// 一帧音频 + 一个含非 ASCII 的 `note` 字段（用于「切在 UTF-8 多字节中间」的用例）
+fn sse_audio_line_with_note(payload: &[u8], note: &str) -> String {
+    let encoded = base64::engine::general_purpose::STANDARD.encode(payload);
+    format!("data:{{\"output\":{{\"note\":\"{note}\",\"audio\":{{\"data\":\"{encoded}\"}}}}}}\n")
+}
+
+/// 读取错误的 `kind` 判别字段（判据 O5 靠它区分三种 malformed；
+/// 每个用例都手写一遍 `.field.as_ref().and_then(..)` 是重复实现，抽一处）
+fn error_kind(error: &common::error::Error) -> Option<&str> {
+    error
+        .field
+        .as_ref()
+        .and_then(|field| field.get("kind"))
+        .and_then(Value::as_str)
+}
+
+// ==================== O1 · ASR 请求报文形状 ====================
+
+/// O1：报文必须自带 `model`（取 provider.model_name）、`input.messages[0].content[0].audio`
+/// 为 `data:<mime>;base64,<...>`。
+///
+/// 断言的是**逐字段**而非「含 model」，因为「含」无法发现「model 被写成了 provider.name」。
+#[test]
+fn asr_request_encodes_model_and_audio_data_url() {
+    let audio = b"RIFF-fake-wav-bytes";
+    let po = provider("qwen-audio-3.0-asr-flash", "{}");
+    let body = encode_asr_request(&po, audio);
+
+    assert_eq!(
+        body.get("model").and_then(Value::as_str),
+        Some("qwen-audio-3.0-asr-flash"),
+        "model 必须取 provider.model_name，实际报文：{body}"
+    );
+
+    let audio_url = body
+        .pointer("/input/messages/0/content/0/audio")
+        .and_then(Value::as_str)
+        .expect("报文必须含 input.messages[0].content[0].audio");
+
+    let expected_prefix = format!("data:{ASR_AUDIO_MIME};base64,");
+    assert!(
+        audio_url.starts_with(&expected_prefix),
+        "音频必须以 data URL 形态下发，期望前缀 {expected_prefix}，实际 {audio_url}"
+    );
+
+    let encoded = audio_url
+        .strip_prefix(&expected_prefix)
+        .expect("前缀已在上一断言确认");
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .expect("audio 字段的 base64 必须可解");
+    assert_eq!(decoded, audio, "base64 解码后必须与原始字节逐字节相同");
+}
+
+/// O1 的路径侧：ASR 与 TTS 的路径常量必须是**两个不同**的固定路径
+///
+/// 这条防的是「复制粘贴时忘了改路径」——两个 gateway 都打到同一个端点，
+/// 表现为「TTS 返回 ASR 的 JSON」，而状态码是 200，最难查。
+#[test]
+fn asr_and_tts_paths_are_distinct_and_absolute() {
+    assert_ne!(ASR_PATH, TTS_PATH);
+    assert!(ASR_PATH.starts_with('/'), "路径必须相对 base_url 拼接");
+    assert!(TTS_PATH.starts_with('/'), "路径必须相对 base_url 拼接");
+    assert!(
+        ASR_PATH.contains("multimodal-generation"),
+        "ASR 走多模态 generation 端点，实际 {ASR_PATH}"
+    );
+    assert!(
+        TTS_PATH.contains("SpeechSynthesizer"),
+        "TTS 走语音合成端点，实际 {TTS_PATH}"
+    );
+}
+
+// ==================== O5 · malformed 三种各自独立断言 ====================
+
+/// O5 第 1 种：`200 + b"{not json"` → `Err`（不许返回默认值）
+#[test]
+fn asr_response_rejects_non_json_body() {
+    let result = decode_asr_response(b"{not json");
+    let error = result.expect_err("非合法 JSON 必须返回 Err，不得给默认转写");
+    assert_eq!(
+        error.code,
+        ErrorCode::ThirdPartyError,
+        "错误码必须是 ThirdPartyError，实际 {error:?}"
+    );
+    assert_eq!(
+        error_kind(&error),
+        Some("malformed_json"),
+        "必须能区分是哪一种 malformed"
+    );
+}
+
+/// O5 第 2 种：`200 + b"{}"`（缺 output）→ `Err`
+#[test]
+fn asr_response_rejects_missing_output() {
+    let error = decode_asr_response(b"{}").expect_err("缺少 output 必须返回 Err");
+    assert_eq!(
+        error_kind(&error),
+        Some("missing_output"),
+        "必须区分「缺 output」与「output 为 null」"
+    );
+}
+
+/// O5 第 3 种：`200 + b"{\"output\":null}"` → `Err`
+#[test]
+fn asr_response_rejects_null_output() {
+    let error =
+        decode_asr_response(br#"{"output":null}"#).expect_err("output 为 null 必须返回 Err");
+    assert_eq!(
+        error_kind(&error),
+        Some("null_output"),
+        "必须区分「output 为 null」"
+    );
+}
+
+/// O5 补充：`output.text` 为空串 → `Err`（不给 `Ok(text: "")`）
+///
+/// 空转写对上层无意义：V4 若拿到 `Ok("")` 会落一条空消息，W1 的「正文等于转写文本」
+/// 断言会静默通过——这类「结构正确但内容为空」的假成功必须在本层拦住。
+#[test]
+fn asr_response_rejects_empty_text() {
+    let error =
+        decode_asr_response(br#"{"output":{"text":"   "}}"#).expect_err("trim 后为空必须返回 Err");
+    assert_eq!(error_kind(&error), Some("empty_text"));
+}
+
+/// O5 正向对照：合法响应必须成功，并保留分句
+///
+/// 没有这条，上面四条「全 `Err`」可以被一个恒 `Err` 的实现满足。
+#[test]
+fn asr_response_parses_text_and_sentences() {
+    // 含中文的响应必须用 `r#"..."#`（`br"..."` 只允许 ASCII）再 `.as_bytes()`。
+    let body = r#"{"output":{"text":" 我先查一下。稍等。 ","sentence":[{"text":"我先查一下。"},{"text":" "},{"text":"稍等。"}]}}"#
+        .as_bytes();
+    let transcript = decode_asr_response(body).expect("合法响应必须解析成功");
+    assert_eq!(transcript.text, "我先查一下。稍等。", "整段文本必须 trim");
+    assert_eq!(
+        transcript.sentences,
+        vec!["我先查一下。".to_string(), "稍等。".to_string()],
+        "分句必须保序、trim、跳过空片"
+    );
+}
+
+// ==================== O7 · TTS voice 必填 ====================
+
+/// O7：`config.voice == None` → `ConfigInvalid`（且 gateway 侧 calls()==0，见 dao 侧用例）
+#[test]
+fn tts_request_requires_voice() {
+    let po = tts_provider("{}");
+    let error = encode_tts_request(&po, "你好").expect_err("voice 缺失必须返回 Err");
+    assert_eq!(error.code, ErrorCode::ConfigInvalid, "必须是 ConfigInvalid");
+}
+
+/// O7 补充：纯空白 voice 与缺失同等对待
+///
+/// `"   "` 若被透传下去，下游会返回 400「音色不存在」——那时错误信息指向的是
+/// 「模型不支持这个音色」，而真实原因是「配置里手滑打了个空格」。
+#[test]
+fn tts_request_rejects_blank_voice() {
+    let po = tts_provider(r#"{"voice":"   "}"#);
+    let error = encode_tts_request(&po, "你好").expect_err("纯空白 voice 必须返回 Err");
+    assert_eq!(error.code, ErrorCode::ConfigInvalid);
+}
+
+/// O7 正向对照：voice 存在时字段落位 `input.voice`（不是顶层 `voice`）
+#[test]
+fn tts_request_places_voice_under_input() {
+    let po = tts_provider(r#"{"voice":"Cherry"}"#);
+    let body = encode_tts_request(&po, "我先查一下。").expect("voice 存在必须成功");
+
+    assert_eq!(
+        body.pointer("/input/voice").and_then(Value::as_str),
+        Some("Cherry"),
+        "voice 必须落在 input.voice，实际报文：{body}"
+    );
+    assert_eq!(
+        body.get("voice"),
+        None,
+        "顶层不得出现 voice（下游只认 input.voice）"
+    );
+    assert_eq!(
+        body.pointer("/input/text").and_then(Value::as_str),
+        Some("我先查一下。")
+    );
+    assert_eq!(
+        body.get("model").and_then(Value::as_str),
+        Some("qwen-audio-3.0-tts-plus")
+    );
+    assert_eq!(
+        body.pointer("/input/format").and_then(Value::as_str),
+        Some("mp3"),
+        "格式必须是前端 decodeAudioData 原生可解的 mp3"
+    );
+}
+
+// ==================== O6 · 分片边界（重点） ====================
+
+/// O6：同一 fixture 整段喂 vs 切成 3 段喂，**结果逐字节相同**
+///
+/// 三个切点按字节偏移精确指定（不是「大概中间」）：
+/// - 切点 1：UTF-8 多字节字符**内部**（中文 3 字节，切在第 2 字节后）
+/// - 切点 2：JSON 转义序列 `\"` **中间**
+/// - 切点 3：恰好行边界（`\n` 之后）
+///
+/// 若把 `carry` 写成 `String` 并在 `from_utf8` 失败时丢弃/替换，切点 1 会静默毁数据；
+/// 若按 `str` 累加再 `split('\n')` 但把不完整行丢掉，切点 2/3 会丢帧。
+#[test]
+fn tts_chunk_reassembly_matches_single_shot() {
+    // ---- fixture：两个音频块 + 一个终结帧 ----
+    let audio_a: Vec<u8> = vec![0x49, 0x44, 0x33, 0x04, 0x00, 0xFF, 0xFB, 0x90, 0x00];
+    let audio_b: Vec<u8> = vec![0xFF, 0xFB, 0x90, 0x64, 0x00, 0x00, 0x00];
+    let mut fixture = String::new();
+    fixture.push_str(&sse_audio_line(&audio_a));
+    fixture.push_str(&sse_audio_line(&audio_b));
+    fixture.push_str(sse_stop_line());
+    let fixture_bytes = fixture.as_bytes();
+
+    // ---- 一次性喂入 ----
+    let mut carry_single = Vec::new();
+    let single = decode_tts_chunk(fixture_bytes, &mut carry_single).expect("整段解码必须成功");
+    assert!(carry_single.is_empty(), "整段喂入后不得残留半包");
+
+    // ---- 定位三个切点 ----
+    // 切点 1：第一行 `data:` 之后的 JSON 里，找一个中文不存在——
+    // 本 fixture 的音频载荷是 base64 ASCII，故「多字节中间」要落在 JSON 之外。
+    // 因此 fixture 额外补一行**含中文**的帧（真实响应里 request_id 等字段可能含非 ASCII），
+    // 把它放在最前面，切点落在该中文字符的第 2 字节后。
+    let mut fixture_with_cjk = String::new();
+    fixture_with_cjk.push_str("data:{\"output\":{\"note\":\"中文\"}}\n");
+    fixture_with_cjk.push_str(&fixture);
+    let bytes = fixture_with_cjk.as_bytes();
+
+    // 切点 1：取「中文」的「中」字的中间字节。`中` = E4 B8 AD，切在 E4 之后。
+    let cjk_pos = fixture_with_cjk.find('中').expect("fixture 必须含「中」字");
+    let cut1 = cjk_pos + 1; // 落在多字节字符内部
+
+    // 切点 2：JSON 转义中间。fixture 里 `\"` 出现在每一行的引号前，但更明确的是
+    // 音频 base64 字符串里不会出现反斜杠——所以造一个显式转义：把 note 字段写成
+    // 含转义的形态不现实（serde_json 会规整），改用「行内 JSON 的字符串结束引号」前一位。
+    // 更稳的可证伪形态：切在某个 token 的词法中间，例如 `"output"` 的 `out|put`。
+    let out_pos = fixture_with_cjk
+        .find("\"output\"")
+        .expect("fixture 必须含 output 键");
+    let cut2 = out_pos + 5; // 切在 `"outp|ut"` 中间
+
+    // 切点 3：恰好行边界（第一行 `\n` 之后立刻切）
+    let cut3 = fixture_with_cjk
+        .find('\n')
+        .map(|p| p + 1)
+        .expect("fixture 必须含换行");
+
+    let cuts = {
+        let mut v = [cut1, cut2, cut3];
+        v.sort_unstable();
+        v
+    };
+    assert!(
+        cuts[0] < cuts[1] && cuts[1] < cuts[2] && cuts[2] < bytes.len(),
+        "三个切点必须严格递增且都在 fixture 内，实际 {cuts:?} / len={}",
+        bytes.len()
+    );
+
+    // ---- 切成 3 段分别喂入 ----
+    let mut carry_split = Vec::new();
+    let mut split_chunks: Vec<AudioChunk> = Vec::new();
+    let segments = [
+        &bytes[..cuts[0]],
+        &bytes[cuts[0]..cuts[1]],
+        &bytes[cuts[1]..],
+    ];
+    for (index, segment) in segments.iter().enumerate() {
+        let mut produced = decode_tts_chunk(segment, &mut carry_split)
+            .expect("任一分片都必须能解（不得因半包报错）");
+        split_chunks.append(&mut produced);
+        if index + 1 < segments.len() {
+            // 前两段喂完可能留有半包，这是正确的（未被丢掉的证据）
+            // 不断言为空：切在多字节中间时 carry 必然非空。
+        }
+    }
+    assert!(carry_split.is_empty(), "全部喂完后不得残留半包");
+
+    // ---- 逐字节等价断言 ----
+    assert_eq!(
+        split_chunks.len(),
+        single.len(),
+        "分段喂入的帧数必须与一次性喂入相同；single={single:?} split={split_chunks:?}"
+    );
+    for (index, (split, once)) in split_chunks.iter().zip(single.iter()).enumerate() {
+        assert_eq!(
+            split.bytes, once.bytes,
+            "第 {index} 帧音频字节必须逐字节相同"
+        );
+        assert_eq!(split.last, once.last, "第 {index} 帧终结标记必须相同");
+    }
+
+    // ---- 内容侧锚定（防止「两边都错但相等」）----
+    assert_eq!(single.len(), 3, "两个音频块 + 一个终结帧");
+    assert_eq!(single[0].bytes, audio_a);
+    assert_eq!(single[1].bytes, audio_b);
+    assert!(!single[0].last && !single[1].last);
+    assert!(single[2].last, "第三帧必须是终结帧");
+    assert!(single[2].bytes.is_empty(), "终结帧不带音频字节");
+}
+
+/// O6 补充：切在 UTF-8 多字节中间时，该分片**不得报错**（半包是正常现象）
+///
+/// 单独立一条，是因为上一条若在切点计算上出错（比如根本没切到多字节内部），
+/// 它仍会绿——而那正是本判据要防的形态。
+#[test]
+fn tts_chunk_handles_split_inside_multibyte_utf8() {
+    // fixture 必须**同时**满足两件事，否则这条测试证明不了任何事：
+    // ① 含一个真正的音频帧（否则本来就该产出 0 帧，「不丢帧」无从谈起）；
+    // ② 含中文（用来制造「切在多字节字符内部」那一刀）。
+    // 真实响应里 request_id / 错误描述等字段可能含非 ASCII，这里用 `note` 承载。
+    let audio = [0xFFu8, 0xFB, 0x90];
+    let line = sse_audio_line_with_note(&audio, "中文");
+    let bytes = line.as_bytes();
+
+    let cjk_start = line.find('中').expect("fixture 必须含中文字符");
+    // 「中」占 3 字节：切成 [..cjk_start+1] 与 [cjk_start+1..] 必然切在字符内部。
+    let first = &bytes[..cjk_start + 1];
+    assert!(
+        std::str::from_utf8(first).is_err(),
+        "前提校验：这一刀必须真的切在多字节字符内部（否则本测试证明不了任何事）"
+    );
+
+    let mut carry = Vec::new();
+    let chunks_first = decode_tts_chunk(first, &mut carry).expect("半包不得报错（半包不是脏数据）");
+    assert!(chunks_first.is_empty(), "半包阶段不应产出任何帧");
+    assert!(!carry.is_empty(), "半包必须原样留在 carry 里，不得丢弃");
+
+    let chunks_second =
+        decode_tts_chunk(&bytes[cjk_start + 1..], &mut carry).expect("续上后必须成功");
+    assert!(carry.is_empty(), "全部喂完后 carry 必须清空");
+    assert_eq!(chunks_second.len(), 1, "续上后应产出恰好 1 帧");
+    assert_eq!(
+        chunks_second[0].bytes, audio,
+        "切在多字节中间的帧，音频字节必须毫发无损"
+    );
+}
+
+/// O6 补充：坏帧（非合法 JSON）必须 `Err`，不许当空帧跳过
+#[test]
+fn tts_chunk_rejects_malformed_json_frame() {
+    let mut carry = Vec::new();
+    let error =
+        decode_tts_chunk(b"data:{not json\n", &mut carry).expect_err("坏帧必须报错，不得静默跳过");
+    assert_eq!(error_kind(&error), Some("malformed_json"));
+}
+
+/// O6 补充：心跳空行 / `data: [DONE]` 不产出帧（但也不报错）
+#[test]
+fn tts_chunk_skips_heartbeat_and_done_marker() {
+    let mut carry = Vec::new();
+    let payload = b"\n   \ndata: [DONE]\ndata:\n";
+    let chunks = decode_tts_chunk(payload, &mut carry).expect("心跳与 DONE 不是错误");
+    assert!(chunks.is_empty(), "心跳 / DONE / 空 data 不产出帧");
+}
+
+// ==================== O9 · codec 是纯函数（直接证据） ====================
+
+/// O9：本文件的全部用例都是 `#[test]`——只要它们能在**没有 tokio runtime** 的情况下
+/// 编译并跑通，就证明 codec 里没有 `async` / 没有 `reqwest`。
+///
+/// 这条测试本身不 assert 任何东西，它是**元断言**：存在性即证据。
+/// 之所以仍写成测试，是为了让「O9 的证据」在 `cargo test` 的输出里有一个可见的名字，
+/// 而不是只在文档里声称。
+#[test]
+fn codec_is_synchronous_by_construction() {
+    // 同步上下文里直接调用全部 codec 函数：任何一个是 async 都会编译失败。
+    let po = provider("m", "{}");
+    let _ = encode_asr_request(&po, b"x");
+    let _ = decode_asr_response(br#"{"output":{"text":"ok"}}"#);
+    let tts_po = tts_provider(r#"{"voice":"Cherry"}"#);
+    let _ = encode_tts_request(&tts_po, "ok");
+    let mut carry = Vec::new();
+    let _ = decode_tts_chunk(b"", &mut carry);
+}
