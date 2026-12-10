@@ -10,9 +10,13 @@
 //! - `AdaptedMessage` 为 owned 转换结果，producer 据此构造 `SendToAgentCommand`
 
 pub mod audio;
+pub mod audio_control;
 pub mod game;
 pub mod message;
 
+#[cfg(test)]
+#[path = "audio_control_tests.rs"]
+mod audio_control_tests;
 use common::enums::ChannelType;
 use common::error::{Result, err};
 use once_cell::sync::Lazy;

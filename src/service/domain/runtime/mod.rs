@@ -669,6 +669,11 @@ mod reflex_inbox;
 // 反射旁路大脑：Reflex 场景的一次唤醒（与 awakening/legacy_settle 平级的编排），
 // 复用同一套思考底座，只换场景词与产物落盘。
 mod reflex_guidance;
+// 语音打断接线（V4）：内容面走消息、控制面走自建入口直连 cancel hook。
+// ⚠️ 这一行是**新增模块声明**，不是对既有 runtime 逻辑的改动（W6 回报口径）。
+// 取 `pub` 而非 `mod`：入站入口（控制帧解码 + 分发）由 Adapter 层持有调用，
+// 与 `awakening` / `cancel` / `mode` 同为对外入口形态。
+pub mod reflex_audio_bridge;
 mod think_loop;
 // think_loop 退出裁决的动态脚本实现（已切生产；旧 policy_set! 仅测试影子对照）
 mod think_loop_policy_rules;
@@ -687,6 +692,9 @@ mod types;
 mod cancel_test;
 #[cfg(test)]
 mod cerebellum_log_tests;
+#[cfg(test)]
+#[path = "reflex_audio_bridge_tests.rs"]
+mod reflex_audio_bridge_tests;
 #[cfg(test)]
 mod tool_execution_test;
 
