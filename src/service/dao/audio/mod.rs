@@ -55,6 +55,7 @@ pub use tts::TtsGateway;
 use crate::models::model_provider::ModelProviderPo;
 use crate::pkg::adapter::audio::{AsrTranscript, AudioChunk};
 use async_trait::async_trait;
+use common::enums::{AudioProtocol, ModelCapability};
 use common::error::{Error, ErrorCode, ErrorField, Result};
 use serde_json::Value;
 use std::time::Duration;
@@ -106,6 +107,29 @@ pub(crate) fn kind_error(kind: &str, code: ErrorCode, message: String) -> Error 
 ///
 /// 空白字符串与 `None` 同等对待：`"   "` 拼出来的 URL 是 `"   /api/..."`，
 /// 它不会在本层报错，而是要靠 DNS 失败——那时已经没有「哪条配置错了」的线索。
+/// 解析 provider 的出站协议（**唯一取值入口**，红线 1）
+///
+/// 协议必须来自显式配置，不从 `base_url` 字符串推断。缺省按能力取默认值，
+/// 语音能力缺省即 `ConfigInvalid`（见 [`ModelProviderConfig::resolve_protocol`]）。
+///
+/// 本函数把「config 解析失败」与「协议字段缺失」收敛成同一个可判别错误
+/// （`field.kind == "missing_protocol"`）：两者对调用方是同一件事——这条 provider
+/// 无法判定该走哪族端点，请求一个字节都不能发出去。
+pub(crate) fn resolve_protocol(
+    provider: &ModelProviderPo,
+    capability: ModelCapability,
+    capability_label: &str,
+) -> Result<AudioProtocol> {
+    match provider.config().resolve_protocol(capability) {
+        Ok(protocol) => Ok(protocol),
+        Err(message) => Err(kind_error(
+            "missing_protocol",
+            ErrorCode::ConfigInvalid,
+            format!("{capability_label}：{message}"),
+        )),
+    }
+}
+
 pub(crate) fn resolve_base_url(
     provider: &ModelProviderPo,
     capability_label: &str,
@@ -269,6 +293,35 @@ pub(crate) fn ensure_success_status(response: &AudioHttpResponse, operation: &st
         field.insert("body".to_string(), Value::String(snippet));
     }
     Err(error)
+}
+
+/// 协议与能力不匹配的统一错误（红线 1 的**可判定**出口）
+///
+/// 为什么不是「软降级到该能力支持的协议」：降级会让用户在界面上选了 A、
+/// 系统却按 B 发出去，且下游往往仍回 2xx（例如把语音报文打进兼容族端点，
+/// 有时能拿到一个与音频无关的 200），表现为「配置改了没反应」这种最难查的形态。
+/// 显式报错 + 两个协议名都带上，才能让排障一步到位。
+pub(crate) fn protocol_mismatch(
+    capability_label: &str,
+    configured: AudioProtocol,
+    required: AudioProtocol,
+) -> Error {
+    let mut error = kind_error(
+        "protocol_mismatch",
+        ErrorCode::ConfigInvalid,
+        format!(
+            "{capability_label} 配置的协议是 {configured}，但该能力的报文形状只有 \
+             {required} 一族支持；请改选协议或换一条 provider"
+        ),
+    );
+    if let Some(field) = error.field.as_mut() {
+        field.insert(
+            "configured".to_string(),
+            Value::String(configured.to_string()),
+        );
+        field.insert("required".to_string(), Value::String(required.to_string()));
+    }
+    error
 }
 
 /// 反向能力调用的统一错误（见模块文档「一个 trait 两个方向」）

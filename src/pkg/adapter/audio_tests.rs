@@ -13,8 +13,8 @@
 //! 而是按字节偏移精确指定，失败时能指出是哪个切点破了。
 
 use super::{
-    ASR_AUDIO_MIME, ASR_PATH, AudioChunk, TTS_PATH, decode_asr_response, decode_tts_chunk,
-    encode_asr_request, encode_tts_request,
+    ASR_AUDIO_FORMAT, ASR_AUDIO_MIME, ASR_PATH, AudioChunk, TTS_PATH, decode_asr_response,
+    decode_tts_chunk, encode_asr_request, encode_tts_request,
 };
 use crate::models::model_provider::ModelProviderPo;
 use base64::Engine as _;
@@ -110,6 +110,82 @@ fn asr_request_encodes_model_and_audio_data_url() {
         .decode(encoded)
         .expect("audio 字段的 base64 必须可解");
     assert_eq!(decoded, audio, "base64 解码后必须与原始字节逐字节相同");
+}
+
+/// 真实端点实测（2026-12-11）：**`parameters.format` 缺了下游就回 400 空体**。
+///
+/// 这条断言的价值在于它的来源：不是从代码推出来的，而是把真实凭据打到真实端点
+/// 反推出来的。实测四格（见 `ASR_AUDIO_FORMAT` 文档）：
+///
+/// | 请求 | HTTP | 响应体 |
+/// |---|---|---|
+/// | 带 `parameters.format`（真人语音 mp3） | 200 | `{"sentence":{…},"text":"我先去把那份文档翻出来…"}` |
+/// | **不带 `parameters`** | 400 | 空体 `{}`（2 字节） |
+/// | 同报文换 `realtime-plus` | 200 | `{"status_message":"Success."}` |
+/// | 不存在的模型名 | 404 | `{"code":"InvalidParameter","message":"Model not exist."}` |
+///
+/// 上一轮的误判正是「realtime-plus 回 200 ⇒ 说明端点没问题 ⇒ asr-flash 未开通」：
+/// realtime-plus 对 `input_audio` 根本不做事，它回 200 只证明**端点可达**，
+/// 对 asr-flash 的可用性零信息量。
+#[test]
+fn asr_request_always_carries_parameters_format_because_downstream_400s_without_it() {
+    let po = provider(
+        "qwen-audio-3.0-asr-flash",
+        r#"{"protocol":"dashscope_native"}"#,
+    );
+    let body = encode_asr_request(&po, b"RIFF-fake-wav-bytes");
+
+    let format = body
+        .pointer("/parameters/format")
+        .and_then(Value::as_str)
+        .expect("ASR 报文必须含 parameters.format：缺此键下游回 HTTP 400 空体 `{}`");
+
+    assert_eq!(
+        format, ASR_AUDIO_FORMAT,
+        "parameters.format 必须与 ASR_AUDIO_FORMAT 常量同源（两处独立配置必然漂移）"
+    );
+    // format 与 MIME 的类型部分必须同源：mime 写 wav、format 写 mp3 是一条
+    // 下游无法理解的静默错误请求（容器与声明不符）。
+    let mime_subtype = ASR_AUDIO_MIME
+        .strip_prefix("audio/")
+        .expect("ASR_AUDIO_MIME 必须是 audio/<subtype> 形态");
+    assert_eq!(
+        format, mime_subtype,
+        "format 必须与 MIME 子类型一致：MIME={ASR_AUDIO_MIME} format={format}"
+    );
+}
+
+/// 真实端点实测（2026-12-11）：真实响应里 `output.sentence` 是**对象**不是数组。
+///
+/// 实测原文（`qwen-audio-3.0-asr-flash`，真凭据）：
+/// ```json
+/// {"sentence":{"sentence_id":1,…,"text":"我先去把那份文档翻出来…"},
+///  "text":"我先去把那份文档翻出来…","request_id":"…",
+///  "output":{"sentence":{…同上…},"text":"…"},"usage":{"duration":3}}
+/// ```
+///
+/// 既有实现只按数组解 ⇒ 对真实响应静默得到 `sentences: []`（`text` 仍对，故不报错），
+/// 分句信息白白丢失，下游「按句播报」会退化成整段。
+#[test]
+fn asr_decodes_real_object_shaped_sentence_into_sentences() {
+    let body = r#"{
+        "sentence":{"sentence_id":1,"text":"我先去把那份文档翻出来，看看有没有流式档。"},
+        "text":"我先去把那份文档翻出来，看看有没有流式档。",
+        "request_id":"6cd3ed2a",
+        "output":{"sentence":{"sentence_id":1,"text":"我先去把那份文档翻出来，看看有没有流式档。"},"text":"我先去把那份文档翻出来，看看有没有流式档。"},
+        "usage":{"duration":3}
+    }"#;
+
+    let transcript = decode_asr_response(body.as_bytes()).expect("真实响应形状必须能解码");
+    assert_eq!(
+        transcript.text, "我先去把那份文档翻出来，看看有没有流式档。",
+        "整段文本取 output.text"
+    );
+    assert_eq!(
+        transcript.sentences,
+        vec!["我先去把那份文档翻出来，看看有没有流式档。".to_string()],
+        "对象形态的 sentence 必须被收进 sentences（数组形态是预留，未经实测）"
+    );
 }
 
 /// O1 的路径侧：ASR 与 TTS 的路径常量必须是**两个不同**的固定路径

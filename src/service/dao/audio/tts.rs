@@ -3,11 +3,12 @@
 //! 一次 `synthesize` 的分步：
 //!
 //! 1. **空文本早退**：`text.trim().is_empty()` → `Ok(vec![])`，**零请求**（判据 O8）
-//! 2. **校验 `base_url`** 非空（红线 3）→ 失败即返回，**零请求**
-//! 3. 组报文：`codec::encode_tts_request`（`voice` 缺失在这里就 `ConfigInvalid`，判据 O7）
-//! 4. 发送：`AudioTransport::send`（唯一 IO 点，带预算守卫）
-//! 5. 判状态码：非 2xx → `Err` 且带 status（判据 O4）
-//! 6. 解码 + **按流序重编 `seq`**：`codec::decode_tts_chunk` 是纯函数、不持跨调用状态，
+//! 2. **校验协议**（红线 1）：TTS 只承载 DashScope 原生族，配错在发字节前判死
+//! 3. **校验 `base_url`** 非空（红线 3）→ 失败即返回，**零请求**
+//! 4. 组报文：`codec::encode_tts_request`（`voice` 缺失在这里就 `ConfigInvalid`，判据 O7）
+//! 5. 发送：`AudioTransport::send`（唯一 IO 点，带预算守卫）
+//! 6. 判状态码：非 2xx → `Err` 且带 status（判据 O4）
+//! 7. 解码 + **按流序重编 `seq`**：`codec::decode_tts_chunk` 是纯函数、不持跨调用状态，
 //!    它给的 `seq` 恒为 0 占位；真实序号必须由本层按流序赋值，否则前端播放队列
 //!    拿到的全是 `seq=0`（队列排序断言会当场红，但线上表现为「音频块乱序」）。
 //!
@@ -20,14 +21,15 @@
 
 use super::{
     AudioGateway, AudioHttpBody, AudioHttpRequest, AudioTransport, build_tts_headers,
-    ensure_success_status, kind_error, resolve_base_url, resolve_timeout, send_with_timeout,
-    unsupported_direction,
+    ensure_success_status, kind_error, protocol_mismatch, resolve_base_url, resolve_protocol,
+    resolve_timeout, send_with_timeout, unsupported_direction,
 };
 use crate::models::model_provider::ModelProviderPo;
 use crate::pkg::adapter::audio::{
     AsrTranscript, AudioChunk, TTS_PATH, decode_tts_chunk, encode_tts_request,
 };
 use async_trait::async_trait;
+use common::enums::{AudioProtocol, ModelCapability};
 use common::error::{ErrorCode, Result};
 use serde_json::Value;
 use std::sync::Arc;
@@ -63,13 +65,23 @@ impl AudioGateway for TtsGateway {
             return Ok(Vec::new());
         }
 
-        // 步 2：红线 3
+        // 步 2：红线 1 —— 协议必须显式且必须是原生族（同 ASR 的理由）
+        let protocol = resolve_protocol(&self.provider, ModelCapability::Tts, "TTS")?;
+        if protocol != AudioProtocol::DashScopeNative {
+            return Err(protocol_mismatch(
+                "TTS",
+                protocol,
+                AudioProtocol::DashScopeNative,
+            ));
+        }
+
+        // 步 3：红线 3
         let base_url = resolve_base_url(&self.provider, "TTS")?;
 
-        // 步 3：判据 O7 —— voice 缺失在此处即 ConfigInvalid，一个字节都不发。
+        // 步 4：判据 O7 —— voice 缺失在此处即 ConfigInvalid，一个字节都不发。
         let body = encode_tts_request(&self.provider, text)?;
 
-        // 步 4：唯一 IO 点（带预算守卫）
+        // 步 5：唯一 IO 点（带预算守卫）
         let request = AudioHttpRequest {
             method: "POST",
             url: format!("{base_url}{TTS_PATH}"),
@@ -86,10 +98,10 @@ impl AudioGateway for TtsGateway {
         )
         .await?;
 
-        // 步 5：状态码判定（O4）
+        // 步 6：状态码判定（O4）
         ensure_success_status(&response, "合成")?;
 
-        // 步 6：解码 + 按流序重编 seq
+        // 步 7：解码 + 按流序重编 seq
         let mut carry: Vec<u8> = Vec::new();
         let mut chunks = decode_tts_chunk(&response.body, &mut carry)?;
 

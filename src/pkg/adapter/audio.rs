@@ -76,6 +76,28 @@ pub const TTS_PATH: &str = "/api/v1/services/audio/tts/SpeechSynthesizer";
 /// WebM/Opus，而 `qwen-audio-3.0-asr-flash` 的入参容器支持范围未经真实端点验证）。
 /// 本期按 WAV 编码，属**未标定假设**，不写成「已验证」。
 pub const ASR_AUDIO_MIME: &str = "audio/wav";
+
+/// ASR 请求体 `parameters.format` 的取值（**下游必填**，与 [`ASR_AUDIO_MIME`] 同源）
+///
+/// # 为什么它是一个必须下发的字段，而不是「可选优化」
+///
+/// 2026-12-11 真实端点实测（`qwen-audio-3.0-asr-flash`，Token Plan）：
+///
+/// | 请求 | HTTP | 响应体 |
+/// |---|---|---|
+/// | 带 `parameters.format`（真人语音 mp3） | **200** | `{"sentence":{...},"text":"我先去把那份文档翻出来…","output":{...},"usage":{"duration":3}}` |
+/// | **完全不带 `parameters`** | 400 | **空体 `{}`**（2 字节） |
+/// | 同报文同音频，换 `realtime-plus` | 200 | `{"status_message":"Success.","status_name":"Success"}` |
+/// | 不存在的模型名 | 404 | `{"code":"InvalidParameter","message":"Model not exist."}` |
+///
+/// 结论：**400 空体的唯一成因是缺 `parameters.format`**，不是套餐未开通。
+/// 上一轮把「同端点 realtime-plus 返 200」读成「asr-flash 未开通」是误判——
+/// realtime-plus 对 `input_audio` 根本不做事，它回 200 只证明端点可达。
+///
+/// 故本值是**协议必填项**，编成代码常量（不是用户配置项）：它由
+/// [`ASR_AUDIO_MIME`] 唯一派生，两处独立配置必然漂移（mime 写 wav、format 写 mp3
+/// 就是一条静默错误请求）。
+pub const ASR_AUDIO_FORMAT: &str = "wav";
 /// TTS 下行音频格式（mp3：前端 `decodeAudioData` 原生支持，无需额外解码器）
 ///
 /// ⚠️ **联调待补**：采样率/声道与前端解码器的匹配由联调阶段实测确认（设计 §9.5
@@ -111,8 +133,15 @@ pub use common::api::voice::AudioChunk;
 /// ```json
 /// { "model": "<provider.model_name>",
 ///   "input": { "messages": [ { "role": "user",
-///     "content": [ { "audio": "data:audio/wav;base64,<...>" } ] } ] } }
+///     "content": [ { "type": "input_audio",
+///                    "input_audio": { "data": "data:audio/wav;base64,<...>" } } ] } ] },
+///   "parameters": { "format": "wav" } }
 /// ```
+///
+/// ⚠️ **`parameters.format` 是下游必填项**（不是可选优化）：缺了它下游回
+/// HTTP 400 **空体 `{}`**，且不指向任何根因。真实端点实测见
+/// [`ASR_AUDIO_FORMAT`] 的文档。本函数是纯函数、不返回 `Result`，故 format
+/// 恒下发（由常量保证存在），不存在「配置漏填」这条失败路径。
 pub fn encode_asr_request(provider: &ModelProviderPo, audio_bytes: &[u8]) -> Value {
     let encoded = base64::engine::general_purpose::STANDARD.encode(audio_bytes);
     json!({
@@ -127,6 +156,10 @@ pub fn encode_asr_request(provider: &ModelProviderPo, audio_bytes: &[u8]) -> Val
                     },
                 }],
             }],
+        },
+        // 协议必填：缺此键下游回 400 空体（见 ASR_AUDIO_FORMAT 文档）。
+        "parameters": {
+            "format": ASR_AUDIO_FORMAT,
         },
     })
 }
@@ -181,19 +214,31 @@ pub fn decode_asr_response(bytes: &[u8]) -> Result<AsrTranscript> {
         ));
     }
 
-    let sentences = output
-        .get("sentence")
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|item| item.get("text").and_then(Value::as_str))
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
+    // `output.sentence` 在真实响应里是**对象**（单句形态），不是数组：
+    // 2026-12-11 实测 `qwen-audio-3.0-asr-flash` 返回
+    // `{"output":{"sentence":{"sentence_id":1,...,"text":"…"},"text":"…"},"usage":{...}}`，
+    // 且同内容在顶层还复制了一份 `sentence` / `text`。
+    // 既有实现只按数组解，对真实响应会静默得到 `sentences: []`（text 仍对，
+    // 故不报错）——分句信息白白丢失，下游「按句播报」会退化成整段。
+    // 两种形态都接受：对象=单句，数组=多句（多句形态未经实测，属预留）。
+    let sentences = match output.get("sentence") {
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(|item| item.get("text").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect::<Vec<_>>(),
+        Some(Value::Object(_)) => output
+            .get("sentence")
+            .and_then(|s| s.get("text"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| vec![s.to_string()])
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
 
     Ok(AsrTranscript {
         text: text.to_string(),
