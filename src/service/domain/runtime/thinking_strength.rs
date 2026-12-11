@@ -292,8 +292,7 @@ fn strength_base_source(brain: &Brain) -> &'static str {
         "Agent 显式覆盖"
     } else if brain
         .model_provider()
-        .and_then(|po| po.config().thinking_intensity)
-        .is_some()
+        .is_some_and(|po| po.supports_thinking_intensity())
     {
         "Provider 配置"
     } else {
@@ -511,7 +510,7 @@ pub(crate) fn strength_base(brain: &Brain) -> ThinkingIntensity {
         .or_else(|| {
             brain
                 .model_provider()
-                .and_then(|po| po.config().thinking_intensity)
+                .and_then(|po| po.thinking_intensity())
         })
         .unwrap_or(ThinkingIntensity::DEFAULT)
 }

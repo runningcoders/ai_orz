@@ -94,17 +94,18 @@ related:
 - **P6 去协议字段 + 能力矩阵** ✅（2026-12-11 追加）：
   - 删除 `AudioProtocol` 枚举、`ModelCapability::requires_explicit_protocol`、`ModelProviderConfig.protocol` 与 `resolve_protocol`、API DTO/handler 的四处 `protocol`、`pkg/provider/audio` 的协议校验与 `protocol_mismatch`。
   - `pkg/provider` 新增能力矩阵单一事实源：`supports_capability` / `supported_capabilities` / `provider_capability_matrix`
-    （判据 = **协议分发表 ∪ 本地能力表**，不另写映射表）。
+    （判据 = **各能力协议分发表确有实现**，不另写映射表、也不收「已声明未接入」的占位）。
   - 新增 `GET /api/v1/finance/model-providers/capabilities` 输出矩阵；`create_model_provider` 用 `supports_capability` 做组合校验（客户端绕过前端也能挡住）。
-    初始化向导（`initialize_system`）**不套用**该矩阵：它保留 FastEmbed「本地嵌入免填 base_url」这一既有约定（已有集成测试锁定），
-    属历史路径，不在本次收敛范围内。
+    初始化向导（`initialize_system`）**同样套用**矩阵（`ensure_capability`）：它走自己的编排、不经过创建 handler，
+    若不校验，API 调用方可以把系统初始化成「能配但跑不了」的状态（历史上 FastEmbed 与 OpenAI 决策模型都能这样进库）。
   - 前端创建表单改为**先选提供商 → 再选能力**（能力下拉只渲染矩阵给出的项，并显示「当前组合可用」），删除协议下拉与「能力 → 自动改厂商」的反向纠正；详情页删除协议展示/编辑。
-  - 本地厂商特例：FastEmbed 是进程内向量化，**没有 wire 协议**，因此不在任何能力分发表里。矩阵若只查分发表，
-    它就会被判成「无任何能力」而创建入口直接拒掉——把「没有协议」误判成「没有实现」，还与 `requires_http_transport`
-    豁免它 base_url 的语义自相矛盾（初始化向导、`model_provider_embedding_test` 整卷用例都依赖「FastEmbed 可配」）。
-    故新增 `LOCAL_CAPABILITIES` 本地能力表（当前仅 `FastEmbed × Embedding`），与分发表取并集得矩阵；
-    走 HTTP 的厂商不得进入本表（`local_capabilities_are_not_in_dispatch_tables` 锁死）。
-    本地引擎（`fastembed` crate 已在依赖里、`FastEmbedCortexDao` 尚未落地）接入后，`embedding_provider` 才需要给出实现。
+  - **FastEmbed 如实判为无能力**（2026-12-12 审核修正）：本地引擎（`fastembed` crate 已在依赖里、实现尚未落地）
+    意味着**运行时根本没有这条能力**。曾用一张 `LOCAL_CAPABILITIES`（「没有协议但声明具备」）与分发表取并集，
+    后果是创建放行、`CortexDao::embed` 立刻 `UnsupportedOperation`，而引导页还把 FastEmbed 设成默认向量模型
+    ——新用户的第一条路径就撞在这里，正是矩阵要防的「前端放行、运行时 Unsupported」。现已删除该表：
+    矩阵只查分发表，FastEmbed 能力清单为空、创建入口明确拒绝、引导页不再提供该选项；
+    `requires_http_transport` 的 base_url 豁免保留（它是「本地引擎无 HTTP」这一事实的正确表述，本地实现接入后自动生效）。
+    本地引擎落地时：加 `FastEmbedProvider` 并 `impl EmbeddingProvider`，在 `embedding_provider` 分发表加一行即可。
 - **P7 配置项 × 能力矩阵** ✅（2026-12-11 追加，同一收敛线的第二维）：
   能力矩阵只回答了「这个厂商能不能配这个能力」；再往里还有一层：**同一个能力下，哪些可选配置项才有意义**。
   此前这一维是散装判据（前端 `if is_agent_cap` / `if !is_embedding` / `if !is_asr && !is_tts`，
@@ -205,6 +206,16 @@ related:
 ## 遗留跨任务（已独立落地）
 
 - `video-frame 4 tests`（reflex/video 功能域，纯测试增量）已独立 commit `567b5502`，不混入本协议重构。
+
+## 已知遗留（未在本轮改，需迁移窗口）
+
+- `ProviderType::DoubaoVision` 是**伪厂商**：它表达的是「豆包的多模态向量协议」，而不是一个新的
+  服务商，所以会出现在「先选提供商」下拉里。同厂商双协议的另一处（Responses）用的是
+  `api_flavor` 变体选择——两种建模方式并存，属于同一语义的两种表达。
+  合并方案（`Doubao` + `embedding_flavor`）需要改枚举值并迁移存量 `provider_type=7` 的记录
+  （`from_i32` 未知值会落 `default=OpenAI`，静默走错协议），因此本轮不动，待在迁移窗口内做。
+- 详情页「提供商类型」下拉仍按能力硬编码三组（Agent / Embedding / Decision），未改成
+  「按能力矩阵渲染」。创建表单已是矩阵驱动，两处口径尚不一致。
 
 ## 验证
 

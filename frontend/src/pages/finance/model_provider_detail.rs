@@ -917,7 +917,7 @@ pub fn FinanceModelProviderDetail(id: String) -> Element {
                                 option { value: "doubao_vision", selected: edit_provider_type() == "doubao_vision", "豆包 Vision (多模态 Embedding)" }
                                 option { value: "ollama", selected: edit_provider_type() == "ollama", "Ollama" }
                                 option { value: "custom", selected: edit_provider_type() == "custom", "自定义" }
-                                option { value: "fastembed", selected: edit_provider_type() == "fastembed", "FastEmbed（本地向量模型）" }
+                                option { value: "fastembed", selected: edit_provider_type() == "fastembed", "FastEmbed（本地向量模型，尚未接入）" }
                             }
                             if editing_is_decision {
                                 option { value: "jev", selected: edit_provider_type() == "jev", "Jev（小脑决策模型）" }

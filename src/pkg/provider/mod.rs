@@ -268,9 +268,10 @@ impl TtsProvider for DashScopeProvider {}
 /// config 正常 → `api_flavor_or_default()`（缺省 Responses）；config 解析失败 →
 /// `ChatCompletions`（覆盖面最广的兼容端点，且带告警，属显式降级而非静默兜底）。
 pub fn chat_api_flavor(provider: &ModelProviderPo) -> ChatApiFlavor {
-    match serde_json::from_str::<crate::models::model_provider::ModelProviderConfig>(
-        &provider.config,
-    ) {
+    // 走 `try_config`（= `models::model_provider::parse_config` 唯一入口），
+    // 不与任何其它消费点各写一份 `serde_json::from_str`——同一份配置一旦有两套
+    // 反序列化口径，「PO 认、快照不认」这类漂移就会重新长出来。
+    match provider.try_config() {
         Ok(cfg) => cfg.api_flavor_or_default(),
         Err(e) => {
             log_warn!(
@@ -330,7 +331,8 @@ pub fn embedding_provider(provider_type: ProviderType) -> Option<&'static dyn Em
         ProviderType::Ollama => Some(&OllamaProvider),
         ProviderType::Custom => Some(&CustomProvider),
         // FastEmbed 是本地引擎（进程内向量化，无 remote 协议），不在这张表里；
-        // 它的能力由 [`LOCAL_CAPABILITIES`] 声明。DAO 入口据此自检报 Unsupported。
+        // 它当前**没有任何已接入实现**，所以矩阵判它无能力（见 `supports_capability`），
+        // 创建入口会明确拒绝，运行时不会走到这里。
         ProviderType::FastEmbed | ProviderType::Jev => None,
     }
 }
@@ -341,6 +343,10 @@ pub fn embedding_provider(provider_type: ProviderType) -> Option<&'static dyn Em
 /// 无 HTTP 端点；其余 provider 的所有能力实现都走 HTTP。创建/更新 handler 与 seed
 /// 导入校验统一调本函数，消除三处 `provider_type != FastEmbed` 散落。
 /// 新增本地 provider 时只改这里一处。
+///
+/// ⚠️ FastEmbed 目前**没有任何已接入实现**，矩阵判其无能力、创建入口会先拒掉，
+/// 因此本豁免暂时走不到；保留它是因为它是「本地引擎」这一事实的正确表述，
+/// P1 接入本地向量后（矩阵放行）自动生效，届时无需再改。
 pub fn requires_http_transport(provider_type: ProviderType) -> bool {
     provider_type != ProviderType::FastEmbed
 }
@@ -397,32 +403,24 @@ pub const ALL_CAPABILITIES: &[ModelCapability] = &[
     ModelCapability::Tts,
 ];
 
-/// 本地引擎能力表（**不走协议**的能力）
+/// ⚠️ **FastEmbed 当前没有任何已接入实现**（本地引擎 P1 才落地，`fastembed` crate
+/// 进了依赖但还没有一行调用）。因此它在本矩阵里**如实显示为无能力**：
 ///
-/// 分发表回答的是「这个厂商的这套能力用什么 wire 协议」，本地引擎没有 wire 协议、
-/// 进程内算完就返回，因此**不会**出现在任何能力分发表里。若矩阵只查分发表，
-/// 本地厂商就会显示「无任何能力」而被创建入口直接拒掉——那是把「没有协议」误判成
-/// 「没有实现」，与 `requires_http_transport` 的语义相互打架（后者明确豁免了
-/// FastEmbed 的 base_url，说明它本来就可配置）。
+/// - 「可配置」与「可运行」必须是同一个事实源。曾有一张 `LOCAL_CAPABILITIES`
+///   （「不走协议但声明具备」）把 `FastEmbed × Embedding` 判成可用，结果是创建入口
+///   放行、`CortexDao::embed` 立刻 `UnsupportedOperation`，而引导页又把 FastEmbed
+///   设成默认向量模型——新用户的第一条路径就撞在这里。
+/// - 「没有协议」与「没有实现」是两件事：前者该豁免 `base_url`（见
+///   [`requires_http_transport`]），后者**不该**声明具备能力。
 ///
-/// 所以矩阵判据是「分发表 ∪ 本表」。新增本地 provider 在这里加一行；
-/// 走 HTTP 的厂商**不得**出现在本表（有 `local_capabilities_are_not_in_dispatch_tables` 锁）。
-pub const LOCAL_CAPABILITIES: &[(ProviderType, ModelCapability)] =
-    &[(ProviderType::FastEmbed, ModelCapability::Embedding)];
-
-/// 该能力是否为该厂商的本地（无协议）能力
-pub fn is_local_capability(provider_type: ProviderType, capability: ModelCapability) -> bool {
-    LOCAL_CAPABILITIES.contains(&(provider_type, capability))
-}
-
-/// 该厂商是否具备指定能力（= 协议分发表有实现，或本地引擎能力表有声明）
+/// 本地引擎落地时：加一个 `FastEmbedProvider` 并 `impl EmbeddingProvider`，然后在
+/// [`embedding_provider`] 的分发表里加一行——矩阵自动跟着变成可用，本注释需同步删除。
 ///
-/// **唯一判据**：直接问各能力的协议分发表 + 本地能力表，而不是另写一张映射表——
+/// 该厂商是否具备指定能力（**判据 = 各能力协议分发表确有实现**）
+///
+/// 直接问分发表，不另写映射表、也不收「已声明但未接入」的占位——
 /// 否则「能不能配」与「运行时有没有实现」会各说一套，前端放行了运行时却 Unsupported。
 pub fn supports_capability(provider_type: ProviderType, capability: ModelCapability) -> bool {
-    if is_local_capability(provider_type, capability) {
-        return true;
-    }
     match capability {
         // 对话能力与协议口味无关：只要厂商有任一 chat 实现就成立（flavor 是变体选择）
         ModelCapability::Agent => chat_provider(provider_type, false).is_some(),

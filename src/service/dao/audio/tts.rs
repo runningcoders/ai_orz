@@ -10,8 +10,9 @@
 //! 厂商业协议差异收敛在 `pkg/provider` 的 provider struct 里，加新语音厂商不动 DAO。
 //! 厂商名不出现在 DAO 命名里——这里只有「嘴巴 DAO」一种业务能力。
 
-use super::TtsDao;
+use super::{TTS_CALL_KIND, TtsDao, record_voice_call};
 use crate::models::model_provider::ModelProviderPo;
+use crate::pkg::RequestContext;
 use crate::pkg::adapter::audio::AudioChunk;
 use crate::pkg::provider::audio_transport::AudioTransport;
 use crate::pkg::provider::tts_provider;
@@ -38,7 +39,7 @@ impl TtsDaoImpl {
 
 #[async_trait]
 impl TtsDao for TtsDaoImpl {
-    async fn synthesize(&self, text: &str) -> Result<Vec<AudioChunk>> {
+    async fn synthesize(&self, ctx: RequestContext, text: &str) -> Result<Vec<AudioChunk>> {
         // 按厂商分发到协议实现；无实现时 DAO 入口自检，返回明确错误而非静默兜底。
         let protocol = tts_provider(self.provider.provider_type).ok_or_else(|| {
             Error::new(
@@ -49,8 +50,31 @@ impl TtsDao for TtsDaoImpl {
                 ),
             )
         })?;
-        protocol
+        let started = std::time::Instant::now();
+        let result = protocol
             .synthesize(self.transport.as_ref(), &self.provider, text)
-            .await
+            .await;
+        match result {
+            Ok(chunks) => {
+                // 空文本早退（协议层 O8）不发请求，因此也不该计一次调用：
+                // 块序列为空且未发生往返时没有计量可言。
+                if !chunks.is_empty() {
+                    record_voice_call(&ctx, &self.provider, TTS_CALL_KIND, started).await;
+                }
+                Ok(chunks)
+            }
+            Err(error) => {
+                log_warn!(
+                    ctx,
+                    "tts_synthesize",
+                    "TTS failed: provider_id={} model={} voice={:?} error={:?}",
+                    self.provider.id,
+                    self.provider.model_name,
+                    self.provider.config().voice,
+                    error
+                );
+                Err(error)
+            }
+        }
     }
 }

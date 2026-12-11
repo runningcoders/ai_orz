@@ -38,7 +38,7 @@ fn provider_type_label(provider_type: ProviderType) -> &'static str {
         ProviderType::DoubaoVision => "豆包 Vision（多模态 Embedding）",
         ProviderType::Ollama => "Ollama",
         ProviderType::Custom => "OpenAI 兼容（自建网关）",
-        ProviderType::FastEmbed => "FastEmbed（本地向量模型）",
+        ProviderType::FastEmbed => "FastEmbed（本地向量模型，尚未接入）",
         ProviderType::Jev => "Jev（小脑决策模型）",
     }
 }
@@ -142,6 +142,23 @@ pub fn FinanceModelProviders() -> Element {
         .map(|capability| capability_label(*capability))
         .collect::<Vec<_>>()
         .join(" / ");
+    // 厂商下拉只列「至少有一种可配置能力」的项，判据仍来自后端矩阵。
+    // 为什么要过滤：本地引擎（FastEmbed）当前没有任何已接入实现，矩阵里能力清单为空，
+    // 列出来只会让用户选到一个永远空的能力下拉、提交必 400。矩阵未就绪时退回固定全集，
+    // 避免加载态把下拉清空。
+    let provider_options: Vec<ProviderType> = if capability_matrix().is_empty() {
+        PROVIDER_OPTIONS.to_vec()
+    } else {
+        PROVIDER_OPTIONS
+            .iter()
+            .copied()
+            .filter(|pt| {
+                capability_matrix()
+                    .iter()
+                    .any(|item| item.provider_type == *pt && !item.capabilities.is_empty())
+            })
+            .collect()
+    };
     // Base URL 占位符随类型变化：只填根路径。域名因付费渠道/代理网关而异，
     // 不再给出任何具体域名示例，避免把用户引向错误的服务地址。
     let base_url_placeholder = match provider_type() {
@@ -609,7 +626,7 @@ pub fn FinanceModelProviders() -> Element {
                                 new_capability.set(*first as i32);
                             }
                         },
-                        for pt in PROVIDER_OPTIONS {
+                        for pt in provider_options {
                             option {
                                 value: "{pt}",
                                 selected: provider_type() == pt,
@@ -1059,8 +1076,15 @@ mod batch5_p2_tests {
         let src = include_str!("model_providers.rs");
         let code = src.split("#[cfg(test)]").next().expect("code region");
 
-        // 提供商下拉是固定全集，能力下拉只渲染矩阵给出的 supported_caps
-        assert!(code.contains("for pt in PROVIDER_OPTIONS {"));
+        // 提供商下拉的**取值来源**是固定全集 PROVIDER_OPTIONS，渲染时按后端矩阵过滤掉
+        // 「一种能力都没有」的厂商（本地引擎未接入时能力清单为空）；
+        // 能力下拉只渲染矩阵给出的 supported_caps
+        assert!(code.contains("const PROVIDER_OPTIONS: [ProviderType;"));
+        assert!(code.contains("for pt in provider_options {"));
+        assert!(
+            code.contains("item.provider_type == *pt && !item.capabilities.is_empty()"),
+            "厂商下拉过滤必须以矩阵能力清单为准，不得写死厂商名"
+        );
         assert!(code.contains("for cap in supported_caps.iter().copied() {"));
         // 反向纠正必须消失
         assert!(

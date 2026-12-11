@@ -286,7 +286,7 @@ pub(crate) fn context_overflow_threshold(agent: &Agent) -> Option<u64> {
         .brain
         .as_ref()
         .and_then(|brain| brain.model_provider())
-        .and_then(|po| po.config().recommended_context_length_tokens())
+        .and_then(|po| po.recommended_context_length_tokens())
 }
 
 // ==================== 共享 think loop ====================

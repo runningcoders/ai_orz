@@ -144,16 +144,20 @@ fn capability_matrix_comes_from_dispatch_tables() {
         ProviderType::Jev,
         ModelCapability::Agent
     ));
-    // FastEmbed 是本地引擎：本地能力表声明了 Embedding，但**不在**远程协议分发表里
-    // （旧形态是静默 fallback 到 openai_compatible，拿空 base_url 走 HTTP）。
-    // 两条同时成立才正确：「可配置」靠本地能力表，「没有协议」靠分发表返回 None。
+    // FastEmbed 是本地引擎：本地实现（P1）尚未接入，矩阵必须**如实判为无能力**。
+    // 旧形态用一张「本地能力表」把「已声明」当成「已实现」，于是创建放行、运行时
+    // Unsupported，而引导页还把 FastEmbed 当默认向量模型——本条锁死那个回归。
     assert!(
-        supports_capability(ProviderType::FastEmbed, ModelCapability::Embedding),
-        "本地引擎能力表必须声明 FastEmbed × Embedding"
+        !supports_capability(ProviderType::FastEmbed, ModelCapability::Embedding),
+        "本地实现接入前，FastEmbed 不得声明具备 Embedding 能力"
     );
     assert!(
         embedding_provider(ProviderType::FastEmbed).is_none(),
         "本地厂商不得出现在远程向量协议分发表里"
+    );
+    assert!(
+        supported_capabilities(ProviderType::FastEmbed).is_empty(),
+        "无任何已接入实现的厂商，能力清单必须为空"
     );
     assert_eq!(
         supported_capabilities(ProviderType::DoubaoVision),
@@ -162,29 +166,25 @@ fn capability_matrix_comes_from_dispatch_tables() {
     );
 }
 
+/// 没有已接入实现的厂商不得「可配置」——这是「能配 = 能跑」的唯一判据
+///
+/// 反事实：若哪天为了保留 UI 选项而在矩阵里放行一个未实现的组合，
+/// 本测试会立刻失败，而不是等用户在运行时撞 Unsupported。
 #[test]
-fn local_capabilities_are_not_in_dispatch_tables() {
-    // 本地能力表只允许收「无 HTTP transport」的厂商：走 HTTP 的厂商若声明本地能力，
-    // 就是绕过了协议分发表——那会让「配得上」与「发得出去」再一次各说一套。
-    for (pt, cap) in LOCAL_CAPABILITIES.iter().copied() {
-        assert!(
-            !requires_http_transport(pt),
-            "{pt:?} 走 HTTP，本地能力表只收纯本地厂商"
-        );
-        assert!(
-            is_local_capability(pt, cap),
-            "{pt:?} × {cap} 必须可从本地能力表查到"
-        );
-    }
-    // 反向：本地厂商的每条能力都必须能被 supports_capability 观察到（不能只在表里躺着）
+fn every_claimed_capability_has_a_dispatch_implementation() {
     for pt in ALL_PROVIDER_TYPES.iter().copied() {
-        if requires_http_transport(pt) {
-            continue;
-        }
-        for (local_pt, cap) in LOCAL_CAPABILITIES.iter().copied() {
-            if local_pt == pt {
-                assert!(supports_capability(pt, cap));
-            }
+        for cap in supported_capabilities(pt) {
+            let implemented = match cap {
+                ModelCapability::Agent => chat_provider(pt, false).is_some(),
+                ModelCapability::Embedding => embedding_provider(pt).is_some(),
+                ModelCapability::Decision => decision_provider(pt).is_some(),
+                ModelCapability::Asr => asr_provider(pt).is_some(),
+                ModelCapability::Tts => tts_provider(pt).is_some(),
+            };
+            assert!(
+                implemented,
+                "{pt:?} × {cap:?} 被矩阵声称具备，但分发表里没有实现"
+            );
         }
     }
 }

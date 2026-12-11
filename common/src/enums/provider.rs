@@ -222,11 +222,13 @@ impl ModelCapability {
 
     /// 该能力是否接收**图像输入**（决定 `supports_vision` 是否可配）
     ///
+    /// 消费点（当前只有前两处真正读这位）：
     /// - Agent：chat 消息里的 `UserMultimodal`，无视觉时由 `NoVisionGuardDao` 降级；
-    /// - Embedding：多模态向量（`DoubaoVision` 走 `/embeddings/multimodal`），
-    ///   图文混合输入得到同一向量空间；
-    /// - Decision：小脑 state 里的视觉 part，`dal/brain.rs` 按本能力位决定
-    ///   是否剥掉并留占位说明。
+    /// - Decision：小脑 state 里的视觉 part，`dao/cerebellum` 按本能力位决定
+    ///   是否剥掉并留占位说明（换厂商只改那一处）；
+    /// - Embedding：多模态**由厂商决定**（`DoubaoVision` 走 `/embeddings/multimodal`），
+    ///   不走本配置位——这里可配是为了把「这个模型能吃图」这件事记在配置里，
+    ///   供展示与后续图文混合检索接入；当前 `embed` 只收文本。
     ///
     /// Asr / Tts 不接收图像：输入是音频字节 / 文本。
     pub fn has_vision_input(&self) -> bool {
@@ -281,8 +283,9 @@ impl ModelCapability {
 ///   （`resolve_access_mode` 只在 chat 协议被调用）。
 /// - `ApiFlavor`：Responses / ChatCompletions 是 chat 报文变体。
 /// - `SupportsVision`：图像通道有三条——Agent 的 chat 多模态消息、Embedding 的
-///   多模态向量端点（`DoubaoVision` `/embeddings/multimodal`）、Decision 的 state 视觉 part
-///   （`dal/brain.rs` 按该能力位剥图并留占位）。Asr/Tts 的输入是音频/文本，无图像。
+///   多模态向量端点（`DoubaoVision` `/embeddings/multimodal`，由**厂商**选端点、
+///   不读本配置位）、Decision 的 state 视觉 part（`dao/cerebellum` 按该能力位剥图并
+///   留占位）。Asr/Tts 的输入是音频/文本，无图像。
 /// - `ThinkingIntensity`：`reasoning` 只出现在 chat 请求体。
 /// - `Voice`：TTS 合成参数；耳朵（Asr）没有音色概念。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

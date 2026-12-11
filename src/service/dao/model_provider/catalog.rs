@@ -22,7 +22,7 @@ pub fn supported_capabilities(provider_type: ProviderType) -> Vec<ModelCapabilit
     crate::pkg::provider::supported_capabilities(provider_type)
 }
 
-/// 该厂商是否具备指定能力（= 运行时确有实现，或本地引擎已声明）
+/// 该厂商是否具备指定能力（判据 = 运行时确有实现，与创建入口用的是同一张分发表）
 pub fn supports_capability(provider_type: ProviderType, capability: ModelCapability) -> bool {
     crate::pkg::provider::supports_capability(provider_type, capability)
 }

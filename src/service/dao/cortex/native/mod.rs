@@ -14,14 +14,13 @@ use std::sync::{Arc, OnceLock};
 
 pub mod openai;
 
-/// no-vision 降级：provider 不支持视觉输入时把 `UserMultimodal` 降级为纯文本
+/// no-vision 降级（**仅测试入口**）：provider 不支持视觉输入时把 `UserMultimodal`
+/// 降级为纯文本
 ///
-/// 判定源 = `ModelProviderConfig.supports_vision` 结构体字段（批5 单一事实源；
-/// **缺省 None=false 保守降级**；config 解析失败按 false + 告警日志，不中断推理）。
-/// 零迁移：存量 config JSON 缺字段反序列化为 None，自动兼容。
-///
-/// 降级行为：清空 images，text 追加占位行说明图片未展示（模型仍能感知有附件）。
-/// 支持 vision 的 provider 原样透传（零克隆降级路径直接 to_vec）。
+/// 生产路径不调本函数：`CortexDaoRegistry::chat_dao` 会直接给不支持视觉的 provider
+/// 套 [`NoVisionGuardDao`]，由它在 `think` 里做同一次降级（多一层包装但少一次探测）。
+/// 这里保留一个「能力位 → 降级结果」的纯函数形态，只为让契约测试能直接断言降级语义。
+#[cfg(test)]
 pub fn downgrade_messages_for_no_vision(
     messages: &[ChatMessage],
     provider: &ModelProviderPo,
@@ -40,9 +39,9 @@ fn downgrade_messages(messages: &[ChatMessage]) -> Vec<ChatMessage> {
             ChatMessage::UserMultimodal { text, images } => {
                 let mut downgraded = text.clone();
                 if !images.is_empty() {
-                    downgraded.push_str(&format!(
-                        "\n\n[图片附件：共 {} 张未展示：当前模型不支持视觉输入]",
-                        images.len()
+                    downgraded.push_str(&crate::pkg::adapter::vision::omitted_images_note(
+                        images.len(),
+                        "当前模型",
                     ));
                 }
                 ChatMessage::user(downgraded)

@@ -287,7 +287,7 @@ fn resolve_call_options(
 ) -> ModelCallOptions {
     let thinking_intensity = brain
         .model_provider()
-        .and_then(|po| po.config().thinking_intensity)
+        .and_then(|po| po.thinking_intensity())
         .map(|_provider_base| {
             // 绝对强度（唤醒门判浅答）：跳过「裸基准相对折算 / 默认建议值」整条链。
             //

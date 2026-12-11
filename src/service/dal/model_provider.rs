@@ -389,12 +389,11 @@ fn call_kind_for_capability(capability: ModelCapability) -> &'static str {
         ModelCapability::Agent => "chat",
         ModelCapability::Embedding => "embedding",
         ModelCapability::Decision => DECISION_CALL_KIND,
-        // 语音五官（P0a）：Asr / Tts 各自独立计费桶。**不得并入 chat**——
-        // 语音调用的计价维度是音频秒数与合成字符数，混进对话 token 统计会把
-        // 「每 token 成本」彻底算歪。adapter 尚未实现，桶先占位（取值即
-        // Display 契约值，录制侧将来直接复用同一字符串）。
-        ModelCapability::Asr => "asr",
-        ModelCapability::Tts => "tts",
+        // 语音五官：Asr / Tts 各自独立计费桶。**不得并入 chat**——语音调用的
+        // 计价维度是音频秒数与合成字符数，混进对话 token 统计会把「每 token 成本」
+        // 彻底算歪。取值直接复用录制侧常量（`dao::audio`），查询与写入只有一份字符串。
+        ModelCapability::Asr => crate::service::dao::audio::ASR_CALL_KIND,
+        ModelCapability::Tts => crate::service::dao::audio::TTS_CALL_KIND,
     }
 }
 

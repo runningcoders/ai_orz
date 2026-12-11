@@ -7,10 +7,11 @@
 //!
 //! 消费方是上一层的 [`super::DecisionPolicy`]：它把「问什么 → 读答案 → 判命中」
 //! 的骨架固定下来，场景策略只填 `scene` / `request` / `judge`。
-//! 执行（真正的网络往返）统一在 DAL：`BrainDal::decide`。
+//! 执行（真正的网络往返 + 报文双向映射）在能力 DAO：`CerebellumDao::decide`。
 //!
-//! 分层约束：本模块零业务依赖，因此协议 DTO（`common::api::cerebellum`）
-//! 与引擎契约（本模块）可以各自演化，映射只在 DAL 一处发生。
+//! 分层约束：本模块零业务依赖，协议 DTO（`common::api::cerebellum`）与引擎契约
+//! （本模块）各自演化；两者的互相映射**只发生在 `service/dao/cerebellum` 一处**
+//! ——归 DAO 而不是 DAL，因为「怎么摆成下游要的形状」是协议翻译，不是业务规则。
 
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};

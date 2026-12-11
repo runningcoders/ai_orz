@@ -87,7 +87,7 @@ fn pending_budget_tokens(agent: &Agent) -> usize {
         .brain
         .as_ref()
         .and_then(|brain| brain.model_provider())
-        .and_then(|provider| provider.config().recommended_context_length_tokens())
+        .and_then(|provider| provider.recommended_context_length_tokens())
         .map(|v| v as usize)
         .unwrap_or(DEFAULT_CONTEXT_TOKENS);
 

@@ -10,8 +10,9 @@
 //! 厂商业协议差异收敛在 `pkg/provider` 的 provider struct 里，加新语音厂商不动 DAO。
 //! 厂商名不出现在 DAO 命名里——这里只有「耳朵 DAO」一种业务能力。
 
-use super::AsrDao;
+use super::{ASR_CALL_KIND, AsrDao, record_voice_call};
 use crate::models::model_provider::ModelProviderPo;
+use crate::pkg::RequestContext;
 use crate::pkg::adapter::audio::AsrTranscript;
 use crate::pkg::provider::asr_provider;
 use crate::pkg::provider::audio_transport::AudioTransport;
@@ -38,7 +39,7 @@ impl AsrDaoImpl {
 
 #[async_trait]
 impl AsrDao for AsrDaoImpl {
-    async fn transcribe(&self, audio: &[u8]) -> Result<AsrTranscript> {
+    async fn transcribe(&self, ctx: RequestContext, audio: &[u8]) -> Result<AsrTranscript> {
         // 按厂商分发到协议实现；无实现时 DAO 入口自检，返回明确错误而非静默兜底。
         let protocol = asr_provider(self.provider.provider_type).ok_or_else(|| {
             common::error::Error::new(
@@ -49,8 +50,28 @@ impl AsrDao for AsrDaoImpl {
                 ),
             )
         })?;
-        protocol
+        let started = std::time::Instant::now();
+        let transcript = protocol
             .transcribe(self.transport.as_ref(), &self.provider, audio)
-            .await
+            .await;
+        match transcript {
+            Ok(transcript) => {
+                record_voice_call(&ctx, &self.provider, ASR_CALL_KIND, started).await;
+                Ok(transcript)
+            }
+            Err(error) => {
+                // 失败留痕：调用方（reflex / 连通性测试）可能只看到「语音不可用」，
+                // 没有这行日志就定位不到是哪家厂商、哪个模型、哪一步失败的。
+                log_warn!(
+                    ctx,
+                    "asr_transcribe",
+                    "ASR failed: provider_id={} model={} error={:?}",
+                    self.provider.id,
+                    self.provider.model_name,
+                    error
+                );
+                Err(error)
+            }
+        }
     }
 }

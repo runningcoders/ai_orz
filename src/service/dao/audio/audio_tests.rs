@@ -12,12 +12,14 @@
 //! 只记次数的替身无法发现「请求打到了错误的 base_url」——而那正是红线 3 要防的
 //! 静默错误（设计 §2.5）。所以 [`FakeTransport`] 同时记录 `calls` 与 `requests`。
 
-use super::{
-    AsrDao, AsrDaoImpl, AudioHttpBody, AudioHttpRequest, AudioHttpResponse, AudioTransport, TtsDao,
-    TtsDaoImpl, is_timeout_error,
-};
+use super::probe::{probe_asr_with, probe_tts_with};
+use super::{AsrDao, AsrDaoImpl, AsrProbe, TtsDao, TtsDaoImpl};
 use crate::models::model_provider::ModelProviderPo;
+use crate::pkg::RequestContext;
 use crate::pkg::adapter::audio::{ASR_PATH, TTS_PATH};
+use crate::pkg::provider::audio_transport::{
+    AudioHttpBody, AudioHttpRequest, AudioHttpResponse, AudioTransport, is_timeout_error,
+};
 use async_trait::async_trait;
 use common::enums::agent::ModelProviderStatus;
 use common::enums::provider::{ModelCapability, ProviderType};
@@ -173,7 +175,10 @@ async fn asr_request_shape_is_exactly_expected() {
     let po = asr_provider();
     let gateway = AsrDaoImpl::new(po.clone(), fake.clone());
 
-    let transcript = gateway.transcribe(b"fake-wav").await.expect("必须成功");
+    let transcript = gateway
+        .transcribe(test_ctx(), b"fake-wav")
+        .await
+        .expect("必须成功");
     assert_eq!(transcript.text, "我先查一下。");
 
     // 恰好发了一次（不是 ≥1）
@@ -229,7 +234,10 @@ async fn asr_url_absorbs_trailing_slash_in_base_url() {
         r#"{}"#,
     );
     let gateway = AsrDaoImpl::new(po, fake.clone());
-    gateway.transcribe(b"x").await.expect("必须成功");
+    gateway
+        .transcribe(test_ctx(), b"x")
+        .await
+        .expect("必须成功");
 
     let url = fake.requests()[0].url.clone();
     assert!(
@@ -251,7 +259,7 @@ async fn asr_missing_base_url_is_config_invalid_and_sends_nothing() {
     let gateway = AsrDaoImpl::new(po, fake.clone());
 
     let error = gateway
-        .transcribe(b"x")
+        .transcribe(test_ctx(), b"x")
         .await
         .expect_err("缺 base_url 必须报错");
     assert_eq!(
@@ -270,7 +278,7 @@ async fn asr_blank_base_url_is_config_invalid_and_sends_nothing() {
     let gateway = AsrDaoImpl::new(po, fake.clone());
 
     let error = gateway
-        .transcribe(b"x")
+        .transcribe(test_ctx(), b"x")
         .await
         .expect_err("空白 base_url 必须报错");
     assert_eq!(error.code, ErrorCode::ConfigInvalid);
@@ -285,7 +293,7 @@ async fn tts_missing_base_url_is_config_invalid_and_sends_nothing() {
     let gateway = TtsDaoImpl::new(po, fake.clone());
 
     let error = gateway
-        .synthesize("你好")
+        .synthesize(test_ctx(), "你好")
         .await
         .expect_err("缺 base_url 必须报错");
     assert_eq!(error.code, ErrorCode::ConfigInvalid);
@@ -311,8 +319,11 @@ async fn asr_times_out_with_dedicated_error_variant() {
     );
     let gateway = AsrDaoImpl::new(po, fake.clone());
 
-    let outer =
-        tokio::time::timeout(std::time::Duration::from_secs(5), gateway.transcribe(b"x")).await;
+    let outer = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        gateway.transcribe(test_ctx(), b"x"),
+    )
+    .await;
     let result = outer.expect("网关必须自带超时守卫；这里超时说明守卫缺失（缺陷形态）");
     let error = result.expect_err("挂死的下游必须报超时");
 
@@ -336,7 +347,7 @@ async fn tts_times_out_with_dedicated_error_variant() {
 
     let outer = tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        gateway.synthesize("你好"),
+        gateway.synthesize(test_ctx(), "你好"),
     )
     .await;
     let result = outer.expect("网关必须自带超时守卫");
@@ -355,7 +366,10 @@ async fn asr_non_200_returns_error_with_status() {
     })]);
     let gateway = AsrDaoImpl::new(asr_provider(), fake.clone());
 
-    let error = gateway.transcribe(b"x").await.expect_err("500 必须报错");
+    let error = gateway
+        .transcribe(test_ctx(), b"x")
+        .await
+        .expect_err("500 必须报错");
     assert_eq!(
         error
             .field
@@ -381,7 +395,10 @@ async fn tts_non_200_returns_error_with_status() {
     })]);
     let gateway = TtsDaoImpl::new(tts_provider(), fake.clone());
 
-    let error = gateway.synthesize("你好").await.expect_err("503 必须报错");
+    let error = gateway
+        .synthesize(test_ctx(), "你好")
+        .await
+        .expect_err("503 必须报错");
     assert_eq!(
         error
             .field
@@ -400,7 +417,7 @@ async fn success_status_2xx_path_is_actually_taken() {
         body: asr_ok_body(),
     })]);
     let gateway = AsrDaoImpl::new(asr_provider(), fake.clone());
-    assert!(gateway.transcribe(b"x").await.is_ok());
+    assert!(gateway.transcribe(test_ctx(), b"x").await.is_ok());
 }
 
 // ==================== O8 · 空 speech 不调 TTS ====================
@@ -414,7 +431,10 @@ async fn tts_empty_text_returns_ok_empty_and_sends_nothing() {
     let fake = FakeTransport::new(vec![]);
     let gateway = TtsDaoImpl::new(tts_provider(), fake.clone());
 
-    let chunks = gateway.synthesize("").await.expect("空文本不是错误");
+    let chunks = gateway
+        .synthesize(test_ctx(), "")
+        .await
+        .expect("空文本不是错误");
     assert!(chunks.is_empty(), "空文本必须返回空块列表");
     assert_eq!(fake.calls(), 0, "空文本不得发出任何请求");
 }
@@ -426,7 +446,7 @@ async fn tts_whitespace_only_text_sends_nothing() {
     let gateway = TtsDaoImpl::new(tts_provider(), fake.clone());
 
     let chunks = gateway
-        .synthesize("  \n\t ")
+        .synthesize(test_ctx(), "  \n\t ")
         .await
         .expect("空白文本不是错误");
     assert!(chunks.is_empty());
@@ -447,7 +467,10 @@ async fn tts_success_renumbers_seq_and_marks_last_frame() {
     })]);
     let gateway = TtsDaoImpl::new(tts_provider(), fake.clone());
 
-    let chunks = gateway.synthesize("你好").await.expect("必须成功");
+    let chunks = gateway
+        .synthesize(test_ctx(), "你好")
+        .await
+        .expect("必须成功");
     assert_eq!(chunks.len(), 2, "一个音频块 + 一个终结帧");
     assert_eq!(chunks[0].seq, 0);
     assert_eq!(chunks[1].seq, 1);
@@ -471,7 +494,7 @@ async fn tts_truncated_stream_is_an_error() {
     let gateway = TtsDaoImpl::new(tts_provider(), fake.clone());
 
     let error = gateway
-        .synthesize("你好")
+        .synthesize(test_ctx(), "你好")
         .await
         .expect_err("截断的流必须报错");
     assert_eq!(error_kind(&error), Some("truncated_stream"));
@@ -501,7 +524,7 @@ async fn tts_missing_voice_is_config_invalid_and_sends_nothing() {
     let gateway = TtsDaoImpl::new(po, fake.clone());
 
     let error = gateway
-        .synthesize("你好")
+        .synthesize(test_ctx(), "你好")
         .await
         .expect_err("voice 缺失必须报错");
     assert_eq!(
@@ -524,7 +547,7 @@ async fn tts_blank_voice_is_config_invalid_and_sends_nothing() {
     let gateway = TtsDaoImpl::new(po, fake.clone());
 
     let error = gateway
-        .synthesize("你好")
+        .synthesize(test_ctx(), "你好")
         .await
         .expect_err("空白 voice 必须报错");
     assert_eq!(
@@ -554,7 +577,10 @@ async fn tts_request_declares_sse_because_without_it_downstream_returns_no_bytes
     })]);
     let gateway = TtsDaoImpl::new(tts_provider(), fake.clone());
 
-    gateway.synthesize("你好").await.expect("必须成功");
+    gateway
+        .synthesize(test_ctx(), "你好")
+        .await
+        .expect("必须成功");
 
     let requests = fake.requests();
     let request = requests.first().expect("必须记录到请求");
@@ -589,7 +615,10 @@ async fn compat_suffix_in_base_url_is_normalized_not_double_prefixed() {
     );
     let gateway = TtsDaoImpl::new(po, fake.clone());
 
-    gateway.synthesize("你好").await.expect("必须成功");
+    gateway
+        .synthesize(test_ctx(), "你好")
+        .await
+        .expect("必须成功");
 
     let requests = fake.requests();
     let request = requests.first().expect("必须记录到请求");
@@ -626,7 +655,7 @@ async fn tts_decodes_real_sse_frame_shape_with_id_and_event_lines() {
     let gateway = TtsDaoImpl::new(tts_provider(), fake.clone());
 
     let chunks = gateway
-        .synthesize("你好")
+        .synthesize(test_ctx(), "你好")
         .await
         .expect("真实 SSE 形状必须能解码");
 
@@ -644,4 +673,96 @@ async fn tts_decodes_real_sse_frame_shape_with_id_and_event_lines() {
     assert!(!chunks[0].last);
     assert!(chunks[1].last, "末帧必须是终结帧");
     assert!(chunks[1].bytes.is_empty(), "终结帧不载字节");
+}
+
+// ==================== 连通性探测（probe）：结论型入口 ====================
+//
+// 这一组守的是「域层不碰 wire」：判据（有效载荷 / 空转写）在 DAO 内翻译成结论，
+// 域层拿到的是 `TtsProbe` / `AsrProbe`，不再读 `error.field["kind"]`。
+
+fn test_ctx() -> RequestContext {
+    RequestContext::new(None, None)
+}
+
+/// TTS 成功：结论里带「块数 / 字节数 / 音色 / 模型名」，域层据此措辞
+#[tokio::test]
+async fn probe_tts_reports_payload_facts() {
+    let fake = FakeTransport::new(vec![FakeOutcome::Respond(AudioHttpResponse {
+        status: 200,
+        body: tts_ok_body(),
+    })]);
+    let probe = probe_tts_with(&test_ctx(), fake.clone(), &tts_provider(), "你好")
+        .await
+        .expect("合成成功必须给出结论");
+
+    assert_eq!(fake.calls(), 1);
+    assert_eq!(probe.chunks, 2, "1 个音频块 + 1 个终结帧");
+    assert_eq!(probe.bytes, 3, "ID3 三字节");
+    assert_eq!(probe.voice, "Cherry");
+    assert_eq!(probe.model_name, "qwen-audio-3.0-asr-flash");
+}
+
+/// TTS「HTTP 200 但零字节」必须被判成失败，且错误指向 voice/模型版本
+///
+/// 这是本项目「判据全绿却不出声」的根因形态：只看状态码会把坏配置判成健康。
+#[tokio::test]
+async fn probe_tts_rejects_http_200_with_zero_audio_bytes() {
+    let body =
+        b"data:{\"output\":{\"audio\":{\"data\":\"\"},\"finish_reason\":\"stop\"}}\n".to_vec();
+    let fake = FakeTransport::new(vec![FakeOutcome::Respond(AudioHttpResponse {
+        status: 200,
+        body,
+    })]);
+    let error = probe_tts_with(&test_ctx(), fake.clone(), &tts_provider(), "你好")
+        .await
+        .expect_err("零字节音频必须报错");
+    assert_eq!(error.code, ErrorCode::ThirdPartyError);
+    let message = format!("{error:?}");
+    assert!(message.contains("0 字节"), "错误必须点明零字节：{message}");
+    assert!(
+        message.contains("voice"),
+        "错误必须指向 voice 配置：{message}"
+    );
+}
+
+/// ASR 转写成功：结论是字符数（中文按字符，不按字节）
+#[tokio::test]
+async fn probe_asr_counts_characters() {
+    let fake = FakeTransport::new(vec![FakeOutcome::Respond(AudioHttpResponse {
+        status: 200,
+        body: asr_ok_body(),
+    })]);
+    let probe = probe_asr_with(&test_ctx(), fake.clone(), &asr_provider())
+        .await
+        .expect("转写成功必须给出结论");
+    assert_eq!(probe, AsrProbe::Transcribed { chars: 6 });
+}
+
+/// ASR 空转写 = **链路可达**（不是故障）：静音样本的正常结果
+///
+/// 与 `Err` 的区别正是「配置对不对」——这条断言替代了原先域层读 `kind` 的写法。
+#[tokio::test]
+async fn probe_asr_treats_empty_transcript_as_reachable() {
+    let body = b"{\"output\":{\"text\":\"\"}}".to_vec();
+    let fake = FakeTransport::new(vec![FakeOutcome::Respond(AudioHttpResponse {
+        status: 200,
+        body,
+    })]);
+    let probe = probe_asr_with(&test_ctx(), fake.clone(), &asr_provider())
+        .await
+        .expect("空转写不是错误");
+    assert_eq!(probe, AsrProbe::ReachableButEmpty);
+}
+
+/// 鉴权失败仍然报错：不能把「所有失败」都当成可达
+#[tokio::test]
+async fn probe_asr_propagates_auth_failures() {
+    let fake = FakeTransport::new(vec![FakeOutcome::Respond(AudioHttpResponse {
+        status: 401,
+        body: b"{\"code\":\"InvalidApiKey\"}".to_vec(),
+    })]);
+    let error = probe_asr_with(&test_ctx(), fake.clone(), &asr_provider())
+        .await
+        .expect_err("401 必须上抛");
+    assert_eq!(error.code, ErrorCode::ThirdPartyError);
 }

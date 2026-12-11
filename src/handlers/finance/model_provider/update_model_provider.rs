@@ -13,7 +13,7 @@ use crate::enrich_ctx;
 #[register_handler_tool(
     id = "update_model_provider",
     name = "Update Provider Config",
-    description = "Update a model provider's name, model_name, api_key, base_url, status, or context lengths; only provided fields change. base_url cannot be cleared (except FastEmbed local embedding): the backend has no default domain, so an empty value makes every request fail. For Agent / Decision models max_context_length cannot be cleared (it backs the context-compaction threshold); Embedding and voice models (Asr / Tts) have no token context window, so clearing is allowed. Editing config never triggers a vector rebuild; to change the active embedding model, switch embedding providers explicitly (that path rebuilds vectors). Fails if not found.",
+    description = "Update a model provider's name, model_name, api_key, base_url, status, or context lengths; only provided fields change. base_url cannot be cleared (except FastEmbed local embedding): the backend has no default domain, so an empty value makes every request fail. For Agent / Decision models max_context_length cannot be cleared (it backs the context-compaction threshold); Embedding models may clear it (their token input limit is optional configuration); voice models (Asr / Tts) have no token context window at all, so clearing is always allowed there. Editing config never triggers a vector rebuild; to change the active embedding model, switch embedding providers explicitly (that path rebuilds vectors). Fails if not found.",
     params = "common::api::UpdateModelProviderRequest",
     tags = "admin"
 )]

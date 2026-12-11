@@ -15,7 +15,7 @@ use std::sync::Arc;
 #[register_handler_tool(
     id = "create_model_provider",
     name = "Add Model Provider",
-    description = "Register a model provider (type, capability, model name, api_key, base_url, context lengths) for AI inference and return its id and status. base_url is REQUIRED for every provider except FastEmbed (local embedding): domains differ by billing channel / proxy, so the backend has no default domain. max_context_length is REQUIRED for Agent / Decision models: it is the basis of the context-compaction threshold, and omitting it makes the agent never compact its context. Embedding and voice models (Asr / Tts) have no token context window, so they are exempt. An embedding provider may come back Disabled when another embedding provider is already active.",
+    description = "Register a model provider (type, capability, model name, api_key, base_url, context lengths) for AI inference and return its id and status. base_url is REQUIRED for every provider except FastEmbed (local embedding): domains differ by billing channel / proxy, so the backend has no default domain. max_context_length is REQUIRED for Agent / Decision models: it is the basis of the context-compaction threshold, and omitting it makes the agent never compact its context. Embedding models do have a token input limit (configurable, but optional: legacy embeddings may omit it); voice models (Asr / Tts) have no token context window at all (ASR is bounded by audio duration, TTS by character count), so those are exempt. An embedding provider may come back Disabled when another embedding provider is already active.",
     params = "common::api::CreateModelProviderRequest",
     tags = "admin"
 )]

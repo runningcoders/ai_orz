@@ -15,7 +15,9 @@
 
 use ::common::enums::{ModelCapability, ProviderType};
 use ai_orz::models::model_provider::ModelProviderPo;
-use ai_orz::service::dao::audio::{AsrDao, AsrDaoImpl, ReqwestAudioTransport};
+use ai_orz::pkg::RequestContext;
+use ai_orz::pkg::provider::audio_transport::ReqwestAudioTransport;
+use ai_orz::service::dao::audio::{AsrDao, AsrDaoImpl};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -83,7 +85,10 @@ async fn asr_transcribes_real_human_speech_through_gateway() {
     let transport =
         ReqwestAudioTransport::new(Duration::from_secs(60)).expect("构造真实 transport");
     let gateway = AsrDaoImpl::new(po, Arc::new(transport));
-    let transcript = gateway.transcribe(&audio).await.expect("真实转写必须成功");
+    let transcript = gateway
+        .transcribe(RequestContext::new(None, None), &audio)
+        .await
+        .expect("真实转写必须成功");
 
     println!("=== ASR 真实转写 ===\n{}", transcript.text);
     println!("=== 分句 ===\n{:?}", transcript.sentences);

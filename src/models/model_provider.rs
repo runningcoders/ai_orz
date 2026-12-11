@@ -317,6 +317,27 @@ impl ModelProviderPo {
         self.config().thinking_intensity.is_some()
     }
 
+    /// 该 provider 配置的思考强度（`None` = 未启用）
+    ///
+    /// 与 [`Self::supports_thinking_intensity`] 的分工：那个只回答「开没开」，
+    /// 本方法给**取值**。两者都在 PO 上，上层不必为了拿到这个数自己去解析 config
+    /// ——领域层认识配置结构，就等于把配置 schema 变成了跨层契约。
+    pub fn thinking_intensity(&self) -> Option<ThinkingIntensity> {
+        self.config().thinking_intensity
+    }
+
+    /// 上下文容量上限（取值链见 [`ModelProviderConfig::recommended_context_length_tokens`]）
+    ///
+    /// 转发而非重写：唯一实现在配置结构上，PO 只是让上层不必 `po.config().xxx()`。
+    pub fn context_capacity_tokens(&self) -> Option<u64> {
+        self.config().context_capacity_tokens()
+    }
+
+    /// 上下文压缩阈值基准（推荐值 > max × 60%，未配置 ⇒ `None`）
+    pub fn recommended_context_length_tokens(&self) -> Option<u64> {
+        self.config().recommended_context_length_tokens()
+    }
+
     /// 更新配置（完整替换）
     pub fn set_config(&mut self, config: &ModelProviderConfig) {
         self.config = serde_json::to_string(config).unwrap_or_else(|_| "{}".to_string());

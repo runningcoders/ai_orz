@@ -47,6 +47,7 @@
 //! - 不做播放 / 队列 / 回声判定（V3 前端）；不改 adapter/audio 内部（V2）；
 //! - 不加 DB 字段、不加 migration。
 
+use crate::pkg::RequestContext;
 use crate::pkg::adapter::audio_control::AudioControlFrame;
 use crate::service::dao::audio::TtsDao;
 use crate::service::domain::message::SendToAgentCommand;
@@ -244,9 +245,12 @@ impl ReflexAudioBridge {
     ///
     /// 返回 `false` 表示语音会话未开启或文本为空（不发起、不产生任何任务）。
     ///
+    /// `ctx` 随任务一起交出：合成失败/计量的留痕发生在 DAO 内（`model_call` 的
+    /// `tts` 桶 + 失败日志），没有上下文就只能记一条无主事件。
+    ///
     /// 结果在此丢弃：本单不做播放（V3 前端负责），而合成结果一旦被丢弃，
     /// 「中断后不再产出新块」就由 future 的 drop 在结构上保证（W3②）。
-    pub fn speak(&self, text: impl Into<String>) -> bool {
+    pub fn speak(&self, ctx: RequestContext, text: impl Into<String>) -> bool {
         if !self.is_enabled() {
             return false;
         }
@@ -261,7 +265,7 @@ impl ReflexAudioBridge {
             //
             // 错误在交付侧无意义：被 abort 的合成必然被丢弃，真正需要上报的失败
             // 由装配方在自己的调用点决定（本模块不持有日志/上报通道）。
-            let _ = gateway.synthesize(&text).await;
+            let _ = gateway.synthesize(ctx, &text).await;
         });
         let mut guard = self.playback.lock().unwrap_or_else(|e| e.into_inner());
         *guard = Some(AudioPlayback {

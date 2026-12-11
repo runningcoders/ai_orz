@@ -237,7 +237,7 @@ pub(crate) fn strip_image_parts(state: Value) -> (Value, usize) {
     if dropped == 0 {
         return (Value::Array(kept), 0);
     }
-    let note = format!("\n\n[图片附件：共 {dropped} 张未展示：当前决策模型不支持视觉输入]");
+    let note = crate::pkg::adapter::vision::omitted_images_note(dropped, "当前决策模型");
     // 极端情况下状态只有图片没有文本：整段降级为一句占位，避免下发空数组。
     if kept.is_empty() {
         return (Value::String(note), dropped);

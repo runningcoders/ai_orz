@@ -97,7 +97,7 @@ EN --> CT
 - [src/service/dal/brain.rs](src/service/dal/brain.rs)
 
 ## 核心组件
-- **协议 DTO（`common/src/api/cerebellum.rs`）**：三类问题/答案一一对应——`noul`（可选 `{true,false}` 判据对象，输出 0~1 概率，无 confidence）/ `choice`（≤255 选项，输出 choice + confidence + probabilities）/ `score`（2~255 级有序等级，输出 score + probabilities + legend + confidence，`legend` 为「等级序号 → 描述」对象）。⚠️ `score` 是**服务端已加权的 0-based 等级序号期望值**（值域 `[0, levels-1]`，不是 0~1、也不是 0~255），客户端只经 `score_to_unit(score, level_count)` 归一到 0~1 再乘业务上限，禁止拿 `probabilities` 再加权一次。`CerebellumQuestion::validate` 前置执行「类型 × criteria 形态 + 数量边界」硬校验。放 `common` 而非 `src/models`：它是跨进程线格式，前端以后也要用；引擎侧的进程内契约（`DecisionRequest` 等）在 `pkg/policy/decision`，两者在 DAL 一处互相映射。
+- **协议 DTO（`common/src/api/cerebellum.rs`）**：三类问题/答案一一对应——`noul`（可选 `{true,false}` 判据对象，输出 0~1 概率，无 confidence）/ `choice`（≤255 选项，输出 choice + confidence + probabilities）/ `score`（2~255 级有序等级，输出 score + probabilities + legend + confidence，`legend` 为「等级序号 → 描述」对象）。⚠️ `score` 是**服务端已加权的 0-based 等级序号期望值**（值域 `[0, levels-1]`，不是 0~1、也不是 0~255），客户端只经 `score_to_unit(score, level_count)` 归一到 0~1 再乘业务上限，禁止拿 `probabilities` 再加权一次。`CerebellumQuestion::validate` 前置执行「类型 × criteria 形态 + 数量边界」硬校验。放 `common` 而非 `src/models`：它是跨进程线格式，前端以后也要用；引擎侧的进程内契约（`DecisionRequest` 等）在 `pkg/policy/decision`，两者的互相映射在能力 DAO（`service/dao/cerebellum`）一处完成——DAL 只表达「问什么 / 拿到什么」。
 - **System One client（`dao/cerebellum/`）**：`CerebellumDao` trait + `SystemOneCerebellumDao` 单例（`OnceLock`）。无状态、全配置随 `&ModelProviderPo` 传入；`client.rs` 负责端点/超时解析、请求编解码、响应结构校验与错误分类。
 - **默认小脑获取（`get_default_cerebellum_provider`）**：与 embedding 版同构，查询 `capability = Decision AND status = Normal AND api_key 非空` 取第一条；语义即「status 单启用即默认」。
 - **Brain 注入（`dal/brain.rs` + `models/brain.rs`）**：`wake_brain` 在 Local 分支注入 `brain.cerebellum`；无启用记录则为 `None`，行为与现状逐字节一致。
@@ -176,7 +176,7 @@ end
 - [src/models/brain.rs#L16-L76](src/models/brain.rs#L16-L76)
 
 ### 运行时路由三分类
-`route()` 先判总开关与用户消息是否存在，再用 `Metrics` 装入**轻量上下文**（只带 `agent_id` / `agent_name` / `last_user_message` 三项，不取全量记忆与完整会话历史），交给 `PickOnePolicy::prepare` 产出请求，调 `dal.decide`；`translate()` 纯函数把答案翻译为 `Direct` / `Inject` / `Skip` 三分类。超时、协议转换、provider 判空全在 DAL（`provider.config.timeout_ms` 优先，缺省 800ms），本层不再包 timeout。
+`route()` 先判总开关与用户消息是否存在，再用 `Metrics` 装入**轻量上下文**（只带 `agent_id` / `agent_name` / `last_user_message` 三项，不取全量记忆与完整会话历史），交给 `PickOnePolicy::prepare` 产出请求，调 `dal.decide`；`translate()` 纯函数把答案翻译为 `Direct` / `Inject` / `Skip` 三分类。provider 判空与批次级超时预算在 DAL；协议双向映射（题型 / 答案 / 视觉降级）在能力 DAO（`service/dao/cerebellum`）。超时取值链：场景覆盖 > `config.timeout_ms` > 缺省 5000ms；本层不再包 timeout。
 
 所有降级原因走 `common::api::cerebellum::DegradedReason`（`Disabled` / `NoProvider` / `NoUserMessage` / `Timeout` / `CallError` / `LowConfidence` / `UnsupportedAnswer`），由 `as_str()` 统一为观测口径。两个容易混淆的：
 
@@ -227,7 +227,7 @@ Which --> |trivial_direct| Direct["Direct{TRIVIAL_DIRECT_TEMPLATE}"]
 
 ## 依赖关系分析
 - 严格单向：Adapter → Domain → DAL → DAO → Models，禁止跨层/同层互调。小脑链路中 `cerebellum_router`（Domain）只依赖 `BrainDal`（DAL trait）+ `pkg/policy` 的形态（纯框架），DAL 转协议并透传 DAO 单例，DAO 依赖 `ModelProviderPo`（Models）。
-- ⚠️ `pkg/policy/decision` 是**进程内**契约（`Pick/Grade/Presence` 只有引擎认识），与 `common` 的线格式 DTO 各管一段，映射只在 DAL 一处发生——两者不合并，否则引擎会被绑死在 common 版本上。
+- ⚠️ `pkg/policy/decision` 是**进程内**契约（`Pick/Grade/Presence` 只有引擎认识），与 `common` 的线格式 DTO 各管一段，映射只在**能力 DAO**（`service/dao/cerebellum`）一处发生——两者不合并，否则引擎会被绑死在 common 版本上；映射不下沉到 DAL，否则业务层又要认报文。
 - `cerebellum_router` 通过 `Arc<dyn BrainDal>` 注入依赖，生产入口 `route_with_default_dao` 绑定 `dal::brain::dal()`，测试注入 `MockBrainDal`（见 `cerebellum_router.rs` 单测）。
 - 枚举 `ProviderType` / `ModelCapability` 贯穿 Models、DAO 与展示层，保证用途过滤（Decision 与 Agent/Embedding 隔离）类型一致。
 
@@ -253,7 +253,7 @@ EN --> CT
 - [src/service/dal/brain.rs](src/service/dal/brain.rs)
 
 ## 性能与并发
-- **亚秒预算单点**：超时只在 DAL 一处设（`provider.config.timeout_ms` 优先，缺省 `DEFAULT_CEREBELLUM_TIMEOUT_MS = 800`），整批请求共享；不再有「router 包一层、DAO 再包一层」的双保险——两层重叠只会让两层口径慢慢分叉，而真正的超时源只有网络往返一处。超时收敛为 `Skip{Timeout}`，不阻塞主循环。
+- **批次预算单点**：整批共享一份超时预算，取值链「场景覆盖（`DecisionRequest.timeout_ms`）> `config.timeout_ms` > `DEFAULT_CEREBELLUM_TIMEOUT_MS`（5000ms）」，取值入口是 `dao::cerebellum::provider_timeout_ms` + DAL 的梯子函数。协议层另有同值的 reqwest 单请求超时（同一份配置、同一常量派生），脏 config 只在协议层告警一次。超时收敛为 `Skip{Timeout}`，不阻塞主循环。
 - **单次请求并行评估**：System One 协议在单次请求内并行独立评估多个类型化问题（`CerebellumRequest.questions` 为 qid → question 映射），路由目前只发一个 `route.primary` 问题，成本与延迟可控。
 - **轻量上下文铁律**：`state` 只携带三项轻量信息，保证调用是「亚秒快判断」而非「第二个大脑」，避免把记忆检索/历史拼装成本引入快判断路径。
 - **零调用降级**：无启用小脑或总开关关闭时不发起任何网络调用，既省成本也保住「停用即回滚」语义。
@@ -304,7 +304,7 @@ flowchart LR
 Q["CerebellumQuestion<br/>{type, instructions, criteria?}"] --> V{"validate()<br/>类型×criteria 形态 + 数量边界"}
 V --> |不合规| E1["ConfigInvalid（本地硬错误）"]
 V --> |合规| Req["CerebellumRequest<br/>{model=po.model_name, state, questions}"]
-Req --> Post["POST {base}/systemone<br/>Bearer api_key, timeout=config.timeout_ms ?? 800ms"]
+Req --> Post["POST {base}/systemone<br/>Bearer api_key, timeout=config.timeout_ms ?? 5000ms"]
 Post --> Resp["CerebellumResponse<br/>{model, answers, usage?}"]
 Resp --> SV{"顶层 answers 存在且为对象 ?"}
 SV --> |否| E2["硬错误 Internal"]

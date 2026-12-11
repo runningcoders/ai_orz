@@ -70,7 +70,7 @@ pub async fn cerebellum_context_capacity(ctx: &RequestContext) -> Option<u64> {
         .await
         .ok()
         .flatten()?;
-    provider.config().context_capacity_tokens()
+    provider.context_capacity_tokens()
 }
 
 /// 小脑判定结果（区分「没有可用模型」与「有模型但本次判定失败」）

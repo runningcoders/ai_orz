@@ -13,6 +13,7 @@ pub mod audio;
 pub mod audio_control;
 pub mod game;
 pub mod message;
+pub mod vision;
 
 #[cfg(test)]
 #[path = "audio_control_tests.rs"]

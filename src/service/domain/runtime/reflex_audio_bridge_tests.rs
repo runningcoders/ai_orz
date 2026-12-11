@@ -29,6 +29,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+/// 轻量上下文：合成链路只需要「有 ctx」（打点与失败日志用），不依赖全局 Storage
+fn ctx() -> RequestContext {
+    RequestContext::new(None, None)
+}
+
 // ==================== 语音出站替身 ====================
 
 /// drop 自证：future 被 drop 时置位
@@ -36,7 +41,6 @@ use std::time::{Duration, Instant};
 /// W3③ 的对象。没有它，「没有新块」可以因为「压根没产出」而假绿；
 /// 有了它，才能证明 `abort` 真的把 future 连同它的栈一起扔掉。
 struct DropProbe(Arc<AtomicBool>);
-
 impl Drop for DropProbe {
     fn drop(&mut self) {
         self.0.store(true, Ordering::SeqCst);
@@ -63,7 +67,11 @@ impl HangingGateway {
 
 #[async_trait]
 impl TtsDao for HangingGateway {
-    async fn synthesize(&self, _text: &str) -> Result<Vec<common::api::voice::AudioChunk>> {
+    async fn synthesize(
+        &self,
+        _ctx: RequestContext,
+        _text: &str,
+    ) -> Result<Vec<common::api::voice::AudioChunk>> {
         self.started.store(true, Ordering::SeqCst);
         let _probe = DropProbe(Arc::clone(&self.dropped));
         std::future::pending::<Result<Vec<common::api::voice::AudioChunk>>>().await
@@ -85,7 +93,11 @@ impl SilentGateway {
 
 #[async_trait]
 impl TtsDao for SilentGateway {
-    async fn synthesize(&self, _text: &str) -> Result<Vec<common::api::voice::AudioChunk>> {
+    async fn synthesize(
+        &self,
+        _ctx: RequestContext,
+        _text: &str,
+    ) -> Result<Vec<common::api::voice::AudioChunk>> {
         self.synthesize_calls.fetch_add(1, Ordering::SeqCst);
         Ok(Vec::new())
     }
@@ -159,7 +171,10 @@ async fn w3_barge_in_stops_inflight_synthesis_exactly_once() {
     let bridge = ReflexAudioBridge::new(gateway.clone());
     bridge.set_enabled(true);
 
-    assert!(bridge.speak("这是一段机器正在说的话"), "在飞任务应已发起");
+    assert!(
+        bridge.speak(ctx(), "这是一段机器正在说的话"),
+        "在飞任务应已发起"
+    );
     // 等 future 真正开始执行（guard 已就位）再打断，否则 abort 可能打在尚未被
     // poll 的 task 上：那时 future 从未运行、guard 从未创建，③ 会假红。
     wait_for_flag(&gateway.started, "synthesize 开始执行").await;
@@ -319,7 +334,7 @@ async fn w4_barge_in_emits_no_reflex_input_event() {
     let gateway = HangingGateway::new();
     let bridge = ReflexAudioBridge::new(gateway.clone());
     bridge.set_enabled(true);
-    assert!(bridge.speak("机器在说话"));
+    assert!(bridge.speak(ctx(), "机器在说话"));
     wait_for_flag(&gateway.started, "synthesize 开始执行").await;
     let outcome = bridge.handle_control_frame(AudioControlFrame::BargeIn);
     assert_eq!(outcome.disposition, ControlDisposition::Cancelled);
@@ -478,7 +493,7 @@ async fn w7_disabled_session_has_zero_side_effects() {
     assert_eq!(bridge.vad_ends(), 0);
 
     // 内容面：不落库（返回 None），且不发起合成
-    assert!(!bridge.speak("不应被合成"));
+    assert!(!bridge.speak(ctx(), "不应被合成"));
     assert_eq!(
         gateway.synthesize_calls.load(Ordering::SeqCst),
         0,
@@ -489,7 +504,10 @@ async fn w7_disabled_session_has_zero_side_effects() {
     // 没有这一段，上面的「全 0」可以因为「这几条路径压根不工作」而恒真。
     bridge.set_enabled(true);
     assert!(bridge.is_enabled(), "对照前置：开关必须真的打开");
-    assert!(bridge.speak("开启后应该被合成"), "对照：开启后必须发起合成");
+    assert!(
+        bridge.speak(ctx(), "开启后应该被合成"),
+        "对照：开启后必须发起合成"
+    );
     // 合成在 spawn 的 task 里跑：必须等它真的被调用（不能同步断言，会撞竞态）
     wait_for_count(
         &gateway.synthesize_calls,
@@ -624,7 +642,7 @@ async fn vad_frames_count_without_cancelling() {
     let bridge = ReflexAudioBridge::new(gateway.clone());
     bridge.set_enabled(true);
 
-    assert!(bridge.speak("机器在说话"));
+    assert!(bridge.speak(ctx(), "机器在说话"));
     wait_for_flag(&gateway.started, "synthesize 开始执行").await;
 
     assert_eq!(
@@ -675,7 +693,11 @@ impl ReturningGateway {
 
 #[async_trait]
 impl TtsDao for ReturningGateway {
-    async fn synthesize(&self, _text: &str) -> Result<Vec<common::api::voice::AudioChunk>> {
+    async fn synthesize(
+        &self,
+        _ctx: RequestContext,
+        _text: &str,
+    ) -> Result<Vec<common::api::voice::AudioChunk>> {
         let mut out = Vec::with_capacity(self.chunks);
         for seq in 0..self.chunks {
             self.produced.fetch_add(1, Ordering::SeqCst);
@@ -711,7 +733,7 @@ async fn w3_control_normal_path_produces_chunks() {
     let bridge = ReflexAudioBridge::new(gateway.clone());
     bridge.set_enabled(true);
 
-    assert!(bridge.speak("正常路径应当产出块"));
+    assert!(bridge.speak(ctx(), "正常路径应当产出块"));
     wait_for_count(&completed, 1, "synthesize 正常完成").await;
 
     assert_eq!(
@@ -734,7 +756,7 @@ async fn w3_idle_barge_in_after_completion_does_not_count() {
     let bridge = ReflexAudioBridge::new(gateway.clone());
     bridge.set_enabled(true);
 
-    assert!(bridge.speak("这句话很快就说完了"));
+    assert!(bridge.speak(ctx(), "这句话很快就说完了"));
     wait_for_count(&completed, 1, "synthesize 正常完成").await;
     // 让 spawn 出来的任务真正落幕（completed 是在 return 之前置位的）
     tokio::time::sleep(Duration::from_millis(20)).await;

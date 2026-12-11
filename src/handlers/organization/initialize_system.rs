@@ -17,6 +17,7 @@ use common::api::{
     InitProgressResponse, InitStatus, InitializeSystemRequest, InitializeSystemResponse,
     TaskIdResponse, TaskProgressSnapshot, TaskStatus, TaskType,
 };
+use common::enums::ModelCapability;
 use common::error::{Error, Result};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -577,9 +578,11 @@ pub async fn initialize_system(
     // 边界校验：配置了模型则字段必须完整（前端分步校验只覆盖正常路径）
     if let Some(chat) = params.chat_model.as_ref() {
         validate_context_model(chat, "chat_model")?;
+        ensure_capability(chat, ModelCapability::Agent, "chat_model")?;
     }
     if let Some(decision) = params.decision_model.as_ref() {
         validate_context_model(decision, "decision_model")?;
+        ensure_capability(decision, ModelCapability::Decision, "decision_model")?;
     }
     if let Some(emb) = params.embedding_model.as_ref()
         && (emb.name.trim().is_empty() || emb.model_name.trim().is_empty())
@@ -588,7 +591,10 @@ pub async fn initialize_system(
             "embedding_model provided but name / model_name is empty",
         ));
     }
-    // 本地引擎（FastEmbed）无 HTTP 端点；其余向量服务商必须显式配置 base_url
+    if let Some(emb) = params.embedding_model.as_ref() {
+        ensure_capability(emb, ModelCapability::Embedding, "embedding_model")?;
+    }
+    // 出站必然走 HTTP（本地引擎尚未接入，无免填例外）；域名随付费渠道/代理不同
     if let Some(emb) = params.embedding_model.as_ref()
         && crate::service::dao::model_provider::catalog::requires_base_url(
             common::enums::ProviderType::from_i32(emb.provider_type),
@@ -596,7 +602,7 @@ pub async fn initialize_system(
         && emb.base_url.as_deref().is_none_or(|v| v.trim().is_empty())
     {
         return Err(Error::bad_request(
-            "embedding_model provided but base_url is empty (only FastEmbed may omit it)",
+            "embedding_model provided but base_url is empty (domains differ by billing channel / proxy)",
         ));
     }
 
@@ -652,6 +658,27 @@ fn validate_context_model(
         )));
     }
     Ok(())
+}
+
+/// 「厂商 × 能力」组合必须真实可用：与 `create_model_provider` 的矩阵校验同源
+///
+/// 初始化走的是**自己的编排**（不经过创建 handler），因此必须在这里独立回答
+/// 「这个组合有没有实现」，否则 API 调用方可以用一个 FastEmbed / OpenAI 决策模型
+/// 把系统初始化成「能配但跑不了」的状态。
+fn ensure_capability(
+    config: &common::api::ModelProviderInitConfig,
+    capability: ModelCapability,
+    label: &str,
+) -> Result<()> {
+    let provider_type = common::enums::ProviderType::from_i32(config.provider_type);
+    if crate::service::dao::model_provider::catalog::supports_capability(provider_type, capability)
+    {
+        return Ok(());
+    }
+    Err(Error::bad_request(format!(
+        "{label}: provider type {provider_type} has no {capability} implementation; \
+         pick another provider or capability"
+    )))
 }
 
 /// 查询初始化进度
