@@ -1,8 +1,9 @@
 //! 模型提供商详情页
 
 use crate::api::finance::{
-    call_model_provider, delete_model_provider, get_model_provider, switch_embedding_provider,
-    test_model_provider_connection, toggle_model_provider, update_model_provider,
+    call_model_provider, delete_model_provider, get_model_capability_matrix, get_model_provider,
+    switch_embedding_provider, test_model_provider_connection, toggle_model_provider,
+    update_model_provider,
 };
 use crate::api::system::rebuild_vectors_and_wait;
 use crate::components::confirm_dialog::ConfirmDialog;
@@ -16,10 +17,11 @@ use crate::components::thinking_intensity_field::{
 };
 use crate::components::time_range_picker::{TimeRange, TimeRangePicker};
 use crate::layouts::app_layout::AppLayout;
+use crate::pages::finance::model_providers::provider_type_label;
 use crate::store::toast::use_toast;
 use common::api::{
-    CallModelRequest, GetModelProviderRequest, SwitchEmbeddingProviderRequest,
-    UpdateModelProviderRequest,
+    CallModelRequest, GetModelProviderRequest, ModelCapabilityMatrixResponse,
+    SwitchEmbeddingProviderRequest, UpdateModelProviderRequest,
 };
 use common::enums::{
     ChatApiFlavor, ModelAccessMode, ModelCapability, ProviderConfigField, ProviderType,
@@ -96,6 +98,25 @@ fn voice_display(voice: &Option<String>) -> String {
     voice.clone().unwrap_or_else(|| "跟随模型默认".to_string())
 }
 
+/// 编辑弹窗「提供商类型」的可选项 = 能力矩阵里支持该能力的厂商
+///
+/// 与创建表单同一事实源（后端 `pkg::provider` 分发表派生）。抽成纯函数是为了能单测
+/// 「矩阵 × 能力 → 选项」，而不是靠断言源码字符串。
+fn provider_type_options(
+    capability: Option<ModelCapability>,
+    matrix: Option<&ModelCapabilityMatrixResponse>,
+) -> Vec<ProviderType> {
+    let (Some(capability), Some(matrix)) = (capability, matrix) else {
+        return Vec::new();
+    };
+    matrix
+        .items
+        .iter()
+        .filter(|item| item.capabilities.contains(&capability))
+        .map(|item| item.provider_type)
+        .collect()
+}
+
 #[component]
 pub fn FinanceModelProviderDetail(id: String) -> Element {
     // 方案 B：响应式 rid + use_resource，拉取仅在 :id 变化时触发
@@ -115,6 +136,10 @@ pub fn FinanceModelProviderDetail(id: String) -> Element {
         let range = stats_range();
         async move { get_model_provider(build_provider_stats_request(id, range)).await }
     });
+    // 编辑 Modal「提供商类型」下拉的选项来源：能力矩阵（与创建表单同源）。
+    // 无响应式依赖，挂载时拉一次；失败时下拉为空，由「补当前存量类型」兜底。
+    let capability_matrix =
+        use_resource(move || async move { get_model_capability_matrix().await });
     let toast = use_toast();
     let navigator = use_navigator();
 
@@ -155,28 +180,6 @@ pub fn FinanceModelProviderDetail(id: String) -> Element {
     let mut edit_voice = use_signal(String::new);
     let mut saving_meta = use_signal(|| false);
 
-    // 当前提供商是否 Embedding：编辑 Modal 的「提供商类型」下拉分组用它
-    //（Embedding 组多出 DoubaoVision / FastEmbed 两个选项）。
-    let editing_is_embedding = provider_res
-        .read()
-        .as_ref()
-        .and_then(|r| r.as_ref().ok())
-        .is_some_and(|p| p.capability == ModelCapability::Embedding);
-
-    // 当前提供商是否对话模型：编辑 Modal 的 vision 开关显示条件用它（Modal 不在 p 作用域，沿 editing_is_embedding 派生先例）。
-    let editing_is_agent = provider_res
-        .read()
-        .as_ref()
-        .and_then(|r| r.as_ref().ok())
-        .is_some_and(|p| p.capability == ModelCapability::Agent);
-
-    // 当前提供商是否决策模型：编辑 Modal 的类型选项按能力过滤用它
-    let editing_is_decision = provider_res
-        .read()
-        .as_ref()
-        .and_then(|r| r.as_ref().ok())
-        .is_some_and(|p| p.capability == ModelCapability::Decision);
-
     // 当前提供商的**配置项适用性**：唯一事实源是 common 的
     // `ModelCapability::supports_field`（与后端 create/update 的落盘归一化同源）。
     // 编辑表单里每个可选配置的显隐、上送的 Some/None 都问这一个函数——
@@ -187,6 +190,30 @@ pub fn FinanceModelProviderDetail(id: String) -> Element {
         .as_ref()
         .and_then(|r| r.as_ref().ok())
         .map(|p| p.capability);
+    // 「提供商类型」可选项 = 矩阵里支持该能力的厂商。
+    // 曾按能力硬编码三组（Agent / Embedding / Decision）：新增 ASR / TTS 后三组全不命中，
+    // 下拉渲染出**零个 option**——编辑页当前类型显示为空、也无法更换。
+    let editing_type_options: Vec<ProviderType> = {
+        let mut options = provider_type_options(
+            editing_capability,
+            capability_matrix
+                .read()
+                .as_ref()
+                .and_then(|result| result.as_ref().ok()),
+        );
+        // 存量错配的类型（如尚未接入的 FastEmbed 向量模型）不在矩阵里：补一项保住回显，
+        // 否则下拉又是空白。能否换到非法组合由后端 update 的「类型 × 能力」校验兜底。
+        if let Some(stored) = provider_res
+            .read()
+            .as_ref()
+            .and_then(|result| result.as_ref().ok())
+            .map(|provider| provider.provider_type)
+            && !options.contains(&stored)
+        {
+            options.push(stored);
+        }
+        options
+    };
     let editing_supports = move |field: ProviderConfigField| {
         editing_capability.is_some_and(|cap| cap.supports_field(field))
     };
@@ -898,30 +925,17 @@ pub fn FinanceModelProviderDetail(id: String) -> Element {
                             class: "select select-bordered w-full",
                             value: "{edit_provider_type}",
                             onchange: move |e| edit_provider_type.set(e.value()),
-                            // 类型选项按能力过滤：决策组允许 Jev / Qwen、向量专用端点仅 Embedding。
-                            // 回显必须用 option 的 selected 属性：select 的 value 属性在
-                            // 子选项挂载前被设置，浏览器找不到匹配项会静默回落到第一项。
-                            if editing_is_agent {
-                                option { value: "openai", selected: edit_provider_type() == "openai", "OpenAI" }
-                                option { value: "deepseek", selected: edit_provider_type() == "deepseek", "DeepSeek" }
-                                option { value: "qwen", selected: edit_provider_type() == "qwen", "通义千问" }
-                                option { value: "doubao", selected: edit_provider_type() == "doubao", "豆包" }
-                                option { value: "ollama", selected: edit_provider_type() == "ollama", "Ollama" }
-                                option { value: "custom", selected: edit_provider_type() == "custom", "自定义" }
-                            }
-                            if editing_is_embedding {
-                                option { value: "openai", selected: edit_provider_type() == "openai", "OpenAI" }
-                                option { value: "deepseek", selected: edit_provider_type() == "deepseek", "DeepSeek" }
-                                option { value: "qwen", selected: edit_provider_type() == "qwen", "通义千问" }
-                                option { value: "doubao", selected: edit_provider_type() == "doubao", "豆包" }
-                                option { value: "doubao_vision", selected: edit_provider_type() == "doubao_vision", "豆包 Vision (多模态 Embedding)" }
-                                option { value: "ollama", selected: edit_provider_type() == "ollama", "Ollama" }
-                                option { value: "custom", selected: edit_provider_type() == "custom", "自定义" }
-                                option { value: "fastembed", selected: edit_provider_type() == "fastembed", "FastEmbed（本地向量模型，尚未接入）" }
-                            }
-                            if editing_is_decision {
-                                option { value: "jev", selected: edit_provider_type() == "jev", "Jev（小脑决策模型）" }
-                                option { value: "qwen", selected: edit_provider_type() == "qwen", "通义千问" }
+                            // 类型选项 = 能力矩阵里支持该能力的厂商（与创建表单同源）：
+                            // 曾按能力硬编码三组，新增 ASR / TTS 后三组都不命中，下拉渲染出零个 option ——
+                            // 编辑页类型显示为空、也无法更换。
+                            // 回显必须用 option 的 selected 属性：select 的 value 属性在子选项挂载前被设置，
+                            // 浏览器找不到匹配项会静默回落到第一项。
+                            for pt in editing_type_options.iter().copied() {
+                                option {
+                                    value: "{pt}",
+                                    selected: edit_provider_type() == pt.to_string(),
+                                    "{provider_type_label(pt)}"
+                                }
                             }
                         }
                     }
@@ -1220,76 +1234,78 @@ mod batch5_p2_tests {
 }
 
 #[cfg(test)]
-mod decision_provider_option_tests {
-    /// 同 model_providers.rs：按 rsx 条件组切块，断言只在切片内做。
-    fn rsx_group_block(code: &str, cond: &str) -> String {
-        let mut depth: i32 = 0;
-        let mut started = false;
-        let mut out = String::new();
-        for line in code.lines() {
-            if !started {
-                if line.contains(cond) {
-                    started = true;
-                } else {
-                    continue;
-                }
-            }
-            out.push_str(line);
-            out.push('\n');
-            depth += line.matches('{').count() as i32;
-            depth -= line.matches('}').count() as i32;
-            if depth == 0 {
-                break;
-            }
+mod provider_type_option_tests {
+    use super::provider_type_options;
+
+    /// 下拉选项必须由能力矩阵派生，禁止回到「按能力硬编码分组」
+    ///
+    /// 回归事故：新增 ASR / TTS 后，硬编码的 Agent / Embedding / Decision 三组全不命中，
+    /// 下拉渲染出零个 option —— 编辑页类型显示为空、也无法更换。
+    #[test]
+    fn provider_type_options_are_matrix_driven() {
+        let src = include_str!("model_provider_detail.rs");
+        let code = src.split("#[cfg(test)]").next().expect("code region");
+        assert!(
+            code.contains("for pt in editing_type_options.iter().copied()"),
+            "下拉必须遍历矩阵派生出的选项列表"
+        );
+        for legacy in [
+            "if editing_is_agent {",
+            "if editing_is_embedding {",
+            "if editing_is_decision {",
+        ] {
+            assert!(!code.contains(legacy), "禁止回到硬编码分组：{legacy}");
         }
-        assert!(started, "未找到分组锚点：{cond}");
-        assert_eq!(depth, 0, "分组未闭合：{cond}");
-        out
     }
 
-    /// 目标断言：决策能力的编辑页「提供商类型」下拉必须含 Qwen（切片到决策组再断言）。
+    /// 纯函数判据：能力 → 矩阵里声明了该能力的厂商
     #[test]
-    fn decision_provider_type_options_include_qwen() {
-        let src = include_str!("model_provider_detail.rs");
-        let code = src.split("#[cfg(test)]").next().expect("code region");
-        let group = rsx_group_block(code, "if editing_is_decision {");
-        assert!(
-            group.contains("value: \"jev\""),
-            "决策组必须保留 Jev；实际切片：{group}"
-        );
-        assert!(
-            group.contains("value: \"qwen\""),
-            "决策组必须含 Qwen；实际切片：{group}"
+    fn provider_type_options_filter_by_capability() {
+        use common::api::{ModelCapabilityMatrixItem, ModelCapabilityMatrixResponse};
+        use common::enums::{ModelCapability, ProviderType};
+
+        let matrix = ModelCapabilityMatrixResponse {
+            items: vec![
+                ModelCapabilityMatrixItem {
+                    provider_type: ProviderType::Qwen,
+                    capabilities: vec![ModelCapability::Agent, ModelCapability::Asr],
+                },
+                ModelCapabilityMatrixItem {
+                    provider_type: ProviderType::Jev,
+                    capabilities: vec![ModelCapability::Decision],
+                },
+                ModelCapabilityMatrixItem {
+                    provider_type: ProviderType::FastEmbed,
+                    capabilities: vec![],
+                },
+            ],
+        };
+        assert_eq!(
+            provider_type_options(Some(ModelCapability::Asr), Some(&matrix)),
+            vec![ProviderType::Qwen],
+            "语音能力应只给出矩阵里声明了它的厂商"
         );
         assert_eq!(
-            group.matches("option {").count(),
-            2,
-            "决策组应恰 Jev / Qwen 两项；实际切片：{group}"
+            provider_type_options(Some(ModelCapability::Decision), Some(&matrix)),
+            vec![ProviderType::Jev],
+            "决策能力只给声明了它的厂商；Qwen 由后端分发表决定是否也在其中"
         );
+        assert!(
+            provider_type_options(Some(ModelCapability::Tts), Some(&matrix)).is_empty(),
+            "矩阵没声明该能力时为空——由调用方补「当前存量类型」兜底"
+        );
+        assert!(provider_type_options(None, Some(&matrix)).is_empty());
+        assert!(provider_type_options(Some(ModelCapability::Asr), None).is_empty());
     }
 
-    /// 非目标断言（成对）：Agent / Embedding 组各恰 1 处 Qwen，不因本次改动增减。
+    /// 存量错配仍要能回显：矩阵没有当前类型时补一项
     #[test]
-    fn non_decision_groups_keep_single_qwen_option() {
+    fn stored_type_is_appended_when_matrix_lacks_it() {
         let src = include_str!("model_provider_detail.rs");
         let code = src.split("#[cfg(test)]").next().expect("code region");
-        let at = code
-            .find("// 类型选项按能力过滤")
-            .expect("类型选项注释锚点");
-        let zone = &code[at..];
-        let agent = rsx_group_block(zone, "if editing_is_agent {");
-        let after_agent =
-            &zone[zone.find("if editing_is_agent {").expect("agent 组") + agent.len()..];
-        let embedding = rsx_group_block(after_agent, "if editing_is_embedding {");
-        assert_eq!(
-            agent.matches("value: \"qwen\"").count(),
-            1,
-            "Agent 组 Qwen 应恰 1 处；实际切片：{agent}"
-        );
-        assert_eq!(
-            embedding.matches("value: \"qwen\"").count(),
-            1,
-            "Embedding 组 Qwen 应恰 1 处；实际切片：{embedding}"
+        assert!(
+            code.contains("options.push(stored)"),
+            "矩阵没有当前类型时必须补一项，否则下拉还是空白"
         );
     }
 

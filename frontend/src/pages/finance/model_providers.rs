@@ -29,7 +29,9 @@ use common::enums::{
 use dioxus_router::Link;
 
 /// 厂商展示名（`ProviderType::Display` 是线上取值契约，这里是独立 UI 文案）
-fn provider_type_label(provider_type: ProviderType) -> &'static str {
+///
+/// 详情页编辑弹窗也复用它：两处各写一份文案就会漂移（同一厂商两个名字）。
+pub(crate) fn provider_type_label(provider_type: ProviderType) -> &'static str {
     match provider_type {
         ProviderType::OpenAI => "OpenAI",
         ProviderType::DeepSeek => "DeepSeek",
