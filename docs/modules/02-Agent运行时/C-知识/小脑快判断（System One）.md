@@ -450,3 +450,15 @@ result   = base.offset_with_headroom(delta, 50)        （最终下发值）
 4. 琐碎消息的「省成本」职责由 `wake_gate` 浅答承接：仍是 1 轮真实回复，而不是固定话术
 **边界**：`thinking_strength` / `memory_relevance` / `inbox_*` / `chain_reply` / `relevance_gate` / `reflex_decision` 全部保留，题型、超时、配额与降级链不动
 **验证**：`cargo check -p ai_orz --lib`、`make clippy`、`make fmt-check`、`make docs-lint` 全通过；`cargo test -p ai_orz --lib think_loop` **24 passed**
+
+---
+
+### 更新摘要（2026-12-12，删除 intent_gate / wake_gate 两个成本门）【现行口径】
+**主题**：移除意图分析前置门与唤醒后浅答门，消除与意图识别阶段的重复分流。
+**触发**：意图识别阶段（Phase 1）已经产出三样分流结论——`direct_answer`（直答短路，从 `intent` 直连 `consolidate`）、`thinking_intensity_offset`（强度分流，按意图类型给出相对偏移）、`retrieved_context`/`related_skills`（检索裁剪）。在此之前用小脑判「值不值得做意图分析」（`intent_gate`）、之后用小脑判「能不能浅答」（`wake_gate`），都是对同一条消息再把一次关，白付两次小脑调用；而且这两个门的降级路径一律走原逻辑，配了也只在命中狭窄黑名单时才改变行为，性价比极低。
+**关键变更**：
+1. 删除 `intent_gate.rs` + 单测、`wake_gate.rs` + 单测；`analyze_input_intent_inner` 入口只保留**纯本地判空**零信息量短路（零调用、零配额），不做任何语义价值判断。
+2. `DeliberateNode` 的轮次上限直接用 `effective_max_rounds()`，不再问小脑；`force_intensity` 绝对强度通道（types / backend / runner / think_loop / thinking_strength / 集成测试）整条删除——它只有浅答门一个写入方，留着就是永远 `None` 的死参数。
+3. `DeliberateNodeInput` 上只被浅答门用到的 `message` / `trace_sink` / `brain_dal` 三个 trait 方法一并删除。
+**边界**：`thinking_strength` / `chain_reply` / `summary_gate` / `memory_relevance` / `inbox_*` / `reflex_decision` 全部保留——它们判断的是「思考多深 / 要不要续答 / 要不要压记忆 / 消息相关性」，不是意图阶段已经做过的选路，题型、超时、配额与降级链不动。`consumer/wake_gate_policy` 是同名不同物（任务依赖门闩，不调小脑），也不受影响。
+**验证**：`cargo check -p ai_orz --all-targets` 零 warning 零 error；全量门禁见当日工作日志。

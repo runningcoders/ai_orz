@@ -635,7 +635,7 @@ pub struct ThinkTraceCerebellum {
 impl ThinkTraceCerebellum {
     /// 统一构造器：小脑场景只声明场景和结论，六字段一次填齐
     ///
-    /// 替代此前 `intent_gate` / `chain_reply` / `wake_gate` / `summary_gate`
+    /// 替代此前 `chain_reply` / `summary_gate` 等各场景
     /// 各写一份、签名逐字节相同的私有 `trace()`；字段填法保持原样，
     /// `detail` 默认空，需要时再 [`Self::with_detail`]。
     ///

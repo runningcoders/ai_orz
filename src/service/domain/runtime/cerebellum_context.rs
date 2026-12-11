@@ -1,7 +1,7 @@
 //! 小脑决策点的上下文组织器（续令第 1 点 · 笔④）
 //!
 //! # 为什么有它
-//! 三个决策点（`intent_gate` / `wake_gate` / `summary_gate`）此前各自逐字重写同一段
+//! 小脑决策点（`summary_gate` / `chain_reply` 等）此前各自逐字重写同一段
 //! state 装配：`Metrics::new().with("agent_id",…).with("agent_name",…)
 //! .with("last_user_message",…)`。同类上下文重复拼装只是表层问题；真正的缺口是
 //! `Brain.memories` 明明挂在结构上，却没有一个场景带上它 —— 要判「这是不是多步任务

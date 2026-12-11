@@ -41,11 +41,6 @@ pub(crate) struct RoundRun<'a> {
     /// 相对偏移折算（场景/意图偏移只作为重要度先验进题面，不参与折算），
     /// 管理员配的基准不会被覆盖，这里也不得再叠加任何偏移。
     pub thinking_strength: Option<ThinkingIntensity>,
-    /// 绝对思考强度（`Some` = 跳过 base/场景/动态偏移整条链；`None` = 逐字节等价）
-    ///
-    /// 唤醒门（`wake_gate`）判浅答时注入 `ThinkingIntensity::MIN`：强度链是加减
-    /// 语义（`base=70` 时减不到 0），「浅答强度真 0」只能靠绝对通道表达。
-    pub force_intensity: Option<ThinkingIntensity>,
     pub trace_id: &'a str,
     pub messages: Vec<ChatMessage>,
     pub tool_descriptors: &'a [ToolDescriptor],
@@ -79,7 +74,6 @@ pub(crate) async fn run(domain: RuntimeDomainImpl, input: RoundRun<'_>) -> Resul
         scene,
         thinking_intensity_offset,
         thinking_strength,
-        force_intensity,
         trace_id,
         messages,
         tool_descriptors,
@@ -109,13 +103,8 @@ pub(crate) async fn run(domain: RuntimeDomainImpl, input: RoundRun<'_>) -> Resul
 
     // 思考强度（0–100）：小脑有结论 ⇒ 直接采用（在裸配置基准上折算完毕）；
     // 无结论 ⇒ 回落默认建议值 `strength_fallback`（基准 + 场景/意图偏移）。
-    let call_options = resolve_call_options(
-        &brain,
-        scene,
-        thinking_intensity_offset,
-        thinking_strength,
-        force_intensity,
-    );
+    let call_options =
+        resolve_call_options(&brain, scene, thinking_intensity_offset, thinking_strength);
 
     let graph_id = common::id::TimeId::generate().to_string();
     let deps = Arc::new(RoundDeps {
@@ -283,23 +272,11 @@ fn resolve_call_options(
     scene: ThinkingScene,
     dynamic_offset: i32,
     cerebellum_strength: Option<ThinkingIntensity>,
-    force_intensity: Option<ThinkingIntensity>,
 ) -> ModelCallOptions {
     let thinking_intensity = brain
         .model_provider()
         .and_then(|po| po.thinking_intensity())
         .map(|_provider_base| {
-            // 绝对强度（唤醒门判浅答）：跳过「裸基准相对折算 / 默认建议值」整条链。
-            //
-            // 必须在 Provider 能力开关的 map 闭包**内部**判断：Provider 未配
-            // `thinking_intensity` 时整链不下发（`None`），本通道也不得绕过能力
-            // 开关往不支持的端点注入字段。
-            //
-            // 绝对强度通道先于整条相对偏移链：强度链是加减语义，
-            // `base=70` 加偏移减不到 0，「浅答强度设为 0」是假语义。
-            if let Some(forced) = force_intensity {
-                return forced;
-            }
             // `cerebellum_strength` 已是**最终下发值**（裸基准上折算完毕），
             // 这里再 `.offset(...)` 就是二次叠加场景/意图信息。
             // 只有降级（None）时才回落默认建议值；与题面/state 共用同一个

@@ -329,7 +329,6 @@ impl RuntimeDomainImpl {
             think_runtime,
             progress,
             thinking_intensity_offset,
-            force_intensity,
             usage,
             runtime,
             reflex_inbox,
@@ -464,7 +463,6 @@ impl RuntimeDomainImpl {
                         start_round,
                         max_rounds,
                         dynamic_offset: thinking_intensity_offset,
-                        force_intensity: force_intensity.map(|v| v.score()),
                     },
                 )
                 .await;
@@ -563,7 +561,6 @@ impl RuntimeDomainImpl {
                     scene,
                     thinking_intensity_offset,
                     thinking_strength,
-                    force_intensity,
                     trace_id,
                     messages,
                     tool_descriptors,
