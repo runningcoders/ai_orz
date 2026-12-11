@@ -93,7 +93,7 @@ fn asr_request_encodes_model_and_audio_data_url() {
     );
 
     let audio_url = body
-        .pointer("/input/messages/0/content/0/audio")
+        .pointer("/input/messages/0/content/0/input_audio/data")
         .and_then(Value::as_str)
         .expect("报文必须含 input.messages[0].content[0].audio");
 

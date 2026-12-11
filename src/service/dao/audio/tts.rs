@@ -19,7 +19,7 @@
 //! （设计 §八.6）。这句写在这里是为了防止下一个人「顺手兼容一下」。
 
 use super::{
-    AudioGateway, AudioHttpBody, AudioHttpRequest, AudioTransport, build_headers,
+    AudioGateway, AudioHttpBody, AudioHttpRequest, AudioTransport, build_tts_headers,
     ensure_success_status, kind_error, resolve_base_url, resolve_timeout, send_with_timeout,
     unsupported_direction,
 };
@@ -73,7 +73,9 @@ impl AudioGateway for TtsGateway {
         let request = AudioHttpRequest {
             method: "POST",
             url: format!("{base_url}{TTS_PATH}"),
-            headers: build_headers(&self.provider),
+            // TTS 必须显式声明 SSE：不带流式开关时下游只回 `output.audio.url`
+            // （OSS 预签名链接），`output.audio.data` 为空串，解码结果 0 块音频。
+            headers: build_tts_headers(&self.provider),
             body: AudioHttpBody::Json(body),
         };
         let response = send_with_timeout(

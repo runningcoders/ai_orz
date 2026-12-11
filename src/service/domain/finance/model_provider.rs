@@ -9,6 +9,120 @@ use serde_json::json;
 
 use crate::enrich_ctx;
 
+impl FinanceDomainImpl {
+    /// TTS 连通性测试：**真的合成一句话**，按「拿到非空音频字节」判通过。
+    ///
+    /// 判据不是「HTTP 200」而是「字节非空」：真实端点在不带流式开关时会
+    /// 返回 200 且 `output.audio.data` 为空串（只有 `output.audio.url`），
+    /// 此时链路「成功」但一个字也放不出来。只有字节非空才算真通。
+    async fn test_tts_connection(&self, provider: &ModelProvider, prompt: &str) -> Result<String> {
+        use crate::service::dao::audio::{AudioGateway, TtsGateway};
+
+        // 测试文本：用用户给的 prompt（默认 "Hello!"），但**空文本不会发请求**
+        // （O8 语义），故测试场景下必须给一个非空值，否则会得到「0 块音频」
+        // 被误判成失败。
+        let text = if prompt.trim().is_empty() {
+            "你好"
+        } else {
+            prompt
+        };
+
+        let transport = crate::service::dao::audio::ReqwestAudioTransport::new(
+            crate::service::dao::audio::resolve_timeout(&provider.po),
+        )?;
+        let gateway = TtsGateway::new(provider.po.clone(), std::sync::Arc::new(transport));
+        let chunks = gateway.synthesize(text).await?;
+        let bytes: usize = chunks.iter().map(|chunk| chunk.bytes.len()).sum();
+        if bytes == 0 {
+            return Err(Error::new(
+                ErrorCode::ThirdPartyError,
+                format!(
+                    "TTS 合成返回 0 字节音频（HTTP 成功但无音频载荷）。\
+                     最常见原因：config.voice 为空或音色与模型版本不匹配。当前 voice={:?}",
+                    provider.po.config().voice
+                ),
+            ));
+        }
+        Ok(format!(
+            "TTS 合成成功：{} 个音频块 / {} 字节（voice={}，model={}）",
+            chunks.len(),
+            bytes,
+            provider.po.config().voice.as_deref().unwrap_or("<未配置>"),
+            provider.po.model_name
+        ))
+    }
+
+    /// ASR 连通性测试：**真的转写一小段音频**，按「拿到非空文本」判通过。
+    ///
+    /// 为什么自带音频而不是让用户上传：连通性测试要能一键跑。这里生成一段
+    /// 1 秒 16kHz 单声道静音 WAV（44 字节头 + 静音数据），足以走通
+    /// 「编码 → 上行 → 解码」全链路，且长度可忽略。
+    ///
+    /// ⚠️ 静音音频的正确期望是**转写失败**（空文本），故本测试的真实语义是
+    /// 「链路可达且协议正确」：拿到 `empty_text` 说明请求被下游正确理解
+    /// （协议对、鉴权对、模型可用），而拿不到任何响应/鉴权失败/报文不合法
+    /// 才是配置问题。这一区分写进成功消息里，不假装"识别出了内容"。
+    async fn test_asr_connection(&self, provider: &ModelProvider) -> Result<String> {
+        use crate::service::dao::audio::{AsrGateway, AudioGateway, ReqwestAudioTransport};
+
+        let transport =
+            ReqwestAudioTransport::new(crate::service::dao::audio::resolve_timeout(&provider.po))?;
+        let gateway = AsrGateway::new(provider.po.clone(), std::sync::Arc::new(transport));
+
+        // 1 秒静音 WAV：头部按 RIFF 规范手写，避免引入音频编码依赖。
+        let silent_wav = build_silent_wav_1s();
+        match gateway.transcribe(&silent_wav).await {
+            Ok(transcript) => Ok(format!(
+                "ASR 转写成功：model={}，文本长度={}",
+                provider.po.model_name,
+                transcript.text.chars().count()
+            )),
+            // 静音音频被下游判成「空文本」是**预期行为**：它证明协议、
+            // 鉴权、模型路由全部正确，只是没有可识别的内容。
+            Err(error) if is_empty_transcript_error(&error) => Ok(format!(
+                "ASR 链路可达：model={}，协议与鉴权均通过（静音样本无可识别内容，属预期）",
+                provider.po.model_name
+            )),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+/// 判据：错误是不是「下游明确回了空文本」（而非鉴权/协议/网络失败）
+fn is_empty_transcript_error(error: &Error) -> bool {
+    error
+        .field
+        .as_ref()
+        .and_then(|field| field.get("kind"))
+        .and_then(|kind| kind.as_str())
+        == Some("empty_text")
+}
+
+/// 生成 1 秒 16kHz / 16bit / 单声道静音 WAV（含 44 字节标准头）
+fn build_silent_wav_1s() -> Vec<u8> {
+    const SAMPLE_RATE: u32 = 16_000;
+    const CHANNELS: u16 = 1;
+    const BITS: u16 = 16;
+    let data_len = SAMPLE_RATE * u32::from(CHANNELS) * u32::from(BITS) / 8;
+
+    let mut wav = Vec::with_capacity(44 + data_len as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes()); // fmt chunk 大小
+    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    wav.extend_from_slice(&CHANNELS.to_le_bytes());
+    wav.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
+    let byte_rate = SAMPLE_RATE * u32::from(CHANNELS) * u32::from(BITS) / 8;
+    wav.extend_from_slice(&byte_rate.to_le_bytes());
+    wav.extend_from_slice(&(CHANNELS * BITS / 8).to_le_bytes()); // block align
+    wav.extend_from_slice(&BITS.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_len.to_le_bytes());
+    wav.resize(44 + data_len as usize, 0);
+    wav
+}
+
 /// 单启用守卫的共享实现（Decision / Asr / Tts 三类能力复用同一段逻辑）
 ///
 /// 为什么抽出来：create 的「静默降级」与 update 的「静默停旧」原本在 Decision 上
@@ -193,7 +307,21 @@ impl ModelProviderManage for FinanceDomainImpl {
         prompt: &str,
     ) -> Result<String> {
         let ctx = enrich_ctx!(&ctx, provider);
-        self.brain_dal.test_connection(ctx, provider, prompt).await
+
+        // 语音能力（Asr / Tts）**不能走文本对话链路**：它们不是 Chat Completions
+        // 协议，`brain_dal.test_connection` 会把 prompt 当成对话消息发出去，
+        // 下游要么 400 要么报文不合法。这里改用出站 gateway 做**真实往返**：
+        // 只有真的合成出音频字节 / 真的转写出文本，才敢说这条配置「能用」。
+        //
+        // 为什么是「真往返」而不是「发个探针看 200」：语音链路的失败模式是
+        // 「HTTP 200 但没有音频字节」（TTS 不带流式开关时正是如此），只看状态码
+        // 会把这种配置判成健康——那正是本项目 V1~V5 判据全绿却不出声的根因。
+        match provider.po.capability {
+            ModelCapability::Tts => self.test_tts_connection(provider, prompt).await,
+            ModelCapability::Asr => self.test_asr_connection(provider).await,
+            // Embedding / Decision / Agent：既有文本链路不变
+            _ => self.brain_dal.test_connection(ctx, provider, prompt).await,
+        }
     }
 
     async fn switch_embedding_provider(

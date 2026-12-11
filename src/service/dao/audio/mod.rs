@@ -125,7 +125,36 @@ pub(crate) fn resolve_base_url(
                 ),
             )
         })?;
-    Ok(base.trim_end_matches('/').to_string())
+    Ok(normalize_audio_base_url(base))
+}
+
+/// 把用户填的 `base_url` 归一成**语音原生端点根**。
+///
+/// # 为什么需要归一（2026-12-11 真实端点实测）
+///
+/// 语音端点是 DashScope **原生**口径 `{host}/api/v1/services/...`，
+/// 而同一个 host 的对话模型走的是 OpenAI 兼容口径 `{host}/compatible-mode/v1`。
+/// 用户在模型供应商页填 base_url 时，往往直接复用同 host 的兼容地址
+/// （本次两条音频配置都填了 `.../compatible-mode/v1`），拼出来就是
+/// `.../compatible-mode/v1/api/v1/services/...`：
+///
+/// - TTS 报 `InvalidParameter: url error, please check url`
+/// - ASR 直接返回空体 `{}`（HTTP 400，响应体是两个字面量花括号）
+///
+/// 两种报错都**不指向根因**，排查成本极高。故在此处剥掉已知的兼容后缀，
+/// 让「填兼容地址」也能工作——这是**兼容性归一，不是缺省兜底**：
+/// 空白 base_url 仍然硬失败（红线 3 不变），只是合法 base_url 的
+/// 两种等价写法都被接受。
+fn normalize_audio_base_url(base: &str) -> String {
+    const COMPAT_SUFFIXES: [&str; 2] = ["/compatible-mode/v1", "/compatible-mode"];
+    let mut normalized = base.trim().trim_end_matches('/');
+    for suffix in COMPAT_SUFFIXES {
+        if let Some(stripped) = normalized.strip_suffix(suffix) {
+            normalized = stripped.trim_end_matches('/');
+            break;
+        }
+    }
+    normalized.to_string()
 }
 
 /// 解析 provider 的请求超时（`config.timeout_ms` 优先，缺省走 [`DEFAULT_AUDIO_TIMEOUT_MS`]）
@@ -189,6 +218,28 @@ pub(crate) fn build_headers(provider: &ModelProviderPo) -> Vec<(String, String)>
         ),
         ("Content-Type".to_string(), "application/json".to_string()),
     ]
+}
+
+/// 语音下行请求头（TTS 专用）：在通用头基础上追加**流式开关**。
+///
+/// # 为什么必需（2026-12-11 真实端点实测）
+///
+/// `qwen-audio-3.0-tts-plus` 走 `/api/v1/services/audio/tts/SpeechSynthesizer` 时：
+///
+/// - **不带** `X-DashScope-SSE: enable` → 返回一次性 JSON，音频只给
+///   `output.audio.url`（OSS 预签名链接），`output.audio.data` 是**空串**。
+///   本模块按「整段 URL 分支不做」的既有裁定，解码会拿到 0 块音频——
+///   表现为「调用成功但一个字也放不出来」。
+/// - **带**则返回 SSE：逐帧 `event:result`，每帧
+///   `output.audio.data` 是**真正的 base64 音频字节**，正是
+///   [`decode_tts_chunk`] 期望的形态。
+///
+/// 因此「流式」不是优化项而是**本链路能否出声的前提**，必须在传输层显式声明，
+/// 不能依赖下游默认值。
+pub(crate) fn build_tts_headers(provider: &ModelProviderPo) -> Vec<(String, String)> {
+    let mut headers = build_headers(provider);
+    headers.push(("X-DashScope-SSE".to_string(), "enable".to_string()));
+    headers
 }
 
 /// 把 transport 返回的状态码判成成功 / 失败（判据 O4：错误必须**含 status**）

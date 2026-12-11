@@ -121,7 +121,10 @@ pub fn encode_asr_request(provider: &ModelProviderPo, audio_bytes: &[u8]) -> Val
             "messages": [{
                 "role": "user",
                 "content": [{
-                    "audio": format!("data:{ASR_AUDIO_MIME};base64,{encoded}"),
+                    "type": "input_audio",
+                    "input_audio": {
+                        "data": format!("data:{ASR_AUDIO_MIME};base64,{encoded}"),
+                    },
                 }],
             }],
         },
@@ -285,6 +288,22 @@ fn decode_tts_line(line: &[u8]) -> Result<Option<AudioChunk>> {
     if trimmed.is_empty() {
         return Ok(None);
     }
+    // SSE 的每一帧由多行组成：`id:N` / `event:result` / `:HTTP_STATUS/200`（注释行）
+    // 与 `data:{...}`。本解析**只消费 data 行**，其余三种行一律跳过。
+    //
+    // 这段不是防御性冗余：真实端点（`qwen-audio-3.0-tts-plus`，SSE 开启）每帧就是
+    // `id:` + `event:` + `data:` 三行，若把 `id:1` 当 payload 送进 `serde_json`，
+    // 会直接报 `malformed_json` 把整条流判死。
+    //
+    // 裸 JSON 行（无任何 SSE 字段前缀）仍按既有契约当 payload 处理——既有替身
+    // 与测试夹具大量使用该形态，属**保留的兼容路径**，不是新行为。
+    if trimmed.starts_with(':') {
+        return Ok(None);
+    }
+    if trimmed.starts_with("id:") || trimmed.starts_with("event:") || trimmed.starts_with("retry:")
+    {
+        return Ok(None);
+    }
     let payload = trimmed
         .strip_prefix("data:")
         .map(str::trim)
@@ -321,8 +340,17 @@ fn decode_tts_line(line: &[u8]) -> Result<Option<AudioChunk>> {
         .and_then(|audio| audio.get("data"))
         .and_then(Value::as_str);
     if let Some(encoded) = data {
+        // 空 `data` 不是错误，也**不是音频块**：真实端点每句会先发一条
+        // `sentence-begin`（带 `audio.data: ""` 与 `sentence.words`），那是
+        // 句子起点播报，不载字节。若把空串解码成 `Vec::new()` 产出一帧，
+        // 播放队列会收到空块——`decodeAudioData` 对空输入报错，或静默
+        // 插入一段 0 秒空隙，两种都是「听着像卡了一下」的隐性故障。
+        let trimmed_encoded = encoded.trim();
+        if trimmed_encoded.is_empty() {
+            return Ok(None);
+        }
         let bytes = base64::engine::general_purpose::STANDARD
-            .decode(encoded)
+            .decode(trimmed_encoded)
             .map_err(|e| {
                 kind_error_with_source(
                     "invalid_base64",

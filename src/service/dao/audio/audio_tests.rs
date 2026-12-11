@@ -210,7 +210,8 @@ async fn asr_request_shape_is_exactly_expected() {
         "body.model 必须等于 provider.model_name"
     );
     assert!(
-        body.pointer("/input/messages/0/content/0/audio").is_some(),
+        body.pointer("/input/messages/0/content/0/input_audio/data")
+            .is_some(),
         "body 必须含音频 data URL，实际 {body}"
     );
 }
@@ -532,4 +533,115 @@ async fn tts_blank_voice_is_config_invalid_and_sends_nothing() {
         "必须是 ConfigInvalid，实际 {error:?}"
     );
     assert_eq!(fake.calls(), 0, "voice 校验失败时不得发出任何请求");
+}
+
+// ==================== 真实端点契约（2026-12-11 实测固化） ====================
+//
+// 下面三组用例的期望值**不是**从代码推出来的，而是从真实端点的一次成功/失败
+// 响应反推出来的。它们守的是「代码契约与真实 API 一致」，不是「代码自洽」。
+// 这正是 V1~V5 判据全绿却端到端不出声的缺口所在：既有用例只断言我方报文，
+// 没有一条断言我方报文与下游真实契约对得上。
+
+/// 真实端点实测①：TTS 不带 `X-DashScope-SSE: enable` 时，下游只回
+/// `output.audio.url`（OSS 预签名链接），`output.audio.data` 是空串。
+/// 本模块按「整段 URL 分支不做」的既有裁定会解出 **0 块音频** —— 调用"成功"
+/// 但一个字也放不出来。故流式开关必须是请求的组成部分。
+#[tokio::test]
+async fn tts_request_declares_sse_because_without_it_downstream_returns_no_bytes() {
+    let fake = FakeTransport::new(vec![FakeOutcome::Respond(AudioHttpResponse {
+        status: 200,
+        body: tts_ok_body(),
+    })]);
+    let gateway = TtsGateway::new(tts_provider(), fake.clone());
+
+    gateway.synthesize("你好").await.expect("必须成功");
+
+    let requests = fake.requests();
+    let request = requests.first().expect("必须记录到请求");
+    let sse = request
+        .headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("x-dashscope-sse"))
+        .map(|(_, value)| value.as_str());
+    assert_eq!(
+        sse,
+        Some("enable"),
+        "TTS 必须显式声明 SSE，否则下游只回 URL 不回字节，实际 headers={:?}",
+        request.headers
+    );
+}
+
+/// 真实端点实测②：用户填的 `base_url` 常复用同 host 的 OpenAI 兼容地址
+/// （`.../compatible-mode/v1`）。语音端点是原生口径 `{host}/api/v1/services/...`，
+/// 直接拼接会得到 `.../compatible-mode/v1/api/v1/services/...`，下游报
+/// `InvalidParameter: url error`（TTS）／空体 400（ASR），都不指向根因。
+/// 归一后两种写法等价，且**空白 base_url 仍然硬失败**（红线 3 不变）。
+#[tokio::test]
+async fn compat_suffix_in_base_url_is_normalized_not_double_prefixed() {
+    let fake = FakeTransport::new(vec![FakeOutcome::Respond(AudioHttpResponse {
+        status: 200,
+        body: tts_ok_body(),
+    })]);
+    let po = provider(
+        ModelCapability::Tts,
+        Some("https://audio.example.invalid/compatible-mode/v1"),
+        r#"{"voice":"longanhuan_v3.6"}"#,
+    );
+    let gateway = TtsGateway::new(po, fake.clone());
+
+    gateway.synthesize("你好").await.expect("必须成功");
+
+    let requests = fake.requests();
+    let request = requests.first().expect("必须记录到请求");
+    assert_eq!(
+        request.url,
+        format!("{}{TTS_PATH}", "https://audio.example.invalid"),
+        "兼容后缀必须被剥掉，不得拼成 .../compatible-mode/v1/api/v1/..."
+    );
+    assert!(
+        !request.url.contains("/compatible-mode/"),
+        "URL 里不得残留兼容后缀，实际 {}",
+        request.url
+    );
+}
+
+/// 真实端点实测③：SSE 每帧由 `id:N` / `event:result` / `data:{...}` 多行组成。
+/// 若把 `id:1` 当 payload 送进 JSON 解析，会报 `malformed_json` 把整条流判死。
+/// 这里用真实响应形状（含 id/event/注释行）做端到端断言。
+#[tokio::test]
+async fn tts_decodes_real_sse_frame_shape_with_id_and_event_lines() {
+    use base64::Engine as _;
+    let audio = base64::engine::general_purpose::STANDARD.encode([0x49u8, 0x44, 0x33]);
+    let body = format!(
+        "id:1\nevent:result\n:HTTP_STATUS/200\ndata:{{\"output\":{{\"type\":\"sentence-begin\",\"audio\":{{\"data\":\"\"}}}}}}\n\
+         id:2\nevent:result\ndata:{{\"output\":{{\"type\":\"sentence-synthesis\",\"audio\":{{\"data\":\"{audio}\"}}}}}}\n\
+         id:3\nevent:result\ndata:{{\"output\":{{\"audio\":{{\"data\":\"\"}},\"finish_reason\":\"stop\"}}}}\n"
+    )
+    .into_bytes();
+
+    let fake = FakeTransport::new(vec![FakeOutcome::Respond(AudioHttpResponse {
+        status: 200,
+        body,
+    })]);
+    let gateway = TtsGateway::new(tts_provider(), fake.clone());
+
+    let chunks = gateway
+        .synthesize("你好")
+        .await
+        .expect("真实 SSE 形状必须能解码");
+
+    // 空 data 帧不产块，只有那一帧真字节 + 终结帧
+    assert_eq!(
+        chunks.len(),
+        2,
+        "应产出 1 个音频块 + 1 个终结帧，实际 {chunks:?}"
+    );
+    assert_eq!(
+        chunks[0].bytes,
+        vec![0x49u8, 0x44, 0x33],
+        "音频字节必须原样解出"
+    );
+    assert!(!chunks[0].last);
+    assert!(chunks[1].last, "末帧必须是终结帧");
+    assert!(chunks[1].bytes.is_empty(), "终结帧不载字节");
 }
