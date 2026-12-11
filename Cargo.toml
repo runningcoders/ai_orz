@@ -216,6 +216,10 @@ name = "model_provider_access_mode_test"
 path = "tests/integration/model_provider_access_mode_test.rs"
 
 [[test]]
+name = "voice_protocol_live_test"
+path = "tests/integration/voice_protocol_live_test.rs"
+
+[[test]]
 name = "model_provider_test_contract_test"
 path = "tests/integration/model_provider_test_contract_test.rs"
 
