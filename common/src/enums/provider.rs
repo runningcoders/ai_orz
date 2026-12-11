@@ -178,6 +178,26 @@ impl ModelCapability {
         matches!(self, ModelCapability::Tts)
     }
 
+    /// 该能力是否接受某个**可选配置项**（配置项 × 能力矩阵的单一事实源）
+    ///
+    /// 前端表单的可达性、上送时的 `Some/None`、后端落盘的归一化、列表徽标的显隐
+    /// 都调本方法。禁止各写 `if is_agent_cap`（能力一变就得改 N 处）或
+    /// `if !is_embedding()`（负面判据，每新增一个能力就静默扩大范围——
+    /// 语音五官当初正是被它误伤成「对话类」）。
+    ///
+    /// 归零逻辑见 [`ProviderConfigField`] 的文档表；本方法只做映射，不重复推理。
+    pub fn supports_field(&self, field: ProviderConfigField) -> bool {
+        match field {
+            ProviderConfigField::ContextWindow => self.requires_context_window(),
+            // 以下四项都只挂在 chat 协议上：流式 SSE、报文变体、图像消息、reasoning 字段
+            ProviderConfigField::AccessMode
+            | ProviderConfigField::ApiFlavor
+            | ProviderConfigField::SupportsVision
+            | ProviderConfigField::ThinkingIntensity => self.is_agent(),
+            ProviderConfigField::Voice => self.is_tts(),
+        }
+    }
+
     /// 该能力是否**需要 token 上下文窗口**（`max_context_length` 必填）
     ///
     /// 判据的唯一事实源：创建/更新 handler 的校验与快照导入校验都调本方法，
@@ -191,6 +211,72 @@ impl ModelCapability {
     /// - Tts（嘴巴）：不需要。上限是**字符数**（且为计费口径、非硬限制）。
     pub fn requires_context_window(&self) -> bool {
         matches!(self, ModelCapability::Agent | ModelCapability::Decision)
+    }
+}
+
+/// 模型提供商的可选配置项（**只装「能力相关」的那些**）
+///
+/// 通用项（`name` / `model_name` / `api_key` / `base_url` / `description`）不进本枚举：
+/// 每个能力都要填，没有矩阵可言。这里只回答「哪些能力下才有这个配置」，
+/// 判据由 [`ModelCapability::supports_field`] 单点给出。
+///
+/// | 配置项 | Agent | Embedding | Decision | Asr | Tts |
+/// |---|---|---|---|---|---|
+/// | `ContextWindow` | ✅ | ❌ | ✅ | ❌ | ❌ |
+/// | `AccessMode` | ✅ | ❌ | ❌ | ❌ | ❌ |
+/// | `ApiFlavor` | ✅ | ❌ | ❌ | ❌ | ❌ |
+/// | `SupportsVision` | ✅ | ❌ | ❌ | ❌ | ❌ |
+/// | `ThinkingIntensity` | ✅ | ❌ | ❌ | ❌ | ❌ |
+/// | `Voice` | ❌ | ❌ | ❌ | ❌ | ✅ |
+///
+/// 为什么是这几格（每条都能对着代码指出消费点）：
+/// - `ContextWindow`：只有走 token 上下文的能力需要——Agent 的压缩阈值
+///   （`context_capacity_tokens`）与 Decision 的小脑 prompt 预算。Embedding 不参与压缩；
+///   Asr 的上限是音频**时长**、Tts 的是合成**字符数**，都不是 token。
+/// - `AccessMode`：流式是 **chat SSE** 概念。Decision 走 systemone 单次响应、
+///   Asr/Tts 走音频 HTTP 收发，都没有 SSE 会话（`resolve_access_mode` 只在 chat 协议被调用）。
+/// - `ApiFlavor`：Responses / ChatCompletions 是 chat 报文变体。
+/// - `SupportsVision`：图像挂在 chat 消息上（`UserMultimodal` + no-vision 降级）；
+///   Decision 只吃 state + 类型化问题，没有图像通道。
+/// - `ThinkingIntensity`：`reasoning` 只出现在 chat 请求体。
+/// - `Voice`：TTS 合成参数；耳朵（Asr）没有音色概念。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ProviderConfigField {
+    /// 上下文窗口长度（`max_context_length` / `recommended_context_length`）
+    ContextWindow,
+    /// 下行调用访问模式（流式 / 非流式）
+    AccessMode,
+    /// chat 协议口味（Responses / ChatCompletions）
+    ApiFlavor,
+    /// 图像输入能力位
+    SupportsVision,
+    /// 思考强度（0–100）
+    ThinkingIntensity,
+    /// TTS 音色
+    Voice,
+}
+
+impl ProviderConfigField {
+    /// 全部配置项（矩阵遍历与真值表测试用；新增项在此追加）
+    pub const ALL: &'static [ProviderConfigField] = &[
+        ProviderConfigField::ContextWindow,
+        ProviderConfigField::AccessMode,
+        ProviderConfigField::ApiFlavor,
+        ProviderConfigField::SupportsVision,
+        ProviderConfigField::ThinkingIntensity,
+        ProviderConfigField::Voice,
+    ];
+
+    /// 稳定标识（日志、测试断言用；**不进线上契约**，别当 serde 取值）
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ProviderConfigField::ContextWindow => "context_window",
+            ProviderConfigField::AccessMode => "access_mode",
+            ProviderConfigField::ApiFlavor => "api_flavor",
+            ProviderConfigField::SupportsVision => "supports_vision",
+            ProviderConfigField::ThinkingIntensity => "thinking_intensity",
+            ProviderConfigField::Voice => "voice",
+        }
     }
 }
 
@@ -467,5 +553,81 @@ mod cerebellum_variant_tests {
             serde_json::to_string(&ModelCapability::Decision).unwrap(),
             "\"Decision\""
         );
+    }
+}
+
+#[cfg(test)]
+mod config_field_matrix_tests {
+    use super::*;
+
+    /// 配置项 × 能力真值表：一行一个配置项，逐格断言。
+    ///
+    /// 锁这张表而不是只锁个别格子：漏一格就会让某个能力**看不到自己该有的配置**
+    /// （或看到不该有的），且编译不报错——正是本轮要消灭的那类静默漂移。
+    #[test]
+    fn config_field_matrix_is_exact() {
+        use ModelCapability::{Agent, Asr, Decision, Embedding, Tts};
+        use ProviderConfigField::*;
+
+        // (配置项, [Agent, Embedding, Decision, Asr, Tts])
+        let table: [(ProviderConfigField, [bool; 5]); 6] = [
+            (ContextWindow, [true, false, true, false, false]),
+            (AccessMode, [true, false, false, false, false]),
+            (ApiFlavor, [true, false, false, false, false]),
+            (SupportsVision, [true, false, false, false, false]),
+            (ThinkingIntensity, [true, false, false, false, false]),
+            (Voice, [false, false, false, false, true]),
+        ];
+        let caps = [Agent, Embedding, Decision, Asr, Tts];
+
+        for (field, expect) in table {
+            for (cap, want) in caps.iter().zip(expect) {
+                assert_eq!(
+                    cap.supports_field(field),
+                    want,
+                    "{} × {} 判据不符真值表（期望 {want}）",
+                    cap,
+                    field.as_str()
+                );
+            }
+        }
+    }
+
+    /// 通用项不进矩阵：每个能力都必须接受这四项，故它们没有对应枚举值。
+    #[test]
+    fn all_fields_are_covered_by_every_capability_check() {
+        // ALL 必须覆盖真值表的每一行（否则新增了枚举值却忘了定义判据）
+        assert_eq!(ProviderConfigField::ALL.len(), 6);
+        for field in ProviderConfigField::ALL.iter().copied() {
+            for cap in [
+                ModelCapability::Agent,
+                ModelCapability::Embedding,
+                ModelCapability::Decision,
+                ModelCapability::Asr,
+                ModelCapability::Tts,
+            ] {
+                // 调用不得 panic 且结果是确定的布尔（矩阵外的项应为 false）
+                let _ = cap.supports_field(field);
+            }
+        }
+    }
+
+    /// 关键回归：语音能力不得再被负面判据（`!is_embedding()`）误伤，
+    /// 也不得反向获得 chat 专属配置。
+    #[test]
+    fn voice_capabilities_only_get_their_own_field() {
+        use ProviderConfigField::*;
+        for cap in [ModelCapability::Asr, ModelCapability::Tts] {
+            assert!(!cap.supports_field(ContextWindow), "{cap} 无 token 上下文");
+            assert!(!cap.supports_field(AccessMode), "{cap} 无 SSE 会话");
+            assert!(!cap.supports_field(ApiFlavor));
+            assert!(!cap.supports_field(SupportsVision));
+            assert!(!cap.supports_field(ThinkingIntensity));
+        }
+        assert!(
+            !ModelCapability::Asr.supports_field(Voice),
+            "耳朵没有音色概念"
+        );
+        assert!(ModelCapability::Tts.supports_field(Voice));
     }
 }

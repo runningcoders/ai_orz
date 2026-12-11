@@ -23,8 +23,8 @@ use common::api::{
     ModelCapabilityMatrixItem, SwitchEmbeddingProviderRequest,
 };
 use common::enums::{
-    ChatApiFlavor, ModelAccessMode, ModelCapability, ModelProviderStatus, ProviderType,
-    ThinkingIntensity,
+    ChatApiFlavor, ModelAccessMode, ModelCapability, ModelProviderStatus, ProviderConfigField,
+    ProviderType, ThinkingIntensity,
 };
 use dioxus_router::Link;
 
@@ -105,14 +105,23 @@ pub fn FinanceModelProviders() -> Element {
     let mut recommended_context_length = use_signal(String::new);
     let mut creating = use_signal(|| false);
 
-    // 能力派生标志：rsx 与提交逻辑共用，避免同一表达式散落多处后各自漂移
-    let is_agent_cap = new_capability() == ModelCapability::Agent as i32;
-    let is_embedding_cap = new_capability() == ModelCapability::Embedding as i32;
-    let is_decision_cap = new_capability() == ModelCapability::Decision as i32;
-    // 语音五官（P0c）：耳朵（ASR）/ 嘴巴（TTS）。二者与 Agent/Embedding/Decision 互斥，
-    // 且都没有对话上下文、vision、协议口味、思考强度这些「对话类」专属配置。
-    let is_asr_cap = new_capability() == ModelCapability::Asr as i32;
-    let is_tts_cap = new_capability() == ModelCapability::Tts as i32;
+    // 配置项 × 能力：**单一事实源**在 common（`ModelCapability::supports_field`），
+    // 后端 create/update 的落盘归一化调的是同一处。表单这边只拿来判「该不该渲染」，
+    // 不再写 `if is_agent_cap` 一大堆、更不用 `!is_embedding` 这种负面判据
+    // （每次新增能力都会静默把新能力划进「对话类」，语音五官当初就是这么被误伤的）。
+    let cap = ModelCapability::from_i32(new_capability());
+    // 上下文窗口：Agent / Decision（压缩阈值 / 小脑 prompt 预算的来源）
+    let has_context_window = cap.supports_field(ProviderConfigField::ContextWindow);
+    // 流式是 chat SSE 概念：只有 Agent 的 chat 协议有会话
+    let has_access_mode = cap.supports_field(ProviderConfigField::AccessMode);
+    // Responses / ChatCompletions 是 chat 报文变体
+    let has_api_flavor = cap.supports_field(ProviderConfigField::ApiFlavor);
+    // 图像输入挂在 chat 消息上（Decision 只吃 state + 问题）
+    let has_vision = cap.supports_field(ProviderConfigField::SupportsVision);
+    // reasoning 字段只出现在 chat 请求体
+    let has_thinking = cap.supports_field(ProviderConfigField::ThinkingIntensity);
+    // `Voice` 不在本表单出现（音色是 Tts 合成参数，创建时留空、到详情页再编辑），
+    // 但它的判据同样来自这张矩阵，详情页调的是同一个 supports_field。
     // 当前厂商支持的能力集合（来自后端矩阵；空 = 该厂商暂无可配置能力）。
     // 表单顺序固定为「先选提供商 → 再选能力」，能力下拉只渲染这里面的项，
     // 从根上消除「DoubaoVision + Agent」这类非法组合，而不是提交前再纠正。
@@ -127,10 +136,9 @@ pub fn FinanceModelProviders() -> Element {
         .map(|capability| capability_label(*capability))
         .collect::<Vec<_>>()
         .join(" / ");
-    // 「是否需要上下文窗口」的唯一前端判据（与后端 ModelCapability::requires_context_window()
-    // 同口径）：只有 Agent / Decision 需要。用它替代原 `!is_embedding` 两态推论——否则
-    // Asr/Tts 会被当成对话类被强制要求填上下文长度，第一次配置就卡死。
-    let requires_context_window = is_agent_cap || is_decision_cap;
+    // 「上下文窗口必填」与「渲染上下文档位」共用同一判据 has_context_window
+    //（Agent / Decision）。曾经这里是 `!is_embedding` 的两态推论，Asr/Tts 会被
+    // 当成对话类强制填长度，第一次配置语音模型就卡死。
     // Base URL 占位符随类型变化：只填根路径。域名因付费渠道/代理网关而异，
     // 不再给出任何具体域名示例，避免把用户引向错误的服务地址。
     let base_url_placeholder = match provider_type() {
@@ -182,11 +190,9 @@ pub fn FinanceModelProviders() -> Element {
                 toast.error("名称和模型名称不能为空");
                 return;
             }
-            // 对话模型必填上下文长度：缺失 → 压缩阈值算不出来 → Agent 永不压缩（静默降级）
-            let is_embedding = is_embedding_cap;
-            // 正向白名单：只有 Agent / Decision 需要上下文窗口。Asr/Tts 的上限是音频时长 /
-            // 字符数（非 token 上下文），Embedding 不参与压缩 —— 三者一并豁免。
-            if requires_context_window
+            // 上下文窗口必填：判据与渲染同源（Agent / Decision）。缺失 → 压缩阈值
+            // 算不出来 → Agent 永不压缩，属静默降级，必须在前置拦住。
+            if has_context_window
                 && max_context_length()
                     .trim()
                     .parse::<i32>()
@@ -230,24 +236,21 @@ pub fn FinanceModelProviders() -> Element {
                 } else {
                     Some(description())
                 },
-                max_context_length: max_context_length().trim().parse::<i32>().ok(),
-                recommended_context_length: recommended_context_length().trim().parse::<i32>().ok(),
-                // 访问模式：Create 恒传（T2 §4.1/S3）；Embedding 隐藏时强制 stream 保持语义干净
-                // 语音模型（Asr/Tts）没有 SSE 会话，与 Embedding 一样隐藏并强制 stream
-                access_mode: Some(if is_embedding || is_asr_cap || is_tts_cap {
-                    ModelAccessMode::Stream
-                } else {
-                    new_access_mode()
-                }),
-                // 批5-P2：vision 能力开关随创建上送；对话模型与决策模型（小脑）
-                // 都可能接收图像，Embedding 隐藏并保守上送 false（沿 access_mode 先例防隐藏态残留）
-                supports_vision: Some((is_agent_cap || is_decision_cap) && new_supports_vision()),
-                // 协议口味只对对话模型有意义：Embedding 走 /embeddings、Decision 走小脑链路。
-                // 非 Agent 下传 None（不落盘），避免把无关配置写进 config 后被误读——
-                // 历史缺陷正是「Embedding 也写 api_flavor=Responses」导致向量化被路由错协议。
-                api_flavor: is_agent_cap.then_some(new_api_flavor()),
-                // 思考强度（仅对话模型有意义）：非 Agent 或未启用均传 None（不启用该能力开关）
-                thinking_intensity: (is_agent_cap && new_thinking_intensity_enabled())
+                // 以下所有「能力相关」字段：该能力不接受就传 None（不落盘），
+                // 与后端 create 的归一化同源。不要沿用「隐藏时强制塞默认值」的旧写法——
+                // 那会把 `access_mode:"stream"` / `supports_vision:false` /
+                // `api_flavor:"responses"` 写进无关能力的 config，成为排障噪声
+                // （历史缺陷：Embedding 带 api_flavor 导致向量化被路由错协议）。
+                max_context_length: has_context_window
+                    .then(|| max_context_length().trim().parse::<i32>().ok())
+                    .flatten(),
+                recommended_context_length: has_context_window
+                    .then(|| recommended_context_length().trim().parse::<i32>().ok())
+                    .flatten(),
+                access_mode: has_access_mode.then_some(new_access_mode()),
+                supports_vision: has_vision.then_some(new_supports_vision()),
+                api_flavor: has_api_flavor.then_some(new_api_flavor()),
+                thinking_intensity: (has_thinking && new_thinking_intensity_enabled())
                     .then(|| ThinkingIntensity::new(new_thinking_intensity())),
                 // 音色（voice）是语音合成（Tts）参数，本期创建表单不开放输入——
                 // 恒传 None（不配置），创建后再到详情页编辑设置。
@@ -409,18 +412,25 @@ pub fn FinanceModelProviders() -> Element {
                                                 td {
                                                     div { class: "flex items-center gap-1",
                                                         span { class: "badge orz-tag badge-sm", "{ptype_str}" }
-                                                        if matches!(p.access_mode, ModelAccessMode::NonStream) {
+                                                        // 徽标同样走配置项矩阵：这些字段只对 Agent 有语义，
+                                                        // 存量脏数据（旧版本往 Embedding 里写过 api_flavor）
+                                                        // 不该在列表上显示成「有效配置」。
+                                                        if p_capability.supports_field(ProviderConfigField::AccessMode)
+                                                            && matches!(p.access_mode, ModelAccessMode::NonStream) {
                                                             span { class: "badge hud-badge badge-ghost badge-sm", "非流式" }
                                                         }
-                                                        if p.supports_vision {
+                                                        if p_capability.supports_field(ProviderConfigField::SupportsVision)
+                                                            && p.supports_vision {
                                                             span { class: "badge hud-badge badge-ghost badge-sm", "图像" }
                                                         }
                                                         // 主线协议（Responses）不显徽标，仅回退态显式标注
-                                                        if matches!(p.api_flavor, ChatApiFlavor::ChatCompletions) {
+                                                        if p_capability.supports_field(ProviderConfigField::ApiFlavor)
+                                                            && matches!(p.api_flavor, ChatApiFlavor::ChatCompletions) {
                                                             span { class: "badge hud-badge badge-ghost badge-sm", "Chat API" }
                                                         }
                                                         // 思考强度仅在已配置（能力开关开启）时标注
-                                                        if let Some(intensity) = p.thinking_intensity {
+                                                        if p_capability.supports_field(ProviderConfigField::ThinkingIntensity)
+                                                            && let Some(intensity) = p.thinking_intensity {
                                                             span { class: "badge hud-badge badge-ghost badge-sm",
                                                                 {thinking_intensity_label(intensity)}
                                                             }
@@ -645,7 +655,10 @@ pub fn FinanceModelProviders() -> Element {
                         p { class: "text-xs text-base-content/50", "该提供商支持：{supported_caps_text}" }
                     }
                 }
-                if !is_embedding_cap {
+                // 访问模式（流式 / 非流式）：只有 Agent 的 chat 协议有 SSE 会话。
+                // 旧判据是 !is_embedding（负面）——Asr/Tts/Decision 会看到一个
+                // 对它们毫无作用的下拉，且上送侧还偷偷强制成 stream。
+                if has_access_mode {
                     div { class: "form-control w-full",
                         label { class: "label",
                             span { class: "label-text font-medium", "访问模式" }
@@ -668,7 +681,7 @@ pub fn FinanceModelProviders() -> Element {
                         }
                     }
                 }
-                if is_agent_cap {
+                if has_api_flavor {
                     // 协议口味（仅对话模型有意义：Embedding 走 embed 端点、Decision 走小脑链路）
                     div { class: "form-control w-full",
                         label { class: "label",
@@ -701,9 +714,9 @@ pub fn FinanceModelProviders() -> Element {
                         on_score: move |v| new_thinking_intensity.set(v),
                     }
                 }
-                // vision 能力位：对话模型与决策模型（小脑）都可能接收图像；
-                // Embedding 不参与视觉输入，独立分支避免随 Agent 专属项误显。
-                if is_agent_cap || is_decision_cap {
+                // vision 能力位：图像输入挂在 chat 消息上，只有 Agent 有这条通道。
+                // 此前给 Decision 也显示过——小脑只吃 state + 类型化问题，没有图像。
+                if has_vision {
                     label { class: "flex cursor-pointer select-none items-center gap-2",
                         input {
                             class: "checkbox checkbox-sm checkbox-primary",
@@ -724,8 +737,10 @@ pub fn FinanceModelProviders() -> Element {
                 div { class: "form-control w-full",
                     label { class: "label",
                         span { class: "label-text font-medium",
-                            if is_embedding_cap {
-                                "API Key（FastEmbed 无需填写）"
+                            // 判据是**厂商**不是能力：任一 Embedding（OpenAI 的也一样）
+                            // 都要 api_key，只有本地引擎 FastEmbed 不需要。
+                            if provider_type() == ProviderType::FastEmbed {
+                                "API Key（本地模型无需填写）"
                             } else {
                                 "API Key *"
                             }
@@ -751,14 +766,15 @@ pub fn FinanceModelProviders() -> Element {
                     input { class: "input input-bordered w-full", value: "{description}",
                         oninput: move |e| description.set(e.value()), placeholder: "可选" }
                 }
-                // 语音模型（Asr/Tts）没有 token 上下文概念，整块面板隐藏，
-                // 避免给「嘴巴」渲染一屏与它无关的 token 配置
-                if !is_asr_cap && !is_tts_cap {
+                // 上下文窗口：只有走 token 上下文的能力有（Agent 压缩阈值 /
+                // Decision 小脑 prompt 预算）。Embedding 不参与压缩，
+                // Asr/Tts 的上限是音频时长 / 合成字符数——一并隐藏。
+                if has_context_window {
                     div { class: "grid grid-cols-2 gap-4",
                         div { class: "form-control w-full",
                             label { class: "label",
                                 span { class: "label-text font-medium",
-                                    if requires_context_window {
+                                    if has_context_window {
                                         "最大上下文长度 *"
                                     } else {
                                         "最大上下文长度"
@@ -952,18 +968,24 @@ mod batch5_p2_tests {
             .find("checked: new_supports_vision(),")
             .expect("vision checkbox");
         assert!(hint_pos < cb_pos, "vision checkbox 应位于访问模式块之后");
-        // Agent 分支恰 1（表单独立分支；类型选项已不再按能力分组）
-        assert_eq!(code.matches("if is_agent_cap {").count(), 1);
-        // 列表徽标：图像 badge 恰 1（true 显 false 隐）
-        assert_eq!(code.matches("if p.supports_vision {").count(), 1);
-        assert_eq!(code.matches("\"图像\"").count(), 1);
-        // 提交上送恰 1：对话 + 决策都可开 vision，Embedding 保守上送 false
-        assert_eq!(code.matches("supports_vision: Some(").count(), 1);
-        assert!(code.contains("(is_agent_cap || is_decision_cap) && new_supports_vision()"));
-        // 复选框独立分支：不随 Agent 专属项隐藏，Decision 也可配置
+        // 渲染门走配置项矩阵：`ProviderConfigField::SupportsVision`（仅 Agent）
         assert_eq!(
-            code.matches("if is_agent_cap || is_decision_cap {").count(),
+            code.matches("if has_vision {").count(),
+            1,
+            "vision 复选框必须由 supports_field(SupportsVision) 派生"
+        );
+        // 列表徽标：图像 badge 恰 1（true 显 false 隐，且走同一矩阵门）
+        assert_eq!(
+            code.matches("p_capability.supports_field(ProviderConfigField::SupportsVision)")
+                .count(),
             1
+        );
+        assert_eq!(code.matches("\"图像\"").count(), 1);
+        // 提交上送恰 1：`has_vision.then_some(..)`（不支持即 None，不落盘）
+        assert!(code.contains("supports_vision: has_vision.then_some(new_supports_vision()),"));
+        assert!(
+            !code.contains("is_agent_cap || is_decision_cap"),
+            "旧的「对话类」合并判据必须消失：Decision 没有图像通道"
         );
         // P1 机械接线注释已由 P2 接管
         assert!(!code.contains("批5-P1 机械接线"));
@@ -997,22 +1019,27 @@ mod batch5_p2_tests {
         // 默认主线协议：初值与重置值均为 Responses（与 ChatApiFlavor::default() 同语义）
         assert!(code.contains("use_signal(|| ChatApiFlavor::Responses)"));
         assert!(code.contains("new_api_flavor.set(ChatApiFlavor::Responses);"));
-        // 创建上送恰 1：仅 Agent 能力下传，非 Agent 传 None（不落盘）
-        assert_eq!(
-            code.matches("api_flavor: is_agent_cap.then_some(new_api_flavor()),")
-                .count(),
-            1
+        // 创建上送恰 1：`has_api_flavor.then_some(..)`（非 Agent 即 None，不落盘）
+        assert!(
+            code.contains("api_flavor: has_api_flavor.then_some(new_api_flavor()),"),
+            "api_flavor 上送必须走 supports_field(ApiFlavor)"
         );
         // 列表仅回退态显徽标（主线不显，避免每行噪音）
         assert_eq!(
-            code.matches("if matches!(p.api_flavor, ChatApiFlavor::ChatCompletions) {")
+            code.matches("matches!(p.api_flavor, ChatApiFlavor::ChatCompletions)")
                 .count(),
             1
         );
-        // 下拉必须仍在唯一的「仅对话模型」分支内：Embedding 走 embed 端点、
-        // Decision 走小脑链路，二者都无 chat 协议语义（防分支复制导致误显）
-        // 1 = 表单 Agent 分支（类型选项不再按能力分组）
-        assert_eq!(code.matches("if is_agent_cap {").count(), 1);
+        // 下拉位于 ApiFlavor 判据分支内：Embedding 走 embed 端点、Decision 走小脑链路，
+        // 二者都无 chat 协议语义（防分支复制导致误显）
+        assert_eq!(code.matches("if has_api_flavor {").count(), 1);
+        assert!(
+            !code
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .any(|line| line.contains("is_agent_cap")),
+            "创建表单不应再残留散装的 is_agent_cap 判据（注释里的历史说明不算）"
+        );
     }
 
     /// 表单顺序守卫：**先选提供商 → 再选能力**，能力可选项由后端能力矩阵驱动。

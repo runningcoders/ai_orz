@@ -4,7 +4,7 @@ use crate::pkg::RequestContext;
 use crate::service::domain::finance::domain;
 use ai_orz_macros::{generate_http_handler, register_handler_tool};
 use common::api::{UpdateModelProviderRequest, UpdateModelProviderResponse};
-use common::enums::ModelProviderStatus;
+use common::enums::{ModelProviderStatus, ProviderConfigField};
 use common::error::Result;
 
 use crate::enrich_ctx;
@@ -97,7 +97,16 @@ pub async fn update_model_provider(
     }
 
     // 上下文长度配置 partial update：None 不修改，Some(0) 清除，Some(n>0) 设置
-    if params.max_context_length.is_some() || params.recommended_context_length.is_some() {
+    //
+    // 与本文件其余能力相关字段同源：只有该能力接受这个配置项时才处理
+    // （`ProviderConfigField` × 能力矩阵）。capability 在 update 里不可变更，
+    // 故判据始终取库里的现值；存量可能存在的脏字段不会因为改别的字段被误改。
+    let cap = provider.po.capability;
+    let supports = |field: ProviderConfigField| cap.supports_field(field);
+
+    if supports(ProviderConfigField::ContextWindow)
+        && (params.max_context_length.is_some() || params.recommended_context_length.is_some())
+    {
         provider.po.update_config(|cfg| {
             if let Some(v) = params.max_context_length {
                 cfg.max_context_length = if v > 0 { Some(v) } else { None };
@@ -108,32 +117,46 @@ pub async fn update_model_provider(
         });
     }
     // 访问模式 partial update（方案 §2.2：None=不变更，无清除语义）
-    if let Some(mode) = params.access_mode {
+    if let Some(mode) = params
+        .access_mode
+        .filter(|_| supports(ProviderConfigField::AccessMode))
+    {
         provider.po.update_config(|cfg| {
             cfg.access_mode = Some(mode);
         });
     }
     // 批5：vision 能力位 partial update（None=不变更；编辑 UI 恒传当前选值）
-    if let Some(vision) = params.supports_vision {
+    if let Some(vision) = params
+        .supports_vision
+        .filter(|_| supports(ProviderConfigField::SupportsVision))
+    {
         provider.po.update_config(|cfg| {
             cfg.supports_vision = Some(vision);
         });
     }
     // 协议口味 partial update（None=不变更；编辑 UI 恒传当前选值）
-    if let Some(flavor) = params.api_flavor {
+    if let Some(flavor) = params
+        .api_flavor
+        .filter(|_| supports(ProviderConfigField::ApiFlavor))
+    {
         provider.po.update_config(|cfg| {
             cfg.api_flavor = Some(flavor);
         });
     }
     // 思考强度**整体替换**（None=不启用）：本字段要能清空回退到「不下发」，
     // 无法沿用其余字段的 partial update 语义；编辑 UI 恒传当前选值。
-    provider.po.update_config(|cfg| {
-        cfg.thinking_intensity = params.thinking_intensity;
-    });
+    // 能力不适用时**整块跳过**（保持原值），否则「改个名字」会顺手清掉配置。
+    if supports(ProviderConfigField::ThinkingIntensity) {
+        provider.po.update_config(|cfg| {
+            cfg.thinking_intensity = params.thinking_intensity;
+        });
+    }
     // 音色 partial update：None=不变更（不丢数据）；Some(trim 后为空)=清除
-    // （与 max_context_length 的 Some(0)=清除同构）。capability 在 update 请求里
-    // 不可变更，故不按能力拒绝——写入对非 Tts 模型无害且不可达。
-    if let Some(voice) = params.voice {
+    // （与 max_context_length 的 Some(0)=清除同构）。能力不适用时整块跳过。
+    if let Some(voice) = params
+        .voice
+        .filter(|_| supports(ProviderConfigField::Voice))
+    {
         let trimmed = voice.trim().to_string();
         provider.po.update_config(|cfg| {
             cfg.voice = if trimmed.is_empty() {

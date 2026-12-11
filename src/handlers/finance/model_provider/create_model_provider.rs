@@ -7,6 +7,7 @@ use crate::pkg::background_task::registry;
 use crate::service::domain::finance::domain;
 use ai_orz_macros::{generate_http_handler, register_handler_tool};
 use common::api::{CreateModelProviderRequest, CreateModelProviderResponse};
+use common::enums::ProviderConfigField;
 use common::error::Result;
 use std::sync::Arc;
 
@@ -81,22 +82,45 @@ pub async fn create_model_provider(
     );
 
     // 写入上下文长度配置（0 视为未设置）
+    //
+    // 所有**能力相关**的可选字段统一走 `supports_field` 归一化：该能力下没有语义的
+    // 字段一律**不落盘**（写进 config 只会被运行时误读，历史缺陷正是「Embedding 也写
+    // api_flavor=Responses」导致向量化走错协议）。客户端可绕过前端表单，故这道门
+    // 必须在服务端，不能只靠 UI 隐藏。通用字段（name/model_name/api_key/base_url/
+    // description）不在矩阵里，照常落库。
+    let cap = params.capability;
+    let supports = |field: ProviderConfigField| cap.supports_field(field);
     let config = ModelProviderConfig {
-        max_context_length: params.max_context_length.filter(|&v| v > 0),
-        recommended_context_length: params.recommended_context_length.filter(|&v| v > 0),
+        max_context_length: params
+            .max_context_length
+            .filter(|&v| v > 0)
+            .filter(|_| supports(ProviderConfigField::ContextWindow)),
+        recommended_context_length: params
+            .recommended_context_length
+            .filter(|&v| v > 0)
+            .filter(|_| supports(ProviderConfigField::ContextWindow)),
         // 方案②：访问模式落 config；None=未配置（生效时等价 Stream）
-        access_mode: params.access_mode,
+        access_mode: params
+            .access_mode
+            .filter(|_| supports(ProviderConfigField::AccessMode)),
         // 批5：vision 能力位落 config；None=false（缺省保守降级）
-        supports_vision: params.supports_vision,
+        supports_vision: params
+            .supports_vision
+            .filter(|_| supports(ProviderConfigField::SupportsVision)),
         // 协议口味落 config；None=未配置（生效时等价 Responses，见枚举定义）
-        api_flavor: params.api_flavor,
+        api_flavor: params
+            .api_flavor
+            .filter(|_| supports(ProviderConfigField::ApiFlavor)),
         // 思考强度（0–100）落 config；None=不启用（请求体不下发该字段，保持存量行为）
-        thinking_intensity: params.thinking_intensity,
+        thinking_intensity: params
+            .thinking_intensity
+            .filter(|_| supports(ProviderConfigField::ThinkingIntensity)),
         // 音色落 config（仅 Tts 有意义）；空白串视为未配置
         voice: params
             .voice
             .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty()),
+            .filter(|v| !v.is_empty())
+            .filter(|_| supports(ProviderConfigField::Voice)),
         ..Default::default()
     };
     provider_po.set_config(&config);

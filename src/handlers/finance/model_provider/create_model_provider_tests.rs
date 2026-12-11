@@ -21,7 +21,10 @@ use common::api::{
     CreateModelProviderRequest, GetModelProviderRequest, GetModelProviderResponse,
     UpdateModelProviderRequest,
 };
-use common::enums::{ModelCapability, ModelProviderStatus, ProviderType};
+use common::enums::{
+    ChatApiFlavor, ModelAccessMode, ModelCapability, ModelProviderStatus, ProviderType,
+    ThinkingIntensity,
+};
 
 /// 构造创建请求（除能力外全部字段合法，使失败只能来自上下文窗口校验）
 fn request(
@@ -71,6 +74,21 @@ async fn read_back(ctx: RequestContext, id: &str) -> GetModelProviderResponse {
     )
     .await
     .expect("get_model_provider 应能读回刚写入的 provider")
+}
+
+/// 读回**落盘的 config 原文**（不是 DTO）
+///
+/// 「这个字段有没有真的写进 config」只能看原始 JSON：DTO 读侧对 `access_mode` /
+/// `supports_vision` / `api_flavor` 走 `_or_default()`，「没写」与「写了默认值」
+/// 在 DTO 上同形，用 DTO 断言等于给自己发假绿。
+async fn read_config_json(ctx: RequestContext, id: &str) -> serde_json::Value {
+    let provider = crate::service::domain::finance::domain()
+        .model_provider_manage()
+        .get_model_provider(ctx, id)
+        .await
+        .expect("get_model_provider 查询失败")
+        .expect("provider 应存在");
+    serde_json::from_str(&provider.po.config).expect("config 应是合法 JSON")
 }
 
 /// Asr / Tts **不填** `max_context_length` 必须创建成功（两态推论会在这里被挡）
@@ -146,31 +164,114 @@ async fn tts_voice_survives_create_and_reads_back(pool: sqlx::SqlitePool) {
     );
 }
 
-/// **决定固化**：非 Tts（Agent）填 voice 也照常创建成功 —— 本单刻意**不做**
-/// 能力联动校验，避免后人以为是漏了而去补一道会把配置挡在外面的门。
+/// **配置项 × 能力归一化**：该能力下没有语义的字段**不落盘**。
 ///
-/// 语义边界（写进断言，免得后人凭猜测改动）：
-/// - 平台只**透传**音色，清单在下游 TTS 服务端，复制一份进平台＝必然漂移；
-/// - 因此非 Tts 的值不校验、不报错、也不静默丢弃（存进 config 原样读回），
-///   运行时由 adapter 按能力决定是否使用 —— Agent 等能力忽略此字段。
+/// 旧形态是「存了但运行时忽略」（`non_tts_voice_is_ignored_not_rejected` 曾这么锁），
+/// 结果是 config 里躺着一堆对该能力永远不生效的键：排障时看不出哪条配置真的在起作用，
+/// 而且和「Embedding 也写 api_flavor=Responses 导致向量化走错协议」是同一类隐患。
+///
+/// 现在的判据是 `ProviderConfigField` × 能力矩阵（`ModelCapability::supports_field`），
+/// create 与 update 同源。断言必须看**落盘 JSON**，不能只看 DTO ——
+/// `access_mode` / `supports_vision` / `api_flavor` 的读侧走 `_or_default()`，
+/// 「没写」与「写了默认值」在 DTO 上完全同形（假绿）。
 #[sqlx::test]
-async fn non_tts_voice_is_ignored_not_rejected(pool: sqlx::SqlitePool) {
+async fn non_applicable_fields_are_not_persisted(pool: sqlx::SqlitePool) {
+    crate::pkg::request_context_test_support::init_service_for_test();
+    let ctx = crate::pkg::request_context_test_support::new_test_ctx("test-user-001", pool);
+
+    // Tts：只有 voice 有意义；其余五项全填也必须被丢弃
+    let mut tts = request_with_voice(ModelCapability::Tts, Some(1_000), Some("Cherry"));
+    tts.access_mode = Some(ModelAccessMode::NonStream);
+    tts.supports_vision = Some(true);
+    tts.api_flavor = Some(ChatApiFlavor::ChatCompletions);
+    tts.thinking_intensity = Some(ThinkingIntensity::new(50));
+    let created = create_model_provider(ctx.clone(), tts)
+        .await
+        .expect("Tts 创建不应因多余字段被拒（归一化不是校验）");
+
+    let cfg = read_config_json(ctx.clone(), &created.id).await;
+    for key in [
+        "access_mode",
+        "supports_vision",
+        "api_flavor",
+        "thinking_intensity",
+        "max_context_length",
+        "recommended_context_length",
+    ] {
+        assert!(
+            cfg.get(key).is_none(),
+            "Tts 下 {key} 无语义，不得落盘；实际 config={cfg}"
+        );
+    }
+    assert_eq!(cfg.get("voice").and_then(|v| v.as_str()), Some("Cherry"));
+
+    // Agent：voice 无意义，必须丢弃（音色是 Tts 合成参数，耳朵/大脑都用不上）
+    let mut agent = request(ModelCapability::Agent, Some(128_000));
+    agent.voice = Some("Cherry".to_string());
+    let created = create_model_provider(ctx.clone(), agent)
+        .await
+        .expect("Agent 创建应成功");
+    let cfg = read_config_json(ctx, &created.id).await;
+    assert!(
+        cfg.get("voice").is_none(),
+        "Agent 下 voice 无语义，不得落盘；实际 config={cfg}"
+    );
+    assert_eq!(
+        cfg.get("max_context_length").and_then(|v| v.as_i64()),
+        Some(128_000),
+        "Agent 的上下文窗口必须照常落盘（对照项，证明不是整体不写入）"
+    );
+}
+
+/// Update 也走同一矩阵：能力不接受的字段**保持原值/不变更**，而不是被请求体覆盖。
+///
+/// 关键差异：create 的归一化是「丢弃」，update 的是「整块跳过」——
+/// 后者若写成 `cfg.thinking_intensity = params.thinking_intensity`，会拿
+/// 「本次没传的 None」把已有配置清空（改个名字顺手清配置，静默无报错）。
+#[sqlx::test]
+async fn update_skips_fields_the_capability_does_not_accept(pool: sqlx::SqlitePool) {
     crate::pkg::request_context_test_support::init_service_for_test();
     let ctx = crate::pkg::request_context_test_support::new_test_ctx("test-user-001", pool);
 
     let created = create_model_provider(
         ctx.clone(),
-        request_with_voice(ModelCapability::Agent, Some(128_000), Some("Cherry")),
+        request_with_voice(ModelCapability::Tts, None, Some("Cherry")),
     )
     .await
-    .expect("非 Tts 填 voice 不应被校验拒绝（本单刻意不做能力联动）");
+    .expect("Tts 填 voice 应能创建");
 
-    let detail = read_back(ctx, &created.id).await;
+    update_model_provider(
+        ctx.clone(),
+        UpdateModelProviderRequest {
+            id: created.id.clone(),
+            access_mode: Some(ModelAccessMode::NonStream),
+            supports_vision: Some(true),
+            api_flavor: Some(ChatApiFlavor::ChatCompletions),
+            thinking_intensity: Some(ThinkingIntensity::new(50)),
+            max_context_length: Some(32_000),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("Update 不应因不适用的字段报错");
+
+    let cfg = read_config_json(ctx, &created.id).await;
+    for key in [
+        "access_mode",
+        "supports_vision",
+        "api_flavor",
+        "thinking_intensity",
+        "max_context_length",
+    ] {
+        assert!(
+            cfg.get(key).is_none(),
+            "Tts 的 Update 不得写入 {key}；实际 config={cfg}"
+        );
+    }
     assert_eq!(
-        detail.voice.as_deref(),
+        cfg.get("voice").and_then(|v| v.as_str()),
         Some("Cherry"),
-        "非 Tts 的 voice 是「存了但运行时不使用」，不是「被丢弃」——静默丢弃会让\
-         能力升级（改成 Tts）后配置莫名其妙消失"
+        "无关字段被跳过时，原有 voice 不能被顺手清掉"
     );
 }
 

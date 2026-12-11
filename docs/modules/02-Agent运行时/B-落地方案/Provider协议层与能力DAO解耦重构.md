@@ -105,6 +105,31 @@ related:
     故新增 `LOCAL_CAPABILITIES` 本地能力表（当前仅 `FastEmbed × Embedding`），与分发表取并集得矩阵；
     走 HTTP 的厂商不得进入本表（`local_capabilities_are_not_in_dispatch_tables` 锁死）。
     本地引擎（`fastembed` crate 已在依赖里、`FastEmbedCortexDao` 尚未落地）接入后，`embedding_provider` 才需要给出实现。
+- **P7 配置项 × 能力矩阵** ✅（2026-12-11 追加，同一收敛线的第二维）：
+  能力矩阵只回答了「这个厂商能不能配这个能力」；再往里还有一层：**同一个能力下，哪些可选配置项才有意义**。
+  此前这一维是散装判据（前端 `if is_agent_cap` / `if !is_embedding` / `if !is_asr && !is_tts`，
+  后端完全不做归一化，传什么写什么），已经出过两类错：
+
+  | 配置项 | 旧判据 | 错在哪 |
+  |---|---|---|
+  | `access_mode` | 前端 `!is_embedding()` 显示、上送时又三元强制 Stream | Decision/Asr/Tts 看到无作用的下拉；「显示条件」与「落盘条件」还不是同一套 |
+  | `supports_vision` | 前端 `Agent \|\| Decision` | Decision 只吃 state + 类型化问题，没有图像通道（消费点只在 chat 降级） |
+  | `api_flavor` / `thinking_intensity` | 前端 `is_agent`，后端无条件落盘 | 客户端绕过前端即可把 chat 专属配置写进 Embedding config（历史上就是把向量化路由错协议的那条路） |
+  | `voice` | 前端 `is_tts`，后端无条件落盘且注释自认「依赖不可达」 | 非 Tts 的 config 里躺着永远不生效的键，排障时无法分辨哪条配置真在起作用 |
+  | `max_context_length` | 前端 `!embedding \|\| asr \|\| tts`，后端只做必填校验 | Embedding 能填一个无人消费的 token 上限 |
+
+  - **单一事实源**：`common::enums::ProviderConfigField`（6 项）+ `ModelCapability::supports_field`，
+    真值表写在枚举文档里、由 `config_field_matrix_tests` 逐格锁死（5 能力 × 6 字段）。通用项
+    （`name` / `model_name` / `api_key` / `base_url` / `description`）不进枚举——每个能力都要填，没有矩阵可言。
+  - **后端归一化**：`create_model_provider` 对不适用的字段一律 `filter` 成 `None`（**不落盘**，不是 400——config 是稀疏 JSON，
+    缺失即缺省）；`update_model_provider` 对不适用的字段**整块跳过**（保持原值，否则「改个名字」会把 thinking_intensity 清掉）。
+    capability 在 update 里不可变更，判据恒取库里的现值。
+  - **前端同源**：创建表单与详情页/列表徽标全部改调 `cap.supports_field(...)`，删除 `!is_embedding` 这类负面判据
+    （负面判据每新增一个能力就静默扩大范围，语音五官当初就是被它误伤成「对话类」）；上送侧从「隐藏时强制塞默认值」
+    改为 `then_some(..)`，不再往无关能力的 config 里写 `access_mode:"stream"` / `supports_vision:false` / `api_flavor:"responses"`。
+  - **测试口径**：`non_applicable_fields_are_not_persisted` / `update_skips_fields_the_capability_does_not_accept`
+    断言的是**落盘 JSON** 而非 DTO——DTO 读侧走 `_or_default()`，「没写」与「写了默认值」在 DTO 上完全同形（假绿陷阱）。
+    旧的 `non_tts_voice_is_ignored_not_rejected`（断言「存了但不生效」）已被这条语义取代并删除。
 
 ## 实测记录
 
@@ -116,6 +141,8 @@ related:
 
 - ❌ 不改 DB 枚举 `#[repr(i32)]` 判别值（尾部追加约束）。
 - ❌ 不再引入「协议」配置字段：协议由 provider 实现决定（同一 provider 有两套协议时在 provider 内部做变体选择，如 `api_flavor`）。
+- ❌ 不新增散装的「能力 → 配置项」判据：字段显隐与落盘一律问 `ModelCapability::supports_field(ProviderConfigField)`；
+  尤其禁止 `!is_embedding()` 这类负面判据（新增能力时静默扩大范围）与「隐藏时强制塞默认值」（把噪声写进 config）。
 - ❌ `pkg/provider` 不依赖 `service/dao|dal|domain`；打点/业务归一化不进协议层。
 - ❌ 统计打点数量与口径不变（一次 HTTP 一条事件）。
 - ✅ 每阶段编译通过、测试不回归；`#[cfg(test)] mod` 放文件末尾；inline test 单文件 ≤200 行。
