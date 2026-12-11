@@ -4,7 +4,6 @@
 //! 跨 domain 的 DB 读取由 handler 完成，handler 把当前 DB 值作为参数传入。
 
 use super::defs::*;
-use crate::models::model_provider::ModelProviderConfig;
 use common::ontology::PresetOntologyLexicon;
 use std::collections::{HashMap, HashSet};
 
@@ -274,7 +273,7 @@ pub fn validate_provider_context_length(snapshot: &SeedSnapshot) -> Result<(), S
         if !capability.requires_context_window() {
             continue;
         }
-        let has_threshold = serde_json::from_str::<ModelProviderConfig>(&p.config)
+        let has_threshold = crate::models::model_provider::parse_config(&p.config)
             .ok()
             .and_then(|c| c.max_context_length)
             .is_some_and(|v| v > 0);

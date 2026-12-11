@@ -10,20 +10,16 @@ use crate::models::cortex_types::{ModelCallOptions, ThinkResult, TokenUsage, Too
 use crate::models::model_provider::ModelProvider;
 use crate::models::vector::{VectorIndexParams, Vectorizable};
 use crate::pkg::RequestContext;
-use crate::pkg::policy::{DecisionAnswers, DecisionRequest, DecisionValue, QuestionSpec};
+use crate::pkg::policy::{DecisionAnswers, DecisionRequest, QuestionSpec};
 use crate::pkg::stats::ModelCallEvent;
 use crate::service::dao::agent_runtime;
 use crate::service::dao::cortex;
 use crate::service::dao::model_provider::ModelProviderDao;
 use crate::service::dao::tool_call::ToolCallDao;
 use async_trait::async_trait;
-use common::api::cerebellum::{
-    CerebellumAnswer, CerebellumQuestion, CerebellumUsage, DegradedReason, QuestionCriteria,
-    QuestionType,
-};
+use common::api::cerebellum::{CerebellumUsage, DegradedReason};
 use common::enums::{AgentKind, ModelCapability};
 use common::error::{Result, err};
-use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
@@ -152,21 +148,24 @@ pub async fn judge_noul(
         return NoulOutcome::Unavailable;
     }
 
-    let mut questions = BTreeMap::new();
-    questions.insert(
-        question_id.to_string(),
-        CerebellumQuestion {
-            question_type: QuestionType::Noul,
-            instructions: instructions.to_string(),
-            criteria: None,
-        },
-    );
-    let state = serde_json::json!({ "context": context });
+    // 只表达「问什么」：题型是 Presence（= 存在性概率），上下文原样透传。
+    // 报文长什么样（`type: noul` / `criteria: null`）由 DAO 负责，这里看不到。
+    let request = DecisionRequest {
+        scene: "cerebellum_noul",
+        state: serde_json::json!({ "context": context }),
+        questions: BTreeMap::from([(
+            question_id.to_string(),
+            QuestionSpec::Presence {
+                instructions: instructions.to_string(),
+            },
+        )]),
+        timeout_ms: Some(timeout.as_millis() as u64),
+    };
 
     let call_started = std::time::Instant::now();
     let result = match tokio::time::timeout(
         timeout,
-        cerebellum_dao.think_fast(ctx.clone(), &provider, state, questions),
+        cerebellum_dao.decide(ctx.clone(), &provider, request),
     )
     .await
     {
@@ -207,7 +206,7 @@ pub async fn judge_noul(
     let probability = result
         .answers
         .get(question_id)
-        .and_then(|answer| answer.as_noul());
+        .and_then(|answer| answer.as_presence());
     match probability {
         Some(probability) => NoulOutcome::Probability(probability),
         None => {
@@ -392,109 +391,6 @@ fn extract_last_user_prompt(messages: &[crate::models::cortex_types::ChatMessage
         .unwrap_or("")
 }
 
-/// `DecisionRequest` → 协议 DTO
-///
-/// Pick / Grade / Presence 与 choice / score / noul 一一对应。
-/// 这里唯一需要「翻译」的地方就是题型映射——策略只需声明语义，协议细节留在 DAL。
-///
-/// `pub(super)`：仅为了让 `dal::brain_test` 能对这组映射做契约测试
-/// （`Presence` 误带 criteria 会让**整批**请求 400，是本层最典型的静默雷）。
-pub(super) fn to_protocol(req: DecisionRequest) -> (Value, BTreeMap<String, CerebellumQuestion>) {
-    let questions = req
-        .questions
-        .into_iter()
-        .map(|(qid, spec)| {
-            let question = match spec {
-                QuestionSpec::Pick {
-                    instructions,
-                    options,
-                } => CerebellumQuestion {
-                    question_type: QuestionType::Choice,
-                    instructions,
-                    criteria: Some(QuestionCriteria::Choices(options)),
-                },
-                QuestionSpec::Grade {
-                    instructions,
-                    levels,
-                } => CerebellumQuestion {
-                    question_type: QuestionType::Score,
-                    instructions,
-                    criteria: Some(QuestionCriteria::Levels(levels)),
-                },
-                QuestionSpec::Presence { instructions } => CerebellumQuestion {
-                    question_type: QuestionType::Noul,
-                    instructions,
-                    criteria: None,
-                },
-            };
-            (qid, question)
-        })
-        .collect();
-    (req.state, questions)
-}
-
-/// 决策模型不支持视觉时的协议降级：从 content parts 中剔除图像 part，
-/// 并在首个 text part 尾部标注未展示张数（与 Cortex no-vision 降级同口径）。
-///
-/// 只处理数组形态（OpenAI vision content parts）；对象 / 字符串 state 原样返回，
-/// 其它场景的纯文本决策输入不受影响。返回 `(降级后的 state, 丢弃的图片数)`。
-pub(super) fn downgrade_state_without_vision(state: Value) -> (Value, usize) {
-    let Value::Array(parts) = state else {
-        return (state, 0);
-    };
-    let mut kept = Vec::with_capacity(parts.len());
-    let mut dropped = 0usize;
-    for part in parts {
-        if part.get("type").and_then(Value::as_str) == Some("image_url") {
-            dropped += 1;
-        } else {
-            kept.push(part);
-        }
-    }
-    if dropped == 0 {
-        return (Value::Array(kept), 0);
-    }
-    let note = format!("\n\n[图片附件：共 {dropped} 张未展示：当前决策模型不支持视觉输入]");
-    // 极端情况下状态只有图片没有文本：整段降级为一句占位，避免下发空数组。
-    if kept.is_empty() {
-        return (Value::String(note), dropped);
-    }
-    if let Some(part) = kept
-        .iter_mut()
-        .find(|part| part.get("type").and_then(Value::as_str) == Some("text"))
-        && let Some(text) = part.get("text").and_then(Value::as_str)
-    {
-        let text = format!("{text}{note}");
-        part["text"] = Value::String(text);
-    }
-    (Value::Array(kept), dropped)
-}
-
-/// 协议答案 → 引擎结论
-///
-/// 三个变体一一对应，无损耗。`score` 的 `legend` / `probabilities` 不搬运：
-/// 策略判据只看分数与置信度，多带的字段只会让契约变形。
-pub(super) fn to_decision_value(answer: &CerebellumAnswer) -> DecisionValue {
-    match answer {
-        CerebellumAnswer::Choice {
-            choice,
-            confidence,
-            probabilities,
-        } => DecisionValue::Pick {
-            chosen: choice.clone(),
-            confidence: *confidence,
-            weights: probabilities.clone(),
-        },
-        CerebellumAnswer::Score {
-            score, confidence, ..
-        } => DecisionValue::Grade {
-            score: *score,
-            confidence: *confidence,
-        },
-        CerebellumAnswer::Noul { noul } => DecisionValue::Presence { value: *noul },
-    }
-}
-
 /// 批次实际生效的**场景级**超时覆盖（毫秒）：同批多个覆盖取最大
 ///
 /// 覆盖声明的语义是「本场景至少需要这么多」，同批多个覆盖时掐掉任何一个
@@ -666,14 +562,17 @@ impl BrainDal for BrainDalImpl {
             }
             ModelCapability::Decision => {
                 let start = std::time::Instant::now();
-                let questions = BTreeMap::from([(
-                    "connectivity".to_string(),
-                    CerebellumQuestion {
-                        question_type: QuestionType::Noul,
-                        instructions: format!("这是一次连通性测试，输入内容：{prompt}"),
-                        criteria: None,
-                    },
-                )]);
+                let request = DecisionRequest {
+                    scene: "decision_connectivity",
+                    state: serde_json::json!({ "prompt": prompt }),
+                    questions: BTreeMap::from([(
+                        "connectivity".to_string(),
+                        QuestionSpec::Presence {
+                            instructions: format!("这是一次连通性测试，输入内容：{prompt}"),
+                        },
+                    )]),
+                    timeout_ms: None,
+                };
                 let result = crate::service::dao::cerebellum::try_dao()
                     .ok_or_else(|| {
                         err!(
@@ -681,14 +580,12 @@ impl BrainDal for BrainDalImpl {
                             "cerebellum dao not initialized; cannot test decision provider"
                         )
                     })?
-                    .think_fast(
-                        ctx,
-                        &provider.po,
-                        serde_json::json!({ "prompt": prompt }),
-                        questions,
-                    )
+                    .decide(ctx, &provider.po, request)
                     .await?;
-                let noul = result.answers.get("connectivity").and_then(|a| a.as_noul());
+                let noul = result
+                    .answers
+                    .get("connectivity")
+                    .and_then(|a| a.as_presence());
                 Ok(match noul {
                     Some(p) => format!(
                         "小脑判定连通成功：noul={p:.3}，耗时 {} ms",
@@ -942,10 +839,9 @@ impl BrainDal for BrainDalImpl {
             return DecisionOutcome::degraded(DegradedReason::NoProvider, elapsed_ms());
         };
 
-        // vision 能力位与 Cortex 共用同一份 provider 配置（缺省 false 保守降级）：
-        // 决策模型不支持图像时，把 state 里的视觉 part 剥掉并留一句占位说明，
-        // 避免直接把 image_url 发给不认它的 System One 端点。
-        let supports_vision = provider.config().supports_vision_or_default();
+        // 视觉能力位、题型映射、答案映射全部归 DAO：DAL 只说「问什么」，
+        // 不判断 state 是不是 content parts、更不认识 `image_url` /
+        // `type: choice|score|noul` 这些报文细节（换厂商时这里零改动）。
 
         // 单一超时预算：**场景级覆盖 > provider.config.timeout_ms > 全局缺省**
         // （DEFAULT_CEREBELLUM_TIMEOUT_MS = 5000ms；`chain_reply` 另显式声明
@@ -954,8 +850,7 @@ impl BrainDal for BrainDalImpl {
         // 取值梯子抽成 `effective_timeout_ms`：两层各有锁，防 override 被摘掉后
         // 值悄悄落回缺省而无人发觉。
         let scene_timeout_ms = scene_timeout_override(&requests);
-        let provider_timeout_ms =
-            crate::pkg::provider::systemone::provider_timeout_ms(&ctx, provider);
+        let provider_timeout_ms = crate::service::dao::cerebellum::provider_timeout_ms(provider);
         let timeout_ms = effective_timeout_ms(scene_timeout_ms, provider_timeout_ms)
             .unwrap_or(crate::service::dao::cerebellum::DEFAULT_CEREBELLUM_TIMEOUT_MS);
         let timeout_source = if scene_timeout_ms.is_some() {
@@ -1004,33 +899,13 @@ impl BrainDal for BrainDalImpl {
                     );
                     continue;
                 }
-                let scene = req.scene;
-                let (state, questions) = to_protocol(req);
-                let state = if supports_vision {
-                    state
-                } else {
-                    let (state, dropped) = downgrade_state_without_vision(state);
-                    if dropped > 0 {
-                        log_warn!(
-                            ctx,
-                            "brain_decide",
-                            scene = scene,
-                            dropped_images = dropped,
-                            "decision provider has no vision, image parts dropped: provider_id={}",
-                            provider.id
-                        );
-                    }
-                    state
-                };
                 // 容量侧自截**只在装配处做一次**：`cerebellum_context::render_within`
                 // 按比例表（`share::FRAME_BP` / `share::BODY_BP`）把正文裁到容量以内。
                 // 此处曾有一层 `shrink_state_to_capacity` 兜底，但它只认
                 // `last_user_message` 裸键，而 7 个接入场景已全部改为 `context` 单键
                 // ⇒ 该路径永久空转、从未生效，已删除（生产行为零变化）。
                 let call_started = std::time::Instant::now();
-                let result = dao
-                    .think_fast(ctx.clone(), provider, state, questions)
-                    .await?;
+                let result = dao.decide(ctx.clone(), provider, req).await?;
                 // 端到端耗时：从发起到拿到应答（含建连、TLS、等待与 JSON 解析）。
                 // 只有成功路径有值——`?` 之上失败/超时早已传播出 batch，
                 // 不会留下半截耗时，对应「调用失败不产生脏计数」。
@@ -1051,18 +926,15 @@ impl BrainDal for BrainDalImpl {
                 );
                 usage.input_tokens += result.usage.input_tokens;
                 usage.output_tokens += result.usage.output_tokens;
-                for (qid, answer) in result.answers {
-                    // qid 命名空间是全局的（`Metrics::decision(qid)` 不带 scene），
-                    // 两个场景用了同一个 qid 会静默互相覆盖。覆盖留在明面上。
-                    if answers.get(&qid).is_some() {
-                        log_warn!(
-                            ctx,
-                            "brain_decide",
-                            "duplicate decision qid across scenes, later one wins: qid={}",
-                            qid
-                        );
-                    }
-                    answers = answers.with(qid, to_decision_value(&answer));
+                // qid 命名空间是全局的（`Metrics::decision(qid)` 不带 scene），
+                // 两个场景用了同一个 qid 会静默互相覆盖。覆盖留在明面上。
+                for qid in answers.merge(result.answers) {
+                    log_warn!(
+                        ctx,
+                        "brain_decide",
+                        "duplicate decision qid across scenes, later one wins: qid={}",
+                        qid
+                    );
                 }
             }
             Ok::<_, common::error::Error>((answers, usage))

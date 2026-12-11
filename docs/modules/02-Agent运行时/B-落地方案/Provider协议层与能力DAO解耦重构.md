@@ -149,6 +149,40 @@ related:
     断言的是**落盘 JSON** 而非 DTO——DTO 读侧走 `_or_default()`，「没写」与「写了默认值」在 DTO 上完全同形（假绿陷阱）。
     旧的 `non_tts_voice_is_ignored_not_rejected`（断言「存了但不生效」）已被这条语义取代并删除。
 
+### 收敛 3：业务层不碰 wire 形态（「pkg 换实现，上层零改动」的实测验证）
+
+前两轮把**能力**和**配置项**对齐到了同一判据，但「**参数怎么变成报文**」仍散在业务层。核查后按三类归档：
+
+| 参数类别 | 例子 | 归属 | 判据 |
+|---|---|---|---|
+| wire 对齐 | 路径、字段名、`type: choice\|score\|noul`、`image_url` part、流式解析 | `pkg/provider` | 只与下游长什么样有关 |
+| 调用意图 | 是否带图、超时取哪个、失败怎么翻译、打点 | 能力 DAO | 「我们的参数 → 这次怎么调」，需要读 config 但不需要协议知识 |
+| 业务语义 | 压缩阈值、场景选择、重试决策 | DAL / Domain | 产品规则，不是出站转换 |
+
+四处越界与修法：
+
+1. **决策链路的协议翻译整体下沉 DAO**（收益最大）。`CerebellumDao` 原接口收 `(state: Value, questions: BTreeMap<String, CerebellumQuestion>)`、
+   返回 `ThinkFastResult { answers: BTreeMap<String, CerebellumAnswer> }` —— 请求和响应两侧都是协议 DTO，
+   于是 DAL 里长出了三样东西：`to_protocol`（`QuestionSpec` → `type`/`criteria`）、`to_decision_value`（三型答案 → `DecisionValue`）、
+   `downgrade_state_without_vision`（剥 `image_url`）。这三样**没有一样是业务规则**，全部是「下游要什么」。
+   现接口改为收 [`DecisionRequest`]、返回 `DecisionCallResult { answers: DecisionAnswers, usage }`，
+   三样映射随实现迁入 `dao/cerebellum`（契约测试一并迁走）。DAL 现在一个 `common::api::cerebellum` DTO 都不 import
+   （只剩 `CerebellumUsage` / `DegradedReason` 两个**已归一**的计量与降级枚举）。
+2. **provider 配置解析收成一个入口**。`pkg/provider/{systemone,openai}` 与 `dao/cortex/native` 各自写
+   `serde_json::from_str::<ModelProviderConfig>` + 各自的容错日志；快照侧 `ModelProviderDef` 又写第五份。
+   现在统一 `models::model_provider::parse_config`：`ModelProviderPo::config()`（缺省兜底）/ `try_config()`（保留告警）
+   都转发它，快照校验也用它 —— 反序列化口径只有一处，不会出现「PO 认、快照不认」（能创建但导不进去）。
+3. **「provider 是否启用思考强度」收成 PO 语义方法**。Domain 原写法是 `po.config().thinking_intensity.is_some()`，
+   等于让领域层认识配置结构；改为 `po.supports_thinking_intensity()`，开关口径只定义一次。
+4. **厂商能力/端点元数据经 DAO 目录暴露**。handler 原直连 `pkg::provider::{supports_capability, requires_http_transport, provider_capability_matrix}`。
+   新增 `service/dao/model_provider/catalog.rs` 作为上层唯一查询面，并做一次**语义翻译**：
+   `requires_http_transport`（协议事实：走不走网络）→ `requires_base_url`（业务结论：表单这一栏必不必填）。
+   目录只转发、不重写判据（有测试逐厂商断言与协议层一致）。
+
+**不动的边界**：wire 字段名与路径不进 DAO（否则新厂商无法复用协议实现）；压缩阈值这类业务规则不下沉
+（DAO 一旦有业务逻辑就是规范点名的反模式）；`common::api` 里 `CerebellumUsage` / `DegradedReason` 保持原址
+（已被协议层归一成业务口径，挪动只会制造无收益的扇出）。
+
 ## 实测记录
 
 - 协议层测试 `pkg::provider::`（含搬迁的 openai/responses/systemone 全部协议单测）：80 passed，零回归。
@@ -162,6 +196,9 @@ related:
 - ❌ 不新增散装的「能力 → 配置项」判据：字段显隐与落盘一律问 `ModelCapability::supports_field(ProviderConfigField)`；
   尤其禁止 `!is_embedding()` 这类负面判据（新增能力时静默扩大范围）与「隐藏时强制塞默认值」（把噪声写进 config）。
 - ❌ `pkg/provider` 不依赖 `service/dao|dal|domain`；打点/业务归一化不进协议层。
+- ❌ 业务层不 import `pkg/provider` 的协议实现：能力/端点元数据走 `dao::model_provider::catalog`，
+  报文形态转换走能力 DAO（决策链路的题型/答案/视觉降级都在 `dao/cerebellum`）。
+- ❌ 不各自写 `serde_json::from_str::<ModelProviderConfig>`：解析入口只有 `models::model_provider::parse_config`。
 - ❌ 统计打点数量与口径不变（一次 HTTP 一条事件）。
 - ✅ 每阶段编译通过、测试不回归；`#[cfg(test)] mod` 放文件末尾；inline test 单文件 ≤200 行。
 

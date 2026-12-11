@@ -590,9 +590,9 @@ pub async fn initialize_system(
     }
     // 本地引擎（FastEmbed）无 HTTP 端点；其余向量服务商必须显式配置 base_url
     if let Some(emb) = params.embedding_model.as_ref()
-        && crate::pkg::provider::requires_http_transport(common::enums::ProviderType::from_i32(
-            emb.provider_type,
-        ))
+        && crate::service::dao::model_provider::catalog::requires_base_url(
+            common::enums::ProviderType::from_i32(emb.provider_type),
+        )
         && emb.base_url.as_deref().is_none_or(|v| v.trim().is_empty())
     {
         return Err(Error::bad_request(

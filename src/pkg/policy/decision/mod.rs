@@ -100,6 +100,17 @@ pub enum DecisionValue {
 }
 
 impl DecisionValue {
+    /// 取存在性概率（非 `Presence` 型返回 `None`）
+    ///
+    /// 「问了 Noul 却拿到别的形状」与「没拿到答案」对调用方是同一件事：
+    /// 都没有概率可用，不得当成「概率为 0」。
+    pub fn as_presence(&self) -> Option<f32> {
+        match self {
+            DecisionValue::Presence { value } => Some(*value),
+            _ => None,
+        }
+    }
+
     /// 一行可读描述（日志与前端展示用，禁止作为业务判定依据）
     pub fn describe(&self) -> String {
         match self {
@@ -152,6 +163,21 @@ impl DecisionAnswers {
     pub fn with(mut self, qid: impl Into<String>, value: DecisionValue) -> Self {
         self.values.insert(qid.into(), value);
         self
+    }
+
+    /// 合并另一批结论，返回**被覆盖**的题号
+    ///
+    /// qid 的命名空间是全局的（`Metrics::decision(qid)` 不带 scene）：两个场景用了
+    /// 同一个 qid 就会静默互相覆盖。覆盖本身留在明面上——把被覆盖的题号交还给
+    /// 调用方告警，而不是在本方法里打日志（本模块零 I/O）。
+    pub fn merge(&mut self, other: DecisionAnswers) -> Vec<String> {
+        let mut overwritten = Vec::new();
+        for (qid, value) in other.values {
+            if self.values.insert(qid.clone(), value).is_some() {
+                overwritten.push(qid);
+            }
+        }
+        overwritten
     }
 
     /// 读取某题结论（缺失 = None，调用方不得当作「否」）

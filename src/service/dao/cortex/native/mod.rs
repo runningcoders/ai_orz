@@ -5,7 +5,7 @@
 //! 所有配置从 `&ModelProviderPo` 读取。
 
 use crate::models::cortex_types::{ChatMessage, ModelCallOptions, ThinkResult, ToolDescriptor};
-use crate::models::model_provider::{ModelProviderConfig, ModelProviderPo};
+use crate::models::model_provider::ModelProviderPo;
 use crate::models::vector::{VectorIndexParams, VectorPayload, Vectorizable};
 use crate::pkg::RequestContext;
 use async_trait::async_trait;
@@ -58,7 +58,7 @@ fn downgrade_messages(messages: &[ChatMessage]) -> Vec<ChatMessage> {
 /// 缺省 None / 解析失败 → false（保守降级，与存量纯文本链路行为一致；
 /// 显式非 bool 值经 serde 反序列化报错，走解析失败分支，行为与批4 等价）。
 fn provider_supports_vision(provider: &ModelProviderPo) -> bool {
-    match serde_json::from_str::<ModelProviderConfig>(&provider.config) {
+    match provider.try_config() {
         Ok(cfg) => cfg.supports_vision_or_default(),
         Err(_) => {
             log_warn!(

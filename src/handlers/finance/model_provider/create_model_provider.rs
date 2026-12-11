@@ -46,7 +46,8 @@ pub async fn create_model_provider(
     // Base URL：**必填**（FastEmbed 纯本地嵌入除外）。
     // 不同付费渠道/代理网关的域名不同（path 后缀通用、域名不可猜），
     // 后端不再内置任何默认域名兜底，缺省会导致出站请求无地址可用。
-    if crate::pkg::provider::requires_http_transport(params.provider_type)
+    // 判据走 DAO 的厂商目录（业务结论 = 「这一栏必不必填」），不直连协议层。
+    if crate::service::dao::model_provider::catalog::requires_base_url(params.provider_type)
         && params
             .base_url
             .as_deref()
@@ -62,7 +63,10 @@ pub async fn create_model_provider(
     // 判据唯一事实源是 `pkg::provider` 的分发表——前端按能力矩阵过滤，但客户端
     // 可绕过，这里 fail-fast 挡住「DoubaoVision + Agent」「OpenAI + Asr」这类
     // 组合，避免落库后在运行时才 Unsupported（旧形态正是靠前端单向约束，无后端校验）。
-    if !crate::pkg::provider::supports_capability(params.provider_type, params.capability) {
+    if !crate::service::dao::model_provider::catalog::supports_capability(
+        params.provider_type,
+        params.capability,
+    ) {
         return Err(common::error::Error::bad_request(format!(
             "厂商 {} 不支持 {} 能力（该能力当前无对应协议实现）；\
              请改选厂商或能力，可调用 capabilities 接口查询可用组合",

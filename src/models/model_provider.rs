@@ -294,9 +294,27 @@ impl ModelProviderPo {
         }
     }
 
-    /// 解析配置为 ModelProviderConfig 对象
+    /// 解析配置为 ModelProviderConfig 对象（脏配置按缺省处理）
+    ///
+    /// 需要**留痕**的调用方（协议层把脏 config 落到缺省超时 / 默认流式 / 无视觉）
+    /// 用 [`ModelProviderPo::try_config`]，不要各自写 `serde_json::from_str`——
+    /// 每多一个消费点就多一份容错口径，最后没人说得清「解析失败时到底取什么值」。
     pub fn config(&self) -> ModelProviderConfig {
-        serde_json::from_str(&self.config).unwrap_or_default()
+        self.try_config().unwrap_or_default()
+    }
+
+    /// 解析配置，失败返回 `Err`（告警由调用方按自己的观测口径决定）
+    pub fn try_config(&self) -> std::result::Result<ModelProviderConfig, serde_json::Error> {
+        parse_config(&self.config)
+    }
+
+    /// 该 provider 是否**启用了思考强度**（请求体是否下发 `reasoning`）
+    ///
+    /// 调用方问的是「这个 provider 能不能给我调档」，不是「配置里那个字段是多少」。
+    /// 把这层语义放在 PO 上：思考强度的开关口径（`Some` 才算启用，`None` = 保持
+    /// 存量「不下发」）只在这里定义一次，Domain 不必认识配置结构。
+    pub fn supports_thinking_intensity(&self) -> bool {
+        self.config().thinking_intensity.is_some()
     }
 
     /// 更新配置（完整替换）
@@ -313,6 +331,15 @@ impl ModelProviderPo {
         f(&mut config);
         self.set_config(&config);
     }
+}
+
+/// 解析 provider config JSON（**唯一**反序列化入口）
+///
+/// `ModelProviderPo::try_config` 与快照 / 种子侧（`ModelProviderDef`）共用同一份口径：
+/// 配置结构只有一个解析点，避免「PO 认、快照不认」的静默漂移
+/// （典型症状：能创建但导不进去，或反过来）。
+pub fn parse_config(raw: &str) -> std::result::Result<ModelProviderConfig, serde_json::Error> {
+    serde_json::from_str(raw)
 }
 
 /// Model Provider ID 统一为 UUIDv7 simple（无横杠）。

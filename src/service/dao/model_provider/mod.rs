@@ -461,6 +461,8 @@ fn weighted_avg_duration_ms(points: &[TimeSeriesPoint]) -> (Option<f64>, u64) {
     }
 }
 
+pub mod catalog;
+
 mod sqlite;
 pub use self::sqlite::{dao, init, try_dao};
 
