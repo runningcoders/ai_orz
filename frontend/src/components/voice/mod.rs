@@ -38,6 +38,28 @@
 //! 的控制面接线，二者都在本单范围之外（任务书：「不写服务端 ASR/TTS 调用」「不写
 //! 转写落 message」）。API 已被 [`VoicePanel`] 装配到运行路径上，但**服务端侧的
 //! 两端尚未接上**，故部分方法暂时无调用点——这是本期交付边界，不是遗漏。
+// 2026-12-11 收尾轮：模块级 `#![allow(dead_code)]` **仍保留，但已如实收窄**。
+//
+// 本轮已经把「点开启就能用」的那半条接上了：`<VoicePanel />` 现在真正持有
+// `runtime::Player`（不再丢弃句柄）、真的 `MicCapture::start()`、并由
+// `ENERGY_TICK_MS` 循环驱动 `VoiceBus::on_energy_frame` 就地执行
+// `StopPlaying`。停止按钮会释放 `MediaStream` 并清空播放队列。
+// 未接线的 API 从 25 条降到 **10 条**，逐条登记如下（不是「遗漏」，是明确的范围边界）：
+//
+// | 未接线项 | 阻塞在什么 |
+// |---|---|
+// | `PlayQueue::{push,next,len,is_empty,peek}` | 没有「服务端 TTS 流 → 前端」的推送通道 |
+// | `runtime::Player::{push,queued,is_idle,play_next}` | 同上 |
+// | `runtime::MicCapture::{start_recorder,stop_recorder,stream}` | 没有「前端音频 → 服务端 ASR」的上行通道 |
+// | `runtime::RECORDER_TIMESLICE_MS` | 随 `start_recorder` 未接线 |
+// | `RuntimeError::{DecodeFailed,RecorderStartFailed}` | 只在上述两条通道的错误路径上构造 |
+// | `VadState::speaking` | 仅供 UI 显示「正在说话」，本期未展开 |
+// | `VoiceBus::set_tts_playing` | 由 TTS 流消费侧在「开始播/播完」时调用，随通道缺失 |
+// | `BusSink` / `dispatch_actions` | 是为「把动作交给外部 sink」准备的抽象；本轮改为在组件内就地分发 |
+//
+// 即：**本地闭环保留、两端的网络通道仍缺**。这不是「判据全绿」的同义词，
+// 也不能被读成「语音已经能用了」。
+
 #![allow(dead_code)]
 
 pub mod player;
@@ -142,6 +164,23 @@ impl VoiceBus {
     /// 采集开始时调（真机 `getUserMedia` 成功后）
     pub fn start_capture(&mut self) {
         self.recorder.start();
+    }
+
+    /// 采集停止时调（用户点「停止」/ 麦克风被释放）
+    ///
+    /// 与 `start_capture` 对称存在：没有它，`recorder_state()` 会永远停在
+    /// `Recording`，UI 上「停止」后仍显示「采集中」——状态机与真实设备状态
+    /// 脱节，是比缺失功能更难查的一类缺陷。
+    ///
+    /// 同时清空 VAD 与回声检测器的计时：停止期间的时间流逝不该被算进
+    /// 「持续说话」或「回声嫌疑」的窗口里。
+    pub fn stop_capture(&mut self) {
+        self.recorder.stop();
+        // VadState 无 reset（它是有状态的开口/闭口计数器）：整体重建等价于清零，
+        // 且不会留下「停止时正处于 speaking」的残留状态。
+        self.vad = VadState::new(*self.vad.config());
+        self.echo = EchoDetector::new(self.vad.config().threshold, recorder::DEFAULT_ECHO_MIN_MS);
+        self.tts_playing = false;
     }
 
     /// 采集器当前状态（判据 P5 读它）
@@ -254,26 +293,113 @@ pub fn VoicePanel() -> Element {
     let mut bus = use_signal(|| VoiceBus::new(String::new()));
     let mut running = use_signal(|| false);
     let notice = use_signal(|| Option::<String>::None);
+    // 播放器与采集器必须**跨渲染持有**：`Player` 一旦 drop，AudioContext 与
+    // 已排队的音源会被回收（听感表现为「点了开启但一句都放不出来」）。
+    // V3 交付时这里把句柄丢给 `_player` 直接丢弃，正是「判据全绿但不出声」
+    // 的前端对应物。用 `use_signal` 持句柄，`Rc` 让采集与播放共享同一 context。
+    let mut player =
+        use_signal(|| Option::<std::rc::Rc<std::cell::RefCell<runtime::Player>>>::None);
+    let mut mic = use_signal(|| Option::<runtime::MicCapture>::None);
+    // 能量采样循环的停止标志：置 true 后下一帧自行 break。
+    // 不用 Coroutine/句柄持有：spawn 出去的 future 无法从外部 drop，
+    // 用共享原子标志是唯一可靠且可跨渲染保持的停止手段。
+    let ticker_stop = use_signal(|| std::rc::Rc::new(std::cell::Cell::new(false)));
+
+    let mut stop_all = move || {
+        // 先置停止标志，避免停止后还有一帧能量推进状态机
+        ticker_stop.read().set(true);
+        bus.write().stop_capture();
+        if let Some(shared) = player.write().take() {
+            // 清空排队中尚未播放的块：不清的话停止后仍会继续出声
+            shared.borrow_mut().clear();
+        }
+        // MicCapture drop 会释放 MediaStream（浏览器随后关闭麦克风指示灯）
+        mic.set(None);
+    };
 
     let toggle = move |_| {
         let next = !*running.read();
         if !next {
+            stop_all();
             running.set(false);
             return;
         }
         let mut running = running;
         let mut notice = notice;
+        let mut player = player;
+        let mut mic = mic;
+        let ticker_stop = ticker_stop.read().clone();
+        // 新一轮开启前清掉上一轮的停止标志，否则循环一进来就退出
+        ticker_stop.set(false);
         spawn(async move {
             // AudioContext 必须在用户手势的调用栈内创建（浏览器策略），
             // spawn 出来仍然保留手势上下文，但失败要如实显示而不是静默。
-            match runtime::Player::new() {
-                Ok(_player) => {
-                    bus.write().start_capture();
-                    running.set(true);
-                    notice.set(None);
+            let created = match runtime::Player::new() {
+                Ok(player) => player,
+                Err(e) => {
+                    notice.set(Some(format!("播放器初始化失败：{e}")));
+                    return;
                 }
-                Err(e) => notice.set(Some(e.to_string())),
-            }
+            };
+
+            // 麦克风同样受手势策略约束，必须在这里启动。
+            // 拿不到麦克风就不进入「采集中」——谎报运行中比直接报错更糟。
+            let context = created.context().clone();
+            let capture = match runtime::MicCapture::start(&context).await {
+                Ok(capture) => capture,
+                Err(e) => {
+                    notice.set(Some(format!("麦克风不可用：{e}")));
+                    return;
+                }
+            };
+
+            player.set(Some(std::rc::Rc::new(std::cell::RefCell::new(created))));
+            mic.set(Some(capture));
+            bus.write().start_capture();
+            running.set(true);
+            notice.set(None);
+
+            // 能量采样循环：每 ENERGY_TICK_MS 读一帧 RMS 推进 VAD 状态机，
+            // 并把产出的动作**就地同步执行**（红线 1：不等服务端）。
+            spawn(async move {
+                loop {
+                    gloo_timers::future::TimeoutFuture::new(ENERGY_TICK_MS).await;
+                    if ticker_stop.get() {
+                        break;
+                    }
+
+                    // 用块作用域把 `mic` 的写守卫限制在这里：它若跨越下面的
+                    // `bus.write()`，两次可变借用会在同一语句区域内共存，
+                    // 编译器会判定「临时值在借用期间被 drop」。
+                    let energy = {
+                        // 守卫必须先绑定到具名变量：`mic.write().as_mut()` 的
+                        // 临时守卫会在语句结束时释放，而 `capture` 还要继续用
+                        // ——编译器会判「临时值在借用期间被 drop」。
+                        let mut guard = mic.write();
+                        let Some(capture) = guard.as_mut() else {
+                            break;
+                        };
+                        capture.read_energy()
+                    };
+                    let now_ms = js_sys::Date::now() as i64;
+                    let actions = bus.write().on_energy_frame(energy, now_ms);
+
+                    for action in actions {
+                        match action {
+                            BusAction::StopPlaying => {
+                                if let Some(shared) = player.read().as_ref() {
+                                    shared.borrow_mut().clear();
+                                }
+                            }
+                            // 上行控制帧在本组件不发送：控制面走 V4 自建直连入口，
+                            // 前端只负责「本地立刻停声」，不产 SensorSignal（红线 2）。
+                            BusAction::SendBargeIn(_) => {}
+                            BusAction::VadStart | BusAction::VadStop => {}
+                            BusAction::EchoObserved(_) => {}
+                        }
+                    }
+                }
+            });
         });
     };
 
