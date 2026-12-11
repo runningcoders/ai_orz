@@ -188,27 +188,69 @@ impl ModelCapability {
     /// 归零逻辑见 [`ProviderConfigField`] 的文档表；本方法只做映射，不重复推理。
     pub fn supports_field(&self, field: ProviderConfigField) -> bool {
         match field {
-            ProviderConfigField::ContextWindow => self.requires_context_window(),
-            // 以下四项都只挂在 chat 协议上：流式 SSE、报文变体、图像消息、reasoning 字段
+            // 有 token 上下文概念：Agent 压缩阈值 / Decision 小脑 prompt 预算 /
+            // Embedding 的**输入上限**（向量模型按 token 截断，超长直接报错或丢弃尾部）
+            ProviderConfigField::ContextWindow => self.has_context_window(),
+            // 图像输入：Agent 走 chat 多模态消息；Embedding 走多模态向量端点
+            // （DoubaoVision `/embeddings/multimodal`）；Decision 的 state 可带视觉 part
+            ProviderConfigField::SupportsVision => self.has_vision_input(),
+            // 以下三项只挂在 chat 协议上：流式 SSE、报文变体、reasoning 字段
             ProviderConfigField::AccessMode
             | ProviderConfigField::ApiFlavor
-            | ProviderConfigField::SupportsVision
             | ProviderConfigField::ThinkingIntensity => self.is_agent(),
             ProviderConfigField::Voice => self.is_tts(),
         }
     }
 
-    /// 该能力是否**需要 token 上下文窗口**（`max_context_length` 必填）
+    /// 该能力是否有 **token 上下文概念**（决定 `max_context_length` /
+    /// `recommended_context_length` 是否可配）
     ///
-    /// 判据的唯一事实源：创建/更新 handler 的校验与快照导入校验都调本方法，
+    /// - Agent：压缩阈值以它为基准；
+    /// - Decision：小脑 prompt 预算；
+    /// - Embedding：**输入上限**——向量模型同样按 token 限制输入长度，
+    ///   超长会被服务端直接报错或静默截断（不同厂商上限差异极大，从 512 到 8192+）。
+    ///
+    /// 与 [`Self::requires_context_window`] 的区别：本方法是「**可配**」，
+    /// 后者是「**必填**」。Embedding 可配但非必填——存量 embedding provider 没有
+    /// 这个字段，强制必填会在升级时把已配置好的模型判成残缺。
+    pub fn has_context_window(&self) -> bool {
+        matches!(
+            self,
+            ModelCapability::Agent | ModelCapability::Embedding | ModelCapability::Decision
+        )
+    }
+
+    /// 该能力是否接收**图像输入**（决定 `supports_vision` 是否可配）
+    ///
+    /// - Agent：chat 消息里的 `UserMultimodal`，无视觉时由 `NoVisionGuardDao` 降级；
+    /// - Embedding：多模态向量（`DoubaoVision` 走 `/embeddings/multimodal`），
+    ///   图文混合输入得到同一向量空间；
+    /// - Decision：小脑 state 里的视觉 part，`dal/brain.rs` 按本能力位决定
+    ///   是否剥掉并留占位说明。
+    ///
+    /// Asr / Tts 不接收图像：输入是音频字节 / 文本。
+    pub fn has_vision_input(&self) -> bool {
+        matches!(
+            self,
+            ModelCapability::Agent | ModelCapability::Embedding | ModelCapability::Decision
+        )
+    }
+
+    /// 该能力是否**需要** token 上下文窗口（`max_context_length` **必填**）
+    ///
+    /// 判据的唯一事实源：创建/更新 handler 的必填校验与快照导入校验都调本方法，
     /// 禁止各处自己写 `!is_embedding()`——那是两态推论，每次新增能力都会把
     /// 新能力静默归入「需要上下文窗口」，且编译不报错。
     ///
-    /// - Agent / Decision：**需要**。该值是上下文压缩阈值的唯一来源，缺失会让
+    /// 注意与 [`Self::has_context_window`] 的分工：那个是「能不能配」，这个是「必不必须」。
+    ///
+    /// - Agent / Decision：**必填**。该值是上下文压缩阈值的唯一来源，缺失会让
     ///   `ContextOverflowPolicy` 恒不命中、Agent 永不压缩。
-    /// - Embedding：不需要（无对话上下文概念）。
-    /// - Asr（耳朵）：不需要。实际上限是音频**时长**（如 ≤5 分钟 / ≤2GB）。
-    /// - Tts（嘴巴）：不需要。上限是**字符数**（且为计费口径、非硬限制）。
+    /// - Embedding：**可配但非必填**。它的 token 上限是真实存在的输入约束，
+    ///   但存量配置没有这个字段，强制必填会在升级时把已跑通的向量模型判成残缺；
+    ///   缺失时按「不设限/由服务端报错」保守处理。
+    /// - Asr（耳朵）：不适用。实际上限是音频**时长**（如 ≤5 分钟 / ≤2GB）。
+    /// - Tts（嘴巴）：不适用。上限是**字符数**（且为计费口径、非硬限制）。
     pub fn requires_context_window(&self) -> bool {
         matches!(self, ModelCapability::Agent | ModelCapability::Decision)
     }
@@ -222,22 +264,25 @@ impl ModelCapability {
 ///
 /// | 配置项 | Agent | Embedding | Decision | Asr | Tts |
 /// |---|---|---|---|---|---|
-/// | `ContextWindow` | ✅ | ❌ | ✅ | ❌ | ❌ |
+/// | `ContextWindow` | ✅ | ✅ | ✅ | ❌ | ❌ |
 /// | `AccessMode` | ✅ | ❌ | ❌ | ❌ | ❌ |
 /// | `ApiFlavor` | ✅ | ❌ | ❌ | ❌ | ❌ |
-/// | `SupportsVision` | ✅ | ❌ | ❌ | ❌ | ❌ |
+/// | `SupportsVision` | ✅ | ✅ | ✅ | ❌ | ❌ |
 /// | `ThinkingIntensity` | ✅ | ❌ | ❌ | ❌ | ❌ |
 /// | `Voice` | ❌ | ❌ | ❌ | ❌ | ✅ |
 ///
 /// 为什么是这几格（每条都能对着代码指出消费点）：
-/// - `ContextWindow`：只有走 token 上下文的能力需要——Agent 的压缩阈值
-///   （`context_capacity_tokens`）与 Decision 的小脑 prompt 预算。Embedding 不参与压缩；
+/// - `ContextWindow`：Token 上下文是 **Agent / Embedding / Decision 三者共有**的约束——
+///   Agent 拿它算压缩阈值（`context_capacity_tokens`），Decision 拿它定小脑 prompt 预算，
+///   Embedding 拿它标注**输入上限**（向量模型按 token 截断，超长报错或丢尾）。
 ///   Asr 的上限是音频**时长**、Tts 的是合成**字符数**，都不是 token。
 /// - `AccessMode`：流式是 **chat SSE** 概念。Decision 走 systemone 单次响应、
-///   Asr/Tts 走音频 HTTP 收发，都没有 SSE 会话（`resolve_access_mode` 只在 chat 协议被调用）。
+///   Embedding 走 `/embeddings`、Asr/Tts 走音频 HTTP 收发，都没有 SSE 会话
+///   （`resolve_access_mode` 只在 chat 协议被调用）。
 /// - `ApiFlavor`：Responses / ChatCompletions 是 chat 报文变体。
-/// - `SupportsVision`：图像挂在 chat 消息上（`UserMultimodal` + no-vision 降级）；
-///   Decision 只吃 state + 类型化问题，没有图像通道。
+/// - `SupportsVision`：图像通道有三条——Agent 的 chat 多模态消息、Embedding 的
+///   多模态向量端点（`DoubaoVision` `/embeddings/multimodal`）、Decision 的 state 视觉 part
+///   （`dal/brain.rs` 按该能力位剥图并留占位）。Asr/Tts 的输入是音频/文本，无图像。
 /// - `ThinkingIntensity`：`reasoning` 只出现在 chat 请求体。
 /// - `Voice`：TTS 合成参数；耳朵（Asr）没有音色概念。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -511,7 +556,17 @@ mod cerebellum_variant_tests {
     fn requires_context_window_only_for_agent_and_decision() {
         assert!(ModelCapability::Agent.requires_context_window());
         assert!(ModelCapability::Decision.requires_context_window());
-        assert!(!ModelCapability::Embedding.requires_context_window());
+        // Embedding **可配但非必填**：向量模型有 token 输入上限，但存量配置没有
+        // 这个字段，强制必填会把已跑通的向量模型判成残缺。
+        assert!(
+            !ModelCapability::Embedding.requires_context_window(),
+            "Embedding 的上下文窗口是可选配置，不得纳入必填"
+        );
+        // 但「可配」必须为真，否则表单上看不到 max/recommended 上下文输入框
+        assert!(
+            ModelCapability::Embedding.has_context_window(),
+            "Embedding 同样受 token 输入上限约束，必须可配上下文窗口"
+        );
         // 语音五官没有 token 上下文概念：ASR 限音频时长，TTS 限合成字符数
         assert!(
             !ModelCapability::Asr.requires_context_window(),
@@ -521,6 +576,46 @@ mod cerebellum_variant_tests {
             !ModelCapability::Tts.requires_context_window(),
             "Tts 无 token 上下文窗口，必须豁免（上限是合成字符数）"
         );
+    }
+
+    /// 「必填」必须是「可配」的子集：前者是后者的收紧，不能反过来。
+    /// 否则表单不渲染输入框、后端却要求必填 —— 用户永远填不完。
+    #[test]
+    fn requires_context_window_is_subset_of_has_context_window() {
+        for cap in [
+            ModelCapability::Agent,
+            ModelCapability::Embedding,
+            ModelCapability::Decision,
+            ModelCapability::Asr,
+            ModelCapability::Tts,
+        ] {
+            assert!(
+                !cap.requires_context_window() || cap.has_context_window(),
+                "{cap} 被判必填却不可配，表单无法完成填写"
+            );
+        }
+    }
+
+    /// 视觉通道：Agent（chat 多模态）、Embedding（多模态向量）、Decision（state 视觉 part）
+    /// 三者都收图像；视听能力（Asr/Tts）不收。
+    #[test]
+    fn vision_input_covers_agent_embedding_decision() {
+        for cap in [
+            ModelCapability::Agent,
+            ModelCapability::Embedding,
+            ModelCapability::Decision,
+        ] {
+            assert!(
+                cap.has_vision_input(),
+                "{cap} 接收图像输入，必须可配 supports_vision"
+            );
+        }
+        for cap in [ModelCapability::Asr, ModelCapability::Tts] {
+            assert!(
+                !cap.has_vision_input(),
+                "{cap} 不接收图像，不得暴露 vision 开关"
+            );
+        }
     }
 
     /// 语音五官（P0a）：serde roundtrip 与线上取值契约
@@ -571,10 +666,10 @@ mod config_field_matrix_tests {
 
         // (配置项, [Agent, Embedding, Decision, Asr, Tts])
         let table: [(ProviderConfigField, [bool; 5]); 6] = [
-            (ContextWindow, [true, false, true, false, false]),
+            (ContextWindow, [true, true, true, false, false]),
             (AccessMode, [true, false, false, false, false]),
             (ApiFlavor, [true, false, false, false, false]),
-            (SupportsVision, [true, false, false, false, false]),
+            (SupportsVision, [true, true, true, false, false]),
             (ThinkingIntensity, [true, false, false, false, false]),
             (Voice, [false, false, false, false, true]),
         ];

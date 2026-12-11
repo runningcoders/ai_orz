@@ -260,8 +260,9 @@ pub fn validate_sensitive_fields(
 /// `ContextOverflowPolicy` 恒不命中 → Agent 永不压缩上下文，等效于模型信息不完整。
 /// 因此导入时与敏感字段同级 fail-fast，而不是静默落库一个残缺配置。
 ///
-/// 豁免：Embedding（无对话上下文概念）与语音五官 **Asr / Tts**（上限分别是音频
-/// 时长与合成字符数，都不是 token 上下文）。
+/// 豁免：**Embedding**（同样有 token 输入上限，但属**可选**配置——存量快照没有
+/// 该字段，强制必填会把已跑通的向量模型判成残缺）与语音五官 **Asr / Tts**
+/// （上限分别是音频时长与合成字符数，都不是 token 上下文）。
 ///
 /// ⚠️ 判据统一走 `ModelCapability::requires_context_window()` 这唯一事实源，
 /// 不写 `!is_embedding()`：后者是两态推论，会把新能力静默当成「对话类」强制

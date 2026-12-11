@@ -113,14 +113,32 @@ related:
   | 配置项 | 旧判据 | 错在哪 |
   |---|---|---|
   | `access_mode` | 前端 `!is_embedding()` 显示、上送时又三元强制 Stream | Decision/Asr/Tts 看到无作用的下拉；「显示条件」与「落盘条件」还不是同一套 |
-  | `supports_vision` | 前端 `Agent \|\| Decision` | Decision 只吃 state + 类型化问题，没有图像通道（消费点只在 chat 降级） |
+  | `supports_vision` | 前端 `Agent \|\| Decision` | 漏了 **Embedding 的多模态向量**（`DoubaoVision` 走 `/embeddings/multimodal`）；同判据又让 Asr/Tts 的隐藏变成偶然而非声明 |
   | `api_flavor` / `thinking_intensity` | 前端 `is_agent`，后端无条件落盘 | 客户端绕过前端即可把 chat 专属配置写进 Embedding config（历史上就是把向量化路由错协议的那条路） |
   | `voice` | 前端 `is_tts`，后端无条件落盘且注释自认「依赖不可达」 | 非 Tts 的 config 里躺着永远不生效的键，排障时无法分辨哪条配置真在起作用 |
-  | `max_context_length` | 前端 `!embedding \|\| asr \|\| tts`，后端只做必填校验 | Embedding 能填一个无人消费的 token 上限 |
+  | `max_context_length` | 前端判据含 Embedding，后端只做必填校验 | **判反了**：Embedding 的 token 上限是真实输入约束（超长报错/截断），却被当成噪声；真正需要必填的 Asr/Tts 反而被强制要求填 |
 
   - **单一事实源**：`common::enums::ProviderConfigField`（6 项）+ `ModelCapability::supports_field`，
-    真值表写在枚举文档里、由 `config_field_matrix_tests` 逐格锁死（5 能力 × 6 字段）。通用项
-    （`name` / `model_name` / `api_key` / `base_url` / `description`）不进枚举——每个能力都要填，没有矩阵可言。
+    真值表写在枚举文档里、由 `config_field_matrix_tests` 逐格锁死（5 能力 × 6 字段）：
+
+    | 配置项 | Agent | Embedding | Decision | Asr | Tts |
+    |---|---|---|---|---|---|
+    | `ContextWindow` | ✅ | ✅ | ✅ | ❌ | ❌ |
+    | `AccessMode` | ✅ | ❌ | ❌ | ❌ | ❌ |
+    | `ApiFlavor` | ✅ | ❌ | ❌ | ❌ | ❌ |
+    | `SupportsVision` | ✅ | ✅ | ✅ | ❌ | ❌ |
+    | `ThinkingIntensity` | ✅ | ❌ | ❌ | ❌ | ❌ |
+    | `Voice` | ❌ | ❌ | ❌ | ❌ | ✅ |
+
+    依据（每条都能指出运行时消费点）：`ContextWindow` = Agent 压缩阈值 / Decision 小脑 prompt 预算 /
+    **Embedding 输入上限**；`SupportsVision` = Agent chat 多模态消息 / **Embedding 多模态向量端点** /
+    Decision 的 state 视觉 part（`dal/brain.rs` 按该能力位剥图并留占位）；`AccessMode`/`ApiFlavor`/
+    `ThinkingIntensity` 只存在于 chat 报文；`Voice` 是 TTS 合成参数。
+    通用项（`name` / `model_name` / `api_key` / `base_url` / `description`）不进枚举——每个能力都要填，没有矩阵可言。
+  - **「可配」≠「必填」**：`supports_field(ContextWindow)` 回答能不能配，
+    `requires_context_window()` 回答必不必填；后者是前者的**子集**（有测试锁死）。
+    Agent / Decision 必填（缺失 → 压缩阈值退化为 0 → 永不压缩）；Embedding 可配但非必填
+    （存量配置没有该字段，强制必填会把已跑通的向量模型判成残缺）。
   - **后端归一化**：`create_model_provider` 对不适用的字段一律 `filter` 成 `None`（**不落盘**，不是 400——config 是稀疏 JSON，
     缺失即缺省）；`update_model_provider` 对不适用的字段**整块跳过**（保持原值，否则「改个名字」会把 thinking_intensity 清掉）。
     capability 在 update 里不可变更，判据恒取库里的现值。

@@ -44,7 +44,8 @@ pub struct InitializeSystemTask {
 ///
 /// **唯一构造入口**：对话 / 决策 / 向量三个模型都走这里，避免某个分支漏存
 /// `max_context_length` / `recommended_context_length` 导致上下文压缩与场景预算失效。
-/// Embedding 无对话上下文，配置里的两个字段为 `None`。
+/// 向量模型（Embedding）同样落盘这两个值——它标注的是**输入上限**；
+/// 配置里没有（初始化表单可留空）则保持 `None`，由服务端上限兜底，不强制必填。
 fn build_init_provider(
     config: common::api::ModelProviderInitConfig,
     capability: common::enums::ModelCapability,
@@ -759,7 +760,8 @@ mod init_model_config_tests {
             Some(64_000)
         );
 
-        // Embedding 无对话上下文：不写入 config
+        // Embedding 的上下文长度非必填：初始化配置留空则不写（服务端上限兜底）；
+        // 一旦填了同样落盘——它是向量模型的输入上限，不是噪声
         let embedding = build_init_provider(
             config(None, None),
             common::enums::ModelCapability::Embedding,
@@ -767,5 +769,16 @@ mod init_model_config_tests {
         );
         assert_eq!(embedding.po.config().max_context_length, None);
         assert_eq!(embedding.po.config().recommended_context_length, None);
+
+        let embedding_with_ctx = build_init_provider(
+            config(Some(8_191), Some(4_000)),
+            common::enums::ModelCapability::Embedding,
+            "u1",
+        );
+        assert_eq!(
+            embedding_with_ctx.po.config().max_context_length,
+            Some(8_191),
+            "Embedding 填了输入上限必须落盘"
+        );
     }
 }

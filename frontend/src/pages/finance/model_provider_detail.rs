@@ -155,8 +155,8 @@ pub fn FinanceModelProviderDetail(id: String) -> Element {
     let mut edit_voice = use_signal(String::new);
     let mut saving_meta = use_signal(|| false);
 
-    // 当前提供商是否 Embedding：编辑表单的上下文长度必填校验与标签用它。
-    // Embedding 无对话上下文概念，不参与压缩阈值计算，跳过必填。
+    // 当前提供商是否 Embedding：编辑 Modal 的「提供商类型」下拉分组用它
+    //（Embedding 组多出 DoubaoVision / FastEmbed 两个选项）。
     let editing_is_embedding = provider_res
         .read()
         .as_ref()
@@ -190,6 +190,10 @@ pub fn FinanceModelProviderDetail(id: String) -> Element {
     let editing_supports = move |field: ProviderConfigField| {
         editing_capability.is_some_and(|cap| cap.supports_field(field))
     };
+    // 「上下文窗口必填」是「可配」的收紧：Agent / Decision 缺值会静默不压缩，
+    // 必须前置拦住；Embedding 的上下文窗口是输入上限，可留空由服务端兜底。
+    let editing_requires_context_window =
+        editing_capability.is_some_and(|cap| cap.requires_context_window());
 
     // Base URL 占位符随类型变化：只填根路径。域名因付费渠道/代理网关而异，
     // 不再给出任何具体域名示例，避免把用户引向错误的服务地址。
@@ -292,7 +296,7 @@ pub fn FinanceModelProviderDetail(id: String) -> Element {
                     // 在按钮块内声明会看不到下面四处信息格面板。
                     // 只读信息格同样走配置项矩阵：访问模式/协议口味/思考强度/图像输入
                     // 都是 Agent 专属，不能沿用「对话类」这个更宽的判据
-                    //（Decision 有上下文窗口，但没有 chat SSE、没有报文变体、没有图像通道）。
+                    //（Decision 有上下文窗口与 vision，但没有 chat SSE、没有报文变体）。
                     let p_is_chat_like = p.capability.is_agent() || p.capability.is_decision();
                     let p_has_access_mode = p.capability.supports_field(ProviderConfigField::AccessMode);
                     let p_has_api_flavor = p.capability.supports_field(ProviderConfigField::ApiFlavor);
@@ -811,9 +815,10 @@ pub fn FinanceModelProviderDetail(id: String) -> Element {
                                     .trim()
                                     .parse::<i32>()
                                     .unwrap_or(0);
-                                // 对话模型不允许清空最大上下文长度：清掉后压缩阈值无从计算，
-                                // Agent 会静默地永不压缩（后端同样拒绝，这里前置提示）
-                                if editing_supports(ProviderConfigField::ContextWindow) && max_ctx <= 0 {
+                                // Agent / Decision 不允许清空最大上下文长度：清掉后压缩阈值
+                                // 无从计算，Agent 会静默地永不压缩（后端同样拒绝）。
+                                // Embedding 可留空——它的作用是标注输入上限，由服务端兜底。
+                                if editing_requires_context_window && max_ctx <= 0 {
                                     toast.error("最大上下文长度不能为空（Agent / Decision 模型必填）");
                                     return;
                                 }
@@ -964,8 +969,9 @@ pub fn FinanceModelProviderDetail(id: String) -> Element {
                             on_score: move |v| edit_thinking_intensity.set(v),
                         }
                     }
-                    // vision 能力位：图像输入挂在 chat 消息上，只有 Agent 有这条通道
-                    //（Decision 只吃 state + 类型化问题，没有图像可降级/透传）。
+                    // vision 能力位：三条图像通道都显示——Agent 的 chat 多模态消息、
+                    // Embedding 的多模态向量（DoubaoVision `/embeddings/multimodal`）、
+                    // Decision 的 state 视觉 part（`dal/brain.rs` 按此位剥图）。
                     if editing_supports(ProviderConfigField::SupportsVision) {
                         label { class: "flex cursor-pointer select-none items-center gap-2",
                             input {
@@ -1000,14 +1006,20 @@ pub fn FinanceModelProviderDetail(id: String) -> Element {
                         textarea { class: "textarea textarea-bordered w-full", value: "{edit_description}",
                             oninput: move |e| edit_description.set(e.value()) }
                     }
-                    // 上下文窗口：只有走 token 上下文的能力有（Agent 压缩阈值 /
-                    // Decision 小脑 prompt 预算）。Embedding 不参与压缩、
+                    // 上下文窗口：Agent / Embedding / Decision 都有 token 上限。
+                    // Agent 用于压缩阈值、Decision 定小脑 prompt 预算、Embedding 是输入上限；
                     // Asr/Tts 的上限是音频时长 / 合成字符数 → 整块隐藏。
                     if editing_supports(ProviderConfigField::ContextWindow) {
                         div { class: "grid grid-cols-2 gap-4",
                             div { class: "form-control w-full",
                                 label { class: "label",
-                                    span { class: "label-text font-medium", "最大上下文长度 *" }
+                                    span { class: "label-text font-medium",
+                                        if editing_requires_context_window {
+                                            "最大上下文长度 *"
+                                        } else {
+                                            "最大上下文长度"
+                                        }
+                                    }
                                 }
                                 input { class: "input input-bordered w-full", r#type: "number",
                                     value: "{edit_max_context_length}",
@@ -1023,7 +1035,11 @@ pub fn FinanceModelProviderDetail(id: String) -> Element {
                             }
                         }
                         p { class: "text-xs text-base-content/60",
-                            "最大上下文长度必填——压缩触发阈值以它为基准（推荐值缺省时取 60%），清空会让 Agent 永不压缩；推荐上下文长度可留空自动计算"
+                            if editing_requires_context_window {
+                                "最大上下文长度必填——压缩触发阈值以它为基准（推荐值缺省时取 60%），清空会让 Agent 永不压缩；推荐上下文长度可留空自动计算"
+                            } else {
+                                "向量模型的输入上限（token 数），超出后服务端会截断或直接报错；建议按厂商文档填写（如 8191）。可留空，由服务端上限兜底"
+                            }
                         }
                     }
                     // 音色（voice）：只在「嘴巴（Tts）」下出现——音色是语音合成参数，
@@ -1116,7 +1132,7 @@ mod batch5_p2_tests {
                 .count(),
             1
         );
-        // 保存：只有 Agent 可落盘（Decision 没有图像通道），其余一律 None
+        // 保存：Agent / Embedding / Decision 三类都收图像，其余一律 None
         assert_eq!(
             code.matches("editing_supports(ProviderConfigField::SupportsVision)")
                 .count(),
@@ -1363,14 +1379,19 @@ mod voice_capability_tests {
             code.matches("if editing_supports(ProviderConfigField::ContextWindow) {")
                 .count(),
             1,
-            "编辑上下文长度面板必须走 ContextWindow 判据（Agent/Decision 才有）"
+            "编辑上下文长度面板必须走 ContextWindow 判据（Agent/Embedding/Decision 才有）"
         );
-        // 必填校验与渲染同源：语音 / Embedding 不再被要求填 token 上限
+        // 必填是「可配」的收紧：只有 Agent/Decision 缺值会静默不压缩；
+        // Embedding 的可配但非必填（存量配置没有该字段，不能判残缺）。
         assert!(
-            code.contains(
+            code.contains("if editing_requires_context_window && max_ctx <= 0 {"),
+            "上下文长度必填校验必须走 requires_context_window（不能复用「可配」判据）"
+        );
+        assert!(
+            !code_only(code).contains(
                 "if editing_supports(ProviderConfigField::ContextWindow) && max_ctx <= 0 {"
             ),
-            "上下文长度必填校验必须走同一 supports_field"
+            "必填不得复用 supports_field(ContextWindow)：Embedding 会被错误地强制必填"
         );
         assert!(
             !code.contains("if !editing_is_embedding && max_ctx <= 0 {"),

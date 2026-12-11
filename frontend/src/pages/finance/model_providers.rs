@@ -110,13 +110,19 @@ pub fn FinanceModelProviders() -> Element {
     // 不再写 `if is_agent_cap` 一大堆、更不用 `!is_embedding` 这种负面判据
     // （每次新增能力都会静默把新能力划进「对话类」，语音五官当初就是这么被误伤的）。
     let cap = ModelCapability::from_i32(new_capability());
-    // 上下文窗口：Agent / Decision（压缩阈值 / 小脑 prompt 预算的来源）
+    // 上下文窗口：Agent / Embedding / Decision 都有 token 上限。
+    // Agent 拿它算压缩阈值，Decision 定小脑 prompt 预算，Embedding 是**输入上限**
+    //（向量模型按 token 截断，超长服务端直接报错）。
     let has_context_window = cap.supports_field(ProviderConfigField::ContextWindow);
+    // 「必填」是「可配」的收紧：只有 Agent / Decision 缺这值会静默降级
+    //（压缩阈值算不出来）；Embedding 可留空，由服务端上限兜底。
+    let requires_context_window = cap.requires_context_window();
     // 流式是 chat SSE 概念：只有 Agent 的 chat 协议有会话
     let has_access_mode = cap.supports_field(ProviderConfigField::AccessMode);
     // Responses / ChatCompletions 是 chat 报文变体
     let has_api_flavor = cap.supports_field(ProviderConfigField::ApiFlavor);
-    // 图像输入挂在 chat 消息上（Decision 只吃 state + 问题）
+    // 图像输入有三条通道：Agent 的 chat 多模态消息、Embedding 的多模态向量
+    //（DoubaoVision `/embeddings/multimodal`）、Decision 的 state 视觉 part。
     let has_vision = cap.supports_field(ProviderConfigField::SupportsVision);
     // reasoning 字段只出现在 chat 请求体
     let has_thinking = cap.supports_field(ProviderConfigField::ThinkingIntensity);
@@ -136,9 +142,6 @@ pub fn FinanceModelProviders() -> Element {
         .map(|capability| capability_label(*capability))
         .collect::<Vec<_>>()
         .join(" / ");
-    // 「上下文窗口必填」与「渲染上下文档位」共用同一判据 has_context_window
-    //（Agent / Decision）。曾经这里是 `!is_embedding` 的两态推论，Asr/Tts 会被
-    // 当成对话类强制填长度，第一次配置语音模型就卡死。
     // Base URL 占位符随类型变化：只填根路径。域名因付费渠道/代理网关而异，
     // 不再给出任何具体域名示例，避免把用户引向错误的服务地址。
     let base_url_placeholder = match provider_type() {
@@ -190,9 +193,9 @@ pub fn FinanceModelProviders() -> Element {
                 toast.error("名称和模型名称不能为空");
                 return;
             }
-            // 上下文窗口必填：判据与渲染同源（Agent / Decision）。缺失 → 压缩阈值
-            // 算不出来 → Agent 永不压缩，属静默降级，必须在前置拦住。
-            if has_context_window
+            // 上下文窗口必填：只有 Agent / Decision 缺这值会静默降级
+            //（压缩阈值算不出来 → 永不压缩）；Embedding 可留空。
+            if requires_context_window
                 && max_context_length()
                     .trim()
                     .parse::<i32>()
@@ -714,8 +717,9 @@ pub fn FinanceModelProviders() -> Element {
                         on_score: move |v| new_thinking_intensity.set(v),
                     }
                 }
-                // vision 能力位：图像输入挂在 chat 消息上，只有 Agent 有这条通道。
-                // 此前给 Decision 也显示过——小脑只吃 state + 类型化问题，没有图像。
+                // vision 能力位：三条图像通道都显示——Agent 的 chat 多模态消息、
+                // Embedding 的多模态向量（DoubaoVision `/embeddings/multimodal`）、
+                // Decision 的 state 视觉 part（`dal/brain.rs` 按此位剥图）。
                 if has_vision {
                     label { class: "flex cursor-pointer select-none items-center gap-2",
                         input {
@@ -766,15 +770,15 @@ pub fn FinanceModelProviders() -> Element {
                     input { class: "input input-bordered w-full", value: "{description}",
                         oninput: move |e| description.set(e.value()), placeholder: "可选" }
                 }
-                // 上下文窗口：只有走 token 上下文的能力有（Agent 压缩阈值 /
-                // Decision 小脑 prompt 预算）。Embedding 不参与压缩，
-                // Asr/Tts 的上限是音频时长 / 合成字符数——一并隐藏。
+                // 上下文窗口：Agent / Embedding / Decision 都有 token 上限。
+                // Agent 用于压缩阈值、Decision 定小脑 prompt 预算、Embedding 是输入上限；
+                // Asr/Tts 的上限是音频时长 / 合成字符数——不渲染。
                 if has_context_window {
                     div { class: "grid grid-cols-2 gap-4",
                         div { class: "form-control w-full",
                             label { class: "label",
                                 span { class: "label-text font-medium",
-                                    if has_context_window {
+                                    if requires_context_window {
                                         "最大上下文长度 *"
                                     } else {
                                         "最大上下文长度"
@@ -797,7 +801,11 @@ pub fn FinanceModelProviders() -> Element {
                         }
                     }
                     p { class: "text-xs text-base-content/60",
-                        "最大上下文长度为模型支持的 token 上限，Agent / Decision 模型必填——压缩触发阈值以它为基准；推荐上下文长度可留空，届时按最大值 60% 自动计算"
+                        if requires_context_window {
+                            "最大上下文长度为模型支持的 token 上限，Agent / Decision 模型必填——压缩触发阈值以它为基准；推荐上下文长度可留空，届时按最大值 60% 自动计算"
+                        } else {
+                            "向量模型的输入上限（token 数），超出后服务端会截断或直接报错；建议按厂商文档填写（如 8191）。可留空，由服务端上限兜底"
+                        }
                     }
                 }
             }
@@ -985,7 +993,7 @@ mod batch5_p2_tests {
         assert!(code.contains("supports_vision: has_vision.then_some(new_supports_vision()),"));
         assert!(
             !code.contains("is_agent_cap || is_decision_cap"),
-            "旧的「对话类」合并判据必须消失：Decision 没有图像通道"
+            "旧的「对话类」合并判据必须消失：Decision 的 vision 走独立字段门，不与 Agent 共用一个布尔"
         );
         // P1 机械接线注释已由 P2 接管
         assert!(!code.contains("批5-P1 机械接线"));

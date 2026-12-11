@@ -107,6 +107,71 @@ async fn asr_and_tts_create_without_context_length_succeeds(pool: sqlx::SqlitePo
     }
 }
 
+/// Embedding 的上下文窗口**可配但非必填**：不填能创建（存量配置没有该字段，
+/// 强制必填会把已跑通的向量模型判成残缺），填了必须原样落盘。
+#[sqlx::test]
+async fn embedding_context_length_is_optional_but_persisted(pool: sqlx::SqlitePool) {
+    crate::pkg::request_context_test_support::init_service_for_test();
+    let ctx = crate::pkg::request_context_test_support::new_test_ctx("test-user-001", pool);
+
+    // 不填：照常创建
+    create_model_provider(ctx.clone(), request(ModelCapability::Embedding, None))
+        .await
+        .expect("Embedding 不填 max_context_length 必须能创建（非必填）");
+
+    // 填了：必须落盘（向量模型的输入上限是真实约束，不能被归一化丢掉）
+    let mut req = request(ModelCapability::Embedding, Some(8_191));
+    req.recommended_context_length = Some(4_000);
+    let created = create_model_provider(ctx.clone(), req)
+        .await
+        .expect("Embedding 填上下文窗口应能创建");
+    let cfg = read_config_json(ctx, &created.id).await;
+    assert_eq!(
+        cfg.get("max_context_length").and_then(|v| v.as_i64()),
+        Some(8_191),
+        "向量模型的 token 输入上限必须落盘；实际 config={cfg}"
+    );
+    assert_eq!(
+        cfg.get("recommended_context_length")
+            .and_then(|v| v.as_i64()),
+        Some(4_000),
+        "推荐上下文长度必须落盘；实际 config={cfg}"
+    );
+}
+
+/// Embedding 与 Decision 都接收图像：`supports_vision` 必须可配、可落盘；
+/// 不适用的 `access_mode` / `api_flavor` 仍不写入。
+#[sqlx::test]
+async fn embedding_and_decision_persist_vision_but_not_chat_fields(pool: sqlx::SqlitePool) {
+    crate::pkg::request_context_test_support::init_service_for_test();
+    let ctx = crate::pkg::request_context_test_support::new_test_ctx("test-user-001", pool);
+
+    for capability in [ModelCapability::Embedding, ModelCapability::Decision] {
+        let mut req = request(capability, Some(8_191));
+        req.supports_vision = Some(true);
+        // 这两个是 chat 专属：即使客户端硬塞也不得落盘
+        req.access_mode = Some(ModelAccessMode::NonStream);
+        req.api_flavor = Some(ChatApiFlavor::ChatCompletions);
+
+        let created = create_model_provider(ctx.clone(), req)
+            .await
+            .unwrap_or_else(|e| panic!("{capability:?} 带 vision 必须能创建，实际：{e}"));
+        let cfg = read_config_json(ctx.clone(), &created.id).await;
+
+        assert_eq!(
+            cfg.get("supports_vision").and_then(|v| v.as_bool()),
+            Some(true),
+            "{capability:?} 接收图像输入，supports_vision 必须落盘；实际 config={cfg}"
+        );
+        for key in ["access_mode", "api_flavor"] {
+            assert!(
+                cfg.get(key).is_none(),
+                "{capability:?} 无 chat 协议，{key} 不得落盘；实际 config={cfg}"
+            );
+        }
+    }
+}
+
 /// Agent（及 Decision）**不填** `max_context_length` 仍必须被拒（守住原红线）
 #[sqlx::test]
 async fn agent_create_without_context_length_is_rejected(pool: sqlx::SqlitePool) {

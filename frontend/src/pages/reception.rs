@@ -576,7 +576,8 @@ pub fn Reception() -> Element {
                             Some(embedding_base_url())
                         },
                         description: None,
-                        // Embedding 无对话上下文概念，压缩阈值不适用
+                        // 向量模型的 token 输入上限是可选配置：初始化向导不强制填，
+                        // 留空由服务端上限兜底（创建后可到提供商详情页补填）
                         max_context_length: None,
                         recommended_context_length: None,
                     })

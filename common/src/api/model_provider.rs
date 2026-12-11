@@ -32,11 +32,16 @@ pub struct CreateModelProviderRequest {
     pub description: Option<String>,
     /// 上下文窗口长度（模型支持的最大 token 数）
     ///
-    /// 用于运行时上下文压缩检测的基准值。**Agent / Decision 模型必填**
-    /// （判据唯一事实源＝`ModelCapability::requires_context_window()`）——
+    /// 运行时用途按能力不同：Agent 用它算上下文压缩阈值，Decision 定小脑 prompt
+    /// 预算，Embedding 标注**向量模型的输入上限**（超长会被服务端截断或报错）。
+    ///
+    /// **Agent / Decision 必填**（判据唯一事实源＝`ModelCapability::requires_context_window()`）——
     /// 缺失时压缩阈值无从计算，`ContextOverflowPolicy` 会退化为 threshold=0
     /// （恒不命中），Agent 将永远不会因上下文过长而压缩，只能撑到模型报错。
-    /// Embedding 与语音模型（Asr / Tts）无 token 上下文窗口，可不填。
+    ///
+    /// **Embedding 可配但非必填**：存量向量模型配置没有这个字段，强制必填会在升级时
+    /// 把已跑通的模型判成残缺；缺失时按「由服务端上限兜底」处理。
+    /// 语音模型（Asr / Tts）不适用（上限分别是音频时长与合成字符数，不是 token）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_context_length: Option<i32>,
     /// 推荐上下文长度（建议的工作上下文上限，优先作为压缩触发阈值）
@@ -233,7 +238,8 @@ pub struct UpdateModelProviderRequest {
     /// None 表示不修改；传入 0 表示清除配置——**Agent / Decision 模型不允许清除**
     /// （原因同创建：清除后压缩阈值退化为 0，压缩机制失效），会被拒绝。
     /// 判据同创建侧，唯一事实源＝`ModelCapability::requires_context_window()`；
-    /// Embedding 与语音模型（Asr / Tts）无 token 上下文窗口，允许清除。
+    /// Embedding 的该字段是可选输入上限，允许清除（回落到服务端兜底），
+    /// 语音模型（Asr / Tts）不适用（不会落盘）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_context_length: Option<i32>,
     /// 推荐上下文长度（建议的工作上下文上限，优先作为压缩触发阈值）
