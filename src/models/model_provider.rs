@@ -2,8 +2,8 @@
 
 use crate::pkg::request_context::{EnrichContext, RequestContextBuilder};
 use common::enums::{
-    AudioProtocol, ChatApiFlavor, ModelAccessMode, ModelCapability, ModelProviderStatus,
-    ProviderType, ThinkingIntensity,
+    ChatApiFlavor, ModelAccessMode, ModelCapability, ModelProviderStatus, ProviderType,
+    ThinkingIntensity,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
@@ -79,36 +79,6 @@ pub struct ModelProviderConfig {
     /// 存量 config JSON 缺字段自动兼容，无 migration。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thinking_intensity: Option<ThinkingIntensity>,
-    /// 出站协议（**跨能力**的 wire 协议维度；与 provider_type 正交）
-    ///
-    /// 语义：这条 provider 的请求按哪一族报文形状发出去。
-    /// - `openai_compatible`：`{base}/chat/completions` / `/responses` / `/embeddings`
-    /// - `dashscope_native`：`{base}/api/v1/services/...`（语音 / 图像 / 视频生成）
-    ///
-    /// # 为什么必须是显式配置项
-    ///
-    /// 同一个 host 上两套口径**不可混拼**（红线 1：协议差异不许靠 base_url 字符串猜）。
-    /// 2026-12-11 真实端点实测：把 `/compatible-mode/v1` 当 base 再拼
-    /// `/api/v1/services/aigc/multimodal-generation/generation`，下游回 HTTP 400
-    /// **空体 `{}`**，不指向任何根因。
-    ///
-    /// # 缺省行为（红线 2：不许静默落兼容）
-    ///
-    /// `None` **不**等价于任一协议。消费方必须调
-    /// [`Self::resolve_protocol`] 按**能力**取默认值：
-    ///
-    /// | 能力 | `None` 时的生效协议 | 为什么 |
-    /// |---|---|---|
-    /// | Agent / Embedding / Decision | `OpenAiCompatible` | 三者历史上只有这一族，`None` 是真实存量形态 |
-    /// | Asr / Tts | **`Err`**（`ConfigInvalid`） | 语音存量记录也必须有显式协议：默认成兼容族会把请求打到错误路径族，而下游只回空体 400 |
-    ///
-    /// 换言之：**对话/向量/决策的缺省是「沿用已成立的历史事实」，语音的缺省是硬失败**。
-    /// 这不是「按能力猜协议」（那样又回到字符串猜的形态），而是「哪些能力在引入本字段
-    /// 之前事实上只有一种协议」这一可核对的历史前提。
-    ///
-    /// 存量 config JSON 缺字段自动兼容，无 migration（同 `timeout_ms` / `voice` 先例）。
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub protocol: Option<AudioProtocol>,
     /// TTS 音色（仅 Tts 能力消费；ASR / Agent / Embedding / Decision 忽略此字段）
     ///
     /// 语义：语音合成使用的音色标识，随请求体 `input.voice` 下发（下游必填）。
@@ -142,31 +112,6 @@ impl ModelProviderConfig {
     /// 回退；**不做按 provider_type 的特判**（厂商 × 协议是正交两维）。
     pub fn api_flavor_or_default(&self) -> ChatApiFlavor {
         self.api_flavor.unwrap_or(ChatApiFlavor::Responses)
-    }
-
-    /// 解析出站协议（**唯一取值入口**，禁止各处自己 `unwrap_or`）
-    ///
-    /// `provider_capability` 决定「`None` 时怎么办」，见字段文档的映射表。
-    /// 语音（Asr / Tts）缺协议返回 `Err`——这是**可判定的行为**，不是静默兜底。
-    ///
-    /// 返回值同时带上「是显式配置还是能力默认」，让调用方能区分
-    /// 「用户选了兼容族」与「历史记录本来就只有兼容族」——两者行为相同，
-    /// 但排障时是完全不同的结论（前者是选择，后者是缺省）。
-    pub fn resolve_protocol(
-        &self,
-        provider_capability: ModelCapability,
-    ) -> std::result::Result<AudioProtocol, String> {
-        if let Some(protocol) = self.protocol {
-            return Ok(protocol);
-        }
-        if provider_capability.requires_explicit_protocol() {
-            return Err(format!(
-                "{provider_capability} 能力必须显式配置 config.protocol：\
-                 该能力的端点族不唯一（兼容族 / 原生族），\
-                 缺省猜测会把请求打到错误路径族而下游只回空体 400"
-            ));
-        }
-        Ok(AudioProtocol::OpenAiCompatible)
     }
 
     /// 上下文**容量上限**的唯一取值入口：`recommended_context_length` >

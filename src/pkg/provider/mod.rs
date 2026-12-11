@@ -36,7 +36,7 @@ use crate::pkg::adapter::audio::{AsrTranscript, AudioChunk};
 use crate::pkg::provider::audio_transport::AudioTransport;
 use async_trait::async_trait;
 use common::api::cerebellum::{CerebellumQuestion, ThinkFastResult};
-use common::enums::{ChatApiFlavor, ProviderType};
+use common::enums::{ChatApiFlavor, ModelCapability, ProviderType};
 use common::error::Result;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -329,7 +329,8 @@ pub fn embedding_provider(provider_type: ProviderType) -> Option<&'static dyn Em
         ProviderType::DoubaoVision => Some(&DoubaoVisionProvider),
         ProviderType::Ollama => Some(&OllamaProvider),
         ProviderType::Custom => Some(&CustomProvider),
-        // FastEmbed 本地引擎尚未实现；返回 None 让 DAO 入口自检报 Unsupported。
+        // FastEmbed 是本地引擎（进程内向量化，无 remote 协议），不在这张表里；
+        // 它的能力由 [`LOCAL_CAPABILITIES`] 声明。DAO 入口据此自检报 Unsupported。
         ProviderType::FastEmbed | ProviderType::Jev => None,
     }
 }
@@ -354,17 +355,12 @@ pub fn decision_provider(provider_type: ProviderType) -> Option<&'static dyn Dec
 
 /// 按厂商类型取耳朵（ASR）协议实现
 ///
-/// 语音能力与厂商/协议是正交两维：`config.protocol` 必须是 DashScope 原生族（在
-/// [`audio::transcribe`] 内校验），这里只按厂商选实现。当前各语音 provider 均走
-/// DashScopeProvider（默认原生协议）；异协议 provider 加 impl 后在此扩展 match。
+/// **只有 DashScope 原生族的实现**（`DashScopeProvider`）。语音报文形状按厂商不同，
+/// 当前仅通义千问（DashScope）有实现；其它厂商要接入就加 provider struct +
+/// 在此加一行，能力 DAO 与配置层都不用改（不猜协议、不静默兜底）。
 pub fn asr_provider(provider_type: ProviderType) -> Option<&'static dyn AsrProvider> {
     match provider_type {
-        ProviderType::OpenAI
-        | ProviderType::DeepSeek
-        | ProviderType::Qwen
-        | ProviderType::Doubao
-        | ProviderType::Ollama
-        | ProviderType::Custom => Some(&DashScopeProvider),
+        ProviderType::Qwen => Some(&DashScopeProvider),
         _ => None,
     }
 }
@@ -372,14 +368,86 @@ pub fn asr_provider(provider_type: ProviderType) -> Option<&'static dyn AsrProvi
 /// 按厂商类型取嘴巴（TTS）协议实现（与 ASR 同表）
 pub fn tts_provider(provider_type: ProviderType) -> Option<&'static dyn TtsProvider> {
     match provider_type {
-        ProviderType::OpenAI
-        | ProviderType::DeepSeek
-        | ProviderType::Qwen
-        | ProviderType::Doubao
-        | ProviderType::Ollama
-        | ProviderType::Custom => Some(&DashScopeProvider),
+        ProviderType::Qwen => Some(&DashScopeProvider),
         _ => None,
     }
+}
+
+// ==================== 能力矩阵（provider × capability，单一事实源） ====================
+
+/// 全部厂商类型（矩阵遍历顺序，与枚举声明顺序一致）
+pub const ALL_PROVIDER_TYPES: &[ProviderType] = &[
+    ProviderType::OpenAI,
+    ProviderType::DeepSeek,
+    ProviderType::Qwen,
+    ProviderType::Doubao,
+    ProviderType::DoubaoVision,
+    ProviderType::Ollama,
+    ProviderType::Custom,
+    ProviderType::FastEmbed,
+    ProviderType::Jev,
+];
+
+/// 全部能力类型（矩阵遍历顺序）
+pub const ALL_CAPABILITIES: &[ModelCapability] = &[
+    ModelCapability::Agent,
+    ModelCapability::Embedding,
+    ModelCapability::Decision,
+    ModelCapability::Asr,
+    ModelCapability::Tts,
+];
+
+/// 本地引擎能力表（**不走协议**的能力）
+///
+/// 分发表回答的是「这个厂商的这套能力用什么 wire 协议」，本地引擎没有 wire 协议、
+/// 进程内算完就返回，因此**不会**出现在任何能力分发表里。若矩阵只查分发表，
+/// 本地厂商就会显示「无任何能力」而被创建入口直接拒掉——那是把「没有协议」误判成
+/// 「没有实现」，与 `requires_http_transport` 的语义相互打架（后者明确豁免了
+/// FastEmbed 的 base_url，说明它本来就可配置）。
+///
+/// 所以矩阵判据是「分发表 ∪ 本表」。新增本地 provider 在这里加一行；
+/// 走 HTTP 的厂商**不得**出现在本表（有 `local_capabilities_are_not_in_dispatch_tables` 锁）。
+pub const LOCAL_CAPABILITIES: &[(ProviderType, ModelCapability)] =
+    &[(ProviderType::FastEmbed, ModelCapability::Embedding)];
+
+/// 该能力是否为该厂商的本地（无协议）能力
+pub fn is_local_capability(provider_type: ProviderType, capability: ModelCapability) -> bool {
+    LOCAL_CAPABILITIES.contains(&(provider_type, capability))
+}
+
+/// 该厂商是否具备指定能力（= 协议分发表有实现，或本地引擎能力表有声明）
+///
+/// **唯一判据**：直接问各能力的协议分发表 + 本地能力表，而不是另写一张映射表——
+/// 否则「能不能配」与「运行时有没有实现」会各说一套，前端放行了运行时却 Unsupported。
+pub fn supports_capability(provider_type: ProviderType, capability: ModelCapability) -> bool {
+    if is_local_capability(provider_type, capability) {
+        return true;
+    }
+    match capability {
+        // 对话能力与协议口味无关：只要厂商有任一 chat 实现就成立（flavor 是变体选择）
+        ModelCapability::Agent => chat_provider(provider_type, false).is_some(),
+        ModelCapability::Embedding => embedding_provider(provider_type).is_some(),
+        ModelCapability::Decision => decision_provider(provider_type).is_some(),
+        ModelCapability::Asr => asr_provider(provider_type).is_some(),
+        ModelCapability::Tts => tts_provider(provider_type).is_some(),
+    }
+}
+
+/// 该厂商支持的全部能力（供前端「先选提供商 → 再选能力」过滤可选值）
+pub fn supported_capabilities(provider_type: ProviderType) -> Vec<ModelCapability> {
+    ALL_CAPABILITIES
+        .iter()
+        .copied()
+        .filter(|capability| supports_capability(provider_type, *capability))
+        .collect()
+}
+
+/// 完整能力矩阵：每个厂商 → 其支持的能力集合
+pub fn provider_capability_matrix() -> Vec<(ProviderType, Vec<ModelCapability>)> {
+    ALL_PROVIDER_TYPES
+        .iter()
+        .map(|pt| (*pt, supported_capabilities(*pt)))
+        .collect()
 }
 
 #[cfg(test)]

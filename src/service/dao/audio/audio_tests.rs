@@ -127,7 +127,7 @@ fn asr_provider() -> ModelProviderPo {
     provider(
         ModelCapability::Asr,
         Some("https://asr.example.invalid"),
-        r#"{"protocol":"dashscope_native"}"#,
+        r#"{}"#,
     )
 }
 
@@ -136,7 +136,7 @@ fn tts_provider() -> ModelProviderPo {
     provider(
         ModelCapability::Tts,
         Some("https://tts.example.invalid"),
-        r#"{"voice":"Cherry","protocol":"dashscope_native"}"#,
+        r#"{"voice":"Cherry"}"#,
     )
 }
 
@@ -226,7 +226,7 @@ async fn asr_url_absorbs_trailing_slash_in_base_url() {
     let po = provider(
         ModelCapability::Asr,
         Some("https://asr.example.invalid/"),
-        r#"{"protocol":"dashscope_native"}"#,
+        r#"{}"#,
     );
     let gateway = AsrDaoImpl::new(po, fake.clone());
     gateway.transcribe(b"x").await.expect("必须成功");
@@ -247,11 +247,7 @@ async fn asr_url_absorbs_trailing_slash_in_base_url() {
 #[tokio::test]
 async fn asr_missing_base_url_is_config_invalid_and_sends_nothing() {
     let fake = FakeTransport::new(vec![]);
-    let po = provider(
-        ModelCapability::Asr,
-        None,
-        r#"{"protocol":"dashscope_native"}"#,
-    );
+    let po = provider(ModelCapability::Asr, None, r#"{}"#);
     let gateway = AsrDaoImpl::new(po, fake.clone());
 
     let error = gateway
@@ -270,11 +266,7 @@ async fn asr_missing_base_url_is_config_invalid_and_sends_nothing() {
 #[tokio::test]
 async fn asr_blank_base_url_is_config_invalid_and_sends_nothing() {
     let fake = FakeTransport::new(vec![]);
-    let po = provider(
-        ModelCapability::Asr,
-        Some("   "),
-        r#"{"protocol":"dashscope_native"}"#,
-    );
+    let po = provider(ModelCapability::Asr, Some("   "), r#"{}"#);
     let gateway = AsrDaoImpl::new(po, fake.clone());
 
     let error = gateway
@@ -289,11 +281,7 @@ async fn asr_blank_base_url_is_config_invalid_and_sends_nothing() {
 #[tokio::test]
 async fn tts_missing_base_url_is_config_invalid_and_sends_nothing() {
     let fake = FakeTransport::new(vec![]);
-    let po = provider(
-        ModelCapability::Tts,
-        None,
-        r#"{"voice":"Cherry","protocol":"dashscope_native"}"#,
-    );
+    let po = provider(ModelCapability::Tts, None, r#"{"voice":"Cherry"}"#);
     let gateway = TtsDaoImpl::new(po, fake.clone());
 
     let error = gateway
@@ -319,7 +307,7 @@ async fn asr_times_out_with_dedicated_error_variant() {
     let po = provider(
         ModelCapability::Asr,
         Some("https://asr.example.invalid"),
-        r#"{"timeout_ms":50,"protocol":"dashscope_native"}"#,
+        r#"{"timeout_ms":50}"#,
     );
     let gateway = AsrDaoImpl::new(po, fake.clone());
 
@@ -342,7 +330,7 @@ async fn tts_times_out_with_dedicated_error_variant() {
     let po = provider(
         ModelCapability::Tts,
         Some("https://tts.example.invalid"),
-        r#"{"voice":"Cherry","timeout_ms":50,"protocol":"dashscope_native"}"#,
+        r#"{"voice":"Cherry","timeout_ms":50}"#,
     );
     let gateway = TtsDaoImpl::new(po, fake.clone());
 
@@ -499,113 +487,6 @@ async fn tts_truncated_stream_is_an_error() {
 //
 // 与 O2 同一纪律：`calls()==0` 是断言，不是推理（不能写「因为早退所以自然为 0」）。
 
-// ==================== 红线 1 · 协议必须显式且必须匹配能力 ====================
-
-/// 红线 2：语音 provider **无 `config.protocol`** ⇒ 硬失败，**零请求**。
-///
-/// 为什么这条必须是硬失败而不是「默认走原生族」：默认值会让「配置没写」与
-/// 「配置写对了」在行为上不可区分，而两者的排障结论完全不同。更关键的是
-/// 默认选错一族的后果不对称——打兼容族端点时下游可能仍回 2xx（一个与音频
-/// 无关的 JSON），表现为「改了配置没反应」，比 400 更难查。
-#[tokio::test]
-async fn asr_missing_protocol_is_config_invalid_and_sends_nothing() {
-    let fake = FakeTransport::new(vec![]);
-    let po = provider(
-        ModelCapability::Asr,
-        Some("https://asr.example.invalid"),
-        "{}",
-    );
-    let gateway = AsrDaoImpl::new(po, fake.clone());
-
-    let error = gateway
-        .transcribe(b"x")
-        .await
-        .expect_err("协议缺失必须报错，不得静默默认");
-    assert_eq!(error.code, ErrorCode::ConfigInvalid, "实际 {error:?}");
-    assert_eq!(
-        error
-            .field
-            .as_ref()
-            .and_then(|f| f.extra.get("kind"))
-            .and_then(|v| v.as_str()),
-        Some("missing_protocol"),
-        "必须是可判别的 missing_protocol，实际 {error:?}"
-    );
-    assert_eq!(fake.calls(), 0, "协议校验失败时不得发出任何请求");
-}
-
-/// 红线 2 的 TTS 侧（与 ASR 对称）
-#[tokio::test]
-async fn tts_missing_protocol_is_config_invalid_and_sends_nothing() {
-    let fake = FakeTransport::new(vec![]);
-    let po = provider(
-        ModelCapability::Tts,
-        Some("https://tts.example.invalid"),
-        r#"{"voice":"Cherry"}"#,
-    );
-    let gateway = TtsDaoImpl::new(po, fake.clone());
-
-    let error = gateway
-        .synthesize("你好")
-        .await
-        .expect_err("协议缺失必须报错");
-    assert_eq!(error.code, ErrorCode::ConfigInvalid);
-    assert_eq!(fake.calls(), 0);
-}
-
-/// 红线 1：**配错协议不得软降级**——ASR 配成兼容族 ⇒ 可判别错误 + 零请求。
-///
-/// 软降级（自动改走原生族）看似友好，实际会让「界面上选的是 A、发出去的是 B」
-/// 长期隐身在配置里；而用户改这个字段的唯一目的就是让它生效。
-#[tokio::test]
-async fn asr_with_compatible_protocol_is_rejected_not_silently_downgraded() {
-    let fake = FakeTransport::new(vec![]);
-    let po = provider(
-        ModelCapability::Asr,
-        Some("https://asr.example.invalid"),
-        r#"{"protocol":"openai_compatible"}"#,
-    );
-    let gateway = AsrDaoImpl::new(po, fake.clone());
-
-    let error = gateway
-        .transcribe(b"x")
-        .await
-        .expect_err("ASR 配兼容族协议必须报错");
-    assert_eq!(
-        error
-            .field
-            .as_ref()
-            .and_then(|f| f.extra.get("kind"))
-            .and_then(|v| v.as_str()),
-        Some("protocol_mismatch"),
-        "实际 {error:?}"
-    );
-    assert_eq!(fake.calls(), 0, "协议不匹配时不得发出任何请求");
-}
-
-/// 红线 1 的 TTS 侧
-#[tokio::test]
-async fn tts_with_compatible_protocol_is_rejected_not_silently_downgraded() {
-    let fake = FakeTransport::new(vec![]);
-    let po = provider(
-        ModelCapability::Tts,
-        Some("https://tts.example.invalid"),
-        r#"{"voice":"Cherry","protocol":"openai_compatible"}"#,
-    );
-    let gateway = TtsDaoImpl::new(po, fake.clone());
-
-    let error = gateway.synthesize("你好").await.expect_err("必须报错");
-    assert_eq!(
-        error
-            .field
-            .as_ref()
-            .and_then(|f| f.extra.get("kind"))
-            .and_then(|v| v.as_str()),
-        Some("protocol_mismatch")
-    );
-    assert_eq!(fake.calls(), 0);
-}
-
 /// O7：`config.voice` 缺失 → `ConfigInvalid` **且 `calls()==0`**（不发出畸形请求）
 #[tokio::test]
 async fn tts_missing_voice_is_config_invalid_and_sends_nothing() {
@@ -615,7 +496,7 @@ async fn tts_missing_voice_is_config_invalid_and_sends_nothing() {
     let po = provider(
         ModelCapability::Tts,
         Some("https://tts.example.invalid"),
-        r#"{"protocol":"dashscope_native"}"#,
+        r#"{}"#,
     );
     let gateway = TtsDaoImpl::new(po, fake.clone());
 
@@ -638,7 +519,7 @@ async fn tts_blank_voice_is_config_invalid_and_sends_nothing() {
     let po = provider(
         ModelCapability::Tts,
         Some("https://tts.example.invalid"),
-        r#"{"voice":"   ","protocol":"dashscope_native"}"#,
+        r#"{"voice":"   "}"#,
     );
     let gateway = TtsDaoImpl::new(po, fake.clone());
 
@@ -704,7 +585,7 @@ async fn compat_suffix_in_base_url_is_normalized_not_double_prefixed() {
     let po = provider(
         ModelCapability::Tts,
         Some("https://audio.example.invalid/compatible-mode/v1"),
-        r#"{"voice":"longanhuan_v3.6","protocol":"dashscope_native"}"#,
+        r#"{"voice":"longanhuan_v3.6"}"#,
     );
     let gateway = TtsDaoImpl::new(po, fake.clone());
 

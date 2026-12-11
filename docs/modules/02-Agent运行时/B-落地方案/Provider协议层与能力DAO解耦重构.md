@@ -24,8 +24,8 @@ related:
 | 维度 | 语义 | 载体 | 现状 |
 |---|---|---|---|
 | 能力 capability | 业务如何使用（决策/对话/向量/耳朵/嘴巴） | `ModelCapability` | ✅ 已独立 |
-| 协议 protocol | 按什么 wire 协议/端点族适配下游 | `config.api_flavor` / `config.protocol` | ✅ 已独立、配置驱动 |
-| 厂商 provider | 是谁、凭据归谁 | `ProviderType` | ❌ 混入了协议语义 |
+| 协议 protocol | 按什么 wire 协议/端点族适配下游 | ✅ 由 provider 实现决定 | ✅ 收敛进 provider（`config.protocol` 已删除） |
+| 厂商 provider | 是谁、凭据归谁 | `ProviderType` | ✅ 纯身份标签 |
 
 三处焊死点违反「能力 = 协议交互 → 一个 gateway；provider = 该能力线里的实现选择」：
 
@@ -53,7 +53,11 @@ related:
 - `pkg/provider` 基建层：**不依赖 service/dao**（现状协议实现只依赖 models/pkg/common，已核实），不带业务逻辑（打点留在 DAO/DAL）。
 - provider struct 实现哪几个能力 trait，就具备哪几种能力 —— 能力集合由类型系统表达，不再运行时 `match` 猜。
 - Rust 无继承：用 **trait 默认方法 + 组合** 实现「继承基础实现 + override」；特殊 provider 可先调默认再改 path/参数（模板方法）。
-- `api_flavor`（Responses/ChatCompletions）和 `protocol`（兼容族/原生族）**保留**，降级为 provider struct 内部的协议变体选择，能力 DAO 不感知。存量数据零迁移。
+- `api_flavor`（Responses/ChatCompletions）**保留**：那是同一厂商的同一能力真的有两套 chat 协议，属于 provider 内部的变体选择，DAO 不感知。
+- **`config.protocol` 已删除**（2026-12-11 终裁）：协议由「厂商 = 哪套实现」决定，不需要用户再选一次。
+  语音能力当前只有 DashScope 原生族一个实现，`openai_compatible` 分支此前只会报 `protocol_mismatch`——
+  一个只有唯一正确值的配置项，本质是把实现细节泄漏成用户负担。新增异协议厂商时加 provider struct +
+  分发表一行即可，不需要复活配置字段。存量 config JSON 里的 `"protocol"` 键由 serde 忽略，无迁移。
 
 ## 能力 trait 分布
 
@@ -87,6 +91,20 @@ related:
   - 收益：加新语音厂商只加 pkg/provider 的 provider struct + 分发表加一行，DAO 与消费方零改动。
 - **P4 收敛** ✅：base_url 豁免收敛到 `requires_http_transport(provider_type)` 单一事实源（create/update/initialize 三处调用）；Jev panic 与 FastEmbed 静默 fallback 均改为入口 `Unsupported` 自检。
 - **P5 验证** ✅：fmt/clippy/make ci/inline-test-lint 全绿；wiki 索引；工作日志；commit（不 push）。
+- **P6 去协议字段 + 能力矩阵** ✅（2026-12-11 追加）：
+  - 删除 `AudioProtocol` 枚举、`ModelCapability::requires_explicit_protocol`、`ModelProviderConfig.protocol` 与 `resolve_protocol`、API DTO/handler 的四处 `protocol`、`pkg/provider/audio` 的协议校验与 `protocol_mismatch`。
+  - `pkg/provider` 新增能力矩阵单一事实源：`supports_capability` / `supported_capabilities` / `provider_capability_matrix`
+    （判据 = **协议分发表 ∪ 本地能力表**，不另写映射表）。
+  - 新增 `GET /api/v1/finance/model-providers/capabilities` 输出矩阵；`create_model_provider` 用 `supports_capability` 做组合校验（客户端绕过前端也能挡住）。
+    初始化向导（`initialize_system`）**不套用**该矩阵：它保留 FastEmbed「本地嵌入免填 base_url」这一既有约定（已有集成测试锁定），
+    属历史路径，不在本次收敛范围内。
+  - 前端创建表单改为**先选提供商 → 再选能力**（能力下拉只渲染矩阵给出的项，并显示「当前组合可用」），删除协议下拉与「能力 → 自动改厂商」的反向纠正；详情页删除协议展示/编辑。
+  - 本地厂商特例：FastEmbed 是进程内向量化，**没有 wire 协议**，因此不在任何能力分发表里。矩阵若只查分发表，
+    它就会被判成「无任何能力」而创建入口直接拒掉——把「没有协议」误判成「没有实现」，还与 `requires_http_transport`
+    豁免它 base_url 的语义自相矛盾（初始化向导、`model_provider_embedding_test` 整卷用例都依赖「FastEmbed 可配」）。
+    故新增 `LOCAL_CAPABILITIES` 本地能力表（当前仅 `FastEmbed × Embedding`），与分发表取并集得矩阵；
+    走 HTTP 的厂商不得进入本表（`local_capabilities_are_not_in_dispatch_tables` 锁死）。
+    本地引擎（`fastembed` crate 已在依赖里、`FastEmbedCortexDao` 尚未落地）接入后，`embedding_provider` 才需要给出实现。
 
 ## 实测记录
 
@@ -97,7 +115,7 @@ related:
 ## 红线
 
 - ❌ 不改 DB 枚举 `#[repr(i32)]` 判别值（尾部追加约束）。
-- ❌ 不新增协议配置字段；已有 `api_flavor`/`protocol` 只降级不删除。
+- ❌ 不再引入「协议」配置字段：协议由 provider 实现决定（同一 provider 有两套协议时在 provider 内部做变体选择，如 `api_flavor`）。
 - ❌ `pkg/provider` 不依赖 `service/dao|dal|domain`；打点/业务归一化不进协议层。
 - ❌ 统计打点数量与口径不变（一次 HTTP 一条事件）。
 - ✅ 每阶段编译通过、测试不回归；`#[cfg(test)] mod` 放文件末尾；inline test 单文件 ≤200 行。

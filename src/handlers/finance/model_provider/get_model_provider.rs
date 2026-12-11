@@ -78,7 +78,6 @@ pub async fn get_model_provider(
         // 思考强度（0–100）：None=未配置（不启用该字段）
         thinking_intensity: config.thinking_intensity,
         // 音色（仅 Tts 有意义）：None=未配置
-        protocol: config.protocol,
         voice: config.voice.clone(),
         stats: provider.stats,
     })

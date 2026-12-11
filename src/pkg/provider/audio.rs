@@ -18,12 +18,15 @@
 //!
 //! # 一次 transcribe / synthesize 的分步
 //!
-//! - 步 0：协议校验（红线 1）—— ASR/TTS 只承载 DashScope 原生族，配错在发字节前判死；
-//! - 步 1：base_url 校验（红线 3）—— 无缺省兜底，失败时 transport 一次都不调用；
-//! - 步 2：codec 组报文（纯函数）；
-//! - 步 3：transport 发包（唯一 IO 点，带预算守卫）；
-//! - 步 4：状态码判定（非 2xx 带 status 返回）；
-//! - 步 5：codec 解码（含 SSE 半包重组、seq 按流序重编、截断帧检测）。
+//! - 步 0：base_url 校验（红线 3）—— 无缺省兜底，失败时 transport 一次都不调用；
+//! - 步 1：codec 组报文（纯函数）；
+//! - 步 2：transport 发包（唯一 IO 点，带预算守卫）；
+//! - 步 3：状态码判定（非 2xx 带 status 返回）；
+//! - 步 4：codec 解码（含 SSE 半包重组、seq 按流序重编、截断帧检测）。
+//!
+//! 协议由 provider 决定：`DashScopeProvider` 即 DashScope 原生族（`/api/v1/services/...`），
+//! 不需要额外配置位。另一个厂商若走不同报文形状，就新加一个 provider struct 并 override
+//! 本模块对应方法，能力 DAO 与配置层都不用改。
 //!
 //! 判据落位：**O1** 报文形状 / **O2** base_url 不兜底 / **O3** 超时 / **O4** 非 200 /
 //! **O5** malformed 解码 / **O7** voice 必填 / **O8** 空文本零请求。
@@ -36,7 +39,6 @@ use crate::pkg::adapter::audio::{
 use crate::pkg::provider::audio_transport::{
     AudioHttpBody, AudioHttpRequest, AudioHttpResponse, AudioTransport,
 };
-use common::enums::{AudioProtocol, ModelCapability};
 use common::error::{Error, ErrorCode, ErrorField, Result};
 use serde_json::Value;
 use std::time::Duration;
@@ -59,26 +61,6 @@ fn kind_error(kind: &str, code: ErrorCode, message: String) -> Error {
     let mut field = ErrorField::new();
     field.insert("kind".to_string(), Value::String(kind.to_string()));
     Error::new(code, message).with_field(field)
-}
-
-/// 解析 provider 的出站协议（唯一取值入口，红线 1）
-///
-/// 协议必须来自显式配置，不从 `base_url` 字符串推断。语音能力缺省即 `ConfigInvalid`。
-/// 把「config 解析失败」与「协议字段缺失」收敛成同一个可判别错误
-/// （`field.kind == "missing_protocol"`）。
-pub(crate) fn resolve_protocol(
-    provider: &ModelProviderPo,
-    capability: ModelCapability,
-    capability_label: &str,
-) -> Result<AudioProtocol> {
-    match provider.config().resolve_protocol(capability) {
-        Ok(protocol) => Ok(protocol),
-        Err(message) => Err(kind_error(
-            "missing_protocol",
-            ErrorCode::ConfigInvalid,
-            format!("{capability_label}：{message}"),
-        )),
-    }
 }
 
 /// 解析 provider 的 base_url（红线 3：三套语音端点全显式必填，无缺省兜底）
@@ -207,30 +189,6 @@ fn ensure_success_status(response: &AudioHttpResponse, operation: &str) -> Resul
     Err(error)
 }
 
-/// 协议与能力不匹配的统一错误（红线 1 的可判定出口，不做软降级）
-fn protocol_mismatch(
-    capability_label: &str,
-    configured: AudioProtocol,
-    required: AudioProtocol,
-) -> Error {
-    let mut error = kind_error(
-        "protocol_mismatch",
-        ErrorCode::ConfigInvalid,
-        format!(
-            "{capability_label} 配置的协议是 {configured}，但该能力的报文形状只有 \
-             {required} 一族支持；请改选协议或换一条 provider"
-        ),
-    );
-    if let Some(field) = error.field.as_mut() {
-        field.insert(
-            "configured".to_string(),
-            Value::String(configured.to_string()),
-        );
-        field.insert("required".to_string(), Value::String(required.to_string()));
-    }
-    error
-}
-
 // ==================== 协议实现：ASR ====================
 
 /// DashScope 原生 ASR：一段音频字节 → 一段文本
@@ -239,23 +197,13 @@ pub(crate) async fn transcribe(
     provider: &ModelProviderPo,
     audio: &[u8],
 ) -> Result<AsrTranscript> {
-    // 步 0：红线 1 —— 协议必须显式且必须是原生族
-    let protocol = resolve_protocol(provider, ModelCapability::Asr, "ASR")?;
-    if protocol != AudioProtocol::DashScopeNative {
-        return Err(protocol_mismatch(
-            "ASR",
-            protocol,
-            AudioProtocol::DashScopeNative,
-        ));
-    }
-
-    // 步 1：红线 3 —— base_url 必填，transport 一次都不会被调用
+    // 步 0：红线 3 —— base_url 必填，transport 一次都不会被调用
     let base_url = resolve_base_url(provider, "ASR")?;
 
-    // 步 2：纯函数组报文
+    // 步 1：纯函数组报文
     let body = encode_asr_request(provider, audio);
 
-    // 步 3：唯一 IO 点（带预算守卫）
+    // 步 2：唯一 IO 点（带预算守卫）
     let request = AudioHttpRequest {
         method: "POST",
         url: format!("{base_url}{ASR_PATH}"),
@@ -264,10 +212,10 @@ pub(crate) async fn transcribe(
     };
     let response = send_with_timeout(transport, request, resolve_timeout(provider), "识别").await?;
 
-    // 步 4：状态码判定（O4）
+    // 步 3：状态码判定（O4）
     ensure_success_status(&response, "识别")?;
 
-    // 步 5：解码（O5）
+    // 步 4：解码（O5）
     decode_asr_response(&response.body)
 }
 
@@ -286,23 +234,13 @@ pub(crate) async fn synthesize(
         return Ok(Vec::new());
     }
 
-    // 步 0：红线 1
-    let protocol = resolve_protocol(provider, ModelCapability::Tts, "TTS")?;
-    if protocol != AudioProtocol::DashScopeNative {
-        return Err(protocol_mismatch(
-            "TTS",
-            protocol,
-            AudioProtocol::DashScopeNative,
-        ));
-    }
-
-    // 步 1：红线 3
+    // 步 0：红线 3 —— base_url 必填，transport 一次都不会被调用
     let base_url = resolve_base_url(provider, "TTS")?;
 
-    // 步 2：codec 组报文（voice 缺失在这里就 ConfigInvalid，判据 O7）
+    // 步 1：codec 组报文（voice 缺失在这里就 ConfigInvalid，判据 O7）
     let body = encode_tts_request(provider, text)?;
 
-    // 步 3：唯一 IO 点
+    // 步 2：唯一 IO 点
     let request = AudioHttpRequest {
         method: "POST",
         url: format!("{base_url}{TTS_PATH}"),
@@ -311,10 +249,10 @@ pub(crate) async fn synthesize(
     };
     let response = send_with_timeout(transport, request, resolve_timeout(provider), "合成").await?;
 
-    // 步 4：状态码判定
+    // 步 3：状态码判定
     ensure_success_status(&response, "合成")?;
 
-    // 步 5：解码 + SSE 半包重组
+    // 步 4：解码 + SSE 半包重组
     let mut carry: Vec<u8> = Vec::new();
     let mut chunks = decode_tts_chunk(&response.body, &mut carry)?;
 

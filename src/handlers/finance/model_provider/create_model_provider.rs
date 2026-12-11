@@ -57,6 +57,18 @@ pub async fn create_model_provider(
         ));
     }
 
+    // 能力 × 厂商组合校验：**该厂商是否真的有这个能力的协议实现**。
+    // 判据唯一事实源是 `pkg::provider` 的分发表——前端按能力矩阵过滤，但客户端
+    // 可绕过，这里 fail-fast 挡住「DoubaoVision + Agent」「OpenAI + Asr」这类
+    // 组合，避免落库后在运行时才 Unsupported（旧形态正是靠前端单向约束，无后端校验）。
+    if !crate::pkg::provider::supports_capability(params.provider_type, params.capability) {
+        return Err(common::error::Error::bad_request(format!(
+            "厂商 {} 不支持 {} 能力（该能力当前无对应协议实现）；\
+             请改选厂商或能力，可调用 capabilities 接口查询可用组合",
+            params.provider_type, params.capability
+        )));
+    }
+
     let mut provider_po = ModelProviderPo::new(
         params.name.clone(),
         params.provider_type,
@@ -80,8 +92,6 @@ pub async fn create_model_provider(
         api_flavor: params.api_flavor,
         // 思考强度（0–100）落 config；None=不启用（请求体不下发该字段，保持存量行为）
         thinking_intensity: params.thinking_intensity,
-        // 协议落 config（与 provider_type 正交；语音能力缺它即配置错误，见 adapter）
-        protocol: params.protocol,
         // 音色落 config（仅 Tts 有意义）；空白串视为未配置
         voice: params
             .voice

@@ -130,14 +130,6 @@ pub async fn update_model_provider(
     provider.po.update_config(|cfg| {
         cfg.thinking_intensity = params.thinking_intensity;
     });
-    // 出站协议 partial update：None=不变更（不丢数据）。
-    // 与 voice 不同，协议**没有「清空」语义**：清空协议等于「让系统去猜哪族端点」，
-    // 那正是本单要消灭的形态，故只接受 Some(具体协议)。
-    if let Some(protocol) = params.protocol {
-        provider.po.update_config(|cfg| {
-            cfg.protocol = Some(protocol);
-        });
-    }
     // 音色 partial update：None=不变更（不丢数据）；Some(trim 后为空)=清除
     // （与 max_context_length 的 Some(0)=清除同构）。capability 在 update 请求里
     // 不可变更，故不按能力拒绝——写入对非 Tts 模型无害且不可达。

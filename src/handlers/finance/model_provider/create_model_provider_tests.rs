@@ -39,7 +39,12 @@ fn request_with_voice(
 ) -> CreateModelProviderRequest {
     CreateModelProviderRequest {
         name: format!("测试-{capability:?}-{voice:?}"),
-        provider_type: ProviderType::Qwen,
+        // 厂商随能力取一个**真实可用**的组合：Decision 目前只有 Jev，其余用 Qwen。
+        // 夹具不能再用「Qwen + Decision」——组合校验会先于被测的上下文校验拦下。
+        provider_type: match capability {
+            ModelCapability::Decision => ProviderType::Jev,
+            _ => ProviderType::Qwen,
+        },
         capability,
         model_name: "qwen-audio-3.0-tts-plus".to_string(),
         api_key: "sk-test".to_string(),
@@ -51,12 +56,6 @@ fn request_with_voice(
         supports_vision: None,
         api_flavor: None,
         thinking_intensity: None,
-        // 语音能力必须显式协议（缺它 adapter 会硬失败）；其余能力走缺省。
-        // 这里跟随能力真值而非恒 None，是为了让本夹具在「创建后再调用」的用例里
-        // 也能走通——恒 None 会让 Tts/Asr 用例在 adapter 侧撞配置错误。
-        protocol: capability
-            .requires_explicit_protocol()
-            .then_some(::common::enums::AudioProtocol::DashScopeNative),
         voice: voice.map(str::to_string),
     }
 }

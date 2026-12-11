@@ -3,7 +3,7 @@
   "schema": 1,
   "note": "机器可读知识库索引，由 `make wiki-index` 重建，请勿手工编辑。path 相对 docs/modules/；status 只从文档显式信号推导，未标注表示需人工确认。",
   "total": 685,
-  "total_bytes": 14507711,
+  "total_bytes": 14509683,
   "modules": [
     {
       "id": "00-总览与架构",
@@ -952,7 +952,7 @@
           "path": "02-Agent运行时/B-落地方案/Provider协议层与能力DAO解耦重构.md",
           "name": "Provider协议层与能力DAO解耦重构",
           "title": "Provider 协议层与能力 DAO 解耦重构",
-          "bytes": 8179,
+          "bytes": 10151,
           "status": "已完成",
           "scope": [
             "src/pkg/provider/**",

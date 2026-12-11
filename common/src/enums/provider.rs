@@ -178,21 +178,6 @@ impl ModelCapability {
         matches!(self, ModelCapability::Tts)
     }
 
-    /// 该能力的端点族是否**不唯一**（⇒ `config.protocol` 必须显式配置）
-    ///
-    /// 判据：引入 `AudioProtocol` 之前，这个能力在该组织**事实上只走过一族端点**吗？
-    /// - Agent / Embedding / Decision：只走过 `openai_compatible` 族
-    ///   （`/chat/completions`、`/responses`、`/embeddings`）⇒ 缺省可沿用该历史事实。
-    /// - Asr / Tts：DashScope 原生族与兼容族**都可承载**（同一 host 两套口径），
-    ///   缺省必须硬失败——静默选一族就会打到错误路径族，而下游只回空体 400。
-    ///
-    /// ⚠️ 这不是「按能力猜协议」：它回答的是「这个能力有没有唯一的既成事实」，
-    /// 而不是「这个能力大概该用哪个」。猜的五种能力全都猜错才叫猜；这里
-    /// Agent/Embedding/Decision 的答案是**可核对的历史**，Asr/Tts 的答案是「无从判断」。
-    pub fn requires_explicit_protocol(&self) -> bool {
-        matches!(self, ModelCapability::Asr | ModelCapability::Tts)
-    }
-
     /// 该能力是否**需要 token 上下文窗口**（`max_context_length` 必填）
     ///
     /// 判据的唯一事实源：创建/更新 handler 的校验与快照导入校验都调本方法，
@@ -282,69 +267,6 @@ pub enum ChatApiFlavor {
     /// 拆分为独立的 `ResponsesCortexDao`。
     #[default]
     Responses,
-}
-
-/// 出站协议（**跨能力**的 wire 协议维度）
-///
-/// # 为什么它与 `ProviderType` 正交
-///
-/// `ProviderType` 回答「哪家厂商 / 凭据归谁」；`AudioProtocol` 回答「这条请求按
-/// 哪种报文形状发出去」。同一家（如 Qwen / Token Plan）在同一 host 上同时提供
-/// **两套互不兼容**的口径：
-///
-/// - `{host}/compatible-mode/v1/...`：OpenAI 兼容（chat/completions、responses）
-/// - `{host}/api/v1/services/...`：DashScope 原生（语音、图像、视频生成）
-///
-/// 两者**不可混拼**：把 `/compatible-mode/v1` 当 base 再拼 `/api/v1/services/...`
-/// 会得到 `.../compatible-mode/v1/api/v1/services/...`，下游回「url error」或
-/// 空体 400 且不指向根因（2026-12-11 真实端点实测）。
-///
-/// 因此协议**不能**靠 base_url 字符串猜，必须是 provider 上的显式配置项 +
-/// 代码里的显式分派（红线 1）。
-///
-/// # 为什么不是 `ProviderType` 的新变体
-///
-/// 新增 `QwenDashscope` / `QwenCompatible` 会把「实例」与「协议」焊死：同账号
-/// 双口径就得建两条 provider 记录、两份 api_key、两份配额与启用状态，而它们的
-/// 凭据与厂商完全一样。判据句：**换协议时要不要换凭据？** 不要 ⇒ 协议不是厂商。
-///
-/// # 与 `ChatApiFlavor` 的关系
-///
-/// `ChatApiFlavor` 是**对话面**的协议细分（Responses / ChatCompletions，二者共用
-/// `/v1` 根与同一套鉴权，差异在请求体与事件模型）；本枚举是**跨能力**的端点族
-/// 划分（兼容族 / 原生族 / WS 族）。二者不是一回事，不合并：对话模型的两个
-/// flavor 仍归 `ChatApiFlavor` 管，本枚举只回答「走兼容族还是原生族」。
-///
-/// serde 线上取值契约：`"openai_compatible"` / `"dashscope_native"`。
-///
-/// ⚠️ **逐变体显式 `rename`，不能用 `rename_all = "snake_case"`**：
-/// serde 的 snake_case 会在驼峰边界插下划线，`DashScopeNative` 会变成
-/// `"dash_scope_native"`、`OpenAiCompatible` 变成 `"open_ai_compatible"`——
-/// 与用户手填的 `dashscope_native` 差一个下划线，读取时静默解析失败
-/// （反序列化报错被上层当成「字段缺失」）。本仓既有教训：契约要对得上
-/// **下游/用户实际会写的字符串**，不是「看起来像 snake_case」。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub enum AudioProtocol {
-    /// OpenAI 兼容族：`{base}/chat/completions`、`{base}/responses`、`{base}/embeddings`
-    ///
-    /// 覆盖 Agent / Embedding / Decision（`decision-model` 亦走兼容族）。
-    #[serde(rename = "openai_compatible")]
-    OpenAiCompatible,
-    /// DashScope 原生族：`{base}/api/v1/services/...`
-    ///
-    /// 覆盖 Asr（`aigc/multimodal-generation/generation`）与
-    /// Tts（`audio/tts/SpeechSynthesizer`）。二者 base 只含 host+scheme。
-    #[serde(rename = "dashscope_native")]
-    DashScopeNative,
-}
-
-impl fmt::Display for AudioProtocol {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            AudioProtocol::OpenAiCompatible => write!(f, "openai_compatible"),
-            AudioProtocol::DashScopeNative => write!(f, "dashscope_native"),
-        }
-    }
 }
 
 #[cfg(test)]
@@ -545,43 +467,5 @@ mod cerebellum_variant_tests {
             serde_json::to_string(&ModelCapability::Decision).unwrap(),
             "\"Decision\""
         );
-    }
-}
-
-#[cfg(test)]
-mod audio_protocol_tests {
-    use super::*;
-
-    #[test]
-    fn audio_protocol_serde_roundtrip() {
-        // 锁定线上取值契约：snake_case
-        assert_eq!(
-            serde_json::to_string(&AudioProtocol::OpenAiCompatible).unwrap(),
-            "\"openai_compatible\""
-        );
-        assert_eq!(
-            serde_json::to_string(&AudioProtocol::DashScopeNative).unwrap(),
-            "\"dashscope_native\""
-        );
-        for p in [
-            AudioProtocol::OpenAiCompatible,
-            AudioProtocol::DashScopeNative,
-        ] {
-            let s = serde_json::to_string(&p).unwrap();
-            let back: AudioProtocol = serde_json::from_str(&s).unwrap();
-            assert_eq!(back, p);
-        }
-    }
-
-    /// 红线 2 的类型侧证据：**未知协议名必须反序列化失败，不得静默落兼容**。
-    ///
-    /// 这个枚举刻意不 derive `Default`（对比 `ChatApiFlavor` 有 Default）：
-    /// 协议缺失是「配置没写」而不是「用哪个都行」，静默兜底正是 AMan 这次
-    /// 踩的形态（填了兼容地址，代码猜成原生、或反之）。
-    #[test]
-    fn unknown_audio_protocol_value_is_rejected() {
-        assert!(serde_json::from_str::<AudioProtocol>("\"daschope_native\"").is_err());
-        assert!(serde_json::from_str::<AudioProtocol>("\"\"").is_err());
-        assert!(serde_json::from_str::<AudioProtocol>("null").is_err());
     }
 }

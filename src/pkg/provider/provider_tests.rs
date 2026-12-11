@@ -93,17 +93,98 @@ fn local_vendors_have_no_audio_protocol() {
 
 #[test]
 fn audio_capabilities_share_the_same_dispatch_table() {
-    // 耳朵与嘴巴是两条独立能力 trait，但当前 provider 集合一致；
-    // 锁死这张表，避免将来某厂商只加了一半能力而无人察觉。
+    // 耳朵与嘴巴是两条独立能力 trait，但**当前**只有 DashScope 原生族一个实现
+    // （Qwen，见 pkg::provider::audio）。这张表即能力矩阵里 Asr/Tts 两列；
+    // 将来某厂商只加了一半能力时，本测试会立刻发现。
+    assert!(asr_provider(ProviderType::Qwen).is_some());
+    assert!(tts_provider(ProviderType::Qwen).is_some());
     for pt in [
         ProviderType::OpenAI,
         ProviderType::DeepSeek,
-        ProviderType::Qwen,
         ProviderType::Doubao,
         ProviderType::Ollama,
         ProviderType::Custom,
+        ProviderType::FastEmbed,
+        ProviderType::DoubaoVision,
+        ProviderType::Jev,
     ] {
-        assert!(asr_provider(pt).is_some(), "{pt:?} 应有耳朵实现");
-        assert!(tts_provider(pt).is_some(), "{pt:?} 应有嘴巴实现");
+        assert!(
+            asr_provider(pt).is_none() && tts_provider(pt).is_none(),
+            "{pt:?} 尚无语音协议实现，不得声称具备该能力"
+        );
+    }
+}
+
+#[test]
+fn capability_matrix_comes_from_dispatch_tables() {
+    // 矩阵不是另写的表：任一格必须与对应能力的协议分发表一致。
+    for pt in ALL_PROVIDER_TYPES.iter().copied() {
+        for cap in ALL_CAPABILITIES.iter().copied() {
+            assert_eq!(
+                supports_capability(pt, cap),
+                supported_capabilities(pt).contains(&cap),
+                "{pt:?} × {cap} 矩阵与支持列表必须一致"
+            );
+        }
+    }
+    // 抽样锁死几个关键结论，避免分发表被误改而矩阵静默跟着变。
+    assert!(supports_capability(
+        ProviderType::Qwen,
+        ModelCapability::Asr
+    ));
+    assert!(!supports_capability(
+        ProviderType::OpenAI,
+        ModelCapability::Asr
+    ));
+    assert!(supports_capability(
+        ProviderType::Jev,
+        ModelCapability::Decision
+    ));
+    assert!(!supports_capability(
+        ProviderType::Jev,
+        ModelCapability::Agent
+    ));
+    // FastEmbed 是本地引擎：本地能力表声明了 Embedding，但**不在**远程协议分发表里
+    // （旧形态是静默 fallback 到 openai_compatible，拿空 base_url 走 HTTP）。
+    // 两条同时成立才正确：「可配置」靠本地能力表，「没有协议」靠分发表返回 None。
+    assert!(
+        supports_capability(ProviderType::FastEmbed, ModelCapability::Embedding),
+        "本地引擎能力表必须声明 FastEmbed × Embedding"
+    );
+    assert!(
+        embedding_provider(ProviderType::FastEmbed).is_none(),
+        "本地厂商不得出现在远程向量协议分发表里"
+    );
+    assert_eq!(
+        supported_capabilities(ProviderType::DoubaoVision),
+        vec![ModelCapability::Embedding],
+        "DoubaoVision 只有多模态向量能力"
+    );
+}
+
+#[test]
+fn local_capabilities_are_not_in_dispatch_tables() {
+    // 本地能力表只允许收「无 HTTP transport」的厂商：走 HTTP 的厂商若声明本地能力，
+    // 就是绕过了协议分发表——那会让「配得上」与「发得出去」再一次各说一套。
+    for (pt, cap) in LOCAL_CAPABILITIES.iter().copied() {
+        assert!(
+            !requires_http_transport(pt),
+            "{pt:?} 走 HTTP，本地能力表只收纯本地厂商"
+        );
+        assert!(
+            is_local_capability(pt, cap),
+            "{pt:?} × {cap} 必须可从本地能力表查到"
+        );
+    }
+    // 反向：本地厂商的每条能力都必须能被 supports_capability 观察到（不能只在表里躺着）
+    for pt in ALL_PROVIDER_TYPES.iter().copied() {
+        if requires_http_transport(pt) {
+            continue;
+        }
+        for (local_pt, cap) in LOCAL_CAPABILITIES.iter().copied() {
+            if local_pt == pt {
+                assert!(supports_capability(pt, cap));
+            }
+        }
     }
 }

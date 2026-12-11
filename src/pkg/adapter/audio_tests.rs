@@ -129,10 +129,7 @@ fn asr_request_encodes_model_and_audio_data_url() {
 /// 对 asr-flash 的可用性零信息量。
 #[test]
 fn asr_request_always_carries_parameters_format_because_downstream_400s_without_it() {
-    let po = provider(
-        "qwen-audio-3.0-asr-flash",
-        r#"{"protocol":"dashscope_native"}"#,
-    );
+    let po = provider("qwen-audio-3.0-asr-flash", r#"{}"#);
     let body = encode_asr_request(&po, b"RIFF-fake-wav-bytes");
 
     let format = body
