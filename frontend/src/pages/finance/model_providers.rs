@@ -22,8 +22,8 @@ use common::api::{
     SwitchEmbeddingProviderRequest,
 };
 use common::enums::{
-    ChatApiFlavor, ModelAccessMode, ModelCapability, ModelProviderStatus, ProviderType,
-    ThinkingIntensity,
+    AudioProtocol, ChatApiFlavor, ModelAccessMode, ModelCapability, ModelProviderStatus,
+    ProviderType, ThinkingIntensity,
 };
 use dioxus_router::Link;
 
@@ -42,6 +42,15 @@ pub fn FinanceModelProviders() -> Element {
     let mut new_supports_vision = use_signal(|| false); // 批5-P2：vision 能力开关（创建 Modal，默认不勾选）
     // 协议口味：默认 Responses（平台主线；与 ChatApiFlavor::default() 同语义）
     let mut new_api_flavor = use_signal(|| ChatApiFlavor::Responses);
+    // 出站协议（跨能力）：**默认 None = 不替用户选**。语音能力必须由用户显式选定，
+    // 「默认替它选一族」正是本单要消灭的形态（缺省猜测会打到错误路径族，
+    // 下游只回 400 空体，且不指向根因）。
+    let mut new_protocol = use_signal(|| None::<AudioProtocol>);
+    let new_protocol_str = match new_protocol() {
+        Some(AudioProtocol::OpenAiCompatible) => "openai_compatible",
+        Some(AudioProtocol::DashScopeNative) => "dashscope_native",
+        None => "",
+    };
     // 思考强度：默认不启用（None = 请求体不下发该字段，保持存量行为）；
     // 启用后平台统一 0–100 分，下游六档由 Provider 配置推导
     let mut new_thinking_intensity_enabled = use_signal(|| false);
@@ -70,6 +79,20 @@ pub fn FinanceModelProviders() -> Element {
     // 且都没有对话上下文、vision、协议口味、思考强度这些「对话类」专属配置。
     let is_asr_cap = new_capability() == ModelCapability::Asr as i32;
     let is_tts_cap = new_capability() == ModelCapability::Tts as i32;
+    // 哪些能力显示「出站协议」下拉，以及各自的可选项（Task P1-C 联动表）：
+    //
+    // | 能力 | 是否显示 | 可选项 |
+    // |---|---|---|
+    // | Agent | **不显示** | 走 `api_flavor`（Responses / ChatCompletions）——那是同一族内的协议细分 |
+    // | Embedding | **不显示** | 只有 `/embeddings` 一族，无第二选项可选 |
+    // | Decision | **不显示** | `decision-model` 只走兼容族 + `/systemone`，已由 base_url 承载 |
+    // | Asr（耳朵） | **显示** | 只有 `dashscope_native` 一个值（另一族不承载该报文形状） |
+    // | Tts（嘴巴） | **显示** | 同上 |
+    //
+    // 为什么语音只有一个可选值还要显示：**让「协议未被配置」这件事在界面上可见**。
+    // 语音 provider 缺协议时 adapter 会硬失败，若界面根本不展示这个字段，用户看到
+    // 报错也无从下手；显示为单选且只有正确值，等于把「必须是它」写在界面上。
+    let show_protocol_select = is_asr_cap || is_tts_cap;
     // 「是否需要上下文窗口」的唯一前端判据（与后端 ModelCapability::requires_context_window()
     // 同口径）：只有 Agent / Decision 需要。用它替代原 `!is_embedding` 两态推论——否则
     // Asr/Tts 会被当成对话类被强制要求填上下文长度，第一次配置就卡死。
@@ -174,6 +197,10 @@ pub fn FinanceModelProviders() -> Element {
                 // 思考强度（仅对话模型有意义）：非 Agent 或未启用均传 None（不启用该能力开关）
                 thinking_intensity: (is_agent_cap && new_thinking_intensity_enabled())
                     .then(|| ThinkingIntensity::new(new_thinking_intensity())),
+                // 出站协议：语音能力必须显式（缺它 adapter 硬失败），其余能力不落盘
+                // （Agent/Embedding/Decision 的协议由各自链路决定，写进来只会被误读）。
+                protocol: show_protocol_select
+                    .then_some(new_protocol().unwrap_or(AudioProtocol::DashScopeNative)),
                 // 音色（voice）是语音合成（Tts）参数，本期创建表单不开放输入——
                 // 恒传 None（不配置），创建后再到详情页编辑设置。
                 // 注意这里是**常量**，不是 Detail 侧那条带 editing_is_tts 门的表达式：
@@ -193,6 +220,7 @@ pub fn FinanceModelProviders() -> Element {
                     new_access_mode.set(ModelAccessMode::Stream);
                     new_supports_vision.set(false); // 批5-P2：重置 vision checkbox
                     new_api_flavor.set(ChatApiFlavor::Responses); // 重置为主线协议
+                    new_protocol.set(None); // 重置为未选（语音能力必须重新显式选择）
                     new_thinking_intensity_enabled.set(false); // 重置为不启用
                     new_thinking_intensity.set(ThinkingIntensity::DEFAULT.score());
                     toast.success("创建成功");
@@ -609,6 +637,35 @@ pub fn FinanceModelProviders() -> Element {
                         option { value: "2", "小脑/决策" }
                         option { value: "3", "耳朵（语音识别）" }
                         option { value: "4", "嘴巴（语音合成）" }
+                    }
+                }
+                // 出站协议（仅语音能力可见）：DashScope 原生族 vs OpenAI 兼容族是
+                // **两套互不兼容的端点口径**，同 host 并存且不可混拼。语音能力的
+                // 报文形状只有原生族支持，故这里只有一个可选值——显示它的目的不是
+                // 「让用户选」，而是把「这个 provider 必须显式声明协议」写在界面上
+                // （缺协议时 adapter 会硬失败，界面若完全不展示，用户看到报错无从下手）。
+                if show_protocol_select {
+                    div { class: "form-control w-full",
+                        label { class: "label",
+                            span { class: "label-text font-medium", "出站协议 *" }
+                        }
+                        select {
+                            class: "select select-bordered w-full",
+                            "data-testid": "mp-create-protocol",
+                            value: "{new_protocol_str}",
+                            onchange: move |e| {
+                                new_protocol.set(match e.value().as_str() {
+                                    "dashscope_native" => Some(AudioProtocol::DashScopeNative),
+                                    "openai_compatible" => Some(AudioProtocol::OpenAiCompatible),
+                                    _ => None,
+                                });
+                            },
+                            option { value: "", "请选择（语音能力必须显式声明）" }
+                            option { value: "dashscope_native", "DashScope 原生（/api/v1/services/...）" }
+                        }
+                        p { class: "text-xs text-base-content/60",
+                            "语音走 DashScope 原生族：base_url 只填域名（如 https://<网关域名>），路径由系统拼接。选成兼容族会被 adapter 拒绝——兼容族的 /chat/completions 不承载 input_audio 报文。"
+                        }
                     }
                 }
                 if !is_embedding_cap {
@@ -1224,6 +1281,87 @@ mod capability_badge_tests {
         assert!(
             !code.contains("span { class: \"badge orz-tag badge-sm\", \"agent\" }"),
             "能力列写死 agent 的旧形态必须消失"
+        );
+    }
+}
+
+#[cfg(test)]
+mod protocol_ui_tests {
+    /// P1-C 可达性守卫：出站协议下拉**对语音能力可见、对其它能力不出现**，
+    /// 且创建提交真的把它带上（不是只加了个 signal）。
+    ///
+    /// 为什么用源码结构断言：本仓前端无 DOM 测试运行时（wasm 侧无 headless 宿主），
+    /// 而「字段已加」本身不是证据——真正要钉的是三件事同时成立：
+    /// ① 渲染门（`if show_protocol_select`）存在且只由语音能力派生；
+    /// ② 提交构造点（`protocol: show_protocol_select.then_some(...)`）存在；
+    /// ③ 下拉的 `data-testid` 唯一（可被 e2e 定位）。
+    #[test]
+    fn protocol_select_visible_only_for_voice_capabilities() {
+        let src = include_str!("model_providers.rs");
+        let code = src.split("#[cfg(test)]").next().expect("code region");
+
+        // ① 渲染门：由 is_asr_cap || is_tts_cap 派生，不是 !is_embedding 两态推论
+        assert_eq!(
+            code.matches("let show_protocol_select = is_asr_cap || is_tts_cap;")
+                .count(),
+            1,
+            "协议下拉的渲染门必须由语音能力正面派生"
+        );
+        assert_eq!(
+            code.matches("if show_protocol_select {").count(),
+            1,
+            "协议下拉必须恰好有一个渲染门"
+        );
+        // 反证：不得用「非 Embedding 即显示」这类两态推论
+        assert!(
+            !code.contains("if !is_embedding_cap && \"protocol\""),
+            "不得用两态推论决定协议下拉可见性"
+        );
+
+        // ② 提交构造点：真的把协议写进请求（不是只加了 signal）。
+        // 断言按「关键片段」而非整行：rustfmt 会把长表达式折行，整行字面量必然漂移
+        // （本测试首版就栽在这：fmt 之后该表达式被折成两行）。
+        assert!(
+            code.contains("protocol: show_protocol_select")
+                && code.contains(
+                    ".then_some(new_protocol().unwrap_or(AudioProtocol::DashScopeNative))"
+                ),
+            "创建提交必须带上 protocol 字段（按能力门有的放矢，不是恒传）"
+        );
+
+        // ③ testid 唯一，可被 e2e 定位
+        assert_eq!(
+            code.matches("\"data-testid\": \"mp-create-protocol\"")
+                .count(),
+            1,
+            "创建协议下拉必须有唯一 testid"
+        );
+
+        // 重置语义：能力切换后回到未选，避免上一条 provider 的协议被静默复用
+        assert_eq!(
+            code.matches("new_protocol.set(None);").count(),
+            1,
+            "创建成功后协议必须重置为未选"
+        );
+    }
+
+    /// 协议下拉的选项集：语音能力只列 DashScope 原生族（另一个族不承载语音报文形状）。
+    ///
+    /// 「列出唯一正确选项」不是多余——它把「必须是它」写在界面上，用户不会去找
+    /// 一个根本不存在的第二选项，也不会因为找不到就以为配好了。
+    #[test]
+    fn protocol_select_offers_native_family_for_voice() {
+        let src = include_str!("model_providers.rs");
+        let code = src.split("#[cfg(test)]").next().expect("code region");
+        assert!(
+            code.contains(
+                "option { value: \"dashscope_native\", \"DashScope 原生（/api/v1/services/...）\" }"
+            ),
+            "必须列出 DashScope 原生族选项"
+        );
+        assert!(
+            code.contains("option { value: \"\", \"请选择（语音能力必须显式声明）\" }"),
+            "必须有一个「未选」态：语音能力不能被默认替选"
         );
     }
 }

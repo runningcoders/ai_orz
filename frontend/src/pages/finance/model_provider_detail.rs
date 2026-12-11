@@ -22,7 +22,7 @@ use common::api::{
     UpdateModelProviderRequest,
 };
 use common::enums::{
-    ChatApiFlavor, ModelAccessMode, ModelCapability, ProviderType, ThinkingIntensity,
+    AudioProtocol, ChatApiFlavor, ModelAccessMode, ModelCapability, ProviderType, ThinkingIntensity,
 };
 use dioxus::prelude::*;
 use dioxus_router::{Link, use_navigator};
@@ -71,6 +71,22 @@ fn api_flavor_label(f: &ChatApiFlavor) -> &'static str {
     match f {
         ChatApiFlavor::Responses => "Responses",
         ChatApiFlavor::ChatCompletions => "Chat Completions",
+    }
+}
+
+/// protocol → select 绑定键（编辑 Modal 回显；空串 = 未配置）
+fn protocol_key(p: AudioProtocol) -> &'static str {
+    match p {
+        AudioProtocol::OpenAiCompatible => "openai_compatible",
+        AudioProtocol::DashScopeNative => "dashscope_native",
+    }
+}
+
+/// protocol → 展示文案（详情信息格徽标）
+fn protocol_label(p: AudioProtocol) -> &'static str {
+    match p {
+        AudioProtocol::OpenAiCompatible => "OpenAI 兼容",
+        AudioProtocol::DashScopeNative => "DashScope 原生",
     }
 }
 
@@ -152,6 +168,8 @@ pub fn FinanceModelProviderDetail(id: String) -> Element {
     let mut edit_thinking_intensity = use_signal(|| ThinkingIntensity::DEFAULT.score());
     // 音色（编辑 Modal 回显；仅 Tts 能力使用，其余能力不显示该输入框）
     let mut edit_voice = use_signal(String::new);
+    // 出站协议（编辑 Modal 回显；仅语音能力显示，空串 = 未配置）
+    let mut edit_protocol = use_signal(String::new);
     let mut saving_meta = use_signal(|| false);
 
     // 当前提供商是否 Embedding：编辑表单的上下文长度必填校验与标签用它。
@@ -183,6 +201,13 @@ pub fn FinanceModelProviderDetail(id: String) -> Element {
         .as_ref()
         .and_then(|r| r.as_ref().ok())
         .is_some_and(|p| p.capability.is_asr() || p.capability.is_tts());
+
+    // 当前提供商是否语音识别（Asr）：与 editing_is_tts 对称，供协议字段的能力门使用
+    let editing_is_asr = provider_res
+        .read()
+        .as_ref()
+        .and_then(|r| r.as_ref().ok())
+        .is_some_and(|p| p.capability.is_asr());
 
     // 当前提供商是否语音合成（Tts）：音色输入只在「嘴巴」下出现，Asr（耳朵）没有音色概念
     let editing_is_tts = provider_res
@@ -329,6 +354,11 @@ pub fn FinanceModelProviderDetail(id: String) -> Element {
                                     let edit_api_flavor_init = api_flavor_key(&p.api_flavor).to_string();
                                     let edit_thinking_intensity_init = p.thinking_intensity;
                                     let edit_voice_init = p.voice.clone().unwrap_or_default();
+                                    let edit_protocol_init = p
+                                        .protocol
+                                        .map(protocol_key)
+                                        .unwrap_or_default()
+                                        .to_string();
                                     rsx! {
                                         if is_enabled {
                                             button { class: "btn hud-btn btn-outline btn-sm",
@@ -426,6 +456,7 @@ pub fn FinanceModelProviderDetail(id: String) -> Element {
                                                         .map_or(ThinkingIntensity::DEFAULT.score(), |v| v.score()),
                                                 );
                                                 edit_voice.set(edit_voice_init.clone()); // 回显音色（未配置 = 空串）
+                                                edit_protocol.set(edit_protocol_init.clone()); // 回显协议
                                                 show_edit_modal.set(true);
                                             },
                                             "✏️ 编辑"
@@ -518,6 +549,19 @@ pub fn FinanceModelProviderDetail(id: String) -> Element {
                             }
                             // 音色：只在「嘴巴（Tts）」下有语义，未配置显示「跟随模型默认」。
                             // 走 is_tts() 单点门：chat_like 是「对话类」判据，Tts 不在其中。
+                            // 出站协议：语音能力（Asr/Tts）才展示；未配置显示「未配置」
+                            // 而不是隐去——「未配置」正是语音调用会硬失败的那个状态，
+                            // 必须让人在详情页上看得见。
+                            if p.capability.is_asr() || p.capability.is_tts() {
+                                div {
+                                    label { class: "label",
+                                        span { class: "label-text font-medium", "出站协议" }
+                                    }
+                                    div { class: "font-mono",
+                                        "{p.protocol.map(protocol_label).unwrap_or(\"未配置（语音调用会失败）\")}"
+                                    }
+                                }
+                            }
                             if p.capability.is_tts() {
                                 div {
                                     label { class: "label",
@@ -793,6 +837,17 @@ pub fn FinanceModelProviderDetail(id: String) -> Element {
                                     "chat_completions" => ChatApiFlavor::ChatCompletions,
                                     _ => ChatApiFlavor::Responses,
                                 };
+                                // 出站协议：空串 = 不变更（partial update 语义）。
+                                // 非语音能力不落盘（与创建侧同一口径：写进去只会被误读）。
+                                let protocol = if editing_is_asr || editing_is_tts {
+                                    match edit_protocol().as_str() {
+                                        "openai_compatible" => Some(AudioProtocol::OpenAiCompatible),
+                                        "dashscope_native" => Some(AudioProtocol::DashScopeNative),
+                                        _ => None,
+                                    }
+                                } else {
+                                    None
+                                };
                                 let api_key = if edit_api_key().is_empty() { None } else { Some(edit_api_key()) };
                                 // Base URL 不允许清空（FastEmbed 纯本地嵌入除外）：后端已无默认域名兜底，
                                 // 空值会让该 provider 的所有出站请求在运行时失败，这里前置提示
@@ -840,6 +895,8 @@ pub fn FinanceModelProviderDetail(id: String) -> Element {
                                     // 协议口味只对对话模型有意义：Embedding 走 /embeddings、Decision 走小脑链路，
                                     // 非 Agent 传 None（不落盘），避免把无关配置写进 config 后被误读
                                     api_flavor: editing_is_agent.then_some(api_flavor),
+                                    // 出站协议（仅语音能力）：None = 不变更
+                                    protocol,
                                     // 思考强度整体替换（None = 不启用）；非对话模型不落盘
                                     thinking_intensity: (editing_is_agent
                                         && edit_thinking_intensity_enabled())
@@ -1033,6 +1090,27 @@ pub fn FinanceModelProviderDetail(id: String) -> Element {
                     // 会被一并挡掉（上下文面板正确隐藏、Tts 却看不到音色框的假绿）。
                     // 自由文本不做下拉：音色清单在下游服务端，平台只透传不校验，
                     // 做下拉就是一份会随下游漂移的副本。
+                    // 出站协议：只对语音能力出现（见创建侧联动表）。语音的报文形状
+                    // 只有 DashScope 原生族支持，另一个选项按「会被 adapter 拒绝」如实标注
+                    // ——列出它是因为「协议这一维存在」必须可见，隐藏它等于隐瞒配置维度。
+                    if editing_is_voice {
+                        div { class: "form-control w-full",
+                            label { class: "label",
+                                span { class: "label-text font-medium", "出站协议 *" }
+                            }
+                            select {
+                                class: "select select-bordered w-full",
+                                "data-testid": "mp-edit-protocol",
+                                value: "{edit_protocol}",
+                                onchange: move |e| edit_protocol.set(e.value()),
+                                option { value: "", "请选择（语音能力必须显式声明）" }
+                                option { value: "dashscope_native", "DashScope 原生（/api/v1/services/...）" }
+                            }
+                            p { class: "text-xs text-base-content/60",
+                                "语音走 DashScope 原生族：base_url 只填域名，路径由系统拼接。未配置时保存不报错，但语音调用会在发请求前被 adapter 拒绝。"
+                            }
+                        }
+                    }
                     if editing_is_tts {
                         div { class: "form-control w-full",
                             label { class: "label",
@@ -1594,6 +1672,61 @@ mod capability_badge_tests {
         assert!(
             !code.contains("span { class: \"badge orz-tag badge-sm\", \"agent\" }"),
             "能力列写死 agent 的旧形态必须消失"
+        );
+    }
+}
+
+#[cfg(test)]
+mod protocol_detail_tests {
+    /// P1-C 可达性守卫（编辑面）：协议下拉对语音能力可见，回显与提交都接上。
+    #[test]
+    fn edit_protocol_select_anchors_present() {
+        let src = include_str!("model_provider_detail.rs");
+        let code = src.split("#[cfg(test)]").next().expect("code region");
+
+        // 渲染门：语音能力（editing_is_voice 已由 is_asr || is_tts 派生）
+        assert_eq!(
+            code.matches("if editing_is_voice {").count(),
+            1,
+            "协议下拉必须只对语音能力出现"
+        );
+        // 回显链：signal → init → set
+        assert_eq!(code.matches("let mut edit_protocol =").count(), 1);
+        assert!(
+            code.contains(".protocol\n                                        .map(protocol_key)"),
+            "回显必须走 protocol_key"
+        );
+        assert_eq!(
+            code.matches("edit_protocol.set(edit_protocol_init.clone());")
+                .count(),
+            1
+        );
+        // 提交链
+        assert!(
+            code.contains("let protocol = if editing_is_asr || editing_is_tts {"),
+            "提交必须按能力门取协议"
+        );
+        assert!(code.contains("protocol,"), "请求体必须带上 protocol");
+        // testid 唯一
+        assert_eq!(
+            code.matches("\"data-testid\": \"mp-edit-protocol\"")
+                .count(),
+            1
+        );
+    }
+
+    /// 只读区必须展示协议的「未配置」态——那正是语音调用会硬失败的状态。
+    #[test]
+    fn readonly_protocol_badge_shows_unconfigured_state() {
+        let src = include_str!("model_provider_detail.rs");
+        let code = src.split("#[cfg(test)]").next().expect("code region");
+        assert!(
+            code.contains("未配置（语音调用会失败）"),
+            "只读区必须把未配置协议显式标出来，不能隐去"
+        );
+        assert!(
+            code.contains("p.protocol.map(protocol_label)"),
+            "有配置时必须展示协议名"
         );
     }
 }
