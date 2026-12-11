@@ -13,8 +13,8 @@
 //! - **O11 HTTP 客户端统一入口**：客户端由 `crate::pkg::http::build_client` 构建，
 //!   本文件不出现 `reqwest::Client::builder()`——超时/UA/代理等语义由基建统一兜住。
 //! - **P-06 禁 unwrap/expect**：构建失败返回 `Result`，由调用方决定降级还是上报。
-//! - 本模块属 `service/dao`，**不依赖 `service/domain`**（分层红线，方向只允许
-//!   `domain → dal → dao → adapter`）。
+//! - 本模块属 `pkg/provider`（协议层基建），**不依赖 service 层任何模块**
+//!   （分层红线，方向只允许 `domain → dal → dao → pkg`）。
 
 use crate::pkg::http::{HttpClientOptions, build_client};
 use async_trait::async_trait;
@@ -42,7 +42,7 @@ where
     kind_error(kind, code, message).with_source(source)
 }
 
-/// 超时判别字段值（与 `dao::audio::send_with_timeout` 同值，收敛点见 [`is_timeout_error`]）
+/// 超时判别字段值（与 `provider::audio::send_with_timeout` 同值，收敛点见 [`is_timeout_error`]）
 const KIND_TIMEOUT: &str = "timeout";
 
 /// 出站请求体：JSON（ASR/TTS 都是 JSON 上行）或原始字节（预留给将来的 multipart 上行）
@@ -110,7 +110,7 @@ impl ReqwestAudioTransport {
     /// 「到底哪层先生效」的语义歧义：
     ///
     /// - 本客户端的 reqwest 超时（真实网络下的快速中止）；
-    /// - gateway 的 `tokio::time::timeout` 守卫（**替身可测**的那一层，判据 O3 要求
+    /// - 协议层的 `tokio::time::timeout` 守卫（**替身可测**的那一层，判据 O3 要求
     ///   「注入永不返回的 transport，也要在超时窗口内返回」，没有它就只能靠真网络）。
     pub fn new(timeout: Duration) -> Result<Self> {
         let options = HttpClientOptions::new().timeout(timeout);

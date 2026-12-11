@@ -15,7 +15,7 @@
 
 use ::common::enums::{ModelCapability, ProviderType};
 use ai_orz::models::model_provider::ModelProviderPo;
-use ai_orz::service::dao::audio::{AsrDao, DashScopeAsrDao, ReqwestAudioTransport};
+use ai_orz::service::dao::audio::{AsrDao, AsrDaoImpl, ReqwestAudioTransport};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -82,7 +82,7 @@ async fn asr_transcribes_real_human_speech_through_gateway() {
 
     let transport =
         ReqwestAudioTransport::new(Duration::from_secs(60)).expect("构造真实 transport");
-    let gateway = DashScopeAsrDao::new(po, Arc::new(transport));
+    let gateway = AsrDaoImpl::new(po, Arc::new(transport));
     let transcript = gateway.transcribe(&audio).await.expect("真实转写必须成功");
 
     println!("=== ASR 真实转写 ===\n{}", transcript.text);

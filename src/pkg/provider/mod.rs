@@ -7,9 +7,8 @@
 //!     │  调能力 trait
 //!     ▼
 //! pkg/provider (本模块)     ← 纯协议层：provider struct × 能力 trait
-//!     ChatProvider / EmbeddingProvider / DecisionProvider
-//!     （Asr/Tts 在 service/dao/audio 各拆独立 AsrDao/TtsDao，codec 为本模块 adapter）
-//!     trait 默认方法 = OpenAI 兼容兜底；新 provider 空 impl 即继承，异协议只 override 差异方法
+//!     ChatProvider / EmbeddingProvider / DecisionProvider / AsrProvider / TtsProvider
+//!     trait 默认方法 = 兼容兜底；新 provider 空 impl 即继承，异协议只 override 差异方法
 //! ```
 //!
 //! # 红线
@@ -24,6 +23,8 @@
 //! 方法会逼 Jev 被迫「拥有」chat/embed 并返回 Unsupported —— 错误的能力集表达留在运行时。
 //! 拆成五个 trait 后，**provider struct 实现哪几个 trait，就具备哪几种能力**（类型系统表达）。
 
+pub mod audio;
+pub mod audio_transport;
 pub mod openai;
 pub mod responses;
 pub mod systemone;
@@ -31,6 +32,8 @@ pub mod systemone;
 use crate::models::cortex_types::{ChatMessage, ModelCallOptions, ThinkResult, ToolDescriptor};
 use crate::models::model_provider::ModelProviderPo;
 use crate::pkg::RequestContext;
+use crate::pkg::adapter::audio::{AsrTranscript, AudioChunk};
+use crate::pkg::provider::audio_transport::AudioTransport;
 use async_trait::async_trait;
 use common::api::cerebellum::{CerebellumQuestion, ThinkFastResult};
 use common::enums::{ChatApiFlavor, ProviderType};
@@ -112,10 +115,46 @@ pub trait DecisionProvider: Send + Sync {
     }
 }
 
-// Asr / Tts 能力：`service::dao::audio` 已拆成 `AsrDao` / `TtsDao` 两个独立能力 trait，
-// 各有自己的 DAO 实现（DashScopeAsrDao / DashScopeTtsDao）；codec 在 `pkg::adapter::audio`
-// 纯函数、协议由 `config.protocol` 显式选择。不同 provider 各自实现对应 trait 即可，
-// 无需在此重复声明空 trait。
+/// 耳朵能力（ASR：音频字节 → 文本）
+///
+/// 默认方法 = DashScope 原生协议（`audio::transcribe`）。新 provider 空 impl 即继承；
+/// 异协议（如 OpenAI 兼容语音）override 自己的方法。transport 与 provider 配置都是
+/// 参数——协议层不持有实例，业务 DAO 负责注入。
+#[async_trait]
+pub trait AsrProvider: Send + Sync {
+    async fn transcribe(
+        &self,
+        transport: &dyn AudioTransport,
+        provider: &ModelProviderPo,
+        audio: &[u8],
+    ) -> Result<AsrTranscript> {
+        audio::transcribe(transport, provider, audio).await
+    }
+
+    fn protocol_tag(&self) -> &'static str {
+        "dashscope_native_asr"
+    }
+}
+
+/// 嘴巴能力（TTS：文本 → 音频块序列）
+///
+/// 默认方法 = DashScope 原生协议（`audio::synthesize`）。空文本早退、seq 重编等
+/// 协议级编解码语义都在这里（属协议结果归一化，不是业务决策）。
+#[async_trait]
+pub trait TtsProvider: Send + Sync {
+    async fn synthesize(
+        &self,
+        transport: &dyn AudioTransport,
+        provider: &ModelProviderPo,
+        text: &str,
+    ) -> Result<Vec<AudioChunk>> {
+        audio::synthesize(transport, provider, text).await
+    }
+
+    fn protocol_tag(&self) -> &'static str {
+        "dashscope_native_tts"
+    }
+}
 
 // ==================== Provider struct（能力集合由 impl 表达） ====================
 
@@ -137,6 +176,7 @@ provider_struct!(
     CustomProvider,
     FastEmbedProvider,
     JevProvider,
+    DashScopeProvider,
 );
 
 // ---- ChatProvider 实现 ----
@@ -213,6 +253,13 @@ impl DecisionProvider for JevProvider {
         systemone::think_fast(&ctx, client, provider, state, questions).await
     }
 }
+
+// ---- AsrProvider / TtsProvider 实现 ----
+// DashScopeProvider 空 impl = 继承 DashScope 原生协议默认方法。
+// 新语音 provider（本地 ASR、其它云 TTS）加 struct + 按需要 override 即可，DAO 分发无需改。
+
+impl AsrProvider for DashScopeProvider {}
+impl TtsProvider for DashScopeProvider {}
 
 // ==================== 协议变体解析（provider 内部的事，DAO 不感知） ====================
 
@@ -301,6 +348,36 @@ pub fn requires_http_transport(provider_type: ProviderType) -> bool {
 pub fn decision_provider(provider_type: ProviderType) -> Option<&'static dyn DecisionProvider> {
     match provider_type {
         ProviderType::Jev => Some(&JevProvider),
+        _ => None,
+    }
+}
+
+/// 按厂商类型取耳朵（ASR）协议实现
+///
+/// 语音能力与厂商/协议是正交两维：`config.protocol` 必须是 DashScope 原生族（在
+/// [`audio::transcribe`] 内校验），这里只按厂商选实现。当前各语音 provider 均走
+/// DashScopeProvider（默认原生协议）；异协议 provider 加 impl 后在此扩展 match。
+pub fn asr_provider(provider_type: ProviderType) -> Option<&'static dyn AsrProvider> {
+    match provider_type {
+        ProviderType::OpenAI
+        | ProviderType::DeepSeek
+        | ProviderType::Qwen
+        | ProviderType::Doubao
+        | ProviderType::Ollama
+        | ProviderType::Custom => Some(&DashScopeProvider),
+        _ => None,
+    }
+}
+
+/// 按厂商类型取嘴巴（TTS）协议实现（与 ASR 同表）
+pub fn tts_provider(provider_type: ProviderType) -> Option<&'static dyn TtsProvider> {
+    match provider_type {
+        ProviderType::OpenAI
+        | ProviderType::DeepSeek
+        | ProviderType::Qwen
+        | ProviderType::Doubao
+        | ProviderType::Ollama
+        | ProviderType::Custom => Some(&DashScopeProvider),
         _ => None,
     }
 }

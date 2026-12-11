@@ -67,3 +67,43 @@ fn decision_only_available_for_jev() {
         assert!(decision_provider(pt).is_none(), "{pt:?} 不应有决策实现");
     }
 }
+
+#[test]
+fn dashscope_has_both_audio_capabilities() {
+    // DashScopeProvider 空 impl 继承原生 ASR/TTS 默认方法，两种语音能力都具备。
+    let asr = asr_provider(ProviderType::Qwen).expect("Qwen 应有耳朵协议实现");
+    let tts = tts_provider(ProviderType::Qwen).expect("Qwen 应有嘴巴协议实现");
+    assert_eq!(asr.protocol_tag(), "dashscope_native_asr");
+    assert_eq!(tts.protocol_tag(), "dashscope_native_tts");
+}
+
+#[test]
+fn local_vendors_have_no_audio_protocol() {
+    // FastEmbed / Jev 是纯本地向量与纯决策模型，不承载语音能力；
+    // DoubaoVision 是纯多模态向量，也不具备 ASR/TTS——能力集由分发层表达。
+    for pt in [
+        ProviderType::FastEmbed,
+        ProviderType::Jev,
+        ProviderType::DoubaoVision,
+    ] {
+        assert!(asr_provider(pt).is_none(), "{pt:?} 不应有耳朵实现");
+        assert!(tts_provider(pt).is_none(), "{pt:?} 不应有嘴巴实现");
+    }
+}
+
+#[test]
+fn audio_capabilities_share_the_same_dispatch_table() {
+    // 耳朵与嘴巴是两条独立能力 trait，但当前 provider 集合一致；
+    // 锁死这张表，避免将来某厂商只加了一半能力而无人察觉。
+    for pt in [
+        ProviderType::OpenAI,
+        ProviderType::DeepSeek,
+        ProviderType::Qwen,
+        ProviderType::Doubao,
+        ProviderType::Ollama,
+        ProviderType::Custom,
+    ] {
+        assert!(asr_provider(pt).is_some(), "{pt:?} 应有耳朵实现");
+        assert!(tts_provider(pt).is_some(), "{pt:?} 应有嘴巴实现");
+    }
+}

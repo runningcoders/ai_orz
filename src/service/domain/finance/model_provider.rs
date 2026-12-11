@@ -16,7 +16,7 @@ impl FinanceDomainImpl {
     /// 返回 200 且 `output.audio.data` 为空串（只有 `output.audio.url`），
     /// 此时链路「成功」但一个字也放不出来。只有字节非空才算真通。
     async fn test_tts_connection(&self, provider: &ModelProvider, prompt: &str) -> Result<String> {
-        use crate::service::dao::audio::{DashScopeTtsDao, TtsDao};
+        use crate::service::dao::audio::{TtsDao, TtsDaoImpl};
 
         // 测试文本：用用户给的 prompt（默认 "Hello!"），但**空文本不会发请求**
         // （O8 语义），故测试场景下必须给一个非空值，否则会得到「0 块音频」
@@ -30,7 +30,7 @@ impl FinanceDomainImpl {
         let transport = crate::service::dao::audio::ReqwestAudioTransport::new(
             crate::service::dao::audio::resolve_timeout(&provider.po),
         )?;
-        let gateway = DashScopeTtsDao::new(provider.po.clone(), std::sync::Arc::new(transport));
+        let gateway = TtsDaoImpl::new(provider.po.clone(), std::sync::Arc::new(transport));
         let chunks = gateway.synthesize(text).await?;
         let bytes: usize = chunks.iter().map(|chunk| chunk.bytes.len()).sum();
         if bytes == 0 {
@@ -63,11 +63,11 @@ impl FinanceDomainImpl {
     /// （协议对、鉴权对、模型可用），而拿不到任何响应/鉴权失败/报文不合法
     /// 才是配置问题。这一区分写进成功消息里，不假装"识别出了内容"。
     async fn test_asr_connection(&self, provider: &ModelProvider) -> Result<String> {
-        use crate::service::dao::audio::{AsrDao, DashScopeAsrDao, ReqwestAudioTransport};
+        use crate::service::dao::audio::{AsrDao, AsrDaoImpl, ReqwestAudioTransport};
 
         let transport =
             ReqwestAudioTransport::new(crate::service::dao::audio::resolve_timeout(&provider.po))?;
-        let gateway = DashScopeAsrDao::new(provider.po.clone(), std::sync::Arc::new(transport));
+        let gateway = AsrDaoImpl::new(provider.po.clone(), std::sync::Arc::new(transport));
 
         // 1 秒静音 WAV：头部按 RIFF 规范手写，避免引入音频编码依赖。
         let silent_wav = build_silent_wav_1s();

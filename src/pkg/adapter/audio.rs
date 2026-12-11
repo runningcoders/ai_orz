@@ -1,11 +1,12 @@
 //! 语音出站协议编解码（唯一翻译点：**纯函数，零 IO**）
 //!
-//! # 分层边界（二期设计 §2.2 三层切分的最内层）
+//! # 分层边界（双轴解耦的最内层）
 //!
 //! ```text
-//! AsrDao / TtsDao (trait, service/dao/audio) ← 业务层只认这两个，各管一条业务线
-//!   └─ AudioTransport (trait, 同目录)       ← 测试替身注入点 B
-//!       └─ 本模块（codec，纯函数）           ← 单测直接打，无需替身、无需 tokio
+//! AsrDao / TtsDao (trait, service/dao/audio)   ← 业务层：耳朵 / 嘴巴两条业务线
+//!   └─ AsrProvider / TtsProvider (pkg/provider) ← 协议层：按 provider 分发 + 组包发包解码
+//!       ├─ AudioTransport (pkg/provider)       ← 通用基建，测试替身注入点 B
+//!       └─ 本模块（codec，纯函数）              ← 单测直接打，无需替身、无需 tokio
 //! ```
 //!
 //! 本模块**只做字节 ↔ 结构的翻译**：

@@ -57,29 +57,34 @@ related:
 
 ## 能力 trait 分布
 
-`pkg/provider` 里三条协议能力 trait（provider struct 实现集合即能力集合，trait 默认方法 = OpenAI 兼容兜底）：
+`pkg/provider` 里五条协议能力 trait（provider struct 实现集合即能力集合，trait 默认方法 = 兼容兜底）：
 
 | 能力 trait | 方法 | 默认实现 | 特殊 override |
 |---|---|---|---|
 | `ChatProvider` | `chat(...)` | OpenAI 兼容 chat_completions | Responses flavor；vision 降级在 DAO |
 | `EmbeddingProvider` | `embed(...)` | 标准 `/embeddings` | DoubaoVision 多模态；FastEmbed 本地 |
-| `DecisionProvider` | `decide(...)` | OpenAI 兼容决策（或 unsupported） | Jev SystemOne `/systemone` |
+| `DecisionProvider` | `decide(...)` | System One `/systemone` | 未来兼容族决策 provider |
+| `AsrProvider` | `transcribe(...)` | DashScope 原生 ASR | 未来异协议 ASR provider |
+| `TtsProvider` | `synthesize(...)` | DashScope 原生 TTS | 未来异协议 TTS provider |
 
-语音两条业务线各自独立成 DAO 层能力 trait（耳朵/嘴巴是两套业务，共享的只是 codec/transport 基建；这样不同 provider 可各自只实现对应能力，类型系统挡住错配）：
+业务层（`service/dao`）耳朵/嘴巴两条独立业务线各自一个能力 trait，DAO 实现**不带厂商名**、内部按 provider 分发给上面的协议 trait；codec 在 `pkg::adapter::audio`、transport 在 `pkg::provider::audio_transport`：
 
-| 能力 trait | 方法 | 实现 | 
-|---|---|---|
-| `AsrDao` | `transcribe(...)` | `DashScopeAsrDao`（DashScope 原生 ASR） |
-| `TtsDao` | `synthesize(...)` | `DashScopeTtsDao`（DashScope 原生 TTS） |
+| 业务 trait | 方法 | DAO 实现 | 分发目标 |
+|---|---|---|---|
+| `AsrDao` | `transcribe(...)` | `AsrDaoImpl` | `asr_provider(provider_type)` → `AsrProvider` |
+| `TtsDao` | `synthesize(...)` | `TtsDaoImpl` | `tts_provider(provider_type)` → `TtsProvider` |
 
-codec 在 `pkg::adapter::audio`（纯函数）、协议由 `config.protocol` 显式选择——与上面三条 trait 同属「能力 = 协议交互、provider 只选实现」范式，但不造空 provider trait（YAGNI）。
+⚠️ **分层纪律**：DAO 不感知协议（路径 / Bearer 头 / SSE 开关 / base_url 归一全在 `pkg::provider::audio`），只做「按 provider 分发 + 注入 transport」。这是 2026-12-11 二次修正的重点——初版把厂商名与协议编排塞进 DAO，违反双轴解耦，已全部下沉。
 
 ## 分阶段落地（每阶段可编译）
 
 - **P0 骨架** ✅：`pkg/provider` 建 3 个能力 trait（Chat/Embedding/Decision）+ provider struct 能力矩阵；纯协议函数 `http.rs`/`responses.rs`/`systemone.rs` 用 `git mv` 下沉（保留历史）；打点留在 DAO。Asr/Tts 在 P3 单独拆为 `AsrDao`/`TtsDao`。
 - **P1 Embedding** ✅：DoubaoVision 走 `EmbeddingProvider` override（多模态 path），删 openai.rs 的 `if provider_type`；FastEmbed 不声明远程协议 → 分发返回 None（旧 TODO fallback 消除）。
 - **P2 Decision** ✅：SystemOne 作为 `DecisionProvider` 实现；`get_default_cerebellum_provider` 按协议可实现性过滤错配（capability=Decision 但 OpenAI 类型不再被选为默认小脑）。
-- **P3 Asr/Tts 拆分** ✅（2026-12-11 追加）：`AudioGateway`（一个 trait 两个方向 + 反向 `UnsupportedOperation`）拆成 `AsrDao` / `TtsDao` 两个独立能力 trait；实现 struct 按标准 DAO 命名 `AsrGateway`→`DashScopeAsrDao`、`TtsGateway`→`DashScopeTtsDao`。通用基建（transport / codec / 错误构造 / resolve_*）留在 `audio/mod.rs` 共享。消费方 `reflex_audio_bridge` 从 `Arc<dyn AudioGateway>` 收窄为 `Arc<dyn TtsDao>`（类型上就拿不到 ASR 能力），测试替身同步只实现 `TtsDao`。收益：耳朵/嘴巴两套业务彻底解耦，不同 provider 可各自只实现对应能力 trait，不被迫实现反向方法。
+- **P3 Asr/Tts 双轴解耦** ✅（2026-12-11，含二次修正）：
+  - 一次拆 trait：`AudioGateway`（一个 trait 两方向 + 反向 `UnsupportedOperation`）→ `AsrDao`/`TtsDao` 两条业务线；消费方 `reflex_audio_bridge` 从 `Arc<dyn AudioGateway>` 收窄为 `Arc<dyn TtsDao>`，类型系统挡住错配。
+  - 二次修正（本次）：初版 DAO 实现用了厂商名（`DashScopeAsrDao`）且自己跑协议编排，违反「DAO 不感知协议」。重做为 —— 协议层 `pkg/provider/audio.rs` 承载校验/base_url/组包/发包/解码 + `AsrProvider`/`TtsProvider` trait + `DashScopeProvider`；`AudioTransport` 与 resolve_* helper 一并下沉到 pkg（`git mv` 保留历史）；DAO 实现改 `AsrDaoImpl`/`TtsDaoImpl`（不带厂商名），只按 provider 分发 + 注入 transport。
+  - 收益：加新语音厂商只加 pkg/provider 的 provider struct + 分发表加一行，DAO 与消费方零改动。
 - **P4 收敛** ✅：base_url 豁免收敛到 `requires_http_transport(provider_type)` 单一事实源（create/update/initialize 三处调用）；Jev panic 与 FastEmbed 静默 fallback 均改为入口 `Unsupported` 自检。
 - **P5 验证** ✅：fmt/clippy/make ci/inline-test-lint 全绿；wiki 索引；工作日志；commit（不 push）。
 
