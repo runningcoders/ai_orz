@@ -9,13 +9,10 @@ use crate::models::model_provider::{ModelProviderConfig, ModelProviderPo};
 use crate::models::vector::{VectorIndexParams, VectorPayload, Vectorizable};
 use crate::pkg::RequestContext;
 use async_trait::async_trait;
-use common::enums::{ChatApiFlavor, ProviderType};
 use common::error::{Result, err};
 use std::sync::{Arc, OnceLock};
 
-pub mod http;
 pub mod openai;
-pub mod responses;
 
 /// no-vision 降级：provider 不支持视觉输入时把 `UserMultimodal` 降级为纯文本
 ///
@@ -163,110 +160,45 @@ pub trait CortexDao: Send + Sync {
 
 // ==================== Registry ====================
 
-/// 读取 provider 的 chat 协议口味（`config.api_flavor`）
-///
-/// 协议口味解析：config 正常 → `api_flavor_or_default()`（缺省 Responses）；
-/// config **解析失败** → [`ChatApiFlavor::ChatCompletions`]。
-///
-/// 两条路径刻意不同：解析失败意味着这条记录已损坏、无从得知用户意图，
-/// 此时选**覆盖面最广**的端点（`/chat/completions` 是 OpenAI 兼容网关的事实标准）
-/// 比选较新的 `/responses` 更可能让推理继续跑通；且该分支有 `log_warn!` 告警，
-/// 属显式降级路径，不是静默兜底。
-fn provider_api_flavor(provider: &ModelProviderPo) -> ChatApiFlavor {
-    match serde_json::from_str::<ModelProviderConfig>(&provider.config) {
-        Ok(cfg) => cfg.api_flavor_or_default(),
-        Err(e) => {
-            log_warn!(
-                "cortex api_flavor probe: provider config parse failed, fallback to chat_completions, provider_id={} error={}",
-                provider.id,
-                e
-            );
-            ChatApiFlavor::ChatCompletions
-        }
-    }
-}
-
 /// Cortex DAO 注册表
 ///
-/// 路由按**调用面**分两个入口，而不是一条规则套所有方法：
-/// - [`Self::chat_dao`]：`think()` 面，`config.api_flavor` 先定 wire 协议
-///   （错了必然 400），`provider_type` 再定厂商/端点；
-/// - [`Self::embed_dao`]：`embed()` 面，Embeddings 端点与 chat wire 协议无关，
-///   `api_flavor` **不参与**路由，只看 `provider_type`。
+/// 协议选择已下沉到 [`provider_protocol`]：`chat_dao` / `embed_dao` 返回同一个协议适配器，
+/// 它内部按 `config.api_flavor` + `provider_type` 调 [`provider_protocol::ChatProvider`] /
+/// [`EmbeddingProvider`] trait 实现。registry 不再写 `match provider_type`——新增厂商 =
+/// 在 pkg::provider 加一个 struct + impl 能力 trait，本层零改动。
 ///
-/// 这条拆分修的是「配置了 Responses 协议的向量模型被错误路由到 Responses DAO」
-/// 的历史缺陷（典型现象：方舟 vision embedding 走 `/embeddings` 报
-/// 「该模型不能使用该 API」，而真正的 `/embeddings/multimodal` 分支不可达）。
-/// 所有实现都是无状态单例。
+/// 商用品类错配（如把 Jev 当对话模型、FastEmbed 无实现）在适配器入口返回明确的
+/// `Unsupported`，不再 panic / 静默 fallback。
 pub struct CortexDaoRegistry {
-    openai_compatible: Arc<openai::OpenAiCompatibleCortexDao>,
-    responses: Arc<responses::ResponsesCortexDao>,
-    // fastembed 和 external 在后续 Task 6 中添加
+    adapter: Arc<openai::OpenAiCompatibleCortexDao>,
 }
 
 impl CortexDaoRegistry {
     fn new() -> Self {
         Self {
-            openai_compatible: Arc::new(openai::OpenAiCompatibleCortexDao::new()),
-            responses: Arc::new(responses::ResponsesCortexDao::new()),
+            adapter: Arc::new(openai::OpenAiCompatibleCortexDao::new()),
         }
     }
 
     /// 获取思考（`think()`）面 DAO
     ///
-    /// 入参是完整的 `&ModelProviderPo` 而非 `ProviderType`：协议口味
-    /// (`config.api_flavor`) 与厂商 (`provider_type`) 是**正交两维**，
-    /// 前者只能从 config 读。
-    ///
-    /// 无论哪种协议，**仅当 provider 未开启视觉**时才套 [`NoVisionGuardDao`]：
-    /// 支持视觉的 provider 直接返回内层 DAO，热路径上零包装、零克隆。未显式
-    /// 开启时，`UserMultimodal` 在发请求前降级为文本占位，避免 gateway 400 /
-    /// 静默忽略。
+    /// 仅当 provider 未开启视觉时才套 [`NoVisionGuardDao`]：支持视觉的 provider
+    /// 直接返回内层 DAO，热路径上零包装、零克隆。
     pub fn chat_dao(&self, provider: &ModelProviderPo) -> Arc<dyn CortexDao> {
-        let inner = match provider_api_flavor(provider) {
-            ChatApiFlavor::Responses => self.responses.clone(),
-            ChatApiFlavor::ChatCompletions => self.provider_type_dao(provider.provider_type),
-        };
         if provider_supports_vision(provider) {
-            return inner;
+            return self.adapter.clone();
         }
-        Arc::new(NoVisionGuardDao { inner })
+        Arc::new(NoVisionGuardDao {
+            inner: self.adapter.clone(),
+        })
     }
 
     /// 获取向量化（`embed()`）面 DAO
     ///
-    /// **刻意忽略 `config.api_flavor`**：`/embeddings` 是独立端点，与 chat 走
-    /// `/chat/completions` 还是 `/responses` 无关。若沿用 chat 的协议口味来选 DAO，
-    /// 配了 Responses 的向量模型会被路由到 Responses DAO —— 它不提供向量化能力，
-    /// 且 DoubaoVision 的 `/embeddings/multimodal` 分支永远不可达。
-    pub fn embed_dao(&self, provider: &ModelProviderPo) -> Arc<dyn CortexDao> {
-        self.provider_type_dao(provider.provider_type)
-    }
-
-    /// 按厂商路由到具体实现（chat_completions 与 embeddings 共用同一张厂商表）
-    fn provider_type_dao(&self, provider_type: ProviderType) -> Arc<dyn CortexDao> {
-        match provider_type {
-            ProviderType::OpenAI
-            | ProviderType::DeepSeek
-            | ProviderType::Qwen
-            | ProviderType::Doubao
-            | ProviderType::DoubaoVision
-            | ProviderType::Ollama
-            | ProviderType::Custom => self.openai_compatible.clone(),
-            // FastEmbed 和 External 在 Task 6 中添加
-            ProviderType::FastEmbed => {
-                // TODO Task 6: 返回 FastEmbedCortexDao
-                self.openai_compatible.clone() // 临时 fallback
-            }
-            // jev（System One 决策模型）不兼容 OpenAI 协议，不属于 cortex 路由；
-            // 一期未接运行时，正常业务不会走到此分支。误用时显式报错而非静默
-            // fallback（防 FastEmbed「枚举已挂、实现悬空」反例扩散到 Jev）。
-            ProviderType::Jev => {
-                panic!(
-                    "Jev/System One is a cerebellum decision model, not a cortex chat/embedding provider; use dao::cerebellum::dao() for fast decisions"
-                )
-            }
-        }
+    /// 与 chat 的 `api_flavor` 无关：`/embeddings` 是独立端点，协议由
+    /// [`provider_protocol::embedding_provider`] 按 provider_type 决定。
+    pub fn embed_dao(&self, _provider: &ModelProviderPo) -> Arc<dyn CortexDao> {
+        self.adapter.clone()
     }
 }
 

@@ -83,7 +83,7 @@ pub async fn update_model_provider(
     // 仅当本次请求触碰 base_url 或 provider_type 时校验——否则存量空 base_url 的
     // provider 连「禁用/改名」这类无关操作都会被误挡（禁用是故障时的紧急动作）。
     if (base_url_touched || provider_type_changed)
-        && provider.po.provider_type != common::enums::ProviderType::FastEmbed
+        && crate::pkg::provider::requires_http_transport(provider.po.provider_type)
         && provider
             .po
             .base_url

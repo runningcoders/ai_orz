@@ -587,10 +587,11 @@ pub async fn initialize_system(
             "embedding_model provided but name / model_name is empty",
         ));
     }
-    // FastEmbed 为本地模型，无 HTTP 端点；其余向量服务商必须显式配置 base_url
+    // 本地引擎（FastEmbed）无 HTTP 端点；其余向量服务商必须显式配置 base_url
     if let Some(emb) = params.embedding_model.as_ref()
-        && common::enums::ProviderType::from_i32(emb.provider_type)
-            != common::enums::ProviderType::FastEmbed
+        && crate::pkg::provider::requires_http_transport(common::enums::ProviderType::from_i32(
+            emb.provider_type,
+        ))
         && emb.base_url.as_deref().is_none_or(|v| v.trim().is_empty())
     {
         return Err(Error::bad_request(

@@ -955,7 +955,7 @@ impl BrainDal for BrainDalImpl {
         // 值悄悄落回缺省而无人发觉。
         let scene_timeout_ms = scene_timeout_override(&requests);
         let provider_timeout_ms =
-            crate::service::dao::cerebellum::client::provider_timeout_ms(&ctx, provider);
+            crate::pkg::provider::systemone::provider_timeout_ms(&ctx, provider);
         let timeout_ms = effective_timeout_ms(scene_timeout_ms, provider_timeout_ms)
             .unwrap_or(crate::service::dao::cerebellum::DEFAULT_CEREBELLUM_TIMEOUT_MS);
         let timeout_source = if scene_timeout_ms.is_some() {

@@ -45,7 +45,7 @@ pub async fn create_model_provider(
     // Base URL：**必填**（FastEmbed 纯本地嵌入除外）。
     // 不同付费渠道/代理网关的域名不同（path 后缀通用、域名不可猜），
     // 后端不再内置任何默认域名兜底，缺省会导致出站请求无地址可用。
-    if params.provider_type != common::enums::ProviderType::FastEmbed
+    if crate::pkg::provider::requires_http_transport(params.provider_type)
         && params
             .base_url
             .as_deref()

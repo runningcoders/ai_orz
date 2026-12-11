@@ -11,38 +11,17 @@
 //! 单启用即默认标记，多小脑模型可配置、随时切换零额外操作）；Brain 注入 /
 //! 运行时选路归二期（B2/B3），本模块一期无运行时消费点。
 
-pub mod client;
-
 use crate::models::model_provider::ModelProviderPo;
 use crate::pkg::RequestContext;
 use async_trait::async_trait;
 use common::api::cerebellum::{CerebellumQuestion, ThinkFastResult};
-use common::error::Result;
+use common::error::{Result, err};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
-/// 默认请求超时（毫秒）：小脑快判断的全局缺省预算；config.timeout_ms 可逐模型覆盖
-///
-/// **终态 = 5000ms**（AMan 2026-12-07 指令「不要了，调成 5 秒吧，这里 5 秒我们也能接受，
-/// 统一都调到 5 秒」）。沿革：`800 → 1000（cedf4022）→（误）800（ea06affb）→ 1000
-/// → 3000（AMan 01a1c5c9「先试试」）→ 5000（本轮统一）`。此前 `01a1c5af` 的「统一 5 秒」
-/// 曾被 `01a1c5c9` 撤回，本轮用户重新裁定统一 5 秒，即以本条为准。
-///
-/// 本常量是整批共享的**一份**预算（`BrainDal::decide` 的 for 循环整体包一个
-/// `tokio::time::timeout`），作用于全部已接 scene；其中 `entry_gate` 是**每条入站消息**
-/// 都过的门 —— 端点挂掉时每条消息都要白等到超时，统一 5 秒意味着最坏白等上限也是 5 秒。
-/// 风险兜底不靠这个数字，靠既有熔断与降级语义：
-/// - `chain_reply` 有 `CEREBELLUM_FAILURE_THRESHOLD = 3` / `PROBE_EVERY = 5` 的串行熔断
-///   （连续 3 次失败开闸、之后每 5 次探一次），开闸期间 `degraded=circuit_open`、零调用零等待；
-/// - 其余 scene 失败一律降级走原逻辑（`DecisionOutcome.degraded`），不阻断主流程。
-///
-/// **回退方式**：把本常量改回 `1_000` 即回退（单点，无第二处派生数字；`chain_reply`
-/// 的场景级声明 `SCENE_TIMEOUT_MS = 5000` 与本值相同，不再承担「比缺省更高」的语义）。
-///
-/// 取值顺序（三级链，唯一梯子点是 `brain::effective_timeout_ms`）：
-/// `DecisionRequest.timeout_ms`（场景声明）→ `provider.config.timeout_ms` → 本常量。
-pub const DEFAULT_CEREBELLUM_TIMEOUT_MS: u64 = 5_000;
+/// 默认请求超时（毫秒）：判别值唯一，定义已下沉 `pkg::provider::DEFAULT_CEREBELLUM_TIMEOUT_MS`。
+pub use crate::pkg::provider::DEFAULT_CEREBELLUM_TIMEOUT_MS;
 
 /// Cerebellum DAO trait - 小脑快判断接口
 #[async_trait]
@@ -83,7 +62,19 @@ impl CerebellumDao for SystemOneCerebellumDao {
         state: Value,
         questions: BTreeMap<String, CerebellumQuestion>,
     ) -> Result<ThinkFastResult> {
-        client::think_fast(&ctx, &self.client, provider, state, questions).await
+        // 协议选择下沉到 pkg::provider：由 DecisionProvider trait 的 impl 决定 wire 协议
+        // （Jev = System One `/systemone`）。DAO 只做分发，不再无条件写死 SystemOne client。
+        let protocol =
+            crate::pkg::provider::decision_provider(provider.provider_type).ok_or_else(|| {
+                err!(
+                    UnsupportedOperation,
+                    "provider type {} has no decision protocol implementation",
+                    provider.provider_type
+                )
+            })?;
+        protocol
+            .decide(ctx, &self.client, provider, state, questions)
+            .await
     }
 }
 

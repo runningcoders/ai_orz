@@ -263,7 +263,13 @@ UPDATE model_providers SET status = 0, modified_by = ?, updated_at = ? WHERE id 
         Ok(page
             .items
             .into_iter()
-            .find(|p| !p.api_key.trim().is_empty()))
+            // 协议层自检：capability=Decision 只表达「用途」，不保证该厂商有决策协议
+            // 实现（如把 OpenAI 类型标成 Decision）。这类错配能落库，但选为默认小脑
+            // 会在调用时 Unsupported。此处提前过滤，避免选出一个「不可用」的默认。
+            .find(|p| {
+                !p.api_key.trim().is_empty()
+                    && crate::pkg::provider::decision_provider(p.provider_type).is_some()
+            }))
     }
 
     async fn find_enabled_decision_provider(

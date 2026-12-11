@@ -446,3 +446,27 @@ async fn test_decision_provider_config_timeout_ms_roundtrip(pool: SqlitePool) {
         "timeout_ms 必须随 config JSON 往返"
     );
 }
+
+/// 能力标签（capability=Decision）与协议实现正交：把 OpenAI 类型标成 Decision 时，
+/// 默认小脑选取必须跳过它（无决策协议实现），不能选出一个调用即 Unsupported 的默认。
+#[sqlx::test]
+async fn test_default_cerebellum_skips_provider_without_decision_protocol(pool: SqlitePool) {
+    let dao = init_test_env();
+
+    // 错配：OpenAI 类型 + Decision 能力（能落库，但无 SystemOne/决策协议实现）
+    let mut mismatched = create_test_provider("错配-OpenAI当小脑", ProviderType::OpenAI, "sk-o");
+    mismatched.capability = ModelCapability::Decision;
+    mismatched.status = ModelProviderStatus::Normal;
+    dao.insert(new_ctx("test", pool.clone()), &mismatched)
+        .await
+        .unwrap();
+
+    let got = dao
+        .get_default_cerebellum_provider(new_ctx("test", pool))
+        .await
+        .unwrap();
+    assert!(
+        got.is_none(),
+        "无决策协议实现的 Decision provider 不得被选为默认小脑"
+    );
+}
