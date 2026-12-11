@@ -85,6 +85,9 @@ related:
 - **P0 骨架** ✅：`pkg/provider` 建 3 个能力 trait（Chat/Embedding/Decision）+ provider struct 能力矩阵；纯协议函数 `http.rs`/`responses.rs`/`systemone.rs` 用 `git mv` 下沉（保留历史）；打点留在 DAO。Asr/Tts 在 P3 单独拆为 `AsrDao`/`TtsDao`。
 - **P1 Embedding** ✅：DoubaoVision 走 `EmbeddingProvider` override（多模态 path），删 openai.rs 的 `if provider_type`；FastEmbed 不声明远程协议 → 分发返回 None（旧 TODO fallback 消除）。
 - **P2 Decision** ✅：SystemOne 作为 `DecisionProvider` 实现；`get_default_cerebellum_provider` 按协议可实现性过滤错配（capability=Decision 但 OpenAI 类型不再被选为默认小脑）。
+  ⚠️ 协议族按协议复用，不按厂商白名单：Jev 与通义千问（百炼 MaaS）都打 `/systemone`，两者都必须登记进决策分发表。
+  曾只登记 Jev，后果是库里已配好的 Qwen 决策模型在矩阵里「无决策能力」（创建表单不列出）、
+  默认小脑自检把它筛掉（`brain.cerebellum = None` → 思考轨迹记「小脑未装配」），而详情页下拉早列了 Qwen。
 - **P3 Asr/Tts 双轴解耦** ✅（2026-12-11，含二次修正）：
   - 一次拆 trait：`AudioGateway`（一个 trait 两方向 + 反向 `UnsupportedOperation`）→ `AsrDao`/`TtsDao` 两条业务线；消费方 `reflex_audio_bridge` 从 `Arc<dyn AudioGateway>` 收窄为 `Arc<dyn TtsDao>`，类型系统挡住错配。
   - 二次修正（本次）：初版 DAO 实现用了厂商名（`DashScopeAsrDao`）且自己跑协议编排，违反「DAO 不感知协议」。重做为 —— 协议层 `pkg/provider/audio.rs` 承载校验/base_url/组包/发包/解码 + `AsrProvider`/`TtsProvider` trait + `DashScopeProvider`；`AudioTransport` 与 resolve_* helper 一并下沉到 pkg（`git mv` 保留历史）；DAO 实现改 `AsrDaoImpl`/`TtsDaoImpl`（不带厂商名），只按 provider 分发 + 注入 transport。
@@ -214,8 +217,10 @@ related:
   `api_flavor` 变体选择——两种建模方式并存，属于同一语义的两种表达。
   合并方案（`Doubao` + `embedding_flavor`）需要改枚举值并迁移存量 `provider_type=7` 的记录
   （`from_i32` 未知值会落 `default=OpenAI`，静默走错协议），因此本轮不动，待在迁移窗口内做。
-- 详情页「提供商类型」下拉仍按能力硬编码三组（Agent / Embedding / Decision），未改成
-  「按能力矩阵渲染」。创建表单已是矩阵驱动，两处口径尚不一致。
+- ~~详情页「提供商类型」下拉仍按能力硬编码三组~~ **已修**：改为与创建表单同源的矩阵驱动
+  （`provider_type_options` 按 `capabilities` 过滤），顺带解决 ASR / TTS 记录三组都不命中、
+  下拉渲染零个 option（类型显示为空且无法更换）的问题；当前存量类型不在矩阵时补一项保回显，
+  换类型由后端 update 的「类型 × 能力」校验兜底。
 
 ## 验证
 
