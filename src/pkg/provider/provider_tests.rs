@@ -3,6 +3,9 @@
 //! 关键回归点：Jev 不能具备对话/向量能力（旧 cortex 对它 panic）、FastEmbed 不声明
 //! 远程向量协议（旧 TODO 静默 fallback 到 openai_compatible）——两类错配必须在分发层
 //! 返回 None，由 DAO 入口自检转成明确的 Unsupported。
+//!
+//! 另一半：**同一套协议可以被多家厂商复用**（Jev / Qwen 同打 System One `/systemone`），
+//! 能力清单必须按协议给足，否则「库里配好了却选不中」。
 
 use super::*;
 
@@ -13,6 +16,35 @@ fn jev_has_only_decision_capability() {
     assert!(chat_provider(ProviderType::Jev, false).is_none());
     assert!(chat_provider(ProviderType::Jev, true).is_none());
     assert!(embedding_provider(ProviderType::Jev).is_none());
+}
+
+/// Qwen 与 Jev 共用 System One 协议 ⇒ 决策能力必须成立
+///
+/// 这条守的是「按协议给能力，不按厂商白名单」：曾只登记 Jev，于是库里已配好的
+/// Qwen 决策模型在矩阵里没有决策能力——创建表单不列出、`get_default_cerebellum_provider`
+/// 的协议自检把它静默筛掉（配了永远选不中），而详情页下拉却早列了 Qwen。
+#[test]
+fn qwen_shares_systemone_decision_protocol() {
+    assert!(
+        decision_provider(ProviderType::Qwen).is_some(),
+        "Qwen 打 /systemone，决策能力必须成立"
+    );
+    assert_eq!(
+        decision_provider(ProviderType::Qwen).map(|p| p.protocol_tag()),
+        decision_provider(ProviderType::Jev).map(|p| p.protocol_tag()),
+        "两家必须是同一套协议，不许各写一份实现"
+    );
+    assert_eq!(
+        supported_capabilities(ProviderType::Qwen),
+        vec![
+            ModelCapability::Agent,
+            ModelCapability::Embedding,
+            ModelCapability::Decision,
+            ModelCapability::Asr,
+            ModelCapability::Tts,
+        ],
+        "Qwen 是唯一五能力齐备的厂商；少一格就意味着某条链路在库里能配、运行时 Unsupported"
+    );
 }
 
 #[test]

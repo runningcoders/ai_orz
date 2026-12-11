@@ -175,7 +175,7 @@ provider_struct!(
     OllamaProvider,
     CustomProvider,
     FastEmbedProvider,
-    JevProvider,
+    SystemOneProvider,
     DashScopeProvider,
 );
 
@@ -241,7 +241,7 @@ impl EmbeddingProvider for DoubaoVisionProvider {
 // ---- DecisionProvider 实现：System One ----
 
 #[async_trait]
-impl DecisionProvider for JevProvider {
+impl DecisionProvider for SystemOneProvider {
     async fn decide(
         &self,
         ctx: RequestContext,
@@ -352,9 +352,18 @@ pub fn requires_http_transport(provider_type: ProviderType) -> bool {
 }
 
 /// 按厂商类型取决策协议实现
+///
+/// **System One 是一套协议，不是一家厂商**：Jev 与通义千问（百炼 MaaS）都打
+/// `POST {base}/systemone`，报文形状完全一致，因此共用同一个 `SystemOneProvider`。
+/// 曾只登记 `Jev`，后果是库里已配好的 Qwen 决策模型在矩阵里「不支持决策」
+///（创建表单不列出）、`get_default_cerebellum_provider` 的协议自检把它静默筛掉
+///（配了却永远选不中），而前端详情页早把 Qwen 列进了决策组——三处口径不一致。
+///
+/// 加新厂商时先问「它是否也打 `/systemone`」：是则在此加一行，否则新建 provider
+/// struct 并实现本 trait（别为了少写一行而把这行当成厂商白名单）。
 pub fn decision_provider(provider_type: ProviderType) -> Option<&'static dyn DecisionProvider> {
     match provider_type {
-        ProviderType::Jev => Some(&JevProvider),
+        ProviderType::Jev | ProviderType::Qwen => Some(&SystemOneProvider),
         _ => None,
     }
 }

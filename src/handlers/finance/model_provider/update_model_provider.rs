@@ -41,6 +41,25 @@ pub async fn update_model_provider(
     // base_url 非空，避免存量「无 base_url」的 provider 连禁用/改名都被挡住。
     let base_url_touched = params.base_url.is_some();
     let provider_type_changed = params.provider_type.is_some();
+    // 类型 × 能力：capability 在 update 里不可变更，若把类型换成不支持该能力的厂商，
+    // 会造出「能存库、跑起来 Unsupported」的错配（`get_default_cerebellum_provider` 的
+    // 协议自检会把它静默筛掉，等于配了永远不生效）。创建入口已有同一判据，此处补齐。
+    //
+    // 只在**真的换成不同值**时校验：存量错配（如早期写进去的 OpenAI 决策模型）仍需
+    // 能改名/禁用，也要能改成受支持的类型来纠正——判据问的是目标组合，不是当前组合。
+    if let Some(target_type) = params.provider_type
+        && target_type != provider.po.provider_type
+        && !crate::service::dao::model_provider::catalog::supports_capability(
+            target_type,
+            provider.po.capability,
+        )
+    {
+        return Err(common::error::Error::bad_request(format!(
+            "{} 不支持 {} 能力：换成该类型会得到一个能存库、运行时 Unsupported 的配置，\
+             请改选支持 {} 的提供商（可用组合见能力矩阵）",
+            target_type, provider.po.capability, provider.po.capability,
+        )));
+    }
     if let Some(name) = params.name {
         provider.po.name = name;
     }

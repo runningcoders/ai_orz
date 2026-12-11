@@ -42,8 +42,8 @@ fn request_with_voice(
 ) -> CreateModelProviderRequest {
     CreateModelProviderRequest {
         name: format!("测试-{capability:?}-{voice:?}"),
-        // 厂商随能力取一个**真实可用**的组合：Decision 目前只有 Jev，其余用 Qwen。
-        // 夹具不能再用「Qwen + Decision」——组合校验会先于被测的上下文校验拦下。
+        // 厂商随能力取一个**真实可用**的组合：Decision 取 Jev（Qwen 同样支持，
+        // 由 provider_tests 锁定），其余用 Qwen。夹具与被测的上下文校验解耦。
         provider_type: match capability {
             ModelCapability::Decision => ProviderType::Jev,
             _ => ProviderType::Qwen,

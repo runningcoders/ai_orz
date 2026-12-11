@@ -183,6 +183,30 @@ async fn test_get_default_cerebellum_provider_first_available(pool: SqlitePool) 
     assert_eq!(got.provider_type, ProviderType::Jev);
 }
 
+/// 回归：Qwen 与 Jev 同打 System One，库里只有 Qwen 决策模型时也必须能装配默认小脑
+///
+/// 曾因决策分发表只登记 Jev，`get_default_cerebellum_provider` 的协议自检把 Qwen
+/// 决策记录静默筛掉 → `brain.cerebellum = None` → 思考轨迹里记「小脑未装配」。
+/// 这条守住「同一套协议被多家厂商复用时，默认装配不能按厂商白名单筛」。
+#[sqlx::test]
+async fn test_get_default_cerebellum_provider_accepts_qwen(pool: SqlitePool) {
+    let dao = init_test_env();
+    let mut qwen = create_test_decision_provider("小脑-Qwen", "sk-qwen");
+    qwen.provider_type = ProviderType::Qwen;
+    qwen.status = ModelProviderStatus::Normal;
+    dao.insert(new_ctx("test", pool.clone()), &qwen)
+        .await
+        .unwrap();
+
+    let got = dao
+        .get_default_cerebellum_provider(new_ctx("test", pool))
+        .await
+        .unwrap()
+        .expect("Qwen 决策模型必须能装配成默认小脑");
+    assert_eq!(got.provider_type, ProviderType::Qwen);
+    assert_eq!(got.capability, ModelCapability::Decision);
+}
+
 /// status=Disabled 的 Decision 记录不参与默认获取；Decision 与 Embedding 维度隔离
 #[sqlx::test]
 async fn test_get_default_cerebellum_provider_filters_status_and_capability(pool: SqlitePool) {
