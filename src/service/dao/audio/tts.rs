@@ -1,4 +1,4 @@
-//! TTS 出站实现：`TtsGateway`（组合 transport + codec）
+//! TTS 出站 DAO：`DashScopeTtsDao`（组合 transport + codec）
 //!
 //! 一次 `synthesize` 的分步：
 //!
@@ -12,7 +12,9 @@
 //!    它给的 `seq` 恒为 0 占位；真实序号必须由本层按流序赋值，否则前端播放队列
 //!    拿到的全是 `seq=0`（队列排序断言会当场红，但线上表现为「音频块乱序」）。
 //!
-//! `transcribe` 在本实例上返回 `UnsupportedOperation`，语义见 `mod.rs`。
+//! 本 DAO 只实现 [`super::TtsDao`]（嘴巴一条业务线）；识别能力由 ASR DAO 承担，
+//! 类型系统保证不会拿本实例去识别——旧版的 `transcribe → UnsupportedOperation`
+//! 运行时判错已随之删除。未来本地 TTS / 其它厂商 TTS 各加一个实现即可。
 //!
 //! # 只做流式 `output.audio.data` 分支
 //!
@@ -20,28 +22,26 @@
 //! （设计 §八.6）。这句写在这里是为了防止下一个人「顺手兼容一下」。
 
 use super::{
-    AudioGateway, AudioHttpBody, AudioHttpRequest, AudioTransport, build_tts_headers,
+    AudioHttpBody, AudioHttpRequest, AudioTransport, TtsDao, build_tts_headers,
     ensure_success_status, kind_error, protocol_mismatch, resolve_base_url, resolve_protocol,
-    resolve_timeout, send_with_timeout, unsupported_direction,
+    resolve_timeout, send_with_timeout,
 };
 use crate::models::model_provider::ModelProviderPo;
-use crate::pkg::adapter::audio::{
-    AsrTranscript, AudioChunk, TTS_PATH, decode_tts_chunk, encode_tts_request,
-};
+use crate::pkg::adapter::audio::{AudioChunk, TTS_PATH, decode_tts_chunk, encode_tts_request};
 use async_trait::async_trait;
 use common::enums::{AudioProtocol, ModelCapability};
 use common::error::{ErrorCode, Result};
 use serde_json::Value;
 use std::sync::Arc;
 
-/// TTS gateway：持有 provider 配置 + 一个 transport（真实现或替身）
+/// DashScope 原生协议的嘴巴 DAO：持有 provider 配置 + 一个 transport（真实现或替身）
 #[derive(Debug, Clone)]
-pub struct TtsGateway {
+pub struct DashScopeTtsDao {
     provider: ModelProviderPo,
     transport: Arc<dyn AudioTransport>,
 }
 
-impl TtsGateway {
+impl DashScopeTtsDao {
     /// 构造
     pub fn new(provider: ModelProviderPo, transport: Arc<dyn AudioTransport>) -> Self {
         Self {
@@ -52,11 +52,7 @@ impl TtsGateway {
 }
 
 #[async_trait]
-impl AudioGateway for TtsGateway {
-    async fn transcribe(&self, _audio: &[u8]) -> Result<AsrTranscript> {
-        Err(unsupported_direction("TtsGateway", "transcribe"))
-    }
-
+impl TtsDao for DashScopeTtsDao {
     async fn synthesize(&self, text: &str) -> Result<Vec<AudioChunk>> {
         // 步 1：判据 O8 —— 空 speech 不调 TTS。
         // 必须是 Ok(空) 而不是 Err：调用方（V4）在「这一轮没有说话内容」时不应收到错误，

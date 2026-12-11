@@ -57,7 +57,7 @@ pub const CONTROL_KIND_VAD_END: &str = "vad_end";
 /// | [`VadEnd`](Self::VadEnd) | 检测到语音终点 | 计数 / 留痕 |
 ///
 /// 三者都**不载正文**（正文走 messages 表，见 `stream.rs` 模块文档），
-/// 也都**不载音频字节**（ASR 上行音频走 `AudioGateway::transcribe` 的入参）。
+/// 也都**不载音频字节**（ASR 上行音频走 `AsrDao::transcribe` 的入参）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AudioControlFrame {
     /// 打断：用户在机器说话期间开口

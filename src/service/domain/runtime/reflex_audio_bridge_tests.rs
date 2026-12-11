@@ -18,13 +18,12 @@
 
 use super::reflex_audio_bridge::{ControlDisposition, ReflexAudioBridge, TranscriptDelivery};
 use crate::pkg::RequestContext;
-use crate::pkg::adapter::audio::AsrTranscript;
 use crate::pkg::adapter::audio_control::AudioControlFrame;
 use crate::pkg::aop::{ConsumeMode, Consumer, Subscription};
-use crate::service::dao::audio::AudioGateway;
+use crate::service::dao::audio::TtsDao;
 use async_trait::async_trait;
 use common::enums::{EventTopic, MessageRole};
-use common::error::{Error, ErrorCode, Result};
+use common::error::Result;
 use sqlx::SqlitePool;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -51,7 +50,6 @@ impl Drop for DropProbe {
 struct HangingGateway {
     started: Arc<AtomicBool>,
     dropped: Arc<AtomicBool>,
-    transcribe_calls: AtomicUsize,
 }
 
 impl HangingGateway {
@@ -59,21 +57,12 @@ impl HangingGateway {
         Arc::new(Self {
             started: Arc::new(AtomicBool::new(false)),
             dropped: Arc::new(AtomicBool::new(false)),
-            transcribe_calls: AtomicUsize::new(0),
         })
     }
 }
 
 #[async_trait]
-impl AudioGateway for HangingGateway {
-    async fn transcribe(&self, _audio: &[u8]) -> Result<AsrTranscript> {
-        self.transcribe_calls.fetch_add(1, Ordering::SeqCst);
-        Err(Error::new(
-            ErrorCode::UnsupportedOperation,
-            "HangingGateway 不承载 ASR".to_string(),
-        ))
-    }
-
+impl TtsDao for HangingGateway {
     async fn synthesize(&self, _text: &str) -> Result<Vec<common::api::voice::AudioChunk>> {
         self.started.store(true, Ordering::SeqCst);
         let _probe = DropProbe(Arc::clone(&self.dropped));
@@ -95,14 +84,7 @@ impl SilentGateway {
 }
 
 #[async_trait]
-impl AudioGateway for SilentGateway {
-    async fn transcribe(&self, _audio: &[u8]) -> Result<AsrTranscript> {
-        Err(Error::new(
-            ErrorCode::UnsupportedOperation,
-            "SilentGateway 不承载 ASR".to_string(),
-        ))
-    }
-
+impl TtsDao for SilentGateway {
     async fn synthesize(&self, _text: &str) -> Result<Vec<common::api::voice::AudioChunk>> {
         self.synthesize_calls.fetch_add(1, Ordering::SeqCst);
         Ok(Vec::new())
@@ -692,14 +674,7 @@ impl ReturningGateway {
 }
 
 #[async_trait]
-impl AudioGateway for ReturningGateway {
-    async fn transcribe(&self, _audio: &[u8]) -> Result<AsrTranscript> {
-        Err(Error::new(
-            ErrorCode::UnsupportedOperation,
-            "ReturningGateway 不承载 ASR".to_string(),
-        ))
-    }
-
+impl TtsDao for ReturningGateway {
     async fn synthesize(&self, _text: &str) -> Result<Vec<common::api::voice::AudioChunk>> {
         let mut out = Vec::with_capacity(self.chunks);
         for seq in 0..self.chunks {

@@ -7,7 +7,8 @@
 //!     │  调能力 trait
 //!     ▼
 //! pkg/provider (本模块)     ← 纯协议层：provider struct × 能力 trait
-//!     ChatProvider / EmbeddingProvider / DecisionProvider（Asr/Tts 复用 AudioGateway 样板）
+//!     ChatProvider / EmbeddingProvider / DecisionProvider
+//!     （Asr/Tts 在 service/dao/audio 各拆独立 AsrDao/TtsDao，codec 为本模块 adapter）
 //!     trait 默认方法 = OpenAI 兼容兜底；新 provider 空 impl 即继承，异协议只 override 差异方法
 //! ```
 //!
@@ -111,9 +112,10 @@ pub trait DecisionProvider: Send + Sync {
     }
 }
 
-// Asr / Tts 能力：`service::dao::audio::AudioGateway` 已是按能力拆的 gateway trait
-// （codec 在 `pkg::adapter::audio` 纯函数、协议由 `config.protocol` 显式选择），
-// 是「能力 = 协议交互、provider 只选实现」的现成样板，无需在此重复声明空 trait。
+// Asr / Tts 能力：`service::dao::audio` 已拆成 `AsrDao` / `TtsDao` 两个独立能力 trait，
+// 各有自己的 DAO 实现（DashScopeAsrDao / DashScopeTtsDao）；codec 在 `pkg::adapter::audio`
+// 纯函数、协议由 `config.protocol` 显式选择。不同 provider 各自实现对应 trait 即可，
+// 无需在此重复声明空 trait。
 
 // ==================== Provider struct（能力集合由 impl 表达） ====================
 

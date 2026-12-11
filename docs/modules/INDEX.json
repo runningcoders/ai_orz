@@ -2,8 +2,8 @@
   "generated_by": "tools/wiki_index.py",
   "schema": 1,
   "note": "机器可读知识库索引，由 `make wiki-index` 重建，请勿手工编辑。path 相对 docs/modules/；status 只从文档显式信号推导，未标注表示需人工确认。",
-  "total": 684,
-  "total_bytes": 14499532,
+  "total": 685,
+  "total_bytes": 14507086,
   "modules": [
     {
       "id": "00-总览与架构",
@@ -688,10 +688,10 @@
       "id": "02-Agent运行时",
       "counts": {
         "A-设计": 11,
-        "B-落地方案": 17,
+        "B-落地方案": 18,
         "C-知识": 19
       },
-      "total": 47,
+      "total": 48,
       "docs": [
         {
           "tier": "A-设计",
@@ -946,6 +946,25 @@
           "status": "已完成",
           "scope": [],
           "related": []
+        },
+        {
+          "tier": "B-落地方案",
+          "path": "02-Agent运行时/B-落地方案/Provider协议层与能力DAO解耦重构.md",
+          "name": "Provider协议层与能力DAO解耦重构",
+          "title": "Provider 协议层与能力 DAO 解耦重构",
+          "bytes": 7554,
+          "status": "已完成",
+          "scope": [
+            "src/pkg/provider/**",
+            "src/service/dao/cortex/**",
+            "src/service/dao/cerebellum/**",
+            "src/service/dao/audio/**",
+            "src/service/domain/runtime/reflex_audio_bridge.rs",
+            "common/src/enums/provider.rs"
+          ],
+          "related": [
+            "runtime_design.md"
+          ]
         },
         {
           "tier": "B-落地方案",

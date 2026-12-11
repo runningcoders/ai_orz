@@ -1,4 +1,4 @@
-//! ASR 出站实现：`AsrGateway`（组合 transport + codec）
+//! ASR 出站 DAO：`DashScopeAsrDao`（组合 transport + codec）
 //!
 //! 一次 `transcribe` 的分步：
 //!
@@ -9,34 +9,33 @@
 //! 4. 判状态码：非 2xx → `Err` 且带 status（判据 O4）
 //! 5. 解码：`codec::decode_asr_response`（malformed 全分支，判据 O5）
 //!
-//! `synthesize` 在本实例上返回 `UnsupportedOperation`（`capability=Asr` 的 provider
-//! 没有 `config.voice`、`model_name` 也不是 TTS 模型；真去合成只会拿到下游 400）。
-//! 语义见 `mod.rs` 的「一个 trait 两个方向」。
+//! 本 DAO 只实现 [`super::AsrDao`]（耳朵一条业务线）；合成能力由 TTS DAO 承担，
+//! 类型系统保证不会拿本实例去合成——旧版的 `synthesize → UnsupportedOperation`
+//! 运行时判错已随之删除。未来本地 ASR / 其它厂商 ASR 各加一个实现即可。
 //!
 //! 判据落位：**O1** 报文形状 / **O2** base_url 不兜底 / **O3** 超时 / **O4** 非 200。
 
 use super::{
-    AudioGateway, AudioHttpBody, AudioHttpRequest, AudioTransport, build_headers,
-    ensure_success_status, protocol_mismatch, resolve_base_url, resolve_protocol, resolve_timeout,
-    send_with_timeout, unsupported_direction,
+    AsrDao, AudioHttpBody, AudioHttpRequest, AudioTransport, build_headers, ensure_success_status,
+    protocol_mismatch, resolve_base_url, resolve_protocol, resolve_timeout, send_with_timeout,
 };
 use crate::models::model_provider::ModelProviderPo;
 use crate::pkg::adapter::audio::{
-    ASR_PATH, AsrTranscript, AudioChunk, decode_asr_response, encode_asr_request,
+    ASR_PATH, AsrTranscript, decode_asr_response, encode_asr_request,
 };
 use async_trait::async_trait;
 use common::enums::{AudioProtocol, ModelCapability};
 use common::error::Result;
 use std::sync::Arc;
 
-/// ASR gateway：持有 provider 配置 + 一个 transport（真实现或替身）
+/// DashScope 原生协议的耳朵 DAO：持有 provider 配置 + 一个 transport（真实现或替身）
 #[derive(Debug, Clone)]
-pub struct AsrGateway {
+pub struct DashScopeAsrDao {
     provider: ModelProviderPo,
     transport: Arc<dyn AudioTransport>,
 }
 
-impl AsrGateway {
+impl DashScopeAsrDao {
     /// 构造
     pub fn new(provider: ModelProviderPo, transport: Arc<dyn AudioTransport>) -> Self {
         Self {
@@ -47,7 +46,7 @@ impl AsrGateway {
 }
 
 #[async_trait]
-impl AudioGateway for AsrGateway {
+impl AsrDao for DashScopeAsrDao {
     async fn transcribe(&self, audio: &[u8]) -> Result<AsrTranscript> {
         // 步 0：红线 1 —— **协议必须显式**。ASR 只承载 DashScope 原生族：
         // `input_audio.data` + `parameters.format` 这套报文在兼容族的
@@ -88,11 +87,5 @@ impl AudioGateway for AsrGateway {
 
         // 步 5：解码（O5）
         decode_asr_response(&response.body)
-    }
-
-    async fn synthesize(&self, _text: &str) -> Result<Vec<AudioChunk>> {
-        // 反向能力：在触达 transport 之前返回（否则会拿 ASR 的 base_url 去打 TTS 端点，
-        // 或者拿没有 voice 的 config 去合成——两种都是「静默打错地方」）。
-        Err(unsupported_direction("AsrGateway", "synthesize"))
     }
 }

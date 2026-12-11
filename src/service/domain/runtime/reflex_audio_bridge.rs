@@ -29,7 +29,7 @@
 //!
 //! # 取消语义的诚实边界（W3②）
 //!
-//! `AudioGateway::synthesize` 是 **HTTP 请求-响应一次性聚合**（组一个请求 → 发送 →
+//! `TtsDao::synthesize` 是 **HTTP 请求-响应一次性聚合**（组一个请求 → 发送 →
 //! 解码全部块），`AudioTransport` 没有连接句柄。所以本层唯一合法的取消语义是
 //! **abort 在飞的 future**：客户端放弃请求就是取消。
 //!
@@ -48,7 +48,7 @@
 //! - 不加 DB 字段、不加 migration。
 
 use crate::pkg::adapter::audio_control::AudioControlFrame;
-use crate::service::dao::audio::AudioGateway;
+use crate::service::dao::audio::TtsDao;
 use crate::service::domain::message::SendToAgentCommand;
 use common::enums::{MessageRole, MessageType};
 use common::error::Result;
@@ -122,7 +122,7 @@ impl ControlOutcome {
 
 /// 在飞的合成任务（持有 `JoinHandle` 即持有取消能力）
 ///
-/// 为什么必须持句柄：`AudioGateway::synthesize` 是聚合式调用，除了 abort 它的
+/// 为什么必须持句柄：`TtsDao::synthesize` 是聚合式调用，除了 abort 它的
 /// future 之外没有任何「让它在半路停下」的接口——这正是「客户端放弃请求」在
 /// 客户端侧的唯一表达方式。
 #[derive(Debug)]
@@ -168,11 +168,11 @@ impl AudioPlayback {
 /// 一个 Agent 一个实例（由装配方持有）；本模块**不注册全局单例**——它不需要
 /// 跨进程可见性，也就不引入静态状态。
 ///
-/// 手写 `Debug` 而不是 derive：`Arc<dyn AudioGateway>` 无 `Debug` 约束，
-/// 为它加超 trait 会污染 V2 的 trait 定义（本单不许改 V2）。
+/// 手写 `Debug` 而不是 derive：`Arc<dyn TtsDao>` 无 `Debug` 约束，
+/// 为它加超 trait 会污染 DAO 的 trait 定义。
 pub struct ReflexAudioBridge {
-    /// 语音出站网关（V2 交付的唯一入口，本模块只调 `synthesize`）
-    gateway: Arc<dyn AudioGateway>,
+    /// 嘴巴 DAO（本模块只调 `synthesize`，类型上就拿不到 ASR 能力）
+    gateway: Arc<dyn TtsDao>,
     /// 当前在飞合成（同一时刻只允许一段机器说话，新的合成顶替旧的）
     playback: Mutex<Option<AudioPlayback>>,
     /// 语音会话开关：未开启时控制帧与转写**都不产生副作用**（W7 的判据载体）
@@ -198,7 +198,7 @@ impl std::fmt::Debug for ReflexAudioBridge {
 
 impl ReflexAudioBridge {
     /// 构造：语音会话**默认关闭**（未显式开启前一切副作用都不发生）
-    pub fn new(gateway: Arc<dyn AudioGateway>) -> Self {
+    pub fn new(gateway: Arc<dyn TtsDao>) -> Self {
         Self {
             gateway,
             playback: Mutex::new(None),

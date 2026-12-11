@@ -1,34 +1,31 @@
-//! 语音出站 gateway（业务侧唯一入口）
+//! 语音出站能力 DAO（耳朵 ASR / 嘴巴 TTS 两条独立业务线）
 //!
 //! # 三层切分里的「业务层」
 //!
 //! ```text
-//! AudioGateway (本模块 trait)      ← domain / reflex 只认这个，不认识 HTTP 与 JSON 字段名
-//!   ├─ codec  pkg::adapter::audio  ← 纯函数，零 IO（单测无需 tokio）
-//!   └─ transport::AudioTransport   ← trait，唯一真实现 ReqwestAudioTransport
+//! AsrDao / TtsDao (本模块两个能力 trait)  ← domain / reflex 只认这两个，不认识 HTTP 与 JSON 字段名
+//!   ├─ codec  pkg::adapter::audio         ← 纯函数，零 IO（单测无需 tokio）
+//!   └─ transport::AudioTransport          ← 通用基建 trait，唯一真实现 ReqwestAudioTransport
 //! ```
 //!
 //! # 为什么业务层必须只认 trait
 //!
 //! 二期「逻辑先行」的核心断言是「**没发生**」：没发请求、没调 TTS、没打到错误域名。
 //! 这些只能用**计数器**证明（设计 §2.6），而计数器要求调用方拿得到替身——
-//! 所以 gateway 必须能接受任意 `AudioTransport`，而不能自己 `new` 一个真客户端。
+//! 所以 DAO 必须能接受任意 `AudioTransport`，而不能自己 `new` 一个真客户端。
 //!
-//! # 一个 trait 两个方向，两个实例各承担一边
+//! # 耳朵与嘴巴是两条独立业务线 → 两个 trait + 两个 DAO
 //!
-//! `AudioGateway` 同时声明 `transcribe` / `synthesize`（业务侧的统一入口形态），但
-//! 「耳朵」与「嘴巴」是两条**能力不同**的 provider 记录（`capability=Asr` / `Tts`，
-//! 各有自己的 `base_url` / `model_name` / `config.voice`），一个实例不可能同时是两者。
-//! 因此 [`asr::AsrGateway`] 与 [`tts::TtsGateway`] 各自实现本 trait：
+//! [`AsrDao`]（耳朵：`transcribe`）与 [`TtsDao`]（嘴巴：`synthesize`）各只声明自己的
+//! 能力方法。`capability=Asr` / `Tts` 是两条**不同**的 provider 记录，各有自己的
+//! `base_url` / `model_name` / `config.voice`；共享的只是「音频字节进出」这层通用基建
+//! （transport / codec / 错误构造 / resolve_*），不是业务能力本身。
 //!
-//! - 自己那一向：真实现；
-//! - 另一向：`UnsupportedOperation`，且**在触达 transport 之前**返回。
-//!
-//! 选运行时错误而不是把它拆成两个 trait，理由是可证伪的：provider 的 `capability`
-//! 是**数据**不是类型，把 Tts provider 传给 `AsrGateway` 在类型上完全合法；
-//! 此时一个带 `kind` 判别字段的显式错误，比「这个 trait 我实现不了」更能定位问题。
-//! 另一个方向（拆两个 trait）会让 V4 手里需要两个不同 trait 的对象，且无法用
-//! `Arc<dyn ...>` 统一持有——本期没有这个收益。
+//! 拆成两个 trait 的直接收益：不同 provider 可各自封装自己的 DAO 实现（如本地 ASR、
+//! 其它云厂商 TTS），只实现对应能力，不被迫实现另一方向——类型系统替你挡住
+//! 「拿 TTS 配置去调 ASR」这类错配，而不是留到运行时报 `UnsupportedOperation`。
+//! 当前实现与 pkg/provider 能力体系对齐：[`DashScopeAsrDao`] / [`DashScopeTtsDao`]
+//! 是 DashScope 原生协议的一对实现。
 //!
 //! # 本模块**不做**什么（越界即停手，见任务书）
 //!
@@ -45,12 +42,12 @@ pub mod tts;
 #[path = "audio_tests.rs"]
 mod audio_tests;
 
-pub use asr::AsrGateway;
+pub use asr::DashScopeAsrDao;
 pub use transport::{
     AudioHttpBody, AudioHttpRequest, AudioHttpResponse, AudioTransport, ReqwestAudioTransport,
     is_timeout_error,
 };
-pub use tts::TtsGateway;
+pub use tts::DashScopeTtsDao;
 
 use crate::models::model_provider::ModelProviderPo;
 use crate::pkg::adapter::audio::{AsrTranscript, AudioChunk};
@@ -67,17 +64,21 @@ use std::time::Duration;
 /// 可在 provider `config.timeout_ms` 上逐模型覆盖（`resolve_timeout`）。
 pub const DEFAULT_AUDIO_TIMEOUT_MS: u64 = 30_000;
 
-/// 语音出站 gateway（业务侧唯一入口）
+/// 耳朵（ASR）能力 DAO：一段音频字节 → 一段文本
 ///
-/// 两个方法各自蕴含「校验 → 组报文 → 发送 → 解码」四步，任一步失败即返回 `Err`；
-/// **校验失败时一个字节都没发出去**（判据 O2/O7 的 `calls() == 0`）。
+/// `transcribe` 蕴含「校验 → 组报文 → 发送 → 解码」四步，任一步失败即返回 `Err`；
+/// **校验失败时一个字节都没发出去**（判据 O2 的 `calls() == 0`）。
 #[async_trait]
-pub trait AudioGateway: Send + Sync {
-    /// 语音识别：一段音频字节 → 一段文本
+pub trait AsrDao: Send + Sync {
     async fn transcribe(&self, audio: &[u8]) -> Result<AsrTranscript>;
+}
 
-    /// 语音合成：一段文本 → 音频块序列
-    ///
+/// 嘴巴（TTS）能力 DAO：一段文本 → 音频块序列
+///
+/// `synthesize` 蕴含「校验 → 组报文 → 发送 → 解码」四步，任一步失败即返回 `Err`；
+/// **校验失败时一个字节都没发出去**（判据 O7 的 `calls() == 0`）。
+#[async_trait]
+pub trait TtsDao: Send + Sync {
     /// 空文本**不调下游**，直接返回空块序列（判据 O8：不是 `Err`，也不是发一次空请求）。
     async fn synthesize(&self, text: &str) -> Result<Vec<AudioChunk>>;
 }
@@ -320,23 +321,6 @@ pub(crate) fn protocol_mismatch(
             Value::String(configured.to_string()),
         );
         field.insert("required".to_string(), Value::String(required.to_string()));
-    }
-    error
-}
-
-/// 反向能力调用的统一错误（见模块文档「一个 trait 两个方向」）
-pub(crate) fn unsupported_direction(instance: &str, requested: &str) -> Error {
-    let mut error = kind_error(
-        "unsupported_direction",
-        ErrorCode::UnsupportedOperation,
-        format!("{instance} 实例不承载 {requested} 能力（provider capability 不匹配）"),
-    );
-    if let Some(field) = error.field.as_mut() {
-        field.insert("instance".to_string(), Value::String(instance.to_string()));
-        field.insert(
-            "requested".to_string(),
-            Value::String(requested.to_string()),
-        );
     }
     error
 }

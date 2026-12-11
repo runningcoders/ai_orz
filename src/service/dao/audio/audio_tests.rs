@@ -13,8 +13,8 @@
 //! 静默错误（设计 §2.5）。所以 [`FakeTransport`] 同时记录 `calls` 与 `requests`。
 
 use super::{
-    AsrGateway, AudioGateway, AudioHttpBody, AudioHttpRequest, AudioHttpResponse, AudioTransport,
-    TtsGateway, is_timeout_error,
+    AsrDao, AudioHttpBody, AudioHttpRequest, AudioHttpResponse, AudioTransport, DashScopeAsrDao,
+    DashScopeTtsDao, TtsDao, is_timeout_error,
 };
 use crate::models::model_provider::ModelProviderPo;
 use crate::pkg::adapter::audio::{ASR_PATH, TTS_PATH};
@@ -171,7 +171,7 @@ async fn asr_request_shape_is_exactly_expected() {
         body: asr_ok_body(),
     })]);
     let po = asr_provider();
-    let gateway = AsrGateway::new(po.clone(), fake.clone());
+    let gateway = DashScopeAsrDao::new(po.clone(), fake.clone());
 
     let transcript = gateway.transcribe(b"fake-wav").await.expect("必须成功");
     assert_eq!(transcript.text, "我先查一下。");
@@ -228,7 +228,7 @@ async fn asr_url_absorbs_trailing_slash_in_base_url() {
         Some("https://asr.example.invalid/"),
         r#"{"protocol":"dashscope_native"}"#,
     );
-    let gateway = AsrGateway::new(po, fake.clone());
+    let gateway = DashScopeAsrDao::new(po, fake.clone());
     gateway.transcribe(b"x").await.expect("必须成功");
 
     let url = fake.requests()[0].url.clone();
@@ -252,7 +252,7 @@ async fn asr_missing_base_url_is_config_invalid_and_sends_nothing() {
         None,
         r#"{"protocol":"dashscope_native"}"#,
     );
-    let gateway = AsrGateway::new(po, fake.clone());
+    let gateway = DashScopeAsrDao::new(po, fake.clone());
 
     let error = gateway
         .transcribe(b"x")
@@ -275,7 +275,7 @@ async fn asr_blank_base_url_is_config_invalid_and_sends_nothing() {
         Some("   "),
         r#"{"protocol":"dashscope_native"}"#,
     );
-    let gateway = AsrGateway::new(po, fake.clone());
+    let gateway = DashScopeAsrDao::new(po, fake.clone());
 
     let error = gateway
         .transcribe(b"x")
@@ -294,7 +294,7 @@ async fn tts_missing_base_url_is_config_invalid_and_sends_nothing() {
         None,
         r#"{"voice":"Cherry","protocol":"dashscope_native"}"#,
     );
-    let gateway = TtsGateway::new(po, fake.clone());
+    let gateway = DashScopeTtsDao::new(po, fake.clone());
 
     let error = gateway
         .synthesize("你好")
@@ -321,7 +321,7 @@ async fn asr_times_out_with_dedicated_error_variant() {
         Some("https://asr.example.invalid"),
         r#"{"timeout_ms":50,"protocol":"dashscope_native"}"#,
     );
-    let gateway = AsrGateway::new(po, fake.clone());
+    let gateway = DashScopeAsrDao::new(po, fake.clone());
 
     let outer =
         tokio::time::timeout(std::time::Duration::from_secs(5), gateway.transcribe(b"x")).await;
@@ -344,7 +344,7 @@ async fn tts_times_out_with_dedicated_error_variant() {
         Some("https://tts.example.invalid"),
         r#"{"voice":"Cherry","timeout_ms":50,"protocol":"dashscope_native"}"#,
     );
-    let gateway = TtsGateway::new(po, fake.clone());
+    let gateway = DashScopeTtsDao::new(po, fake.clone());
 
     let outer = tokio::time::timeout(
         std::time::Duration::from_secs(5),
@@ -365,7 +365,7 @@ async fn asr_non_200_returns_error_with_status() {
         status: 500,
         body: b"internal error, not json at all".to_vec(),
     })]);
-    let gateway = AsrGateway::new(asr_provider(), fake.clone());
+    let gateway = DashScopeAsrDao::new(asr_provider(), fake.clone());
 
     let error = gateway.transcribe(b"x").await.expect_err("500 必须报错");
     assert_eq!(
@@ -391,7 +391,7 @@ async fn tts_non_200_returns_error_with_status() {
         status: 503,
         body: b"busy".to_vec(),
     })]);
-    let gateway = TtsGateway::new(tts_provider(), fake.clone());
+    let gateway = DashScopeTtsDao::new(tts_provider(), fake.clone());
 
     let error = gateway.synthesize("你好").await.expect_err("503 必须报错");
     assert_eq!(
@@ -411,7 +411,7 @@ async fn success_status_2xx_path_is_actually_taken() {
         status: 200,
         body: asr_ok_body(),
     })]);
-    let gateway = AsrGateway::new(asr_provider(), fake.clone());
+    let gateway = DashScopeAsrDao::new(asr_provider(), fake.clone());
     assert!(gateway.transcribe(b"x").await.is_ok());
 }
 
@@ -424,7 +424,7 @@ async fn success_status_2xx_path_is_actually_taken() {
 #[tokio::test]
 async fn tts_empty_text_returns_ok_empty_and_sends_nothing() {
     let fake = FakeTransport::new(vec![]);
-    let gateway = TtsGateway::new(tts_provider(), fake.clone());
+    let gateway = DashScopeTtsDao::new(tts_provider(), fake.clone());
 
     let chunks = gateway.synthesize("").await.expect("空文本不是错误");
     assert!(chunks.is_empty(), "空文本必须返回空块列表");
@@ -435,7 +435,7 @@ async fn tts_empty_text_returns_ok_empty_and_sends_nothing() {
 #[tokio::test]
 async fn tts_whitespace_only_text_sends_nothing() {
     let fake = FakeTransport::new(vec![]);
-    let gateway = TtsGateway::new(tts_provider(), fake.clone());
+    let gateway = DashScopeTtsDao::new(tts_provider(), fake.clone());
 
     let chunks = gateway
         .synthesize("  \n\t ")
@@ -457,7 +457,7 @@ async fn tts_success_renumbers_seq_and_marks_last_frame() {
         status: 200,
         body: tts_ok_body(),
     })]);
-    let gateway = TtsGateway::new(tts_provider(), fake.clone());
+    let gateway = DashScopeTtsDao::new(tts_provider(), fake.clone());
 
     let chunks = gateway.synthesize("你好").await.expect("必须成功");
     assert_eq!(chunks.len(), 2, "一个音频块 + 一个终结帧");
@@ -480,7 +480,7 @@ async fn tts_truncated_stream_is_an_error() {
         status: 200,
         body: b"data:{\"output\":{\"finish_reason\":\"stop\"}}".to_vec(), // 缺尾部换行
     })]);
-    let gateway = TtsGateway::new(tts_provider(), fake.clone());
+    let gateway = DashScopeTtsDao::new(tts_provider(), fake.clone());
 
     let error = gateway
         .synthesize("你好")
@@ -515,7 +515,7 @@ async fn asr_missing_protocol_is_config_invalid_and_sends_nothing() {
         Some("https://asr.example.invalid"),
         "{}",
     );
-    let gateway = AsrGateway::new(po, fake.clone());
+    let gateway = DashScopeAsrDao::new(po, fake.clone());
 
     let error = gateway
         .transcribe(b"x")
@@ -543,7 +543,7 @@ async fn tts_missing_protocol_is_config_invalid_and_sends_nothing() {
         Some("https://tts.example.invalid"),
         r#"{"voice":"Cherry"}"#,
     );
-    let gateway = TtsGateway::new(po, fake.clone());
+    let gateway = DashScopeTtsDao::new(po, fake.clone());
 
     let error = gateway
         .synthesize("你好")
@@ -565,7 +565,7 @@ async fn asr_with_compatible_protocol_is_rejected_not_silently_downgraded() {
         Some("https://asr.example.invalid"),
         r#"{"protocol":"openai_compatible"}"#,
     );
-    let gateway = AsrGateway::new(po, fake.clone());
+    let gateway = DashScopeAsrDao::new(po, fake.clone());
 
     let error = gateway
         .transcribe(b"x")
@@ -592,7 +592,7 @@ async fn tts_with_compatible_protocol_is_rejected_not_silently_downgraded() {
         Some("https://tts.example.invalid"),
         r#"{"voice":"Cherry","protocol":"openai_compatible"}"#,
     );
-    let gateway = TtsGateway::new(po, fake.clone());
+    let gateway = DashScopeTtsDao::new(po, fake.clone());
 
     let error = gateway.synthesize("你好").await.expect_err("必须报错");
     assert_eq!(
@@ -617,7 +617,7 @@ async fn tts_missing_voice_is_config_invalid_and_sends_nothing() {
         Some("https://tts.example.invalid"),
         r#"{"protocol":"dashscope_native"}"#,
     );
-    let gateway = TtsGateway::new(po, fake.clone());
+    let gateway = DashScopeTtsDao::new(po, fake.clone());
 
     let error = gateway
         .synthesize("你好")
@@ -640,7 +640,7 @@ async fn tts_blank_voice_is_config_invalid_and_sends_nothing() {
         Some("https://tts.example.invalid"),
         r#"{"voice":"   ","protocol":"dashscope_native"}"#,
     );
-    let gateway = TtsGateway::new(po, fake.clone());
+    let gateway = DashScopeTtsDao::new(po, fake.clone());
 
     let error = gateway
         .synthesize("你好")
@@ -671,7 +671,7 @@ async fn tts_request_declares_sse_because_without_it_downstream_returns_no_bytes
         status: 200,
         body: tts_ok_body(),
     })]);
-    let gateway = TtsGateway::new(tts_provider(), fake.clone());
+    let gateway = DashScopeTtsDao::new(tts_provider(), fake.clone());
 
     gateway.synthesize("你好").await.expect("必须成功");
 
@@ -706,7 +706,7 @@ async fn compat_suffix_in_base_url_is_normalized_not_double_prefixed() {
         Some("https://audio.example.invalid/compatible-mode/v1"),
         r#"{"voice":"longanhuan_v3.6","protocol":"dashscope_native"}"#,
     );
-    let gateway = TtsGateway::new(po, fake.clone());
+    let gateway = DashScopeTtsDao::new(po, fake.clone());
 
     gateway.synthesize("你好").await.expect("必须成功");
 
@@ -742,7 +742,7 @@ async fn tts_decodes_real_sse_frame_shape_with_id_and_event_lines() {
         status: 200,
         body,
     })]);
-    let gateway = TtsGateway::new(tts_provider(), fake.clone());
+    let gateway = DashScopeTtsDao::new(tts_provider(), fake.clone());
 
     let chunks = gateway
         .synthesize("你好")

@@ -89,7 +89,7 @@ pub struct AudioChunk {
     /// 流内序号
     ///
     /// codec 的 `decode_tts_chunk` 是纯函数、不持有跨调用状态，故它填 `0` 占位；
-    /// **真实序号由 gateway（`TtsGateway::synthesize`）按流序重编**，消费方不可假设 `seq == 0`。
+    /// **真实序号由 DAO（`DashScopeTtsDao::synthesize`）按流序重编**，消费方不可假设 `seq == 0`。
     pub seq: u32,
     /// 是否为流终结帧（为真时 `bytes` 为空，只作流结束标志，**不入队播放**）
     pub last: bool,

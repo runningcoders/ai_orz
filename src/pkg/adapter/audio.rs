@@ -3,7 +3,7 @@
 //! # 分层边界（二期设计 §2.2 三层切分的最内层）
 //!
 //! ```text
-//! AudioGateway (trait, service/dao/audio)   ← 业务层只认这个
+//! AsrDao / TtsDao (trait, service/dao/audio) ← 业务层只认这两个，各管一条业务线
 //!   └─ AudioTransport (trait, 同目录)       ← 测试替身注入点 B
 //!       └─ 本模块（codec，纯函数）           ← 单测直接打，无需替身、无需 tokio
 //! ```
