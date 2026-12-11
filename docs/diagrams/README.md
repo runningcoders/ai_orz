@@ -17,7 +17,7 @@
 | 文件 | 层级 | 讲什么 | 视图 | 对应知识库模块 |
 |---|---|---|---|---|
 | [ai-orz-architecture.html](./ai-orz-architecture.html) | 容器级总图 | 三级 workspace、四层单向调用、存储与外部系统、认知架构分层 | 主请求路径 / 异步与 Agent 运行时 / 持久化 | 00-总览与架构 |
-| [ai-orz-think-path.html](./ai-orz-think-path.html) | 组件级 | 两阶段唤醒 → 小脑决策契约（entry_gate / entry_pool / chain_reply, close_default）→ 思考中注入新输入（两层判据：结构同上下文 + 小脑 Choice 多选相关性 → 再小脑 Pick 二选一判意图偏移 reinterpret/supplement；无时间窗、双向缓存、降级放行；循环分批 + token 预算总账）→ 三层预算循环（跨周期 RoundCollected 收集）→ 七相位图引擎 → 两段式落盘（增量 + 收尾，TraceFinishGuard 五条退出路径兜底 close 行）→ 前端时间线 → 专注浮层实时（RunObserver 骨架事件经 FocusLiveConsumer 出 SSE）；轨迹查询走 `.jsonl.idx` 旁车索引（索引过滤 + seek 命中行），返回契约为 PagedResult（items + total，total 取自索引命中数），作用域新增 `without_project` 无项目口径（带 ctx.project_id 时拒绝）；含思考强度判相对偏移、先验与兜底分离；小脑判定在每个出口写穿思考轨迹（七类出口、detail 承接场景上下文）| 一轮思考 / 两阶段唤醒 / 轨迹链路 / 认知分层 | 02-Agent运行时 |
+| [ai-orz-think-path.html](./ai-orz-think-path.html) | 组件级 | 两阶段唤醒 → 小脑决策点（summary_gate / chain_reply / memory_relevance / inbox 两层 / reflex_decision / thinking_strength；意图前置门与唤醒浅答门已于 2026-12-12 删除）→ 思考中注入新输入（两层判据：结构同上下文 + 小脑 Choice 多选相关性 → 再小脑 Pick 二选一判意图偏移 reinterpret/supplement；无时间窗、双向缓存、降级放行；循环分批 + token 预算总账）→ 三层预算循环（跨周期 RoundCollected 收集）→ 七相位图引擎 → 两段式落盘（增量 + 收尾，TraceFinishGuard 五条退出路径兜底 close 行）→ 前端时间线 → 专注浮层实时（RunObserver 骨架事件经 FocusLiveConsumer 出 SSE）；轨迹查询走 `.jsonl.idx` 旁车索引（索引过滤 + seek 命中行），返回契约为 PagedResult（items + total，total 取自索引命中数），作用域新增 `without_project` 无项目口径（带 ctx.project_id 时拒绝）；含思考强度判相对偏移、先验与兜底分离；小脑判定在每个出口写穿思考轨迹（七类出口、detail 承接场景上下文）| 一轮思考 / 两阶段唤醒 / 轨迹链路 / 认知分层 | 02-Agent运行时 |
 | [ai-orz-tools.html](./ai-orz-tools.html) | 组件级 | CoreTool 三协议路由（Builtin / HTTP / MCP）+ 工具级凭据契约与身份注入 + 策略判定（脚本注册表：`policy_sets` / `rule_fragments` 双 `kind='script'`，进程级注册表，无静态兜底）与六态授权 + 技能包装配 | 三层调用 / 策略与授权 / 注册与装配 | 06-工具与技能 |
 | [ai-orz-tool-context.html](./ai-orz-tool-context.html) | 组件级 | 工具调用中的上下文（身份）数据流转：声明（`CredentialKind` 的 `UserInfo` / `AgentInfo` 两个非凭据变体 + `field` 白名单 + `binding` 四注入点）→ 解析（`is_identity` 二元分派 + 未命中按来源分叉）→ 注入（`check` 注入 + `base_env` 九键末位硬 insert）→ 使用（git 子进程 4 个 `GIT_*` / commit-msg hook） | 四层主链路 / 失败语义分叉 / 注入与优先级 / 落点实证 | 06-工具与技能 |
 | [ai-orz-aop.html](./ai-orz-aop.html) | 组件级 | pkg/aop 六 Trait + Registry 单例 + 14 类业务消费者（20 处注册 / 10 Sync + 10 Async）+ 3 类 tick 生产者 + context_carrier 贯穿 | 一次事件流转 / 启动顺序 / 生产者与兜底 | 10-异步基建(AOP) |
@@ -1459,5 +1459,49 @@ frontend 几何：`properCrossings=0 / resolvedCrossovers=1 / maxBends=3 / route
 **入口三处已同步**：`docs/index.html` 两处 desc（think-path 补「上下文注入改前序消息 + 语义召回」；memory 补注入面）、`docs/ARCHITECTURE.md` 图清单表 2 行、本节。
 
 **存活体检（不可省）**：19 张图 evidence 路径 **240 条**全部命中（`MISSING_TOTAL = 0`，本轮修复 think-path 的 1 条既有 MISSING）。
+
+**未做人眼视觉复核**：只跑自动化四道门禁 + 回读 composition 信号。
+
+### 2026-12-12 增量同步（2 张重渲染：architecture / think-path，revision → `5613feec`）
+
+**本批主题**：两件事同批落地 —— ①**删除小脑的两个成本门**（`intent_gate` 意图前置门 313 行 + 测试 512 行、`wake_gate` 唤醒后浅答门 329 行 + 测试 640 行）及其唯一产物 `force_intensity` 绝对强度通道（6 处）；②**provider 能力矩阵从「按厂商白名单」纠正为「按协议登记」**（`JevProvider` → `SystemOneProvider`，`decision_provider()` 改为 `Jev | Qwen`），并补 update 的「类型 × 能力」校验、前端提供商类型下拉改矩阵驱动。
+
+**求交基数与来源命令**：`git diff --no-renames --name-only origin/main...HEAD` = **111** 条（PR 全量，含本批新增的 4 笔提交；未提交改动已归零）。图内路径集从每张 HTML 的 `archify-source-evidence-data` 的 `nodes{}` 展开（不是 `sources[]`）。19 张图合计 evidence **336 条**。
+
+| 图 | 全量 touched | 档位 | 一句话理由 |
+|---|---|---|---|
+| **think-path** | 7 | **真需刷** | ①`cerebellum_router` 组件的**唯一证据路径就是本批删除的** `legacy_awaken/wake_gate.rs`；②`cerebellum` / `cortex` 两条证据指向 `0672ac81` 迁走的 `dao/cerebellum/client.rs` / `dao/cortex/native/http.rs`（既有腐坏）；③卡片「小脑决策契约与场景矩阵」的场景排布句与本批删门直接冲突；④`think_loop` / `think_round/runner` / `think_trace` / `cerebellum_context` / `builder/default` 属组件级证据面更新 |
+| **architecture** | 5 | **真需刷** | `llm` 组件的证据 `src/service/dao/cortex/native/http.rs` 已随协议层下沉迁至 `src/pkg/provider/openai.rs`（既有腐坏，1 条 MISSING）+ `router.rs` / `dao/mod.rs` / `cortex/native/mod.rs` / `think_trace.rs` 四处证据面更新 |
+| task-project | 3 | 机械适配 | 命中 `think_loop.rs`（删 `force_intensity` 透传 3 行）、`router.rs`、`workspace/mod.rs`；该图主轴是任务 DAG 与项目容器，三处均在本图抽象层之下 |
+| frontend | 2 | 机械适配 | `workspace/mod.rs` + `router.rs`，本批未改前端路由注册形态与页面骨架 |
+| infra | 1 | 机械适配 | `dao/mod.rs` 一行模块挂载；本批未改存储 / 部署拓扑 |
+| memory | 1 | 机械适配 | `think_loop.rs` 的形参删除；记忆分层与索引机制未变 |
+| org-federation | 1 | 机械适配 | `router.rs` 路由注册；组织联邦边界未变 |
+| testing | 1 | 机械适配 | `frontend/src/components/mod.rs`；测试门禁口径未变（本批删测试已对账，见下） |
+| tools | 1 | 机械适配 | `think_loop.rs`；工具编排与策略授权未变 |
+| a2a / aop / data-model / messaging / ontology / reflex / schedule / search / stats / tool-context | 0 | 零命中 | 本批 111 条路径与这些图的 evidence 集无交集 |
+
+**本批改了什么（按图）**
+
+- **think-path（18 组件 / 17 连线 / 16 卡片 / 4 视图，几何 `0 / 2 / 0 / 1.0 / 60 / 0 / 0`，`minProjectedNodeTextPx = 6.73`）**：
+  - `cerebellum_router` 组件：`浅答成本门 · 入口门与池已删` → **`摘要门 / inbox / 反射 · 7 场景`**，证据从「已删除的 `wake_gate.rs`」换成 `legacy_awaken/summary_gate.rs` + `cerebellum_context.rs`（存活体检 3 MISSING → 0）。
+  - `cerebellum` 组件证据 `dao/cerebellum/client.rs` → `pkg/provider/systemone.rs`；`cortex` 组件证据 `dao/cortex/native/http.rs` → `pkg/provider/openai.rs`。
+  - 卡片「小脑决策契约与场景矩阵」：场景排布句由「先判有没有价值，再判要不要深聊」改为「这一次要做的判断」，并新增一条「2026-12-12：『值不值得分析』『要不要浅答』两扇成本门已删除——意图阶段已产出直答/强度偏移/检索裁剪，前置再问一次小脑属重复分流」。
+- **architecture（17 组件 / 18 连线 / 6 卡片 / 3 视图，几何 `0 / 2 / 0 / 1.0 / 24 / 0 / 0`，`minProjectedNodeTextPx = 6.33`）**：`llm` 组件证据 `src/service/dao/cortex/native/http.rs` → `src/pkg/provider/openai.rs`，label 补「协议层已下沉 pkg/provider」。组件 / 连线 / 卡片 / 视图数量零变更。
+
+**门禁（串行单进程，全部现测）**
+
+| 图 | validate | finalize（deliver / check / browser-check） | diagnostics | 产物 | sha256 前 16 |
+|---|---|---|---|---|---|
+| architecture | pass | pass / pass / pass | 0 | 866,980 B | `a7966c14f1ee5384` |
+| think-path | pass | pass / pass / pass | 0 | 878,027 B | `a55ab00011851800` |
+
+`--out-dir` 各独立（`diagrams-sync-r50/{architecture,think-path}/fin1`），未复用已绑定 browser 证据的旧目录；finalize 生成的 `*.delivery.json` 收据已清除，`docs/diagrams/*.json` 实测 **0**。几何与各自上一轮基线逐项持平：architecture `0 / 2 / 0 / 1.0 / 24 / 0 / 0`、think-path `0 / 2 / 0 / 1.0 / 60 / 0 / 0`。逐矩形坐标比对：architecture 58 个 `<rect>`、think-path 60 个，**坐标逐项相等（differing = 0）**，即本轮只改证据面与卡片文案，未动布局。
+
+**母本对齐**：architecture 复用 `diagrams-sync-r44`（其 `revision = 40d57819` 与仓内产物内嵌 evidence 的 `repository.revision` 逐字相等，组件集合一致）；think-path 复用 `diagrams-sync-r49`（其产物 sha256 与仓内现值 `63cc28a25ecbd75e…` 逐字相等）。两张均**改字段重编译，未从 HTML 逆向**。新 `revision = 5613feec08aed0217f90250e7decaefda93e18aa`（已推送、真实存在的 commit）。
+
+**入口三处已同步**：`docs/index.html`（think-path 的 desc 删「小脑决策契约」的旧表述，补「两扇成本门已删除」）、`docs/ARCHITECTURE.md`（图清单表 think-path 一行同步）、本节。
+
+**存活体检（不可省）**：19 张图 evidence 路径 **336 条**，MISSING **0**（本轮修复 4 条既有 MISSING：architecture 1 条、think-path 3 条）。
 
 **未做人眼视觉复核**：只跑自动化四道门禁 + 回读 composition 信号。
