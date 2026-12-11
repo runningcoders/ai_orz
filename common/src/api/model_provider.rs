@@ -2,8 +2,8 @@
 
 use crate::api::PaginationParams;
 use crate::enums::{
-    ChatApiFlavor, ModelAccessMode, ModelCapability, ModelProviderStatus, ProviderType,
-    ThinkingIntensity,
+    AudioProtocol, ChatApiFlavor, ModelAccessMode, ModelCapability, ModelProviderStatus,
+    ProviderType, ThinkingIntensity,
 };
 use ai_orz_macros::Params;
 use schemars::JsonSchema;
@@ -67,6 +67,15 @@ pub struct CreateModelProviderRequest {
     /// 只应对支持该字段的端点配置；具体下发值由平台按下游支持形式转换。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thinking_intensity: Option<ThinkingIntensity>,
+    /// 出站协议（跨能力的 wire 协议维度，与 provider_type 正交）
+    ///
+    /// 选填，但 **Asr / Tts 必须显式提供**：这两族端点不唯一（兼容族 / 原生族），
+    /// 缺省猜测会打到错误路径族而下游只回 HTTP 400 空体 `{}`（2026-12-11 实测）。
+    /// Agent / Embedding / Decision 缺省等价 `openai_compatible`（其历史唯一形态）。
+    ///
+    /// 取值：`"openai_compatible"` / `"dashscope_native"`。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<AudioProtocol>,
     /// 音色标识（仅 Tts 能力使用，如 `Cherry`；由下游 TTS 服务定义）
     ///
     /// 选填：缺省时不落 config，运行时按下游默认音色。仅 Tts 有意义，
@@ -131,6 +140,13 @@ pub struct ModelProviderListItem {
     /// 默认思考强度（0–100 分，后端读取 config；None = 未配置，不启用该字段）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thinking_intensity: Option<ThinkingIntensity>,
+    /// 出站协议（后端读取 config + capability；**显式配置值**，None = 未配置）
+    ///
+    /// 注意这里回显的是「配置里写了什么」，不是「生效值」：生效值为 None 时
+    /// 按 capability 派生（语音派生即配置错误）。两者分开回显，前端才能区分
+    /// 「用户没配」与「配了兼容族」——合成一个字段会把这两种情况抹平。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<AudioProtocol>,
 }
 
 /// Get Model Provider request
@@ -197,6 +213,9 @@ pub struct GetModelProviderResponse {
     /// 默认思考强度（0–100 分，后端读取 config；None = 未配置，不启用该字段）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thinking_intensity: Option<ThinkingIntensity>,
+    /// 出站协议（后端读取 config；None = 配置里未写，见 Create 侧说明）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<AudioProtocol>,
     /// 音色标识（后端读取 config；None = 未配置）
     ///
     /// 仅 Tts 能力有意义；取值由下游 TTS 服务定义，平台只透传不校验。
@@ -264,6 +283,13 @@ pub struct UpdateModelProviderRequest {
     /// 存量行为），编辑 UI 恒传当前选值，故不做「None=不变更」语义。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thinking_intensity: Option<ThinkingIntensity>,
+    /// 出站协议（跨能力；None = 不变更）
+    ///
+    /// 沿 access_mode / supports_vision 的 partial update 先例：None 不丢数据。
+    /// 语音 provider 配错协议不会在这里被拦（本层只存配置），而由 adapter
+    /// 在发请求前判死——存什么回显什么，判定发生在使用点。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<AudioProtocol>,
     /// 音色标识（仅 Tts 能力使用）
     ///
     /// None 表示不变更（沿 access_mode / supports_vision 先例，**不丢数据**）；

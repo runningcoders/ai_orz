@@ -51,6 +51,12 @@ fn request_with_voice(
         supports_vision: None,
         api_flavor: None,
         thinking_intensity: None,
+        // 语音能力必须显式协议（缺它 adapter 会硬失败）；其余能力走缺省。
+        // 这里跟随能力真值而非恒 None，是为了让本夹具在「创建后再调用」的用例里
+        // 也能走通——恒 None 会让 Tts/Asr 用例在 adapter 侧撞配置错误。
+        protocol: capability
+            .requires_explicit_protocol()
+            .then_some(::common::enums::AudioProtocol::DashScopeNative),
         voice: voice.map(str::to_string),
     }
 }

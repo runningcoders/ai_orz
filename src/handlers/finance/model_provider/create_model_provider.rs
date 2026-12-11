@@ -80,6 +80,8 @@ pub async fn create_model_provider(
         api_flavor: params.api_flavor,
         // 思考强度（0–100）落 config；None=不启用（请求体不下发该字段，保持存量行为）
         thinking_intensity: params.thinking_intensity,
+        // 协议落 config（与 provider_type 正交；语音能力缺它即配置错误，见 adapter）
+        protocol: params.protocol,
         // 音色落 config（仅 Tts 有意义）；空白串视为未配置
         voice: params
             .voice

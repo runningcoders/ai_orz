@@ -50,6 +50,7 @@ pub async fn list_model_providers(
             // 恒返回按 config 解析后的协议口味（缺省 Responses）
             api_flavor: provider.po.config().api_flavor_or_default(),
             thinking_intensity: provider.po.config().thinking_intensity,
+            protocol: provider.po.config().protocol,
         })
         .collect();
 
