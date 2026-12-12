@@ -208,8 +208,6 @@ pub struct StrengthNodeContext<'a> {
     pub max_rounds: usize,
     /// 意图识别产出的动态偏移（默认建议值的组成部分，仅兜底时硬兑现）
     pub dynamic_offset: i32,
-    /// 绝对强度覆盖（有值时本次判断结果不会下发，仅留痕）
-    pub force_intensity: Option<u8>,
 }
 
 /// 节点位置 / 真实目标 / 预期产出（修「五阶段共用一条题面」的错配）
@@ -292,8 +290,7 @@ fn strength_base_source(brain: &Brain) -> &'static str {
         "Agent 显式覆盖"
     } else if brain
         .model_provider()
-        .and_then(|po| po.config().thinking_intensity)
-        .is_some()
+        .is_some_and(|po| po.supports_thinking_intensity())
     {
         "Provider 配置"
     } else {
@@ -342,7 +339,7 @@ fn baseline_block(
     let fixed = thought.thinking_intensity_offset();
     let dynamic = node.dynamic_offset;
     let fallback = strength_fallback(base, fixed, dynamic);
-    let mut lines = vec![
+    let lines = [
         format!(
             "配置基准（本次判断锚点）：{} 分，来源：{}",
             base.score(),
@@ -363,13 +360,6 @@ fn baseline_block(
         ),
         format!("本节点可用工具：{} 个", node.tool_count),
     ];
-    if let Some(forced) = node.force_intensity {
-        // 必须明说：runner 里 force_intensity 在能力开关内直接 return，
-        // 本次折算结果根本不会进请求体，只是写进轨迹。
-        lines.push(format!(
-            "绝对强度覆盖：{forced} 分（本次判断结果不会下发，仅留痕）"
-        ));
-    }
     lines.join("\n")
 }
 
@@ -511,7 +501,7 @@ pub(crate) fn strength_base(brain: &Brain) -> ThinkingIntensity {
         .or_else(|| {
             brain
                 .model_provider()
-                .and_then(|po| po.config().thinking_intensity)
+                .and_then(|po| po.thinking_intensity())
         })
         .unwrap_or(ThinkingIntensity::DEFAULT)
 }

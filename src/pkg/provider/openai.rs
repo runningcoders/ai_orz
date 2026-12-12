@@ -6,7 +6,7 @@
 use crate::models::cortex_types::{
     ChatMessage, ReasoningItem, ThinkResult, TokenUsage, ToolCallRequest, ToolDescriptor,
 };
-use crate::models::model_provider::{ModelProviderConfig, ModelProviderPo};
+use crate::models::model_provider::ModelProviderPo;
 use crate::pkg::RequestContext;
 use crate::pkg::http::presets;
 use common::enums::ModelAccessMode;
@@ -207,7 +207,7 @@ pub(crate) fn resolve_access_mode(
     ctx: &RequestContext,
     provider: &ModelProviderPo,
 ) -> ModelAccessMode {
-    match serde_json::from_str::<ModelProviderConfig>(&provider.config) {
+    match provider.try_config() {
         Ok(cfg) => cfg.access_mode_or_default(),
         Err(e) => {
             log_warn!(

@@ -41,7 +41,7 @@ pub struct ModelProviderConfig {
     /// 自动兼容，无 migration。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub access_mode: Option<ModelAccessMode>,
-    /// 请求超时（毫秒）。目前仅 Jev/System One 小脑 client 消费：
+    /// 请求超时（毫秒）。目前仅小脑（System One：Jev / 通义千问）client 消费：
     /// 缺省时走 client 内建默认超时兜底（一期 dao/cerebellum 常量）。
     /// None=未配置；存量 config JSON 缺字段自动兼容，无 migration。
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -79,6 +79,20 @@ pub struct ModelProviderConfig {
     /// 存量 config JSON 缺字段自动兼容，无 migration。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thinking_intensity: Option<ThinkingIntensity>,
+    /// TTS 音色（仅 Tts 能力消费；ASR / Agent / Embedding / Decision 忽略此字段）
+    ///
+    /// 语义：语音合成使用的音色标识，随请求体 `input.voice` 下发（下游必填）。
+    /// **与 model_name 的版本系必须匹配**：3.0 系模型配 3.0 系音色列表、3.1 系配
+    /// 3.1 系，跨系不通用。平台不复制一份音色清单（清单在服务端，复制=漂移），
+    /// 故本字段只做透传，不做取值校验。
+    ///
+    /// None=未配置（adapter 尚未实现，本期只补配置位）；存量 config JSON 缺字段
+    /// 自动兼容，无 migration（同 `timeout_ms` / `supports_vision` 先例）。
+    ///
+    /// 本期**只加这一个**语音字段：`format` / `sample_rate` / `max_input_seconds`
+    /// 等一律不加——adapter 还没写，加了就是没人读的配置（反过度工程）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub voice: Option<String>,
 }
 
 impl ModelProviderConfig {
@@ -280,9 +294,48 @@ impl ModelProviderPo {
         }
     }
 
-    /// 解析配置为 ModelProviderConfig 对象
+    /// 解析配置为 ModelProviderConfig 对象（脏配置按缺省处理）
+    ///
+    /// 需要**留痕**的调用方（协议层把脏 config 落到缺省超时 / 默认流式 / 无视觉）
+    /// 用 [`ModelProviderPo::try_config`]，不要各自写 `serde_json::from_str`——
+    /// 每多一个消费点就多一份容错口径，最后没人说得清「解析失败时到底取什么值」。
     pub fn config(&self) -> ModelProviderConfig {
-        serde_json::from_str(&self.config).unwrap_or_default()
+        self.try_config().unwrap_or_default()
+    }
+
+    /// 解析配置，失败返回 `Err`（告警由调用方按自己的观测口径决定）
+    pub fn try_config(&self) -> std::result::Result<ModelProviderConfig, serde_json::Error> {
+        parse_config(&self.config)
+    }
+
+    /// 该 provider 是否**启用了思考强度**（请求体是否下发 `reasoning`）
+    ///
+    /// 调用方问的是「这个 provider 能不能给我调档」，不是「配置里那个字段是多少」。
+    /// 把这层语义放在 PO 上：思考强度的开关口径（`Some` 才算启用，`None` = 保持
+    /// 存量「不下发」）只在这里定义一次，Domain 不必认识配置结构。
+    pub fn supports_thinking_intensity(&self) -> bool {
+        self.config().thinking_intensity.is_some()
+    }
+
+    /// 该 provider 配置的思考强度（`None` = 未启用）
+    ///
+    /// 与 [`Self::supports_thinking_intensity`] 的分工：那个只回答「开没开」，
+    /// 本方法给**取值**。两者都在 PO 上，上层不必为了拿到这个数自己去解析 config
+    /// ——领域层认识配置结构，就等于把配置 schema 变成了跨层契约。
+    pub fn thinking_intensity(&self) -> Option<ThinkingIntensity> {
+        self.config().thinking_intensity
+    }
+
+    /// 上下文容量上限（取值链见 [`ModelProviderConfig::recommended_context_length_tokens`]）
+    ///
+    /// 转发而非重写：唯一实现在配置结构上，PO 只是让上层不必 `po.config().xxx()`。
+    pub fn context_capacity_tokens(&self) -> Option<u64> {
+        self.config().context_capacity_tokens()
+    }
+
+    /// 上下文压缩阈值基准（推荐值 > max × 60%，未配置 ⇒ `None`）
+    pub fn recommended_context_length_tokens(&self) -> Option<u64> {
+        self.config().recommended_context_length_tokens()
     }
 
     /// 更新配置（完整替换）
@@ -299,6 +352,15 @@ impl ModelProviderPo {
         f(&mut config);
         self.set_config(&config);
     }
+}
+
+/// 解析 provider config JSON（**唯一**反序列化入口）
+///
+/// `ModelProviderPo::try_config` 与快照 / 种子侧（`ModelProviderDef`）共用同一份口径：
+/// 配置结构只有一个解析点，避免「PO 认、快照不认」的静默漂移
+/// （典型症状：能创建但导不进去，或反过来）。
+pub fn parse_config(raw: &str) -> std::result::Result<ModelProviderConfig, serde_json::Error> {
+    serde_json::from_str(raw)
 }
 
 /// Model Provider ID 统一为 UUIDv7 simple（无横杠）。
@@ -435,6 +497,40 @@ mod access_mode_config_tests {
         let cfg: ModelProviderConfig =
             serde_json::from_str(r#"{"max_context_length":128000}"#).expect("legacy config");
         assert_eq!(cfg.thinking_intensity, None);
+    }
+
+    /// 语音五官（P0a）：voice 未设置时不得序列化（存量 JSON 零污染），
+    /// 设置后 serde 往返相等
+    #[test]
+    fn voice_none_is_not_serialized_and_some_roundtrips() {
+        // None：key 完全不出现在 JSON 里
+        let empty = ModelProviderConfig::default();
+        let json = serde_json::to_string(&empty).unwrap();
+        assert!(
+            !json.contains("voice"),
+            "未设置时不得序列化 voice 字段，实际：{json}"
+        );
+
+        // Some：往返相等
+        for voice in ["Cherry", "longxiaochun_v2"] {
+            let cfg = ModelProviderConfig {
+                voice: Some(voice.to_string()),
+                ..Default::default()
+            };
+            let json = serde_json::to_string(&cfg).unwrap();
+            assert!(json.contains("\"voice\""), "json: {json}");
+            let back: ModelProviderConfig = serde_json::from_str(&json).unwrap();
+            assert_eq!(back.voice.as_deref(), Some(voice));
+        }
+    }
+
+    /// 语音五官（P0a）：存量 config JSON（无 voice 字段）反序列化零变化兼容
+    #[test]
+    fn legacy_config_without_voice_deserializes_to_none() {
+        let cfg: ModelProviderConfig =
+            serde_json::from_str(r#"{"max_context_length":128000}"#).expect("legacy config");
+        assert_eq!(cfg.voice, None);
+        assert_eq!(cfg.max_context_length, Some(128_000));
     }
 
     /// thinking_intensity 仅在已设置时序列化，且 roundtrip 按分数保形

@@ -6,6 +6,7 @@ use ai_orz_macros::Params;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use super::voice::SpeechTimeline;
 use super::{PagedResult, PaginationParams};
 use crate::enums::ThinkingIntensity;
 
@@ -558,6 +559,62 @@ pub struct MemoryTraceDetail {
     pub output: Option<String>,
     /// 元数据
     pub metadata: std::collections::HashMap<String, String>,
+}
+
+// ==================== 语音播报事件 ====================
+
+/// 语音播报事件的动作：一次播报生命周期里「发生了什么」。
+///
+/// 刻意做成枚举而不是裸字符串：前端据此分派（起播 / 逐段上屏 / 被打断），
+/// 拼错一个字母在 `String` 里只会静默走到 `_ => {}` 分支。
+/// 只有三个变体，对应「被打断 → 停止说话 → 思考 → 重新说」四拍里
+/// **可被观察到**的三个时刻；filler 插补属于同一个 `Planned` 时间轴的内容，
+/// 不单独成事件（否则一条消息会抖出十几条事件）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum SpeechEventAction {
+    /// 时间轴已规划（一次性下发整条时间轴，前端据此排播放队列）
+    #[default]
+    Planned,
+    /// 某一段开始朗读（`segment_index` 指向 `timeline.segments` 的下标）
+    SegmentStarted {
+        /// 正在朗读的段下标（0 基，对应 `timeline.segments`）
+        segment_index: usize,
+    },
+    /// 播报被打断（用户开口，L0 语音打断；时间轴到此作废）
+    Interrupted,
+}
+
+/// 语音播报事件（后端 → 前端，runtime 侧运行时事件）。
+///
+/// 与 [`ThinkRuntimeInfo`] 一类**查询响应**不同，本结构是**事件**形态：
+/// 一次播报可能发出多条（`planned` → 若干 `segment_started` → `interrupted`），
+/// 共享同一个 `speech_id` 便于前端配对。
+///
+/// 红线：**本结构不含任何音频字节**。它只说「念什么文本、什么时候念、有没有被打断」，
+/// 音频字节走 adapter 出站层，绝不进运行事件。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SpeechEvent {
+    /// 事件 ID（服务端生成，用于去重与排序）
+    pub event_id: String,
+    /// 播报 ID：同一次播报的所有事件共享此值，前端据此配对与作废
+    pub speech_id: String,
+    /// 播报所属 Agent
+    pub agent_id: String,
+    /// 播报所属反射会话（非反射模式播报时为 None）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    /// 本条播报对应的消息 ID（消息是唯一事实源，speech 只是它的口语化投影）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    /// 本次动作
+    #[serde(flatten)]
+    pub action: SpeechEventAction,
+    /// 规划出的时间轴（`Planned` 必带；后续事件为空，前端按 `speech_id` 复用）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeline: Option<SpeechTimeline>,
+    /// 服务端事件时间戳（毫秒）
+    pub created_at: i64,
 }
 
 #[cfg(test)]

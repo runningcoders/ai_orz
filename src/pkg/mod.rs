@@ -24,6 +24,7 @@ pub mod paths;
 pub mod policy;
 pub mod priority_queue;
 pub mod process;
+pub mod provider;
 pub mod reflex;
 pub mod skill_package;
 pub mod wechat_ilink;

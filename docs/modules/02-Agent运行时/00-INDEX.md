@@ -6,7 +6,7 @@
 >
 > 本文件自动生成：改内容请改源文件后跑 `make wiki-index`。
 
-本模块共 47 篇：A 设计 11 · B 落地方案 17 · C 知识 19。
+本模块共 48 篇：A 设计 11 · B 落地方案 18 · C 知识 19。
 
 ## A 设计（design）
 
@@ -28,6 +28,7 @@
 - [Agent 循环驱动引擎 Implementation Plan](<B-落地方案/Agent 循环驱动引擎实施计划.md>) — `已完成`
 - [AgentRuntimeInfo 业务上下文扩展 Implementation Plan](<B-落地方案/AgentRuntimeInfo 业务上下文扩展（执行蓝图）.md>) — `已完成`
 - [Agent运行时上下文扩展](<B-落地方案/Agent运行时上下文扩展.md>) — `已完成`
+- [Provider 协议层与能力 DAO 解耦重构](<B-落地方案/Provider协议层与能力DAO解耦重构.md>) — `已完成`
 - [Reflex 测试游戏包设计：CLI 网格游戏经 MCP 端到端验证](<B-落地方案/Reflex 测试游戏包设计：CLI 网格游戏经 MCP 端到端验证.md>) — `进行中`
 - [Rig 0.34 → 0.41 Upgrade Implementation Plan](<B-落地方案/Rig 0.34 → 0.41 Upgrade（执行蓝图）.md>) — `已完成`
 - [Runtime API + exit_reason 持久化 Implementation Plan](<B-落地方案/Runtime API + exit_reason 持久化（执行蓝图）.md>) — `已完成`

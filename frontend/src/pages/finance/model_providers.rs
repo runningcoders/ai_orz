@@ -5,8 +5,9 @@ use crate::components::hud::PageHeader;
 use dioxus::prelude::*;
 
 use crate::api::finance::{
-    call_model_provider, create_model_provider, delete_model_provider, list_model_providers,
-    switch_embedding_provider, test_model_provider_connection, toggle_model_provider,
+    call_model_provider, create_model_provider, delete_model_provider, get_model_capability_matrix,
+    list_model_providers, switch_embedding_provider, test_model_provider_connection,
+    toggle_model_provider,
 };
 use crate::api::system::rebuild_vectors_and_wait;
 use crate::components::confirm_dialog::ConfirmDialog;
@@ -19,13 +20,54 @@ use crate::layouts::app_layout::AppLayout;
 use crate::store::toast::use_toast;
 use common::api::{
     CallModelRequest, CreateModelProviderRequest, ListModelProvidersResponseItem,
-    SwitchEmbeddingProviderRequest,
+    ModelCapabilityMatrixItem, SwitchEmbeddingProviderRequest,
 };
 use common::enums::{
-    ChatApiFlavor, ModelAccessMode, ModelCapability, ModelProviderStatus, ProviderType,
-    ThinkingIntensity,
+    ChatApiFlavor, ModelAccessMode, ModelCapability, ModelProviderStatus, ProviderConfigField,
+    ProviderType, ThinkingIntensity,
 };
 use dioxus_router::Link;
+
+/// 厂商展示名（`ProviderType::Display` 是线上取值契约，这里是独立 UI 文案）
+///
+/// 详情页编辑弹窗也复用它：两处各写一份文案就会漂移（同一厂商两个名字）。
+pub(crate) fn provider_type_label(provider_type: ProviderType) -> &'static str {
+    match provider_type {
+        ProviderType::OpenAI => "OpenAI",
+        ProviderType::DeepSeek => "DeepSeek",
+        ProviderType::Qwen => "通义千问",
+        ProviderType::Doubao => "豆包",
+        ProviderType::DoubaoVision => "豆包 Vision（多模态 Embedding）",
+        ProviderType::Ollama => "Ollama",
+        ProviderType::Custom => "OpenAI 兼容（自建网关）",
+        ProviderType::FastEmbed => "FastEmbed（本地向量模型，尚未接入）",
+        ProviderType::Jev => "Jev（小脑决策模型）",
+    }
+}
+
+/// 能力展示名
+fn capability_label(capability: ModelCapability) -> &'static str {
+    match capability {
+        ModelCapability::Agent => "Agent（对话 / 思考）",
+        ModelCapability::Embedding => "Embedding（向量化 / 语义搜索）",
+        ModelCapability::Decision => "小脑 / 决策",
+        ModelCapability::Asr => "耳朵（语音识别）",
+        ModelCapability::Tts => "嘴巴（语音合成）",
+    }
+}
+
+/// 创建表单的厂商选项（固定全集；可选能力由后端矩阵决定，前端不再按能力反向过滤厂商）
+const PROVIDER_OPTIONS: [ProviderType; 9] = [
+    ProviderType::OpenAI,
+    ProviderType::DeepSeek,
+    ProviderType::Qwen,
+    ProviderType::Doubao,
+    ProviderType::DoubaoVision,
+    ProviderType::Ollama,
+    ProviderType::Custom,
+    ProviderType::FastEmbed,
+    ProviderType::Jev,
+];
 
 #[component]
 pub fn FinanceModelProviders() -> Element {
@@ -42,6 +84,9 @@ pub fn FinanceModelProviders() -> Element {
     let mut new_supports_vision = use_signal(|| false); // 批5-P2：vision 能力开关（创建 Modal，默认不勾选）
     // 协议口味：默认 Responses（平台主线；与 ChatApiFlavor::default() 同语义）
     let mut new_api_flavor = use_signal(|| ChatApiFlavor::Responses);
+    // 能力矩阵（后端 pkg::provider 分发表派生）：创建表单「先选提供商 → 再选能力」
+    // 的唯一过滤依据。协议已由厂商决定，不再有独立的协议下拉。
+    let mut capability_matrix = use_signal(Vec::<ModelCapabilityMatrixItem>::new);
     // 思考强度：默认不启用（None = 请求体不下发该字段，保持存量行为）；
     // 启用后平台统一 0–100 分，下游六档由 Provider 配置推导
     let mut new_thinking_intensity_enabled = use_signal(|| false);
@@ -62,10 +107,60 @@ pub fn FinanceModelProviders() -> Element {
     let mut recommended_context_length = use_signal(String::new);
     let mut creating = use_signal(|| false);
 
-    // 能力派生标志：rsx 与提交逻辑共用，避免同一表达式散落多处后各自漂移
-    let is_agent_cap = new_capability() == ModelCapability::Agent as i32;
-    let is_embedding_cap = new_capability() == ModelCapability::Embedding as i32;
-    let is_decision_cap = new_capability() == ModelCapability::Decision as i32;
+    // 配置项 × 能力：**单一事实源**在 common（`ModelCapability::supports_field`），
+    // 后端 create/update 的落盘归一化调的是同一处。表单这边只拿来判「该不该渲染」，
+    // 不再写 `if is_agent_cap` 一大堆、更不用 `!is_embedding` 这种负面判据
+    // （每次新增能力都会静默把新能力划进「对话类」，语音五官当初就是这么被误伤的）。
+    let cap = ModelCapability::from_i32(new_capability());
+    // 上下文窗口：Agent / Embedding / Decision 都有 token 上限。
+    // Agent 拿它算压缩阈值，Decision 定小脑 prompt 预算，Embedding 是**输入上限**
+    //（向量模型按 token 截断，超长服务端直接报错）。
+    let has_context_window = cap.supports_field(ProviderConfigField::ContextWindow);
+    // 「必填」是「可配」的收紧：只有 Agent / Decision 缺这值会静默降级
+    //（压缩阈值算不出来）；Embedding 可留空，由服务端上限兜底。
+    let requires_context_window = cap.requires_context_window();
+    // 流式是 chat SSE 概念：只有 Agent 的 chat 协议有会话
+    let has_access_mode = cap.supports_field(ProviderConfigField::AccessMode);
+    // Responses / ChatCompletions 是 chat 报文变体
+    let has_api_flavor = cap.supports_field(ProviderConfigField::ApiFlavor);
+    // 图像输入有三条通道：Agent 的 chat 多模态消息、Embedding 的多模态向量
+    //（DoubaoVision `/embeddings/multimodal`）、Decision 的 state 视觉 part。
+    let has_vision = cap.supports_field(ProviderConfigField::SupportsVision);
+    // reasoning 字段只出现在 chat 请求体
+    let has_thinking = cap.supports_field(ProviderConfigField::ThinkingIntensity);
+    // `Voice` 不在本表单出现（音色是 Tts 合成参数，创建时留空、到详情页再编辑），
+    // 但它的判据同样来自这张矩阵，详情页调的是同一个 supports_field。
+    // 当前厂商支持的能力集合（来自后端矩阵；空 = 该厂商暂无可配置能力）。
+    // 表单顺序固定为「先选提供商 → 再选能力」，能力下拉只渲染这里面的项，
+    // 从根上消除「DoubaoVision + Agent」这类非法组合，而不是提交前再纠正。
+    let supported_caps: Vec<ModelCapability> = capability_matrix()
+        .iter()
+        .find(|item| item.provider_type == provider_type())
+        .map(|item| item.capabilities.clone())
+        .unwrap_or_default();
+    // 组合可用性提示（「该提供商支持：…」）
+    let supported_caps_text = supported_caps
+        .iter()
+        .map(|capability| capability_label(*capability))
+        .collect::<Vec<_>>()
+        .join(" / ");
+    // 厂商下拉只列「至少有一种可配置能力」的项，判据仍来自后端矩阵。
+    // 为什么要过滤：本地引擎（FastEmbed）当前没有任何已接入实现，矩阵里能力清单为空，
+    // 列出来只会让用户选到一个永远空的能力下拉、提交必 400。矩阵未就绪时退回固定全集，
+    // 避免加载态把下拉清空。
+    let provider_options: Vec<ProviderType> = if capability_matrix().is_empty() {
+        PROVIDER_OPTIONS.to_vec()
+    } else {
+        PROVIDER_OPTIONS
+            .iter()
+            .copied()
+            .filter(|pt| {
+                capability_matrix()
+                    .iter()
+                    .any(|item| item.provider_type == *pt && !item.capabilities.is_empty())
+            })
+            .collect()
+    };
     // Base URL 占位符随类型变化：只填根路径。域名因付费渠道/代理网关而异，
     // 不再给出任何具体域名示例，避免把用户引向错误的服务地址。
     let base_url_placeholder = match provider_type() {
@@ -101,6 +196,12 @@ pub fn FinanceModelProviders() -> Element {
                 Ok(list) => providers.set(list.providers),
                 Err(e) => toast.error(&e),
             }
+            // 能力矩阵只影响创建表单的可选项；拉取失败不阻塞列表展示，
+            // 此时「能力」下拉为空并提示——后端 create 仍会兜底拒绝非法组合。
+            match get_model_capability_matrix().await {
+                Ok(matrix) => capability_matrix.set(matrix.items),
+                Err(e) => toast.error(format!("加载能力矩阵失败: {}", e)),
+            }
             loading.set(false);
         });
     });
@@ -111,15 +212,15 @@ pub fn FinanceModelProviders() -> Element {
                 toast.error("名称和模型名称不能为空");
                 return;
             }
-            // 对话模型必填上下文长度：缺失 → 压缩阈值算不出来 → Agent 永不压缩（静默降级）
-            let is_embedding = is_embedding_cap;
-            if !is_embedding
+            // 上下文窗口必填：只有 Agent / Decision 缺这值会静默降级
+            //（压缩阈值算不出来 → 永不压缩）；Embedding 可留空。
+            if requires_context_window
                 && max_context_length()
                     .trim()
                     .parse::<i32>()
                     .map_or(true, |v| v <= 0)
             {
-                toast.error("请填写最大上下文长度（对话模型必填，正整数 token 数）");
+                toast.error("请填写最大上下文长度（Agent / Decision 模型必填，正整数 token 数）");
                 return;
             }
             // Base URL 必填（FastEmbed 纯本地嵌入除外）：域名随付费渠道/网关而异，
@@ -128,11 +229,23 @@ pub fn FinanceModelProviders() -> Element {
                 toast.error("请填写 Base URL（模型服务根地址，如 https://<你的网关域名>/v1）");
                 return;
             }
+            // 组合可用性：能力下拉只列当前厂商支持的项，这里再校验一次——
+            // 防止矩阵尚未加载或被绕过时提交非法组合（后端 create 亦会兜底拒绝）。
+            let capability = ModelCapability::from_i32(new_capability());
+            let supported = capability_matrix()
+                .iter()
+                .find(|item| item.provider_type == provider_type())
+                .map(|item| item.capabilities.clone())
+                .unwrap_or_default();
+            if !supported.contains(&capability) {
+                toast.error("当前提供商不支持所选能力，请先选择提供商，再选择其支持的能力");
+                return;
+            }
             creating.set(true);
             let req = CreateModelProviderRequest {
                 name: name(),
                 provider_type: provider_type(),
-                capability: ModelCapability::from_i32(new_capability()),
+                capability,
                 model_name: model_name(),
                 api_key: api_key(),
                 base_url: if base_url().is_empty() {
@@ -145,24 +258,27 @@ pub fn FinanceModelProviders() -> Element {
                 } else {
                     Some(description())
                 },
-                max_context_length: max_context_length().trim().parse::<i32>().ok(),
-                recommended_context_length: recommended_context_length().trim().parse::<i32>().ok(),
-                // 访问模式：Create 恒传（T2 §4.1/S3）；Embedding 隐藏时强制 stream 保持语义干净
-                access_mode: Some(if is_embedding {
-                    ModelAccessMode::Stream
-                } else {
-                    new_access_mode()
-                }),
-                // 批5-P2：vision 能力开关随创建上送；对话模型与决策模型（小脑）
-                // 都可能接收图像，Embedding 隐藏并保守上送 false（沿 access_mode 先例防隐藏态残留）
-                supports_vision: Some((is_agent_cap || is_decision_cap) && new_supports_vision()),
-                // 协议口味只对对话模型有意义：Embedding 走 /embeddings、Decision 走小脑链路。
-                // 非 Agent 下传 None（不落盘），避免把无关配置写进 config 后被误读——
-                // 历史缺陷正是「Embedding 也写 api_flavor=Responses」导致向量化被路由错协议。
-                api_flavor: is_agent_cap.then_some(new_api_flavor()),
-                // 思考强度（仅对话模型有意义）：非 Agent 或未启用均传 None（不启用该能力开关）
-                thinking_intensity: (is_agent_cap && new_thinking_intensity_enabled())
+                // 以下所有「能力相关」字段：该能力不接受就传 None（不落盘），
+                // 与后端 create 的归一化同源。不要沿用「隐藏时强制塞默认值」的旧写法——
+                // 那会把 `access_mode:"stream"` / `supports_vision:false` /
+                // `api_flavor:"responses"` 写进无关能力的 config，成为排障噪声
+                // （历史缺陷：Embedding 带 api_flavor 导致向量化被路由错协议）。
+                max_context_length: has_context_window
+                    .then(|| max_context_length().trim().parse::<i32>().ok())
+                    .flatten(),
+                recommended_context_length: has_context_window
+                    .then(|| recommended_context_length().trim().parse::<i32>().ok())
+                    .flatten(),
+                access_mode: has_access_mode.then_some(new_access_mode()),
+                supports_vision: has_vision.then_some(new_supports_vision()),
+                api_flavor: has_api_flavor.then_some(new_api_flavor()),
+                thinking_intensity: (has_thinking && new_thinking_intensity_enabled())
                     .then(|| ThinkingIntensity::new(new_thinking_intensity())),
+                // 音色（voice）是语音合成（Tts）参数，本期创建表单不开放输入——
+                // 恒传 None（不配置），创建后再到详情页编辑设置。
+                // 注意这里是**常量**，不是 Detail 侧那条带 editing_is_tts 门的表达式：
+                // 创建表单没有音色输入框，不存在「为空 vs 未改」的歧义。
+                voice: None,
             };
             match create_model_provider(req).await {
                 Ok(resp) => {
@@ -318,18 +434,25 @@ pub fn FinanceModelProviders() -> Element {
                                                 td {
                                                     div { class: "flex items-center gap-1",
                                                         span { class: "badge orz-tag badge-sm", "{ptype_str}" }
-                                                        if matches!(p.access_mode, ModelAccessMode::NonStream) {
+                                                        // 徽标同样走配置项矩阵：这些字段只对 Agent 有语义，
+                                                        // 存量脏数据（旧版本往 Embedding 里写过 api_flavor）
+                                                        // 不该在列表上显示成「有效配置」。
+                                                        if p_capability.supports_field(ProviderConfigField::AccessMode)
+                                                            && matches!(p.access_mode, ModelAccessMode::NonStream) {
                                                             span { class: "badge hud-badge badge-ghost badge-sm", "非流式" }
                                                         }
-                                                        if p.supports_vision {
+                                                        if p_capability.supports_field(ProviderConfigField::SupportsVision)
+                                                            && p.supports_vision {
                                                             span { class: "badge hud-badge badge-ghost badge-sm", "图像" }
                                                         }
                                                         // 主线协议（Responses）不显徽标，仅回退态显式标注
-                                                        if matches!(p.api_flavor, ChatApiFlavor::ChatCompletions) {
+                                                        if p_capability.supports_field(ProviderConfigField::ApiFlavor)
+                                                            && matches!(p.api_flavor, ChatApiFlavor::ChatCompletions) {
                                                             span { class: "badge hud-badge badge-ghost badge-sm", "Chat API" }
                                                         }
                                                         // 思考强度仅在已配置（能力开关开启）时标注
-                                                        if let Some(intensity) = p.thinking_intensity {
+                                                        if p_capability.supports_field(ProviderConfigField::ThinkingIntensity)
+                                                            && let Some(intensity) = p.thinking_intensity {
                                                             span { class: "badge hud-badge badge-ghost badge-sm",
                                                                 {thinking_intensity_label(intensity)}
                                                             }
@@ -430,6 +553,13 @@ pub fn FinanceModelProviders() -> Element {
                                                                 ModelCapability::Agent => {
                                                                     "你好，请介绍一下自己".to_string()
                                                                 }
+                                                                // 语音模型没有对话端点，用能体现该能力的最小探测文本
+                                                                ModelCapability::Asr => {
+                                                                    "这是一段语音识别连通性测试".to_string()
+                                                                }
+                                                                ModelCapability::Tts => {
+                                                                    "这是一次语音合成连通性测试".to_string()
+                                                                }
                                                             });
                                                             test_response.set(String::new());
                                                             show_test_modal.set(true);
@@ -475,57 +605,39 @@ pub fn FinanceModelProviders() -> Element {
                 }
                 div { class: "form-control w-full",
                     label { class: "label",
-                        span { class: "label-text font-medium", "类型" }
+                        span { class: "label-text font-medium", "提供商（厂商）*" }
                     }
                     select { class: "select select-bordered w-full", value: "{provider_type_str}",
+                        "data-testid": "mp-create-provider",
                         onchange: move |e| {
-                            let pt = match e.value().as_str() {
-                                "deepseek" => ProviderType::DeepSeek,
-                                "qwen" => ProviderType::Qwen,
-                                "doubao" => ProviderType::Doubao,
-                                "ollama" => ProviderType::Ollama,
-                                "custom" => ProviderType::Custom,
-                                "fastembed" => ProviderType::FastEmbed,
-                                "doubao_vision" => ProviderType::DoubaoVision,
-                                "jev" => ProviderType::Jev,
-                                _ => ProviderType::OpenAI,
-                            };
+                            let pt = PROVIDER_OPTIONS
+                                .into_iter()
+                                .find(|pt| pt.to_string() == e.value())
+                                .unwrap_or(ProviderType::OpenAI);
                             provider_type.set(pt);
-                            // 类型 → 能力联动：向量专用端点与决策模型只有唯一合法用途，
-                            // 选类型即锁定能力，避免出现「DoubaoVision + Agent」这类非法组合
-                            match pt {
-                                ProviderType::DoubaoVision | ProviderType::FastEmbed => {
-                                    new_capability.set(ModelCapability::Embedding as i32)
-                                }
-                                ProviderType::Jev => {
-                                    new_capability.set(ModelCapability::Decision as i32)
-                                }
-                                _ => {}
+                            // 提供商先行：当前能力不被该厂商支持时，自动落到它的第一个可用能力。
+                            // 反方向（能力→改厂商）已删除——那会让用户选的厂商被静默改掉。
+                            let supported = capability_matrix()
+                                .iter()
+                                .find(|item| item.provider_type == pt)
+                                .map(|item| item.capabilities.clone())
+                                .unwrap_or_default();
+                            if !supported.contains(&ModelCapability::from_i32(new_capability()))
+                                && let Some(first) = supported.first()
+                            {
+                                new_capability.set(*first as i32);
                             }
                         },
-                        // 类型选项按能力过滤：决策组允许 Jev / Qwen、向量专用端点仅 Embedding
-                        if is_agent_cap {
-                            option { value: "openai", "OpenAI" }
-                            option { value: "custom", "OpenAI 兼容" }
-                            option { value: "deepseek", "DeepSeek" }
-                            option { value: "doubao", "豆包" }
-                            option { value: "qwen", "通义千问" }
-                            option { value: "ollama", "Ollama" }
+                        for pt in provider_options {
+                            option {
+                                value: "{pt}",
+                                selected: provider_type() == pt,
+                                "{provider_type_label(pt)}"
+                            }
                         }
-                        if is_embedding_cap {
-                            option { value: "openai", "OpenAI" }
-                            option { value: "custom", "OpenAI 兼容" }
-                            option { value: "deepseek", "DeepSeek" }
-                            option { value: "doubao", "豆包" }
-                            option { value: "doubao_vision", "豆包 Vision (多模态 Embedding)" }
-                            option { value: "qwen", "通义千问" }
-                            option { value: "ollama", "Ollama" }
-                            option { value: "fastembed", "FastEmbed（本地向量模型）" }
-                        }
-                        if is_decision_cap {
-                            option { value: "jev", "Jev（小脑决策模型）" }
-                            option { value: "qwen", "通义千问" }
-                        }
+                    }
+                    p { class: "text-xs text-base-content/60",
+                        "厂商决定协议与端点：同一厂商的同一能力只有一套实现，无需另行选择协议。"
                     }
                 }
                 div { class: "form-control w-full",
@@ -539,43 +651,36 @@ pub fn FinanceModelProviders() -> Element {
                         onchange: move |e| {
                             if let Ok(v) = e.value().parse::<i32>() {
                                 new_capability.set(v);
-                                // 能力 → 类型纠正：切到决策锁定 Jev；切出决策时 Jev 必须让位；
-                                // 向量专用端点（DoubaoVision/FastEmbed）在 Agent 下非法
-                                match ModelCapability::from_i32(v) {
-                                    // 决策能力允许 Jev 或 Qwen 两种提供方：仅当当前类型两者都不是时才锁回 Jev。
-                                    // 旧形态无条件 set，会把用户已选的 Qwen 在切回决策能力时立刻覆盖掉。
-                                    ModelCapability::Decision => {
-                                        if !matches!(
-                                            provider_type(),
-                                            ProviderType::Jev | ProviderType::Qwen
-                                        ) {
-                                            provider_type.set(ProviderType::Jev);
-                                        }
-                                    }
-                                    ModelCapability::Embedding => {
-                                        if provider_type() == ProviderType::Jev {
-                                            provider_type.set(ProviderType::OpenAI);
-                                        }
-                                    }
-                                    ModelCapability::Agent => {
-                                        if matches!(
-                                            provider_type(),
-                                            ProviderType::Jev | ProviderType::FastEmbed
-                                        ) {
-                                            provider_type.set(ProviderType::OpenAI);
-                                        } else if provider_type() == ProviderType::DoubaoVision {
-                                            provider_type.set(ProviderType::Doubao);
-                                        }
-                                    }
-                                }
                             }
                         },
-                        option { value: "0", "Agent（对话 / 思考）" }
-                        option { value: "1", "Embedding（向量化 / 语义搜索）" }
-                        option { value: "2", "小脑/决策" }
+                        // 只列当前厂商支持的能力：不可用组合在界面上不可达，
+                        // 而不是先让用户选错、提交前再纠正。
+                        if supported_caps.is_empty() {
+                            option { value: "-1", disabled: true, "该提供商暂无可配置能力" }
+                        }
+                        for cap in supported_caps.iter().copied() {
+                            option {
+                                value: "{cap as i32}",
+                                selected: new_capability() == cap as i32,
+                                "{capability_label(cap)}"
+                            }
+                        }
+                    }
+                    p { class: "text-xs text-base-content/60",
+                        if supported_caps.is_empty() {
+                            "该厂商当前没有任何能力的协议实现，暂不可创建。"
+                        } else {
+                            "当前组合可用：{provider_type_label(provider_type())} × {capability_label(ModelCapability::from_i32(new_capability()))}"
+                        }
+                    }
+                    if !supported_caps_text.is_empty() {
+                        p { class: "text-xs text-base-content/50", "该提供商支持：{supported_caps_text}" }
                     }
                 }
-                if !is_embedding_cap {
+                // 访问模式（流式 / 非流式）：只有 Agent 的 chat 协议有 SSE 会话。
+                // 旧判据是 !is_embedding（负面）——Asr/Tts/Decision 会看到一个
+                // 对它们毫无作用的下拉，且上送侧还偷偷强制成 stream。
+                if has_access_mode {
                     div { class: "form-control w-full",
                         label { class: "label",
                             span { class: "label-text font-medium", "访问模式" }
@@ -598,7 +703,7 @@ pub fn FinanceModelProviders() -> Element {
                         }
                     }
                 }
-                if is_agent_cap {
+                if has_api_flavor {
                     // 协议口味（仅对话模型有意义：Embedding 走 embed 端点、Decision 走小脑链路）
                     div { class: "form-control w-full",
                         label { class: "label",
@@ -631,9 +736,10 @@ pub fn FinanceModelProviders() -> Element {
                         on_score: move |v| new_thinking_intensity.set(v),
                     }
                 }
-                // vision 能力位：对话模型与决策模型（小脑）都可能接收图像；
-                // Embedding 不参与视觉输入，独立分支避免随 Agent 专属项误显。
-                if is_agent_cap || is_decision_cap {
+                // vision 能力位：三条图像通道都显示——Agent 的 chat 多模态消息、
+                // Embedding 的多模态向量（DoubaoVision `/embeddings/multimodal`）、
+                // Decision 的 state 视觉 part（`dal/brain.rs` 按此位剥图）。
+                if has_vision {
                     label { class: "flex cursor-pointer select-none items-center gap-2",
                         input {
                             class: "checkbox checkbox-sm checkbox-primary",
@@ -654,8 +760,10 @@ pub fn FinanceModelProviders() -> Element {
                 div { class: "form-control w-full",
                     label { class: "label",
                         span { class: "label-text font-medium",
-                            if is_embedding_cap {
-                                "API Key（FastEmbed 无需填写）"
+                            // 判据是**厂商**不是能力：任一 Embedding（OpenAI 的也一样）
+                            // 都要 api_key，只有本地引擎 FastEmbed 不需要。
+                            if provider_type() == ProviderType::FastEmbed {
+                                "API Key（本地模型无需填写）"
                             } else {
                                 "API Key *"
                             }
@@ -681,34 +789,43 @@ pub fn FinanceModelProviders() -> Element {
                     input { class: "input input-bordered w-full", value: "{description}",
                         oninput: move |e| description.set(e.value()), placeholder: "可选" }
                 }
-                div { class: "grid grid-cols-2 gap-4",
-                    div { class: "form-control w-full",
-                        label { class: "label",
-                            span { class: "label-text font-medium",
-                                if is_embedding_cap {
-                                    "最大上下文长度"
-                                } else {
-                                    "最大上下文长度 *"
+                // 上下文窗口：Agent / Embedding / Decision 都有 token 上限。
+                // Agent 用于压缩阈值、Decision 定小脑 prompt 预算、Embedding 是输入上限；
+                // Asr/Tts 的上限是音频时长 / 合成字符数——不渲染。
+                if has_context_window {
+                    div { class: "grid grid-cols-2 gap-4",
+                        div { class: "form-control w-full",
+                            label { class: "label",
+                                span { class: "label-text font-medium",
+                                    if requires_context_window {
+                                        "最大上下文长度 *"
+                                    } else {
+                                        "最大上下文长度"
+                                    }
                                 }
                             }
+                            input { class: "input input-bordered w-full", r#type: "number",
+                                value: "{max_context_length}",
+                                oninput: move |e| max_context_length.set(e.value()),
+                                placeholder: "如：128000" }
                         }
-                        input { class: "input input-bordered w-full", r#type: "number",
-                            value: "{max_context_length}",
-                            oninput: move |e| max_context_length.set(e.value()),
-                            placeholder: "如：128000" }
-                    }
-                    div { class: "form-control w-full",
-                        label { class: "label",
-                            span { class: "label-text font-medium", "推荐上下文长度" }
+                        div { class: "form-control w-full",
+                            label { class: "label",
+                                span { class: "label-text font-medium", "推荐上下文长度" }
+                            }
+                            input { class: "input input-bordered w-full", r#type: "number",
+                                value: "{recommended_context_length}",
+                                oninput: move |e| recommended_context_length.set(e.value()),
+                                placeholder: "留空按最大值 60% 计算" }
                         }
-                        input { class: "input input-bordered w-full", r#type: "number",
-                            value: "{recommended_context_length}",
-                            oninput: move |e| recommended_context_length.set(e.value()),
-                            placeholder: "留空按最大值 60% 计算" }
                     }
-                }
-                p { class: "text-xs text-base-content/60",
-                    "最大上下文长度为模型支持的 token 上限，对话模型必填——压缩触发阈值以它为基准；推荐上下文长度可留空，届时按最大值 60% 自动计算"
+                    p { class: "text-xs text-base-content/60",
+                        if requires_context_window {
+                            "最大上下文长度为模型支持的 token 上限，Agent / Decision 模型必填——压缩触发阈值以它为基准；推荐上下文长度可留空，届时按最大值 60% 自动计算"
+                        } else {
+                            "向量模型的输入上限（token 数），超出后服务端会截断或直接报错；建议按厂商文档填写（如 8191）。可留空，由服务端上限兜底"
+                        }
+                    }
                 }
             }
         }
@@ -878,18 +995,24 @@ mod batch5_p2_tests {
             .find("checked: new_supports_vision(),")
             .expect("vision checkbox");
         assert!(hint_pos < cb_pos, "vision checkbox 应位于访问模式块之后");
-        // Agent 分支恰 2（类型选项分组 + 表单独立分支）
-        assert_eq!(code.matches("if is_agent_cap {").count(), 2);
-        // 列表徽标：图像 badge 恰 1（true 显 false 隐）
-        assert_eq!(code.matches("if p.supports_vision {").count(), 1);
-        assert_eq!(code.matches("\"图像\"").count(), 1);
-        // 提交上送恰 1：对话 + 决策都可开 vision，Embedding 保守上送 false
-        assert_eq!(code.matches("supports_vision: Some(").count(), 1);
-        assert!(code.contains("(is_agent_cap || is_decision_cap) && new_supports_vision()"));
-        // 复选框独立分支：不随 Agent 专属项隐藏，Decision 也可配置
+        // 渲染门走配置项矩阵：`ProviderConfigField::SupportsVision`（仅 Agent）
         assert_eq!(
-            code.matches("if is_agent_cap || is_decision_cap {").count(),
+            code.matches("if has_vision {").count(),
+            1,
+            "vision 复选框必须由 supports_field(SupportsVision) 派生"
+        );
+        // 列表徽标：图像 badge 恰 1（true 显 false 隐，且走同一矩阵门）
+        assert_eq!(
+            code.matches("p_capability.supports_field(ProviderConfigField::SupportsVision)")
+                .count(),
             1
+        );
+        assert_eq!(code.matches("\"图像\"").count(), 1);
+        // 提交上送恰 1：`has_vision.then_some(..)`（不支持即 None，不落盘）
+        assert!(code.contains("supports_vision: has_vision.then_some(new_supports_vision()),"));
+        assert!(
+            !code.contains("is_agent_cap || is_decision_cap"),
+            "旧的「对话类」合并判据必须消失：Decision 的 vision 走独立字段门，不与 Agent 共用一个布尔"
         );
         // P1 机械接线注释已由 P2 接管
         assert!(!code.contains("批5-P1 机械接线"));
@@ -923,146 +1046,59 @@ mod batch5_p2_tests {
         // 默认主线协议：初值与重置值均为 Responses（与 ChatApiFlavor::default() 同语义）
         assert!(code.contains("use_signal(|| ChatApiFlavor::Responses)"));
         assert!(code.contains("new_api_flavor.set(ChatApiFlavor::Responses);"));
-        // 创建上送恰 1：仅 Agent 能力下传，非 Agent 传 None（不落盘）
-        assert_eq!(
-            code.matches("api_flavor: is_agent_cap.then_some(new_api_flavor()),")
-                .count(),
-            1
+        // 创建上送恰 1：`has_api_flavor.then_some(..)`（非 Agent 即 None，不落盘）
+        assert!(
+            code.contains("api_flavor: has_api_flavor.then_some(new_api_flavor()),"),
+            "api_flavor 上送必须走 supports_field(ApiFlavor)"
         );
         // 列表仅回退态显徽标（主线不显，避免每行噪音）
         assert_eq!(
-            code.matches("if matches!(p.api_flavor, ChatApiFlavor::ChatCompletions) {")
+            code.matches("matches!(p.api_flavor, ChatApiFlavor::ChatCompletions)")
                 .count(),
             1
         );
-        // 下拉必须仍在唯一的「仅对话模型」分支内：Embedding 走 embed 端点、
-        // Decision 走小脑链路，二者都无 chat 协议语义（防分支复制导致误显）
-        // 2 = 类型选项分组 + 表单 Agent 分支
-        assert_eq!(code.matches("if is_agent_cap {").count(), 2);
+        // 下拉位于 ApiFlavor 判据分支内：Embedding 走 embed 端点、Decision 走小脑链路，
+        // 二者都无 chat 协议语义（防分支复制导致误显）
+        assert_eq!(code.matches("if has_api_flavor {").count(), 1);
+        assert!(
+            !code
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .any(|line| line.contains("is_agent_cap")),
+            "创建表单不应再残留散装的 is_agent_cap 判据（注释里的历史说明不算）"
+        );
     }
 
-    /// 类型 ↔ 能力联动守卫：选向量专用类型自动切 Embedding、选 Jev 自动切 Decision；
-    /// 类型下拉按能力过滤且补回 FastEmbed option（历史缺陷：onchange 分支有、option 缺失）。
+    /// 表单顺序守卫：**先选提供商 → 再选能力**，能力可选项由后端能力矩阵驱动。
+    ///
+    /// 旧形态是「能力 → 自动改厂商」的反向纠正（选 Decision 锁 Jev、选 Asr 锁 Qwen），
+    /// 会在用户切能力时静默改掉已选厂商。本测试锁死它不再复活。
     #[test]
-    fn provider_type_capability_linkage_anchors_present() {
+    fn provider_first_then_capability_from_matrix() {
         let src = include_str!("model_providers.rs");
         let code = src.split("#[cfg(test)]").next().expect("code region");
 
-        // 类型 → 能力联动分支存在
-        assert!(code.contains("ProviderType::DoubaoVision | ProviderType::FastEmbed => {"));
-        assert!(code.contains("ProviderType::Jev => {"));
+        // 提供商下拉的**取值来源**是固定全集 PROVIDER_OPTIONS，渲染时按后端矩阵过滤掉
+        // 「一种能力都没有」的厂商（本地引擎未接入时能力清单为空）；
+        // 能力下拉只渲染矩阵给出的 supported_caps
+        assert!(code.contains("const PROVIDER_OPTIONS: [ProviderType;"));
+        assert!(code.contains("for pt in provider_options {"));
         assert!(
-            code.contains("new_capability.set(ModelCapability::Embedding as i32)"),
-            "向量专用类型必须自动切 Embedding"
+            code.contains("item.provider_type == *pt && !item.capabilities.is_empty()"),
+            "厂商下拉过滤必须以矩阵能力清单为准，不得写死厂商名"
         );
+        assert!(code.contains("for cap in supported_caps.iter().copied() {"));
+        // 反向纠正必须消失
         assert!(
-            code.contains("new_capability.set(ModelCapability::Decision as i32)"),
-            "Jev 必须自动切 Decision"
-        );
-        // FastEmbed 选项存在（此前只有 onchange 分支，没有 option）
-        assert_eq!(
-            code.matches("option { value: \"fastembed\", \"FastEmbed（本地向量模型）\" }")
-                .count(),
-            1
-        );
-        // 类型选项按能力分组过滤：决策组恰 1，Embedding 组至少 1
-        assert_eq!(code.matches("if is_decision_cap {").count(), 1);
-    }
-}
-
-#[cfg(test)]
-mod decision_provider_option_tests {
-    /// 按 rsx 条件组切块：从命中 `cond` 的行起累计花括号直到配平归零。
-    /// 断言只在切片内做，避免「全文件 contains」被前两组同名 option 命中造成假绿。
-    fn rsx_group_block(code: &str, cond: &str) -> String {
-        let mut depth: i32 = 0;
-        let mut started = false;
-        let mut out = String::new();
-        for line in code.lines() {
-            if !started {
-                if line.contains(cond) {
-                    started = true;
-                } else {
-                    continue;
-                }
-            }
-            out.push_str(line);
-            out.push('\n');
-            depth += line.matches('{').count() as i32;
-            depth -= line.matches('}').count() as i32;
-            if depth == 0 {
-                break;
-            }
-        }
-        assert!(started, "未找到分组锚点：{cond}");
-        assert_eq!(depth, 0, "分组未闭合：{cond}");
-        out
-    }
-
-    /// 把搜索范围限定在「类型选项」下拉内部，不受表单里同名 `if is_agent_cap {` 分支干扰。
-    fn type_options_zone(code: &str) -> &str {
-        let at = code
-            .find("// 类型选项按能力过滤")
-            .expect("类型选项注释锚点");
-        &code[at..]
-    }
-
-    /// 目标断言：决策（capability=Decision）组必须含 Qwen，且 Jev 仍在。
-    #[test]
-    fn decision_group_contains_qwen_option() {
-        let src = include_str!("model_providers.rs");
-        let code = src.split("#[cfg(test)]").next().expect("code region");
-        let group = rsx_group_block(type_options_zone(code), "if is_decision_cap {");
-        assert!(
-            group.contains("value: \"jev\""),
-            "决策组必须保留 Jev；实际切片：{group}"
+            !code.contains("provider_type.set(ProviderType::Jev);"),
+            "能力→厂商的反向纠正必须删除"
         );
         assert!(
-            group.contains("value: \"qwen\""),
-            "决策组必须含 Qwen；实际切片：{group}"
+            !code.contains("new_capability.set(ModelCapability::Embedding as i32)"),
+            "能力不应被厂商硬编码切换，只有矩阵首个可用能力可作兜底"
         );
-    }
-
-    /// 非目标断言（成对）：Agent / Embedding 组各恰 1 处 Qwen，不因本次改动增减。
-    #[test]
-    fn non_decision_groups_keep_single_qwen_option() {
-        let src = include_str!("model_providers.rs");
-        let code = src.split("#[cfg(test)]").next().expect("code region");
-        let zone = type_options_zone(code);
-        let agent = rsx_group_block(zone, "if is_agent_cap {");
-        let after_agent = &zone[zone.find("if is_agent_cap {").expect("agent 组") + agent.len()..];
-        let embedding = rsx_group_block(after_agent, "if is_embedding_cap {");
-        assert_eq!(
-            agent.matches("value: \"qwen\"").count(),
-            1,
-            "Agent 组 Qwen 应恰 1 处；实际切片：{agent}"
-        );
-        assert_eq!(
-            embedding.matches("value: \"qwen\"").count(),
-            1,
-            "Embedding 组 Qwen 应恰 1 处；实际切片：{embedding}"
-        );
-    }
-
-    /// 联动语义（成对）：选 Decision 不再无条件锁回 Jev，改为「两者都不是才锁回」。
-    #[test]
-    fn decision_capability_no_longer_forces_jev_unconditionally() {
-        let src = include_str!("model_providers.rs");
-        let code = src.split("#[cfg(test)]").next().expect("code region");
-        assert!(
-            !code.contains("ModelCapability::Decision => provider_type.set(ProviderType::Jev),"),
-            "旧形态（无条件锁回 Jev）必须消失，否则会把已选 Qwen 抹掉"
-        );
-        assert!(
-            code.contains("ProviderType::Jev | ProviderType::Qwen"),
-            "决策分支必须显式允许 Jev / Qwen"
-        );
-        assert_eq!(
-            code.matches("provider_type.set(ProviderType::Jev);")
-                .count(),
-            1,
-            "锁回 Jev 只应保留条件分支内一处"
-        );
+        // 组合可用性在提交前再校验一次
+        assert!(code.contains("if !supported.contains(&capability)"));
     }
 }
 
@@ -1083,5 +1119,48 @@ mod capability_badge_tests {
             !code.contains("span { class: \"badge orz-tag badge-sm\", \"agent\" }"),
             "能力列写死 agent 的旧形态必须消失"
         );
+    }
+}
+
+#[cfg(test)]
+mod capability_matrix_form_tests {
+    use super::capability_label;
+    use common::enums::ModelCapability;
+
+    /// 创建表单不再有协议下拉：协议由厂商决定（`pkg::provider` 分发表）。
+    /// 重新引入「出站协议」字段，就意味着同厂商同能力还有第二套协议——
+    /// 那种情况应新增 provider struct，而不是把协议变成用户要填的配置项。
+    #[test]
+    fn create_form_has_no_protocol_field() {
+        let src = include_str!("model_providers.rs");
+        let code = src.split("#[cfg(test)]").next().expect("code region");
+        for forbidden in [
+            "出站协议",
+            "mp-create-protocol",
+            "AudioProtocol",
+            "new_protocol",
+        ] {
+            assert!(
+                !code.contains(forbidden),
+                "创建表单不应再有协议字段（命中：{forbidden}）"
+            );
+        }
+    }
+
+    /// 能力下拉文案必须覆盖五种能力（match 穷尽，新增能力时编译期即提醒补文案）。
+    #[test]
+    fn capability_labels_cover_all_capabilities() {
+        for capability in [
+            ModelCapability::Agent,
+            ModelCapability::Embedding,
+            ModelCapability::Decision,
+            ModelCapability::Asr,
+            ModelCapability::Tts,
+        ] {
+            assert!(
+                !capability_label(capability).is_empty(),
+                "{capability:?} 缺少展示文案"
+            );
+        }
     }
 }

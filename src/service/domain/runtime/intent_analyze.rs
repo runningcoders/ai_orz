@@ -33,6 +33,15 @@ pub(crate) struct IntentPhaseInput<'a> {
     pub extra_attachment_ids: &'a [String],
 }
 
+/// 零信息量输入的意图结论：**不拆词、不检索、不进大脑**，只给 Phase 2 留一句
+/// 自主检索提示。空输入没有可用检索词，`mark_unanalyzed` 让后续阶段知道本轮没有
+/// 预取知识，避免静默空跑。
+fn empty_input_analysis() -> IntentAnalysis {
+    let mut analysis = IntentAnalysis::default();
+    analysis.mark_unanalyzed();
+    analysis
+}
+
 impl RuntimeDomainImpl {
     /// analyze_input_intent 的核心实现（由 trait 方法委托，外层负责 stats 包裹）
     ///
@@ -48,36 +57,13 @@ impl RuntimeDomainImpl {
         trace_id: &str,
         extra: IntentPhaseInput<'_>,
     ) -> Result<IntentAnalysis> {
-        // 0. 意图分析前的成本门（P3-a · K4-b）：零信息量输入本地短路；其余由小脑
-        //    判「这条消息值不值得做意图分析」。跳过 = 降级到现状（key_terms 用用户
-        //    原文），任何降级（无小脑 / 配额耗尽 / 调用失败 / 低置信）都走原逻辑。
-        //
-        //    轨迹身份：与后续意图小循环同一 run、同一场景（IntentAnalyze），
-        //    查询侧按 `(agent_id, run_id, scene)` 把这道门的留痕并进同一条轨迹。
-        let scope = crate::service::domain::runtime::think_trace::TraceSink::new(
-            &agent.po.id,
-            trace_id,
-            ThinkingScene::IntentAnalyze.as_str(),
-        )
-        .with_scope(
-            ctx.project_id().map(|s| s.as_str()),
-            ctx.task_id().map(|s| s.as_str()),
-        );
-        if let Some(skipped) = super::intent_gate::skip_if_pointless_with_default_dao(
-            &ctx,
-            agent.brain(),
-            message.content(),
-            &scope,
-        )
-        .await
-        {
-            // 跳过路径在 `skip_if_pointless` 内已往本 scope 写了一条 fact 留痕，
-            // 但直接 return 不会进入下方的 run_think_loop，因而没有 close 行。
-            // 不补这一行，`(agent, trace_id, intent-analyze)` 分组就只有 fact，
-            // 查询侧按 `kind` 判首行后标成半成品，前端永久「进行中」。
-            // 放行路径（返回 None）不在这里写，交由 run_think_loop 正常收尾。
-            scope.close_once("intent_gate_skip");
-            return Ok(skipped);
+        // 0. 零信息量本地短路（零调用、零配额）：意图分析本身是大脑的一次完整 think
+        //    loop，空输入不值得为它付一次大脑调用。这里只做形态判空，不做语义价值判断
+        //    ——「值不值得做意图分析」曾由小脑门（intent_gate）裁决，但意图识别阶段已经
+        //    产出 direct_answer / thinking_intensity_offset / 检索裁剪，前置再问一次小脑
+        //    属于重复分流，已删除。
+        if message.content().trim().is_empty() {
+            return Ok(empty_input_analysis());
         }
 
         // 1. 强制构造出 IntentAnalyze 场景专用 options（覆盖 scene）

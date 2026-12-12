@@ -990,6 +990,10 @@ fn finance_routes() -> Router {
             get(handlers::finance::model_provider::list_model_providers::list_model_providers_handler),
         )
         .route(
+            "/model-providers/capabilities",
+            get(handlers::finance::model_provider::capability_matrix::get_capability_matrix_handler),
+        )
+        .route(
             "/model-providers/{id}",
             get(handlers::finance::model_provider::get_model_provider::get_model_provider_handler),
         )

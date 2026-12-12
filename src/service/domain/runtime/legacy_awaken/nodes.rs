@@ -9,7 +9,6 @@
 use super::backend::{CompactInput, ThinkInput};
 use super::context::{AwakenDeps, NodeBase, read_bus};
 use super::summary_gate;
-use super::wake_gate;
 use crate::models::cortex_types::{ChatMessage, ImagePart};
 use crate::models::memory::MemoryTrace;
 use crate::models::message::Message;
@@ -300,13 +299,9 @@ pub(crate) trait PrepareNodeInput: NodeBase {
 /// `DeliberateNode` 对图输入的能力声明
 #[async_trait]
 pub(crate) trait DeliberateNodeInput: NodeBase {
-    fn message(&self) -> &Message;
     fn options(&self) -> &ThinkingOptions;
-    fn trace_sink(&self) -> TraceSink;
     /// 图级运行时（`Some` 时轮级图启用 poll_round）
     fn runtime(&self) -> Arc<GraphRuntime>;
-    /// 小脑判定 DAL（唤醒门）；由装配期注入，图内不取全局单例
-    fn brain_dal(&self) -> Arc<dyn BrainDal>;
     /// 执行一轮完整思考（工具循环 + 退出策略裁决）
     async fn think(&self, input: ThinkInput) -> Result<ThinkLoopResult>;
 }
@@ -363,24 +358,12 @@ impl PrepareNodeInput for AwakenDeps {
 
 #[async_trait]
 impl DeliberateNodeInput for AwakenDeps {
-    fn message(&self) -> &Message {
-        &self.message
-    }
-
     fn options(&self) -> &ThinkingOptions {
         &self.options
     }
 
-    fn trace_sink(&self) -> TraceSink {
-        AwakenDeps::trace_sink(self)
-    }
-
     fn runtime(&self) -> Arc<GraphRuntime> {
         Arc::clone(&self.runtime)
-    }
-
-    fn brain_dal(&self) -> Arc<dyn BrainDal> {
-        Arc::clone(&self.brain_dal)
     }
 
     async fn think(&self, input: ThinkInput) -> Result<ThinkLoopResult> {
@@ -909,26 +892,10 @@ impl ThinkNode for DeliberateNode {
         let tools =
             read_bus::<Vec<crate::models::cortex_types::ToolDescriptor>>(bus, ContextKey::Tools)?;
         let total_rounds = read_budget(bus).total_rounds;
-        let user_text = input.message().content();
-        // 唤醒门（P3-b）：整次唤醒只问一次小脑「这条要不要浅答」，判浅答则本轮
-        // 轮次上限压到 1、思考强度强制 0（翻译全在 `wake_gate::apply`）。
-        //
-        // 门闩实参 = 上一行局部变量 `total_rounds`，其赋值行逐字为
-        // `read_budget(bus).total_rounds`（run 级跨周期累计）；**不取** `start_round`
-        // （周期内起始轮次）——`poll_exit` 续跑复用同一 run ⇒ 续跑轮 total_rounds > 0
-        // ⇒ 天然不重走门、判决沿首轮结果。
-        let shallow = wake_gate::maybe_shallow(
-            input.ctx(),
-            input.brain_dal(),
-            input.agent().brain.as_ref(),
-            user_text,
-            &input.trace_sink(),
-            total_rounds,
-        )
-        .await;
-        // 唯一翻译点：本节点不得自行翻译判决（故此处不出现字面量 `1` / `Some(0)`）。
-        let (max_rounds, force_intensity) =
-            wake_gate::apply(shallow, input.options().effective_max_rounds());
+        // 轮次上限直接采用配置值。曾在此问小脑「这条要不要浅答」（wake_gate），判浅答
+        // 则压到 1 轮、强度强制 0；但意图识别阶段已产出 direct_answer 直答短路与
+        // thinking_intensity_offset 强度分流，再问一次属于重复分流，已删除。
+        let max_rounds = input.options().effective_max_rounds();
 
         // 意图阶段可能被跳过/降级：读不到就按默认空结构处理（偏移 0，即老口径）
         let intent = read_bus::<IntentAnalysis>(bus, ContextKey::Intent).unwrap_or_default();
@@ -955,7 +922,6 @@ impl ThinkNode for DeliberateNode {
                 // 可用量 = max_rounds - total_rounds，由 `run_think_loop` 自行折算。
                 start_round: total_rounds,
                 thinking_intensity_offset,
-                force_intensity,
                 usage: Arc::clone(&self.usage),
                 runtime: Some(input.runtime()),
             })

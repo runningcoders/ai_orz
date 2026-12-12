@@ -55,6 +55,7 @@ use crate::api::message::{load_latest_messages, load_older_messages, send_messag
 use crate::api::project::{list_project_tasks, query_tasks};
 use crate::api::system::get_workspace_metrics;
 use crate::components::mention_picker::{MentionCandidate, MentionState};
+use crate::components::voice::VoicePanel;
 use crate::components::workspace_graph::WorkspaceView;
 use crate::hooks::use_attachments::{compose_outbound_content, use_attachment_composer};
 use crate::hooks::use_workspace_data::use_workspace_data;
@@ -1007,6 +1008,22 @@ pub fn Workspace(view: Option<String>) -> Element {
                             agent_unread,
                             on_navigate,
                         )}
+                    }
+                }
+
+                // === 语音五官（二期 V3）：专注模式会话区顶部的状态条 ===
+                //
+                // 挂载点选在 `pages/workspace/mod.rs` 而非 `dock::bottom_dock`，理由：
+                // ① 本文件就是专注态的页面壳（`agent_focus` 与 `focus_agent_id` 都在这里
+                //    算出来），语音条与被它打断的会话是同一份上下文，不需要再穿参；
+                // ② `bottom_dock` 签名已经 17 个参数，再加会继续膨胀（且语音条不属于
+                //    「对话横幅」的视觉语义，它是状态区）；
+                // ③ 本文件只引用 `<VoicePanel />` 这个组件，**不直接引用任何 Web Audio /
+                //    音频设备 API** —— 判据 P7 的 grep 在本文件对音频 API 零命中
+                //    （详情与接线全部收在 `components/voice/` 内）。
+                if agent_focus {
+                    div { class: "absolute right-4 top-4 z-20",
+                        VoicePanel {}
                     }
                 }
 

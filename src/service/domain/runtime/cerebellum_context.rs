@@ -1,7 +1,7 @@
 //! 小脑决策点的上下文组织器（续令第 1 点 · 笔④）
 //!
 //! # 为什么有它
-//! 三个决策点（`intent_gate` / `wake_gate` / `summary_gate`）此前各自逐字重写同一段
+//! 小脑决策点（`summary_gate` / `chain_reply` 等）此前各自逐字重写同一段
 //! state 装配：`Metrics::new().with("agent_id",…).with("agent_name",…)
 //! .with("last_user_message",…)`。同类上下文重复拼装只是表层问题；真正的缺口是
 //! `Brain.memories` 明明挂在结构上，却没有一个场景带上它 —— 要判「这是不是多步任务
@@ -37,8 +37,9 @@
 //! 两层的分工必须写死在取值入口，不许各调用点自己判：配置里推荐值大于最大长度时
 //! 按最大长度封顶（那不是「超过推荐」，是真超限 —— provider 会直接拒请求）。
 //!
-//! # 容量自截（已裁定：组织器自截，`dal/brain.rs` 一行不动）
-//! `dal/brain.rs::shrink_state_to_capacity` 只认 `last_user_message` 键，state 改成
+//! # 容量自截（已裁定：组织器自截，DAL 一行不动）
+//! 曾经的 `dal/brain.rs::shrink_state_to_capacity` 只认 `last_user_message` 键（已删除，
+//! 因为 7 个接入场景全部改用 `context` 单键后它永久空转），state 改成
 //! `context` 单键后那条兜底不再命中 —— 这属**已发生的等价性缺口**，不是可选优化。
 //! 处置已裁定为「组织器自截」：[`ContextBundle::render_within`] 按模型容量从尾部
 //! 整块砍（标注省略块数 N），必要时对末块正文截尾，**保证不出现无 body 的裸
@@ -545,7 +546,7 @@ pub(crate) fn context_capacity(brain: &Brain) -> Option<u64> {
     brain
         .cerebellum
         .as_ref()
-        .and_then(|po| po.config().context_capacity_tokens())
+        .and_then(|po| po.context_capacity_tokens())
 }
 
 /// 单条摘要片段的 token 预算 = 输入预算 × `bp`（容量未配 ⇒ `None` ＝ 不截断）

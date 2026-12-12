@@ -135,7 +135,7 @@ use std::sync::Arc;
 ///
 /// Q4 定名（**按推荐**）：`chain_reply` —— ①不与既有 scene 撞名（`entry_gate` /
 /// `entry_pool` / `thinking_strength.*` / `memory_relevance` / `skill_relevance` /
-/// `intent_gate` / `wake_gate` / `summary_gate`）；②描述决策动作本身（这条链
+/// `summary_gate` 等）；②描述决策动作本身（这条链
 /// 还要不要**回**），而不是描述被判定的事实。刻意不用 `chain_depth`：同一份
 /// state 里已有 `chain_depth` / `window_depth` / `hard_window_depth` 三个度量，
 /// 再叫 `chain_depth` 会让 `scene × decision × degraded` 与度量字段互相污染。

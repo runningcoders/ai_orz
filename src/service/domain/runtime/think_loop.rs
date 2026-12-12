@@ -286,7 +286,7 @@ pub(crate) fn context_overflow_threshold(agent: &Agent) -> Option<u64> {
         .brain
         .as_ref()
         .and_then(|brain| brain.model_provider())
-        .and_then(|po| po.config().recommended_context_length_tokens())
+        .and_then(|po| po.recommended_context_length_tokens())
 }
 
 // ==================== 共享 think loop ====================
@@ -329,7 +329,6 @@ impl RuntimeDomainImpl {
             think_runtime,
             progress,
             thinking_intensity_offset,
-            force_intensity,
             usage,
             runtime,
             reflex_inbox,
@@ -450,8 +449,7 @@ impl RuntimeDomainImpl {
             let thinking_strength = if brain.cerebellum.is_some() {
                 let provider_capable = brain
                     .model_provider()
-                    .and_then(|po| po.config().thinking_intensity)
-                    .is_some();
+                    .is_some_and(|po| po.supports_thinking_intensity());
                 // 节点现场直接取自本循环入参：消息序列、工具面、轮次进度、意图
                 // 动态偏移与强制值。小脑不再只凭「最后一条 User 文本」猜整个任务。
                 let selection = thinking_strength::select_with_default_dao(
@@ -465,7 +463,6 @@ impl RuntimeDomainImpl {
                         start_round,
                         max_rounds,
                         dynamic_offset: thinking_intensity_offset,
-                        force_intensity: force_intensity.map(|v| v.score()),
                     },
                 )
                 .await;
@@ -564,7 +561,6 @@ impl RuntimeDomainImpl {
                     scene,
                     thinking_intensity_offset,
                     thinking_strength,
-                    force_intensity,
                     trace_id,
                     messages,
                     tool_descriptors,

@@ -17,6 +17,7 @@ use common::api::{
     InitProgressResponse, InitStatus, InitializeSystemRequest, InitializeSystemResponse,
     TaskIdResponse, TaskProgressSnapshot, TaskStatus, TaskType,
 };
+use common::enums::ModelCapability;
 use common::error::{Error, Result};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -44,7 +45,8 @@ pub struct InitializeSystemTask {
 ///
 /// **唯一构造入口**：对话 / 决策 / 向量三个模型都走这里，避免某个分支漏存
 /// `max_context_length` / `recommended_context_length` 导致上下文压缩与场景预算失效。
-/// Embedding 无对话上下文，配置里的两个字段为 `None`。
+/// 向量模型（Embedding）同样落盘这两个值——它标注的是**输入上限**；
+/// 配置里没有（初始化表单可留空）则保持 `None`，由服务端上限兜底，不强制必填。
 fn build_init_provider(
     config: common::api::ModelProviderInitConfig,
     capability: common::enums::ModelCapability,
@@ -576,9 +578,11 @@ pub async fn initialize_system(
     // 边界校验：配置了模型则字段必须完整（前端分步校验只覆盖正常路径）
     if let Some(chat) = params.chat_model.as_ref() {
         validate_context_model(chat, "chat_model")?;
+        ensure_capability(chat, ModelCapability::Agent, "chat_model")?;
     }
     if let Some(decision) = params.decision_model.as_ref() {
         validate_context_model(decision, "decision_model")?;
+        ensure_capability(decision, ModelCapability::Decision, "decision_model")?;
     }
     if let Some(emb) = params.embedding_model.as_ref()
         && (emb.name.trim().is_empty() || emb.model_name.trim().is_empty())
@@ -587,14 +591,18 @@ pub async fn initialize_system(
             "embedding_model provided but name / model_name is empty",
         ));
     }
-    // FastEmbed 为本地模型，无 HTTP 端点；其余向量服务商必须显式配置 base_url
+    if let Some(emb) = params.embedding_model.as_ref() {
+        ensure_capability(emb, ModelCapability::Embedding, "embedding_model")?;
+    }
+    // 出站必然走 HTTP（本地引擎尚未接入，无免填例外）；域名随付费渠道/代理不同
     if let Some(emb) = params.embedding_model.as_ref()
-        && common::enums::ProviderType::from_i32(emb.provider_type)
-            != common::enums::ProviderType::FastEmbed
+        && crate::service::dao::model_provider::catalog::requires_base_url(
+            common::enums::ProviderType::from_i32(emb.provider_type),
+        )
         && emb.base_url.as_deref().is_none_or(|v| v.trim().is_empty())
     {
         return Err(Error::bad_request(
-            "embedding_model provided but base_url is empty (only FastEmbed may omit it)",
+            "embedding_model provided but base_url is empty (domains differ by billing channel / proxy)",
         ));
     }
 
@@ -650,6 +658,27 @@ fn validate_context_model(
         )));
     }
     Ok(())
+}
+
+/// 「厂商 × 能力」组合必须真实可用：与 `create_model_provider` 的矩阵校验同源
+///
+/// 初始化走的是**自己的编排**（不经过创建 handler），因此必须在这里独立回答
+/// 「这个组合有没有实现」，否则 API 调用方可以用一个 FastEmbed / OpenAI 决策模型
+/// 把系统初始化成「能配但跑不了」的状态。
+fn ensure_capability(
+    config: &common::api::ModelProviderInitConfig,
+    capability: ModelCapability,
+    label: &str,
+) -> Result<()> {
+    let provider_type = common::enums::ProviderType::from_i32(config.provider_type);
+    if crate::service::dao::model_provider::catalog::supports_capability(provider_type, capability)
+    {
+        return Ok(());
+    }
+    Err(Error::bad_request(format!(
+        "{label}: provider type {provider_type} has no {capability} implementation; \
+         pick another provider or capability"
+    )))
 }
 
 /// 查询初始化进度
@@ -758,7 +787,8 @@ mod init_model_config_tests {
             Some(64_000)
         );
 
-        // Embedding 无对话上下文：不写入 config
+        // Embedding 的上下文长度非必填：初始化配置留空则不写（服务端上限兜底）；
+        // 一旦填了同样落盘——它是向量模型的输入上限，不是噪声
         let embedding = build_init_provider(
             config(None, None),
             common::enums::ModelCapability::Embedding,
@@ -766,5 +796,16 @@ mod init_model_config_tests {
         );
         assert_eq!(embedding.po.config().max_context_length, None);
         assert_eq!(embedding.po.config().recommended_context_length, None);
+
+        let embedding_with_ctx = build_init_provider(
+            config(Some(8_191), Some(4_000)),
+            common::enums::ModelCapability::Embedding,
+            "u1",
+        );
+        assert_eq!(
+            embedding_with_ctx.po.config().max_context_length,
+            Some(8_191),
+            "Embedding 填了输入上限必须落盘"
+        );
     }
 }

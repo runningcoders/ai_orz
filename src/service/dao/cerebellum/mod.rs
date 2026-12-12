@@ -5,44 +5,49 @@
 //! 协议编解码依据官方公开口径（70~500ms / $0.042 per 1M，未经真实端点实测，
 //! 连通性 Spike 顺延至凭据到位后二期启动前集中纠偏）。
 //!
+//! **契约边界（本模块的存在理由）**：上层（DAL / Domain）只说「问什么」
+//! （[`DecisionRequest`]：题型 + 上下文）与「拿到什么」（[`DecisionAnswers`]），
+//! 一个 wire DTO 都不接触。三处协议差异全部在这里消化：
+//! 1. 题型映射（`Pick`/`Grade`/`Presence` → `choice`/`score`/`noul` 的 `type` + `criteria`）；
+//! 2. 答案映射（协议三型 → [`DecisionValue`]）；
+//! 3. 视觉降级（provider 未开 `supports_vision` 时剥掉 state 里的 `image_url` part）。
+//!
+//! 这样 pkg 侧换实现（换厂商、换报文版本、换答案形态）只会改到本文件，
+//! 上层调用点零改动——这正是分层解耦要买到的东西。
+//!
 //! 一期边界：超时缺省在此内建；**端点不再内建默认域名**，必须由 Provider 显式
 //! 配置 `base_url`（不同付费渠道/代理网关域名不同，无法安全推断）。「默认小脑」
 //! 的获取由 `dao::model_provider::get_default_cerebellum_provider` 承担（status
 //! 单启用即默认标记，多小脑模型可配置、随时切换零额外操作）；Brain 注入 /
-//! 运行时选路归二期（B2/B3），本模块一期无运行时消费点。
-
-pub mod client;
+//! 运行时选路归二期（B2/B3）。
 
 use crate::models::model_provider::ModelProviderPo;
 use crate::pkg::RequestContext;
+use crate::pkg::policy::{DecisionAnswers, DecisionRequest, DecisionValue, QuestionSpec};
 use async_trait::async_trait;
-use common::api::cerebellum::{CerebellumQuestion, ThinkFastResult};
-use common::error::Result;
+use common::api::cerebellum::{
+    CerebellumAnswer, CerebellumQuestion, CerebellumUsage, QuestionCriteria, QuestionType,
+};
+use common::error::{Result, err};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
-/// 默认请求超时（毫秒）：小脑快判断的全局缺省预算；config.timeout_ms 可逐模型覆盖
+/// 默认请求超时（毫秒）：判别值唯一，定义已下沉 `pkg::provider::DEFAULT_CEREBELLUM_TIMEOUT_MS`。
+pub use crate::pkg::provider::DEFAULT_CEREBELLUM_TIMEOUT_MS;
+
+/// 一次决策调用的**业务**结果：结论 + 计量
 ///
-/// **终态 = 5000ms**（AMan 2026-12-07 指令「不要了，调成 5 秒吧，这里 5 秒我们也能接受，
-/// 统一都调到 5 秒」）。沿革：`800 → 1000（cedf4022）→（误）800（ea06affb）→ 1000
-/// → 3000（AMan 01a1c5c9「先试试」）→ 5000（本轮统一）`。此前 `01a1c5af` 的「统一 5 秒」
-/// 曾被 `01a1c5c9` 撤回，本轮用户重新裁定统一 5 秒，即以本条为准。
-///
-/// 本常量是整批共享的**一份**预算（`BrainDal::decide` 的 for 循环整体包一个
-/// `tokio::time::timeout`），作用于全部已接 scene；其中 `entry_gate` 是**每条入站消息**
-/// 都过的门 —— 端点挂掉时每条消息都要白等到超时，统一 5 秒意味着最坏白等上限也是 5 秒。
-/// 风险兜底不靠这个数字，靠既有熔断与降级语义：
-/// - `chain_reply` 有 `CEREBELLUM_FAILURE_THRESHOLD = 3` / `PROBE_EVERY = 5` 的串行熔断
-///   （连续 3 次失败开闸、之后每 5 次探一次），开闸期间 `degraded=circuit_open`、零调用零等待；
-/// - 其余 scene 失败一律降级走原逻辑（`DecisionOutcome.degraded`），不阻断主流程。
-///
-/// **回退方式**：把本常量改回 `1_000` 即回退（单点，无第二处派生数字；`chain_reply`
-/// 的场景级声明 `SCENE_TIMEOUT_MS = 5000` 与本值相同，不再承担「比缺省更高」的语义）。
-///
-/// 取值顺序（三级链，唯一梯子点是 `brain::effective_timeout_ms`）：
-/// `DecisionRequest.timeout_ms`（场景声明）→ `provider.config.timeout_ms` → 本常量。
-pub const DEFAULT_CEREBELLUM_TIMEOUT_MS: u64 = 5_000;
+/// 关键是 `answers` 的类型：协议侧的 `answers` 是 `qid → CerebellumAnswer`
+/// （三型枚举 + 协议字段名），**只在本模块内出现**。上层拿到的永远是
+/// [`DecisionAnswers`]（`qid → DecisionValue`），换厂商 / 换报文版本不用改上层。
+#[derive(Debug, Clone, Default)]
+pub struct DecisionCallResult {
+    /// 各题结论；缺失的题不会出现在表里
+    pub answers: DecisionAnswers,
+    /// token 计量（协议侧的 usage 已在本层归一成这两项）
+    pub usage: CerebellumUsage,
+}
 
 /// Cerebellum DAO trait - 小脑快判断接口
 #[async_trait]
@@ -50,17 +55,20 @@ pub trait CerebellumDao: Send + Sync {
     /// 快判断：单次请求并行评估多个类型化问题（noul/choice/score）
     ///
     /// 请求 model 取 `provider.model_name`（默认小脑模型标识不内建，
-    /// 由 model_providers 记录本身承载）。
-    async fn think_fast(
+    /// 由 model_providers 记录本身承载）。`request.scene` 只用于观测与日志。
+    async fn decide(
         &self,
         ctx: RequestContext,
         provider: &ModelProviderPo,
-        state: Value,
-        questions: BTreeMap<String, CerebellumQuestion>,
-    ) -> Result<ThinkFastResult>;
+        request: DecisionRequest,
+    ) -> Result<DecisionCallResult>;
 }
 
-/// System One client 单例
+/// 决策能力 DAO 实现（按 `provider.provider_type` 分发到对应协议实现）
+///
+/// 名字沿用一期叫法：当时只有 System One 一族（Jev 与百炼 Qwen 都打 `/systemone`）。
+/// 接入其它决策协议时**不要**在本类型里加分支——加一行
+/// [`crate::pkg::provider::decision_provider`] 的分发表即可，本文件不用改。
 pub struct SystemOneCerebellumDao {
     client: reqwest::Client,
 }
@@ -76,15 +84,173 @@ impl SystemOneCerebellumDao {
 
 #[async_trait]
 impl CerebellumDao for SystemOneCerebellumDao {
-    async fn think_fast(
+    async fn decide(
         &self,
         ctx: RequestContext,
         provider: &ModelProviderPo,
-        state: Value,
-        questions: BTreeMap<String, CerebellumQuestion>,
-    ) -> Result<ThinkFastResult> {
-        client::think_fast(&ctx, &self.client, provider, state, questions).await
+        request: DecisionRequest,
+    ) -> Result<DecisionCallResult> {
+        let scene = request.scene;
+        let (state, questions) = to_wire_request(request);
+
+        // 视觉能力位是 **provider 配置 × 报文形态** 的交点，只有本层同时知道两者：
+        // state 可能是 content parts 数组（含 `image_url`），不支持视觉时必须剥掉
+        // 并留占位；DAL 不该知道「state 是数组还是对象、图片 part 长什么样」。
+        let state = if provider.config().supports_vision_or_default() {
+            state
+        } else {
+            let (state, dropped) = strip_image_parts(state);
+            if dropped > 0 {
+                log_warn!(
+                    ctx,
+                    "cerebellum_decide",
+                    scene = scene,
+                    dropped_images = dropped,
+                    "decision provider has no vision, image parts dropped: provider_id={}",
+                    provider.id
+                );
+            }
+            state
+        };
+
+        // 协议选择下沉到 pkg::provider：由 DecisionProvider trait 的 impl 决定 wire 协议
+        // （Jev / Qwen = System One `/systemone`）。DAO 只做分发，不写死任何 client。
+        let protocol =
+            crate::pkg::provider::decision_provider(provider.provider_type).ok_or_else(|| {
+                err!(
+                    UnsupportedOperation,
+                    "provider type {} has no decision protocol implementation",
+                    provider.provider_type
+                )
+            })?;
+        let result = protocol
+            .decide(ctx, &self.client, provider, state, questions)
+            .await?;
+
+        let mut answers = DecisionAnswers::new();
+        for (qid, answer) in result.answers {
+            answers = answers.with(qid, to_decision_value(&answer));
+        }
+        Ok(DecisionCallResult {
+            answers,
+            usage: result.usage,
+        })
     }
+}
+
+/// provider **显式**配置的请求超时（毫秒）；未配置 / 脏 config 一律 `None`
+///
+/// 只取值、不告警：脏 config 在真正发请求时由协议层留痕（`systemone` 的
+/// `resolve_timeout_ms`），这里再报一次就是同一件事两条日志。
+/// 与协议层读的是同一个 `ModelProviderConfig::timeout_ms`（`try_config` 单一入口）。
+pub fn provider_timeout_ms(provider: &ModelProviderPo) -> Option<u64> {
+    provider.try_config().ok().and_then(|cfg| cfg.timeout_ms)
+}
+
+// ==================== 请求映射（业务契约 → wire DTO） ====================
+
+/// `DecisionRequest` → `(state, 协议题表)`
+///
+/// Pick / Grade / Presence 与 choice / score / noul 一一对应。
+/// 这里唯一需要「翻译」的地方就是题型映射——策略只需声明语义，协议细节留在本层。
+///
+/// `pub(crate)`：仅为了让契约测试能对这组映射做断言
+/// （`Presence` 误带 criteria 会让**整批**请求 400，是本层最典型的静默雷）。
+pub(crate) fn to_wire_request(
+    req: DecisionRequest,
+) -> (Value, BTreeMap<String, CerebellumQuestion>) {
+    let questions = req
+        .questions
+        .into_iter()
+        .map(|(qid, spec)| {
+            let question = match spec {
+                QuestionSpec::Pick {
+                    instructions,
+                    options,
+                } => CerebellumQuestion {
+                    question_type: QuestionType::Choice,
+                    instructions,
+                    criteria: Some(QuestionCriteria::Choices(options)),
+                },
+                QuestionSpec::Grade {
+                    instructions,
+                    levels,
+                } => CerebellumQuestion {
+                    question_type: QuestionType::Score,
+                    instructions,
+                    criteria: Some(QuestionCriteria::Levels(levels)),
+                },
+                QuestionSpec::Presence { instructions } => CerebellumQuestion {
+                    question_type: QuestionType::Noul,
+                    instructions,
+                    criteria: None,
+                },
+            };
+            (qid, question)
+        })
+        .collect();
+    (req.state, questions)
+}
+
+/// 协议答案 → 引擎结论：三型无损、置信度不丢
+pub(crate) fn to_decision_value(answer: &CerebellumAnswer) -> DecisionValue {
+    match answer {
+        CerebellumAnswer::Choice {
+            choice,
+            confidence,
+            probabilities,
+        } => DecisionValue::Pick {
+            chosen: choice.clone(),
+            confidence: *confidence,
+            weights: probabilities.clone(),
+        },
+        CerebellumAnswer::Score {
+            score, confidence, ..
+        } => DecisionValue::Grade {
+            score: *score,
+            confidence: *confidence,
+        },
+        CerebellumAnswer::Noul { noul } => DecisionValue::Presence { value: *noul },
+    }
+}
+
+// ==================== 视觉降级（报文形态） ====================
+
+/// 决策模型不支持视觉时的协议降级：从 content parts 中剔除图像 part，
+/// 并在首个 text part 尾部标注未展示张数（与 Cortex no-vision 降级同口径）。
+///
+/// 只处理数组形态（OpenAI vision content parts）；对象 / 字符串 state 原样返回，
+/// 其它场景的纯文本决策输入不受影响。返回 `(降级后的 state, 丢弃的图片数)`。
+pub(crate) fn strip_image_parts(state: Value) -> (Value, usize) {
+    let Value::Array(parts) = state else {
+        return (state, 0);
+    };
+    let mut kept = Vec::with_capacity(parts.len());
+    let mut dropped = 0usize;
+    for part in parts {
+        if part.get("type").and_then(Value::as_str) == Some("image_url") {
+            dropped += 1;
+        } else {
+            kept.push(part);
+        }
+    }
+    if dropped == 0 {
+        return (Value::Array(kept), 0);
+    }
+    let note = crate::pkg::adapter::vision::omitted_images_note(dropped, "当前决策模型");
+    // 极端情况下状态只有图片没有文本：整段降级为一句占位，避免下发空数组。
+    if kept.is_empty() {
+        return (Value::String(note), dropped);
+    }
+    if let Some(part) = kept
+        .iter_mut()
+        .find(|part| part.get("type").and_then(Value::as_str) == Some("text"))
+        && let Some(text) = part.get("text").and_then(Value::as_str)
+    {
+        let text = format!("{text}{note}");
+        part["text"] = Value::String(text);
+    }
+    (Value::Array(kept), dropped)
 }
 
 // ==================== 单例管理 ====================
@@ -113,3 +279,6 @@ pub fn try_dao() -> Option<Arc<dyn CerebellumDao>> {
 pub fn init() {
     let _ = CEREBELLUM_DAO.set(Arc::new(SystemOneCerebellumDao::new()));
 }
+
+#[cfg(test)]
+mod tests;

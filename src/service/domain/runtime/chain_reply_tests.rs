@@ -852,7 +852,7 @@ async fn missing_brain_degrades_without_call() {
     .await;
     assert!(got.is_none(), "未装配小脑只允许降级");
     assert_eq!(calls, 0);
-    // 未装配不进入决策 ⇒ 不写轨迹（与 intent_gate 同口径）
+    // 未装配不进入决策 ⇒ 不写轨迹
     assert!(take_traces(run_id).is_empty());
 }
 

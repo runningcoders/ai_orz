@@ -8,7 +8,7 @@
 //!   单个答案解析失败 → 容错跳过（协议版本演进容忍，不拖垮整批结果）；
 //!   config 解析失败 → 超时兜底默认值（与 cortex resolve_access_mode 同款容错口径）
 
-use crate::models::model_provider::{ModelProviderConfig, ModelProviderPo};
+use crate::models::model_provider::ModelProviderPo;
 use crate::pkg::RequestContext;
 use common::api::cerebellum::{
     CerebellumAnswer, CerebellumQuestion, CerebellumRequest, CerebellumUsage, ThinkFastResult,
@@ -20,15 +20,14 @@ use std::time::Duration;
 
 use super::DEFAULT_CEREBELLUM_TIMEOUT_MS;
 
-/// provider 配置里的**显式**超时（毫秒）；未配置 / 脏 config 一律 `None`
+/// 解析请求超时（毫秒）：config.timeout_ms 优先；缺省 / 脏 config 兜底默认值
 ///
-/// 单点解析：`resolve_timeout_ms`（本 client 的实际等待时长）与
-/// `brain::effective_timeout_ms`（取值梯子的纯函数形态）都从这里取，
-/// 避免两处各写一遍 `serde_json::from_str` 而出现「一处认 `timeout_ms`、
-/// 另一处不认」的双源。
-pub(crate) fn provider_timeout_ms(ctx: &RequestContext, provider: &ModelProviderPo) -> Option<u64> {
-    match serde_json::from_str::<ModelProviderConfig>(&provider.config) {
-        Ok(cfg) => cfg.timeout_ms,
+/// 脏 config 在这里留痕（这是真正会「白等一个超时」的地方）；
+/// 业务层算「取值梯子」时用 `dao::cerebellum::provider_timeout_ms`，同一份
+/// `ModelProviderConfig`，不各自写解析。
+pub(crate) fn resolve_timeout_ms(ctx: &RequestContext, provider: &ModelProviderPo) -> u64 {
+    match provider.try_config() {
+        Ok(cfg) => cfg.timeout_ms.unwrap_or(DEFAULT_CEREBELLUM_TIMEOUT_MS),
         Err(e) => {
             log_warn!(
                 ctx,
@@ -37,14 +36,9 @@ pub(crate) fn provider_timeout_ms(ctx: &RequestContext, provider: &ModelProvider
                 provider.id,
                 e
             );
-            None
+            DEFAULT_CEREBELLUM_TIMEOUT_MS
         }
     }
-}
-
-/// 解析请求超时（毫秒）：config.timeout_ms 优先；缺省 / 脏 config 兜底默认值
-pub(crate) fn resolve_timeout_ms(ctx: &RequestContext, provider: &ModelProviderPo) -> u64 {
-    provider_timeout_ms(ctx, provider).unwrap_or(DEFAULT_CEREBELLUM_TIMEOUT_MS)
 }
 
 /// 校验 provider 出站前置条件 + 解析 System One 端点

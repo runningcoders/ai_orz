@@ -46,7 +46,7 @@ fn brain_with(config: &str, agent_intensity: Option<ThinkingIntensity>) -> Brain
 
 /// 取本次调用的思考强度（None = 能力开关关闭）
 fn intensity(brain: &Brain, scene: ThinkingScene, dynamic: i32) -> Option<ThinkingIntensity> {
-    resolve_call_options(brain, scene, dynamic, None, None).thinking_intensity
+    resolve_call_options(brain, scene, dynamic, None).thinking_intensity
 }
 
 /// 小脑结论优先于 Agent 覆盖（配置基准是折算锚点，场景先验不参与折算）
@@ -58,7 +58,6 @@ fn cerebellum_strength_overrides_agent_override() {
         ThinkingScene::Awaken,
         0,
         Some(ThinkingIntensity::new(20)),
-        None,
     )
     .thinking_intensity
     .expect("provider configured");
@@ -77,7 +76,6 @@ fn cerebellum_strength_is_final_and_not_offset_again() {
         ThinkingScene::Settle,
         -20,
         Some(ThinkingIntensity::new(70)),
-        None,
     )
     .thinking_intensity
     .expect("provider configured");
@@ -89,7 +87,7 @@ fn cerebellum_strength_is_final_and_not_offset_again() {
     );
 
     // 只有降级（小脑无结论）时才回落含场景/意图偏移的默认建议值
-    let fallback = resolve_call_options(&brain, ThinkingScene::Settle, -20, None, None)
+    let fallback = resolve_call_options(&brain, ThinkingScene::Settle, -20, None)
         .thinking_intensity
         .expect("provider configured");
     assert_eq!(fallback, ThinkingIntensity::MAX.offset(30 - 20));
@@ -104,8 +102,7 @@ fn cerebellum_strength_still_gated_by_provider_capability() {
             &brain,
             ThinkingScene::Awaken,
             0,
-            Some(ThinkingIntensity::new(90)),
-            None
+            Some(ThinkingIntensity::new(90))
         )
         .thinking_intensity,
         None
@@ -183,98 +180,38 @@ fn offsets_stack_and_clamp_at_bounds() {
     );
 }
 
-// ---------- P3-b：绝对强度通道（唤醒门判浅答 → 强度真 0） ----------
-//
-// 为什么必须是独立通道：思考强度是 `配置基准 + 小脑相对偏移`（**加减**，
-// 不是赋值）。`base=70` 时靠偏移减不到 0，用偏移表达「浅答强度=0」是假语义；
-// 复用 `cerebellum_strength` 也不行（它是最终下发值，本通道要的是无条件真 0）。
+// ---------- 偏移链的最坏组合与饱和边界 ----------
 
-/// A 成对（force=None 侧）：降级时 base + 场景偏移 + 动态偏移的默认建议值**仍生效**。
-///
-/// base=70 + Awaken(0) + 动态 20 → 90（不是 70，也不是 0）。
+/// 降级时 base + 场景偏移 + 动态偏移的默认建议值**仍生效**。
+/// base=70 + Awaken(0) + 动态 20 → 90。
 #[test]
-fn force_none_keeps_base_and_offsets() {
+fn fallback_keeps_base_and_offsets() {
     let brain = brain_with(r#"{"thinking_intensity":70}"#, None);
-    let got = resolve_call_options(&brain, ThinkingScene::Awaken, 20, None, None)
+    let got = resolve_call_options(&brain, ThinkingScene::Awaken, 20, None)
         .thinking_intensity
         .expect("provider configured");
     assert_eq!(got, ThinkingIntensity::new(90));
 }
 
-/// A 成对（force=Some(MIN) 侧）：**真 0** —— 不是「小于 70」，也不是「归零到 70」。
+/// 借 `Settle` 的 +30 构造最坏组合 —— base 100 饱和到 100。
 #[test]
-fn force_min_is_absolute_zero() {
-    let brain = brain_with(r#"{"thinking_intensity":70}"#, None);
-    let got = resolve_call_options(
-        &brain,
-        ThinkingScene::Awaken,
-        20,
-        None,
-        Some(ThinkingIntensity::MIN),
-    )
-    .thinking_intensity
-    .expect("provider configured");
-    assert_eq!(got, ThinkingIntensity::MIN);
-    assert_eq!(got.score(), 0, "浅答强度必须真为 0");
-}
-
-/// B 成对（force=None 侧）：借 `Settle` 的 +30 构造最坏组合 —— base 100 饱和到 100。
-///
-/// `wake_gate` 实际跑在 `Awaken` 场景（偏移 0）；这里取最坏组合只为证明
-/// 「偏移再大也压不动 force」。
-#[test]
-fn force_none_saturates_with_scene_offset() {
+fn fallback_saturates_with_scene_offset() {
     let brain = brain_with(r#"{"thinking_intensity":100}"#, None);
-    let got = resolve_call_options(&brain, ThinkingScene::Settle, 0, None, None)
+    let got = resolve_call_options(&brain, ThinkingScene::Settle, 0, None)
         .thinking_intensity
         .expect("provider configured");
     assert_eq!(got, ThinkingIntensity::MAX);
 }
 
-/// B 成对（force=Some(MIN) 侧）：base=100 + Settle(+30) + 动态 25 + 小脑基准 MAX，
-/// 结果仍必须**真 0** —— 绝对通道先于整条 base/offset 链。
-#[test]
-fn force_min_beats_worst_case_base_and_offsets() {
-    let brain = brain_with(r#"{"thinking_intensity":100}"#, None);
-    let got = resolve_call_options(
-        &brain,
-        ThinkingScene::Settle,
-        25,
-        Some(ThinkingIntensity::MAX),
-        Some(ThinkingIntensity::MIN),
-    )
-    .thinking_intensity
-    .expect("provider configured");
-    assert_eq!(got, ThinkingIntensity::MIN);
-    assert_eq!(got.score(), 0);
-}
-
-/// Provider 未配 = 能力开关关闭：绝对通道也不得绕过（`None`，不是 `Some(0)`）。
-#[test]
-fn force_min_still_gated_by_provider_capability() {
-    let brain = brain_with("{}", None);
-    assert_eq!(
-        resolve_call_options(
-            &brain,
-            ThinkingScene::Awaken,
-            0,
-            None,
-            Some(ThinkingIntensity::MIN)
-        )
-        .thinking_intensity,
-        None
-    );
-}
-
-/// force=None 时偏移确实改变结果：不能只断言「等于旧值」，
+/// 偏移确实改变结果：不能只断言「等于旧值」，
 /// 否则「偏移恒为 0」的实现会空转通过。
 #[test]
-fn offset_still_changes_result_when_force_absent() {
+fn offset_still_changes_result() {
     let brain = brain_with(r#"{"thinking_intensity":50}"#, None);
-    let with_offset = resolve_call_options(&brain, ThinkingScene::Awaken, 20, None, None)
+    let with_offset = resolve_call_options(&brain, ThinkingScene::Awaken, 20, None)
         .thinking_intensity
         .expect("provider configured");
-    let without_offset = resolve_call_options(&brain, ThinkingScene::Awaken, 0, None, None)
+    let without_offset = resolve_call_options(&brain, ThinkingScene::Awaken, 0, None)
         .thinking_intensity
         .expect("provider configured");
     assert_eq!(with_offset, ThinkingIntensity::new(70));
