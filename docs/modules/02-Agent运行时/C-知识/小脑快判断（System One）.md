@@ -462,3 +462,29 @@ result   = base.offset_with_headroom(delta, 50)        （最终下发值）
 3. `DeliberateNodeInput` 上只被浅答门用到的 `message` / `trace_sink` / `brain_dal` 三个 trait 方法一并删除。
 **边界**：`thinking_strength` / `chain_reply` / `summary_gate` / `memory_relevance` / `inbox_*` / `reflex_decision` 全部保留——它们判断的是「思考多深 / 要不要续答 / 要不要压记忆 / 消息相关性」，不是意图阶段已经做过的选路，题型、超时、配额与降级链不动。`consumer/wake_gate_policy` 是同名不同物（任务依赖门闩，不调小脑），也不受影响。
 **验证**：`cargo check -p ai_orz --all-targets` 零 warning 零 error；全量门禁见当日工作日志。
+
+---
+
+### 更新摘要（2026-12-12，思考强度「一轮判一次」）【现行口径】
+**主题**：强度判定从「每个 think loop 入口各判一次」收敛为「意图之后判一次、本轮后续节点复用」，直接砍掉一轮里重复的决策模型调用。
+**触发**：一次用户唤醒会串起 intent-analyze → deliberate → discover → compact 多个 `run_think_loop`，旧实现每次入口都判一次强度（直答轮在意图阶段白判一次然后短路，更浪费）。意图识别已经产出 `direct_answer`（直答 / 澄清在 `intent_node` 短路）与 `thinking_intensity_offset`，强度判定理应排在它之后，且只需一次。
+**关键变更**：
+1. `GraphRuntime` 新增强度槽位 `StrengthSlot`（三态：`Pending` / `Selected(intensity)` / `Degraded`），生命周期随 awaken 图；`StrengthSlot` 是 `Arc<Mutex<_>>` 包装，克隆共享同一把锁，锁中毒按 `Degraded` 处理（杜绝失败后重复问小脑）。
+2. `run_think_loop` 入口判定收敛到 `resolve_thinking_strength`：槽里已判（含降级）直接复用；`IntentAnalyze` / `Settle` 不判，走 `resolve_call_options` 的 `fallback`；awaken 主链首次（deliberate）判一次写槽；Reflex / 无槽场景每次各判一次（每次唤醒实际情况不同，判定仍有价值）。
+3. `ThinkLoopParams` 新增独立 `strength_slot` 字段——与 `runtime` 分开，后者控制轮级图是否插 `poll_round`，给 discover / compact 用了会误插节点。deliberate / discover / 图内 compact 都透传同一槽，后者不再各自判。
+4. 睡眠场景偏移 `ThinkingScene::thinking_intensity_offset()`：`Settle +30 → +50`（大脑最活跃、无人值守地归纳知识 / 技能，固定走基准 +50；不再判小脑）。`summary` / `compact` 偏移仍为 0。
+**边界**：题型 `score`、`LEVELS`(-50…+50)、`offset_with_headroom`、裸基准折算、Provider 能力开关、trace 值域全部不动；`select()` 仍是唯一判定实现，场景化题面保留（Reflex 仍走它）。直答 / 澄清继续在 `intent_node` 短路，零强度判定。
+**验证**：`thinking_strength_tests` 新增 2 条槽位护栏（Pending→Selected 共享、Degraded 不被重判）；全量门禁见当日工作日志。
+
+---
+
+### 更新摘要（2026-12-12，回意图 = 新轮次：结转审题 + 新判定覆盖）【现行口径】
+**主题**：`poll` 判定「用户否定意图」而回 `intent` 时算**新一轮**。上一轮 deliberate 的判定值结转下来供新轮 intent 审题用（取与基准的更大值），新轮 deliberate 带完整历史重新判一次、判出什么就用什么（后续全轮沿用）。
+**触发**：回意图通常由「上次结论有问题」或「有新输入」触发，两者都需要带着上一轮的上下文继续思考。若新输入让问题更复杂，思考强度不该降；若上一轮判得深、新一轮审题反而变浅也不合理。故审题取 `max(上一轮, 基准)`；执行阶段小脑已看到旧输入+新输入，新判定是更完整的结论，直接覆盖、不再与旧值比大小。
+**关键变更**：
+1. `StrengthSlot` 从单 verdict 扩为 `{verdict, carried}` 两把锁：`carry_to_new_round()` 把上一轮 `Selected(v)` → `carried=v`、verdict 打回 `Pending`（`Degraded`/`Pending` → carried 清空或保留旧值，连续回意图不丢值）。
+2. `PollNodeInput::advance_revision`（回 intent 的语义入口）附带结转：`AwakenDeps` 实现里先 `carry_strength_to_new_round()` 再推进收件箱游标；`poll_front` / `poll_exit` 两条 reinterpret 边共用此入口。supplement 回 prepare 仍属同一轮，不结转。
+3. 意图阶段（`IntentAnalyze`）带槽（`IntentPhaseInput.strength`，仅回意图重入传、首轮生命周期意图传 `None`）：`resolve_thinking_strength` 把 `IntentAnalyze` 分支提到 verdict 复用之前，用纯函数 `intent_strength(carried, base) = max(carried, base)` 审题，**不判小脑、不写槽**；首轮无 carried ⇒ 配置基准。
+4. 新轮 deliberate 读到 verdict=Pending ⇒ 重新判一次并覆盖 verdict（`Selected(new)` 直接落，不与 carried 比大小——新判定已含旧输入+新输入）。discover / 图内 compact 继续复用这一轮的新值。
+**边界**：compact 回环、supplement 回 prepare 仍属同一轮，强度照旧复用；意图阶段永远只读 carried、不复用 verdict；`carried` 只影响审题、绝不参与执行阶段的新旧取舍。题型、折算、Provider 能力开关、Reflex 各判各的，均不动。
+**验证**：`thinking_strength_tests` 新增 5 条护栏（Selected 结转+重置、新判定低于 carried 仍覆盖、Degraded 清空、Pending 保留、intent_strength 取大）；全量门禁见当日工作日志。
