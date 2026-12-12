@@ -7,10 +7,14 @@
 //! [`crate::components::voice::runtime`]。判据（AC-F1 / AC-F3）要的是「用注入的
 //! 帧序列断言形状对不对」，不是「连上真端点」——后者无法在门禁里复现。
 //!
-//! # 后端还没有语音 HTTP 端点
+//! # 后端语音端点：契约已定稿，实现由 B1 单并行落地
 //!
-//! 实勘 `src/handlers/` 只有 a2a / finance / health / hr / organization / project /
-//! system / user，**没有 voice / tts / asr**。
+//! 实勘 `src/handlers/` 目前只有 a2a / finance / health / hr / organization / project /
+//! system / user —— **代码里还没有 voice 模块**。但两条路由的**契约已定稿**
+//! （2026-12-12，见下「AC-F3」节），B1 单正在实现同一份口径。
+//!
+//! ⇒ 措辞分清楚：**契约已定，实现未合并**。不要把「端点还没上线」写成「形状还没定」，
+//! 那会让下一个人以为可以随便改报文。
 //!
 //! 两条语音路由字符串**集中收在常量里**（`TTS_STREAM_PATH` / `ASR_UPLOAD_PATH`），
 //! 不散落在调用点：端点落地时只改这两处。同时流地址允许上游注入
@@ -77,22 +81,51 @@
 //! ② 真端点上行（服务端无 `/api/v1/voice/asr`，结构性阻塞）。
 //! 只写「未实测」三个字不区分这两处，下一个人会拿它去重建一层容器收敛。
 //!
-//! # AC-F3：报文形状归属 —— 这是**临时占位**，不是本仓前端契约
+//! # AC-F3：报文形状 —— **服务端契约已定稿（2026-12-12），不再是临时占位**
 //!
-//! `upload_asr` 打的是**本仓自己的** `ASR_UPLOAD_PATH`，不是厂商端点；但请求体由
-//! `build_asr_request` 构造，产的是 DashScope 厂商报文形状。而服务端
-//! `/api/v1/voice/asr` **尚不存在**（见上），形状无从约定。
+//! ⚠️ 本节此前写的是「照抄 DashScope 厂商协议、端点落地时以服务端契约为准、可整块
+//! 替换」。那段口径**已作废**：契约已由技术负责人定稿（B1 单在实现同一份口径），
+//! 报文形状不再是「未定」。
 //!
-//! ⇒ 本形状是**未定契约的临时占位**：照抄厂商协议，**端点落地时以服务端契约为准**，
-//! 前端这一段可整块替换。它**不是**「协议要求」，也**不是**前端固定契约。
+//! ## `POST /api/v1/voice/asr` 请求（**中立形状，删掉厂商那套**）
 //!
-//! 落点纪律（选 AC-F3 (a)：保留但降级为暂定）：
+//! ```json
+//! { "audio_base64": "...", "declared_format": "webm",
+//!   "declared_mime": "audio/webm;codecs=opus" }
+//! ```
 //!
-//! - doc 明确写「临时占位」，不写「协议要求」；
-//! - 单测只断言到「含容器声明 + base64 载荷」这一层，**不断言整棵 JSON 树**
-//!   ——否则日后端点一定契约，这条测试立刻变成阻碍；
-//! - `sniff_container` + `AsrUpload` **保留不动**：那是本侧对自己采集字节的断言，
-//!   归属正当，与服务端契约无关。
+//! 三个键各司其职，**没有一个来自厂商协议**：
+//!
+//! - `audio_base64` — 裸 base64，**不带 `data:` URI 前缀**（前缀是厂商报文的习惯）
+//! - `declared_format` — 容器族名，由 [`ASR_FORMAT`] 派生（与 mime 同源，不独立配置）
+//! - `declared_mime` — 采集容器 MIME，即 [`ASR_CONTAINER_MIME`]
+//!
+//! **`model` 参数已取消**：服务端按 capability（`ModelCapability::Asr`）自己挑
+//! provider，前端不该替它选模型。前端那个「空模型名占位常量」随之整块删除。
+//!
+//! ## 响应（走本仓 `ApiResponse` 信封，字段在 `data` 里）
+//!
+//! ```json
+//! { "text": "...", "sentences": [...], "provider_id": "...", "model_name": "...",
+//!   "bytes": 19953, "magic16": "1a45dfa39f428681" }
+//! ```
+//!
+//! ⇒ 解析路径是 `data.text`，**不是**厂商的 `output.text`。`provider_id` /
+//! `model_name` / `bytes` / `magic16` 是服务端给的可诊断字段（「谁答的、多大、
+//! 实际字节长什么样」），前端至少要把 `text` 取对，其余留给诊断。
+//!
+//! ## `GET /api/v1/voice/tts/stream?text=<urlencoded>`
+//!
+//! SSE `data: {"audio":"<base64>","seq":n,"last":bool}` —— **与 [`parse_tts_frame`]
+//! 逐字段一致，解析层一行不用改**。改动只在调用侧：`fetch_tts_stream` 现在带
+//! `text` 查询参数（此前无参）。
+//!
+//! ## 仍然保留的两条纪律
+//!
+//! - [`sniff_container`] + [`AsrUpload`] **保留不动**：那是本侧对自己采集字节的断言，
+//!   归属正当，与服务端契约无关（判据：谁能在错误发生前发现它，谁就该拦）；
+//! - 单测断言到「三个顶层键 + 载荷可还原」这一层，**同时断言不含厂商字段**
+//!   （`input` / `messages` / `content` / `parameters`）—— 那是 F1-4 的机器判据。
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -146,6 +179,17 @@ pub enum VoiceNetError {
     FrameMissingAudio(String),
     /// 帧里的 base64 解不开
     BadBase64(String),
+    /// ASR 响应不是定稿契约的形状（信封缺 `data.text`，或 `data` 不是对象）
+    BadAsrResponse(String),
+    /// 控制帧响应形状不符（缺 `disposition`，或取值不在四态之内）
+    BadControlResponse(String),
+    /// 控制帧请求已发出但失败（网络 / 网关 / 后端拒绝）
+    ControlRequestFailed(String),
+    /// `agent_id` 为空（收件人未知）：**前端侧就地拒绝，一个字节都不发**
+    ///
+    /// 与后端 `missing_agent_id`（`kind_error`）**同因不同层**：后端必填已经落地，
+    /// 前端发空串只是把一次必然失败的往返换成一次本地错误。判据 F3-1 的反向用例。
+    MissingAgentId,
 }
 
 impl std::fmt::Display for VoiceNetError {
@@ -164,6 +208,13 @@ impl std::fmt::Display for VoiceNetError {
             Self::FrameNotJson(m) => write!(f, "TTS 帧不是合法 JSON：{m}"),
             Self::FrameMissingAudio(m) => write!(f, "TTS 帧缺少 audio 字段：{m}"),
             Self::BadBase64(m) => write!(f, "TTS 帧 base64 解码失败：{m}"),
+            Self::BadAsrResponse(m) => write!(f, "ASR 响应形状不符定稿契约：{m}"),
+            Self::BadControlResponse(m) => write!(f, "控制帧响应形状不符定稿契约：{m}"),
+            Self::ControlRequestFailed(m) => write!(f, "控制帧上行失败：{m}"),
+            Self::MissingAgentId => write!(
+                f,
+                "agent_id 为空：这段语音说给谁不明确，拒绝上行（后端必填，发空只会换一个 400）"
+            ),
         }
     }
 }
@@ -204,6 +255,14 @@ pub struct AsrUpload {
     pub format: &'static str,
     /// 音频字节
     pub bytes: Vec<u8>,
+    /// **收件 Agent**（这段语音说给谁听）
+    ///
+    /// 与后端 `AsrRequest.agent_id` **同为必填**（B3 已把后端做成必填，缺则
+    /// `kind_error("missing_agent_id")`）。放在 `AsrUpload` 而不是当
+    /// `build_asr_request` 的第二个参数：容器断言与收件人断言是**同一类
+    /// 「发出前必须成立的前提」**，合成一个构造期就能保证的事，比让调用方
+    /// 记得多传一个参数可靠。
+    pub agent_id: String,
 }
 
 impl AsrUpload {
@@ -215,7 +274,14 @@ impl AsrUpload {
     /// 音频容器错配：声明 audio/webm;codecs=opus，实测字节像 wav（44 字节）；
     /// 拒绝上行，避免「声明 wav、字节 webm」这类静默错误请求
     /// ```
-    pub fn new(bytes: Vec<u8>) -> Result<Self, VoiceNetError> {
+    pub fn new(bytes: Vec<u8>, agent_id: impl Into<String>) -> Result<Self, VoiceNetError> {
+        // 收件人先判：它比音频格式更「契约层」——字节错了是这次请求错，
+        // 收件人空了是这条通道的语义不成立。与后端 `handle_asr_with` 同序。
+        let agent_id = agent_id.into();
+        let agent_id = agent_id.trim().to_string();
+        if agent_id.is_empty() {
+            return Err(VoiceNetError::MissingAgentId);
+        }
         if bytes.is_empty() {
             // 空片是 MediaRecorder 停止时补发的那一片，不是「错配」，单独给错误
             return Err(VoiceNetError::EmptyAudio);
@@ -238,48 +304,155 @@ impl AsrUpload {
             mime: ASR_CONTAINER_MIME,
             format: ASR_FORMAT,
             bytes,
+            agent_id,
         })
     }
 }
 
 /// 构造 ASR 上行请求体（纯函数，无 IO）。
 ///
-/// 报文形状与后端 `src/pkg/adapter/audio.rs::encode_asr_request` **逐字段同构**：
+/// 服务端契约定稿形状（2026-12-12，见模块文档 AC-F3）——**三个键，全是中立语义**：
 ///
 /// ```json
-/// { "model": "<model_name>",
-///   "input": { "messages": [ { "role": "user",
-///     "content": [ { "type": "input_audio",
-///                    "input_audio": { "data": "data:audio/webm;codecs=opus;base64,<...>" } } ] } ] },
-///   "parameters": { "format": "webm" } }
+/// { "audio_base64": "<裸 base64>", "declared_format": "webm",
+///   "declared_mime": "audio/webm;codecs=opus" }
 /// ```
 ///
-/// ⚠️ **这份形状是未定契约的临时占位，不是本仓前端的固定契约，也不是「协议要求」。**
-/// 服务端 `/api/v1/voice/asr` 尚不存在（见模块文档），上下行形状无从约定；本形状照抄
-/// DashScope 厂商协议，**端点落地时以服务端契约为准**，前端这一段可整块替换。
+/// ⚠️ 与上一版的三处差异，每一处都是**契约变更而非风格偏好**：
 ///
-/// `parameters.format` 恒下发、取值只来自 `AsrUpload::format`：这是**本占位形状的
-/// 自洽性**要求（mime 与 format 两处独立写死必然漂移成一条静默错误请求），
-/// 不是对下游协议的承诺。
-pub fn build_asr_request(model: &str, upload: &AsrUpload) -> Value {
+/// 1. **载荷不带 `data:` URI 前缀**。前缀是浏览器/厂商报文的惯例，服务端只要字节；
+///    带着前缀进去，服务端要么剥要么报错，多一层解析就多一处漂移点。
+/// 2. **`declared_format` 与 `declared_mime` 分开传**。它们同源（都从
+///    [`ASR_CONTAINER_MIME`] 派生）但**服务端需要两个都能读到**：判据是「声明 vs
+///    字节是否一致」，只有 mime 无法回答「format 说的和 mime 说的是不是一回事」。
+/// 3. **没有 `model`**。服务端按 capability 自己挑 provider（`ModelCapability::Asr`）；
+///    前端硬塞一个模型名等于替后端做选路，且必然与后端能力矩阵漂移。
+///
+/// 传进来的只能是 [`AsrUpload`]——它保证「声明与字节一致」已经在构造期被验过。
+pub fn build_asr_request(upload: &AsrUpload) -> Value {
     let encoded = BASE64.encode(&upload.bytes);
     serde_json::json!({
-        "model": model,
-        "input": {
-            "messages": [{
-                "role": "user",
-                "content": [{
-                    "type": "input_audio",
-                    "input_audio": {
-                        "data": format!("data:{};base64,{}", upload.mime, encoded),
-                    },
-                }],
-            }],
-        },
-        "parameters": {
-            "format": upload.format,
-        },
+        "audio_base64": encoded,
+        "declared_format": upload.format,
+        "declared_mime": upload.mime,
+        // 收件人：后端 `AsrRequest.agent_id` 必填（HTTP 路径上没有第二个来源）。
+        // 只加这一个键——契约宽度由后端定，不许顺手加 `model` / `format` 之类。
+        "agent_id": upload.agent_id,
     })
+}
+
+/// ASR 定稿响应里前端**真正消费**的部分。
+///
+/// 全部字段都是 `Option` 或带默认，理由：`text` 之外的四个（`provider_id` /
+/// `model_name` / `bytes` / `magic16`）是服务端给的**可诊断字段**——用来回答
+/// 「谁答的、多大、实际字节长什么样」。它们缺失时不该让整次转写失败，
+/// 但 `text` 缺失就是真失败（契约里它必有）。
+///
+/// ⚠️ 不再有「厂商 `output.text` 兼容分支」：契约定稿后就是 `data.text`，
+/// 留兼容分支等于给错误的旧形状续命。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AsrTranscript {
+    /// 转写文本（契约必有；缺失即 [`VoiceNetError::BadAsrResponse`]）
+    pub text: String,
+    /// 服务端挑的 provider（诊断用）
+    pub provider_id: Option<String>,
+    /// 服务端用的模型名（诊断用）
+    pub model_name: Option<String>,
+    /// 服务端收到的字节数（诊断用，用于与前端发送长度对账）
+    pub bytes: Option<u64>,
+    /// 服务端嗅探到的前 16 字节魔数（诊断用，用于回答「声明 vs 字节」）
+    pub magic16: Option<String>,
+    /// 转写落库后那条 message 的 id；`None` = 没落库（空转写 / 无发送人）
+    ///
+    /// B3 新增。**缺失时必须默认 `None` 而不是报错**：后端可能先于前端上线，
+    /// 旧版后端不返回这两个字段是正常形态，不该让整次转写失败。
+    pub message_id: Option<String>,
+    /// 这条消息是否具备快通道直投的全部前置条件（B3 新增）
+    ///
+    /// ⚠️ 语义边界（后端 `asr.rs` 原文）：`true` 表示**前置条件全命中**，
+    /// **不表示**投递已成功；「注入未成功」≠「消息丢失」。
+    /// 缺失时默认 `false` —— 不许当成解析失败。
+    pub injected: bool,
+}
+
+/// 解析 ASR 定稿响应（纯函数，无 IO）。
+///
+/// 输入是 `api_post_json_raw` 拿到的**整包 JSON**，形状为
+/// `{ "code": 0, "message": "...", "data": { "text": "...", ... } }`。
+/// 这里手动拆 `data` 而不是走 `api_post` 的原因：请求体是中立的定稿形状、
+/// 响应走本仓信封 —— 一个函数里两套编码，用通用 helper 只会让两边都不像。
+///
+/// 错误只有一种：`data` 缺失 / 不是对象 / `text` 不是字符串。
+pub fn parse_asr_response(raw: &Value) -> Result<AsrTranscript, VoiceNetError> {
+    let data = raw.get("data").and_then(Value::as_object).ok_or_else(|| {
+        VoiceNetError::BadAsrResponse(format!("信封缺 data 对象：{}", preview(raw)))
+    })?;
+
+    let text = data
+        .get("text")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            VoiceNetError::BadAsrResponse(format!("data.text 缺失或非字符串：{}", preview(raw)))
+        })?
+        .to_string();
+
+    let str_field = |key: &str| data.get(key).and_then(Value::as_str).map(|s| s.to_string());
+
+    Ok(AsrTranscript {
+        text,
+        provider_id: str_field("provider_id"),
+        model_name: str_field("model_name"),
+        bytes: data.get("bytes").and_then(Value::as_u64),
+        magic16: str_field("magic16"),
+        message_id: str_field("message_id"),
+        // 只认真正的 JSON `true`：`as_bool()` 对字符串 "true" / 数字 1 都返回 None，
+        // 落到 `unwrap_or(false)` —— 畸形值一律视为「未注入」，宁少报不多报。
+        injected: data
+            .get("injected")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    })
+}
+
+/// 把响应 JSON 压成单行预览（错误信息里带上，才追得动是哪一次请求）。
+fn preview(v: &Value) -> String {
+    let s = v.to_string();
+    if s.chars().count() <= 200 {
+        s
+    } else {
+        format!("{}…", s.chars().take(200).collect::<String>())
+    }
+}
+
+/// 拼 TTS 流的完整 URL：`<endpoint>?text=<urlencoded>`。
+///
+/// 端点已经带查询串时用 `&` 接（`VoiceStreamEndpoint` 允许上游注入含参地址）。
+///
+/// 为什么自带 `percent_encode_component` 而不是复用 `api::auth` 那个：那是**私有**
+/// 函数（`fn`，不是 `pub fn`），跨模块用不了；把它提成 `pub` 会让「认证模块的内部
+/// 工具」变成公共 API，改它就要顾虑语音侧——耦合方向反了。这里只有 12 行，
+/// 复制比提权便宜，且判据更硬：行为由本文件的单测钉住。
+pub fn tts_stream_url(endpoint_url: &str, text: &str) -> String {
+    let encoded = percent_encode_component(text);
+    let sep = if endpoint_url.contains('?') { '&' } else { '?' };
+    format!("{endpoint_url}{sep}text={encoded}")
+}
+
+/// RFC 3986 component 编码：unreserved 之外全部百分号转义。
+///
+/// 语音文本几乎必然含中文与标点（逗号、问号、`&`、`#`），不编码会把 `?text=`
+/// 截断成前半句——那是「听起来少了半句话」这类最难查的缺陷。
+fn percent_encode_component(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for b in input.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            other => out.push_str(&format!("%{other:02X}")),
+        }
+    }
+    out
 }
 
 /// TTS 流地址：**由上游注入，不在这里硬编**。
@@ -379,6 +552,22 @@ pub const TTS_STREAM_PATH: &str = "/api/v1/voice/tts/stream";
 /// 上行 ASR 的路径（同上）
 pub const ASR_UPLOAD_PATH: &str = "/api/v1/voice/asr";
 
+/// 上行控制帧的路径（`barge_in` / `vad_start` / `vad_end`）
+pub const CONTROL_PATH: &str = "/api/v1/voice/control";
+
+/// 控制帧 `kind` 的三个判别值。
+///
+/// **逐字**对齐后端 `pkg::adapter::audio_control` 的 `CONTROL_KIND_*` 常量
+/// （`audio_control.rs:45/47/49`）：后端 `decode_control_frame` 用 `match kind`
+/// 逐字比对，任何一个字母不同都会变成 `unknown_control_frame` 的 400。
+///
+/// 顺序即后端声明的顺序，便于双向 grep 对照（判据 F2-1）。
+pub const CONTROL_KIND_BARGE_IN: &str = "barge_in";
+/// 见 [`CONTROL_KIND_BARGE_IN`]
+pub const CONTROL_KIND_VAD_START: &str = "vad_start";
+/// 见 [`CONTROL_KIND_BARGE_IN`]
+pub const CONTROL_KIND_VAD_END: &str = "vad_end";
+
 /// 上行失败的两条路径：本地拦截 vs 网络/网关
 ///
 /// 不派生 `PartialEq`：`ApiError` 未实现它（它是网络层既有类型，不在本单
@@ -407,7 +596,28 @@ impl From<VoiceNetError> for AsrUploadError {
     }
 }
 
-/// 把 ASR 字节上行到服务端，返回下游原始响应 JSON。
+/// 上行前的**完整准备**：字节 + 收件人 → 请求体。纯函数，无 IO。
+///
+/// # 为什么要单独抽这一层（F3-4 的接缝）
+///
+/// [`upload_asr`] 是 `async` 且真发网络请求，host 侧测不了它。若把
+/// 「构造 `AsrUpload` → 构造请求体」这两步写在 `upload_asr` 内部，那么
+/// 「调用方给的 `agent_id` 有没有真进到报文里」就**没有任何断言能覆盖**——
+/// 实测过：把 `upload_asr` 内部改成丢弃 `agent_id`（传 `String::new()`），
+/// 全量 597 条测试**全绿**。判据形同虚设。
+///
+/// 抽成纯函数后，F3-4 是一条计数断言：
+/// `prepare_asr_body(bytes, "agent-x")` 产出的 JSON 里 `agent_id == "agent-x"`。
+/// 断链会立刻红，不依赖日志、不依赖 wasm 运行时。
+pub fn prepare_asr_body(
+    audio_bytes: Vec<u8>,
+    agent_id: impl Into<String>,
+) -> Result<Value, VoiceNetError> {
+    let upload = AsrUpload::new(audio_bytes, agent_id)?;
+    Ok(build_asr_request(&upload))
+}
+
+/// 把 ASR 字节上行到服务端，返回**解析好的转写结果**（信封已拆）。
 ///
 /// 这是 [`build_asr_request`] 的**唯一真实调用方**——AC-F0 的容器断言在这里
 /// 是必经之路：`upload` 只能由 [`AsrUpload::new`] 产出，拿不到就发不出去。
@@ -415,45 +625,192 @@ impl From<VoiceNetError> for AsrUploadError {
 /// 失败分两类，都带着可诊断信息：
 /// - 容器错配 → [`AsrUploadError::Local`]（**请求根本没发出去**）
 /// - 网关/网络错误 → [`AsrUploadError::Network`]（含 path / status / body 预览）
+/// - 响应形状不对 → [`AsrUploadError::Local`]（`VoiceNetError::BadAsrResponse`）
 pub async fn upload_asr(
-    model: &str,
     audio_bytes: Vec<u8>,
-) -> Result<serde_json::Value, AsrUploadError> {
-    // ① 容器断言先于任何网络动作：错配的字节一个都不发
-    let upload = AsrUpload::new(audio_bytes)?;
-    // ② 报文按下游协议形状构造（不走本仓 ApiResponse 信封）
-    let body = build_asr_request(model, &upload);
-    // ③ 发出去
-    crate::api::api_post_json_raw(ASR_UPLOAD_PATH, &body)
+    agent_id: impl Into<String>,
+) -> Result<AsrTranscript, AsrUploadError> {
+    // ①② 断言 + 构报文走**同一个纯函数接缝**：这样「收件人有没有真进报文」
+    // 在 host 侧可被断言覆盖（理由见 [`prepare_asr_body`]）。
+    // 任何一步失败都在发请求之前返回 ⇒ 一个字节都不发。
+    let body = prepare_asr_body(audio_bytes, agent_id)?;
+    // ③ 发出去（请求体不是本仓信封，响应用信封 ⇒ 手动拆 `data`）
+    let raw = crate::api::api_post_json_raw(ASR_UPLOAD_PATH, &body)
         .await
-        .map_err(AsrUploadError::Network)
+        .map_err(AsrUploadError::Network)?;
+    // ④ 从信封里取 data 再解析（形状判定与拆包都在纯函数里，可 host 测试）
+    Ok(parse_asr_response(&raw)?)
 }
 
 /// 一次性拉取 TTS 流的全部帧（**非流式**，用于当前后端形态）。
 ///
-/// 为什么不是 `EventSource`：后端还没有语音 HTTP 端点，也没有 SSE 路由，
-/// 用 `EventSource` 订阅一条不存在的路径只会得到一个立即重连的死循环。
-/// 这里走「普通 GET 拿文本 → 交给 [`parse_tts_stream`]」——两者的解析完全一致，
-/// 等后端把流式端点做出来，把本函数换成 `use_event_source` 即可，
-/// **解析层一行不用改**（这正是把解析拆成纯函数的目的）。
+/// 为什么不是 `EventSource`：用 `EventSource` 订阅一条尚未上线的路径只会得到一个
+/// 立即重连的死循环，且它无法中止。这里走「普通 GET 拿文本 → 交给
+/// [`parse_tts_stream`]」——解析完全一致，等换成真流式订阅时**解析层一行不用改**
+/// （这正是把解析拆成纯函数的目的）。
+///
+/// `text` 是**要合成的文本**，拼成 `?text=<urlencoded>`（契约定稿后端点必须带参；
+/// 此前无参调用拿不到内容）。空 `text` 不发请求：那只会得到一个「合成空串」的
+/// 无意义往返。
 pub async fn fetch_tts_stream(
     endpoint: &VoiceStreamEndpoint,
+    text: &str,
 ) -> Result<Vec<AudioChunk>, VoiceNetError> {
-    if !endpoint.is_enabled() {
+    if !endpoint.is_enabled() || text.trim().is_empty() {
         return Ok(Vec::new());
     }
-    let text = crate::api::api_get_text(&endpoint.url)
+    let url = crate::api::voice::tts_stream_url(&endpoint.url, text);
+    let body = crate::api::api_get_text(&url)
         .await
         .map_err(|e| VoiceNetError::FrameNotJson(format!("拉取 TTS 流失败：{e}")))?;
-    let (chunks, err) = parse_tts_stream(&text);
+    let (chunks, err) = parse_tts_stream(&body);
     match err {
         Some(e) => Err(e),
         None => Ok(chunks),
     }
 }
+// ─────────────── 控制帧上行（F2：barge_in / vad_start / vad_end） ───────────────
+//
+// 契约由后端 `pkg::adapter::audio_control::decode_control_frame` **单点**定义：
+// 键集严格等于 `{kind}`，多一键即 400（`unexpected_control_frame_field`）。
+// 前端在这里只做两件事：把枚举拼成那一个键、把 `disposition` 读回来。
+// **不许为了「更完整」扩字段**——契约宽度归后端解码器，前端只对齐。
+
+/// 控制帧种类
+///
+/// 做成枚举而不是 `&str`：报文里那个字符串是**契约**，不是自由文本。枚举让
+/// 「拼错一个字母」在编译期就不可能；`&str` 版本只会在运行期换来一次 400。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlKind {
+    /// 用户打断（VAD 判定「用户在说话」后立即上报）
+    BargeIn,
+    /// 语音起点
+    VadStart,
+    /// 语音终点
+    VadEnd,
+}
+
+impl ControlKind {
+    /// 线上判别值（恒等于后端 `CONTROL_KIND_*` 常量的字面量）
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::BargeIn => CONTROL_KIND_BARGE_IN,
+            Self::VadStart => CONTROL_KIND_VAD_START,
+            Self::VadEnd => CONTROL_KIND_VAD_END,
+        }
+    }
+}
+
+/// 控制帧的处置结果（**四态**）
+///
+/// 与后端 `ControlDisposition`（三变体 `Ignored / Cancelled / Counted`）**不是**
+/// 同一口径：线上把 `Ignored` 拆成两态——`ignored_not_enabled` 是**配置异常**
+/// （语音会话没开，打断与 VAD 计数全都不生效，必须让人看见），`ignored_idle` 是
+/// **正常**（机器没在说话，打断自然落空）。
+///
+/// 合并成一态会让「后端根本没开」看起来和「正常落空」一模一样，而那是本仓最烦的
+/// 一类缺陷：一切正常，只是什么都不做。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlDisposition {
+    /// 后端语音会话未开启 → **异常**
+    IgnoredNotEnabled,
+    /// 后端没有在飞的合成 → 正常
+    IgnoredIdle,
+    /// 真的停住了在飞合成
+    Cancelled,
+    /// 仅计数留痕（`vad_start` / `vad_end`）
+    Counted,
+}
+
+impl ControlDisposition {
+    /// 线上取值 → 枚举；**未知值返回 `None`，不静默降级**
+    ///
+    /// 不降级的理由：多出一个没见过的取值，说明后端契约变了。把它当「正常」会
+    /// 让契约漂移彻底静音；报错至少能在 notice 里看见一次。
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "ignored_not_enabled" => Some(Self::IgnoredNotEnabled),
+            "ignored_idle" => Some(Self::IgnoredIdle),
+            "cancelled" => Some(Self::Cancelled),
+            "counted" => Some(Self::Counted),
+            _ => None,
+        }
+    }
+
+    /// 是否属于「正常」（`ignored_not_enabled` 之外的三态）
+    pub fn is_normal(self) -> bool {
+        self != Self::IgnoredNotEnabled
+    }
+}
+
+/// 构造控制帧请求体：**顶层键恒等于 `{kind}`**
+///
+/// 这是报文形状的**唯一构造点**，所以「多一个键」在结构上只可能发生在这里
+/// —— 判据「顶层键数 == 1」因此是完整的，不是抽样。
+pub fn build_control_request(kind: ControlKind) -> Value {
+    serde_json::json!({ "kind": kind.as_str() })
+}
+
+/// 解析控制帧响应 —— **只认一种形状：本仓 `ApiResponse` 信封**
+///
+/// ```json
+/// { "data": { "disposition": "ignored_not_enabled" | "ignored_idle" | "cancelled" | "counted" } }
+/// ```
+///
+/// # 为什么不再兼容裸 `{"disposition":…}`
+///
+/// 上一版两种形状都认（先 `data.disposition`、再顶层 `disposition`），理由是
+/// 「B1 的 handler 还没落地，形状无实测依据」。**依据现在有了**：B1 的
+/// `handlers/voice/control.rs:control_handler` 返回
+/// `Json<ApiResponse<ControlResponse>>`，即信封形状是定稿契约。
+///
+/// 宽容度留着不是「兼容」，是**把契约漂移伪装成还能用**：后端哪天真的改成裸形状，
+/// 双形状解析会安静地继续通过，没人会发现两边已经不一致。收窄到一处以后，
+/// 形状一变就是一次 `BadControlResponse`，联调当场看得见。
+pub fn parse_control_response(raw: &Value) -> Result<ControlDisposition, VoiceNetError> {
+    let disposition = raw
+        .get("data")
+        .and_then(|data| data.get("disposition"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            VoiceNetError::BadControlResponse(format!("信封缺 data.disposition：{}", preview(raw)))
+        })?;
+    ControlDisposition::parse(disposition).ok_or_else(|| {
+        VoiceNetError::BadControlResponse(format!(
+            "disposition 不在四态之内（{disposition}）：{}",
+            preview(raw)
+        ))
+    })
+}
+
+/// 上行一条控制帧，返回后端处置结果。
+///
+/// # 谁可以调它 / 必须怎么调
+///
+/// 只有 `components::voice` 的 `HttpControlUplink` 调它，且在 `spawn_local` 里调
+/// —— **不 await 在播放/打断路径上**（红线 1：停声是同步的，上行是异步的）。
+///
+/// 本函数自己不知道调用者等不等它，所以「不阻塞」这条不能靠它保证，只能靠调用侧
+/// 签名：那侧是 `fn dispatch(&mut self, kind) -> ()`，连等的机会都没有。
+pub async fn post_control_frame(kind: ControlKind) -> Result<ControlDisposition, VoiceNetError> {
+    let body = build_control_request(kind);
+    let raw = crate::api::api_post_json_raw(CONTROL_PATH, &body)
+        .await
+        .map_err(|e| {
+            VoiceNetError::ControlRequestFailed(format!("{}（kind={}）", e, kind.as_str()))
+        })?;
+    parse_control_response(&raw)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 测试用收件人 id（真实形态：`agents.id` 的 24 位小写十六进制）。
+    ///
+    /// 用一个**明显不是本文件里任何真实常量**的占位值：断言 `agent_id` 原样透传
+    /// 时，若哪天有人把它写成硬编码常量，这条会红。
+    const TEST_AGENT: &str = "000000006aae6de3bbb3f4d0";
 
     /// 造一段最小可辨识的 WebM 字节（EBML 头 + 任意载荷）
     /// WebM/Opus 字节样本：EBML 魔数 + 一段**足够长的正文**。
@@ -480,7 +837,9 @@ mod tests {
     /// 递归收集 JSON 里所有字符串值 —— 供「只断言载荷、不绑定树形状」的检查用。
     ///
     /// 为什么不用 `body["input"]["messages"][0]...` 这类路径：树形状属厂商报文的
-    /// 分支细节，服务端契约落地就会变；测试绑在路径上等于给正确变更上锁。
+    /// 分支细节，服务端契约一落地就会变；测试绑在路径上等于给正确变更上锁。
+    /// 定稿契约后它改做另一件同类的事：**全树扫描「有没有字符串又带 `data:` 前缀」**
+    /// ——载荷去前缀是契约变更，不是风格偏好，必须有一条能证伪的用例钉住。
     fn collect_strings(v: &Value) -> Vec<String> {
         fn walk(v: &Value, out: &mut Vec<String>) {
             match v {
@@ -504,7 +863,7 @@ mod tests {
     /// F0 正向：WebM 字节 + WebM 声明 → 构造成功，且 format 与 mime 同源
     #[test]
     fn f0_webm_bytes_pass_and_format_derives_from_mime() {
-        let up = AsrUpload::new(webm_bytes()).expect("WebM 字节应通过断言");
+        let up = AsrUpload::new(webm_bytes(), TEST_AGENT).expect("WebM 字节应通过断言");
         assert_eq!(up.mime, ASR_CONTAINER_MIME);
         assert_eq!(up.format, ASR_FORMAT);
         // format 必须是 mime 的子类型：两处独立配置必然漂移
@@ -522,7 +881,7 @@ mod tests {
     /// 若这里变绿而没报错，说明断言退化成了空过。
     #[test]
     fn f0_wav_bytes_are_rejected_by_container_assertion() {
-        let err = AsrUpload::new(wav_bytes()).expect_err("WAV 字节冒充 WebM 必须被拒");
+        let err = AsrUpload::new(wav_bytes(), TEST_AGENT).expect_err("WAV 字节冒充 WebM 必须被拒");
         match err {
             VoiceNetError::ContainerMismatch {
                 declared,
@@ -536,7 +895,9 @@ mod tests {
             other => panic!("错误形态不对：{other:?}"),
         }
         // 错误文本必须可诊断：既不吞成一句「失败」，也不暴露内部实现细节
-        let text = AsrUpload::new(wav_bytes()).unwrap_err().to_string();
+        let text = AsrUpload::new(wav_bytes(), TEST_AGENT)
+            .unwrap_err()
+            .to_string();
         assert!(text.contains("音频容器错配"), "错误文本应指明错配：{text}");
         assert!(text.contains("webm"), "错误文本应含声明容器：{text}");
         assert!(text.contains("wav"), "错误文本应含实测形态：{text}");
@@ -547,7 +908,7 @@ mod tests {
     #[test]
     fn f0_empty_audio_is_a_distinct_error() {
         assert_eq!(
-            AsrUpload::new(Vec::new()).unwrap_err(),
+            AsrUpload::new(Vec::new(), TEST_AGENT).unwrap_err(),
             VoiceNetError::EmptyAudio
         );
     }
@@ -572,29 +933,96 @@ mod tests {
     ///   ① 存在一段以 `data:<固定容器>;base64,` 起头的载荷（声明与字节同源）；
     ///   ② 该 base64 段能解回**原始字节**（没被截断/换表）。
     ///
-    /// **不**断言 `model` / `role` / `type` / `parameters.format` 的 JSON 树路径：
-    /// 那是厂商报文的分支形状，服务端契约一落地就会变，锁死它等于用测试挡住正确变更。
-    /// 载荷定位也不写树路径，而是递归收集所有字符串 —— 测试不绑定形状。
+    /// F1-4 + F3-1：请求体是**定稿契约的中立四键**，且**不含任何厂商字段**。
     ///
-    /// 「`parameters.format` 与容器同源」这条判据**没有丢**，它改在 `AsrUpload` 层
-    /// 断言（见 `f0_webm_bytes_pass_and_format_derives_from_mime`）：
-    /// 判据留在值上，不留在树形状上。
+    /// 判据形态（红线 4：覆盖点改正向，不删）：
+    /// 1. 顶层键集合**恰好**是
+    ///    `{audio_base64, declared_format, declared_mime, agent_id}`
+    ///    ——多一个键就红（`model` 回来也红），少一个也红（`agent_id` 掉了就红）；
+    /// 2. 三个厂商字段 `input` / `content` / `parameters` 在整棵树里**零命中**
+    ///    ——用递归收集键名，不到顶层就查，才拦得住「包一层再塞回去」；
+    /// 3. 载荷可还原：`audio_base64` 解出来必须逐字节等于采集字节。
+    ///
+    /// 「`declared_format` 与容器同源」这条判据仍留在 `AsrUpload` 层
+    /// （`f0_webm_bytes_pass_and_format_derives_from_mime`）——判据留在值上，
+    /// 不靠树形状重复。
     #[test]
-    fn f3_asr_request_carries_container_declaration_and_payload() {
-        let up = AsrUpload::new(webm_bytes()).unwrap();
-        let body = build_asr_request("qwen-audio-3.0-asr-flash", &up);
+    fn f1_4_asr_request_is_neutral_shape_without_vendor_fields() {
+        let up = AsrUpload::new(webm_bytes(), TEST_AGENT).unwrap();
+        let body = build_asr_request(&up);
 
-        let prefix = format!("data:{};base64,", ASR_CONTAINER_MIME);
-        let data = collect_strings(&body)
-            .into_iter()
-            .find(|s| s.starts_with(prefix.as_str()))
-            .unwrap_or_else(|| panic!("请求体里必须有一段以 {prefix} 起头的载荷"));
+        // ① 顶层键恰好四个（F3-1：`agent_id` 是第四键，且非空）
+        let obj = body.as_object().expect("请求体必须是 JSON 对象");
+        let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            vec![
+                "agent_id",
+                "audio_base64",
+                "declared_format",
+                "declared_mime"
+            ],
+            "定稿契约的顶层键恰好这四个；多一个（如 model）或少一个（agent_id）都是契约漂移"
+        );
+        // F3-1 显式判据：`agent_id` 必须存在且非空（只判键数会被空串骗过）
+        let agent = obj
+            .get("agent_id")
+            .and_then(Value::as_str)
+            .expect("agent_id 必须存在且是字符串");
+        assert_eq!(agent, TEST_AGENT, "agent_id 必须原样带上调用方给的收件人");
+        assert!(!agent.trim().is_empty(), "agent_id 不得为空");
 
-        // ② base64 部分必须能还原回原始字节（防止编码被截断/换表）
-        let payload = data
-            .split_once("base64,")
-            .expect("必须是 base64 data URI")
-            .1;
+        // ② 三个厂商字段全树零命中
+        let mut all_keys = Vec::new();
+        fn collect_keys(v: &Value, out: &mut Vec<String>) {
+            match v {
+                Value::Object(m) => {
+                    for (k, val) in m {
+                        out.push(k.clone());
+                        collect_keys(val, out);
+                    }
+                }
+                Value::Array(a) => a.iter().for_each(|x| collect_keys(x, out)),
+                _ => {}
+            }
+        }
+        collect_keys(&body, &mut all_keys);
+        for vendor in ["input", "messages", "content", "parameters", "model"] {
+            assert!(
+                !all_keys.iter().any(|k| k == vendor),
+                "请求体不得再出现厂商字段 `{vendor}`（定稿契约是中立形状）"
+            );
+        }
+
+        // ③ 声明字段与采集容器同源（值层判据，不靠树形状）
+        assert_eq!(
+            body.get("declared_format").and_then(Value::as_str),
+            Some(ASR_FORMAT)
+        );
+        assert_eq!(
+            body.get("declared_mime").and_then(Value::as_str),
+            Some(ASR_CONTAINER_MIME)
+        );
+
+        // ④ 全树扫描：任何字符串都不得再带 `data:` 前缀。
+        //    不只查顶层 `audio_base64` —— 有人把它嵌回某个新字段也能被这条抓住。
+        assert!(
+            !collect_strings(&body)
+                .iter()
+                .any(|s| s.starts_with("data:")),
+            "请求体任何位置都不得再出现 data: URI 前缀"
+        );
+
+        // ⑤ 载荷是**裸 base64**（无 `data:` URI 前缀），且可逐字节还原
+        let payload = body
+            .get("audio_base64")
+            .and_then(Value::as_str)
+            .expect("audio_base64 必须是字符串");
+        assert!(
+            !payload.starts_with("data:"),
+            "载荷不得再带 data: URI 前缀（那是厂商报文习惯，服务端只要字节）"
+        );
         assert_eq!(
             BASE64.decode(payload).unwrap(),
             webm_bytes(),
@@ -602,11 +1030,216 @@ mod tests {
         );
     }
 
+    // ───────────── F1-4 配套：响应解析 ─────────────
+
+    /// 响应解析锁定 `data.text`（**不是**厂商的 `output.text`），并读出四个诊断字段。
+    #[test]
+    fn f1_4_asr_response_reads_text_from_envelope_data() {
+        let raw = serde_json::json!({
+            "code": 0,
+            "message": "ok",
+            "data": {
+                "text": "你好，世界",
+                "sentences": ["你好，", "世界"],
+                "provider_id": "p1",
+                "model_name": "m1",
+                "bytes": 19953,
+                "magic16": "1a45dfa39f428681"
+            }
+        });
+        let t = parse_asr_response(&raw).expect("定稿形状必须解析成功");
+        assert_eq!(t.text, "你好，世界");
+        assert_eq!(t.provider_id.as_deref(), Some("p1"));
+        assert_eq!(t.model_name.as_deref(), Some("m1"));
+        assert_eq!(t.bytes, Some(19953));
+        assert_eq!(t.magic16.as_deref(), Some("1a45dfa39f428681"));
+    }
+
+    /// 反证（证伪能力）：厂商旧形状 `{output:{text}}` **必须解析失败**。
+    ///
+    /// 这条是「不再兼容旧形状」的机器判据。若哪天有人为了「兼容」加回一条
+    /// `pointer("/output/text")` 兜底，这条会红——那正是要拦的退化。
+    #[test]
+    fn f1_4_vendor_output_text_shape_is_rejected() {
+        let vendor = serde_json::json!({ "output": { "text": "旧形状" } });
+        match parse_asr_response(&vendor) {
+            Err(VoiceNetError::BadAsrResponse(_)) => {}
+            other => panic!("厂商旧形状必须被拒，实际：{other:?}"),
+        }
+        // 信封在但 text 缺失 → 同样拒
+        let no_text = serde_json::json!({ "code": 0, "data": { "sentences": [] } });
+        assert!(matches!(
+            parse_asr_response(&no_text),
+            Err(VoiceNetError::BadAsrResponse(_))
+        ));
+        // data 不是对象 → 同样拒
+        let bad_data = serde_json::json!({ "code": 0, "data": 42 });
+        assert!(matches!(
+            parse_asr_response(&bad_data),
+            Err(VoiceNetError::BadAsrResponse(_))
+        ));
+
+        // ⚠️ 上一条只证明「没有 data 时拒」，**证不了「text 从哪读」**：
+        // 畸形的 vendor 形状在「信封必须含 data 对象」那一步就先被拦下了，
+        // 于是哪怕把取值路径改回 `pointer("/output/text")` 也照样通过 —— 这是一条
+        // 会盲目通过的口子（本轮缺陷注入 A6 实测抓到的）。
+        //
+        // 补一条能真正证伪的形状：**信封在、data 在、但 text 只在 output 里**。
+        // 正确的实现必须拒（data.text 缺失）；读错路径的实现会返回成功 → 红。
+        let text_only_in_output = serde_json::json!({
+            "code": 0,
+            "data": { "sentences": ["你好"] },
+            "output": { "text": "厂商旧位置" }
+        });
+        match parse_asr_response(&text_only_in_output) {
+            Err(VoiceNetError::BadAsrResponse(_)) => {}
+            other => panic!(
+                "text 只在 output 里、data 里没有时**必须拒**（取值路径只能是 data.text），实际：{other:?}"
+            ),
+        }
+    }
+
+    /// TTS 流 URL：`text` 必须被 URL 编码，且端点自带查询串时用 `&` 接。
+    ///
+    /// 中文与标点不编码的后果是「只合成前半句」——这类缺陷在音频里极难定位，
+    /// 所以这条断言必须钉在字符串层。
+    #[test]
+    fn tts_stream_url_percent_encodes_text_and_respects_existing_query() {
+        assert_eq!(
+            tts_stream_url("/api/v1/voice/tts/stream", "你好，世界"),
+            "/api/v1/voice/tts/stream?text=%E4%BD%A0%E5%A5%BD%EF%BC%8C%E4%B8%96%E7%95%8C"
+        );
+        // 会截断查询串的字符必须转义
+        assert_eq!(
+            tts_stream_url("/api/v1/voice/tts/stream", "a&b#c"),
+            "/api/v1/voice/tts/stream?text=a%26b%23c"
+        );
+        // 端点已带查询串 → 用 & 接，不重复 ?
+        assert_eq!(
+            tts_stream_url("/api/v1/voice/tts/stream?voice=v1", "hi"),
+            "/api/v1/voice/tts/stream?voice=v1&text=hi"
+        );
+        // unreserved 字符保持原样（不做多余转义）
+        assert_eq!(
+            tts_stream_url("/x", "abcXYZ019-_.~"),
+            "/x?text=abcXYZ019-_.~"
+        );
+    }
+
     /// F3 反证：**容器不匹配时根本构造不出请求**，所以不存在「带着错配发出去」的路径。
     #[test]
     fn f3_cannot_build_request_from_mismatched_container() {
-        let upload = AsrUpload::new(wav_bytes());
+        let upload = AsrUpload::new(wav_bytes(), TEST_AGENT);
         assert!(upload.is_err(), "错配容器拿不到 AsrUpload，也就发不出请求");
+    }
+
+    /// F3-1 反向：**收件人为空时前端就地拒绝，一个字节都不发**。
+    ///
+    /// 这条比正向更关键：后端已把 `agent_id` 做成必填（缺则
+    /// `kind_error("missing_agent_id")`），前端若发空串只是把一次必然失败的
+    /// 往返换成一次本地错误，还会在日志里留下一条「请求失败」的假信号。
+    #[test]
+    fn f3_1_empty_agent_id_is_rejected_before_any_request() {
+        // 纯空白也必须拒：后端 `handle_asr_with` 用的是 `trim()` 后判空，
+        // 前端若放行 `"   "`，两边口径就不一致了。
+        for blank in ["", "   ", "\t", "\n  "] {
+            assert_eq!(
+                AsrUpload::new(webm_bytes(), blank).unwrap_err(),
+                VoiceNetError::MissingAgentId,
+                "空 / 纯空白 agent_id 必须被拒：{blank:?}"
+            );
+        }
+        // 正向对照：非空时构造得出来，证明上面拒的是「空」而不是「全都拒」
+        assert!(AsrUpload::new(webm_bytes(), TEST_AGENT).is_ok());
+        // 错误文本要能自己说清为什么（诊断价值）
+        let text = VoiceNetError::MissingAgentId.to_string();
+        assert!(text.contains("agent_id"), "错误文本应点名 agent_id：{text}");
+    }
+
+    /// F3-4：`agent_id` 从调用方**一路透到报文里**（不是只在某一层存在）。
+    ///
+    /// # 这条断言是被一次真实缺陷注入逼出来的
+    ///
+    /// 第一版把「构造 upload → 构造报文」写在 `upload_asr` 内部，用
+    /// `AsrUpload::new(bytes, String::new())` 把调用方的 `agent_id` 丢掉，
+    /// **597 条测试全绿**——因为没有任何断言跨过那道 async 边界。
+    /// 抽成 [`prepare_asr_body`] 之后，这条计数断言才真正覆盖住透传链。
+    ///
+    /// 判据形态照 F2-2 的接缝纪律：断言**值真的到了**，不是断言「某处打了日志」。
+    #[test]
+    fn f3_4_agent_id_reaches_the_request_body() {
+        for agent in [
+            "a1",
+            "000000006aae6de3bbb3f4d0",
+            "agent-with-unicode-智能体",
+        ] {
+            let body = prepare_asr_body(webm_bytes(), agent).expect("合法输入应构造成功");
+            assert_eq!(
+                body.get("agent_id").and_then(Value::as_str),
+                Some(agent),
+                "调用方给的 agent_id 必须原样出现在报文里（agent={agent}）"
+            );
+        }
+        // 反向：空收件人在接缝处就被拒，且**拿不到报文**（不是拿到一个空键的报文）
+        assert_eq!(
+            prepare_asr_body(webm_bytes(), "").unwrap_err(),
+            VoiceNetError::MissingAgentId,
+            "空收件人必须在构造报文之前失败"
+        );
+        // 反向：容器错配同样拿不到报文（两个断言在同一接缝上，顺序无关紧要，都得拦）
+        assert!(prepare_asr_body(wav_bytes(), TEST_AGENT).is_err());
+    }
+
+    /// F3-3：`message_id` / `injected` 解析 —— 带两字段
+    #[test]
+    fn f3_3_parse_transcript_with_landing_fields() {
+        let raw = serde_json::json!({
+            "code": 0,
+            "data": {
+                "text": "你好",
+                "message_id": "msg_01a26a2f0d4e7912b6399b467c350c3a",
+                "injected": true,
+            }
+        });
+        let t = parse_asr_response(&raw).expect("形状正确应解析成功");
+        assert_eq!(t.text, "你好");
+        assert_eq!(
+            t.message_id.as_deref(),
+            Some("msg_01a26a2f0d4e7912b6399b467c350c3a")
+        );
+        assert!(t.injected);
+    }
+
+    /// F3-3：只带 `text` —— 两字段缺失时 `injected == false` 且**不报错**
+    ///
+    /// 这是「后端可能先于前端上线」的兼容判据：旧后端不返回这两个字段是
+    /// 正常形态，不该让整次转写失败。
+    #[test]
+    fn f3_3_missing_landing_fields_default_to_not_injected() {
+        let raw = serde_json::json!({ "code": 0, "data": { "text": "只有文本" } });
+        let t = parse_asr_response(&raw).expect("缺两字段是兼容形态，不是解析失败");
+        assert_eq!(t.text, "只有文本");
+        assert_eq!(t.message_id, None);
+        assert!(!t.injected, "缺失时默认 false，不许当成 true 或报错");
+    }
+
+    /// F3-3：畸形 `injected`（字符串 / 数字 / null）→ 一律 `false`，且不报错
+    ///
+    /// 宁少报不多报：`injected=true` 是「具备注入条件」的强断言，
+    /// 畸形值不配得到它。
+    #[test]
+    fn f3_3_malformed_injected_is_false_not_an_error() {
+        for bad in [
+            serde_json::json!("true"),
+            serde_json::json!(1),
+            serde_json::json!(null),
+            serde_json::json!({ "v": true }),
+        ] {
+            let raw = serde_json::json!({ "code": 0, "data": { "text": "x", "injected": bad } });
+            let t = parse_asr_response(&raw)
+                .unwrap_or_else(|e| panic!("畸形 injected 不该让整次转义失败：{e:?}，值={bad}"));
+            assert!(!t.injected, "畸形 injected={bad} 必须落到 false");
+        }
     }
 
     // ───────────── AC-F1：TTS 帧解析 ─────────────
@@ -688,5 +1321,105 @@ mod tests {
         assert!(!VoiceStreamEndpoint::new("").is_enabled());
         assert!(!VoiceStreamEndpoint::new("   ").is_enabled());
         assert!(VoiceStreamEndpoint::new("/api/v1/voice/tts").is_enabled());
+    }
+
+    // ─────────────── F2：控制帧上行 ───────────────
+
+    /// F2-1：三个 kind 的线上取值逐字钉死。
+    ///
+    /// 与后端常量的双向 grep 对照在交付说明里给（跨 crate 读不到源码，硬把
+    /// `include_str!("../../../src/...")` 塞进前端测试会让 `frontend` 单独
+    /// 构建时崩掉）——这里守的是「本侧不许被悄悄改字」。
+    #[test]
+    fn f2_1_control_kind_literals_are_frozen() {
+        assert_eq!(ControlKind::BargeIn.as_str(), "barge_in");
+        assert_eq!(ControlKind::VadStart.as_str(), "vad_start");
+        assert_eq!(ControlKind::VadEnd.as_str(), "vad_end");
+    }
+
+    /// F2 补充断言（订正块新增）：请求体**顶层键只有一个** `kind`。
+    ///
+    /// 反向守：若哪天有人把作废的 `session_id` / `at_ms` 加回来，`keys().count()`
+    /// 立刻从 1 变 3，这条会红。
+    #[test]
+    fn f2_control_request_body_has_exactly_one_top_level_key() {
+        for kind in [
+            ControlKind::BargeIn,
+            ControlKind::VadStart,
+            ControlKind::VadEnd,
+        ] {
+            let body = build_control_request(kind);
+            let obj = body.as_object().expect("控制帧必须是 JSON 对象");
+            assert_eq!(
+                obj.keys().count(),
+                1,
+                "顶层键集必须恒等于 {{kind}}，实际：{body}"
+            );
+            assert_eq!(obj.get("kind").and_then(Value::as_str), Some(kind.as_str()));
+            // 冗余但显式：订正块点名作废的两个字段，一个都不许回来
+            assert!(!obj.contains_key("session_id"), "session_id 是作废的死字段");
+            assert!(!obj.contains_key("at_ms"), "at_ms 是作废的死字段");
+        }
+    }
+
+    /// 四态解析：**只认 `ApiResponse` 信封**（B1 handler 的定稿形状）
+    #[test]
+    fn f2_control_response_parses_four_dispositions() {
+        let cases = [
+            ("ignored_not_enabled", ControlDisposition::IgnoredNotEnabled),
+            ("ignored_idle", ControlDisposition::IgnoredIdle),
+            ("cancelled", ControlDisposition::Cancelled),
+            ("counted", ControlDisposition::Counted),
+        ];
+        for (raw, expected) in cases {
+            let enveloped = serde_json::json!({ "data": { "disposition": raw } });
+            assert_eq!(
+                parse_control_response(&enveloped).expect("信封形状必须能解析"),
+                expected
+            );
+        }
+        // 只有 ignored_not_enabled 是异常
+        assert!(!ControlDisposition::IgnoredNotEnabled.is_normal());
+        assert!(ControlDisposition::IgnoredIdle.is_normal());
+        assert!(ControlDisposition::Cancelled.is_normal());
+        assert!(ControlDisposition::Counted.is_normal());
+    }
+
+    /// 收窄的反向守：**裸 `{"disposition":…}` 必须报错**。
+    ///
+    /// 这条守的是「解析不许悄悄兼容两种形状」——兼容会把「后端换了形状」变成
+    /// 一个看不见的事件。
+    #[test]
+    fn f2_bare_disposition_without_envelope_is_rejected() {
+        let bare = serde_json::json!({ "disposition": "counted" });
+        assert!(
+            matches!(
+                parse_control_response(&bare),
+                Err(VoiceNetError::BadControlResponse(_))
+            ),
+            "缺 data 信封必须报错，不许兼容裸形状"
+        );
+    }
+
+    /// 未知 disposition **报错不降级**：契约漂移必须看得见一次
+    #[test]
+    fn f2_unknown_disposition_is_rejected_not_downgraded() {
+        let raw = serde_json::json!({ "data": { "disposition": "accepted" } });
+        match parse_control_response(&raw) {
+            Err(VoiceNetError::BadControlResponse(m)) => {
+                assert!(m.contains("accepted"), "错误里要带原文才追得动：{m}")
+            }
+            other => panic!("未知 disposition 必须报错，实际：{other:?}"),
+        }
+    }
+
+    /// 缺 disposition 也报同一类形状错（不与其他错误混为一谈）
+    #[test]
+    fn f2_control_response_missing_disposition_is_rejected() {
+        let raw = serde_json::json!({ "data": { "accepted": true } });
+        assert!(matches!(
+            parse_control_response(&raw),
+            Err(VoiceNetError::BadControlResponse(_))
+        ));
     }
 }

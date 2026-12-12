@@ -22,13 +22,31 @@
 //!
 //! [`VoiceBus::on_energy_frame`] **同步**产出 [`BusAction`]，由调用方就地执行：
 //! `StopPlaying` → `AudioBufferSourceNode.stop()`（同步、无过渡），
-//! `SendBargeIn` → 把一帧**无正文无字节**的控制信号交给上行通道。
+//! `SendBargeIn` / `VadStart` / `VadStop` → 交给 [`ControlUplink`] **异步**上行。
 //! 整条链路**不 await 任何服务端响应**——服务端的 `finish-task` / `directive=cancel`
-//! 是收到 barge_in **之后**的事（V4），前端不等它。
+//! 是收到 barge_in **之后**的事，前端不等它（打断不请求许可）。
+//!
+//! # 2026-12-12 F2：控制帧上行已真接
+//!
+//! 此前 `send_barge_in` **只打一行日志**（「上行由 V4 控制面承担」），打断在
+//! 前端是半截的。现在它经 [`HttpControlUplink`] 真发
+//! `POST /api/v1/voice/control`，报文**严格只有 `{"kind":"…"}` 一个键**
+//! （后端 `decode_control_frame` 的键集恒等于 `{kind}`，多一键即 400）。
+//!
+//! 时序口径（红线 1）：`stop_playing()` 在 `dispatch_actions` 里**先跑完**，
+//! 上行是 `spawn_local` 出去的 fire-and-forget —— 上行慢不会让停声慢。
+//!
+//! ## 一处**语义升级**（不是范围外顺手改，是派单明确要求）
+//!
+//! `VadStart` / `VadStop` 此前在 `dispatch_actions` 里是空实现，注释写
+//! 「VAD 边沿是观测不是副作用」。现在它们**也上行**（后端的 `vad_starts()` /
+//! `vad_ends()` 计数器就是等这个），但**仍然不触发本地打断**——打断只由
+//! `SendBargeIn` 触发，那条路径前面已经排好了 `StopPlaying`。
 //!
 //! # 红线 2 的落点
 //!
-//! [`BargeInFrame`] 只有 `session_id` 与 `at_ms` 两个标量，**没有任何音频字节字段**。
+//! [`BargeInFrame`] 只有 `session_id` 与 `at_ms` 两个标量，**没有任何音频字节字段**，
+//! 且这两个标量**只进本地日志、不进上行报文**（报文只发 `kind`）。
 //! 这不是「约定不塞」，是类型上塞不进去。
 //!
 //! # 模块级 `#![allow(dead_code)]` 已摘除（AC-F4 的机器判据）
@@ -71,19 +89,25 @@ pub use recorder::{EchoDetector, EchoMark, Recorder, RecorderState};
 pub use stream::{FeedOutcome, PlaybackDriver};
 pub use vad::{VadConfig, VadEvent, VadState};
 
+use crate::api::voice::ControlKind;
 use dioxus::prelude::*;
 
 /// 能量采样节拍（毫秒）。100ms 对齐 `AnalyserNode` 的常规轮询，也保证 150ms 的
 /// VAD 开口窗口至少能采到 2 个点（更慢就会漏掉短促插话）。
 pub const ENERGY_TICK_MS: u32 = 100;
 
-/// L0 打断控制帧（红线 2：**无正文、无字节**）
+/// L0 打断的**本地**留痕（红线 2：无正文、无字节）
 ///
-/// 只带「哪个会话」「什么时候」。上行由 V4 负责转成
-/// `SensorSignal::new("audio", "barge_in", ...)`，前端不产 SensorSignal。
+/// ⚠️ 2026-12-12 F2 起口径变了：这两个字段只用于**本地日志**，
+/// **不进上行报文**——线上只发 `{"kind":"barge_in"}` 一个键。后端
+/// `decode_control_frame` 把键集收紧成严格等于 `{kind}`，多带一个 `session_id`
+/// 就换来一次 400（`unexpected_control_frame_field`）。
+///
+/// 仍然成立的部分：前端**不产 SensorSignal**，打断是控制面的一条 HTTP 帧，
+/// 不是刺激通道里的信号。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BargeInFrame {
-    /// 会话 ID（V4 按它定位该会话的 TTS 连接）
+    /// 会话 ID（**只用于本地日志**；报文里不发，后端无消费方且会 400）
     pub session_id: String,
     /// 事件时刻（毫秒）
     pub at_ms: i64,
@@ -271,10 +295,62 @@ impl VoiceBus {
 /// 拆成 trait 是为了让总线单测不碰浏览器：测试里换成只记调用的假实现，
 /// 就能断言「StopPlaying 确实被消费了」，而不需要 `new AudioContext`（判据 P8）。
 pub trait BusSink {
-    /// 停掉当前播放
+    /// 停掉当前播放（**同步**，红线 1）
     fn stop_playing(&mut self);
-    /// 发出 barge_in 控制帧（V4 侧接线；本单只保证它被调用）
+    /// 发出 barge_in 控制帧（`frame` 只用于本地日志，不进报文）
     fn send_barge_in(&mut self, frame: &BargeInFrame);
+    /// 发出非打断类控制帧（`vad_start` / `vad_end`）
+    ///
+    /// 与 `send_barge_in` 分开而不是共用一个 `kind` 参数：`barge_in` 前面必须
+    /// 紧挨着一次 `stop_playing`，两条路径的**时序契约不同**。合并成一个方法会让
+    /// 「VAD 边沿也顺带停播」这种错在签名上看起来合理。
+    fn send_control(&mut self, kind: ControlKind);
+}
+
+/// 控制帧上行通道（**唯一出口**）
+///
+/// 抽成 trait 的原因与 [`BusSink`] 同：让「有没有真的发出去」变成可计数的
+/// 断言，而不是「日志里有没有这句话」。host 测试里换成假实现数调用次数，
+/// 真实现（[`HttpControlUplink`]）只在 wasm 里跑。
+pub trait ControlUplink {
+    /// 送出一条控制帧。**fire-and-forget**：调用方不等结果、也不看结果。
+    fn dispatch(&mut self, kind: ControlKind);
+}
+
+/// 真上行：`spawn_local` + `post_control_frame`，失败落 `notice`、绝不吞。
+///
+/// 为什么是 fire-and-forget 而不是 `async fn`：打断的第一要素是「立刻停声」，
+/// `stop_playing()` 在调用本方法**之前**已经同步执行完了。如果这里返回一个
+/// future 交给调用方 await，那么「上行慢」就会变成「停声慢」——红线 1 不许。
+struct HttpControlUplink {
+    /// 与 TTS/ASR 失败共用的提示通道
+    notice: Signal<Option<String>>,
+}
+
+impl ControlUplink for HttpControlUplink {
+    fn dispatch(&mut self, kind: ControlKind) {
+        let mut notice = self.notice;
+        wasm_bindgen_futures::spawn_local(async move {
+            match crate::api::voice::post_control_frame(kind).await {
+                // 分叉只按 `is_normal()` 判：`ignored_not_enabled` 是配置异常
+                // （后端语音会话根本没开，打断与 VAD 计数全都不生效），其余三态
+                // 都是正常。不提示的话，界面看起来一切正常，只是什么都不做——
+                // 本仓最烦的一类缺陷。
+                //
+                // 用 `is_normal()` 而不是直接 match 那个变体：将来后端加第五态时，
+                // 未知取值会默认落到「异常」侧被看见，不会被静默当正常吞掉。
+                Ok(disposition) if !disposition.is_normal() => notice.set(Some(format!(
+                    "控制帧 {} 未生效：后端语音会话未开启（{disposition:?}）",
+                    kind.as_str()
+                ))),
+                Ok(disposition) => {
+                    tracing::debug!(kind = kind.as_str(), ?disposition, "控制帧上行已受理");
+                }
+                // 上行失败不许吞（与 TTS/ASR 失败的呈现一致）
+                Err(e) => notice.set(Some(format!("控制帧上行失败：{e}"))),
+            }
+        });
+    }
 }
 
 /// 执行总线产出的动作序列
@@ -283,9 +359,20 @@ pub fn dispatch_actions(actions: &[BusAction], sink: &mut impl BusSink) {
         match action {
             BusAction::StopPlaying => sink.stop_playing(),
             BusAction::SendBargeIn(frame) => sink.send_barge_in(frame),
-            // VAD 边沿与回声标记是**观测**，不是副作用：调用方按需记日志/上报，
-            // 这里刻意不做事——尤其不得在这里触发任何打断。
-            BusAction::VadStart | BusAction::VadStop | BusAction::EchoObserved(_) => {}
+            // ⚠️ 2026-12-12 **语义升级**（F2）：VAD 边沿此前在这里是空实现，
+            // 注释写「是观测不是副作用」——那让后端的 `vad_starts()` / `vad_ends()`
+            // 计数器永远为 0，等于两个计数器白建。
+            //
+            // 现在的口径：**边沿也上行**（后端的计数器就是等这个），但**仍然不触发
+            // 本地打断**——`VadStart` 只发控制帧，`stop_playing` 不在这里被调用，
+            // 打断只由 `SendBargeIn` 触发（那条路径前面已经排好了 `StopPlaying`）。
+            //
+            // 换句话说：观测事实进了控制面，判定权还在 `VoiceBus::on_vad_start`。
+            BusAction::VadStart => sink.send_control(ControlKind::VadStart),
+            BusAction::VadStop => sink.send_control(ControlKind::VadEnd),
+            // 回声标记仍是**纯观测**：绝不转成任何控制帧（P4 的
+            // `barge_in_count == 0` 保护）。本单只加 VAD 上行，不改这条判定。
+            BusAction::EchoObserved(_) => {}
         }
     }
 }
@@ -322,6 +409,8 @@ async fn play_one(
 /// 在某个组件里被 `_ => {}` 静默吞掉。
 struct PanelSink {
     player: Option<std::rc::Rc<std::cell::RefCell<runtime::Player>>>,
+    /// 控制帧上行通道（真实现：`spawn_local` + HTTP）
+    uplink: HttpControlUplink,
 }
 
 impl BusSink for PanelSink {
@@ -347,13 +436,21 @@ impl BusSink for PanelSink {
     }
 
     fn send_barge_in(&mut self, frame: &BargeInFrame) {
-        // 控制面信号上行归 V4（前端不产 SensorSignal，红线 2）。
-        // 这里只留痕：让「打断确实发生了」在本地日志可查。
+        // 本地留痕：`session_id` / `at_ms` **只进日志、不进报文**（后端键集恒等于
+        // `{kind}`，多一个字段就是 400）。
         tracing::debug!(
             session_id = %frame.session_id,
             at_ms = frame.at_ms,
-            "barge_in 帧已产出（上行由 V4 控制面承担）"
+            "L0 打断：停声已同步完成，控制帧转异步上行"
         );
+        // 上行是第 2 步，且**不 await**：`stop_playing` 在 dispatch 里已经先跑完了。
+        self.uplink.dispatch(ControlKind::BargeIn);
+    }
+
+    fn send_control(&mut self, kind: ControlKind) {
+        // VAD 边沿：只上行，不碰播放器（本地不打断）
+        tracing::debug!(kind = kind.as_str(), "VAD 边沿：控制帧转异步上行");
+        self.uplink.dispatch(kind);
     }
 }
 
@@ -362,7 +459,16 @@ impl BusSink for PanelSink {
 /// 只做两件事：**看得见状态**（采集开没开 / 回声标了几次 / 打断了几次）与
 /// **开/关采集**。真机音频接线在 [`runtime`]，本组件只引类型。
 #[component]
-pub fn VoicePanel() -> Element {
+pub fn VoicePanel(agent_id: String) -> Element {
+    // `session_id` **刻意不复用 `agent_id`**（F3 块一第 3 条的判断结论）：
+    // `VoiceBus::with(config, policy, session_id)` 的 session 语义是「这一次
+    // 通话/专注会话」，而 `agent_id` 是「说给谁」——同一个 Agent 可以开很多次
+    // 会话，把两者钉成同一个值会让「换会话」变成「换收件人」。
+    // 当前 `session_id` 只进本地日志（`barge_in` 的 `tracing::debug!`），不进
+    // 任何报文（`decode_control_frame` 键集严格等于 `{kind}`），所以此刻复用
+    // 与不复用在**行为上不可区分**；正因为不可区分，才更该按语义分开写，
+    // 免得将来 session 真被消费时才发现两个概念被焊在一起。
+    // ⇒ 保持 `String::new()` 不动，`agent_id` 单独传进上行。
     let mut bus = use_signal(|| VoiceBus::new(String::new()));
     let mut running = use_signal(|| false);
     let notice = use_signal(|| Option::<String>::None);
@@ -427,6 +533,11 @@ pub fn VoicePanel() -> Element {
         let mut player = player;
         let mut mic = mic;
         let ticker_stop = ticker_stop.read().clone();
+        // 面板的收件人在**每次 toggle 调用时**克隆一份局部副本：
+        // `spawn(async move {...})` 会把捕获值移进 future，若直接捕获
+        // `agent_id`（闭包字段）就会把 `toggle` 降级成 FnOnce，
+        // 而 `onclick` 要求 FnMut —— 下次点击直接编译不过。
+        let panel_agent = agent_id.clone();
         // 新一轮开启前清掉上一轮的停止标志，否则循环一进来就退出
         ticker_stop.set(false);
         spawn(async move {
@@ -457,34 +568,39 @@ pub fn VoicePanel() -> Element {
             running.set(true);
             notice.set(None);
 
-            // ASR 模型名：**不由前端配置提供**（前端 `FrontendConfig` 无此字段，硬造一个
-            // 就是在加配置契约）。这里用一个显式常量占位，等后端把语音端点落地时
-            // 由服务端决定用哪个 provider/model —— 前端不该替它挑模型。
-            const ASR_MODEL_PLACEHOLDER: &str = "";
-            let asr_model = ASR_MODEL_PLACEHOLDER;
+            // ASR **不再有模型名参数**（F1-5）：服务端按 capability
+            // （`ModelCapability::Asr`）自己挑 provider，前端替它选模型等于把选路
+            // 逻辑复制到浏览器里，必然与后端能力矩阵漂移。此前那个「空模型名占位
+            // 常量 + 空就不发请求」的写法已整块删除——它让「通道是否可用」取决于
+            // 一个恒为空的占位值，等于永久关闭上行，而看起来一切正常。
             if let Some(capture) = mic.write().as_mut() {
                 let mut notice = notice;
-                let model = asr_model.to_string();
+                // 收件人在这里再拷一份：`start_recorder` 的回调跨渲染存活，
+                // 不能靠外层借用。
+                let upstream_agent = panel_agent.clone();
                 let started = capture.start_recorder(move |bytes| {
-                    let model = model.clone();
                     let mut notice = notice;
+                    let upstream_agent = upstream_agent.clone();
                     wasm_bindgen_futures::spawn_local(async move {
-                        if model.trim().is_empty() {
-                            // 没有配模型就不发：发一条注定被拒的请求只会污染日志
-                            return;
-                        }
-                        match crate::api::voice::upload_asr(&model, bytes).await {
-                            Ok(resp) => {
-                                // 转写落 message 不属本单（见模块文档），这里只把
-                                // 「真的拿到了下游响应」这件事如实反映到状态上。
-                                let text = resp
-                                    .pointer("/output/text")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or_default()
-                                    .trim()
-                                    .to_string();
+                        match crate::api::voice::upload_asr(bytes, upstream_agent).await {
+                            Ok(transcript) => {
+                                // 转写文本 + 落库结果一起如实反映：`message_id`
+                                // 有值说明这段语音**已经变成一条消息**（它能被
+                                // reflex 看到），`None` 说明只转写没落库（无
+                                // `X-User-Id` 的部署形态 / 空转写）。这两个状态
+                                // 在界面上必须可区分，否则「说了没反应」无从归因。
+                                let text = transcript.text.trim().to_string();
                                 if !text.is_empty() {
-                                    notice.set(Some(format!("转写：{text}")));
+                                    let landed = match transcript.message_id.as_deref() {
+                                        Some(id) => format!("已落消息 {id}"),
+                                        None => "未落消息（无发送人 / 空转写）".to_string(),
+                                    };
+                                    let injected = if transcript.injected {
+                                        "，具备注入条件"
+                                    } else {
+                                        ""
+                                    };
+                                    notice.set(Some(format!("转写：{text}（{landed}{injected}）")));
                                 }
                             }
                             Err(e) => notice.set(Some(format!("上行被拦：{e}"))),
@@ -507,16 +623,22 @@ pub fn VoicePanel() -> Element {
             // 这里的 `ticker_stop` 已是外层 clone 出来的 `Rc<Cell<bool>>`（见 toggle 开头），
             // 不是 `Signal` —— 再 `.read()` 会报 trait bound 不满足。
             let stream_ticker_stop = std::rc::Rc::clone(&ticker_stop);
+            // TTS 文本来源：本面板**没有**待播文本（VoicePanel 零参数，不说话也不
+            // 知道要说什么）。空串 → `fetch_tts_stream` 直接返回空 Vec（不发请求），
+            // 与「后端端点还没上线」走同一条静默路径。真文本要等 B3/F2 把会话接上，
+            // 本单不造一个假文本去打通「看起来通了」的假象。
+            let pending_text = String::new();
             spawn(async move {
                 let endpoint =
                     crate::api::voice::VoiceStreamEndpoint::new(crate::api::voice::TTS_STREAM_PATH);
-                let chunks = match crate::api::voice::fetch_tts_stream(&endpoint).await {
-                    Ok(chunks) => chunks,
-                    Err(e) => {
-                        notice.set(Some(format!("TTS 流拉取失败：{e}")));
-                        return;
-                    }
-                };
+                let chunks =
+                    match crate::api::voice::fetch_tts_stream(&endpoint, &pending_text).await {
+                        Ok(chunks) => chunks,
+                        Err(e) => {
+                            notice.set(Some(format!("TTS 流拉取失败：{e}")));
+                            return;
+                        }
+                    };
                 if chunks.is_empty() {
                     // 后端尚无语音端点时这里是**正常路径**，不是异常：
                     // 不提示、不重试，静默保持未播状态。
@@ -594,6 +716,7 @@ pub fn VoicePanel() -> Element {
                     // 不会出现「总线加了新动作、组件忘了处理」的静默漏接。
                     let mut sink = PanelSink {
                         player: player.read().clone(),
+                        uplink: HttpControlUplink { notice },
                     };
                     dispatch_actions(&actions, &mut sink);
                 }
@@ -641,6 +764,8 @@ mod tests {
     struct RecordingSink {
         stops: u32,
         frames: Vec<BargeInFrame>,
+        /// VAD 边沿上行的控制帧（`vad_start` / `vad_end`）
+        controls: Vec<ControlKind>,
     }
 
     impl RecordingSink {
@@ -648,6 +773,53 @@ mod tests {
             Self {
                 stops: 0,
                 frames: Vec::new(),
+                controls: Vec::new(),
+            }
+        }
+    }
+
+    /// 「谁先谁后」的记录型 sink（F2-3 的顺序断言载体）。
+    ///
+    /// 只用计数无法回答「停声在上行之前」——两次计数都为 1 时，反过来跑也成立。
+    /// 所以这里把两类事件按发生顺序压进同一个 `Vec`，顺序断言才有意义。
+    ///
+    /// `uplink_fails` 用来模拟「上行会失败」：它**不影响** `stop_playing` 的记录，
+    /// 这正是要证明的东西——停声不依赖上行结果。
+    struct OrderedSink {
+        events: Vec<&'static str>,
+        uplink_fails: bool,
+        /// 假装上行失败的次数（记录后被丢弃，模拟 fire-and-forget 的失败）
+        failed_uploads: u32,
+    }
+
+    impl OrderedSink {
+        fn new(uplink_fails: bool) -> Self {
+            Self {
+                events: Vec::new(),
+                uplink_fails,
+                failed_uploads: 0,
+            }
+        }
+    }
+
+    impl BusSink for OrderedSink {
+        fn stop_playing(&mut self) {
+            self.events.push("stop");
+        }
+
+        fn send_barge_in(&mut self, _frame: &BargeInFrame) {
+            self.events.push("barge_in");
+            if self.uplink_fails {
+                // 上行失败**只影响自己**：不 panic、不回滚、不影响已记录的 stop
+                self.failed_uploads += 1;
+            }
+        }
+
+        fn send_control(&mut self, kind: ControlKind) {
+            match kind {
+                ControlKind::VadStart => self.events.push("vad_start"),
+                ControlKind::VadEnd => self.events.push("vad_end"),
+                ControlKind::BargeIn => self.events.push("barge_in"),
             }
         }
     }
@@ -659,6 +831,10 @@ mod tests {
 
         fn send_barge_in(&mut self, frame: &BargeInFrame) {
             self.frames.push(frame.clone());
+        }
+
+        fn send_control(&mut self, kind: ControlKind) {
+            self.controls.push(kind);
         }
     }
 
@@ -826,6 +1002,160 @@ mod tests {
             bus.recorder_state(),
             RecorderState::Recording,
             "多轮之后仍在采集"
+        );
+    }
+
+    // ─────────────── F2：控制帧真上行 ───────────────
+    //
+    // ⚠️ 这里断言的是**上游计数**，不是日志文本。host target 上 `spawn_local`
+    // 与 fetch 都不可用，所以真 HTTP 无法在单测里跑；能测的是「总线是否真的把
+    // 一条控制帧交给了上行通道」——`ControlUplink` / `BusSink` 就是为这件事
+    // 抽出来的接缝。真 HTTP 那一跳由 `api::voice::post_control_frame` 的
+    // 单测（报文形状）+ 联调覆盖。
+
+    /// F2-2：打断确实走到了上行**恰好一次**（计数断言，不是日志断言）
+    #[test]
+    fn f2_2_barge_in_reaches_uplink_exactly_once() {
+        let policy = VoicePolicy {
+            interrupt_during_tts: true,
+        };
+        let mut bus = VoiceBus::with(VadConfig::default(), policy, "sess-f2");
+        bus.start_capture();
+        bus.set_tts_playing(true);
+
+        let actions = run_high(&mut bus, &[0, 100, 200]);
+        let mut sink = OrderedSink::new(false);
+        dispatch_actions(&actions, &mut sink);
+
+        let barge_uploads = sink.events.iter().filter(|e| **e == "barge_in").count();
+        assert_eq!(
+            barge_uploads, 1,
+            "一次 L0 打断必须恰好上行一条控制帧：{:?}",
+            sink.events
+        );
+        assert_eq!(bus.barge_in_count(), 1, "本地计数同步 +1");
+    }
+
+    /// F2-3：**停声在前、上行在后**，且上行失败不影响已完成的停声。
+    ///
+    /// 这是红线 1 的可证伪形态：如果哪天有人把上行改成 `await` 再停声，
+    /// 事件顺序会变成 `[barge_in, stop]` 甚至只剩 `[barge_in]`，这条立刻红。
+    #[test]
+    fn f2_3_stop_precedes_uplink_and_upload_failure_does_not_block_stop() {
+        let policy = VoicePolicy {
+            interrupt_during_tts: true,
+        };
+        let mut bus = VoiceBus::with(VadConfig::default(), policy, "sess-f2");
+        bus.set_tts_playing(true);
+
+        let actions = run_high(&mut bus, &[0, 100, 200]);
+        // 让上行「失败」：若停声依赖上行结果，`stop` 就不会出现或会排在后面
+        let mut sink = OrderedSink::new(true);
+        dispatch_actions(&actions, &mut sink);
+
+        // 序列里还会有 `vad_start`：开口边沿本身就要上行（F2-5 的语义升级），
+        // 它排在 stop 之前是**正确的**——VAD 边沿由 VAD 判定产生，与是否打断无关。
+        // 这里要证的是 F2-3 本身：`stop` 必须出现在 `barge_in` **之前**。
+        let stop_idx = sink
+            .events
+            .iter()
+            .position(|e| *e == "stop")
+            .expect("停声必须发生（上行失败不得影响它）");
+        let barge_idx = sink
+            .events
+            .iter()
+            .position(|e| *e == "barge_in")
+            .expect("打断帧必须上行");
+        assert!(
+            stop_idx < barge_idx,
+            "顺序必须是「先同步停声、再异步上行」：{:?}",
+            sink.events
+        );
+        assert_eq!(sink.failed_uploads, 1, "上行失败的记录也要留痕，不吞");
+    }
+
+    /// F2-5 ①：VAD 起点边沿现在会上行 `vad_start`
+    #[test]
+    fn f2_5_vad_start_is_uploaded() {
+        let mut bus = VoiceBus::new("sess-f2");
+        bus.start_capture();
+        // 不置 tts_playing：没有可打断对象，但**边沿仍要上行**
+        let actions = run_high(&mut bus, &[0, 100, 200]);
+        assert!(
+            actions.contains(&BusAction::VadStart),
+            "应有 vad start 边沿"
+        );
+
+        let mut sink = RecordingSink::new();
+        dispatch_actions(&actions, &mut sink);
+
+        assert_eq!(
+            sink.controls,
+            vec![ControlKind::VadStart],
+            "VAD 起点必须上行 vad_start（后端 vad_starts() 计数等这个）"
+        );
+    }
+
+    /// F2-5 ②：VAD 终点边沿会上行 `vad_end`，且**本地不触发打断**
+    #[test]
+    fn f2_5_vad_end_is_uploaded_without_local_interrupt() {
+        let mut bus = VoiceBus::new("sess-f2");
+        bus.start_capture();
+
+        let mut sink = RecordingSink::new();
+        // 开口（会上行 vad_start）
+        dispatch_actions(&run_high(&mut bus, &[0, 200]), &mut sink);
+        // 静默默认窗口 300ms → 产出 vad stop 边沿
+        for t in [300, 400, 700] {
+            let actions = bus.on_energy_frame(0.001, t);
+            dispatch_actions(&actions, &mut sink);
+        }
+
+        assert_eq!(
+            sink.controls,
+            vec![ControlKind::VadStart, ControlKind::VadEnd],
+            "开口与停顿各上行一条，顺序即发生顺序"
+        );
+        // 语义不变的部分：VAD 边沿**不**触发本地打断
+        assert_eq!(sink.stops, 0, "VAD 边沿不得停播（本地不打断）");
+        assert!(sink.frames.is_empty(), "VAD 边沿不得产出 barge_in 帧");
+        assert_eq!(bus.barge_in_count(), 0, "本地打断计数保持 0");
+    }
+
+    /// F2-4 复核（本单未改回声判定，但要求它仍绿）：回声标记**不**上行任何控制帧。
+    ///
+    /// 与既有 `p4_*` 用例的分工：那两条守总线侧的 `barge_in_count`，这条守
+    /// **上行侧**——即使将来有人在 `dispatch_actions` 里给 `EchoObserved` 加分支，
+    /// 也会在这里红。
+    #[test]
+    fn f2_4_echo_never_reaches_any_uplink() {
+        let mut bus = VoiceBus::new("sess-f2");
+        bus.set_tts_playing(true);
+        let mut sink = RecordingSink::new();
+
+        for t in (0..=1_000).step_by(100) {
+            let actions = bus.on_energy_frame(HIGH, t);
+            dispatch_actions(&actions, &mut sink);
+        }
+
+        assert!(bus.echo_count() >= 1, "回声必须先真的被标出来");
+        assert!(
+            sink.frames.is_empty(),
+            "回声不得上行 barge_in：{:?}",
+            sink.frames
+        );
+        assert_eq!(sink.stops, 0, "回声不得停播");
+        // ⚠️ 显式登记一条**已知且有意保留**的观测事实（不是漏掉）：
+        // TTS 播放期间的高能量，除了打回声标，VAD 自己也会判出一次开口边沿，
+        // 于是会上行一条 `vad_start`。两个判定互相独立：
+        //   - 回声检测回答「这段高能量是不是机器自己的声音」→ 只打标，不打断；
+        //   - VAD 回答「现在有没有人在说」→ 边沿上行（F2-5 要求）。
+        // 本单只加上行、不改判定，所以这条边沿照传。它的代价是后端的
+        // `vad_starts()` 会被回声污染——已作为待裁项写进交付说明，不在本单擅改。
+        assert_eq!(
+            sink.controls,
+            vec![ControlKind::VadStart],
+            "回声期间 VAD 仍会判一次开口边沿并上行（已知、有意保留；待裁项）"
         );
     }
 }

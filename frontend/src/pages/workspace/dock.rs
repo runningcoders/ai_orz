@@ -9,11 +9,10 @@ use wasm_bindgen::JsCast;
 
 use common::api::{
     AgentListItem, GetAgentRequest, GetAgentResponse, GetProjectRequest, GetProjectResponse,
-    GetTaskRequest, GetTaskResponse, MessageListItem, RuntimeModeRequest, RuntimeStatusRequest,
-    RuntimeStatusResponse,
+    GetTaskRequest, GetTaskResponse, MessageListItem, RuntimeStatusRequest, RuntimeStatusResponse,
 };
 
-use crate::api::hr::{exit_reflex, get_agent, get_runtime_status};
+use crate::api::hr::{get_agent, get_runtime_status};
 use crate::api::project::{get_project, get_task};
 use crate::components::avatar_bubble::collapse_avatar_bubble;
 use crate::components::chat::{
@@ -29,8 +28,6 @@ use crate::pages::workspace::live_center::{
     AgentLiveCenter, ContextUsageUpdate, LiveDetail, LiveDetailText, TokenUsageTotals,
 };
 use crate::store::directory::use_directory;
-use crate::store::reflex_launch::{ReflexLaunchRequest, use_reflex_launch};
-use crate::store::toast::use_toast;
 use crate::utils::{
     avatar_initials,
     number::format_compact_count,
@@ -665,18 +662,20 @@ fn FocusScenePanel(
     focus_agent_id: Option<String>,
     selected_agent: Option<AgentListItem>,
     on_exit_focus: EventHandler<()>,
-    on_exited_reflex: EventHandler<String>,
     left_detail: Signal<Option<FocusLeftDetail>>,
 ) -> Element {
     let SceneSnapshots {
-        runtime: mut focus_runtime,
+        runtime: focus_runtime,
         task: focus_task,
         profile: focus_profile,
         project: focus_project,
     } = scene;
-    let toast = use_toast();
-    let mut reflex_launch = use_reflex_launch();
-    let mut switching_mode = use_signal(|| false);
+    // ⚠️ 页内双向模式切换（`on_toggle_mode` + `switching_mode` + `reflex_launch`）已
+    // 整条删除（2026-12-12 裁定 3）：**场景靠入口定，页内不再跨场景切**。专注页只留
+    // 「✕ 退出专注」这个单向出口。随之删除的还有页面壳侧的 `on_exited_reflex` 回调
+    // ——它存在的唯一目的是「切回常规后把 reflex: 深链改写成 agent:」，toggle 一删，
+    // 前端不再有任何路径能在专注页里把 mode 改回 standard，该改写要防的
+    // 「刚退出→刷新→又弹启动窗」本身已不可能发生。
     let mut active_agent = use_signal(|| Option::<String>::None);
     // 轮次事件带出的上下文快照（事件源）。与 profile 轮询值分开存，
     // 由 resolve_context_usage 按「事件新鲜优先、无值/过期回落轮询」裁决展示值。
@@ -838,42 +837,6 @@ fn FocusScenePanel(
         }
     });
 
-    // 运行模式切换：进入统一投递全局反射入口弹窗；退出本地即时切换。
-    let on_toggle_mode = move |_| {
-        let Some(aid) = active_agent.peek().clone() else {
-            return;
-        };
-        let target_reflex = focus_runtime
-            .peek()
-            .as_ref()
-            .is_none_or(|r| r.mode != "reflex");
-        if target_reflex {
-            reflex_launch.set(Some(ReflexLaunchRequest::new(aid)));
-            return;
-        }
-        switching_mode.set(true);
-        spawn(async move {
-            match exit_reflex(RuntimeModeRequest {
-                id: aid.clone(),
-                ..Default::default()
-            })
-            .await
-            {
-                Ok(resp) => {
-                    toast.success(&resp.message);
-                    if let Some(s) = focus_runtime.write().as_mut() {
-                        s.mode = resp.mode.clone();
-                    }
-                    // 切回常规：通知页面壳把 reflex 深链改成 agent:<id>，
-                    // 否则刷新时入口 effect 会把刚退出的模式又切回来。
-                    on_exited_reflex.call(aid);
-                }
-                Err(e) => toast.error(format!("切换运行模式失败: {}", e)),
-            }
-            switching_mode.set(false);
-        });
-    };
-
     let runtime = focus_runtime.read().clone();
     let task = focus_task.read().clone();
     let project_detail = focus_project.read().clone();
@@ -936,23 +899,13 @@ fn FocusScenePanel(
                         span { class: "text-sm font-semibold", "预览" }
                     }
                     if runtime.as_ref().is_some_and(|r| r.mode == "reflex") {
-                        span { class: "badge hud-badge badge-info flex-shrink-0", "反射模式" }
+                        span { class: "badge hud-badge badge-info flex-shrink-0", "专注模式" }
                     }
+                    // 只留单向出口「✕ 退出专注」：场景由入口定，页内不再跨场景切。
+                    // 原来的双向模式切换按钮（⚡ 进入 / ↩ 常规）已删——它让「场景」变成
+                    // 可以在页面里改的状态，而这正是 AMan 说的「专注这个词被用得太广」。
                     button {
-                        class: "btn hud-btn btn-xs flex-shrink-0 ml-auto",
-                        title: "切换反射模式 / 常规模式",
-                        disabled: *switching_mode.read(),
-                        onclick: on_toggle_mode,
-                        if *switching_mode.read() {
-                            "切换中..."
-                        } else if runtime.as_ref().is_some_and(|r| r.mode == "reflex") {
-                            "↩ 常规"
-                        } else {
-                            "⚡ 反射"
-                        }
-                    }
-                    button {
-                        class: "btn hud-btn btn-ghost btn-xs flex-shrink-0",
+                        class: "btn hud-btn btn-ghost btn-xs flex-shrink-0 ml-auto",
                         title: "退出专注",
                         onclick: move |_| on_exit_focus.call(()),
                         "✕"
@@ -1110,8 +1063,6 @@ pub fn bottom_dock(
     show_receiver: bool,
     focus: bool,
     on_exit_focus: EventHandler<()>,
-    // 专注页切回常规 → 页面壳把 reflex 深链改写为 agent:<id>（普通深链不处理）
-    on_exited_reflex: EventHandler<String>,
     chat_messages: Signal<Vec<MessageListItem>>,
     chat_focused: Signal<bool>,
     chat_is_typing: Signal<bool>,
@@ -1268,7 +1219,6 @@ pub fn bottom_dock(
                     focus_agent_id: focus_agent_id.clone(),
                     selected_agent: selected_agent.clone(),
                     on_exit_focus,
-                    on_exited_reflex,
                     left_detail,
                 }
             }
