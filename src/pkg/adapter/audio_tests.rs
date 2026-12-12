@@ -490,6 +490,105 @@ fn tts_chunk_skips_heartbeat_and_done_marker() {
     assert!(chunks.is_empty(), "心跳 / DONE / 空 data 不产出帧");
 }
 
+// ==================== O6 加强 · 任意切分等价性（B5） ====================
+//
+// 上面那条 `tts_chunk_reassembly_matches_single_shot` 用的是**逻辑边界**三个切点，
+// 比真实 `bytes_stream()` 温和：真实网络会切在任何位置，包括一个字节一段。
+// 下面两条把切分粒度压到极限，断言「任意切分与一次性喂入逐块字节相等」。
+
+/// 同一 fixture：一次整段喂 vs **逐字节**喂，产出逐块字节相等
+///
+/// 逐字节是最恶劣的形态——任何更粗的切分都是它的特例。若 `carry` 按 `str` 累加、
+/// 或在 `from_utf8` 失败时丢弃该块，这条必红（且会红在**载荷**上，不是帧数上）。
+#[test]
+fn tts_chunk_byte_by_byte_matches_single_shot() {
+    let audio_a: Vec<u8> = vec![0x49, 0x44, 0x33, 0x03, 0xFF, 0xFB, 0x90];
+    let audio_b: Vec<u8> = vec![0xFF, 0xF3, 0xE4, 0xC4];
+    let mut fixture = String::new();
+    // 首帧带中文（真实响应里 request_id / sentence.words 可能是中文）
+    fixture.push_str(&sse_audio_line_with_note(&audio_a, "中文"));
+    fixture.push_str(&sse_audio_line(&audio_b));
+    fixture.push_str(sse_stop_line());
+    let bytes = fixture.as_bytes();
+
+    // 整段喂入
+    let mut carry_whole = Vec::new();
+    let expected = decode_tts_chunk(bytes, &mut carry_whole).expect("整段解码必须成功");
+    assert!(carry_whole.is_empty(), "整段喂入后不得残留半包");
+
+    // 逐字节喂入
+    let mut carry = Vec::new();
+    let mut actual: Vec<AudioChunk> = Vec::new();
+    for (offset, byte) in bytes.iter().enumerate() {
+        let produced = decode_tts_chunk(std::slice::from_ref(byte), &mut carry)
+            .unwrap_or_else(|e| panic!("第 {offset} 字节处不得报错（半包不是脏数据）：{e:?}"));
+        actual.extend(produced);
+    }
+    assert!(carry.is_empty(), "逐字节喂完后不得残留半包");
+
+    assert_eq!(
+        actual.len(),
+        expected.len(),
+        "逐字节切分不得改变帧数；expected={expected:?} actual={actual:?}"
+    );
+    for (index, (lhs, rhs)) in expected.iter().zip(actual.iter()).enumerate() {
+        assert_eq!(lhs.bytes, rhs.bytes, "第 {index} 块载荷必须逐字节相等");
+        assert_eq!(lhs.last, rhs.last, "第 {index} 块 last 必须相等");
+    }
+}
+
+/// 同一 fixture：**随机长度**切分（固定种子，可复现）喂入，产出逐块字节相等
+///
+/// 种子写死而不是用 `rand`：切分序列必须可复现——失败时要能报出是哪个种子、第几块坏的。
+#[test]
+fn tts_chunk_random_splits_match_single_shot() {
+    let audio_a: Vec<u8> = vec![0x49, 0x44, 0x33, 0x03, 0x00, 0x11];
+    let audio_b: Vec<u8> = vec![0xFF, 0xF3, 0xE4, 0xC4, 0x22];
+    let audio_c: Vec<u8> = vec![0xFF, 0xF3, 0xE4, 0xC4, 0x33, 0x44];
+    let mut fixture = String::new();
+    fixture.push_str(":HTTP_STATUS/200\n");
+    fixture.push_str("id:1\nevent:result\n");
+    fixture.push_str(&sse_audio_line_with_note(&audio_a, "中文测试"));
+    fixture.push_str(&sse_audio_line(&audio_b));
+    fixture.push_str(&sse_audio_line(&audio_c));
+    fixture.push_str(sse_stop_line());
+    let bytes = fixture.as_bytes();
+
+    let mut carry_whole = Vec::new();
+    let expected = decode_tts_chunk(bytes, &mut carry_whole).expect("整段解码必须成功");
+    assert_eq!(expected.len(), 4, "三块音频 + 一个终结帧");
+
+    for seed in [0x1234_5678u64, 0x0BAD_F00Du64, 0xFEED_C0DEu64] {
+        let mut state = seed;
+        let mut offset = 0usize;
+        let mut carry = Vec::new();
+        let mut actual: Vec<AudioChunk> = Vec::new();
+        while offset < bytes.len() {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let len = ((state >> 33) % 7 + 1) as usize;
+            let end = (offset + len).min(bytes.len());
+            let produced = decode_tts_chunk(&bytes[offset..end], &mut carry)
+                .unwrap_or_else(|e| panic!("seed={seed:#x} offset={offset} 处不得报错：{e:?}"));
+            actual.extend(produced);
+            offset = end;
+        }
+        assert!(carry.is_empty(), "seed={seed:#x} 喂完后不得残留半包");
+        assert_eq!(actual.len(), expected.len(), "seed={seed:#x} 不得改变帧数");
+        for (index, (lhs, rhs)) in expected.iter().zip(actual.iter()).enumerate() {
+            assert_eq!(
+                lhs.bytes, rhs.bytes,
+                "seed={seed:#x} 第 {index} 块载荷必须逐字节相等"
+            );
+            assert_eq!(
+                lhs.last, rhs.last,
+                "seed={seed:#x} 第 {index} 块 last 必须相等"
+            );
+        }
+    }
+}
+
 // ==================== O9 · codec 是纯函数（直接证据） ====================
 
 /// O9：本文件的全部用例都是 `#[test]`——只要它们能在**没有 tokio runtime** 的情况下

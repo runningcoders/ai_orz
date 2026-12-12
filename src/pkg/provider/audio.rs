@@ -16,6 +16,36 @@
 //! 由 DAO 层承担；这里只保证「给定配置与字节，发出正确形状的报文并正确解码」——
 //! 报文级归一化（空文本不发空请求、TTS `seq` 按流序重编）属协议自身语义，留在本层。
 //!
+//! # 流式下行（[`synthesize_stream`]）与聚合（[`synthesize`]）的关系
+//!
+//! 语音合成在协议上天然是流：下游一块一块吐 base64 音频，块之间可以间隔很久。
+//! 因此本模块提供**两条**入口，且只有一条是新的：
+//!
+//! - [`synthesize_stream`]：返回**音频块流**。状态码与首块校验在返回前完成
+//!   （失败立刻 `Err`，调用方拿到的流一定是「已确认 2xx」的），响应体逐块解码后
+//!   逐块交出，**不把整条语音攒在内存里**；
+//! - [`synthesize`]：既有聚合入口，签名与行为零变化，内部改为 collect 上面那条流。
+//!
+//! ## 超时：空闲计时，不是整条流总时长
+//!
+//! 这是流式改造里唯一一处**必须换掉**的语义。聚合路径的预算是「整次调用 30s」，
+//! 直接套到流上会变成「整条语音必须在 30s 内合成完」——长语音（或下游稍慢）必然被误杀。
+//! 本模块改用与 `pkg::http::presets::LLM_STREAM_IDLE_TIMEOUT` 同构的口径：
+//!
+//! - **块间空闲**：相邻两次「有字节到达」的间隔超过预算即判超时（预算来源仍是
+//!   `config.timeout_ms`，缺省 [`DEFAULT_AUDIO_TIMEOUT_MS`]，与聚合路径同一份配置，
+//!   不新增配置位）；**只要块持续到达就不会被判超时**，长语音不再被总时长误杀；
+//! - **总量硬上限**：由流式 client 的 `MAX_TIMEOUT` 兜底（`audio_transport`），
+//!   防「下游无限发块永不结束」。两者互不替代：空闲判「卡住」，硬上限判「不停」。
+//!
+//! ## 尾部残帧：必须作为**流的一个错误项**产出
+//!
+//! 聚合路径的残帧检查发生在「响应已完整读完」之后，可以 `return Err`。流式没有这个
+//! 时机：流结束时若把半行留在 `carry` 里静默丢弃，被截断的语音会「听起来短了一截」
+//! 而没有任何错误。所以残帧以 **`Some(Err(truncated_stream))` 的形式作为流的最后一个
+//! 元素**交出（见 [`decode_tts_stream`]）——不是 `Drop` 里报错（`Drop` 无法把错误交给
+//! 消费者，等于静默），也不是「结束就结束」。
+//!
 //! # 一次 transcribe / synthesize 的分步
 //!
 //! - 步 0：base_url 校验（红线 3）—— 无缺省兜底，失败时 transport 一次都不调用；
@@ -33,14 +63,18 @@
 
 use crate::models::model_provider::ModelProviderPo;
 use crate::pkg::adapter::audio::{
-    ASR_PATH, AsrTranscript, AudioChunk, TTS_PATH, decode_asr_response, decode_tts_chunk,
-    encode_asr_request, encode_tts_request,
+    ASR_AUDIO_FORMAT, ASR_PATH, AsrTranscript, AudioChunk, TTS_PATH, decode_asr_response,
+    decode_tts_chunk, encode_asr_request, encode_tts_request,
 };
 use crate::pkg::provider::audio_transport::{
-    AudioHttpBody, AudioHttpRequest, AudioHttpResponse, AudioTransport,
+    AudioByteStream, AudioHttpBody, AudioHttpRequest, AudioHttpResponse, AudioHttpStream,
+    AudioTransport,
 };
 use common::error::{Error, ErrorCode, ErrorField, Result};
+use futures_util::{Stream, StreamExt};
 use serde_json::Value;
+use std::collections::VecDeque;
+use std::pin::Pin;
 use std::time::Duration;
 
 /// 语音出站默认超时（毫秒）
@@ -191,17 +225,79 @@ fn ensure_success_status(response: &AudioHttpResponse, operation: &str) -> Resul
 
 // ==================== 协议实现：ASR ====================
 
+/// 取字节流前 16 字节的 hex 形态（不足 16 字节就取全部；空输入返回 `""`）
+///
+/// # 为什么是前 16 字节而不是更多
+///
+/// 需要判别的容器族魔数全部落在前 8 字节内：ID3v2 `49 44 33`、EBML `1a 45 df a3`、
+/// RIFF `52 49 46 46`（wav）、OggS `4f 67 67 53`。取 16 是留一档给「同族里再分型」
+/// （例如 MP4 的 `ftyp` 品牌在偏移 4~12）。再长就是日志噪音，且不适合贴进工单。
+fn magic16_hex(audio: &[u8]) -> String {
+    let mut out = String::with_capacity(32);
+    for byte in audio.iter().take(16) {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
 /// DashScope 原生 ASR：一段音频字节 → 一段文本
 pub(crate) async fn transcribe(
     transport: &dyn AudioTransport,
     provider: &ModelProviderPo,
     audio: &[u8],
 ) -> Result<AsrTranscript> {
+    // 步 -1：空音频就地拒绝——不浪费一次请求，也不让下游回一个无法归因的 400。
+    //
+    // 这是本侧**唯一**的拦截，边界由 AC-B9.3 钉死：**只拦「内容字节为 0」**。
+    // 绝不拦 mime / 容器类型——2026-12-11 单变量探针已证下游按字节魔数嗅探
+    // （mp3 与 WebM/Opus 在同一份 `format="wav"` 声明下都被正确转写），
+    // 拦声明值会拦下刚被证明能直通的合法 WebM。判据是「谁有观测权」：
+    // 采集侧手里就有字节，能在错误发生前发现不一致，代价为零；本侧拿到字节时
+    // 偏差已成既定事实，此时拦截没有增益，只有误杀风险。
+    if audio.is_empty() {
+        let mut error = kind_error(
+            "empty_audio",
+            ErrorCode::InvalidRequest,
+            "ASR 上行音频为空（0 字节），未发出请求".to_string(),
+        );
+        if let Some(field) = error.field.as_mut() {
+            field.insert(
+                "model".to_string(),
+                Value::String(provider.model_name.clone()),
+            );
+            field.insert("bytes".to_string(), Value::from(0u64));
+        }
+        return Err(error);
+    }
+
     // 步 0：红线 3 —— base_url 必填，transport 一次都不会被调用
     let base_url = resolve_base_url(provider, "ASR")?;
 
     // 步 1：纯函数组报文
     let body = encode_asr_request(provider, audio);
+
+    // 步 1.5：**入站留痕**（只记录，不拦截）——四个字段一个不少。
+    //
+    // 位置刻意选在「报文已构造、请求尚未发出」这一刻：它记录的正是**即将上行**的
+    // 那份内容（`body` 里的 `data` 就是 `audio` 的 base64），而不是更早的入参快照。
+    //
+    // 为什么非做不可：本侧声明恒为 `ASR_AUDIO_MIME` / `ASR_AUDIO_FORMAT`（wav），
+    // 而真实上行字节很可能是 `MediaRecorder` 产的 WebM/Opus，两者**将长期不一致**。
+    // 能跑通完全依赖「下游按字节魔数嗅探」这个**没写进任何对外契约的实现细节**；
+    // 厂商哪天改成校验声明，线上就是静默失败。这条日志是唯一的发现路径：
+    // 拿到 `declared_format` 与 `magic16` 一对比，立刻能二分
+    // 「声明≠字节（我们自己的债）」与「内容不可识别（素材/编码问题）」两类失败。
+    //
+    // 级别取 INFO 而不是 DEBUG：它是故障排查的第一手证据，生产默认级别必须可见。
+    // 字段用内联 `key=value` 而不是结构化 `tracing` 字段：仓内日志统一走
+    // `log_info!`（CODE_STANDARDS §八），且这四个值要能被 `grep` 直接捞出来贴进工单。
+    log_info!(
+        "asr_request model={} declared_format={} bytes={} magic16={}",
+        provider.model_name,
+        ASR_AUDIO_FORMAT,
+        audio.len(),
+        magic16_hex(audio)
+    );
 
     // 步 2：唯一 IO 点（带预算守卫）
     let request = AudioHttpRequest {
@@ -221,17 +317,162 @@ pub(crate) async fn transcribe(
 
 // ==================== 协议实现：TTS ====================
 
-/// DashScope 原生 TTS：一段文本 → 音频块序列
+/// 音频块流：**逐块到达**的 [`AudioChunk`]，`Err` 表示该次下行失败
 ///
-/// 空文本早退（O8）在这里做：`Ok(vec![])` 而非 `Err`，调用方在未说话时不该收到异常。
-pub(crate) async fn synthesize(
+/// 契约要点（前端播放队列直接依赖这三条）：
+/// - `seq` 从 0 起**严格递增、无跳号**（本模块赋值，codec 的占位 0 不算数）；
+/// - 终结帧 `last == true` 且 `bytes` 为空，只出现一次、一定在最后；
+/// - 任何错误（空闲超时 / 传输中断 / 报文污染 / 尾部残帧）都以 `Err` 项产出，
+///   **不会**混进 `Ok` 块里被当成正常结束。
+pub type AudioChunkStream = Pin<Box<dyn Stream<Item = Result<AudioChunk>> + Send>>;
+
+/// 构造一次「块间空闲超时」错误（与聚合路径同 kind，收敛判据 [`crate::pkg::provider::audio_transport::is_timeout_error`]）
+fn stream_idle_timeout_error(idle: Duration) -> Error {
+    let mut error = kind_error(
+        "timeout",
+        ErrorCode::NetworkError,
+        format!("语音合成流空闲超时（{}ms 内无新数据）", idle.as_millis()),
+    );
+    if let Some(field) = error.field.as_mut() {
+        field.insert("operation".to_string(), Value::String("合成".to_string()));
+        field.insert(
+            "timeout_ms".to_string(),
+            Value::from(idle.as_millis() as u64),
+        );
+        field.insert(
+            "stage".to_string(),
+            Value::String("stream_idle".to_string()),
+        );
+    }
+    error
+}
+
+/// 构造「尾部残帧」错误（流已结束却留下未完成的帧 ⇒ 被截断）
+fn truncated_stream_error(residual: &str) -> Error {
+    let mut error = kind_error(
+        "truncated_stream",
+        ErrorCode::ThirdPartyError,
+        "TTS 流式响应在流结束时仍残留未完成的帧".to_string(),
+    );
+    if let Some(field) = error.field.as_mut() {
+        field.insert("residual".to_string(), Value::String(residual.to_string()));
+    }
+    error
+}
+
+/// 非 2xx 时的诊断体：把流读到可读片段为止（**best effort**，读不到也不影响主错误）
+///
+/// 为什么要读：非 200 的错误体往往是唯一能定位根因的东西（缺 format 的 400、
+/// 音色不匹配的 411 都在 body 里）。状态码已先到，故主错误不依赖本函数是否成功。
+const DIAGNOSTIC_BODY_MAX_BYTES: usize = 64 * 1024;
+
+async fn drain_for_diagnosis(mut body: AudioByteStream, idle: Duration) -> Vec<u8> {
+    let mut collected: Vec<u8> = Vec::new();
+    // 读完 / 传输中断 / 诊断等待超时：三种都停手（`while let` 只继续「真拿到字节」这一支），
+    // 就地返回已拿到的片段——诊断体是 best effort，读不到也不影响主错误。
+    while let Ok(Some(Ok(bytes))) = tokio::time::timeout(idle, body.next()).await {
+        collected.extend_from_slice(&bytes);
+        if collected.len() >= DIAGNOSTIC_BODY_MAX_BYTES {
+            break;
+        }
+    }
+    collected
+}
+
+/// 把一个字节流解码成块流（**流式路径的 codec 适配层**）
+///
+/// # 三条不可省的纪律
+///
+/// 1. **`carry` 全程只有一份**：它属于本流的状态（放在 `unfold` 的 state 里），
+///    不随块 `new` 一次。每次 `new` 都会把上一块的半行丢掉，表现为「偶尔少一句」。
+/// 2. **尾部残帧必须作为流的错误项**：见模块文档。`Drop` 里报错等于不报错。
+/// 3. **错误项之后立刻终止**：置 `finished` 后下一次 `poll` 返回 `None`，
+///    不继续消费下游（避免「出错后还吐了半条语音」这种更难查的形态）。
+///
+/// `decode_tts_chunk` 一行未改：它本来就是按**任意字节切分**设计的 carry 状态机，
+/// 流式只是终于把它放到「真实任意切分」的生产路径上。
+fn decode_tts_stream(byte_stream: AudioByteStream, idle: Duration) -> AudioChunkStream {
+    struct State {
+        inner: AudioByteStream,
+        carry: Vec<u8>,
+        pending: VecDeque<AudioChunk>,
+        next_seq: u32,
+        idle: Duration,
+        finished: bool,
+    }
+
+    let state = State {
+        inner: byte_stream,
+        carry: Vec::new(),
+        pending: VecDeque::new(),
+        next_seq: 0,
+        idle,
+        finished: false,
+    };
+
+    Box::pin(futures_util::stream::unfold(state, |mut st| async move {
+        loop {
+            // ① 已解码出的块优先交出（一次喂入可能解出多帧）
+            if let Some(mut chunk) = st.pending.pop_front() {
+                // seq 按流序重编：codec 的 seq 恒为 0 占位，真实序号只能在这里赋值
+                chunk.seq = st.next_seq;
+                st.next_seq = st.next_seq.saturating_add(1);
+                return Some((Ok(chunk), st));
+            }
+            if st.finished {
+                return None;
+            }
+            // ② 等下一段字节——**只计这一段的等待时间**，不是整条流的总时长
+            match tokio::time::timeout(st.idle, st.inner.next()).await {
+                Err(_) => {
+                    st.finished = true;
+                    return Some((Err(stream_idle_timeout_error(st.idle)), st));
+                }
+                Ok(None) => {
+                    st.finished = true;
+                    let residual = String::from_utf8_lossy(&st.carry).trim().to_string();
+                    if residual.is_empty() {
+                        return None;
+                    }
+                    return Some((Err(truncated_stream_error(&residual)), st));
+                }
+                Ok(Some(Err(error))) => {
+                    st.finished = true;
+                    return Some((Err(error), st));
+                }
+                Ok(Some(Ok(bytes))) => match decode_tts_chunk(&bytes, &mut st.carry) {
+                    Ok(chunks) => st.pending.extend(chunks),
+                    Err(error) => {
+                        st.finished = true;
+                        return Some((Err(error), st));
+                    }
+                },
+            }
+        }
+    }))
+}
+
+/// DashScope 原生 TTS（流式）：一段文本 → **音频块流**
+///
+/// # 返回语义（调用方唯一需要知道的两件事）
+///
+/// - 返回 `Err` ⇒ **一个块的流都没交出去**：base_url 缺失、voice 缺失、拿响应头超时、
+///   非 2xx、连接都没建立——全在这一步失败（与聚合路径的「校验失败时零请求」同构）。
+/// - 返回 `Ok(stream)` ⇒ 状态码已确认 2xx，后续的块与错误**都在流里**。
+///
+/// # 与 [`send_with_timeout`] 的分工（不改它，也不绕它）
+///
+/// `send_with_timeout` 的语义是「整次调用一个预算」，ASR 仍在依赖它（一次转写就是一次
+/// 完整往返），**一行都不动**。本函数不调用它，而是自己按**块**计时：包住的是
+/// `send_stream` 取响应头那一次 await 与之后每一次 `next()`，不包整条流。
+pub(crate) async fn synthesize_stream(
     transport: &dyn AudioTransport,
     provider: &ModelProviderPo,
     text: &str,
-) -> Result<Vec<AudioChunk>> {
-    // O8：空文本不调下游
+) -> Result<AudioChunkStream> {
+    // O8：空文本不调下游（返回空流，不是 Err）
     if text.trim().is_empty() {
-        return Ok(Vec::new());
+        return Ok(Box::pin(futures_util::stream::empty()));
     }
 
     // 步 0：红线 3 —— base_url 必填，transport 一次都不会被调用
@@ -240,40 +481,78 @@ pub(crate) async fn synthesize(
     // 步 1：codec 组报文（voice 缺失在这里就 ConfigInvalid，判据 O7）
     let body = encode_tts_request(provider, text)?;
 
-    // 步 2：唯一 IO 点
     let request = AudioHttpRequest {
         method: "POST",
         url: format!("{base_url}{TTS_PATH}"),
         headers: build_tts_headers(provider),
         body: AudioHttpBody::Json(body),
     };
-    let response = send_with_timeout(transport, request, resolve_timeout(provider), "合成").await?;
 
-    // 步 3：状态码判定
-    ensure_success_status(&response, "合成")?;
+    // 空闲预算与聚合路径同源（config.timeout_ms → 缺省 30s）：不新增配置位，
+    // 也不会出现「同一 provider 两条路径两个预算」的漂移。
+    let idle = resolve_timeout(provider);
 
-    // 步 4：解码 + SSE 半包重组
-    let mut carry: Vec<u8> = Vec::new();
-    let mut chunks = decode_tts_chunk(&response.body, &mut carry)?;
-
-    // 尾部残帧：响应已完整结束却留下半行 ⇒ 流被截断，显式报错而非静默丢弃
-    let residual = String::from_utf8_lossy(&carry).trim().to_string();
-    if !residual.is_empty() {
-        let mut error = kind_error(
-            "truncated_stream",
-            ErrorCode::ThirdPartyError,
-            "TTS 流式响应在完整响应结束时仍残留未完成的帧".to_string(),
-        );
-        if let Some(field) = error.field.as_mut() {
-            field.insert("residual".to_string(), Value::String(residual));
+    // 步 2：唯一 IO 点。这里包住的只是「拿到响应头」这一次 await，
+    // 不是整条流——body 的读取由 decode_tts_stream 逐块计时。
+    let response = match tokio::time::timeout(idle, transport.send_stream(request)).await {
+        Ok(result) => result?,
+        Err(_) => {
+            let mut error = stream_idle_timeout_error(idle);
+            if let Some(field) = error.field.as_mut() {
+                field.insert(
+                    "stage".to_string(),
+                    Value::String("await_headers".to_string()),
+                );
+            }
+            return Err(error);
         }
-        return Err(error);
+    };
+
+    // 步 3：状态码判定（非 2xx 先把诊断体读出来，再交给同一个判定函数——错误形状与
+    // 聚合路径逐字段一致，调用方不需要区分「这次是流式还是聚合」）
+    //
+    // 这里必须早退：`response.body` 是 `Pin<Box<dyn Stream>>`（不可 Copy），
+    // 一旦在 if 里被移走，后面那行就编译不过。
+    let AudioHttpStream { status, body } = response;
+    if !(200..300).contains(&status) {
+        let body = drain_for_diagnosis(body, idle).await;
+        ensure_success_status(&AudioHttpResponse { status, body }, "合成")?;
+        // 理论上不可达（ensure_success_status 对非 2xx 必 Err）；写成显式返回而不是
+        // `unreachable!()`，是为了让「未来有人把 2xx 判定改宽」时这里退化成 200 空流
+        // 而不是 panic。
+        return Ok(Box::pin(futures_util::stream::empty()));
     }
 
-    // seq 按流序重编：codec 的 decode_tts_chunk 是纯函数、seq 恒为 0 占位，
-    // 真实序号必须按流序赋值，否则前端播放队列拿到的全是 seq=0（音频块乱序）。
-    for (index, chunk) in chunks.iter_mut().enumerate() {
-        chunk.seq = u32::try_from(index).unwrap_or(u32::MAX);
+    // 步 4：逐块解码（seq 递增 / 尾部残帧显式报错，都在 decode_tts_stream 里）
+    Ok(decode_tts_stream(body, idle))
+}
+
+/// DashScope 原生 TTS（聚合）：一段文本 → 音频块序列
+///
+/// 空文本早退（O8）在这里做：`Ok(vec![])` 而非 `Err`，调用方在未说话时不该收到异常。
+///
+/// # 本函数是 [`synthesize_stream`] 的消费者
+///
+/// 签名与行为**零变化**（`TtsDao::synthesize` 的对外契约依赖它）：内部把块流 collect
+/// 成 `Vec`，任一错误项立即上抛。这样「流式」只有一条实现，「聚合」不再有第二套
+/// 解码/残帧/seq 逻辑——同一语义只写一遍，是这次改写唯一的理由。
+pub(crate) async fn synthesize(
+    transport: &dyn AudioTransport,
+    provider: &ModelProviderPo,
+    text: &str,
+) -> Result<Vec<AudioChunk>> {
+    let mut stream = synthesize_stream(transport, provider, text).await?;
+    let mut chunks: Vec<AudioChunk> = Vec::new();
+    while let Some(item) = stream.next().await {
+        chunks.push(item?);
     }
     Ok(chunks)
 }
+
+#[cfg(test)]
+#[path = "audio_stream_tests.rs"]
+mod audio_stream_tests;
+
+#[cfg(test)]
+#[path = "audio_asr_trace_tests.rs"]
+mod audio_asr_trace_tests;

@@ -33,6 +33,7 @@ use crate::models::cortex_types::{ChatMessage, ModelCallOptions, ThinkResult, To
 use crate::models::model_provider::ModelProviderPo;
 use crate::pkg::RequestContext;
 use crate::pkg::adapter::audio::{AsrTranscript, AudioChunk};
+use crate::pkg::provider::audio::AudioChunkStream;
 use crate::pkg::provider::audio_transport::AudioTransport;
 use async_trait::async_trait;
 use common::api::cerebellum::{CerebellumQuestion, ThinkFastResult};
@@ -149,6 +150,23 @@ pub trait TtsProvider: Send + Sync {
         text: &str,
     ) -> Result<Vec<AudioChunk>> {
         audio::synthesize(transport, provider, text).await
+    }
+
+    /// 流式合成：一段文本 → **音频块流**（首块到达即可开播，不必等整条语音合成完）
+    ///
+    /// 与 [`Self::synthesize`] 的关系是「一条实现 + 一个聚合消费者」：
+    /// [`Self::synthesize`] 的内部就是 collect 本条流（见 `audio::synthesize`）。
+    /// 因此两条入口的报文、校验、超时来源、残帧判据**只有一份**。
+    ///
+    /// 返回 `Err` 表示**还没交出一个块**就失败了（配置缺失 / 非 2xx / 等响应头超时）；
+    /// 返回 `Ok(stream)` 之后的失败都以流内 `Err` 项出现。
+    async fn synthesize_stream(
+        &self,
+        transport: &dyn AudioTransport,
+        provider: &ModelProviderPo,
+        text: &str,
+    ) -> Result<AudioChunkStream> {
+        audio::synthesize_stream(transport, provider, text).await
     }
 
     fn protocol_tag(&self) -> &'static str {

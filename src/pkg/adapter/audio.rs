@@ -71,11 +71,38 @@ where
 pub const ASR_PATH: &str = "/api/v1/services/aigc/multimodal-generation/generation";
 /// TTS 路径（同上；三套语音端点域互不相同，无缺省兜底）
 pub const TTS_PATH: &str = "/api/v1/services/audio/tts/SpeechSynthesizer";
-/// ASR 上行音频的 MIME 声明
+/// ASR 上行音频的 MIME 声明（**仅作协议填充**，不参与下游解码）
 ///
-/// ⚠️ **联调待补**：本值须在联调阶段与前端口径对齐（`MediaRecorder` 默认产出
-/// WebM/Opus，而 `qwen-audio-3.0-asr-flash` 的入参容器支持范围未经真实端点验证）。
-/// 本期按 WAV 编码，属**未标定假设**，不写成「已验证」。
+/// # 这一格已经测过了，别再当成「未标定假设」
+///
+/// 2026-12-11 单变量探针（真凭据、真端点 `qwen-audio-3.0-asr-flash`）：**同端点、同报文、
+/// 同声明**（`parameters.format="wav"` + `data:audio/wav;base64,…`），**只换字节**——
+///
+/// | 上行字节 | 容器魔数 | HTTP | 响应体 | 转写 |
+/// |---|---|---|---|---|
+/// | mp3（ID3v2，63,451 B） | `49 44 33` | 200 | 3,421 B | 正确 |
+/// | WebM/Opus（EBML，19,953 B） | `1a 45 df a3` | 200 | **同样 3,421 B**（逐字节同长） | **逐字相同** |
+///
+/// ⇒ **声明不参与解码，下游按字节魔数嗅探**（证据节点 `kn_01a266b3ade67a9288329ba3b7e04955`
+/// 《协议声明 ≠ 解码依据》）。这不是猜测：两个容器被同一份声明同时「接受」，只有一个解释
+/// ——声明没有被用来选解析器。
+///
+/// # ⚠️ 边界：这一层没验过，别外推
+///
+/// 上面测的是 **ffmpeg 转码产出的** WebM/Opus 字节，**`MediaRecorder` 原生字节未单独跑**。
+/// 同族同魔数（EBML 头一致），风险已由「阻塞」降为「联调一行日志即可闭合」，
+/// **但不是「已完全验掉」**——浏览器可能在同一容器族里产出不同 profile 的子集。
+/// 联调时若 400，先看入站留痕日志（见下）而不是先怀疑声明。
+///
+/// # 观测型技术债（不是「待补」，是「长期并存」）
+///
+/// 本常量与真实上行字节**将长期不一致**：声明恒为 `audio/wav`，字节很可能是 WebM/Opus。
+/// 能跑通完全依赖「下游按魔数嗅探」这个**没写进任何对外契约的实现细节**。厂商哪天改成
+/// 校验声明，就是线上静默失败。发现路径只有一条：入站留痕日志（`pkg::provider::audio`
+/// 的 `transcribe` 在组报文时打出 `model` / 声明 `format` / 内容字节数 / 前 16 字节 hex 魔数）。
+///
+/// 该留痕**只记录、不拦截**，理由见同一处的实现注释：拦 mime 值会拦下已被证明能直通的
+/// 合法 WebM（用一个失效的前提去设门）。
 pub const ASR_AUDIO_MIME: &str = "audio/wav";
 
 /// ASR 请求体 `parameters.format` 的取值（**下游必填**，与 [`ASR_AUDIO_MIME`] 同源）
@@ -414,6 +441,36 @@ fn decode_tts_line(line: &[u8]) -> Result<Option<AudioChunk>> {
 
     Ok(None)
 }
+
+/// 真端点（`qwen-audio-3.0-tts-plus`，`X-DashScope-SSE: enable`）原始 SSE 报文，
+/// **编译期内嵌**（`include_str!`，仓内先例 `src/config.rs` 的 `DEFAULT_CONFIG_EMBEDDED`）
+///
+/// # 来源（不可凭记忆重写，改动必须同步改这里的四个值）
+///
+/// - 抓取时间：2026-12-12 11:47
+/// - 抓取文本：`我先去把那份文档翻出来，稍等一下。`
+/// - 文件大小：**73,656 B**
+/// - `sha256 = f9b9fd3afc1038784c96fd9a9fb6cfe819d91cd8c6c537f1a78e7e1ce6752ae8`
+///
+/// # 为什么入仓而不是「测试里手搓一份同形的」
+///
+/// 手搓夹具只能复现「我以为下游会发什么」。这份报文是下游**实际**发的东西：11 个
+/// `data:` 帧（1 条 `sentence-begin` 空载荷 + 8 条 `sentence-synthesis` 载音频 +
+/// 1 条 `sentence-end` 空载荷 + 1 条 `finish_reason=stop`），帧间还夹着
+/// `id:` / `event:` / `:HTTP_STATUS/200` 三种非 payload 行。块数 8、总字节 52,411
+/// 是**这份报文的性质**，不是断言里的常数——块数随文本长度变，见
+/// `synthetic_13_block_sse_proves_assertion_is_not_bound_to_8`。
+///
+/// 唯一许可的用法：喂 [`decode_tts_chunk`] / `synthesize_stream`，断言其产出。
+/// **不许**把这里的 8 / 52,411 抄进别的断言当基线。
+#[cfg(test)]
+pub(crate) const TTS_RAW_SSE_FIXTURE: &str =
+    include_str!("testdata/tts-raw-sse-qwen-tts-plus-20261212.txt");
+
+/// 上述 fixture 的 `sha256`（与文档注释同值；测试断言它，防有人改了 fixture 而不自知）
+#[cfg(test)]
+pub(crate) const TTS_RAW_SSE_FIXTURE_SHA256: &str =
+    "f9b9fd3afc1038784c96fd9a9fb6cfe819d91cd8c6c537f1a78e7e1ce6752ae8";
 
 #[cfg(test)]
 #[path = "audio_tests.rs"]
