@@ -232,7 +232,17 @@ fn ensure_success_status(response: &AudioHttpResponse, operation: &str) -> Resul
 /// 需要判别的容器族魔数全部落在前 8 字节内：ID3v2 `49 44 33`、EBML `1a 45 df a3`、
 /// RIFF `52 49 46 46`（wav）、OggS `4f 67 67 53`。取 16 是留一档给「同族里再分型」
 /// （例如 MP4 的 `ftyp` 品牌在偏移 4~12）。再长就是日志噪音，且不适合贴进工单。
-fn magic16_hex(audio: &[u8]) -> String {
+///
+/// # ⚠️ 本函数是 magic16 格式化的唯一实现
+///
+/// 两个消费方共用它：① 本文件的 ASR 入站留痕日志（`transcribe` 里算 `magic16=`）；
+/// ② `voice/asr` 响应体的 `magic16` 可诊断字段。**禁止第二份 hex 格式化实现**——
+/// 两处必然漂移，而漂移的那天没人知道哪份是真的。
+///
+/// 提成 `pub(crate)` 而不是搬到 `pkg::adapter::audio`：搬家的收益只是「位置更顺」，
+/// 成本是连测试 import 一起动，不划算；`pkg::` 是共享基建层，handler 直接 use
+/// 不构成四层边界的破坏。
+pub(crate) fn magic16_hex(audio: &[u8]) -> String {
     let mut out = String::with_capacity(32);
     for byte in audio.iter().take(16) {
         out.push_str(&format!("{byte:02x}"));

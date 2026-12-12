@@ -60,6 +60,21 @@ use crate::pkg::adapter::audio::{AsrTranscript, AudioChunk};
 use crate::pkg::stats::ModelCallEvent;
 use async_trait::async_trait;
 use common::error::Result;
+use futures_util::Stream;
+use futures_util::stream;
+use std::pin::Pin;
+
+/// 音频块流：**逐块到达**的 [`AudioChunk`]，`Err` 表示该次下行失败
+///
+/// # 为什么 DAO 自己声明一份，而不是 `use` provider 那份
+///
+/// `pkg::provider::audio::AudioChunkStream` 是**协议层**类型。把它挂到 DAO trait 的
+/// 签名上，等于让「DAO 不感知协议」这条边界从签名处漏出去——正是本模块文档开头
+/// 要防的那件事。
+///
+/// 两份是**同一个底层类型**（`Pin<Box<dyn Stream<...> + Send>>`）的两个名字，不是
+/// newtype：provider 返回的那份可以原样 `return`，零转换、零成本。
+pub type AudioChunkStream = Pin<Box<dyn Stream<Item = Result<AudioChunk>> + Send>>;
 
 /// 耳朵调用的 `call_kind` 取值（与 `dal::model_provider::call_kind_for_capability` 同源）
 pub const ASR_CALL_KIND: &str = "asr";
@@ -110,4 +125,39 @@ pub trait AsrDao: Send + Sync {
 pub trait TtsDao: Send + Sync {
     /// 空文本**不调下游**，直接返回空块序列（判据 O8：不是 `Err`，也不是发一次空请求）。
     async fn synthesize(&self, ctx: RequestContext, text: &str) -> Result<Vec<AudioChunk>>;
+
+    /// 流式合成：一段文本 → **逐块到达**的音频块流（首块到达即可开播）
+    ///
+    /// # 为什么需要它
+    ///
+    /// 真流式实现在 `pkg::provider::audio::synthesize_stream`。若入口层（handler）直连
+    /// `tts_provider(...)`，就把「厂商协议差异收敛在 provider / DAO」这条边界从 DAO
+    /// 漏到了 handler。所以能力必须在 DAO 这一层有个名字。
+    ///
+    /// # 为什么带默认实现
+    ///
+    /// [`TtsDao`] 有 **4 个 impl**：本模块的 [`crate::service::dao::audio::TtsDaoImpl`]
+    /// 加 `reflex_audio_bridge_tests.rs` 里的 `HangingGateway` / `SilentGateway` /
+    /// `ReturningGateway` 三个替身。没有默认实现，三个替身全要改，而它们所在的目录
+    /// 正被别人改。
+    ///
+    /// ⚠️ **默认实现自带一个盲目通过的口子**：忘了覆写也照样编译过，于是「流式」
+    /// 悄悄退化成「聚合后转流」，测试照样绿。`TtsDaoImpl` 必须覆写成真流式，且由
+    /// `handlers::voice::voice_tests::synthesize_stream_does_not_fall_back_to_collect` 封住。
+    ///
+    /// # ⚠️ 封口装置是**时序**判据，不是「`send()` 是否被调用」
+    ///
+    /// 第一版装置想用「`send()` 直接 `unimplemented!()`、只实现 `send_stream()`」
+    /// 来封口，**实测不成立**：聚合版 `pkg::provider::audio::synthesize` 内部就是
+    /// `synthesize_stream(...)` + collect（`audio.rs:554`），**两条路径都走
+    /// `send_stream`**，`send()` 一次都不会被调用 ⇒ 删掉覆写照样绿，零区分力。
+    ///
+    /// 真正的差异在**时序**：真流式拿到首块就返回；聚合后转流必须 collect 完整条流
+    /// 才返回。所以封口装置是「吐完首块后 `pending()` 永不结束」的 transport ——
+    /// 真覆写在超时窗口内交出首块，落到默认实现永远挂住、必然超时打红。
+    async fn synthesize_stream(&self, ctx: RequestContext, text: &str) -> Result<AudioChunkStream> {
+        let chunks = self.synthesize(ctx, text).await?;
+        let stream: AudioChunkStream = Box::pin(stream::iter(chunks.into_iter().map(Ok)));
+        Ok(stream)
+    }
 }
