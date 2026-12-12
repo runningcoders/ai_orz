@@ -96,6 +96,11 @@ impl Player {
         self.queue.push(chunk)
     }
 
+    /// 队首那块的序号（**不取出**，只用于打断时报账）
+    pub fn peek_seq(&self) -> Option<u32> {
+        self.queue.peek().map(|c| c.seq)
+    }
+
     /// 队列里还剩几块（不含正在播的那块——它在 `current` 里）
     pub fn queued(&self) -> usize {
         self.queue.len()
@@ -250,12 +255,13 @@ impl MicCapture {
         on_slice: impl Fn(Vec<u8>) + 'static,
     ) -> Result<(), RuntimeError> {
         let options = MediaRecorderOptions::new();
-        // 采集侧用浏览器普遍支持的 webm/opus（TTS 侧的 mp3 与此无关）
-        options.set_mime_type("audio/webm;codecs=opus");
+        // 采集容器**收敛为一个固定来源**（AC-F0）：`api::voice::ASR_CONTAINER_MIME`。
+        // 这里不再就地写字面量——就地写会与上行侧的断言各说各话，
+        // 而「mime 写 webm、format 写 wav」正是本单要消灭的缺陷形态。
+        options.set_mime_type(crate::api::voice::ASR_CONTAINER_MIME);
         let recorder =
             MediaRecorder::new_with_media_stream_and_media_recorder_options(&self.stream, &options)
                 .map_err(|e| RuntimeError::RecorderStartFailed(js_err(e)))?;
-
         // ondataavailable 会被多次调用 ⇒ 闭包必须 FnMut，回调本体只能用 Rc 共享出去
         let on_slice = std::rc::Rc::new(on_slice);
         let cb = Closure::<dyn FnMut(web_sys::BlobEvent)>::new(move |ev: web_sys::BlobEvent| {

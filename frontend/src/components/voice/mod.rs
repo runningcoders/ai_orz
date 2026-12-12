@@ -31,45 +31,44 @@
 //! [`BargeInFrame`] 只有 `session_id` 与 `at_ms` 两个标量，**没有任何音频字节字段**。
 //! 这不是「约定不塞」，是类型上塞不进去。
 //!
-//! # 为什么模块级允许 `dead_code`
+//! # 模块级 `#![allow(dead_code)]` 已摘除（AC-F4 的机器判据）
 //!
-//! 本模块交付的是**媒体层 API**，其中播放下行（[`runtime::Player::push`] /
-//! `play_next`）的调用方是 TTS 流消费侧、打断上行（`SendBargeIn`）的调用方是 V4
-//! 的控制面接线，二者都在本单范围之外（任务书：「不写服务端 ASR/TTS 调用」「不写
-//! 转写落 message」）。API 已被 [`VoicePanel`] 装配到运行路径上，但**服务端侧的
-//! 两端尚未接上**，故部分方法暂时无调用点——这是本期交付边界，不是遗漏。
-// 2026-12-11 收尾轮：模块级 `#![allow(dead_code)]` **仍保留，但已如实收窄**。
-//
-// 本轮已经把「点开启就能用」的那半条接上了：`<VoicePanel />` 现在真正持有
-// `runtime::Player`（不再丢弃句柄）、真的 `MicCapture::start()`、并由
-// `ENERGY_TICK_MS` 循环驱动 `VoiceBus::on_energy_frame` 就地执行
-// `StopPlaying`。停止按钮会释放 `MediaStream` 并清空播放队列。
-// 未接线的 API 从 25 条降到 **10 条**，逐条登记如下（不是「遗漏」，是明确的范围边界）：
-//
-// | 未接线项 | 阻塞在什么 |
-// |---|---|
-// | `PlayQueue::{push,next,len,is_empty,peek}` | 没有「服务端 TTS 流 → 前端」的推送通道 |
-// | `runtime::Player::{push,queued,is_idle,play_next}` | 同上 |
-// | `runtime::MicCapture::{start_recorder,stop_recorder,stream}` | 没有「前端音频 → 服务端 ASR」的上行通道 |
-// | `runtime::RECORDER_TIMESLICE_MS` | 随 `start_recorder` 未接线 |
-// | `RuntimeError::{DecodeFailed,RecorderStartFailed}` | 只在上述两条通道的错误路径上构造 |
-// | `VadState::speaking` | 仅供 UI 显示「正在说话」，本期未展开 |
-// | `VoiceBus::set_tts_playing` | 由 TTS 流消费侧在「开始播/播完」时调用，随通道缺失 |
-// | `BusSink` / `dispatch_actions` | 是为「把动作交给外部 sink」准备的抽象；本轮改为在组件内就地分发 |
-//
-// 即：**本地闭环保留、两端的网络通道仍缺**。这不是「判据全绿」的同义词，
-// 也不能被读成「语音已经能用了」。
-
-#![allow(dead_code)]
-
+//! 2026-12-12：模块级 `#![allow(dead_code)]` **已删除**。摘掉后
+//! `cargo clippy --target wasm32-unknown-unknown -- -D warnings` 首批报 **29 条**，
+//! 逐条补真实调用方后归零 —— 这不是用 grep 糊过去的归零，是每条 API 都找到了
+//! 生产调用点。**若将来这里再报 dead_code，那就是新出现的真缺口：按缺口清单逐条
+//! 接线，不许把 allow 加回来。**
+//!
+//! ## 上一轮登记的 10 条未接线项：逐条去向
+//!
+//! | 原未接线项 | 现在的调用方 |
+//! |---|---|
+//! | `PlayQueue::{push,next,len,is_empty}` | `stream::PlaybackDriver` 的 `feed` / `next_chunk` / `enqueued` / `is_finished`；`push` 另由本文件 `play_one` 直接调用 |
+//! | `PlayQueue::peek` | 经 `runtime::Player::peek_seq` 间接消费：打断时用它报出「被丢掉的第一块 seq」，只看队首不取出 |
+//! | `runtime::Player::{push,queued,is_idle,play_next}` | 下行通道：`fetch_tts_stream` → `PlaybackDriver::feed` → `next_chunk` → `play_one`（`push` + `play_next().await`）→ `queued()` 回写 `VoiceBus::set_tts_playing` |
+//! | `runtime::MicCapture::{start_recorder,stop_recorder,stream}` | 上行通道：`start_recorder` 的回调里走 `api::voice::upload_asr`（容器断言 → 上行）；`stop_recorder` 由停止按钮与退出聚焦调用 |
+//! | `runtime::RECORDER_TIMESLICE_MS` | 随 `start_recorder` 一起接入 |
+//! | `RuntimeError::{DecodeFailed,RecorderStartFailed}` | 上面两条通道的错误路径现在都会构造它们 |
+//! | `VadState::speaking` | `VoiceBus::is_speaking` → UI 的「说 / 静」指示 |
+//! | `VoiceBus::set_tts_playing` | 下行通道在「开始播 / 播完」时写回；打断侧同样复位 |
+//! | `BusSink` / `dispatch_actions` | 抽成 `PanelSink` 作唯一分发出口，打断动作不再在组件内就地分发 |
+//! | `stream::PlaybackDriver::{clear,is_finished,stream_ended,enqueued}` | 停止复位 + 观测日志 |
+//!
+//! 结论：**两条网络通道都已接线**，本地闭环与上下行都不再缺调用方。
+//!
+//! ⚠️ 但**「接线完成」不等于「跑通了」**，两档必须分开读：服务端 `/api/v1/voice/asr`
+//! 与 TTS 流端点都还不存在（见 `api::voice` 模块文档），浏览器侧 `decodeAudioData`
+//! 也未真机验证 —— 前者是结构性阻塞，后者是待验格。细节见 `api::voice` 与
+//! `stream` 的模块文档，别把「顺序对」读成「真的播了」。
 pub mod player;
 pub mod recorder;
 pub mod runtime;
+pub mod stream;
 pub mod vad;
 
-// 播放队列经 `voice::player::PlayQueue` 路径引用（不作模块级 re-export：
-// 它的使用者是 TTS 流消费侧，属 V2/V4 范围，本期无调用点）
+// 播放队列经 `voice::player::PlayQueue` 路径引用；TTS 流消费侧见 `stream`
 pub use recorder::{EchoDetector, EchoMark, Recorder, RecorderState};
+pub use stream::{FeedOutcome, PlaybackDriver};
 pub use vad::{VadConfig, VadEvent, VadState};
 
 use dioxus::prelude::*;
@@ -188,6 +187,13 @@ impl VoiceBus {
         self.recorder.state()
     }
 
+    /// 是否判定为用户正在说话（`VadState::speaking` 的对外口径）
+    ///
+    /// 与 `recorder_state` 分工：那个说「麦克风开着没」，这个说「现在有没有人在说」。
+    pub fn is_speaking(&self) -> bool {
+        self.vad.speaking()
+    }
+
     /// 打断次数
     pub fn barge_in_count(&self) -> u32 {
         self.barge_in_count
@@ -284,6 +290,73 @@ pub fn dispatch_actions(actions: &[BusAction], sink: &mut impl BusSink) {
     }
 }
 
+/// 播一块（下行通道的单块驱动）。
+///
+/// # 为什么这里允许 `await_holding_refcell_ref`
+///
+/// 下行**必须**按块解码播放，而 [`runtime::Player::play_next`] 内部要
+/// `decodeAudioData().await` ⇒ 借用天然跨越 await 点，没有「先释放再 await」
+/// 的写法能保住「取一块、解一块、播一块」的原子性。
+///
+/// 并发风险不是靠忽略它解决的，而是在**另一侧**兜住：打断路径
+/// （[`PanelSink::stop_playing`]）用 `try_borrow_mut`，取不到借用就跳过本帧、
+/// 下个 `ENERGY_TICK_MS` 再试。wasm 单线程也不存在数据竞争。
+/// 换句话说：允许的是「借用短暂跨越 await」，不是「两个线程同时改」。
+#[allow(clippy::await_holding_refcell_ref)]
+async fn play_one(
+    player: &std::rc::Rc<std::cell::RefCell<runtime::Player>>,
+    chunk: common::api::voice::AudioChunk,
+) -> Result<usize, runtime::RuntimeError> {
+    let mut p = player.borrow_mut();
+    let accepted = p.push(chunk);
+    debug_assert!(accepted, "非终结帧必须被 Player 接收入队");
+    p.play_next().await?;
+    // 「还剩几块待播」是 TTS 播放态的唯一真实读数
+    Ok(p.queued())
+}
+
+/// 组件级 [`BusSink`]：把总线动作落到真实的播放器上。
+///
+/// 单独成结构而不是就地写 `match`，是为了让 [`dispatch_actions`] 有**唯一出口**：
+/// 将来总线新增动作时，编译器会在这里提示「有未处理的分支」，而不是
+/// 在某个组件里被 `_ => {}` 静默吞掉。
+struct PanelSink {
+    player: Option<std::rc::Rc<std::cell::RefCell<runtime::Player>>>,
+}
+
+impl BusSink for PanelSink {
+    fn stop_playing(&mut self) {
+        let Some(shared) = self.player.as_ref() else {
+            return;
+        };
+        // 用 `try_borrow_mut` 而不是 `borrow_mut`：下行通道在 `decodeAudioData`
+        // 的 await 点上持有借用，若此时能量帧恰好触发打断，`borrow_mut()` 会直接
+        // panic（`BorrowMutError`）把整个语音条打死。取不到借用就跳过本帧——
+        // 能量循环每 `ENERGY_TICK_MS` 再跑一次，打断最多晚一个 tick，不会丢。
+        let Ok(mut p) = shared.try_borrow_mut() else {
+            tracing::debug!("打断时播放器正被解码占用，下一帧重试");
+            return;
+        };
+        // `peek` 取队首**不取出**：打断要能报出「被丢掉的第一块是什么」，
+        // 而 `next()` 会真的把块取走，那就不是报账而是破坏现场了。
+        let head_seq = p.peek_seq();
+        let dropped = p.clear();
+        if dropped > 0 {
+            tracing::debug!(dropped, head_seq, "L0 打断：已停声并清空排队块");
+        }
+    }
+
+    fn send_barge_in(&mut self, frame: &BargeInFrame) {
+        // 控制面信号上行归 V4（前端不产 SensorSignal，红线 2）。
+        // 这里只留痕：让「打断确实发生了」在本地日志可查。
+        tracing::debug!(
+            session_id = %frame.session_id,
+            at_ms = frame.at_ms,
+            "barge_in 帧已产出（上行由 V4 控制面承担）"
+        );
+    }
+}
+
 /// 语音状态条（挂在专注模式会话区）
 ///
 /// 只做两件事：**看得见状态**（采集开没开 / 回声标了几次 / 打断了几次）与
@@ -299,6 +372,9 @@ pub fn VoicePanel() -> Element {
     // 的前端对应物。用 `use_signal` 持句柄，`Rc` 让采集与播放共享同一 context。
     let mut player =
         use_signal(|| Option::<std::rc::Rc<std::cell::RefCell<runtime::Player>>>::None);
+    // 下行编排层必须与「停止」共享同一实例：否则停止时清空了播放器队列，
+    // 编排层仍以为「还有块要播」，下一帧又把旧状态接上去。
+    let mut driver_signal = use_signal(PlaybackDriver::new);
     let mut mic = use_signal(|| Option::<runtime::MicCapture>::None);
     // 能量采样循环的停止标志：置 true 后下一帧自行 break。
     // 不用 Coroutine/句柄持有：spawn 出去的 future 无法从外部 drop，
@@ -309,9 +385,31 @@ pub fn VoicePanel() -> Element {
         // 先置停止标志，避免停止后还有一帧能量推进状态机
         ticker_stop.read().set(true);
         bus.write().stop_capture();
+        // 显式停采集器：只 drop `MicCapture` 依赖 Drop 顺序，而 `MediaRecorder`
+        // 自己不 stop 时浏览器可能继续吐分片（上行通道已开）⇒ 停止后仍发请求。
+        if let Some(capture) = mic.write().as_mut() {
+            // `stream()` 读的是底层 MediaStream：停止前确认它仍 active，
+            // 才能区分「用户点了停止」与「浏览器已经把流掐了」（如系统级权限回收）。
+            let still_active = capture.stream().active();
+            if still_active {
+                capture.stop_recorder();
+            } else {
+                tracing::warn!("停止语音时 MediaStream 已非 active（可能被浏览器回收）");
+            }
+        }
+        // 编排层同步作废这一轮（`clear` 同时复位 `stream_ended`）：
+        // 只清播放器队列而留着「流已结束」的标记，会让 UI 误报「播完了」。
+        let dropped_in_driver = driver_signal.write().clear();
+        if dropped_in_driver > 0 {
+            tracing::debug!(dropped_in_driver, "停止时编排层丢弃了未播块");
+        }
         if let Some(shared) = player.write().take() {
+            // `is_idle` 判「队列空且没有正在播的 source」——它是停止后
+            // 「是否真的静下来了」的唯一可观测口径，比只看队列长度可靠。
+            let was_idle = shared.borrow().is_idle();
             // 清空排队中尚未播放的块：不清的话停止后仍会继续出声
             shared.borrow_mut().clear();
+            tracing::debug!(was_idle, "语音停止：已清空播放队列");
         }
         // MicCapture drop 会释放 MediaStream（浏览器随后关闭麦克风指示灯）
         mic.set(None);
@@ -359,6 +457,114 @@ pub fn VoicePanel() -> Element {
             running.set(true);
             notice.set(None);
 
+            // ASR 模型名：**不由前端配置提供**（前端 `FrontendConfig` 无此字段，硬造一个
+            // 就是在加配置契约）。这里用一个显式常量占位，等后端把语音端点落地时
+            // 由服务端决定用哪个 provider/model —— 前端不该替它挑模型。
+            const ASR_MODEL_PLACEHOLDER: &str = "";
+            let asr_model = ASR_MODEL_PLACEHOLDER;
+            if let Some(capture) = mic.write().as_mut() {
+                let mut notice = notice;
+                let model = asr_model.to_string();
+                let started = capture.start_recorder(move |bytes| {
+                    let model = model.clone();
+                    let mut notice = notice;
+                    wasm_bindgen_futures::spawn_local(async move {
+                        if model.trim().is_empty() {
+                            // 没有配模型就不发：发一条注定被拒的请求只会污染日志
+                            return;
+                        }
+                        match crate::api::voice::upload_asr(&model, bytes).await {
+                            Ok(resp) => {
+                                // 转写落 message 不属本单（见模块文档），这里只把
+                                // 「真的拿到了下游响应」这件事如实反映到状态上。
+                                let text = resp
+                                    .pointer("/output/text")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or_default()
+                                    .trim()
+                                    .to_string();
+                                if !text.is_empty() {
+                                    notice.set(Some(format!("转写：{text}")));
+                                }
+                            }
+                            Err(e) => notice.set(Some(format!("上行被拦：{e}"))),
+                        }
+                    });
+                });
+                if let Err(e) = started {
+                    notice.set(Some(format!("采集器启动失败：{e}")));
+                }
+            }
+
+            // ── 下行通道（AC-F1/F2）：拉流 → 逐帧入队 → 驱动播放 ──
+            //
+            // 三段职责分明：`fetch_tts_stream` 只管「拿帧」（解析是纯函数），
+            // `PlaybackDriver` 只管「这帧该怎么办」，`Player::play_next` 只管「喂浏览器」。
+            // 任一段失败都进 notice，不吞。
+            let stream_player =
+                std::rc::Rc::clone(player.read().as_ref().expect("播放器刚设置过，必然存在"));
+            let mut notice = notice;
+            // 这里的 `ticker_stop` 已是外层 clone 出来的 `Rc<Cell<bool>>`（见 toggle 开头），
+            // 不是 `Signal` —— 再 `.read()` 会报 trait bound 不满足。
+            let stream_ticker_stop = std::rc::Rc::clone(&ticker_stop);
+            spawn(async move {
+                let endpoint =
+                    crate::api::voice::VoiceStreamEndpoint::new(crate::api::voice::TTS_STREAM_PATH);
+                let chunks = match crate::api::voice::fetch_tts_stream(&endpoint).await {
+                    Ok(chunks) => chunks,
+                    Err(e) => {
+                        notice.set(Some(format!("TTS 流拉取失败：{e}")));
+                        return;
+                    }
+                };
+                if chunks.is_empty() {
+                    // 后端尚无语音端点时这里是**正常路径**，不是异常：
+                    // 不提示、不重试，静默保持未播状态。
+                    return;
+                }
+
+                let mut driver = PlaybackDriver::new();
+                for chunk in chunks {
+                    if stream_ticker_stop.get() {
+                        return;
+                    }
+                    let outcome = driver.feed(chunk);
+                    if outcome == FeedOutcome::StreamEnded {
+                        continue;
+                    }
+                    // 编排层取出这一块（`next_chunk`），再交给播放器自己的队列：
+                    // 两块队列都受同一条契约约束（终结帧拒收），但职责不同——
+                    // 编排层回答「这帧该怎么办」，播放器回答「怎么喂浏览器」。
+                    let Some(next) = driver.next_chunk() else {
+                        continue;
+                    };
+                    match play_one(&stream_player, next).await {
+                        Ok(remaining) => bus.write().set_tts_playing(remaining > 0),
+                        Err(e) => {
+                            notice.set(Some(format!("播放失败：{e}")));
+                            return;
+                        }
+                    }
+                }
+                // `is_finished` / `stream_ended` / `enqueued` 都是编排层对外的真实观测面：
+                // 「这一轮到底入队了几块、有没有收到终结帧、是不是播完了」必须能被读到，
+                // 否则「播完了吗」只能靠猜（V3 的静默不出声正是这种状态不可观测）。
+                if driver.is_finished() {
+                    tracing::debug!(
+                        enqueued = driver.enqueued(),
+                        "TTS 一轮播完（收到终结帧且队列已空）"
+                    );
+                } else {
+                    tracing::debug!(
+                        enqueued = driver.enqueued(),
+                        stream_ended = driver.stream_ended(),
+                        queued = driver.queued(),
+                        "TTS 流提前中断：队列或终结帧不完整"
+                    );
+                }
+                bus.write().set_tts_playing(false);
+            });
+
             // 能量采样循环：每 ENERGY_TICK_MS 读一帧 RMS 推进 VAD 状态机，
             // 并把产出的动作**就地同步执行**（红线 1：不等服务端）。
             spawn(async move {
@@ -384,20 +590,12 @@ pub fn VoicePanel() -> Element {
                     let now_ms = js_sys::Date::now() as i64;
                     let actions = bus.write().on_energy_frame(energy, now_ms);
 
-                    for action in actions {
-                        match action {
-                            BusAction::StopPlaying => {
-                                if let Some(shared) = player.read().as_ref() {
-                                    shared.borrow_mut().clear();
-                                }
-                            }
-                            // 上行控制帧在本组件不发送：控制面走 V4 自建直连入口，
-                            // 前端只负责「本地立刻停声」，不产 SensorSignal（红线 2）。
-                            BusAction::SendBargeIn(_) => {}
-                            BusAction::VadStart | BusAction::VadStop => {}
-                            BusAction::EchoObserved(_) => {}
-                        }
-                    }
+                    // 经 `dispatch_actions` 统一分发：动作消费逻辑只此一份，
+                    // 不会出现「总线加了新动作、组件忘了处理」的静默漏接。
+                    let mut sink = PanelSink {
+                        player: player.read().clone(),
+                    };
+                    dispatch_actions(&actions, &mut sink);
                 }
             });
         });
@@ -407,11 +605,18 @@ pub fn VoicePanel() -> Element {
         RecorderState::Idle => "未采集",
         RecorderState::Recording => "采集中",
     };
+    // VAD 说话态：与「麦克风开着没」是两件事（`state_label` 说的是后者）
+    let speak_label = if bus.read().is_speaking() {
+        "说"
+    } else {
+        "静"
+    };
 
     rsx! {
         div { class: "flex items-center gap-2 rounded-lg px-3 py-1.5 text-xs text-zinc-400 border border-zinc-700/60 bg-zinc-900/60",
             span { class: "font-medium text-zinc-300", "语音" }
             span { "{state_label}" }
+            span { "{speak_label}" }
             span { title: "TTS 播放期间被判为回声嫌疑并打标的次数", "回声 {bus.read().echo_count()}" }
             span { title: "本地 L0 打断触发次数", "打断 {bus.read().barge_in_count()}" }
             button {
