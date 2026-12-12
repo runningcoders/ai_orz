@@ -1988,7 +1988,7 @@ fn phase_order() -> [&'static str; 7] {
 fn phase_label(phase: &str) -> &str {
     match phase {
         "stimulus" => "刺激",
-        "reflex" => "反射",
+        "reflex" => "专注",
         "triage" => "分诊",
         "prepare" => "准备",
         "deliberate" => "思考",

@@ -440,11 +440,11 @@ pub async fn cancel_thinking(
     .await
 }
 
-/// 进入反射模式（切状态位并确保后端常驻会话已启动）
+/// 进入专注模式（切状态位并确保后端常驻会话已启动）
 /// POST /api/v1/hr/agents/{id}/enter-reflex?project_id=&task_id=&task_title=
 ///
-/// 可选带上 project/task 上下文（从任务卡片快捷进入时）：未在反射模式时后端复用该
-/// 任务而非新建宿主任务；已在反射模式且目标不同时在响应的 `switch_required` 里回显
+/// 可选带上 project/task 上下文（从任务卡片快捷进入时）：未在专注模式时后端复用该
+/// 任务而非新建宿主任务；已在专注模式且目标不同时在响应的 `switch_required` 里回显
 /// 旧会话现场，前端必须先让用户退出旧会话再重进，不会静默重绑。`task_title` 只在
 /// 新建宿主任务时生效，留空由后端按本地日期时间命名。
 pub async fn enter_reflex(req: RuntimeModeRequest) -> Result<RuntimeModeResponse, ApiError> {
@@ -460,7 +460,7 @@ pub async fn enter_reflex(req: RuntimeModeRequest) -> Result<RuntimeModeResponse
     .await
 }
 
-/// 退出反射模式
+/// 退出专注模式
 /// POST /api/v1/hr/agents/{id}/exit-reflex
 pub async fn exit_reflex(req: RuntimeModeRequest) -> Result<RuntimeModeResponse, ApiError> {
     api_post(&format!("/api/v1/hr/agents/{}/exit-reflex", req.id), &()).await

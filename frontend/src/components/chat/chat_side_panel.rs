@@ -130,7 +130,7 @@ struct ArtifactPreviewScope {
 
 /// 任务卡片上的交互回调集合。
 ///
-/// 与 `ArtifactPreviewScope` 同理：把 toast 与「从任务卡片进入反射模式」回调打包
+/// 与 `ArtifactPreviewScope` 同理：把 toast 与「从任务卡片进入专注模式」回调打包
 /// 成单个 Copy 参数，避免 `tasks_tab` 越过 clippy 的 7 参数上限。
 #[derive(Clone, Copy)]
 struct TaskCardActions {
@@ -268,7 +268,7 @@ pub fn ChatSidePanel(
     let mut project = use_signal(|| None::<GetProjectResponse>);
     let mut tasks = use_signal(Vec::<TaskListItem>::new);
 
-    // 任务卡片「⚡ 反射」：只投递统一入口弹窗并预选该任务。是否已在 Reflex、
+    // 任务卡片「⚡ 专注」：只投递统一入口弹窗并预选该任务。是否已在专注模式、
     // 是否需要选任务、冲突退出确认都由弹窗按后端只读上下文决定。
     let on_enter_reflex = Callback::new(move |(aid, pid, tid): (String, String, String)| {
         reflex_launch.set(Some(ReflexLaunchRequest::with_task(aid, pid, tid)));
@@ -1034,7 +1034,7 @@ fn tasks_tab(
     if tasks.is_empty() {
         return empty_hint("暂无任务");
     }
-    // ⚡ 反射入口只出现在反射项目下：项目名由上层按 scope 注入，游离任务为空串。
+    // ⚡ 专注入口只出现在专注运行项目下：项目名由上层按 scope 注入，游离任务为空串。
     let in_reflex_project = is_reflex_project(&preview_scope.project_name, &[]);
     // 缩略图与放大弹窗共用同一套图数据：仅画布尺寸不同
     let (graph_nodes, raw_edges) = build_task_graph_data(tasks, TASK_GRAPH_W, TASK_GRAPH_H, true);
@@ -1130,12 +1130,12 @@ fn tasks_tab(
                                     if let Some(ctx) = reflex_ctx {
                                         button {
                                             class: "btn hud-btn btn-ghost btn-xs flex-shrink-0",
-                                            title: "带本任务上下文进入该 Agent 的反射模式",
+                                            title: "带本任务上下文进入该 Agent 的专注模式",
                                             onclick: move |e| {
                                                 e.stop_propagation();
                                                 on_enter_reflex.call(ctx.clone());
                                             },
-                                            "⚡ 反射"
+                                            "⚡ 专注"
                                         }
                                     }
                                     if is_expanded { "▲" } else { "▼" }

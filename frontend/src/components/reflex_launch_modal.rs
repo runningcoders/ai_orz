@@ -1,9 +1,9 @@
-//! 反射模式统一入口弹窗（全局唯一）
+//! 专注模式统一入口弹窗（全局唯一）
 //!
-//! 所有进入反射模式的入口都只投递一个 [`ReflexLaunchRequest`]，这里复用现有接口
+//! 所有进入专注模式的入口都只投递一个 [`ReflexLaunchRequest`]，这里复用现有接口
 //! （`get_runtime_status` + 项目/任务/Agent 详情）直接把「Agent 现在正在干什么」说明白：
 //! - 已在 Reflex：展示运行时状态、当前消息、关联项目/任务详情，底部只有「取消」/「退出」；
-//! - 常规模式：展示该 Agent 唯一的反射项目 + 任务下拉（预选 / 留空新建）；从未进入过
+//! - 常规模式：展示该 Agent 唯一的专注运行项目 + 任务下拉（预选 / 留空新建）；从未进入过
 //!   （还没有项目）时无需选择，直接确认即可进入。
 //!
 //! ⚠️ 切换流程只有「退出 → 重进」一条，绝不静默重绑丢旧会话关键帧与上下文。
@@ -190,7 +190,7 @@ pub fn ReflexLaunchModal() -> Element {
         return rsx! {
             Modal {
                 show: true,
-                title: "进入反射模式".to_string(),
+                title: "进入专注模式".to_string(),
                 on_close: move |_| launch.set(None),
                 width_class: Some("max-w-lg".to_string()),
                 footer: rsx! {
@@ -272,7 +272,7 @@ pub fn ReflexLaunchModal() -> Element {
                     String::new(),
                 ),
             };
-        let active_title = format!("{} 正在反射模式中", agent_name());
+        let active_title = format!("{} 正在专注模式中", agent_name());
         let exit_agent_id = agent_id.clone();
         let on_exit = move |_| {
             let aid = exit_agent_id.clone();
@@ -285,10 +285,10 @@ pub fn ReflexLaunchModal() -> Element {
                 .await
                 {
                     Ok(resp) => {
-                        toast.success(format!("{}；请重新点击反射入口进入新任务", resp.message));
+                        toast.success(format!("{}；请重新点击专注入口进入新任务", resp.message));
                         navigate_workspace(&format!("agent:{aid}"));
                     }
-                    Err(e) => toast.error(format!("退出反射模式失败: {}", e)),
+                    Err(e) => toast.error(format!("退出专注模式失败: {}", e)),
                 }
             });
         };
@@ -305,7 +305,7 @@ pub fn ReflexLaunchModal() -> Element {
                 },
                 div { class: "py-3 space-y-3 text-sm",
                     p { class: "text-base-content/80",
-                        "该 Agent 当前已被反射会话占用，正在执行上面的上下文，无法直接切换到新项目或新任务。要接续别的工作，必须先退出当前模式——直接重绑会丢掉旧会话的关键帧与已加载的上下文。"
+                        "该 Agent 当前已被专注会话占用，正在执行上面的上下文。要切到新项目或新任务，必须先退出当前模式——直接重绑会丢掉旧会话的关键帧与已加载的上下文。"
                     }
                     div { class: "grid grid-cols-[7rem_1fr] gap-x-3 gap-y-1",
                         span { class: "text-base-content/60", "当前项目" }
@@ -373,7 +373,7 @@ pub fn ReflexLaunchModal() -> Element {
                 }
                 Err(e) => {
                     switching.set(false);
-                    toast.error(format!("进入反射模式失败: {}", e));
+                    toast.error(format!("进入专注模式失败: {}", e));
                 }
             }
         });
@@ -382,7 +382,7 @@ pub fn ReflexLaunchModal() -> Element {
     rsx! {
         Modal {
             show: true,
-            title: "进入反射模式".to_string(),
+            title: "进入专注模式".to_string(),
             on_close: move |_| launch.set(None),
             width_class: Some("max-w-lg".to_string()),
             footer: rsx! {
@@ -391,13 +391,13 @@ pub fn ReflexLaunchModal() -> Element {
                     class: "btn hud-btn btn-primary",
                     disabled: switching(),
                     onclick: on_enter,
-                    if switching() { "进入中..." } else { "进入反射" }
+                    if switching() { "进入中..." } else { "进入专注" }
                 }
             },
             div { class: "py-3 space-y-4 text-sm",
                 if has_project {
                     div {
-                        div { class: "text-xs text-base-content/50 mb-1", "反射项目（已锁定）" }
+                        div { class: "text-xs text-base-content/50 mb-1", "专注运行项目（已锁定）" }
                         div { class: "flex items-center gap-2 rounded-lg border border-base-300 bg-base-200/50 px-3 py-2",
                             span { "⚡" }
                             span { class: "font-medium", "{project_label}" }
@@ -412,7 +412,7 @@ pub fn ReflexLaunchModal() -> Element {
                             },
                             option { value: "", "＋ 新建任务（留空）" }
                             for task in tasks() {
-                                // 反射项目下的任务即反射任务，统一带 ⚡ 标识。
+                                // 专注运行项目下的任务即专注任务，统一带 ⚡ 标识。
                                 option { value: "{task.id}", "⚡ {task.title}" }
                             }
                         }
@@ -422,13 +422,13 @@ pub fn ReflexLaunchModal() -> Element {
                     }
                 } else {
                     div {
-                        div { class: "text-xs text-base-content/50 mb-1", "反射项目" }
+                        div { class: "text-xs text-base-content/50 mb-1", "专注运行项目" }
                         div { class: "flex items-center gap-2 rounded-lg border border-base-300 bg-base-200/50 px-3 py-2",
                             span { "⚡" }
                             span { class: "font-medium", "{project_label}" }
                         }
                         p { class: "text-xs text-base-content/50 mt-2",
-                            "该 Agent 尚未进入过反射模式：确认后将自动创建反射项目与首个宿主任务。"
+                            "该 Agent 尚未进入过专注模式：确认后将自动创建专注运行项目与首个宿主任务。"
                         }
                     }
                 }

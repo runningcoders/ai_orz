@@ -151,7 +151,7 @@ pub fn RuntimePanel(props: RuntimePanelProps) -> Element {
                         }
                         if s.mode == "reflex" {
                             span { class: "badge hud-badge badge-info",
-                                "反射模式"
+                                "专注模式"
                             }
                         }
                     }
@@ -165,7 +165,7 @@ pub fn RuntimePanel(props: RuntimePanelProps) -> Element {
                             } else if s.mode == "reflex" {
                                 "↩ 常规模式"
                             } else {
-                                "⚡ 反射模式"
+                                "⚡ 专注模式"
                             }
                         }
                         if s.state == "busy" {

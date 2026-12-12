@@ -34,10 +34,10 @@ pub async fn enter_reflex(
         agent_id: params.id,
         mode: outcome.mode().as_str().to_string(),
         message: match &outcome {
-            RuntimeModeOutcome::Entered => "已进入反射模式（快通道会话已启动）".to_string(),
-            RuntimeModeOutcome::Unchanged(_) => "Agent 已处于反射模式".to_string(),
+            RuntimeModeOutcome::Entered => "已进入专注模式（快通道会话已启动）".to_string(),
+            RuntimeModeOutcome::Unchanged(_) => "Agent 已处于专注模式".to_string(),
             RuntimeModeOutcome::SwitchRequired(_) => {
-                "Agent 已处于反射模式：请先退出当前会话，再重新进入目标任务".to_string()
+                "Agent 已处于专注模式：请先退出当前会话，再重新进入目标任务".to_string()
             }
             RuntimeModeOutcome::Exited => unreachable!("enter_reflex 不会返回 Exited"),
         },

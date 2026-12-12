@@ -1,8 +1,8 @@
-//! Agent 工具面：自切运行模式（进入 / 退出反射模式）
+//! Agent 工具面：自切运行模式（进入 / 退出专注模式）
 //!
 //! 与控制面 `enter_reflex` / `exit_reflex` handler 共用同一个 Domain 入口，
 //! 区别在于**目标恒为调用 Agent 自身**：不带 `id` 参数，从 `ctx.agent_id()` 取，
-//! 避免 Agent 通过工具把别的 Agent 切进 / 切出反射模式。
+//! 避免 Agent 通过工具把别的 Agent 切进 / 切出专注模式。
 //!
 //! 两个工具各放在独立子模块：`register_handler_tool` 宏会在所在模块展开
 //! `use crate::models::tool::{CoreTool, ToolPo}` 等导入，同模块挂两个会重复导入。
@@ -25,11 +25,11 @@ fn outcome_response(outcome: RuntimeModeOutcome, agent_id: String) -> RuntimeMod
         agent_id,
         mode: outcome.mode().as_str().to_string(),
         message: match &outcome {
-            RuntimeModeOutcome::Entered => "已进入反射模式（快通道会话已启动）".to_string(),
-            RuntimeModeOutcome::Exited => "已退出反射模式，回到常规模式".to_string(),
+            RuntimeModeOutcome::Entered => "已进入专注模式（快通道会话已启动）".to_string(),
+            RuntimeModeOutcome::Exited => "已退出专注模式，回到常规模式".to_string(),
             RuntimeModeOutcome::Unchanged(mode) => {
                 let label = if mode.as_str() == "reflex" {
-                    "反射模式"
+                    "专注模式"
                 } else {
                     "常规模式"
                 };
@@ -37,7 +37,7 @@ fn outcome_response(outcome: RuntimeModeOutcome, agent_id: String) -> RuntimeMod
             }
             // 工具自切不带显式上下文，不会产生该分支；兜底文案保持与 REST 一致。
             RuntimeModeOutcome::SwitchRequired(_) => {
-                "Agent 已处于反射模式：请先退出当前会话，再重新进入目标任务".to_string()
+                "Agent 已处于专注模式：请先退出当前会话，再重新进入目标任务".to_string()
             }
         },
         switch_required: None,
@@ -48,7 +48,7 @@ mod enter {
     use super::*;
     use ai_orz_macros::register_handler_tool;
 
-    /// 把调用 Agent 自己切进反射模式（幂等）。
+    /// 把调用 Agent 自己切进专注模式（幂等）。
     #[register_handler_tool(
         id = "enter_reflex",
         name = "Enter Reflex Mode",
