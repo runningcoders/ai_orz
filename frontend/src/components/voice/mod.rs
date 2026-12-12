@@ -74,10 +74,13 @@
 //!
 //! 结论：**两条网络通道都已接线**，本地闭环与上下行都不再缺调用方。
 //!
-//! ⚠️ 但**「接线完成」不等于「跑通了」**，两档必须分开读：服务端 `/api/v1/voice/asr`
-//! 与 TTS 流端点都还不存在（见 `api::voice` 模块文档），浏览器侧 `decodeAudioData`
-//! 也未真机验证 —— 前者是结构性阻塞，后者是待验格。细节见 `api::voice` 与
-//! `stream` 的模块文档，别把「顺序对」读成「真的播了」。
+//! ⚠️ 但**「接线完成」不等于「跑通了」**，两档必须分开读（**2026-12-13 校准**）：
+//! 服务端两个端点**都已存在并注册**（`POST /api/v1/voice/asr`、`GET /api/v1/voice/tts/stream`，
+//! 见 `src/handlers/voice/` 与 `router.rs` 的 `/voice` nest），所以「服务端缺端点」这条
+//! 结构性阻塞**已解除**。仍有两格是待验而非已验：①浏览器侧 `decodeAudioData` 未真机验证；
+//! ②`MediaRecorder` **原生**字节未在真端点跑过（服务端按魔数嗅探，同族同魔数，
+//! 联调打一行日志即可闭合）。细节见 `api::voice` 与 `stream` 的模块文档，
+//! 别把「顺序对」读成「真的播了」。
 pub mod player;
 pub mod recorder;
 pub mod runtime;
