@@ -8,3 +8,4 @@ pub mod organization;
 pub mod project;
 pub mod system;
 pub mod user;
+pub mod voice;
