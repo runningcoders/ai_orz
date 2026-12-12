@@ -109,7 +109,16 @@ pub async fn send_message_to_agent(
     // - Project 对话框=Project 上下文沟通（有 project_id），后端从 project.owner_agent_id 取
     // - Project 创建由 Agent 内部决策触发，不在本次范围
     let to_agent_id = match params.to_agent_id.as_deref() {
-        Some(id) if !id.is_empty() => id.to_string(),
+        Some(id) if !id.is_empty() => {
+            // 【存在性前置】显式指定的 to_agent_id 必须真实存在。
+            //
+            // 只校验**显式传入**的那条路径：省略 to_agent_id 时的路由兜底
+            // （project.owner_agent_id / resolve_agent(前台角色)）拿到的 ID 来自
+            // 库里的真实记录，再查一遍纯属多余；而显式传入的是调用方手打/模型
+            // 拼出来的字符串，正是错号的唯一来源。
+            crate::handlers::agent_guard::ensure_assignable_agent(&ctx, id).await?;
+            id.to_string()
+        }
         _ => {
             // 优先从 project.owner_agent_id 取（Project 对话框场景）
             if let Some(pid) = bound_project_id.as_deref() {
@@ -173,4 +182,76 @@ pub async fn send_message_to_agent(
     Ok(SendMessageToAgentResponse {
         message_id: message.po.id,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use common::api::SendMessageToAgentParams;
+
+    fn init_full_service() {
+        // 配置单例必须最先就位：`src/config.rs::get()` 是 `OnceLock::unwrap`，
+        // 任何走到它（如依赖注入 / 超时预算）的代码路径都会在未初始化时 panic。
+        let _ = crate::config::init();
+        // handler 层的 `log_info!` / 工具留痕会走 ToolCallLogger 单例；
+        // 测试里给它一个临时目录即可（不写业务数据）。
+        let dir = std::env::temp_dir().join(format!(
+            "ai_orz_handler_test_{}_{}",
+            std::process::id(),
+            module_path!().replace("::", "_")
+        ));
+        std::fs::create_dir_all(&dir).ok();
+        crate::pkg::tool_tracing::logger::ToolCallLogger::init(dir);
+        crate::service::init();
+    }
+
+    fn test_ctx(pool: sqlx::SqlitePool) -> RequestContext {
+        crate::pkg::request_context_test_support::new_test_ctx("user-1", pool)
+    }
+
+    fn params_for(to_agent_id: Option<&str>) -> SendMessageToAgentParams {
+        SendMessageToAgentParams {
+            to_agent_id: to_agent_id.map(str::to_string),
+            content: "hello".to_string(),
+            project_id: None,
+            task_id: None,
+            reply_to_id: None,
+            attachment_ids: None,
+            notify_only: None,
+        }
+    }
+
+    async fn message_count(ctx: RequestContext) -> usize {
+        message::domain()
+            .management()
+            .query(ctx, Default::default())
+            .await
+            .expect("消息列表")
+            .len()
+    }
+
+    /// A3 判据：显式传入不存在的 to_agent_id ⇒ 报错，且**零新增消息**。
+    #[sqlx::test]
+    async fn rejects_missing_agent_without_queueing(pool: sqlx::SqlitePool) {
+        init_full_service();
+        let ctx = test_ctx(pool);
+
+        let before = message_count(ctx.clone()).await;
+
+        let err = send_message_to_agent(ctx.clone(), params_for(Some("00000006ab00ddc91e30eac")))
+            .await
+            .expect_err("不存在的 to_agent_id 必须被拒");
+        let msg = err.to_string();
+        assert!(msg.contains("agent 不存在"), "实际: {msg}");
+        assert!(
+            msg.contains("00000006ab00ddc91e30eac"),
+            "必须原样回显传入的 ID，实际: {msg}"
+        );
+
+        assert_eq!(
+            before,
+            message_count(ctx).await,
+            "拒绝时必须零新增消息（不能落一条 status=4 的失败记录）"
+        );
+    }
 }
