@@ -198,8 +198,48 @@ fn build_tts_headers(provider: &ModelProviderPo) -> Vec<(String, String)> {
     headers
 }
 
+/// 诊断体是否「没有信息」——**不是**「字节数为 0」
+///
+/// 真实观测（2026-12-11）：ASR 缺 `parameters.format` 与「内容不是可识别语音」
+/// 返回的是 **2 字节 `{}`**，即「一个字段都没有的空 JSON 对象」，而不是零字节。
+/// 若按 `body.is_empty()` 判空，这两类最需要归因的失败会被判成「有诊断体」，
+/// 排障时看到的仍是 `body: "{}"` —— 等于没有线索。
+///
+/// 故判据取「解码后没有任何可用字段」：
+/// - 零字节 / 纯空白；
+/// - 字面量 `{}`、`null`（含其前后的空白）。
+///
+/// 只看 `has-content` 不看具体错误码：下游换了错误体形状（例如 `{"code":""}`）
+/// 时本函数应保持「有内容」而不去猜，宁可多带一段原文也不误判成空。
+fn diagnostic_body_is_contentless(body: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(body);
+    let trimmed = text.trim();
+    trimmed.is_empty() || trimmed == "{}" || trimmed == "null"
+}
+
 /// 把 transport 返回的状态码判成成功 / 失败（判据 O4：错误必须含 status）
-fn ensure_success_status(response: &AudioHttpResponse, operation: &str) -> Result<()> {
+///
+/// # 空诊断体是可诊断的，不是「没有信息」
+///
+/// 下游有一类失败回的是 **2 字节 `{}`**：2026-12-11 实测，ASR 缺 `parameters.format`
+/// 与「内容不是可识别语音」返回的是同一个空 JSON，TTS 音色不匹配则回 411 带正文。
+/// 只看 `status=400` 无法区分这两类，出站侧若把 `body` 写成空串，排障时就只剩
+/// 「下游 400」这一条无指向的结论。
+///
+/// 故本函数对空诊断体做两件事：
+/// 1. `body_state` 显式标出「读到了但为空」还是「读到了内容」，让「空体」本身成为
+///    一条可判断的事实，而不是看起来像「诊断没做」；
+/// 2. 把调用方给的请求摘要（`request_summary`，如 ASR 的 `model/format/bytes/magic16`）
+///    挂在错误上——空体场景下它是**唯一**能归因的东西：声明 format 与真实字节魔数
+///    一对比，立刻能二分「声明≠字节（我们自己的债）」与「内容不可识别（素材问题）」。
+///
+/// 入参用 `&str` 而不是闭包：调用点已经算好这些值（`transcribe` 里为日志也算过一次），
+/// 传字符串零成本；闭包会把「何时计算」变成隐蔽分支。
+fn ensure_success_status(
+    response: &AudioHttpResponse,
+    operation: &str,
+    request_summary: &str,
+) -> Result<()> {
     if (200..300).contains(&response.status) {
         return Ok(());
     }
@@ -210,7 +250,15 @@ fn ensure_success_status(response: &AudioHttpResponse, operation: &str) -> Resul
     let mut error = kind_error(
         "non_success_status",
         ErrorCode::ThirdPartyError,
-        format!("语音{operation}失败：下游返回 HTTP {}", response.status),
+        if diagnostic_body_is_contentless(&response.body) {
+            // 空体必须自己说出来：否则「下游 400」与「下游 400 且没有任何线索」同形
+            format!(
+                "语音{operation}失败：下游返回 HTTP {} 且响应体为空（无下游线索，按 request_summary 归因）",
+                response.status
+            )
+        } else {
+            format!("语音{operation}失败：下游返回 HTTP {}", response.status)
+        },
     );
     if let Some(field) = error.field.as_mut() {
         field.insert("status".to_string(), Value::from(response.status));
@@ -218,7 +266,22 @@ fn ensure_success_status(response: &AudioHttpResponse, operation: &str) -> Resul
             "operation".to_string(),
             Value::String(operation.to_string()),
         );
+        field.insert(
+            "body_state".to_string(),
+            Value::String(
+                if diagnostic_body_is_contentless(&response.body) {
+                    "empty"
+                } else {
+                    "present"
+                }
+                .to_string(),
+            ),
+        );
         field.insert("body".to_string(), Value::String(snippet));
+        field.insert(
+            "request_summary".to_string(),
+            Value::String(request_summary.to_string()),
+        );
     }
     Err(error)
 }
@@ -319,7 +382,17 @@ pub(crate) async fn transcribe(
     let response = send_with_timeout(transport, request, resolve_timeout(provider), "识别").await?;
 
     // 步 3：状态码判定（O4）
-    ensure_success_status(&response, "识别")?;
+    ensure_success_status(
+        &response,
+        "识别",
+        &format!(
+            "model={} declared_format={} bytes={} magic16={}",
+            provider.model_name,
+            ASR_AUDIO_FORMAT,
+            audio.len(),
+            magic16_hex(audio)
+        ),
+    )?;
 
     // 步 4：解码（O5）
     decode_asr_response(&response.body)
@@ -526,7 +599,16 @@ pub(crate) async fn synthesize_stream(
     let AudioHttpStream { status, body } = response;
     if !(200..300).contains(&status) {
         let body = drain_for_diagnosis(body, idle).await;
-        ensure_success_status(&AudioHttpResponse { status, body }, "合成")?;
+        ensure_success_status(
+            &AudioHttpResponse { status, body },
+            "合成",
+            &format!(
+                "model={} voice={} text_chars={}",
+                provider.model_name,
+                provider.config().voice.as_deref().unwrap_or("<unset>"),
+                text.chars().count()
+            ),
+        )?;
         // 理论上不可达（ensure_success_status 对非 2xx 必 Err）；写成显式返回而不是
         // `unreachable!()`，是为了让「未来有人把 2xx 判定改宽」时这里退化成 200 空流
         // 而不是 panic。

@@ -142,6 +142,29 @@ fn asr_provider() -> ModelProviderPo {
     po
 }
 
+/// 固定响应替身：让状态码与响应体由用例指定（`CountingTransport` 恒回 200 成功体）
+#[derive(Debug)]
+struct FixedResponseTransport {
+    status: u16,
+    body: Vec<u8>,
+}
+
+impl FixedResponseTransport {
+    fn new(status: u16, body: Vec<u8>) -> Arc<Self> {
+        Arc::new(Self { status, body })
+    }
+}
+
+#[async_trait]
+impl AudioTransport for FixedResponseTransport {
+    async fn send(&self, _req: AudioHttpRequest) -> Result<AudioHttpResponse> {
+        Ok(AudioHttpResponse {
+            status: self.status,
+            body: self.body.clone(),
+        })
+    }
+}
+
 /// WebM/Opus 的 EBML 魔数 + 填充（**不是** wav）
 fn webm_opus_bytes(len: usize) -> Vec<u8> {
     let mut bytes = vec![
@@ -152,6 +175,110 @@ fn webm_opus_bytes(len: usize) -> Vec<u8> {
         bytes.push(0x7a);
     }
     bytes
+}
+
+// ==================== 400 空体：可诊断性（不是「没有线索」） ====================
+
+/// 下游回 **2 字节 `{}`** 时，错误必须自带归因材料，而不是只留一个状态码
+///
+/// # 这条用例守的是什么
+///
+/// 2026-12-11 实测：ASR 缺 `parameters.format` 与「内容不是可识别语音」返回的是
+/// **同一个** 400 空体。若出站侧只把 `status` 交出去，排障时「下游 400」与
+/// 「下游 400 且毫无线索」在错误体上同形——这正是待办 4 要闭合的那一格。
+///
+/// 三条断言缺一不可：
+/// 1. `body_state == "empty"` —— 把「读到了但是空的」变成一条可判断的事实，
+///    与「诊断没做」区分开；
+/// 2. `request_summary` 带上声明 format 与真实字节魔数 —— 空体场景下这是**唯一**
+///    能二分「声明≠字节（我们自己的债）」与「内容不可识别（素材问题）」的材料；
+/// 3. 错误消息里点明「响应体为空」—— 调用方在日志里看到的不能只是一句 `HTTP 400`。
+#[test]
+fn asr_empty_error_body_is_diagnosable() {
+    let audio = webm_opus_bytes(64);
+    let error = block_on(async {
+        // 空体替身：status 400，body 是 2 字节 `{}`（与真实观测逐字节同形）
+        let fake = FixedResponseTransport::new(400, b"{}".to_vec());
+        let provider = asr_provider();
+        transcribe(fake.as_ref(), &provider, &audio)
+            .await
+            .expect_err("400 必须返回 Err")
+    });
+
+    let field = error.field.as_ref().expect("错误必须带 field");
+
+    assert_eq!(
+        field.get("status").and_then(Value::as_u64),
+        Some(400),
+        "状态码必须原样带出，实际 {error:?}"
+    );
+    assert_eq!(
+        field.get("body_state").and_then(Value::as_str),
+        Some("empty"),
+        "2 字节 `{{}}` 必须被判成 empty 而不是 present，实际 {error:?}"
+    );
+
+    let summary = field
+        .get("request_summary")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    // 声明值与被测音频的真实魔数都要在里面：任缺一个就二分不了
+    assert!(
+        summary.contains(&format!("declared_format={ASR_AUDIO_FORMAT}")),
+        "request_summary 必须带声明 format，实际 {summary:?}"
+    );
+    assert!(
+        summary.contains("magic16=1a45dfa39f4286810142f7810142f281"),
+        "request_summary 必须带真实字节魔数（WebM/Opus EBML 头），实际 {summary:?}"
+    );
+    assert!(
+        summary.contains("bytes=64"),
+        "request_summary 必须带字节数，实际 {summary:?}"
+    );
+
+    assert!(
+        error.msg.contains("响应体为空"),
+        "空体必须自己说出来，实际消息 {:?}",
+        error.msg
+    );
+}
+
+/// 有诊断体的失败，`body_state` 必须是 `present`（防止上一条被「恒 empty」蒙对）
+///
+/// 与上一条组成对照组：只测空体的话，一个把所有响应都标成 `empty` 的实现也能全绿。
+#[test]
+fn non_empty_error_body_is_marked_present() {
+    let audio = webm_opus_bytes(64);
+    let error = block_on(async {
+        let fake = FixedResponseTransport::new(
+            411,
+            br#"{"code":"InvalidParameter","message":"voice not supported"}"#.to_vec(),
+        );
+        let provider = asr_provider();
+        transcribe(fake.as_ref(), &provider, &audio)
+            .await
+            .expect_err("411 必须返回 Err")
+    });
+
+    let field = error.field.as_ref().expect("错误必须带 field");
+    assert_eq!(
+        field.get("body_state").and_then(Value::as_str),
+        Some("present"),
+        "有正文时必须判成 present，实际 {error:?}"
+    );
+    assert!(
+        field
+            .get("body")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .contains("voice not supported"),
+        "诊断体必须被带出来，实际 {error:?}"
+    );
+    assert!(
+        !error.msg.contains("响应体为空"),
+        "有正文时不得误报空体，实际消息 {:?}",
+        error.msg
+    );
 }
 
 // ==================== B9.2 · 四字段留痕（路线①：单测捕获 tracing） ====================
