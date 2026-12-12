@@ -88,7 +88,87 @@ use crate::pkg::policy::{Metrics, Policy, ScorePolicy};
 use crate::pkg::tokens::{estimate_tokens, truncate_to_tokens};
 use crate::service::dal::brain::{BrainDal, dal};
 use common::enums::{ThinkingIntensity, ThinkingScene};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+
+/// 一次唤醒内思考强度的判定状态（图总线槽位的三态）
+///
+/// 判定收敛到「意图之后判一次」后，deliberate / discover / compact 共用同一份
+/// 结论：判过就不再问小脑。`Degraded` 与 `Pending` 必须分开——判过但降级若
+/// 记成 Pending，后续节点会重复调用小脑，省不下决策模型的钱。
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub(crate) enum StrengthVerdict {
+    /// 本轮尚未判定
+    #[default]
+    Pending,
+    /// 判过，拿到最终下发强度（直接复用，不再折算）
+    Selected(ThinkingIntensity),
+    /// 判过但无可用结论（降级），本轮同样不再重复问
+    Degraded,
+}
+
+/// 图总线持有的强度槽位：跨阶段节点复用，一轮判一次；回意图另起一轮
+///
+/// 单独包一层 `Arc<Mutex<_>>` 而不是塞进 `ThinkingOptions`：图总线随 awaken
+/// 图创建、生命周期就是**一次唤醒**；而「回到意图识别」是唤醒内部的**新一轮**，
+/// 回意图时把上一轮 `Selected` 判定结转进 `carried`、verdict 打回 `Pending`。
+///
+/// 两个值各管一件事（2026-12-12 AMan 拍板）：
+/// - `carried` 只给新轮 **intent 审题**用：`max(carried, base)`，防「上一轮判深了、
+///   有新输入反而审题变浅」。审题不判小脑、只读这个值。
+/// - 新轮 **deliberate 执行**时小脑带完整历史消息重新判一次，判出什么就存什么
+///   （`Selected(new)` 直接覆盖 verdict，**不与 carried 比大小**）——新判定本身
+///   已含旧输入+新输入，是更完整的结论；后续同轮 discover/compact 全量复用它。
+///
+/// 透传给 run_think_loop 时不碰 `runtime`（那个字段控制 poll_round 拓扑，
+/// discover / compact 不能开）。
+#[derive(Debug, Clone, Default)]
+pub(crate) struct StrengthSlot {
+    /// 本轮判定状态：Pending / Selected / Degraded
+    verdict: Arc<Mutex<StrengthVerdict>>,
+    /// 上一轮（回意图前）deliberate 的判定值，只供新轮 intent 审题取 max
+    carried: Arc<Mutex<Option<ThinkingIntensity>>>,
+}
+
+impl StrengthSlot {
+    pub(crate) fn verdict(&self) -> StrengthVerdict {
+        self.verdict
+            .lock()
+            .map(|g| *g)
+            .unwrap_or(StrengthVerdict::Degraded)
+    }
+
+    pub(crate) fn record(&self, verdict: StrengthVerdict) {
+        if let Ok(mut guard) = self.verdict.lock() {
+            *guard = verdict;
+        }
+    }
+
+    /// 读取上一轮结转值（回意图前的 deliberate 判定）；首轮为 `None`
+    pub(crate) fn carried(&self) -> Option<ThinkingIntensity> {
+        self.carried.lock().map(|g| *g).unwrap_or(None)
+    }
+
+    /// 回意图 = 新轮次：把上一轮 `Selected(v)` 结转到 `carried`、verdict 打回 Pending。
+    ///
+    /// - `Selected(v)` → 继承 v（新轮 intent 用 `max(v, base)` 审题）。
+    /// - `Degraded` → 清成 None（上一轮判过但不可用，不继承降级结论）。
+    /// - `Pending` → 保留 carried 原值：连续两次 reinterpret 而中间没 deliberate
+    ///   时不丢更早的有效判定（本轮没判过，"上一轮有效判定"仍是更早结转的值）。
+    /// - 结转后 verdict 归 Pending ⇒ 新轮 deliberate 重新判一次并覆盖 verdict。
+    pub(crate) fn carry_to_new_round(&self) {
+        let prev = match self.verdict() {
+            StrengthVerdict::Selected(v) => Some(v),
+            _ => None,
+        };
+        // Pending 表示本轮没判过：保留更早的 carried，不覆盖成 None
+        if self.verdict() != StrengthVerdict::Pending
+            && let Ok(mut guard) = self.carried.lock()
+        {
+            *guard = prev;
+        }
+        self.record(StrengthVerdict::Pending);
+    }
+}
 
 /// 场景标识（日志 / 计量口径，也是 qid 命名空间前缀）
 pub const SCENE: &str = "thinking_strength";
@@ -262,7 +342,7 @@ fn scene_importance(thought: ThinkingScene) -> &'static str {
         }
         ThinkingScene::Compact => "中：输入规模是主要负担，要求信息保全；系统默认不额外加减",
         ThinkingScene::Settle => {
-            "高：无人值守地归纳知识节点、关系与可复用技能，需要关联与抽象；系统默认建议 +30，请按本次队列规模与要点判断是否真需要"
+            "高：无人值守地归纳知识节点、关系与可复用技能，需要关联与抽象；系统默认建议 +50，请按本次队列规模与要点判断是否真需要"
         }
         ThinkingScene::Reflex => {
             "中：旁路反思既要产出可解析的游戏 / 技能配置产物，也可能做战术战略复盘与脚本辅助；深度由本次任务决定，轮次走 Agent 配置；系统默认不额外加减"
@@ -486,6 +566,22 @@ impl StrengthSelection {
             latency_ms,
             degraded: Some(degraded),
         }
+    }
+}
+
+/// 意图阶段（Phase 1）的审题强度：回意图重入时取 `max(carried, base)`。
+///
+/// `carried` 是上一轮 deliberate 的判定值（回意图时由槽结转）；首轮无 carried
+/// ⇒ 退回配置基准。取更大值是怕上一轮判低了导致重新审题反而降级——用户否定
+/// 意图要重来，审题深度至少不该比上一轮浅。**仅用于审题**：新轮 deliberate
+/// 判出的值是更完整的结论，直接覆盖、不再与本值比大小。
+pub(crate) fn intent_strength(
+    carried: Option<ThinkingIntensity>,
+    base: ThinkingIntensity,
+) -> ThinkingIntensity {
+    match carried {
+        Some(v) if v.score() >= base.score() => v,
+        _ => base,
     }
 }
 

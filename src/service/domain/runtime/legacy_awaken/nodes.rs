@@ -924,6 +924,7 @@ impl ThinkNode for DeliberateNode {
                 thinking_intensity_offset,
                 usage: Arc::clone(&self.usage),
                 runtime: Some(input.runtime()),
+                strength_slot: input.runtime().strength_slot(),
             })
             .await;
 

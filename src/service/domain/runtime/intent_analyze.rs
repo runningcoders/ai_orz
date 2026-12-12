@@ -31,6 +31,12 @@ pub(crate) struct IntentPhaseInput<'a> {
     pub seed: Option<&'a std::sync::Mutex<Option<Vec<ChatMessage>>>>,
     /// 本唤醒已吸收消息携带的附件引用，合并进锚点视觉输入（首次识别为空）
     pub extra_attachment_ids: &'a [String],
+    /// 强度判定槽（仅回意图重入时由 awaken 图传入）
+    ///
+    /// 回意图 = 新轮次：槽里的 `carried` 是上一轮 deliberate 的判定值，审题阶段
+    /// 用 `max(carried, base)`，不重新判小脑。首轮意图没有上一轮，传 `None`，
+    /// 退回配置基准。
+    pub strength: Option<&'a super::thinking_strength::StrengthSlot>,
 }
 
 /// 零信息量输入的意图结论：**不拆词、不检索、不进大脑**，只给 Phase 2 留一句
@@ -138,21 +144,23 @@ impl RuntimeDomainImpl {
         // IntentAnalyze 是 awaken 的 Phase 1 子流程，但同样是一个完整的 think_loop，
         // 需要独立的 think_runtime（覆盖 awaken 的，awaken 循环中会重新设置）
         let think_runtime = init_think_runtime(agent, trace_id);
-        let think_result = self
-            .run_think_loop(
-                ThinkLoopParams::new(
-                    ctx.clone(),
-                    agent,
-                    ThinkingScene::IntentAnalyze,
-                    trace_id,
-                    initial_messages,
-                    &tool_descriptors,
-                )
-                .with_brain_dal(self.brain_dal_handle())
-                .with_rounds(config_resolve::intent_analyze_max_rounds(agent), 0)
-                .with_monitoring(&think_runtime),
-            )
-            .await?;
+        let mut params = ThinkLoopParams::new(
+            ctx.clone(),
+            agent,
+            ThinkingScene::IntentAnalyze,
+            trace_id,
+            initial_messages,
+            &tool_descriptors,
+        )
+        .with_brain_dal(self.brain_dal_handle())
+        .with_rounds(config_resolve::intent_analyze_max_rounds(agent), 0)
+        .with_monitoring(&think_runtime);
+        // 回意图重入：带上强度槽，让 IntentAnalyze 场景读 carried 算 max(carried, base)。
+        // 首轮没有槽（lifecycle/intent.rs 传 None），退回配置基准。
+        if let Some(slot) = extra.strength {
+            params = params.with_strength_slot(slot);
+        }
+        let think_result = self.run_think_loop(params).await?;
 
         // 9. 取最终回答文本
         let final_text = match think_result {

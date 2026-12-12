@@ -587,6 +587,7 @@ impl RuntimeDomainImpl {
     /// [`CompactOutcome`]。压缩失败不向上抛错 —— 它不该阻断主流程，调用方按需降级。
     ///
     /// 不接收 `brain`：压缩循环内部与 run_think_loop 一致地从 `agent.brain` 解析。
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn compact_context(
         &self,
         ctx: RequestContext,
@@ -595,6 +596,7 @@ impl RuntimeDomainImpl {
         parent_trace_id: &str,
         trace_ids: &[String],
         mode: CompactMode,
+        strength_slot: &super::thinking_strength::StrengthSlot,
     ) -> Result<CompactOutcome> {
         // 场景与回复形态都由入口类型决定，避免拼出不一致的组合
         let scene = mode.scene();
@@ -666,7 +668,8 @@ impl RuntimeDomainImpl {
                 )
                 .with_brain_dal(self.brain_dal_handle())
                 .with_rounds(max_rounds, 0)
-                .with_monitoring(&think_runtime),
+                .with_monitoring(&think_runtime)
+                .with_strength_slot(strength_slot),
             )
             .await;
 
@@ -763,6 +766,7 @@ impl RuntimeCompaction for RuntimeDomainImpl {
         parent_trace_id: &str,
         trace_ids: &[String],
         mode: CompactMode,
+        strength_slot: &super::thinking_strength::StrengthSlot,
     ) -> Result<CompactOutcome> {
         RuntimeDomainImpl::compact_context(
             self,
@@ -772,6 +776,7 @@ impl RuntimeCompaction for RuntimeDomainImpl {
             parent_trace_id,
             trace_ids,
             mode,
+            strength_slot,
         )
         .await
     }

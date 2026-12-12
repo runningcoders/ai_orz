@@ -565,6 +565,7 @@ pub(crate) trait RuntimeThink: Send + Sync {
 /// 上下文压缩 trait
 #[async_trait]
 pub(crate) trait RuntimeCompaction: Send + Sync {
+    #[allow(clippy::too_many_arguments)]
     async fn compact_context(
         &self,
         ctx: RequestContext,
@@ -573,6 +574,7 @@ pub(crate) trait RuntimeCompaction: Send + Sync {
         parent_trace_id: &str,
         trace_ids: &[String],
         mode: compaction::CompactMode,
+        strength_slot: &crate::service::domain::runtime::thinking_strength::StrengthSlot,
     ) -> Result<compaction::CompactOutcome>;
 }
 

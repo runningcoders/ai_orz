@@ -16,6 +16,7 @@ use common::error::{Result, err};
 use super::RoundCollected;
 use super::inbox::{CollectOutcome, InboxState, InjectedMessage, collect_with_dal};
 use super::inbox_relevance::InboxJudgeContext;
+use super::thinking_strength::StrengthSlot;
 use crate::models::brain::Brain;
 use crate::models::cortex_types::ChatMessage;
 use crate::models::produced_resource::ProducedResource;
@@ -73,6 +74,9 @@ pub(crate) struct GraphRuntime {
     compaction: Mutex<CompactionSlot>,
     /// Phase 1 初始消息快照槽：intent 写、Prepare 读走、poll 偷看
     intent_seed: Mutex<Option<Vec<ChatMessage>>>,
+    /// 本轮思考强度判定结果：deliberate 判一次写入，discover / compact 复用
+    /// （三态见 `StrengthVerdict`；锁中毒按「已降级」处理，杜绝重复问小脑）
+    strength: StrengthSlot,
 }
 
 impl std::fmt::Debug for GraphRuntime {
@@ -91,6 +95,7 @@ impl std::fmt::Debug for GraphRuntime {
             .field("retrieval", &self.retrieval)
             .field("retrieve_searches", &self.retrieve_searches)
             .field("compaction", &self.compaction)
+            .field("strength", &self.strength)
             .finish()
     }
 }
@@ -110,7 +115,19 @@ impl GraphRuntime {
             retrieve_searches: AtomicUsize::new(0),
             compaction: Mutex::new(CompactionSlot::default()),
             intent_seed: Mutex::new(None),
+            strength: StrengthSlot::default(),
         }
+    }
+
+    /// 本轮强度判定槽（节点 / 后端透传用，Clone 即共享同一把锁）
+    pub(crate) fn strength_slot(&self) -> StrengthSlot {
+        self.strength.clone()
+    }
+
+    /// 回意图 = 新轮次：上一轮判定结转到 carried、verdict 打回 Pending，
+    /// 让新轮 intent 用 `max(carried, base)` 审题、deliberate 重新判一次。
+    pub(crate) fn carry_strength_to_new_round(&self) {
+        self.strength.carry_to_new_round();
     }
 
     /// 已检索词快照（差集输入）；锁中毒取旧值继续

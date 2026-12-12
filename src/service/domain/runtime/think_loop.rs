@@ -329,6 +329,7 @@ impl RuntimeDomainImpl {
             think_runtime,
             progress,
             thinking_intensity_offset,
+            strength_slot,
             usage,
             runtime,
             reflex_inbox,
@@ -439,63 +440,33 @@ impl RuntimeDomainImpl {
                 _ => None,
             });
 
-            // ---- 思考强度：小脑给相对偏移、按配置基准折算成 0–100 分 ----
+            // ---- 思考强度：一轮只判一次，判完写图总线槽，后续阶段节点复用 ----
             //
-            // 2026-11-12：不再凭空判绝对值覆盖管理员配置（实测 100 被判成 46）。
-            // 题面带着当前基准出门，`select` 折算回绝对强度；这里只记「选了什么、
-            // 有没有生效」，不让它静默失效。
-            // 降级（无小脑 / 失败 / 超时）→ None，退回原逻辑（意图确定性偏移）。
-            // 分数是否真正下发由 `resolve_call_options` 里的 Provider 能力开关裁定。
-            let thinking_strength = if brain.cerebellum.is_some() {
-                let provider_capable = brain
-                    .model_provider()
-                    .is_some_and(|po| po.supports_thinking_intensity());
-                // 节点现场直接取自本循环入参：消息序列、工具面、轮次进度、意图
-                // 动态偏移与强制值。小脑不再只凭「最后一条 User 文本」猜整个任务。
-                let selection = thinking_strength::select_with_default_dao(
-                    &ctx,
-                    &brain,
-                    scene,
-                    last_user_text.as_deref(),
-                    thinking_strength::StrengthNodeContext {
-                        messages: &messages,
-                        tool_count: tool_descriptors.len(),
-                        start_round,
-                        max_rounds,
-                        dynamic_offset: thinking_intensity_offset,
-                    },
-                )
-                .await;
-                // 值域分列：`degraded` 由 select 按**真实成因**给出
-                // （无用户消息 / 配额耗尽 / 无 provider / 超时 / 调用失败 /
-                //  无可用答案 / 分数坏），不再一律折叠成 no_usable_answer
-                match selection.choice {
-                    Some(choice) => {
-                        scope.cerebellum(ThinkTraceCerebellum::new(
-                            thinking_strength::trace_scene(scene),
-                            choice.strength.score().to_string(),
-                            Some(choice.confidence),
-                            None,
-                            provider_capable,
-                            selection.latency_ms,
-                        ));
-                        Some(choice.strength)
-                    }
-                    None => {
-                        scope.cerebellum(ThinkTraceCerebellum::new(
-                            thinking_strength::trace_scene(scene),
-                            "fallback",
-                            None,
-                            selection.degraded,
-                            false,
-                            selection.latency_ms,
-                        ));
-                        None
-                    }
-                }
-            } else {
-                None
-            };
+            // 2026-12-12 AMan 拍板：强度判定挪到意图识别之后，每轮只花一次决策
+            // 模型调用。分四种口径：
+            // - 意图识别：不判。首轮用配置基准；回意图新轮读槽的 carried，用
+            //   max(carried, base) 审题（上一轮判深了不因新输入变浅）；直答轮在
+            //   意图阶段就短路，连这里都不进，零判定；
+            // - 睡眠：不判，用配置基准 + 场景偏移 +50 兜底（大脑最活跃的时候）；
+            // - awaken 主链（deliberate / discover / 图内 compact）：槽里已判过
+            //   就直接复用（含降级态，绝不重复问），首次判完写入槽；回意图时
+            //   carried 结转、verdict 打回 Pending ⇒ 新轮 deliberate 重判并覆盖；
+            // - Reflex / 无槽独立场景：每次 think loop 各判一次（Reflex 每次唤醒
+            //   实际情况不同，判定仍有价值）。
+            let thinking_strength = resolve_thinking_strength(
+                &ctx,
+                &brain,
+                scene,
+                last_user_text.as_deref(),
+                &messages,
+                tool_descriptors.len(),
+                start_round,
+                max_rounds,
+                thinking_intensity_offset,
+                strength_slot.as_ref(),
+                &scope,
+            )
+            .await;
             // 提取模型提供商信息（入口日志用；事件发布由轮级节点自行取）
             let model_provider_id = brain.model_provider().map(|po| po.id.clone());
             // 本次循环可用轮次 = max_rounds - start_round
@@ -606,6 +577,131 @@ impl RuntimeDomainImpl {
             }
         }
     }
+}
+
+/// 本次 think loop 的思考强度裁决：一轮只判一次，判完写槽供后续节点复用
+///
+/// # 四种口径（2026-12-12 AMan 拍板）
+/// - `IntentAnalyze`：不判小脑。首轮用配置基准；回意图重入（新轮次）带槽时用
+///   `max(carried, base)` 审题——`carried` 是上一轮 deliberate 的判定值，取更大
+///   值防「上一轮判深了、有新输入反而审题变浅」。只用于审题，不写槽。
+/// - `Settle`：不判。睡眠用基准 + 场景偏移（+50）。降级口径走
+///   [`think_round::runner::resolve_call_options`] 的 `fallback`，即
+///   `base + scene.fixed + dynamic`。
+/// - awaken 主链（带了 `slot`）：槽里 `Selected` / `Degraded` 都直接复用，
+///   绝不二次调用小脑；只有 `Pending` 才判一次并写入。判出的新值直接覆盖 verdict
+///   （不与 carried 比大小——新判定已含旧输入+新输入，是更完整的结论）。回意图
+///   时 `carry_to_new_round` 结转到 carried、verdict 打回 Pending ⇒ 新轮 deliberate
+///   重新判一次，同轮 discover/compact 复用新值。
+/// - Reflex / 无槽场景：每次各判一次（独立生命周期，没有跨阶段槽位）。
+///
+/// trace 口径：判了才写一条 `thinking_strength.*`；复用 / 跳过不写，避免
+/// 看板把「一次判定被用三次」误读成三次判定。
+#[allow(clippy::too_many_arguments)]
+async fn resolve_thinking_strength(
+    ctx: &crate::pkg::RequestContext,
+    brain: &crate::models::brain::Brain,
+    scene: common::enums::ThinkingScene,
+    last_user_text: Option<&str>,
+    messages: &[ChatMessage],
+    tool_count: usize,
+    start_round: usize,
+    max_rounds: usize,
+    dynamic_offset: i32,
+    slot: Option<&thinking_strength::StrengthSlot>,
+    scope: &crate::service::domain::runtime::think_trace::TraceSink,
+) -> Option<common::enums::ThinkingIntensity> {
+    use common::enums::ThinkingScene;
+    use thinking_strength::StrengthVerdict;
+
+    // 意图识别（Phase 1）：不判小脑、也不碰 verdict。
+    // - 回意图重入（新轮次）带了槽：用 max(carried, base) 审题，其中 carried 是
+    //   上一轮 deliberate 的判定值（由 poll 回意图时结转）。取更大值是怕上一轮
+    //   判低了导致重新审题反而降级——用户否定了意图，审题至少不该比上轮浅。
+    // - 首轮没有槽 / carried 为空：返回 None，走 resolve_call_options 的 base fallback。
+    // ⚠️ 必须在 verdict 复用之前：意图阶段永远只看 carried，绝不复用上一轮 verdict
+    //    （回意图时 verdict 已由 carry_to_new_round 打成 Pending）。
+    if scene == ThinkingScene::IntentAnalyze {
+        let base = thinking_strength::strength_base(brain);
+        return Some(thinking_strength::intent_strength(
+            slot.and_then(|slot| slot.carried()),
+            base,
+        ));
+    }
+
+    // 睡眠：不判，留给 resolve_call_options 的 fallback（基准 + 场景偏移 +50）
+    if scene == ThinkingScene::Settle {
+        return None;
+    }
+
+    // 已判过（含降级）→ 直接复用，不再问小脑。槽位存在即代表 awaken 主链。
+    if let Some(slot) = slot {
+        match slot.verdict() {
+            StrengthVerdict::Selected(v) => return Some(v),
+            StrengthVerdict::Degraded => return None,
+            StrengthVerdict::Pending => {}
+        }
+    }
+
+    // 无小脑：零调用，也不写 trace（「第 0 案」已在入口记账）
+    if brain.cerebellum.is_none() {
+        if let Some(slot) = slot {
+            slot.record(StrengthVerdict::Degraded);
+        }
+        return None;
+    }
+
+    let provider_capable = brain
+        .model_provider()
+        .is_some_and(|po| po.supports_thinking_intensity());
+    let selection = thinking_strength::select_with_default_dao(
+        ctx,
+        brain,
+        scene,
+        last_user_text,
+        thinking_strength::StrengthNodeContext {
+            messages,
+            tool_count,
+            start_round,
+            max_rounds,
+            dynamic_offset,
+        },
+    )
+    .await;
+
+    let result = match selection.choice {
+        Some(choice) => {
+            scope.cerebellum(ThinkTraceCerebellum::new(
+                thinking_strength::trace_scene(scene),
+                choice.strength.score().to_string(),
+                Some(choice.confidence),
+                None,
+                provider_capable,
+                selection.latency_ms,
+            ));
+            Some(choice.strength)
+        }
+        None => {
+            scope.cerebellum(ThinkTraceCerebellum::new(
+                thinking_strength::trace_scene(scene),
+                "fallback",
+                None,
+                selection.degraded,
+                false,
+                selection.latency_ms,
+            ));
+            None
+        }
+    };
+
+    // 只在首次判定写槽；Selected / Degraded 三态都落，后续节点据此复用
+    if let Some(slot) = slot {
+        slot.record(match result {
+            Some(v) => StrengthVerdict::Selected(v),
+            None => StrengthVerdict::Degraded,
+        });
+    }
+    result
 }
 
 /// 「第 0 案」记账 scene：小脑**装配为空**时的留痕归类

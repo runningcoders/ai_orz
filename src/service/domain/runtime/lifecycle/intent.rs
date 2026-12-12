@@ -74,6 +74,7 @@ impl AgentLifecycle for IntentLifecycle {
                     revision: None,
                     seed: None,
                     extra_attachment_ids: &[],
+                    strength: None,
                 },
             )
             .await?;
