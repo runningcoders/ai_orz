@@ -32,8 +32,18 @@ serde_json = "1.0"
 # 五期 C6 追加 2 个（通话 WS 客户端）：WebSocket 连接与 send_with_u8_array 上行二进制
 # 音频帧 / BinaryType 供 set_binary_type（下行只收文本帧，故不是必需但显式声明免得
 # 将来收二进制时才发现缺）。二者同样是 web-sys 既有 feature 开关，非新增 crate 依赖。
+# 五期 C8 追加 2 个（通话控制面板）：GainNode 声音开关落点（source 接 gain、gain 接
+# destination，静音即 gain=0.0，故必须有它才能在不中断播放的前提下关声）/
+# MediaStreamTrack 麦克风开关落点（get_audio_tracks() 的元素要 dyn_into 成它才能设
+# enabled，轨道级静音，不重启 MediaRecorder 也就不会产生新段号）/
+# AudioParam 是 GainNode::gain() 的返回类型（set_value 设 0.0/1.0 的落点，缺它
+# 上面那个 GainNode feature 拿到手也调不动）/ AudioContextState 是
+# AudioContext::state() 的返回类型——「点了没声」时要靠它区分「context 还停在
+# suspended（权限/autoplay 未解锁）」与「GainNode 接线错」，两类根因同一症状，
+# 没有这个读数就只能靠猜。
+# 四者同样是 web-sys 既有 feature 开关，非新增 crate 依赖。
 # web-sys 0.3.103 自带对应绑定，无需新增 crate 依赖。
-web-sys = { version = "0.3.103", features = ["AudioContext", "AudioBuffer", "AudioBufferSourceNode", "AudioDestinationNode", "AudioNode", "AudioScheduledSourceNode", "AnalyserNode", "MediaStream", "MediaStreamAudioSourceNode", "MediaDevices", "MediaRecorder", "MediaRecorderOptions", "BlobEvent", "MediaStreamConstraints", "Window", "Performance", "Storage", "EventSource", "MessageEvent", "Event", "Request", "RequestInit", "RequestCredentials", "Response", "FormData", "HtmlInputElement", "FileList", "File", "Blob", "BlobPropertyBag", "HtmlElement", "Navigator", "Clipboard", "MediaQueryList", "MediaQueryListEvent", "HtmlCanvasElement", "CanvasRenderingContext2d", "CanvasGradient", "Element", "DomRect", "TextMetrics", "HtmlDialogElement", "MouseEvent", "ClipboardEvent", "DataTransfer", "FileReader", "History", "WebSocket", "BinaryType"] }
+web-sys = { version = "0.3.103", features = ["AudioContext", "AudioBuffer", "AudioBufferSourceNode", "AudioDestinationNode", "AudioNode", "AudioScheduledSourceNode", "AnalyserNode", "MediaStream", "MediaStreamAudioSourceNode", "MediaDevices", "MediaRecorder", "MediaRecorderOptions", "BlobEvent", "MediaStreamConstraints", "GainNode", "MediaStreamTrack", "AudioParam", "AudioContextState", "Window", "Performance", "Storage", "EventSource", "MessageEvent", "Event", "Request", "RequestInit", "RequestCredentials", "Response", "FormData", "HtmlInputElement", "FileList", "File", "Blob", "BlobPropertyBag", "HtmlElement", "Navigator", "Clipboard", "MediaQueryList", "MediaQueryListEvent", "HtmlCanvasElement", "CanvasRenderingContext2d", "CanvasGradient", "Element", "DomRect", "TextMetrics", "HtmlDialogElement", "MouseEvent", "ClipboardEvent", "DataTransfer", "FileReader", "History", "WebSocket", "BinaryType"] }
 wasm-bindgen = "0.2"
 tracing = "0.1"
 common = { path = "../common" }

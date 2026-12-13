@@ -22,8 +22,8 @@ use common::api::voice::AudioChunk;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 use web_sys::{
-    AnalyserNode, AudioBuffer, AudioBufferSourceNode, AudioContext, MediaRecorder,
-    MediaRecorderOptions, MediaStream, MediaStreamAudioSourceNode,
+    AnalyserNode, AudioBuffer, AudioBufferSourceNode, AudioContext, GainNode, MediaRecorder,
+    MediaRecorderOptions, MediaStream, MediaStreamAudioSourceNode, MediaStreamTrack,
 };
 
 use super::player::PlayQueue;
@@ -77,18 +77,98 @@ pub struct Player {
     queue: PlayQueue,
     /// 正在发声的 source。打断时就是它被 `stop()`
     current: Option<AudioBufferSourceNode>,
+    /// 输出增益节点（五期 C8 声音开关）：`source → gain → destination`。
+    ///
+    /// ⚠️ 这里是**唯一**能让下行「本地无声但播放继续」的落点：把 gain 设 0.0
+    /// 而不是 `clear()`，队列与正在播的 source 全部保留 —— 关声不丢块、不打断。
+    gain: GainNode,
+    /// 当前是否静音（与 `gain` 的实际取值同源，不另存第二份真值）
+    muted: bool,
 }
 
 impl Player {
     /// 建一个接到扬声器的播放器
+    /// ⚠️ **本函数不 resume `AudioContext`**（2026-12-13 技术负责人裁定）。
+    ///
+    /// Chrome 的 autoplay 策略下 `AudioContext` 创建即 `suspended`，不 `resume()`
+    /// 就不出声。但 resume **必须发生在用户手势的调用栈内**才可靠，而本函数的
+    /// 调用点不止手势路径。若在这里静默 resume：① 失败后无人知晓，`state` 仍是
+    /// `suspended` 而调用方以为已解锁；② 排「点了没声」时会先怀疑 gain 接线，
+    /// 实际根因在 context —— 两套真相。
+    ///
+    /// ⇒ 解锁由调用方在手势路径显式调 [`Self::resume_in_gesture`]，`state()` 读数
+    /// 因此始终反映真实解锁状态。
     pub fn new() -> Result<Self, RuntimeError> {
         let ctx =
             AudioContext::new().map_err(|e| RuntimeError::AudioContextUnavailable(js_err(e)))?;
+        // gain 现在就建好并接上 destination：这样 `play_next` 只需 source→gain，
+        // 开关声音不必重建音频图，也就不可能在某次切换时漏接一段音频。
+        let gain = ctx
+            .create_gain()
+            .map_err(|e| RuntimeError::GraphBuildFailed(js_err(e)))?;
+        gain.connect_with_audio_node(&ctx.destination())
+            .map_err(|e| RuntimeError::GraphBuildFailed(js_err(e)))?;
+        gain.gain().set_value(1.0);
         Ok(Self {
             ctx,
             queue: PlayQueue::new(),
             current: None,
+            gain,
+            muted: false,
         })
+    }
+
+    /// 在手势路径解锁 `AudioContext`（await 一次）。
+    ///
+    /// 返回 `bool`：`true` = 已 running，`false` = 仍在 suspended。
+    /// **返回值必须被消费**（记日志 / 显示提示），不许 `let _ =` 丢掉 ——
+    /// 解锁失败若不落痕，就会变成「门禁全绿但不出声」。
+    ///
+    /// ⚠️ 失败**不阻断启动**：麦克风与上行链路与能否出声无关，静音运行
+    /// 也比整条通话起不来强。调用方据返回值只决定「要不要提示」。
+    pub async fn resume_in_gesture(&self) -> bool {
+        let promise = match self.ctx.resume() {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!(error = %js_err(e), "AudioContext.resume() 调用失败");
+                return false;
+            }
+        };
+        match wasm_bindgen_futures::JsFuture::from(promise).await {
+            Ok(_) => {
+                let state = self.ctx.state();
+                let running = state == web_sys::AudioContextState::Running;
+                tracing::debug!(?state, running, "AudioContext 解锁结果");
+                running
+            }
+            Err(e) => {
+                tracing::warn!(error = %js_err(e), "AudioContext.resume() 被拒（多半缺用户手势）");
+                false
+            }
+        }
+    }
+
+    /// 当前 `AudioContext` 状态（诊断「点了没声」：suspended ⇒ 根因在解锁，
+    /// 不在这里就是 gain 接线）
+    pub fn context_state(&self) -> web_sys::AudioContextState {
+        self.ctx.state()
+    }
+
+    /// 声音开关：`true` = 静音，`false` = 正常出声。
+    ///
+    /// **只改 gain，不碰队列与 current** —— 这就是 AC4「下行不中断、不丢块」
+    /// 的实现口径：静音期间 `queued()` 与播放计数必须连续。
+    /// 返回切换后的静音态（与内部字段同源）。
+    pub fn set_output_muted(&mut self, muted: bool) -> bool {
+        self.gain.gain().set_value(if muted { 0.0 } else { 1.0 });
+        self.muted = muted;
+        tracing::debug!(muted, "下行输出增益已切换");
+        muted
+    }
+
+    /// 当前是否静音
+    pub fn is_output_muted(&self) -> bool {
+        self.muted
     }
 
     /// 队列入队；返回 `false` 表示是终结帧（不入队，只表示流结束）
@@ -135,8 +215,11 @@ impl Player {
             .create_buffer_source()
             .map_err(|e| RuntimeError::GraphBuildFailed(js_err(e)))?;
         source.set_buffer(Some(&buffer));
+        // 接 gain 而不是直接接 destination（五期 C8 声音开关的唯一接线点）。
+        // gain 本身已常驻接在 destination 上（见 `Player::new`），所以这一行
+        // 既不重建图也不改任何状态：改一次静态接线，换来运行时可静音。
         source
-            .connect_with_audio_node(&self.ctx.destination())
+            .connect_with_audio_node(&self.gain)
             .map_err(|e| RuntimeError::GraphBuildFailed(js_err(e)))?;
         // AudioScheduledSourceNode::start 由 AudioBufferSourceNode 转发
         source
@@ -355,6 +438,43 @@ impl MicCapture {
                 "采集器旧 recorder / 闭包已解绑并回收"
             );
         }
+    }
+
+    /// 麦克风开关（五期 C8）：`true` = 收音，`false` = 静音。
+    ///
+    /// 走**轨道级** `MediaStreamTrack::set_enabled`，不重启 `MediaRecorder`、
+    /// 不产生新段号、不动 `start_recorder` 的闭包 —— 关掉再打开不需要重连，
+    /// 段号也不跳变。
+    ///
+    /// ⚠️ **已知边界（有意选择，不是缺陷）**：`enabled=false` 后
+    /// `MediaRecorder` **仍会按 timeslice 吐分片**，只是分片里是静音数据
+    /// （**不是零字节**，所以 `start_recorder` 里那条 `blob.size() <= 0.0`
+    /// 过滤拦不住它）。服务端会收到静音段，但 VAD 判静音不会产出 final 转写。
+    /// 换来的是「关了再开不用重连、不产生段号跳变」。
+    ///
+    /// 返回是否成功设到了至少一条音频轨（`false` = 流里没有音频轨，或全部
+    /// `dyn_into` 失败 —— 此时开关在 UI 上必须显示失败，不许假装已静音）。
+    ///
+    /// 未真机验证：轨道级静音的实际生效时机与浏览器实现相关，本模块内所有
+    /// 媒体调用都需真机联调确认。
+    pub fn set_mic_enabled(&mut self, enabled: bool) -> bool {
+        let tracks = self.stream.get_audio_tracks();
+        let mut applied = 0usize;
+        for i in 0..tracks.length() {
+            // `js_sys::Array::get` 越界返回 `undefined` 而不是 `Option`，
+            // 所以「取不到」表现为 `dyn_into` 失败 —— 两者合并成一条 continue。
+            let Ok(track) = tracks.get(i).dyn_into::<MediaStreamTrack>() else {
+                continue;
+            };
+            track.set_enabled(enabled);
+            applied += 1;
+        }
+        if applied == 0 {
+            tracing::warn!(enabled, "麦克风开关：流里没有可用音频轨");
+        } else {
+            tracing::debug!(enabled, applied, "麦克风开关已切换（轨道级，未重启采集器）");
+        }
+        applied > 0
     }
 
     /// 底层流（调试 / 后续接 AEC 时用）

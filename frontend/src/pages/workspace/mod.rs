@@ -83,7 +83,7 @@ mod scene;
 mod source;
 
 use helpers::{
-    RUNTIME_METRICS_WINDOW_MINUTES, context_agent_filter, entry_scene_agent,
+    EntryScene, RUNTIME_METRICS_WINDOW_MINUTES, context_agent_filter, entry_scene_agent,
     entry_scene_from_query, filter_in_context, private_chat_participants, reflex_target_from_query,
     resolve_chat_context, view_from_query, view_to_query, voice_panel_visible,
 };
@@ -1034,8 +1034,24 @@ pub fn Workspace(view: Option<String>) -> Element {
                 // ⚠️ 判据是 `agent_voice_scene`（场景 + 场景主体）而**不是** `agent_focus`
                 // （视图是不是 AgentDetail）。后者会把语音条挂到消息入口上——那正是
                 // 「专注被绑到视图位置」的名实不符连带后果（F1-2）。
+                // 层级：**抬面板层**而不是改 dock 的布局档位。
+                //
+                // 实测层级表（本页最高 z-30）：
+                //   mod.rs:985  z-0   背景层
+                //   dock.rs:456 z-10  话题浮层 / dock.rs:588 z-20 thread 浮层
+                //   dock.rs:479 z-30  下拉浮层 / dock.rs:1107 z-30 focus 全屏层
+                // 面板原在 z-20，被 focus 全屏层（`bg-base-100/95 backdrop-blur`）
+                // 整块盖住 —— 这正是「点通话后只看到右上角露出一条细边」的根因。
+                // 抬到 z-40 后 `FocusScenePanel`（自身无 z 声明、活在 z-30 层内）
+                // 同样在面板之下，不会反压回来。
+                //
+                // ⚠️ 不走「call 场景传非 focus 布局档」那条路：非 focus 档的
+                // `ChatMessageList` 只渲染最后 3 条（`rev().take(3)`）、96px 高、
+                // `max-h-24 overflow-hidden` + 淡出 mask，还会带出左下 Agent 卡与
+                // 右下占位 —— 那是底部横幅提示条，不构成「保留转写」。
+                // `focus` 实参保持 `agent_focus` 原样。
                 if agent_voice_scene {
-                    div { class: "absolute right-4 top-4 z-20",
+                    div { class: "absolute right-4 top-4 z-40",
                         // 场景主体 == 视图主体（`voice_panel_visible` 第 3 条已保证），
                         // 故这里用的是 `scene_agent` 而不是 `focus_agent_id`：
                         // 语音「说给谁」由**入口**定，不由当前点开哪个席位定。
@@ -1043,11 +1059,22 @@ pub fn Workspace(view: Option<String>) -> Element {
                         // 兜底空串只是「让编译器满意」——面板到不了这条路径。
                         VoicePanel {
                             agent_id: scene_agent.unwrap_or_default().to_string(),
+                            // 通话面板里的「任务 xxx」点击跳转：本组件不碰路由类型，
+                            // 由页面壳包装成 `WorkspaceView::TaskDetail`。
+                            on_navigate: Some(EventHandler::new(move |task_id: String| {
+                                navigator.push(Route::Workspace {
+                                    view: view_to_query(&WorkspaceView::TaskDetail(task_id)),
+                                });
+                            })),
                         }
                     }
                 }
 
                 // === 底部横幅（MMORPG 式：左下 Agent 卡 / 中间对话框 / 右下预留，左右通透） ===
+                //
+                // 末位实参是 `hide_composer`（AC5：call 场景不画输入区，只藏输入、
+                // 保留消息列表）。判据是「场景是不是 Call」，而 `focus` 实参
+                // **保持 `agent_focus` 原样**（布局档位不动，层级问题已由面板 z-40 解决）。
                 {dock::bottom_dock(
                     chat_title,
                     selected_agent,
@@ -1065,6 +1092,7 @@ pub fn Workspace(view: Option<String>) -> Element {
                     send_trigger,
                     on_load_older,
                     focus_agent_id,
+                    agent_voice_scene && entry_scene == EntryScene::Call,
                 )}
             }
         }
@@ -1116,7 +1144,10 @@ mod tests {
         let at = src
             .find(anchor)
             .expect("语音面板必须挂在 agent_voice_scene 下");
-        let block = &src[at..(at + 700).min(src.len())];
+        // 窗口 700 → 900：锚点到 `VoicePanel {` 之间夹着一段层级说明注释
+        // （z-40 的来由），实测已逼近 700。**窗口不够就加宽窗口**，不许靠删注释
+        // 或缩短 class 来迁就断言 —— 那会让断言反过来绑架实现。
+        let block = &src[at..(at + 900).min(src.len())];
         assert!(
             block.contains("VoicePanel {"),
             "agent_voice_scene 分支必须紧跟 VoicePanel 挂载"
@@ -1129,12 +1160,24 @@ mod tests {
             "VoicePanel 必须传场景主体作 agent_id——零参数挂载等于语音不知说给谁"
         );
 
-        // ② 旧判据不得回潮：VoicePanel 不再挂在 `if agent_focus` 下
+        // ② 旧判据不得回潮：VoicePanel 不再挂在 `if agent_focus` 下。
+        //
+        // 注意：这条在挂载 class 从 z-20 抬到 z-40 之后已自然恒真（旧形态的
+        // 字面量不复存在）。保留它是作为「回潮指纹」——若有人把面板搬回
+        // `agent_focus` 下并顺手写回 z-20，这里会先红。
         assert!(
             !src.contains(
                 "if agent_focus {\n                    div { class: \"absolute right-4 top-4 z-20\""
             ),
             "VoicePanel 不得再挂在 agent_focus（视图判据）下——那是名实不符的旧形态"
+        );
+
+        // ③ 新增（AC5③）：面板必须压在 dock 全屏层之上。
+        // 实测本页最高为 dock 的 z-30，z-40 是「不被任何 dock 层遮住」的最小值。
+        // 断言的是「z-40 + VoicePanel 同块」，不是某个注释措辞。
+        assert!(
+            block.contains("z-40"),
+            "通话面板必须抬到 z-40（dock 侧最高 z-30），否则会被 focus 全屏层盖住"
         );
 
         // ③ `agent_focus` 的语义保持原样：仍用 `!agent_focus` 隐藏 HUD

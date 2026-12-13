@@ -735,6 +735,146 @@ impl Dialer {
     }
 }
 
+// ═══════════════ 五期 C8：通话面板的三个纯逻辑件（host 可测） ═══════════════
+//
+// 三者的共同点：**都是展示层的状态迁移，都不是 IO**。所以它们放这里、
+// 由 host 档单测覆盖，UI 只做「把状态画出来」——这样通话面板的判据
+// （AC2 / AC7）不依赖真机就能验。
+
+/// 通话时长格式化：`90` → `"01:30"`，`3725` → `"1:02:05"`。
+///
+/// 口径：**只从 `DialState::Connected` 起算**（AC2）。进 `Dialing` 就开始跳秒
+/// 会让人以为已经接通了。调用方负责「只在 Connected 后喂秒数」，本函数只做
+/// 数字到字符串的纯转换。
+///
+/// 秒数不设上限：超过 1 小时自动升位到 `h:mm:ss`，不截断成 `59:59`。
+pub fn format_call_duration(total_secs: u64) -> String {
+    let hours = total_secs / 3600;
+    let minutes = (total_secs % 3600) / 60;
+    let seconds = total_secs % 60;
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes:02}:{seconds:02}")
+    }
+}
+
+/// 时长秒数推进：**只在 `Connected` 时 +1，其它状态归零**。
+///
+/// AC2 的「时长仅 Connected 后开始秒级递增」在这里是可测的：拨号中（`Dialing`）
+/// 读到的恒是 0，所以 UI 不可能在没接通时跳秒。归零而不是冻结，是因为
+/// 「上一通的 03:21」出现在新一通拨号态里同样是错的读数。
+pub fn advance_elapsed(state: &DialState, current: u64) -> u64 {
+    match state {
+        DialState::Connected { .. } => current.saturating_add(1),
+        _ => 0,
+    }
+}
+
+/// 通话控制面板的两个开关（AC2：**都默认开**）。
+///
+/// 只管「开关的期望状态」，不管落点：麦克风落 `MediaStreamTrack::enabled`、
+/// 声音落 `GainNode::gain`（都在 `runtime.rs`）。分开的理由与 P7 同源——
+/// 纯逻辑在 host 上真跑单测，媒体调用只在真机路径上发生一次。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CallControls {
+    mic_on: bool,
+    speaker_on: bool,
+}
+
+impl Default for CallControls {
+    /// 默认全开：进通话要先能说能听，用户想关才关。
+    fn default() -> Self {
+        Self {
+            mic_on: true,
+            speaker_on: true,
+        }
+    }
+}
+
+impl CallControls {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 切换麦克风，返回切换后的状态（`true` = 现在开着）
+    pub fn toggle_mic(&mut self) -> bool {
+        self.mic_on = !self.mic_on;
+        self.mic_on
+    }
+
+    /// 切换声音，返回切换后的状态（`true` = 现在开着）
+    pub fn toggle_speaker(&mut self) -> bool {
+        self.speaker_on = !self.speaker_on;
+        self.speaker_on
+    }
+
+    pub fn mic_on(&self) -> bool {
+        self.mic_on
+    }
+
+    pub fn speaker_on(&self) -> bool {
+        self.speaker_on
+    }
+
+    /// 重新开始一次通话时复位成默认（全开）：上一轮的静音不该被带进新通话
+    /// ——「开新通话却听不见」是比「忘记关麦」更难查的一类缺陷。
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// 「已挂断」徽标：**展示层事实，不是拨号器状态**。
+///
+/// # 为什么不是 `DialState` 的第四个变体
+///
+/// [`DialState`] 是纯决策器的状态机，`complete_hang_up` 打回 `Idle` 是正确
+/// 语义（挂断完成 = 可以再次拨号）。给它塞 `HungUp` 会污染 `begin_dial` 的
+/// 守卫，也会让「能否重拨」变成两个地方都要判。
+///
+/// # 但也不能不与 `DialState` 联动
+///
+/// 只在本结构里记「挂断过」，会出现**双真相**：状态已是新通话（`Dialing` /
+/// `Connected`），徽标还写着「已挂断」。所以 [`Self::sync_with`] 是**唯一**
+/// 允许推进徽标的入口，它在 `Dialing` / `Connected` 时强制清空。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CallBadge {
+    last_hang_up: Option<String>,
+}
+
+impl CallBadge {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 与 `DialState` 联动：进入 `Dialing` / `Connected` 时**必须**清空。
+    ///
+    /// 返回是否发生了清空（便于调用方断言 / 记日志）。
+    pub fn sync_with(&mut self, state: &DialState) -> bool {
+        match state {
+            DialState::Dialing | DialState::Connected { .. } => self.last_hang_up.take().is_some(),
+            DialState::Idle => false,
+        }
+    }
+
+    /// 记录一次挂断（由挂断动作在真正完成时调）。
+    ///
+    /// ⚠️ 调用方必须先跑 [`Self::sync_with`]，否则可能出现「刚连上就被盖上
+    /// 已挂断徽标」的时序倒挂。
+    pub fn mark_hang_up(&mut self, reason: impl Into<String>) {
+        self.last_hang_up = Some(reason.into());
+    }
+
+    /// 徽标文案（`None` = 不显示）
+    pub fn label(&self) -> Option<&str> {
+        self.last_hang_up.as_deref()
+    }
+
+    pub fn is_shown(&self) -> bool {
+        self.last_hang_up.is_some()
+    }
+}
+
 // ───────────────── C6-2：块 → driver → 播（可测的窄面） ─────────────────
 
 /// 一轮 speak 的观测结果
@@ -1546,5 +1686,160 @@ mod tests {
             CallError::Failed(message) => assert!(message.contains("500")),
             other => panic!("500 不该被判成冲突：{other:?}"),
         }
+    }
+
+    // ══════════════ 五期 C8：通话面板三个纯逻辑件 ══════════════
+
+    #[test]
+    fn c8_duration_formats_minutes_and_seconds() {
+        // 口径：只在 Connected 后喂秒数，所以 0 就是刚接通那一刻
+        assert_eq!(format_call_duration(0), "00:00");
+        assert_eq!(format_call_duration(1), "00:01");
+        assert_eq!(format_call_duration(59), "00:59");
+        // 分秒进位：不是 00:60
+        assert_eq!(format_call_duration(60), "01:00");
+        assert_eq!(format_call_duration(90), "01:30");
+        assert_eq!(format_call_duration(3599), "59:59");
+        // 跨小时升位，且分钟必须补零（1:02:05 而不是 1:2:5）
+        assert_eq!(format_call_duration(3600), "1:00:00");
+        assert_eq!(format_call_duration(3725), "1:02:05");
+        // 长通话不截断（没有把 2 小时压成 59:59 这类上限）
+        assert_eq!(format_call_duration(7384), "2:03:04");
+    }
+
+    #[test]
+    fn c8_elapsed_only_advances_while_connected() {
+        let connected = DialState::Connected {
+            project_id: "p".into(),
+            task_id: "t".into(),
+        };
+        // 拨号中恒为 0：UI 不可能在没接通时跳秒
+        assert_eq!(advance_elapsed(&DialState::Idle, 0), 0);
+        assert_eq!(advance_elapsed(&DialState::Dialing, 7), 0, "拨号中必须归零");
+        // 接通后逐秒 +1
+        assert_eq!(advance_elapsed(&connected, 0), 1);
+        assert_eq!(advance_elapsed(&connected, 59), 60);
+        // 挂断回到 Idle 归零（不冻结上一通的读数）
+        assert_eq!(advance_elapsed(&DialState::Idle, 1234), 0);
+        // 饱和不 panic
+        assert_eq!(advance_elapsed(&connected, u64::MAX), u64::MAX);
+    }
+
+    #[test]
+    fn c8_controls_default_to_on() {
+        let controls = CallControls::new();
+        assert!(controls.mic_on(), "麦克风默认开——进通话要先能说");
+        assert!(controls.speaker_on(), "声音默认开——进通话要先能听");
+    }
+
+    #[test]
+    fn c8_controls_toggle_round_trip() {
+        let mut controls = CallControls::new();
+        assert!(!controls.toggle_mic(), "第一次切换后应为关");
+        assert!(!controls.mic_on());
+        assert!(controls.speaker_on(), "切麦克风不影响声音开关");
+        assert!(controls.toggle_mic(), "再切一次应回到开");
+        assert!(controls.mic_on());
+
+        assert!(!controls.toggle_speaker());
+        assert!(!controls.speaker_on());
+        assert!(controls.mic_on(), "切声音不影响麦克风开关");
+        assert!(controls.toggle_speaker());
+    }
+
+    #[test]
+    fn c8_controls_reset_clears_previous_mute() {
+        let mut controls = CallControls::new();
+        controls.toggle_mic();
+        controls.toggle_speaker();
+        assert!(!controls.mic_on() && !controls.speaker_on());
+        controls.reset();
+        // 「开新通话却听不见」比「忘记关麦」更难查，所以复位必须真的全开
+        assert!(controls.mic_on(), "新通话必须回到默认开");
+        assert!(controls.speaker_on(), "新通话必须回到默认开");
+    }
+
+    #[test]
+    fn c8_badge_starts_hidden() {
+        let badge = CallBadge::new();
+        assert!(!badge.is_shown());
+        assert_eq!(badge.label(), None);
+    }
+
+    #[test]
+    fn c8_badge_survives_idle_but_is_cleared_by_new_call() {
+        let mut badge = CallBadge::new();
+        badge.mark_hang_up("已挂断");
+
+        // Idle 档不清：这正是「挂断后要看见徽标」的那一屏
+        assert!(!badge.sync_with(&DialState::Idle), "Idle 不清徽标");
+        assert_eq!(badge.label(), Some("已挂断"));
+
+        // 一进拨号就必须清空 —— 否则出现「状态是新通话、徽标还是已挂断」的双真相
+        assert!(badge.sync_with(&DialState::Dialing), "Dialing 必须清空徽标");
+        assert!(!badge.is_shown());
+    }
+
+    #[test]
+    fn c8_badge_is_cleared_on_connected_too() {
+        let mut badge = CallBadge::new();
+        badge.mark_hang_up("已挂断");
+        let connected = DialState::Connected {
+            project_id: "prj-1".into(),
+            task_id: "task-1".into(),
+        };
+        assert!(
+            badge.sync_with(&connected),
+            "直接进 Connected（不经 Dialing 的路径）也必须清空"
+        );
+        assert!(!badge.is_shown());
+    }
+
+    #[test]
+    fn c8_badge_sync_is_idempotent_when_already_clean() {
+        let mut badge = CallBadge::new();
+        // 没有徽标时 sync 必须返回 false（没有发生清空），且不 panic
+        assert!(!badge.sync_with(&DialState::Dialing));
+        assert!(!badge.sync_with(&DialState::Connected {
+            project_id: "p".into(),
+            task_id: "t".into(),
+        }));
+        assert!(!badge.is_shown());
+    }
+
+    /// 联动语义的**完整一轮**：挂断 → Idle 见徽标 → 重拨清徽标。
+    ///
+    /// 这条是 AC7「徽标迁移」的端到端判据：单独测 `mark_hang_up` 或单独测
+    /// `sync_with` 都证明不了两者串起来不会留下双真相。
+    #[test]
+    fn c8_badge_follows_a_full_dial_hang_up_redial_cycle() {
+        let mut dialer = Dialer::new();
+        let mut badge = CallBadge::new();
+
+        // 第一通：拨号 → 接通 → 挂断
+        assert!(dialer.begin_dial());
+        badge.sync_with(dialer.state());
+        assert!(!badge.is_shown(), "拨号中不该有徽标");
+
+        assert!(dialer.complete_dial(Ok(CallStartOk {
+            call_id: "c-1".into(),
+            project_id: "prj-1".into(),
+            task_id: "task-1".into(),
+        })));
+        badge.sync_with(dialer.state());
+        assert!(!badge.is_shown());
+
+        assert!(dialer.begin_hang_up());
+        dialer.complete_hang_up(Ok(()));
+        badge.mark_hang_up("已挂断");
+        badge.sync_with(dialer.state());
+        assert!(matches!(dialer.state(), DialState::Idle));
+        assert_eq!(badge.label(), Some("已挂断"));
+
+        // 第二通：重拨，徽标必须让位
+        assert!(dialer.begin_dial(), "挂断后应能重拨");
+        assert!(badge.sync_with(dialer.state()), "重拨必须清掉上一通的徽标");
+        assert!(!badge.is_shown());
+        assert_eq!(dialer.start_calls(), 2);
     }
 }
