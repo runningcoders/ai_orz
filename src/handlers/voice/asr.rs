@@ -120,6 +120,55 @@ pub struct AsrRequest {
     /// `injected` 的语义会退化成「可能没发」。
     #[serde(default)]
     pub agent_id: Option<String>,
+    /// **通话上下文：项目 ID**（可选，与 `task_id` 成对出现才有意义）
+    ///
+    /// 拨号成功后由前端把 `/voice/call/start` 返回的 `project_id` / `task_id` 回填到
+    /// 每一次 ASR 请求上（C6 负责前端回填）。带上之后，这条转写消息就落在**这次通话
+    /// 那个任务**名下，而不是默认对话的游离消息。
+    ///
+    /// # 为什么必须是 `Option`（不是必填）
+    ///
+    /// 老调用方（B1/B3 时期的报文）不带这两个字段，行为必须与今天**逐字一致**：
+    /// 不传 ⇒ `None` ⇒ `ReflexContext::accepts(None, None) == true`（默认对话的游离
+    /// 消息归本会话，既有语义）。加必填等于给所有既有调用方返 400。
+    #[serde(default)]
+    pub project_id: Option<String>,
+    /// **通话上下文：任务 ID**（可选，与 `project_id` 成对使用）
+    ///
+    /// ⚠️ 只有一半（只传 project 或只传 task）时，**两处一律按「未指定」处理**：
+    /// 半绑定会让消息落到「有项目没任务」的悬空上下文里，比不传更糟。
+    /// 收敛逻辑见 [`call_context`]——两处（落库 + 注入判定）**共用同一份返回值**。
+    #[serde(default)]
+    pub task_id: Option<String>,
+}
+
+/// 把请求体里的 `project_id` / `task_id` 收敛成**一对**可用上下文
+///
+/// # 为什么要有这个函数（而不是就地取两个 `Option`）
+///
+/// 这两个值在 `handle_asr_with` 里有**两个消费点**：
+/// 1. `TranscriptDelivery.project_id / task_id`（消息落到哪个上下文）；
+/// 2. `reflex_shortcut_eligible(agent_id, project_id, task_id)`（注入前置判定）。
+///
+/// 两处各写一遍「非空判断 + 半绑定收敛」，迟早漂移成一处实一处 `None` ——
+/// 那会让「消息落在通话任务里」与「判定它属于本会话」两个结论打架：消息真落进了
+/// 任务，判定却按「无上下文」算，`injected` 报 `true` 而 `binding.accepts` 判 `false`。
+/// 这正是 C4-5 要钉的假绿点。
+///
+/// 收敛成一次返回值，**两处只能引用同一个变量**，结构上就没有第二条赋值路径。
+///
+/// # 收敛规则
+///
+/// - 两侧都非空 ⇒ `Some((project, task))`
+/// - 任一为空/纯空白 ⇒ `None`（**半绑定按未指定处理**，不猜另一半）
+fn call_context(request: &AsrRequest) -> Option<(String, String)> {
+    fn pick(value: &Option<String>) -> Option<&str> {
+        value.as_deref().map(str::trim).filter(|v| !v.is_empty())
+    }
+    Some((
+        pick(&request.project_id)?.to_string(),
+        pick(&request.task_id)?.to_string(),
+    ))
 }
 
 /// ASR 响应体
@@ -226,9 +275,30 @@ pub async fn handle_asr_with(
 
     let transcript: AsrTranscript = dao.transcribe(ctx.clone(), &audio).await?;
 
+    // 通话上下文：**在这里收敛一次**，两处消费点共用同一个 `Option`。
+    // 半绑定（只给 project 或只给 task）由 `call_context` 收敛成 `None`。
+    let call_context = call_context(&params);
+    if params.project_id.is_some() || params.task_id.is_some() {
+        log_info!(
+            &ctx,
+            "voice_asr_call_context",
+            agent_id = %agent_id,
+            project_id = ?params.project_id,
+            task_id = ?params.task_id,
+            accepted = call_context.is_some(),
+            "语音请求携带通话上下文（半绑定按未指定处理）"
+        );
+    }
+
     // 转写 → message → reflex.input（B3）。
-    let (message_id, injected) =
-        deliver_transcript_message(bridge, &ctx, &agent_id, &transcript.text).await;
+    let (message_id, injected) = deliver_transcript_message(
+        bridge,
+        &ctx,
+        &agent_id,
+        &transcript.text,
+        call_context.as_ref(),
+    )
+    .await;
 
     Ok(AsrResponse {
         text: transcript.text,
@@ -260,6 +330,7 @@ async fn deliver_transcript_message(
     ctx: &RequestContext,
     agent_id: &str,
     text: &str,
+    call_context: Option<&(String, String)>,
 ) -> (Option<String>, bool) {
     let Some(bridge) = bridge else {
         return (None, false);
@@ -274,29 +345,41 @@ async fn deliver_transcript_message(
         return (None, false);
     };
 
+    // 两处 context 入参**唯一赋值点**（C4-5）：下面 `delivery` 与
+    // `reflex_shortcut_eligible` 都只读这两个绑定，没有第二条赋值路径。
+    let (project_id, task_id) = match call_context {
+        Some((project_id, task_id)) => (Some(project_id.as_str()), Some(task_id.as_str())),
+        // 不带通话上下文（老调用方）⇒ 按「默认对话的游离消息归本会话」处理
+        // （`ReflexContext::accepts(None, None) == true`，既有语义），能正常注入。
+        None => (None, None),
+    };
+
     let delivery = TranscriptDelivery {
         text,
         to_agent_id: agent_id,
         from_id,
         from_role: MessageRole::User,
-        // 裁定 4：**不加** project_id / task_id。语音消息不带上下文时按「默认对话的
-        // 游离消息归本会话」处理（`ReflexContext::accepts(None, None) == true`，
-        // 既有语义），能正常注入。
-        project_id: None,
-        task_id: None,
+        project_id,
+        task_id,
     };
     match bridge.deliver_transcript(ctx.clone(), delivery).await {
         Ok(Some(message_id)) => {
             // 门 1（to_role == Agent）由 `deliver_transcript` 的 `send_to_agent`
             // 构造保证：收件人就是 agent_id，角色必为 Agent。门 2~5 走 dal 的
             // 同一份判据（判据源唯一，见 `reflex_shortcut_eligible` 的 doc）。
-            let injected =
-                crate::service::dal::message::reflex_shortcut_eligible(agent_id, None, None);
+            // 同一份 `project_id` / `task_id`（上方唯一赋值点）——禁止在这里重取
+            // `params.project_id`：那会造出第二处口径，消息落的上下文与判定的上下文
+            // 就能不一致（C4-5 的假绿源）。
+            let injected = crate::service::dal::message::reflex_shortcut_eligible(
+                agent_id, project_id, task_id,
+            );
             log_info!(
                 ctx,
                 "voice_asr_transcript_delivered",
                 agent_id = %agent_id,
                 message_id = %message_id,
+                project_id = ?project_id,
+                task_id = ?task_id,
                 injected = injected,
                 "转写已落 message"
             );

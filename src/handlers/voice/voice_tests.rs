@@ -333,6 +333,8 @@ async fn b1_2_asr_actually_calls_dao_transcribe() {
         declared_format: Some("webm".to_string()),
         declared_mime: Some("audio/webm;codecs=opus".to_string()),
         agent_id: Some("agent-b1".to_string()),
+        project_id: None,
+        task_id: None,
     };
 
     let response = handle_asr_with(&dao, None, ctx().await, &meta, request)
@@ -588,6 +590,8 @@ async fn b1_5_declared_format_mismatch_is_traced_not_blocked() {
         declared_format: Some("wav".to_string()),
         declared_mime: Some("audio/wav".to_string()),
         agent_id: Some("agent-b1".to_string()),
+        project_id: None,
+        task_id: None,
     };
 
     let response = handle_asr_with(&dao, None, ctx().await, &meta, request)
@@ -620,6 +624,8 @@ async fn b1_6_1_empty_audio_bytes_is_rejected() {
         // 音频格式错误更该早报），不给就会先撞 `missing_agent_id`，本用例
         // 测的 `empty_audio` / `malformed_audio_base64` 根本没机会出现。
         agent_id: Some("agent-b1".to_string()),
+        project_id: None,
+        task_id: None,
     };
 
     let error = handle_asr_with(&dao, None, ctx().await, &meta, request)
@@ -690,6 +696,8 @@ async fn b1_6_3_malformed_base64_is_rejected() {
         // 音频格式错误更该早报），不给就会先撞 `missing_agent_id`，本用例
         // 测的 `empty_audio` / `malformed_audio_base64` 根本没机会出现。
         agent_id: Some("agent-b1".to_string()),
+        project_id: None,
+        task_id: None,
     };
 
     let error = handle_asr_with(&dao, None, ctx().await, &meta, request)
@@ -933,6 +941,22 @@ fn asr_request(agent_id: Option<&str>, text: &str) -> AsrRequest {
         declared_format: Some("webm".to_string()),
         declared_mime: Some("audio/webm;codecs=opus".to_string()),
         agent_id: agent_id.map(str::to_string),
+        project_id: None,
+        task_id: None,
+    }
+}
+
+/// 带通话上下文版本的 `asr_request`（C4-5 用：显式注入真实 project/task）
+fn asr_request_with_context(
+    agent_id: Option<&str>,
+    text: &str,
+    project_id: Option<&str>,
+    task_id: Option<&str>,
+) -> AsrRequest {
+    AsrRequest {
+        project_id: project_id.map(str::to_string),
+        task_id: task_id.map(str::to_string),
+        ..asr_request(agent_id, text)
     }
 }
 
@@ -1557,4 +1581,526 @@ fn test_provider_po() -> crate::models::model_provider::ModelProviderPo {
     // 本用例要证的只有一件事：流式入口没有落到「聚合后转流」的默认实现。
     po.config = r#"{"voice":"longanhuan_v3.6"}"#.to_string();
     po
+}
+
+// ==================== C4 通话上下文接线 ====================
+
+/// 启用全局 storage（幂等）
+///
+/// # 为什么 C4 用例必须显式调用
+///
+/// `start_call` / `end_call` 会经 `ReflexHost::ensure_started_with` 读全局
+/// `storage::get()`；该单例未初始化时直接 panic（`storage/mod.rs:188`）。
+/// 全量跑时它被别的用例顺手初始化了 —— 于是**单独跑就 panic、全量跑就绿**，
+/// 这类顺序依赖会让用例在 `cargo test 某个名字` 时给出假信号。C4 涉及全局
+/// 会话状态，每条用例自己把前置钉死，不靠他人。`init_for_test` 内部持锁 + 判空，
+/// 幂等安全。
+async fn init_global_storage() {
+    crate::pkg::storage::test_support::init_for_test().await;
+}
+
+/// 建一条真实 agent 行（`enter_reflex_impl` 首行 `ensure_agent_exists` 会查它）
+async fn seed_agent(ctx: &RequestContext, name: &str) -> String {
+    let po = crate::models::agent::AgentPo::new(
+        name.to_string(),
+        vec!["worker".to_string()],
+        String::new(),
+        Vec::new(),
+        String::new(),
+        "provider-test".to_string(),
+        ctx.user_id()
+            .cloned()
+            .unwrap_or_else(|| "admin".to_string()),
+    );
+    let agent = crate::models::agent::Agent::from_po(po);
+    let id = agent.po.id.clone();
+    crate::service::dal::agent::dal()
+        .create(ctx.clone(), &agent)
+        .await
+        .expect("seed agent");
+    id
+}
+
+/// 数某个项目下**未取消**的任务条数（C4-3 的计数器）
+///
+/// 只数 Pending/InProgress/PendingReview：被补偿取消掉的任务（`Cancelled`）
+/// 不算「一次成功拨号建出来的任务」，但它确实在库里（软删留痕），所以不能用
+/// 「不带状态过滤的 count」当判据。
+async fn live_task_count(ctx: &RequestContext, project_id: &str) -> usize {
+    use crate::service::dao::task::TaskQuery;
+    use common::enums::TaskStatus;
+    let mut query = TaskQuery {
+        project_id: Some(project_id.to_string()),
+        ..Default::default()
+    };
+    query.status_in = Some(vec![
+        TaskStatus::Pending,
+        TaskStatus::InProgress,
+        TaskStatus::PendingReview,
+    ]);
+    // count 没有 pagination 需求，但 query 会带上默认值；这里只为拿 total
+    crate::service::dal::task::dal()
+        .query(ctx.clone(), query)
+        .await
+        .expect("数任务失败")
+        .total
+}
+
+/// C4-1 + C4-2：两次拨号（中间挂断）→ **同一个** project_id、**两个不同** task_id
+///
+/// # 为什么中间必须挂断
+///
+/// `enter_reflex_impl` 在「已在 Reflex + 显式不同任务」时返回 `SwitchRequired`
+/// （不静默重绑，C4-4 守这条）。所以「连按两次拨号」在协议上**必然**第二次拿冲突
+/// ——那不是缺陷，是「不替用户关掉正在跑的通话」这条红线的直接后果。
+/// 真实的两次通话之间一定有一次挂断，本用例按真实时序走。
+#[sqlx::test]
+async fn c4_1_c4_2_two_calls_share_project_but_own_tasks(pool: SqlitePool) {
+    crate::pkg::request_context_test_support::init_service_for_test();
+    let ctx = crate::pkg::request_context_test_support::new_test_ctx("admin", pool);
+    init_global_storage().await;
+    let agent_id = seed_agent(&ctx, "call-agent-c4-1").await;
+
+    // 第一通
+    let first = super::call::start_call(&ctx, &agent_id, "第一通")
+        .await
+        .expect("第一次拨号应成功");
+    assert_eq!(first.call_id, first.task_id, "call_id 就是通话任务 ID");
+    assert_eq!(
+        super::call::end_call(&ctx, &agent_id).await.unwrap().mode,
+        "standard",
+        "挂断后应回到 standard"
+    );
+
+    // 第二通
+    let second = super::call::start_call(&ctx, &agent_id, "第二通")
+        .await
+        .expect("挂断后再拨号应成功");
+    assert_eq!(
+        super::call::end_call(&ctx, &agent_id).await.unwrap().mode,
+        "standard"
+    );
+
+    // C4-1：同一个 Reflex 项目（`ensure_reflex_project` 按 (用户, Agent) 幂等）
+    assert_eq!(
+        first.project_id, second.project_id,
+        "C4-1：两次拨号必须复用同一个 Reflex 项目"
+    );
+    // C4-2：任务每次都是新的
+    assert_ne!(
+        first.task_id, second.task_id,
+        "C4-2：两次拨号必须是两个不同的通话任务"
+    );
+
+    // 两条任务都真实存在于该项目下（不是只返了 id）
+    let projects = crate::service::dal::project::dal()
+        .list_by_root_user(ctx.clone(), "admin", Some(200))
+        .await
+        .expect("读项目失败");
+    let reflex_project = projects
+        .iter()
+        .find(|p| p.po.id == first.project_id)
+        .expect("Reflex 项目必须真实落库");
+    assert_eq!(
+        reflex_project.po.name,
+        common::constants::reflex::reflex_project_name(&agent_id),
+        "项目名必须是 `Reflex · {{agent_id}}`"
+    );
+    // `tags` 在 PO 里是 JSON 字符串，不是 `Vec`：用包含判断（够用且不引入解析）
+    assert!(
+        reflex_project
+            .po
+            .tags
+            .contains(common::constants::reflex::REFLEX_PROJECT_TAG),
+        "项目必须带 reflex tag（scheduler 停滞巡检豁免的判据），实际: {}",
+        reflex_project.po.tags
+    );
+}
+
+/// C4-3：**一次拨号恰好新增 1 条任务，不是 2 条**
+///
+/// 守的是「只传 project 不传 task → `enter_reflex_impl` 走 `bind_reflex_context`
+/// 再建一个宿主任务」这条陷阱：显式成对传是唯一正确写法，半绑定会变成两条。
+#[sqlx::test]
+async fn c4_3_one_dial_creates_exactly_one_task(pool: SqlitePool) {
+    crate::pkg::request_context_test_support::init_service_for_test();
+    let ctx = crate::pkg::request_context_test_support::new_test_ctx("admin", pool);
+    init_global_storage().await;
+    let agent_id = seed_agent(&ctx, "call-agent-c4-3").await;
+
+    let started = super::call::start_call(&ctx, &agent_id, "只该建一条")
+        .await
+        .expect("拨号应成功");
+
+    let count = live_task_count(&ctx, &started.project_id).await;
+    assert_eq!(
+        count, 1,
+        "C4-3：一次拨号必须恰好 1 条任务（2 条 = 半绑定又建了宿主任务）"
+    );
+    // 那条任务就是返回的 task_id（不是别的宿主任务）
+    let task = crate::service::dal::task::dal()
+        .find_by_id(ctx.clone(), &started.task_id)
+        .await
+        .expect("读任务失败")
+        .expect("任务必须真实落库");
+    assert_eq!(
+        task.po.project_id.as_deref(),
+        Some(started.project_id.as_str())
+    );
+    assert_eq!(task.po.title, "只该建一条");
+    assert_eq!(task.po.assignee_id, agent_id);
+    assert!(
+        task.po
+            .tags
+            .contains(common::constants::reflex::REFLEX_PROJECT_TAG),
+        "通话任务必须带 reflex tag，实际: {}",
+        task.po.tags
+    );
+
+    super::call::end_call(&ctx, &agent_id).await.unwrap();
+}
+
+/// C4-4：撞 `SwitchRequired` → **原样返冲突**且**状态零变更**
+///
+/// 缺陷注入判据：把 `start_call` 里的冲突分支改成「静默重绑」（直接调
+/// `enter_reflex` 忽略 outcome，或先 exit 再 enter），本条必红 —— 因为
+/// ① 返回值不再是 `switch_required`；② 会话绑定会被换成新任务。
+#[sqlx::test]
+async fn c4_4_switch_required_returns_conflict_and_changes_nothing(pool: SqlitePool) {
+    use crate::pkg::agent_runtime_state::AgentRuntimeStateManager;
+    use crate::pkg::reflex::{ReflexContext, ReflexHost};
+
+    crate::pkg::request_context_test_support::init_service_for_test();
+    let ctx = crate::pkg::request_context_test_support::new_test_ctx("admin", pool);
+    init_global_storage().await;
+    let agent_id = seed_agent(&ctx, "call-agent-c4-4").await;
+
+    // 前置：该 Agent 已在 Reflex，且绑定在一通「别人正在跑的通话」上
+    let manager = AgentRuntimeStateManager::global();
+    manager.remove(&agent_id);
+    assert!(manager.enter_reflex(&agent_id, Some("task-busy"), Some("proj-busy")));
+    let host = ReflexHost::global();
+    assert!(host.ensure_started_with(
+        &agent_id,
+        Some(ReflexContext::new("proj-busy", "task-busy", "admin")),
+    ));
+
+    let before_binding = host.context(&agent_id).expect("前置：必须有绑定");
+    let before_mode = manager.get_mode(&agent_id);
+
+    // 拨号：必然撞冲突（目标任务是新的）
+    let error = super::call::start_call(&ctx, &agent_id, "打扰")
+        .await
+        .expect_err("已被占用时必须返冲突，不许静默重绑");
+
+    // ① 原样返冲突：409 + kind 判别值 + 两对 id 都在
+    assert_eq!(
+        error.code_enum(),
+        ErrorCode::Conflict,
+        "C4-4：必须是 409 冲突，不是 400/500"
+    );
+    assert_eq!(kind_of(&error), Some("switch_required"));
+    let field = error.field.as_ref().expect("冲突必须带 field");
+    let conflict = field.get("conflict").expect("必须回显旧会话现场");
+    let bound_project = conflict
+        .get("bound_project_id")
+        .and_then(|v| v.as_str())
+        .expect("必须带 bound_project_id");
+    let target_task = conflict
+        .get("target_task_id")
+        .and_then(|v| v.as_str())
+        .expect("必须带 target_task_id");
+    assert_eq!(bound_project, "proj-busy", "回显的必须是**当前**绑定的项目");
+    assert_ne!(target_task, "task-busy", "目标必须是新任务");
+
+    // ② 状态零变更：绑定与模式都还是原来那对
+    let after_binding = host.context(&agent_id).expect("冲突后绑定必须还在");
+    assert_eq!(
+        (
+            after_binding.project_id.as_str(),
+            after_binding.task_id.as_str()
+        ),
+        (
+            before_binding.project_id.as_str(),
+            before_binding.task_id.as_str()
+        ),
+        "C4-4：冲突时**不许**重绑（红线 2）"
+    );
+    assert_eq!(
+        manager.get_mode(&agent_id),
+        before_mode,
+        "C4-4：冲突时不许改运行模式状态位"
+    );
+
+    // ③ 刚建出来的那个任务已被补偿取消（否则项目里挂一条从未通话的记录）
+    let live = live_task_count(&ctx, &after_binding.project_id).await;
+    assert_eq!(
+        live, 0,
+        "C4-4：拨号未成功，刚建的任务必须被取消（不计入存活任务）"
+    );
+
+    reset_global_state(&agent_id, true).await;
+}
+
+/// C4-5：`asr.rs` 两处 context 入参**逐位同源**
+///
+/// # 判据构造（为什么这样能证伪）
+///
+/// 让「注入判定」与「消息落库」在**不一致时给出不同结论**：
+/// 会话绑定在 `(proj-other, task-other)`，而请求体带 `(proj-call, task-call)`。
+///
+/// - 落库侧：消息必须落在 `proj-call/task-call`（可读库直证）。
+/// - 判定侧：`reflex_shortcut_eligible(agent, proj-call, task-call)` 对
+///   `binding.accepts` 判 `false` ⇒ `injected=false`。
+///
+/// 如果哪天有人把判定侧改回 `None, None`（两处不再同源），`accepts(None, None)`
+/// 恒为 `true` ⇒ `injected` 会变成 `true`，与「消息落在 proj-call」并存 ——
+/// 本条立刻变红。**这就是 C4-5 要钉的假绿。**
+#[sqlx::test]
+async fn c4_5_delivery_and_eligible_share_the_same_context(pool: SqlitePool) {
+    use crate::pkg::agent_runtime_state::AgentRuntimeStateManager;
+    use crate::pkg::reflex::{ReflexContext, ReflexHost};
+
+    crate::pkg::request_context_test_support::init_service_for_test();
+    let ctx = crate::pkg::request_context_test_support::new_test_ctx("admin", pool);
+    init_global_storage().await;
+    const AGENT: &str = "agent-c4-5";
+
+    // 前置：Reflex + 绑定在**另一对**上下文上
+    let manager = AgentRuntimeStateManager::global();
+    manager.remove(AGENT);
+    assert!(manager.enter_reflex(AGENT, Some("task-other"), Some("proj-other")));
+    assert!(ReflexHost::global().ensure_started_with(
+        AGENT,
+        Some(ReflexContext::new("proj-other", "task-other", "admin")),
+    ));
+
+    let bridge = enabled_bridge();
+    let dao = CountingAsrDao::new("这次通话的语音", vec!["这次通话的语音"]);
+    let meta = ProviderMeta {
+        id: "p".to_string(),
+        model_name: "m".to_string(),
+    };
+
+    let response = handle_asr_with(
+        &dao,
+        Some(bridge.as_ref()),
+        ctx.clone(),
+        &meta,
+        asr_request_with_context(Some(AGENT), "bytes", Some("proj-call"), Some("task-call")),
+    )
+    .await
+    .expect("带上下文不该失败");
+
+    // 落库侧：消息真的挂到通话任务上
+    let landed = messages_to(&ctx, AGENT).await;
+    assert_eq!(landed.len(), 1, "必须恰好落 1 条");
+    assert_eq!(
+        landed[0].project_id(),
+        Some("proj-call"),
+        "C4-5：消息必须落在请求体给的项目上"
+    );
+    assert_eq!(
+        landed[0].task_id(),
+        Some("task-call"),
+        "C4-5：消息必须落在请求体给的任务上"
+    );
+
+    // 判定侧：同一对值送给 eligible ⇒ 与当前绑定不匹配 ⇒ false
+    // （若判定侧漂成 None,None，这里会变成 true，本条红）
+    assert!(
+        !response.injected,
+        "C4-5：判定侧必须收到与落库侧同一对 (proj-call, task-call)——\
+         收到后 binding.accepts 判 false，injected 必须是 false；\
+         若为 true，说明判定侧拿到的是 (None, None)（两处已不同源）"
+    );
+
+    reset_global_state(AGENT, true).await;
+}
+
+/// C4-5 正例：绑定与请求体**同一对**上下文 ⇒ `injected=true`
+///
+/// 与上一条配对：只有反例会让「恒 false」冒充同源。这条证明判据在匹配时确实为真。
+#[sqlx::test]
+async fn c4_5_matching_context_injects(pool: SqlitePool) {
+    use crate::pkg::agent_runtime_state::AgentRuntimeStateManager;
+    use crate::pkg::reflex::{ReflexContext, ReflexHost};
+
+    crate::pkg::request_context_test_support::init_service_for_test();
+    let ctx = crate::pkg::request_context_test_support::new_test_ctx("admin", pool);
+    init_global_storage().await;
+    const AGENT: &str = "agent-c4-5-pos";
+
+    let manager = AgentRuntimeStateManager::global();
+    manager.remove(AGENT);
+    assert!(manager.enter_reflex(AGENT, Some("task-call"), Some("proj-call")));
+    assert!(ReflexHost::global().ensure_started_with(
+        AGENT,
+        Some(ReflexContext::new("proj-call", "task-call", "admin")),
+    ));
+
+    let bridge = enabled_bridge();
+    let dao = CountingAsrDao::new("同上下文的语音", vec!["同上下文的语音"]);
+    let meta = ProviderMeta {
+        id: "p".to_string(),
+        model_name: "m".to_string(),
+    };
+
+    let response = handle_asr_with(
+        &dao,
+        Some(bridge.as_ref()),
+        ctx.clone(),
+        &meta,
+        asr_request_with_context(Some(AGENT), "bytes", Some("proj-call"), Some("task-call")),
+    )
+    .await
+    .expect("不该失败");
+
+    assert!(
+        response.injected,
+        "C4-5 正例：消息上下文与绑定一致时必须 injected=true"
+    );
+    let landed = messages_to(&ctx, AGENT).await;
+    assert_eq!(landed[0].project_id(), Some("proj-call"));
+    assert_eq!(landed[0].task_id(), Some("task-call"));
+
+    reset_global_state(AGENT, true).await;
+}
+
+/// C4-6：不传 project/task 的老调用方行为与今天**完全一致**
+///
+/// 显式回归断言：`project_id` / `task_id` 双 `None` ⇒ 消息落库但两个字段是 NULL
+/// （走进「默认对话的游离消息归本会话」），`injected` 仍按既有五门算。
+#[sqlx::test]
+async fn c4_6_legacy_caller_without_context_unchanged(pool: SqlitePool) {
+    use crate::pkg::agent_runtime_state::AgentRuntimeStateManager;
+    use crate::pkg::reflex::{ReflexContext, ReflexHost};
+
+    crate::pkg::request_context_test_support::init_service_for_test();
+    let ctx = crate::pkg::request_context_test_support::new_test_ctx("admin", pool);
+    init_global_storage().await;
+    const AGENT: &str = "agent-c4-6";
+
+    // 前置与 B3-3 分支二完全一致（Reflex + 绑定）⇒ 老口径下应注入成功
+    let manager = AgentRuntimeStateManager::global();
+    manager.remove(AGENT);
+    assert!(manager.enter_reflex(AGENT, Some("task-legacy"), Some("proj-legacy")));
+    assert!(ReflexHost::global().ensure_started_with(
+        AGENT,
+        Some(ReflexContext::new("proj-legacy", "task-legacy", "admin")),
+    ));
+
+    let bridge = enabled_bridge();
+    let dao = CountingAsrDao::new("老调用方的语音", vec!["老调用方的语音"]);
+    let meta = ProviderMeta {
+        id: "p".to_string(),
+        model_name: "m".to_string(),
+    };
+
+    // 用**不带上下文**的原始构造（`asr_request` 两字段恒为 None）
+    let response = handle_asr_with(
+        &dao,
+        Some(bridge.as_ref()),
+        ctx.clone(),
+        &meta,
+        asr_request(Some(AGENT), "bytes"),
+    )
+    .await
+    .expect("老调用方不该失败");
+
+    let landed = messages_to(&ctx, AGENT).await;
+    assert_eq!(landed.len(), 1, "C4-6：老调用方照旧落 1 条");
+    assert_eq!(
+        landed[0].project_id(),
+        None,
+        "C4-6：不传就没有项目上下文（不是被塞了默认值）"
+    );
+    assert_eq!(landed[0].task_id(), None, "C4-6：不传就没有任务上下文");
+    assert!(
+        response.injected,
+        "C4-6：`accepts(None, None) == true` 的既有语义必须保留（老路径照旧注入）"
+    );
+
+    reset_global_state(AGENT, true).await;
+}
+
+/// C4-6 补：**半绑定按未指定处理**（只传 project、不传 task）
+///
+/// 半绑定若被当成真上下文，消息会落到「有项目没任务」的悬空上下文里，
+/// 且 `binding.accepts(Some(p), None)` 与 `accepts(None, None)` 结论不同 ——
+/// 两条路都不该发生。判据：落库侧两个字段**同时**为 None。
+#[sqlx::test]
+async fn c4_6_half_binding_is_treated_as_absent(pool: SqlitePool) {
+    crate::pkg::request_context_test_support::init_service_for_test();
+    let ctx = crate::pkg::request_context_test_support::new_test_ctx("admin", pool);
+    init_global_storage().await;
+    const AGENT: &str = "agent-c4-6-half";
+
+    crate::pkg::agent_runtime_state::AgentRuntimeStateManager::global().remove(AGENT);
+
+    let bridge = enabled_bridge();
+    let dao = CountingAsrDao::new("半绑定的语音", vec!["半绑定的语音"]);
+    let meta = ProviderMeta {
+        id: "p".to_string(),
+        model_name: "m".to_string(),
+    };
+
+    let response = handle_asr_with(
+        &dao,
+        Some(bridge.as_ref()),
+        ctx.clone(),
+        &meta,
+        asr_request_with_context(Some(AGENT), "bytes", Some("proj-only"), None),
+    )
+    .await
+    .expect("半绑定不该失败");
+
+    let landed = messages_to(&ctx, AGENT).await;
+    assert_eq!(landed.len(), 1);
+    assert_eq!(
+        landed[0].project_id(),
+        None,
+        "半绑定必须按「未指定」处理：不许只落 project"
+    );
+    assert_eq!(landed[0].task_id(), None);
+    assert!(!response.injected, "非 Reflex 态下不注入");
+
+    reset_global_state(AGENT, false).await;
+}
+
+/// C4 路由已挂载（真构造冒烟，判据「非 404」同 B1-1）
+#[tokio::test]
+async fn c4_routes_are_registered_and_match() {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
+    // 源码层：两条路径都挂在 voice_routes 里
+    let router_src = include_str!("../../router.rs");
+    for (path, verb) in [("\"/call/start\"", "post"), ("\"/call/end\"", "post")] {
+        let needle = format!(".route({path}, {verb}(");
+        assert!(router_src.contains(&needle), "缺少路由 {needle}");
+    }
+
+    // 真构造：没有 JWT / RequestContext 中间件 ⇒ handler 抽取失败返 4xx/5xx，
+    // 那正是「路由命中」，404 才是没挂上
+    let app = crate::router::voice_routes();
+    for uri in ["/call/start", "/call/end"] {
+        let request = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("content-type", "application/json")
+            .body(Body::from("{}"))
+            .unwrap();
+        let response = app
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("请求不该炸在传输层");
+        assert_ne!(
+            response.status(),
+            StatusCode::NOT_FOUND,
+            "POST {uri} 返回 404 —— 路由没挂上"
+        );
+    }
 }

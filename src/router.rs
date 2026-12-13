@@ -287,7 +287,7 @@ fn protected_routes(config: Arc<AppConfig>) -> Router {
         .layer(axum::middleware::from_fn(jwt_auth_middleware))
 }
 
-/// 语音五官路由（耳朵 ASR / 嘴巴 TTS / 控制帧）
+/// 语音五官路由（耳朵 ASR / 嘴巴 TTS / 控制帧 / 通话拨号与挂断）
 ///
 /// 挂在 [`protected_routes`] 内 —— 因此自动继承三层外层能力，本函数不重复声明：
 /// 1. `jwt_auth_middleware`（外层，先执行）
@@ -301,6 +301,9 @@ pub(crate) fn voice_routes() -> Router {
         .route("/asr", post(voice::asr::asr_handler))
         .route("/tts/stream", get(voice::tts_stream::tts_stream_handler))
         .route("/control", post(voice::control::control_handler))
+        // 语音通话：拨号 / 挂断（通话模式 = reflex 项目下的一个新任务，不新建概念）
+        .route("/call/start", post(voice::call::call_start_handler))
+        .route("/call/end", post(voice::call::call_end_handler))
 }
 
 fn user_routes() -> Router {

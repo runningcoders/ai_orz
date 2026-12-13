@@ -5,13 +5,15 @@
 //! 整条语音链路此前只缺一格：前端 HTTP 契约已写完、DAO / adapter / provider 三层
 //! 已就位，中间没有 handler 把它们暴露出去。本模块就是那一格。
 //!
-//! # 三条路由
+//! # 五条路由
 //!
 //! | 方法 | 路径 | 干什么 |
 //! |---|---|---|
 //! | `POST` | `/api/v1/voice/asr` | 一段音频字节 → 一段文本（耳朵） |
 //! | `GET`  | `/api/v1/voice/tts/stream?text=` | 一段文本 → SSE 音频块流（嘴巴） |
 //! | `POST` | `/api/v1/voice/control` | 一条控制帧（`barge_in` / `vad_start` / `vad_end`） |
+//! | `POST` | `/api/v1/voice/call/start` | 拨号：在 Reflex 项目下开一个通话任务并绑进反射会话 |
+//! | `POST` | `/api/v1/voice/call/end`   | 挂断：退出反射模式（**不改任务状态**） |
 //!
 //! # 契约由本层定稿，前端来对齐
 //!
@@ -31,6 +33,7 @@
 //!   （`pkg::adapter::audio_control::decode_control_frame`）
 
 pub mod asr;
+pub mod call;
 pub mod control;
 pub mod tts_stream;
 

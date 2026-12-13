@@ -105,6 +105,19 @@ pub trait RuntimeDomain: Send + Sync + Debug {
         agent_id: &str,
     ) -> Result<mode::RuntimeModeOutcome>;
 
+    /// 为一次语音通话在 Reflex 项目下开一个新任务（通话宿主），返回其 project/task。
+    ///
+    /// ⚠️ **只建任务、不翻状态位**：把任务绑进反射会话由调用方紧接着调
+    /// [`RuntimeDomain::enter_reflex`] 完成 —— 那是「已在别的会话 → SwitchRequired」
+    /// 的唯一判据点。两件事不能塞进同一个方法：否则撞冲突时任务已经建出来了，
+    /// 调用方没有任何机会补偿。
+    async fn start_voice_call(
+        &self,
+        ctx: RequestContext,
+        agent_id: &str,
+        title: &str,
+    ) -> Result<crate::pkg::reflex::ReflexContext>;
+
     /// 重新编译发布反射产物（工作区暂存 → 任务产物 → 刷新宿主快照）。
     ///
     /// 旁路思考中修复技能 `game.protocol.json` 后调用：重算 `protocol.json` 并落
@@ -930,6 +943,15 @@ impl RuntimeDomain for RuntimeDomainImpl {
         agent_id: &str,
     ) -> Result<mode::RuntimeModeOutcome> {
         self.exit_reflex_impl(ctx, agent_id).await
+    }
+
+    async fn start_voice_call(
+        &self,
+        ctx: RequestContext,
+        agent_id: &str,
+        title: &str,
+    ) -> Result<crate::pkg::reflex::ReflexContext> {
+        self.start_voice_call_task(&ctx, agent_id, title).await
     }
 
     async fn republish_reflex_artifacts(
