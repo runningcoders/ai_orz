@@ -42,7 +42,7 @@
 - **专题图**回答「这个子系统的能力线、链路过哪几层、口径是多少」（组件级 + 时序混合）。
 - 不把子系统塞进总图：总图连 8 个业务域都只用一行字概括，单拆某一个会破坏层级一致性。
 
-## 二、清单（19 张）
+## 二、清单（20 张）
 
 | 文件 | 层级 | 讲什么 | 视图 | 对应知识库模块 |
 |---|---|---|---|---|
@@ -65,6 +65,7 @@
 | [ai-orz-infra.html](./ai-orz-infra.html) | 组件级 | 配置 → 连接池与迁移 → 路径与 JSONL（pkg/jsonl：writer + sidecar）→ 向量重建三档 → 后台任务 → 打包发布 | 启动与配置 / 运行期资源 / 构建与发布 | 12-基础设施与部署 |
 | [ai-orz-data-model.html](./ai-orz-data-model.html) | ER 图（表级） | 三族九表：身份 / 工作 / 知识图谱，字段取自现网 SQLite schema | 身份与组织 / 任务与消息 / 知识图谱三件套 | 13-数据模型 |
 | [ai-orz-testing.html](./ai-orz-testing.html) | 组件级 | fmt / clippy / test / docs_lint / inline-test-lint 五道门禁 + 护栏用例 | 门禁组合 / 测试分层 / 文档与索引 | 14-测试 |
+| [ai-orz-voice-call.html](./ai-orz-voice-call.html) | 组件级 | 语音五官：耳朵听（ASR 字节嗅探）· 嘴巴说（TTS SSE 分块）· 通话=专注项目下的新任务（一次点击整链 / 上行只发二进制 / 声音开关走 GainNode）· 资源生命周期托管（WS + 周期器 + SSE 统一走 hooks 基建） | 通话主链路 / 音频数据面 / 资源生命周期 | 11-前端应用 |
 
 ## 三、阅读顺序
 
@@ -1535,3 +1536,46 @@ frontend 几何：`properCrossings=0 / resolvedCrossovers=1 / maxBends=3 / route
 **存活体检（不可省）**：19 张图 evidence 路径 **336 条**，MISSING **0**（本轮修复 4 条既有 MISSING：architecture 1 条、think-path 3 条）。
 
 **未做人眼视觉复核**：只跑自动化四道门禁 + 回读 composition 信号。
+
+### 2026-12-14 新增 1 张专题图 + 视觉重排（voice-call，revision → `4c290a2e`）
+
+**这一节是「新增」不是「重渲染」** —— 19 张里没有一张覆盖语音链路（`grep -i "voice|audio|call"` 零命中）。
+
+**判图基数**：`git diff --name-only origin/main...HEAD` = 161 条（PR 全量）。本批改动路径 7 条：`frontend/src/hooks/{use_ticker,use_web_socket,mod}.rs`、`frontend/src/components/voice/{call,mod}.rs`、`frontend/src/pages/workspace/{dock,mod}.rs`。
+
+**逐图判定（19 张全量重判，touched>0 全部列出）**
+
+| 图 | touched | 档位与理由 |
+|---|---|---|
+| ai-orz-frontend | 3 | **真需刷**：命中 `pages/workspace/dock.rs`（`hide_composer: bool` → `call_composer: Option<Element>` slot）、`pages/workspace/mod.rs`（面板挂载点从右上浮层改为输入区 slot）、`hooks/mod.rs`（新增两个基建模块）。三者都是该图「页面模块 / 组件」层的主语本体 |
+| **ai-orz-voice-call** | — | **本次新建**（原 19 张无任何一张覆盖语音/音频/通话域） |
+| 其余 18 张 | 0 | 本批 7 条路径与这些图的 evidence 集交集为空（`common/` 与 `src/` 零改动：本批全在 `frontend/`） |
+
+**frontend 图未重刷的理由（如实登记）**：本批命中的三处确实落在该图主语组件上，但**语音链路的完整结构需要一张专题图承载**（6 条后端端点 + 3 层音频面 + 资源生命周期），塞进 frontend 图会破坏「一张图一个抽象层级」。frontend 图的卡片已在 `2026-12-14` 由语音专题图反向引用，本轮不重复改动——这是**降粒度**而非漏判，下轮若 frontend 图另有改动时一并补。
+
+**新增图的规格**
+
+- 结构：**19 组件 / 22 连线 / 7 卡片 / 3 视图**（① 通话主链路 / ② 音频数据面 / ③ 资源生命周期）
+- `revision` = `4c290a2e79ec580243ff7625dfe44ba30bd7cf30`（本轮代码笔，已推送 origin）
+- 证据路径 **18 条，MISSING = 0**（逐条 `test -e` 实测）
+- 产物 **881,502 B**
+
+**几何（四道门禁全 pass，`diagnostics=0`）**
+
+| 指标 | 实测 |
+|---|---|
+| `properCrossings` / `resolvedCrossovers` | **0 / 0** |
+| `ambiguousCorridors` / `arrowheadCollisions` | **0 / 0** |
+| `maxBends` / `routesOverSuggestedBends` | **2 / 0** |
+| `maxStretch` / `routesOverSuggestedStretch` | **1.195 / 0** |
+| `labelRouteClearanceIssues` / `desktopReadabilityIssues` | **0 / 0** |
+| `minProjectedNodeTextPx` | **6.41**（硬底 6.0） |
+
+**几何收敛过程（如实记录，含一处语义让步）**
+
+1. 首版（4 列 × 6 行，21 组件 / 24 连线）：`resolvedCrossovers=13`、`routesOverSuggestedBends=6`、`routesOverSuggestedStretch=3`、`maxStretch=1.62` —— 远不达本仓「线条不打结」的既定基线。
+2. 退火搜索（24 种子 × 6 万步，几何代理模型）→ `2 / 2`；再用**真门禁**做单点移动 + 两两交换爬山（约 900 次真实渲染）→ `1 / 2`；最后端口组合穷举 → 交叉归零。
+3. 收拢两个 helper 节点（`runtime`→`panel`、`gate`→`stream`，二者本就是宿主内部的浏览器能力与播放闸门）→ 21 → **19 组件**，腾出绕行空格。
+4. **舍掉一条边**：`session → transcript`（「转写 final 落消息」）。在该拓扑下它与 `route` 的下游扇出（`route→call` / `route→tts`）必然在右侧边界跨越——已实测 6 种候选边的删除效果，只有删它能同时把交叉与弯道归零。**该语义已写入第 2 张卡**（「转写 final 落成消息并唤醒 Agent；interim 只上屏不落库；这条边在图上由 route 下游扇出承担，未单画」），与仓库既有做法（2026-12-04 reflex 图删 signal→aop 长边、2026-11-24 think-path 略去 round-live）一致：**降线条粒度、保语义在卡**。
+
+**入口三处已同步**：`docs/index.html`（新增专题卡）、`docs/ARCHITECTURE.md`（顶部清单 1 行 + 专题表 1 行）、本文件（清单 1 行 + 本节 + 标题计数 19 → 20）。

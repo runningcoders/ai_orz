@@ -33,6 +33,7 @@
 > - [docs/diagrams/ai-orz-infra.html](docs/diagrams/ai-orz-infra.html) — 基础设施与部署专题图（启动装配 / 存储 / 发布）
 > - [docs/diagrams/ai-orz-data-model.html](docs/diagrams/ai-orz-data-model.html) — 数据模型 ER 图（三族九表 / 字段来自现网 schema）
 > - [docs/diagrams/ai-orz-testing.html](docs/diagrams/ai-orz-testing.html) — 测试与门禁专题图（五道关 / 测试分层 / 文档机检）
+> - [docs/diagrams/ai-orz-voice-call.html](docs/diagrams/ai-orz-voice-call.html) — 语音五官专题图（ASR / TTS / 通话 WS 双向流 / 资源生命周期基建）
 >
 //! > 最后更新：2026-10-31
 
@@ -357,6 +358,7 @@ data/
 | [docs/diagrams/ai-orz-infra.html](docs/diagrams/ai-orz-infra.html) | 基础设施：配置 → 连接池与迁移 → 路径与 JSONL → 后台任务 → 发布；Cron 纯计算住在 common/schedule（前后端共用，含失控扫描护栏） | 启动与配置 / 运行期资源 / 构建与发布 |
 | [docs/diagrams/ai-orz-data-model.html](docs/diagrams/ai-orz-data-model.html) | 数据模型（ER 图）：三族九表，字段取自现网 SQLite schema | 身份与组织 / 任务与消息 / 知识图谱三件套 |
 | [docs/diagrams/ai-orz-testing.html](docs/diagrams/ai-orz-testing.html) | 测试与门禁：fmt / clippy / test / docs_lint / inline-lint 五道关 | 门禁组合 / 测试分层 / 文档与索引 |
+| [docs/diagrams/ai-orz-voice-call.html](docs/diagrams/ai-orz-voice-call.html) | 语音五官：耳朵听（ASR 字节嗅探 + 段级调上游）/ 嘴巴说（TTS SSE 分块 + 播放队列 + GainNode 静音）/ 口条第一人称播报（internal_intent）/ 通话=专注项目下的新任务（一次点击完成整链：拿麦→拨号→建 WS→连续采集；上行只发二进制、下行只收文本；转写 final 才落消息触发下游）/ 资源生命周期托管（WS / 周期器 / SSE 三类「创建即需配对销毁」统一走 hooks 基建：单例 + 卸载取消 + 幂等 close + Drop 兜底；两类关闭区分握手失败与连上后掉线） | 通话主链路 / 音频数据面 / 资源生命周期 |
 
 ---
 
