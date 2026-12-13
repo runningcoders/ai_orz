@@ -325,7 +325,15 @@ pub async fn handle_asr_with(
 ///    不落也不冒充 `System`——红线条 1「消息是唯一事实源」说的是**正文可信**，
 ///    主语同样不能编。这一处是**本层独有**的判据（bridge 不知道语境）。
 /// 3. **`bridge` 为 `None` 时只转写不落库**（B1 既有用例 / 语音通道未装配）。
-async fn deliver_transcript_message(
+///
+/// # C5：为什么是 `pub(crate)` 而不是 `pub`
+///
+/// WS 通话入口（`call_session.rs`）与 HTTP 入口（本文件的 `handle_asr_with`）**必须
+/// 共用同一个落库函数**——第二处落库点是假绿的温床（C5-5 的判据就是「`handlers/voice/`
+/// 子树内 message 写入路径只有一处」）。所以提权到 crate 可见，但**不对 crate 外暴露**：
+/// 语音落库的形状由本模块定义，外部没有第二个消费者。
+///
+pub(crate) async fn deliver_transcript_message(
     bridge: Option<&ReflexAudioBridge>,
     ctx: &RequestContext,
     agent_id: &str,

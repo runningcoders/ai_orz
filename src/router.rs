@@ -304,6 +304,10 @@ pub(crate) fn voice_routes() -> Router {
         // 语音通话：拨号 / 挂断（通话模式 = reflex 项目下的一个新任务，不新建概念）
         .route("/call/start", post(voice::call::call_start_handler))
         .route("/call/end", post(voice::call::call_end_handler))
+        // 通话 WS 会话（C5）：音频二进制帧上行 + 控制帧 + 转写下行。
+        // 裸 axum handler（upgrade 协议，不走 `generate_http_handler`），
+        // 与联邦 WS（`router.rs:183`）同模式；鉴权继承外层两条中间件。
+        .route("/call/ws", get(voice::call_session::call_ws_handler))
 }
 
 fn user_routes() -> Router {
