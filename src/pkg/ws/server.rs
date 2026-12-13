@@ -42,6 +42,27 @@ pub trait WsServerHandler: Send + Sync {
     /// （服务端无重连语义，等同 close；由对端决定是否重拨）。
     async fn on_frame(&self, text: String, tx: Arc<dyn FrameTx>) -> FrameAction;
 
+    /// 处理一帧二进制。默认实现**留痕不静默**：打一条 warn（字节数 + 前 16 字节
+    /// hex 魔数）后继续，不 panic、不断连。
+    ///
+    /// # 为什么默认实现必须留痕而不是空转
+    ///
+    /// 这是后续二分「帧没到」与「帧到了但会话没接」的**唯一**观测量。静默丢弃会让
+    /// 两种完全不同的故障在日志里同形，排障时无法收敛。
+    ///
+    /// 需要二进制语义的实现方（语音通话等）覆盖本方法即可。返回 `Err` 只表示
+    /// 「这一帧没被接住」——连接层照常继续（见 `serve` 的分派），
+    /// 断连与否不由本方法决定。
+    async fn on_binary(&self, bytes: Vec<u8>, _tx: Arc<dyn FrameTx>) -> Result<()> {
+        log_warn!(
+            "{} ws server binary frame ignored by default handler (bytes={} magic16={})",
+            self.name(),
+            bytes.len(),
+            crate::pkg::provider::audio::magic16_hex(&bytes)
+        );
+        Ok(())
+    }
+
     /// 连接关闭后回调（注销会话用）
     async fn on_closed(&self) {}
 }
@@ -92,8 +113,21 @@ pub async fn serve(socket: WebSocket, handler: Arc<dyn WsServerHandler>) {
                     log_info!("{} ws server received close frame", name);
                     break;
                 }
-                // Ping/Pong/二进制帧：忽略（协议层 Pong 由底层自动应答）
-                _ => {}
+                // 二进制帧：交给 handler 解释。错误只落日志、**不断连**
+                // （红线：不得因为收到 Binary 而 panic / 断连）。默认实现已在
+                // `on_binary` 内留痕，这里不再重复打字节数。
+                AxumMessage::Binary(bytes) => {
+                    if let Err(e) = handler.on_binary(bytes.to_vec(), tx.clone()).await {
+                        log_warn!(
+                            "{} ws server on_binary failed (connection kept): {}",
+                            name,
+                            e
+                        );
+                    }
+                }
+                // 协议级控制帧：Pong 由底层自动应答，本层显式忽略。
+                // 不再压进通配——通配会让将来 axum 新增变体时静默漏帧。
+                AxumMessage::Ping(_) | AxumMessage::Pong(_) => {}
             },
             Some(Err(e)) => {
                 log_error!("{} ws server recv error: {}", name, e);
@@ -126,6 +160,13 @@ impl FrameTx for ServerFrameTx {
         w.send(AxumMessage::Text(text.into()))
             .await
             .map_err(|e| err!(ThirdPartyError, "ws server send error: {}", e))
+    }
+
+    async fn send_binary(&self, bytes: &[u8]) -> Result<()> {
+        let mut w = self.write.lock().await;
+        w.send(AxumMessage::Binary(bytes.to_vec().into()))
+            .await
+            .map_err(|e| err!(ThirdPartyError, "ws server send binary error: {}", e))
     }
 
     async fn close(&self) -> Result<()> {
