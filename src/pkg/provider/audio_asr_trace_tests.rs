@@ -224,8 +224,8 @@ fn asr_empty_error_body_is_diagnosable() {
         .unwrap_or_default();
     // 声明值与被测音频的真实魔数都要在里面：任缺一个就二分不了
     assert!(
-        summary.contains(&format!("declared_format={ASR_AUDIO_FORMAT}")),
-        "request_summary 必须带声明 format，实际 {summary:?}"
+        summary.contains("declared_format=webm"),
+        "request_summary 必须带声明 format（这些字节是 EBML 头 ⇒ webm），实际 {summary:?}"
     );
     assert!(
         summary.contains("magic16=1a45dfa39f4286810142f7810142f281"),
@@ -324,8 +324,8 @@ fn asr_request_traces_model_format_bytes_and_magic16() {
     };
     assert_eq!(
         body.pointer("/parameters/format").and_then(Value::as_str),
-        Some(ASR_AUDIO_FORMAT),
-        "报文里的 format 必须与留痕里的 declared_format 同源（同一个常量）"
+        Some("webm"),
+        "报文里的 format 必须是这些字节（EBML 头）的容器判定结果，而不是某个常量"
     );
     assert!(
         request.url.ends_with(ASR_PATH),
@@ -348,8 +348,8 @@ fn asr_request_traces_model_format_bytes_and_magic16() {
         "缺 model（或取错来源）：{line}"
     );
     assert!(
-        line.contains(&format!("declared_format={ASR_AUDIO_FORMAT}")),
-        "缺声明 format：{line}"
+        line.contains("declared_format=webm"),
+        "缺声明 format（这些字节是 EBML 头 ⇒ webm）：{line}"
     );
     assert!(
         line.contains("bytes=100"),
@@ -392,13 +392,25 @@ fn asr_trace_fields_follow_the_actual_input() {
         "第二次应是 RIFF 头的 16 字节（`52 49 46 46`）：{}",
         hits[1]
     );
-    // 声明一侧**两次都一样**——这正是那笔债：声明恒 wav，字节却换过两种容器。
-    for line in &hits {
-        assert!(
-            line.contains(&format!("declared_format={ASR_AUDIO_FORMAT}")),
-            "两容器被同一份声明覆盖，这是「声明不参与解码」的直接体现：{line}"
-        );
-    }
+    // 声明一侧**必须跟着字节变**：C2 之前声明恒 wav（那笔债），现在两次容器不同、
+    // 声明也必须不同。这条是判据的正向升级，不是放松——若实现退回「声明恒 wav」，
+    // 下面第 2 条立刻红。
+    assert!(
+        hits[0].contains("declared_format=webm"),
+        "第一次是 EBML 头，声明必须是 webm：{}",
+        hits[0]
+    );
+    assert!(
+        hits[1].contains("declared_format=wav"),
+        "第二次是 RIFF/WAVE 头，声明必须是 wav：{}",
+        hits[1]
+    );
+    assert!(
+        !hits[0].contains("declared_format=wav") && !hits[1].contains("declared_format=webm"),
+        "两次声明不得互换或退化成同一个值（那就是「声明与字节脱钩」）：\n{}\n{}",
+        hits[0],
+        hits[1]
+    );
 }
 
 // ==================== B9.3 · 拦截边界（只拦空字节） ====================

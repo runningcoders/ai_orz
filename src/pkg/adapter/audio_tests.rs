@@ -13,8 +13,8 @@
 //! 而是按字节偏移精确指定，失败时能指出是哪个切点破了。
 
 use super::{
-    ASR_AUDIO_FORMAT, ASR_AUDIO_MIME, ASR_PATH, AudioChunk, TTS_PATH, decode_asr_response,
-    decode_tts_chunk, encode_asr_request, encode_tts_request,
+    ASR_PATH, AudioChunk, TTS_PATH, decode_asr_response, decode_tts_chunk, encode_asr_request,
+    encode_tts_request, sniff_audio_container,
 };
 use crate::models::model_provider::ModelProviderPo;
 use base64::Engine as _;
@@ -24,6 +24,20 @@ use common::error::ErrorCode;
 use serde_json::Value;
 
 // ==================== 测试装置 ====================
+
+/// WebM/Opus 的 EBML 头 + 填充（`MediaRecorder` 原生产出的容器族）
+const WEBM_OPUS_BYTES: &[u8] = &[
+    0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42, 0x86, 0x81, 0x01, 0x42, 0xf7, 0x81, 0x01, 0x42, 0xf2, 0x81,
+    0x7a, 0x7a, 0x7a, 0x7a,
+];
+
+/// 真 WAV：`RIFF` + 4 字节长度 + `WAVE` + `fmt `（旧用例的假 RIFF 换成它，判据不变）
+const REAL_WAV_BYTES: &[u8] = b"RIFF____WAVEfmt ";
+
+/// mp3：ID3v2 标签头 + 帧同步 + 填充
+const MP3_ID3_BYTES: &[u8] = &[
+    0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00, 0xff, 0xf3, 0xe4, 0xc4, 0x5a, 0x5a, 0x5a, 0x5a,
+];
 
 /// 构造一个 provider（只填写编解码会读到的字段）
 fn provider(model_name: &str, config: &str) -> ModelProviderPo {
@@ -82,7 +96,7 @@ fn error_kind(error: &common::error::Error) -> Option<&str> {
 /// 断言的是**逐字段**而非「含 model」，因为「含」无法发现「model 被写成了 provider.name」。
 #[test]
 fn asr_request_encodes_model_and_audio_data_url() {
-    let audio = b"RIFF-fake-wav-bytes";
+    let audio = REAL_WAV_BYTES;
     let po = provider("qwen-audio-3.0-asr-flash", "{}");
     let body = encode_asr_request(&po, audio);
 
@@ -97,14 +111,14 @@ fn asr_request_encodes_model_and_audio_data_url() {
         .and_then(Value::as_str)
         .expect("报文必须含 input.messages[0].content[0].audio");
 
-    let expected_prefix = format!("data:{ASR_AUDIO_MIME};base64,");
+    let expected_prefix = "data:audio/wav;base64,";
     assert!(
-        audio_url.starts_with(&expected_prefix),
+        audio_url.starts_with(expected_prefix),
         "音频必须以 data URL 形态下发，期望前缀 {expected_prefix}，实际 {audio_url}"
     );
 
     let encoded = audio_url
-        .strip_prefix(&expected_prefix)
+        .strip_prefix(expected_prefix)
         .expect("前缀已在上一断言确认");
     let decoded = base64::engine::general_purpose::STANDARD
         .decode(encoded)
@@ -114,8 +128,8 @@ fn asr_request_encodes_model_and_audio_data_url() {
 
 /// 真实端点实测（2026-12-11）：**`parameters.format` 缺了下游就回 400 空体**。
 ///
-/// 这条断言的价值在于它的来源：不是从代码推出来的，而是把真实凭据打到真实端点
-/// 反推出来的。实测四格（见 `ASR_AUDIO_FORMAT` 文档）：
+/// 这条判据的价值在于它的来源：不是从代码推出来的，而是把真实凭据打到真实端点
+/// 反推出来的。实测四格见 [`encode_asr_request`] 的文档：
 ///
 /// | 请求 | HTTP | 响应体 |
 /// |---|---|---|
@@ -124,34 +138,53 @@ fn asr_request_encodes_model_and_audio_data_url() {
 /// | 同报文换 `realtime-plus` | 200 | `{"status_message":"Success."}` |
 /// | 不存在的模型名 | 404 | `{"code":"InvalidParameter","message":"Model not exist."}` |
 ///
-/// 上一轮的误判正是「realtime-plus 回 200 ⇒ 说明端点没问题 ⇒ asr-flash 未开通」：
-/// realtime-plus 对 `input_audio` 根本不做事，它回 200 只证明**端点可达**，
-/// 对 asr-flash 的可用性零信息量。
+/// # C2-2：值层硬字面量对照（期望值**不许**从 `sniff()` 算）
+///
+/// 旧判据「`encode` 的 format == `sniff(bytes).0`」在 encode 内部调用 sniff 之后恒真：
+/// 前者就是后者的投影，sniff 改坏了两边一起坏，测试永远绿。所以这里换成三条**字面量**
+/// 对照——字节 → 报文里的声明，期望值是写死的 `"webm"` / `"wav"` / `"mp3"`。
+///
+/// 它能回答的问题是：**encode 真的在消费字节嗅探的结果，而不是某处还留着常量/字面量？**
+/// 三条分别覆盖「非 wav 容器」「wav 本体」「MP3」——若实现退回「声明恒 wav」，
+/// 第一条与第三条立刻红；若实现把 mediatype 与 format 拆成两条独立路径，
+/// 第四条（data URL 前缀）会红。
 #[test]
-fn asr_request_always_carries_parameters_format_because_downstream_400s_without_it() {
-    let po = provider("qwen-audio-3.0-asr-flash", r#"{}"#);
-    let body = encode_asr_request(&po, b"RIFF-fake-wav-bytes");
+fn asr_request_declares_the_container_sniffed_from_the_bytes() {
+    let po = provider("qwen-audio-3.0-asr-flash", r"{}");
 
-    let format = body
-        .pointer("/parameters/format")
-        .and_then(Value::as_str)
-        .expect("ASR 报文必须含 parameters.format：缺此键下游回 HTTP 400 空体 `{}`");
+    // (字节, 期望 format, 期望 mediatype 前缀) —— 期望值全是字面量
+    let cases: [(&[u8], &str, &str); 3] = [
+        (
+            WEBM_OPUS_BYTES,
+            "webm",
+            "data:audio/webm;codecs=opus;base64,",
+        ),
+        (REAL_WAV_BYTES, "wav", "data:audio/wav;base64,"),
+        (MP3_ID3_BYTES, "mp3", "data:audio/mpeg;base64,"),
+    ];
 
-    assert_eq!(
-        format, ASR_AUDIO_FORMAT,
-        "parameters.format 必须与 ASR_AUDIO_FORMAT 常量同源（两处独立配置必然漂移）"
-    );
-    // format 与 MIME 的类型部分必须同源：mime 写 wav、format 写 mp3 是一条
-    // 下游无法理解的静默错误请求（容器与声明不符）。
-    let mime_subtype = ASR_AUDIO_MIME
-        .strip_prefix("audio/")
-        .expect("ASR_AUDIO_MIME 必须是 audio/<subtype> 形态");
-    assert_eq!(
-        format, mime_subtype,
-        "format 必须与 MIME 子类型一致：MIME={ASR_AUDIO_MIME} format={format}"
-    );
+    for (bytes, want_format, want_url_prefix) in cases {
+        let body = encode_asr_request(&po, bytes);
+
+        let format = body
+            .pointer("/parameters/format")
+            .and_then(Value::as_str)
+            .expect("ASR 报文必须含 parameters.format：缺此键下游回 HTTP 400 空体 `{}`");
+        assert_eq!(
+            format, want_format,
+            "参数的 format 必须等于该字节的容器判定（期望字面量 {want_format}），实际报文：{body}"
+        );
+
+        let audio_url = body
+            .pointer("/input/messages/0/content/0/input_audio/data")
+            .and_then(Value::as_str)
+            .expect("报文必须含 input.messages[0].content[0].input_audio.data");
+        assert!(
+            audio_url.starts_with(want_url_prefix),
+            "data URL 的 mediatype 必须与 format 同出一次判定（期望前缀 {want_url_prefix}），实际 {audio_url}"
+        );
+    }
 }
-
 /// 真实端点实测（2026-12-11）：真实响应里 `output.sentence` 是**对象**不是数组。
 ///
 /// 实测原文（`qwen-audio-3.0-asr-flash`，真凭据）：
@@ -587,6 +620,120 @@ fn tts_chunk_random_splits_match_single_shot() {
             );
         }
     }
+}
+
+// ==================== C2-1 · 容器嗅探（纯函数，期望值全部为字面量） ====================
+//
+// 每条用例的期望值都是手写的字面量，不从 `sniff_audio_container` 本身推导。
+// 夹具字节也只放「协议要求的那几个字节」，不放任何从被测函数抄来的东西。
+
+/// C2-1-a：WebM/EBML（`1a 45 df a3`）→ `("webm", "audio/webm;codecs=opus")`
+#[test]
+fn sniff_identifies_webm_ebml_container() {
+    assert_eq!(
+        sniff_audio_container(WEBM_OPUS_BYTES),
+        ("webm", "audio/webm;codecs=opus"),
+        "EBML 头必须判成 WebM/Opus（MediaRecorder 的原生产出就是这一族）"
+    );
+}
+
+/// C2-1-b：MP3 带 ID3v2 标签头（`49 44 33`）→ `("mp3", "audio/mpeg")`
+#[test]
+fn sniff_identifies_mp3_with_id3v2_tag() {
+    assert_eq!(
+        sniff_audio_container(MP3_ID3_BYTES),
+        ("mp3", "audio/mpeg"),
+        "ID3v2 头是 mp3 最常见的形态（2026-12-11 探针里那 63,451 B 就是它）"
+    );
+}
+
+/// C2-1-c：MP3 裸帧同步（`ff f3` 带 CRC / `ff fb` 无 CRC）→ `("mp3", "audio/mpeg")`
+///
+/// 两个变体同属一条用例：它们是同一族判定的两种位模式，只认一个就会漏掉另一种真实
+/// 容器。拆成两条用例会让「漏一个」看起来像「少一条测试」而不是「判定不全」。
+#[test]
+fn sniff_identifies_mp3_by_frame_sync() {
+    for (label, head) in [
+        ("ff f3（带 CRC 的 MPEG-1 Layer III）", [0xffu8, 0xf3]),
+        ("ff fb（无 CRC 的 MPEG-1 Layer III）", [0xffu8, 0xfb]),
+    ] {
+        let mut bytes = head.to_vec();
+        bytes.resize(32, 0x00);
+        assert_eq!(
+            sniff_audio_container(&bytes),
+            ("mp3", "audio/mpeg"),
+            "{label} 必须判成 mp3：只看 `ID3` 会漏掉没有标签头的裸帧流"
+        );
+    }
+}
+
+/// C2-1-d：WAV 必须 `RIFF` 且偏移 8..12 是 `WAVE` → `("wav", "audio/wav")`
+#[test]
+fn sniff_identifies_riff_wave_container() {
+    assert_eq!(
+        sniff_audio_container(REAL_WAV_BYTES),
+        ("wav", "audio/wav"),
+        "RIFF 头 + WAVE 形态位才是 wav"
+    );
+}
+
+/// C2-1-e：OGG（`4f 67 67 53` = `OggS`）→ `("ogg", "audio/ogg")`
+#[test]
+fn sniff_identifies_ogg_container() {
+    let mut bytes = b"OggS".to_vec();
+    bytes.extend_from_slice(&[0x00, 0x02, 0x00, 0x00]);
+    bytes.resize(32, 0x11);
+    assert_eq!(
+        sniff_audio_container(&bytes),
+        ("ogg", "audio/ogg"),
+        "OggS 页头必须判成 ogg"
+    );
+}
+
+/// C2-1-f：未知字节 → 哨兵 `("unknown", "application/octet-stream")`，且**不 panic**
+///
+/// 覆盖四种「不像任何已知容器」的输入：空、短于判定窗口、任意垃圾、以及长垃圾
+/// （确认没有按长度误判）。
+///
+/// # 为什么兜底不能是 `("", "")`
+///
+/// `data:;base64,…` 按 RFC 2397 不是畸形，是**合法但撒谎**——缺 mediatype 时默认
+/// `text/plain;charset=US-ASCII`，等于告诉下游「这是文本」。也不能兜成 wav：
+/// 那是把「猜错」写死进报文。哨兵让报文自洽且可诊断（留痕里 `declared_format=unknown`）。
+#[test]
+fn sniff_falls_back_to_sentinel_for_unknown_bytes() {
+    let garbage = vec![0xABu8; 64];
+    for (label, bytes) in [
+        ("空字节", &[][..]),
+        ("短于判定窗口（2 字节）", &b"RI"[..]),
+        ("任意垃圾（全 0xAB，64 字节）", garbage.as_slice()),
+    ] {
+        assert_eq!(
+            sniff_audio_container(bytes),
+            ("unknown", "application/octet-stream"),
+            "{label} 必须落未知哨兵，不许猜成 wav，也不许返回空 mediatype"
+        );
+    }
+}
+
+/// C2-4 第 3 条：`RIFF` 头但**不是** `WAVE` → 仍必须落 `unknown`
+///
+/// 夹具就是本文件旧版用的 `b"RIFF-fake-wav-bytes"`（偏移 8..12 是 `"e-wa"`）。
+/// 它是「RIFF 头但不是 WAVE」的天然反例——只比对前 4 字节的实现会在这里判成 wav。
+/// 旧用例换了真 RIFF/WAVE 字节，这串字节不扔，改来守红线 2。
+#[test]
+fn sniff_does_not_treat_a_riff_header_without_wave_as_wav() {
+    let riff_not_wave = b"RIFF-fake-wav-bytes";
+    assert_eq!(
+        &riff_not_wave[8..12],
+        b"e-wa",
+        "夹具自身的性质：偏移 8..12 不是 WAVE，这正是不许判成 wav 的理由"
+    );
+    assert_eq!(
+        sniff_audio_container(riff_not_wave),
+        ("unknown", "application/octet-stream"),
+        "只认 RIFF 不认 WAVE 会把 AVI 等其它 RIFF 容器冒充成 wav（红线 2）"
+    );
 }
 
 // ==================== O9 · codec 是纯函数（直接证据） ====================

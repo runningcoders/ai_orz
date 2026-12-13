@@ -63,8 +63,8 @@
 
 use crate::models::model_provider::ModelProviderPo;
 use crate::pkg::adapter::audio::{
-    ASR_AUDIO_FORMAT, ASR_PATH, AsrTranscript, AudioChunk, TTS_PATH, decode_asr_response,
-    decode_tts_chunk, encode_asr_request, encode_tts_request,
+    ASR_PATH, AsrTranscript, AudioChunk, TTS_PATH, decode_asr_response, decode_tts_chunk,
+    encode_asr_request, encode_tts_request,
 };
 use crate::pkg::provider::audio_transport::{
     AudioByteStream, AudioHttpBody, AudioHttpRequest, AudioHttpResponse, AudioHttpStream,
@@ -349,17 +349,25 @@ pub(crate) async fn transcribe(
     // 步 1：纯函数组报文
     let body = encode_asr_request(provider, audio);
 
+    // 声明的唯一真值读回：报文里的 `parameters.format` 就是本侧对外声称的容器，
+    // 留痕与错误上下文都消费这一个值——不另开记录通道（两条通道现在同源，
+    // 将来改报文忘改留痕就会静默漂移）。
+    let declared_format = body
+        .pointer("/parameters/format")
+        .and_then(Value::as_str)
+        .expect("encode_asr_request 恒下发 parameters.format（协议必填，O1 守）")
+        .to_owned();
+
     // 步 1.5：**入站留痕**（只记录，不拦截）——四个字段一个不少。
     //
     // 位置刻意选在「报文已构造、请求尚未发出」这一刻：它记录的正是**即将上行**的
     // 那份内容（`body` 里的 `data` 就是 `audio` 的 base64），而不是更早的入参快照。
     //
-    // 为什么非做不可：本侧声明恒为 `ASR_AUDIO_MIME` / `ASR_AUDIO_FORMAT`（wav），
-    // 而真实上行字节很可能是 `MediaRecorder` 产的 WebM/Opus，两者**将长期不一致**。
-    // 能跑通完全依赖「下游按字节魔数嗅探」这个**没写进任何对外契约的实现细节**；
-    // 厂商哪天改成校验声明，线上就是静默失败。这条日志是唯一的发现路径：
-    // 拿到 `declared_format` 与 `magic16` 一对比，立刻能二分
-    // 「声明≠字节（我们自己的债）」与「内容不可识别（素材/编码问题）」两类失败。
+    // 为什么非做不可：`declared_format` 现在从报文回读（声明由 `sniff_audio_container`
+    // 从字节推导，报文是唯一真值），它与 `magic16` 是**同一条字节链上的两次观测**。
+    // 两者对不上 ⇒ 要么嗅探没覆盖到这种容器（回归），要么字节在链路上被改写；
+    // 两者一致而下游仍 400 ⇒ 问题在内容（采样率 / 编码 profile），不在声明。
+    // 这条日志就是二分「我们发错了」与「素材不行」的第一手材料，也是本侧唯一上行留痕。
     //
     // 级别取 INFO 而不是 DEBUG：它是故障排查的第一手证据，生产默认级别必须可见。
     // 字段用内联 `key=value` 而不是结构化 `tracing` 字段：仓内日志统一走
@@ -367,7 +375,7 @@ pub(crate) async fn transcribe(
     log_info!(
         "asr_request model={} declared_format={} bytes={} magic16={}",
         provider.model_name,
-        ASR_AUDIO_FORMAT,
+        declared_format,
         audio.len(),
         magic16_hex(audio)
     );
@@ -388,7 +396,7 @@ pub(crate) async fn transcribe(
         &format!(
             "model={} declared_format={} bytes={} magic16={}",
             provider.model_name,
-            ASR_AUDIO_FORMAT,
+            declared_format,
             audio.len(),
             magic16_hex(audio)
         ),

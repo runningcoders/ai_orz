@@ -71,61 +71,6 @@ where
 pub const ASR_PATH: &str = "/api/v1/services/aigc/multimodal-generation/generation";
 /// TTS 路径（同上；三套语音端点域互不相同，无缺省兜底）
 pub const TTS_PATH: &str = "/api/v1/services/audio/tts/SpeechSynthesizer";
-/// ASR 上行音频的 MIME 声明（**仅作协议填充**，不参与下游解码）
-///
-/// # 这一格已经测过了，别再当成「未标定假设」
-///
-/// 2026-12-11 单变量探针（真凭据、真端点 `qwen-audio-3.0-asr-flash`）：**同端点、同报文、
-/// 同声明**（`parameters.format="wav"` + `data:audio/wav;base64,…`），**只换字节**——
-///
-/// | 上行字节 | 容器魔数 | HTTP | 响应体 | 转写 |
-/// |---|---|---|---|---|
-/// | mp3（ID3v2，63,451 B） | `49 44 33` | 200 | 3,421 B | 正确 |
-/// | WebM/Opus（EBML，19,953 B） | `1a 45 df a3` | 200 | **同样 3,421 B**（逐字节同长） | **逐字相同** |
-///
-/// ⇒ **声明不参与解码，下游按字节魔数嗅探**（证据节点 `kn_01a266b3ade67a9288329ba3b7e04955`
-/// 《协议声明 ≠ 解码依据》）。这不是猜测：两个容器被同一份声明同时「接受」，只有一个解释
-/// ——声明没有被用来选解析器。
-///
-/// # ⚠️ 边界：这一层没验过，别外推
-///
-/// 上面测的是 **ffmpeg 转码产出的** WebM/Opus 字节，**`MediaRecorder` 原生字节未单独跑**。
-/// 同族同魔数（EBML 头一致），风险已由「阻塞」降为「联调一行日志即可闭合」，
-/// **但不是「已完全验掉」**——浏览器可能在同一容器族里产出不同 profile 的子集。
-/// 联调时若 400，先看入站留痕日志（见下）而不是先怀疑声明。
-///
-/// # 观测型技术债（不是「待补」，是「长期并存」）
-///
-/// 本常量与真实上行字节**将长期不一致**：声明恒为 `audio/wav`，字节很可能是 WebM/Opus。
-/// 能跑通完全依赖「下游按魔数嗅探」这个**没写进任何对外契约的实现细节**。厂商哪天改成
-/// 校验声明，就是线上静默失败。发现路径只有一条：入站留痕日志（`pkg::provider::audio`
-/// 的 `transcribe` 在组报文时打出 `model` / 声明 `format` / 内容字节数 / 前 16 字节 hex 魔数）。
-///
-/// 该留痕**只记录、不拦截**，理由见同一处的实现注释：拦 mime 值会拦下已被证明能直通的
-/// 合法 WebM（用一个失效的前提去设门）。
-pub const ASR_AUDIO_MIME: &str = "audio/wav";
-
-/// ASR 请求体 `parameters.format` 的取值（**下游必填**，与 [`ASR_AUDIO_MIME`] 同源）
-///
-/// # 为什么它是一个必须下发的字段，而不是「可选优化」
-///
-/// 2026-12-11 真实端点实测（`qwen-audio-3.0-asr-flash`，Token Plan）：
-///
-/// | 请求 | HTTP | 响应体 |
-/// |---|---|---|
-/// | 带 `parameters.format`（真人语音 mp3） | **200** | `{"sentence":{...},"text":"我先去把那份文档翻出来…","output":{...},"usage":{"duration":3}}` |
-/// | **完全不带 `parameters`** | 400 | **空体 `{}`**（2 字节） |
-/// | 同报文同音频，换 `realtime-plus` | 200 | `{"status_message":"Success.","status_name":"Success"}` |
-/// | 不存在的模型名 | 404 | `{"code":"InvalidParameter","message":"Model not exist."}` |
-///
-/// 结论：**400 空体的唯一成因是缺 `parameters.format`**，不是套餐未开通。
-/// 上一轮把「同端点 realtime-plus 返 200」读成「asr-flash 未开通」是误判——
-/// realtime-plus 对 `input_audio` 根本不做事，它回 200 只证明端点可达。
-///
-/// 故本值是**协议必填项**，编成代码常量（不是用户配置项）：它由
-/// [`ASR_AUDIO_MIME`] 唯一派生，两处独立配置必然漂移（mime 写 wav、format 写 mp3
-/// 就是一条静默错误请求）。
-pub const ASR_AUDIO_FORMAT: &str = "wav";
 /// TTS 下行音频格式（mp3：前端 `decodeAudioData` 原生支持，无需额外解码器）
 ///
 /// ⚠️ **联调待补**：采样率/声道与前端解码器的匹配由联调阶段实测确认（设计 §9.5
@@ -151,26 +96,113 @@ pub struct AsrTranscript {
 /// 此处 `pub use` 保持本模块既有导入路径与全部调用点零改动（gateway 签名、判据 O1~O11 不受影响）。
 pub use common::api::voice::AudioChunk;
 
+/// 从字节魔数判定 ASR 上行音频的容器：返回 `(format, mime)`（纯函数，零 IO）
+///
+/// 两个返回值同出一处判定：`format` 填报文 `parameters.format`，`mime` 填 data URL 的
+/// mediatype。调用方只消费结论，不需要（也不允许）自己再判一次容器。
+///
+/// # 为什么要从字节推导
+///
+/// 2026-12-11 单变量探针（真凭据、真端点 `qwen-audio-3.0-asr-flash`）：**同端点、同报文、
+/// 同声明**（`parameters.format="wav"` + `data:audio/wav;base64,…`），**只换字节**——
+///
+/// | 上行字节 | 容器魔数 | HTTP | 响应体 | 转写 |
+/// |---|---|---|---|---|
+/// | mp3（ID3v2，63,451 B） | `49 44 33` | 200 | 3,421 B | 正确 |
+/// | WebM/Opus（EBML，19,953 B） | `1a 45 df a3` | 200 | **同样 3,421 B**（逐字节同长） | **逐字相同** |
+///
+/// ⇒ 下游当时**按字节魔数嗅探**，不看声明（证据节点
+/// `kn_01a266b3ade67a9288329ba3b7e04955`《协议声明 ≠ 解码依据》）。那笔账的问题是
+/// 「能跑通靠一个没写进任何对外契约的实现细节」——厂商哪天改成校验声明，线上就是静默失败。
+/// 所以声明改由本函数从字节推导：报文自洽，不再依赖对方的宽容。
+///
+/// # 判据（全部落在前 12 字节内，逐条前缀比对、命中即返回）
+///
+/// - WebM/EBML：`1a 45 df a3`
+/// - MP3：`ID3`（`49 44 33`，ID3v2 标签头）或帧同步 `ff f3` / `ff fb`
+/// - WAV：`RIFF`（`52 49 46 46`）**且**偏移 8..12 是 `WAVE`（`57 41 56 45`）——
+///   两段都要，只认 `RIFF` 会把其它 RIFF 容器（AVI 等）误判成 wav
+/// - OGG：`OggS`（`4f 67 67 53`）
+/// - 其余 → 哨兵 `("unknown", "application/octet-stream")`
+///
+/// # 未知字节不许当 wav
+///
+/// 兜底是哨兵，不是 wav——猜成 wav 是「把猜错写死进报文」。也不能返回 `("", "")`：
+/// `data:;base64,…` 按 RFC 2397 不是畸形，而是**合法但撒谎**（缺 mediatype 时默认
+/// `text/plain;charset=US-ASCII`，等于声明「这是文本」）。哨兵让报文自洽且可诊断。
+///
+/// # 留痕不在这里
+///
+/// 本函数零 IO、不打日志（判据 O9：codec 连 runtime 都不需要）。未知容器在
+/// `pkg::provider::audio::transcribe` 的既有 INFO 里以 `declared_format=unknown` 可见。
+#[must_use]
+pub fn sniff_audio_container(bytes: &[u8]) -> (&'static str, &'static str) {
+    if bytes.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) {
+        return ("webm", "audio/webm;codecs=opus");
+    }
+    if bytes.starts_with(b"ID3")
+        || bytes.starts_with(&[0xff, 0xf3])
+        || bytes.starts_with(&[0xff, 0xfb])
+    {
+        return ("mp3", "audio/mpeg");
+    }
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+        return ("wav", "audio/wav");
+    }
+    if bytes.starts_with(b"OggS") {
+        return ("ogg", "audio/ogg");
+    }
+    ("unknown", "application/octet-stream")
+}
+
 /// 构造 ASR 请求报文（纯函数，无校验、无 IO）
 ///
 /// `base_url` 的必填校验**不在这里**：本函数签名不返回 `Result`，而「缺 base_url 就
 /// 一个字节都不发」由 gateway 在调用本函数之前判定（判据 O2 要求 `calls() == 0`，
 /// 即校验必须发生在 transport 之前）。
 ///
+/// # 声明从字节推导（本函数是唯一的容器判定点）
+///
+/// `parameters.format` 与 data URL 的 mediatype **都**来自 [`sniff_audio_container`]：
+/// 报文里的声明恒等于该字节的容器判定结果，不存在第二条赋值路径（没有常量、没有
+/// provider 层二次判定）。
+///
+/// | 上行字节 | 报出的 `format` | 报出的 mediatype |
+/// |---|---|---|
+/// | WebM/EBML `1a 45 df a3` | `webm` | `audio/webm;codecs=opus` |
+/// | mp3（`ID3` 或帧同步 `ff f3` / `ff fb`） | `mp3` | `audio/mpeg` |
+/// | `RIFF`+`WAVE` | `wav` | `audio/wav` |
+/// | `OggS` | `ogg` | `audio/ogg` |
+/// | 其它 | `unknown` | `application/octet-stream` |
+///
+/// # 为什么 `parameters.format` 必须下发（不是「可选优化」）
+///
+/// 2026-12-11 真实端点实测（`qwen-audio-3.0-asr-flash`，Token Plan）：
+///
+/// | 请求 | HTTP | 响应体 |
+/// |---|---|---|
+/// | 带 `parameters.format`（真人语音 mp3） | **200** | `{"sentence":{...},"text":"我先去把那份文档翻出来…","output":{...},"usage":{"duration":3}}` |
+/// | **完全不带 `parameters`** | 400 | **空体 `{}`**（2 字节） |
+/// | 同报文同音频，换 `realtime-plus` | 200 | `{"status_message":"Success.","status_name":"Success"}` |
+/// | 不存在的模型名 | 404 | `{"code":"InvalidParameter","message":"Model not exist."}` |
+///
+/// 结论：**400 空体的唯一成因是缺 `parameters.format`**，不是套餐未开通。
+/// 上一轮把「同端点 realtime-plus 返 200」读成「asr-flash 未开通」是误判——
+/// realtime-plus 对 `input_audio` 根本不做事，它回 200 只证明端点可达。
+///
+/// 故该键恒下发：[`sniff_audio_container`] 对任何输入都有返回值（含未知哨兵），
+/// 不存在「漏填」这条路径。
+///
 /// 报文形状（dashscope 多模态 generation 口径）：
 /// ```json
 /// { "model": "<provider.model_name>",
 ///   "input": { "messages": [ { "role": "user",
 ///     "content": [ { "type": "input_audio",
-///                    "input_audio": { "data": "data:audio/wav;base64,<...>" } } ] } ] },
-///   "parameters": { "format": "wav" } }
+///                    "input_audio": { "data": "data:<mediatype>;base64,<...>" } } ] } ] },
+///   "parameters": { "format": "<format>" } }
 /// ```
-///
-/// ⚠️ **`parameters.format` 是下游必填项**（不是可选优化）：缺了它下游回
-/// HTTP 400 **空体 `{}`**，且不指向任何根因。真实端点实测见
-/// [`ASR_AUDIO_FORMAT`] 的文档。本函数是纯函数、不返回 `Result`，故 format
-/// 恒下发（由常量保证存在），不存在「配置漏填」这条失败路径。
 pub fn encode_asr_request(provider: &ModelProviderPo, audio_bytes: &[u8]) -> Value {
+    let (declared_format, declared_mime) = sniff_audio_container(audio_bytes);
     let encoded = base64::engine::general_purpose::STANDARD.encode(audio_bytes);
     json!({
         "model": provider.model_name,
@@ -180,14 +212,14 @@ pub fn encode_asr_request(provider: &ModelProviderPo, audio_bytes: &[u8]) -> Val
                 "content": [{
                     "type": "input_audio",
                     "input_audio": {
-                        "data": format!("data:{ASR_AUDIO_MIME};base64,{encoded}"),
+                        "data": format!("data:{declared_mime};base64,{encoded}"),
                     },
                 }],
             }],
         },
-        // 协议必填：缺此键下游回 400 空体（见 ASR_AUDIO_FORMAT 文档）。
+        // 协议必填：缺此键下游回 400 空体（见本文档「为什么 parameters.format 必须下发」）。
         "parameters": {
-            "format": ASR_AUDIO_FORMAT,
+            "format": declared_format,
         },
     })
 }
