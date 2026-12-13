@@ -179,6 +179,19 @@ pub struct MicCapture {
     /// 能量读数缓冲（复用同一块，避免每帧分配）
     energy_buf: Vec<f32>,
     recorder: Option<MediaRecorder>,
+    /// 当前 MediaRecorder 的 `ondataavailable` 闭包句柄。
+    ///
+    /// ⚠️ 五期 C6 之前这里是 `cb.forget()`（注释写「本组件生命周期内不回收」）。
+    /// 那条前提**已被 vad_end 重启打破**：每次重启都是**第二个** recorder +
+    /// **第二个** Closure，旧闭包不会自己死，会继续把旧段字节递给同一个
+    /// `on_slice` —— 表现是**跨段污染**（新段里混进旧段尾巴），比「只有首段可
+    /// 转写」更难查。
+    ///
+    /// 所以现在**持有**句柄、重启前先 `set_ondataavailable(None)` 显式解绑再
+    /// drop 它（drop 即回收，不再 forget）。
+    ondata: Option<Closure<dyn FnMut(web_sys::BlobEvent)>>,
+    /// 段号：每次 `start_recorder` 自增。两段字节交错时，日志里的段号能看出来。
+    segment: u32,
     /// 必须持有：一旦 drop，`create_media_stream_source` 建立的连接会被回收
     _source: MediaStreamAudioSourceNode,
 }
@@ -230,6 +243,8 @@ impl MicCapture {
             analyser,
             energy_buf: vec![0.0; 128],
             recorder: None,
+            ondata: None,
+            segment: 0,
             _source: source,
         })
     }
@@ -254,6 +269,9 @@ impl MicCapture {
         &mut self,
         on_slice: impl Fn(Vec<u8>) + 'static,
     ) -> Result<(), RuntimeError> {
+        // 再解绑一次（幂等）：R10-1 的「先摘旧闭包再装新闭包」由**结构**保证，
+        // 不依赖调用方记不记得在 start 之前调过 detach。
+        self.detach_recorder();
         let options = MediaRecorderOptions::new();
         // 采集容器**收敛为一个固定来源**（AC-F0）：`api::voice::ASR_CONTAINER_MIME`。
         // 这里不再就地写字面量——就地写会与上行侧的断言各说各话，
@@ -281,20 +299,61 @@ impl MicCapture {
             });
         });
         recorder.set_ondataavailable(Some(cb.as_ref().unchecked_ref()));
-        // 回调要活到采集结束：`forget` 是 web-sys 惯用法（本组件生命周期内不回收）
-        cb.forget();
 
         recorder
             .start_with_time_slice(RECORDER_TIMESLICE_MS)
             .map_err(|e| RuntimeError::RecorderStartFailed(js_err(e)))?;
         self.recorder = Some(recorder);
+        // 句柄由本结构持有（不 `forget`）：重启时先解绑再 drop，见 `ondata` 字段注释
+        self.ondata = Some(cb);
+        self.segment = self.segment.saturating_add(1);
+        // 段号进日志：两段字节若交错，这里的段号会把它们区分开（R10-3 的观测手段）
+        tracing::debug!(segment = self.segment, "采集器已启动（新段）");
         Ok(())
     }
 
-    /// 显式停止采集（用户关麦 / 离开页面）。**L0 打断不走这里**（判据 P5）
+    /// 当前段号（从 1 开始；0 表示还没启动过）
+    pub fn segment(&self) -> u32 {
+        self.segment
+    }
+
+    /// 显式停止采集（用户关麦 / 离开页面 / **vad_end 重启前**）。**L0 打断不走这里**（判据 P5）
+    ///
+    /// ⚠️ 这里**既不 take 也不解绑**：`MediaRecorder.stop()` 会补发一片尾片，
+    /// 那片**属于正在结束的这一段**（R10-2 的裁定），必须照常走 `on_slice`
+    /// 推上去 —— take 掉 recorder 会把它连同回调一起丢掉。
+    ///
+    /// 解绑与回收都在 [`Self::detach_recorder`] 里，由调用方在「尾片已推完」
+    /// 之后显式调（`vad_end` 的完整顺序见 `mod.rs` 能量循环注释）。
     pub fn stop_recorder(&mut self) {
-        if let Some(rec) = self.recorder.take() {
+        if let Some(rec) = self.recorder.as_ref() {
             let _ = rec.stop();
+            tracing::debug!(segment = self.segment, "采集器停止（等待尾片）");
+        }
+    }
+
+    /// 解绑并回收旧闭包（R10-1）：**先 `set_ondataavailable(None)` 再 drop**。
+    ///
+    /// ⚠️ 上一版这里是空操作：`stop_recorder()` 已经 `self.recorder.take()`，
+    /// 于是 `self.recorder.as_ref()` 恒 `None`，那句 `set_ondataavailable(None)`
+    /// 永不执行 —— 注释在描述一个不存在的动作（验收 Should fix 1）。
+    /// 现在 recorder 一直到本函数才被 take/drop，解绑与回收都真的发生。
+    ///
+    /// 幂等：没在采集时调用是 no-op。
+    pub fn detach_recorder(&mut self) {
+        if let Some(rec) = self.recorder.as_ref() {
+            // 真解绑：旧闭包从 recorder 上摘掉，不会再把旧段字节递给 on_slice
+            rec.set_ondataavailable(None);
+        }
+        let dropped_recorder = self.recorder.take().is_some();
+        let dropped_cb = self.ondata.take().is_some();
+        if dropped_recorder || dropped_cb {
+            tracing::debug!(
+                segment = self.segment,
+                dropped_recorder,
+                dropped_cb,
+                "采集器旧 recorder / 闭包已解绑并回收"
+            );
         }
     }
 
