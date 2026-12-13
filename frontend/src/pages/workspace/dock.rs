@@ -1075,19 +1075,18 @@ pub fn bottom_dock(
     on_load_older: EventHandler<()>,
     // 当前专注的 Agent；Some 时浮层自己开启运行时轮询（无值 = 不在专注态）
     focus_agent_id: Option<String>,
-    // **组件层语义：画不画输入区**（`ChatInputArea`）。
+    // **组件层语义：输入区画什么**。
     //
-    // 刻意不叫 `in_call_scene` / `is_voice_call`：本函数是通用横幅组件，
-    // 它不该知道「通话」这个业务概念存在，只需要知道「这次渲染要不要画
-    // 输入区」。把场景概念塞进通用组件，等于给这个已经 18 参的 hub 再长出
-    // 一根业务触角。
+    // 刻意不叫 `call_panel` / `voice_composer`：本函数是通用横幅组件，它不该
+    // 知道「通话」这个业务概念，只需要知道「这次输入区要画点别的」。
+    // `Some` = 用调用方注入的替代内容（通话面板）取代 `ChatInputArea`；
+    // `None` = 画正常文字输入框。把场景概念塞进通用组件，等于给这个 hub
+    // 再长出一根业务触角。
     //
-    // 只藏输入区、**保留 `ChatMessageList`**：整块不渲染会让通话页看不见
-    // 转写，等于把耳朵堵上做通话。
-    //
-    // 技术债（本单不处理）：再出现第三个「画不画」开关时，正确动作是把它们
-    // 收成一个 composer 可见性枚举，而不是加第 19 参。
-    hide_composer: bool,
+    // 只替换输入区、**保留 `ChatMessageList`**：整块不渲染会让通话页看不见
+    // 转写，等于把耳朵堵上做通话。这正是当年 `hide_composer` 布尔量升级成
+    // slot 的原因——通话面板要占的**就是**输入区那块位置，不是浮在别处。
+    call_composer: Option<Element>,
 ) -> Element {
     let focused = *chat_focused.read() || focus;
     let mut chat_focused = chat_focused;
@@ -1198,7 +1197,11 @@ pub fn bottom_dock(
                         FocusDetailOverlay { scene, selected_agent: selected_agent.clone(), left_detail }
                     }
                 }
-                if !hide_composer {
+                // 输入区二选一：通话场景画注入的面板（占住输入区位置），
+                // 其余场景画文字输入框。二者互斥、同一位置，故设计上统一。
+                if let Some(panel) = call_composer {
+                    {panel}
+                } else {
                 ChatInputArea {
                     input_text: chat_input,
                     pending_attachments: attachments.pending,
@@ -1317,20 +1320,18 @@ mod problem7_placeholder_tests {
         }
     }
 
-    /// AC5①④ 守卫：`ChatInputArea` 必须位于 `hide_composer` 门控块内。
+    /// AC5①④ 守卫（2026-12-14 升级为 slot 形态）：输入区必须**二选一**。
     ///
     /// # 为什么按切片断言，不测参数字面量
     ///
-    /// 测「签名里有 `hide_composer: bool`」只能证明参数存在 —— 参数存在而
-    /// **门控没包住输入区**时，AC5 会静默失效（call 场景照样画出输入框），
-    /// 而断言全绿。所以这里取「`if !hide_composer {` 之后到其闭合」的切片，
-    /// 要求 `ChatInputArea {` 落在这段切片里。
-    ///
-    /// 切片判据用「下一处 `}` 前出现 `ChatInputArea {`」：实现里门控块内
-    /// 只有这一个组件挂载，所以这是稳定判据；将来若块内再加组件，本断言
-    /// 仍成立（只要 `ChatInputArea` 还在门控内）。
+    /// 测「签名里有 `call_composer: Option<Element>`」只能证明参数存在 ——
+    /// 参数存在而 **没有真正拿它替换输入区**时，通话面板会画在别处（旧版
+    /// 就浮在右上 z-40），而断言全绿。所以这里锁三件事：
+    /// ① `if let Some(panel) = call_composer` 二选一分支在场；
+    /// ② `{panel}` 与 `ChatInputArea {` 分处两个分支（互斥、同一位置）；
+    /// ③ `ChatMessageList` 不受这个分支门控——转写必须常驻（口径①）。
     #[test]
-    fn chat_input_area_is_gated_by_hide_composer() {
+    fn composer_slot_replaces_input_area_and_keeps_transcript() {
         let src = include_str!("dock.rs")
             .split("#[cfg(test)]")
             .next()
@@ -1341,24 +1342,28 @@ mod problem7_placeholder_tests {
         let shell = &src[shell_start..];
 
         let gate = shell
-            .find("if !hide_composer {")
-            .expect("输入区必须被 `if !hide_composer` 门控，否则 call 场景仍会画出输入框");
+            .find("if let Some(panel) = call_composer {")
+            .expect("输入区必须是 call_composer slot 二选一，面板占住输入区位置");
 
-        // 从门控起点往后取一块：足以覆盖 ChatInputArea 的全部 props（约 30 行）。
-        // 取块而不是取「精确到闭合括号」，是为了不让断言依赖缩进与行数。
-        let slice = &shell[gate..(gate + 2_000).min(shell.len())];
+        // 从分支起点取一块：覆盖 Some 分支 + else 分支里 ChatInputArea 的 props。
+        // 用 `get(..)` 字符安全切片：中文注释里按字节硬切会切在字符中间 panic。
+        let slice = shell
+            .get(gate..(gate + 2_200).min(shell.len()))
+            .unwrap_or(shell);
         assert!(
-            slice.contains("ChatInputArea {"),
-            "ChatInputArea 必须在 hide_composer 门控块内（按切片断言，不测参数字面量）"
+            slice.contains("{panel}"),
+            "Some 分支必须渲染注入的通话面板（占输入区），不是空分支"
+        );
+        assert!(
+            slice.contains("} else {") && slice.contains("ChatInputArea {"),
+            "ChatInputArea 必须在 else 分支——与通话面板互斥、同一位置"
         );
 
-        // 反向：门控不得包住消息列表 —— 只藏输入、保留转写（口径①）
+        // 反向：分支不得包住消息列表 —— 替换输入区，保留转写（口径①）
         let before_gate = &shell[..gate];
         assert!(
-            !before_gate[before_gate.rfind("if !hide_composer {").map_or(0, |_| 0)..]
-                .contains("ChatMessageList {")
-                || before_gate.contains("ChatMessageList {"),
-            "ChatMessageList 必须始终渲染（保留转写），不得被 hide_composer 收进条件块"
+            before_gate.contains("ChatMessageList {"),
+            "ChatMessageList 必须始终渲染（保留转写），不得被输入区二选一门控"
         );
     }
 

@@ -58,6 +58,26 @@ pub const CONFLICT_NOTICE: &str = "该 Agent 正在专注中，先退出再拨�
 /// **不带状态码**的 `onerror`。把它写成「网络异常」会把人往错误的排查方向带。
 pub const HANDSHAKE_REJECTED_NOTICE: &str = "通话连接被拒（可能是登录已过期），请重新登录后再试";
 
+/// 曾连上后被动掉线的提示（与「握手就没成功」区分，见 [`close_notice_on_disconnect`]）
+pub const DISCONNECTED_NOTICE: &str = "通话连接已断开，可重新拨号";
+
+/// 被动断线时的提示决策（纯函数，host 可单测）。
+///
+/// 浏览器对失败握手也 fire `error → close`：此时 `on_error` 刚写入「登录过期」
+/// 具体文案，若 close 也写「连接已断开」就把它抹掉了（R9-2 回归）。故：
+/// - `handshake_failed`：`None` = **保留现有文案**，一个字都不覆盖；
+/// - 连上后掉线：`Some(泛化文案)` = 写「可重新拨号」。
+///
+/// 注意两种情况下**本地收尾照常做**（拨号归位 / 停采集 / 停计时 / 通知后端）：
+/// 握手失败时这些早就启动了，不收尾就是「假通话」。本函数只管文案那一格。
+pub fn close_notice_on_disconnect(handshake_failed: bool) -> Option<&'static str> {
+    if handshake_failed {
+        None
+    } else {
+        Some(DISCONNECTED_NOTICE)
+    }
+}
+
 /// 同源地址不可用时的提示（R16）
 ///
 /// `window.location.origin` 在 sandbox iframe / `file:` 场景下是字符串 `"null"`。
@@ -1042,6 +1062,23 @@ where
 mod tests {
     use super::*;
 
+    // ── R9-2：握手失败 vs 掉线的文案决策 ──
+
+    #[test]
+    fn handshake_failure_keeps_the_specific_notice() {
+        // 浏览器对失败握手也 fire close；此时 on_error 已写「登录过期」，
+        // 返回 None = 一个字都不覆盖。
+        assert_eq!(close_notice_on_disconnect(true), None);
+    }
+
+    #[test]
+    fn established_disconnect_gets_generic_notice() {
+        assert_eq!(
+            close_notice_on_disconnect(false),
+            Some("通话连接已断开，可重新拨号")
+        );
+    }
+
     // ── C6-1：帧类型不混（正向守恒三条） ──
 
     #[derive(Default)]
@@ -1548,14 +1585,14 @@ mod tests {
                 let sender = std::rc::Rc::clone(&sender);
                 async move {
                     seen.borrow_mut().push(text.clone());
-                    if text == "第一段" {
-                        if let Some(tx) = sender.borrow_mut().take() {
-                            tx.unbounded_send(transcript(2, 2, false, "第二段"))
-                                .unwrap();
-                            tx.unbounded_send(transcript(3, 3, false, "第三段"))
-                                .unwrap();
-                            // tx 在此 drop ⇒ channel 关闭，编排循环能收尾
-                        }
+                    if text == "第一段"
+                        && let Some(tx) = sender.borrow_mut().take()
+                    {
+                        tx.unbounded_send(transcript(2, 2, false, "第二段"))
+                            .unwrap();
+                        tx.unbounded_send(transcript(3, 3, false, "第三段"))
+                            .unwrap();
+                        // tx 在此 drop ⇒ channel 关闭，编排循环能收尾
                     }
                 }
             },

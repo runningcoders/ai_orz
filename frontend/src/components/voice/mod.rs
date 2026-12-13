@@ -95,10 +95,6 @@ pub use vad::{VadConfig, VadEvent, VadState};
 
 use crate::api::voice::ControlKind;
 use dioxus::prelude::*;
-#[cfg(target_arch = "wasm32")]
-use wasm_bindgen::JsCast;
-#[cfg(target_arch = "wasm32")]
-use wasm_bindgen::prelude::Closure;
 
 /// 能量采样节拍（毫秒）。100ms 对齐 `AnalyserNode` 的常规轮询，也保证 150ms 的
 /// VAD 开口窗口至少能采到 2 个点（更慢就会漏掉短促插话）。
@@ -595,7 +591,10 @@ type WsRouter = call::UplinkRouter<call::WebSocketSink>;
 #[cfg(not(target_arch = "wasm32"))]
 type WsRouter = call::UplinkRouter<call::NullSocket>;
 
-/// 通话 WS 的句柄对（上行路由 + 下行文本流）
+/// 通话 WS 的业务句柄（上行路由 + 下行文本流）。
+///
+/// 回调 Closure / 连接对象已下沉到 [`crate::hooks::use_web_socket`] 基建，
+/// 由 hook 的 `UseWebSocket` 随组件生命周期持有 —— 这里不再需要「守卫」类型。
 type CallWsHandles = (
     std::rc::Rc<std::cell::RefCell<WsRouter>>,
     futures_channel::mpsc::UnboundedReceiver<String>,
@@ -611,6 +610,8 @@ type CallWsHandles = (
 fn connect_call_ws(
     params: &call::CallWsParams,
     mut notice: Signal<Option<String>>,
+    mut ws: crate::hooks::UseWebSocket,
+    on_close: EventHandler<crate::hooks::WsCloseKind>,
 ) -> Option<CallWsHandles> {
     let origin = current_api_base();
     let url = match call::build_call_ws_url(&origin, params) {
@@ -623,45 +624,32 @@ fn connect_call_ws(
     };
     tracing::debug!(%url, "通话 WS 握手开始");
 
-    let ws = match web_sys::WebSocket::new(&url) {
-        Ok(ws) => ws,
+    // 握手失败文案由基建回调给出（R9-2 / R16）：登录过期导致的 302 不写「网络异常」。
+    let error_cb = EventHandler::new(move |_| {
+        notice.set(Some(call::HANDSHAKE_REJECTED_NOTICE.to_string()));
+    });
+    let callbacks = crate::hooks::WsCallbacks {
+        on_error: Some(error_cb),
+        on_close: Some(on_close),
+    };
+
+    match ws.open(&url, callbacks, true) {
+        Ok(opened) => {
+            let sink = call::WebSocketSink::new(opened.socket);
+            Some((
+                std::rc::Rc::new(std::cell::RefCell::new(call::UplinkRouter::new(sink))),
+                opened.receiver,
+            ))
+        }
         Err(e) => {
             notice.set(Some(format!(
-                "{}（{e:?}）",
-                call::HANDSHAKE_REJECTED_NOTICE
+                "{}（{}）",
+                call::HANDSHAKE_REJECTED_NOTICE,
+                e.message()
             )));
-            return None;
+            None
         }
-    };
-    // 下行只收文本帧；显式声明免得将来漏配
-    ws.set_binary_type(web_sys::BinaryType::Arraybuffer);
-
-    let (tx, rx) = futures_channel::mpsc::unbounded::<String>();
-    let on_message =
-        Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |ev: web_sys::MessageEvent| {
-            if let Some(text) = ev.data().as_string() {
-                // 下行文本帧只往 channel 塞，**不在这里 await**（红线 1）
-                let _ = tx.unbounded_send(text);
-            }
-        });
-    ws.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
-    // 连接存续期内不回收；断开后随 WS 一起失效（本端每次通话只建一条）
-    on_message.forget();
-
-    // ⚠️ 握手失败在浏览器侧表现为「302 不跟随 + 无状态码 onerror」，
-    // 必须提示「连接被拒（可能是登录已过期）」，不许一律写「网络异常」（R9-2）。
-    let mut error_notice = notice;
-    let on_error = Closure::<dyn FnMut(web_sys::Event)>::new(move |_ev: web_sys::Event| {
-        error_notice.set(Some(call::HANDSHAKE_REJECTED_NOTICE.to_string()));
-    });
-    ws.set_onerror(Some(on_error.as_ref().unchecked_ref()));
-    on_error.forget();
-
-    let sink = call::WebSocketSink::new(ws);
-    Some((
-        std::rc::Rc::new(std::cell::RefCell::new(call::UplinkRouter::new(sink))),
-        rx,
-    ))
+    }
 }
 
 /// 非浏览器目标：没有 `WebSocket`，恒无通话通道。
@@ -672,6 +660,8 @@ fn connect_call_ws(
 fn connect_call_ws(
     _params: &call::CallWsParams,
     _notice: Signal<Option<String>>,
+    _ws: crate::hooks::UseWebSocket,
+    _on_close: EventHandler<crate::hooks::WsCloseKind>,
 ) -> Option<CallWsHandles> {
     None
 }
@@ -755,6 +745,7 @@ async fn run_start_chain(
     ticker_stop: std::rc::Rc<std::cell::Cell<bool>>,
     mut dialer: Signal<call::Dialer>,
     mut ws_router: Signal<Option<std::rc::Rc<std::cell::RefCell<WsRouter>>>>,
+    ws: crate::hooks::UseWebSocket,
     mut badge: Signal<call::CallBadge>,
     stop_all: std::rc::Rc<std::cell::RefCell<dyn FnMut()>>,
     // 只在 wasm 档的能量循环里被写（vad_end 重启决策）；host 档该块整体
@@ -854,11 +845,56 @@ async fn run_start_chain(
 
     if let Some((project_id, task_id)) = binding {
         let params = call::CallWsParams::new(upstream_agent.clone()).with_call(project_id, task_id);
-        match connect_call_ws(&params, notice) {
+
+        // 被动断线收尾（onclose）：本地归位 + 通知后端，避免停在「假通话」。
+        //
+        // 主动挂断时基建的 `close()` 先解绑 onclose 回调，本闭包根本不会执行
+        // —— 因此这里不必区分「主动 / 被动」，天然不重入（时序纪律见基建文档）。
+        // Signal 都是 Copy，复制进闭包不影响外层继续使用。
+        let mut dc_dialer = dialer;
+        let mut dc_ws_router = ws_router;
+        let mut dc_badge = badge;
+        let mut dc_running = running;
+        let mut dc_notice = notice;
+        let mut dc_bus = bus;
+        let mut dc_mic = mic;
+        let dc_ticker = std::rc::Rc::clone(&ticker_stop);
+        let dc_agent = upstream_agent.clone();
+        let on_ws_close = EventHandler::new(move |kind: crate::hooks::WsCloseKind| {
+            // 收尾两种关闭都要做：握手失败时拨号 / 采集 / 计时都已启动，
+            // 跳过收尾就是「假通话」。区别只在文案——见下方 close_notice_on_disconnect。
+            //
+            // 只有 Connected 才需通知后端：Dialing 阶段 WS 还没建，到不了这里。
+            if dc_dialer.read().is_connected() {
+                dc_dialer.write().complete_hang_up(Ok(()));
+                let agent = dc_agent.clone();
+                wasm_bindgen_futures::spawn_local(async move {
+                    if let Err(e) = call::http_call_end(&agent).await {
+                        tracing::warn!(error = ?e, "断线后通知后端结束通话失败");
+                    }
+                });
+            }
+            dc_ticker.set(true);
+            dc_bus.write().stop_capture();
+            if let Some(capture) = dc_mic.write().as_mut() {
+                capture.stop_recorder();
+            }
+            dc_ws_router.set(None);
+            dc_badge.write().mark_hang_up("连接已断开");
+            // R9-2：从未 OPEN 的握手失败，on_error 已写好「登录过期」具体文案，
+            // 这里不得覆盖；连上后掉线才写泛化「可重新拨号」。
+            if let Some(text) =
+                call::close_notice_on_disconnect(kind == crate::hooks::WsCloseKind::HandshakeFailed)
+            {
+                dc_notice.set(Some(text.to_string()));
+            }
+            dc_running.set(false);
+        });
+
+        match connect_call_ws(&params, notice, ws, on_ws_close) {
             Some((router, receiver)) => {
                 call_active = true;
                 ws_router.set(Some(std::rc::Rc::clone(&router)));
-
                 // 下行转写消费：**只 final 触发 TTS**，一次 spawn 出消费者。
                 // 闸门由 `pump_transcripts` 持有，这里不建也不传 —— 少一个
                 // 可以被「创建了但没接返回值」的中间对象，就少一处静默失效。
@@ -1010,6 +1046,10 @@ pub fn VoicePanel(
     /// 跳转到本次通话任务（`Some` 时面板显示「任务 xxx」并可点）。
     /// 由页面壳注入 `WorkspaceView::TaskDetail`，本组件不碰路由类型。
     on_navigate: Option<EventHandler<String>>,
+    /// `true` = 嵌在左下角消息输入区（Call 场景，取代文字输入框）；
+    /// `false` = 右上浮层（Focus 场景，保留文字输入）。
+    /// 只决定外观容器，不碰通话逻辑——同一套状态机两种摆放。
+    embedded: bool,
 ) -> Element {
     // `session_id` **刻意不复用 `agent_id`**（F3 块一第 3 条的判断结论）：
     // `VoiceBus::with(config, policy, session_id)` 的 session 语义是「这一次
@@ -1044,6 +1084,9 @@ pub fn VoicePanel(
     // 上行路由：wasm 档用真 socket，host 档恒 `None`（NullSocket 永不建连）。
     // 两档**同一份类型**，代码路径不因 cfg 分裂。
     let ws_router = use_signal(|| Option::<std::rc::Rc<std::cell::RefCell<WsRouter>>>::None);
+    // WS 连接生命周期由基建 hook 托管（Closure 持有 / 下行 channel / 幂等关闭）。
+    // 挂断 / 停止时调 `close()`，组件卸载自动兜底关闭——业务不再碰 Closure。
+    let ws = crate::hooks::use_web_socket();
     // 采集重启策略：生产默认标准档（vad_end 重启采集）。降级档只换这一个开关。
     // 本层只读档位标签并把句柄交给启动链；`.write()` 全在 `run_start_chain`
     // 的 wasm 分支里，所以这里不需要 `mut`。
@@ -1055,11 +1098,18 @@ pub fn VoicePanel(
             // Signal 是 Copy：闭包里复制一份，不把外层变量整体 move 走，
             // 否则 `stop_all` 会退化成 FnOnce（每次点击都编译不过）。
             let mut dialer_sig = dialer;
+            let mut ws_sig = ws_router;
+            let mut ws_hook = ws;
             // 先置停止标志，避免停止后还有一帧能量推进状态机
             ticker_stop.read().set(true);
             // 挂断：只有接通了才发 `/call/end`（未接通不发，见 `Dialer::begin_hang_up`）。
             // 这里同步取「要不要发」的决策，HTTP 在 spawn 里 fire-and-forget。
             if dialer_sig.write().begin_hang_up() {
+                // 与挂断同款：HTTP 往返前先同步断开 WS，避免后端关连触发 onclose
+                // 的「断线收尾」覆盖「停止语音」语义。基建 close() 同时释放 Closure
+                // 与 sender，下行消费 task 自然收尾。
+                ws_sig.set(None);
+                ws_hook.close();
                 let agent_for_hangup = agent_id_for_hangup.clone();
                 let mut dialer_for_hangup = dialer_sig;
                 wasm_bindgen_futures::spawn_local(async move {
@@ -1112,6 +1162,11 @@ pub fn VoicePanel(
     let mut badge = use_signal(call::CallBadge::new);
     let mut elapsed = use_signal(|| 0u64);
     let mut start_outcome = use_signal(|| Option::<StartOutcome>::None);
+    // 启动乐观闸门：点击入口**同步**置位，堵住「手势 → 两个 await →
+    // running.set(true)」之间的重入窗口。`running` 要过 `resume_in_gesture` 与
+    // `MicCapture::start`（麦克风授权弹窗可能停在后者很久）才置位，单靠它会让
+    // 连点建出两套 Player / 采集 / 能量 ticker（`begin_dial` 只挡住重复 HTTP）。
+    let mut starting = use_signal(|| false);
 
     // 「开始通话」主按钮：**一次手势完成整链**（AC1）。
     //
@@ -1122,13 +1177,19 @@ pub fn VoicePanel(
     let start_call = {
         let stop_all = std::rc::Rc::clone(&stop_all);
         move |_| {
+            // 启动中：吞掉重复点击（含授权弹窗期间的连点），不重入启动链。
+            if *starting.read() {
+                return;
+            }
             let next = !*running.read();
             if !next {
                 (stop_all.borrow_mut())();
                 running.set(false);
                 return;
             }
+            starting.set(true);
             let mut running = running;
+            let mut start_gate = starting;
             let notice = notice;
             let player = player;
             let mic = mic;
@@ -1154,11 +1215,14 @@ pub fn VoicePanel(
                     ticker_stop,
                     dialer,
                     ws_router,
+                    ws,
                     badge,
                     stop_all_for_start,
                     restart_policy,
                 )
                 .await;
+                // 启动链结束即放行闸门（成功 / 失败都放行；成功态由 running 接管）。
+                start_gate.set(false);
                 // **返回值必须被消费**（C6 的 `let _ =` 教训）：终态落信号，
                 // 失败原因已经由链路内部写进 `notice`，这里只记一条结构化日志。
                 tracing::debug!(
@@ -1233,26 +1297,23 @@ pub fn VoicePanel(
         .filter(|o| !o.is_started())
         .map(|o| o.describe());
 
-    // 时长 ticker：**只在 Connected 后**每秒推进（`advance_elapsed` 保证
-    // 非 Connected 归零，所以 UI 不可能在没接通时跳秒）。
-    // 只在通话中才挂这条 future，拨号/空闲时它立刻退出，不占轮询。
-    if is_connected {
-        let mut elapsed = elapsed;
-        let dialer_for_tick = dialer;
-        spawn(async move {
-            loop {
-                gloo_timers::future::TimeoutFuture::new(1_000).await;
-                let state = dialer_for_tick.read().state().clone();
-                // 先读后写（同一个表达式里 read+write 是借用冲突）
-                let current = *elapsed.read();
-                elapsed.set(call::advance_elapsed(&state, current));
-                if !matches!(state, call::DialState::Connected { .. }) {
-                    // 断开即归零，不留上一通的读数
-                    break;
-                }
-            }
-        });
-    }
+    // 时长 ticker：走通用基建 `use_ticker`（单例 use_future + 卸载取消）。
+    //
+    // ⚠️ 此前这里在渲染函数体内 `if is_connected { spawn(loop) }`：
+    // `elapsed.set()` 触发重渲染，重渲染又 spawn 一条新的无限循环，形成正反馈。
+    // 实测一通几分钟的通话把 elapsed 推到 8:47:38 并把主线程拖到假死（左侧
+    // 消息因此上不了屏）。周期循环现由基建统一托管，业务只留「每秒推进」这段
+    // 纯逻辑 —— 结构上杜绝重复 spawn，不靠调用方"记得别在渲染体里 spawn"。
+    //
+    // 非 Connected 态不 break：`advance_elapsed` 在 Idle/Dialing 下恒归零，
+    // 同一 ticker 继续服务下一通通话，不残留旧读数。
+    let tick_dialer = dialer;
+    let mut tick_elapsed = elapsed;
+    crate::hooks::use_ticker(1_000, move || {
+        let state = tick_dialer.read().state().clone();
+        let current = *tick_elapsed.read();
+        tick_elapsed.set(call::advance_elapsed(&state, current));
+    });
 
     // 控制按钮：麦克风 / 声音 / 挂断
     let mut controls_mic = controls;
@@ -1288,7 +1349,8 @@ pub fn VoicePanel(
     // 挂断：**独立于停止采集**（AC2）。走 `stop_all` 会连播放器一起收掉，
     // 所以这里不复用它 —— 挂断只结束通话、保留本地语音能力。
     let mut dialer_for_hangup = dialer;
-    let ws_for_hangup = ws_router;
+    let mut ws_for_hangup = ws_router;
+    let mut ws_hook_for_hangup = ws;
     let badge_for_hangup = badge;
     let elapsed_for_hangup = elapsed;
     let running_for_hangup = running;
@@ -1299,13 +1361,22 @@ pub fn VoicePanel(
         let should_send = dialer_for_hangup.write().begin_hang_up();
         let agent = agent_for_hangup.clone();
         let mut dialer_after = dialer_for_hangup;
-        let mut ws_after = ws_for_hangup;
         let mut badge_after = badge_for_hangup;
         let mut elapsed_after = elapsed_for_hangup;
         let mut running_after = running_for_hangup;
         let mut controls_after = controls_for_hangup;
         let mut notice_after = notice_for_hangup;
         if should_send {
+            // ⚠️ 在 HTTP 往返**之前**同步断开 WS：先丢上行 router，再调基建
+            // close()（解绑 onclose / drop sender / ws.close）。这样后端收到
+            // /call/end 主动关连时前端已无 onclose 回调 —— "断线收尾"不会与
+            // "挂断收尾"重复跑。基建 close() 幂等且同时释放 sender，下行消费
+            // task 的 recv() 返回 None 自然收尾（不再泄漏）。
+            ws_for_hangup.set(None);
+            ws_hook_for_hangup.close();
+            elapsed_after.set(0);
+            controls_after.write().reset();
+            running_after.set(false);
             spawn(async move {
                 let result = call::http_call_end(&agent).await;
                 let failed = result.is_err();
@@ -1328,19 +1399,22 @@ pub fn VoicePanel(
                 } else {
                     badge_after.write().mark_hang_up("已挂断");
                 }
-                // 通话侧收尾：WS 路由与计时归零，**不动麦克风与播放器**
-                ws_after.set(None);
-                elapsed_after.set(0);
-                controls_after.write().reset();
-                running_after.set(false);
             });
         } else {
             notice_for_hangup.set(Some("当前不在通话中".to_string()));
         }
     };
 
+    // 容器外观：内嵌档占满输入区宽度、去掉浮层阴影；浮层档维持原 22rem 卡片。
+    // 两档共用同一份面板内容与状态机，差异**只在容器 class**。
+    let panel_class = if embedded {
+        "w-full rounded-xl border border-zinc-700/70 bg-base-100/95 p-4 flex flex-col gap-3 text-base-content"
+    } else {
+        "w-[22rem] rounded-xl border border-zinc-700/70 bg-zinc-900/85 shadow-xl backdrop-blur-sm p-4 flex flex-col gap-3 text-zinc-300"
+    };
+
     rsx! {
-        div { class: "w-[22rem] rounded-xl border border-zinc-700/70 bg-zinc-900/85 shadow-xl backdrop-blur-sm p-4 flex flex-col gap-3 text-zinc-300",
+        div { class: panel_class,
 
             // ── 头部：状态 + 时长 ──
             div { class: "flex items-center justify-between",
@@ -1367,7 +1441,14 @@ pub fn VoicePanel(
             }
 
             // ── 主按钮：一次手势完成整链（唯一启动入口）──
-            if !*running.read() {
+            if *starting.read() {
+                // 授权弹窗期间给出明确的「启动中」反馈，杜绝连点重入。
+                button {
+                    class: "w-full rounded-lg bg-emerald-800/60 text-emerald-100/70 text-base font-medium py-3 cursor-wait",
+                    disabled: true,
+                    "启动中…"
+                }
+            } else if !*running.read() {
                 button {
                     class: "w-full rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-base font-medium py-3 transition-colors",
                     onclick: start_call,
