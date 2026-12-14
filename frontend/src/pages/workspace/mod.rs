@@ -843,9 +843,10 @@ pub fn Workspace(view: Option<String>) -> Element {
     // - 进入专注 = 跳 `reflex:<id>`：与名片入口同一条路（上面的 reflex effect 先查
     //   运行时状态，未在专注时才弹统一启动窗；已在专注则直接展示视图，不重复弹窗）。
     // - 进入通话 = 跳 `call:<id>`：语音面板挂在输入区，场景由前缀定。
-    // - 退出 = 清专注状态位（接口幂等，常规模式下只回「已处于常规模式」）后回
-    //   `agent:<id>`。用 `replace` 而非 `push`：否则「退出 → 浏览器后退」会退回
-    //   `reflex:` 深链，被 reflex effect 立刻再弹一次启动窗。
+    // - 退出 = 回 `agent:<id>`：专注先调 `exit_reflex` 清状态位；通话的「挂断」由
+    //   `VoicePanel` 卸载兜底（判据是拨号器已接通，未拨号不发），这里只负责离场。
+    //   用 `replace` 而非 `push`：否则「退出 → 浏览器后退」会退回 `reflex:` 深链，
+    //   被 reflex effect 立刻再弹一次启动窗。
     let scene_mode_agent = focus_agent_id.clone();
     let on_scene_mode = Callback::new(move |action: dock::SceneModeAction| {
         let Some(aid) = scene_mode_agent.clone() else {
@@ -881,6 +882,8 @@ pub fn Workspace(view: Option<String>) -> Element {
                 navigator.replace(message_view());
             }
             dock::SceneModeAction::ExitCall => {
+                // 只离场：若通话已接通，`VoicePanel` 卸载时会按拨号器判据补发
+                // `/call/end`（退出 = 先挂断再离场，见 components/voice 的卸载兜底）。
                 navigator.replace(message_view());
             }
         }

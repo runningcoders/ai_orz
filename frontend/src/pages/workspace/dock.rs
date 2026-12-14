@@ -110,7 +110,7 @@ pub(crate) fn scene_mode_button(scene: EntryScene, mode: SceneModeKind) -> Scene
         (SceneModeKind::Focus, true, _) => "退出专注模式（它不再自己跑）",
         (SceneModeKind::Focus, false, true) => "需先退出通话，才能进入专注模式",
         (SceneModeKind::Focus, false, false) => "进入专注模式（它自己在跑）",
-        (SceneModeKind::Call, true, _) => "退出通话（回到消息）",
+        (SceneModeKind::Call, true, _) => "退出通话（先挂断，再回消息）",
         (SceneModeKind::Call, false, true) => "需先退出专注模式，才能进入通话",
         (SceneModeKind::Call, false, false) => "进入通话（秒级互答）",
     };
