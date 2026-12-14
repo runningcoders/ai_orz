@@ -6,7 +6,7 @@
 >
 > 本文件自动生成：改内容请改源文件后跑 `make wiki-index`。
 
-本模块共 77 篇：A 设计 11 · B 落地方案 14 · C 知识 52。
+本模块共 78 篇：A 设计 12 · B 落地方案 14 · C 知识 52。
 
 ## A 设计（design）
 
@@ -20,6 +20,7 @@
 - [共享工具凭据增强器设计（MCP / HTTP 工具接入身份凭证体系）](<A-设计/tool_credential_requirement_design.md>) — `现行`
 - [ai_orz 工具模块设计与开发总结](<A-设计/tool_design.md>) — `已废弃`
 - [工具输出三分边界设计（运行时输出 / 最终结果 / 产物）](<A-设计/tool_output_boundary_design.md>) — `现行`
+- [工具壳与子命令设计（HTTP / MCP 一壳多 action）](<A-设计/tool_shell_subcommand_design.md>) — `现行`
 - [网络搜索与浏览器工具设计](<A-设计/web_search_and_browser_tools_design.md>) — `现行`
 
 ## B 落地方案（plan）

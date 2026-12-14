@@ -2,8 +2,8 @@
   "generated_by": "tools/wiki_index.py",
   "schema": 1,
   "note": "机器可读知识库索引，由 `make wiki-index` 重建，请勿手工编辑。path 相对 docs/modules/；status 只从文档显式信号推导，未标注表示需人工确认。",
-  "total": 685,
-  "total_bytes": 14527877,
+  "total": 686,
+  "total_bytes": 14546857,
   "modules": [
     {
       "id": "00-总览与架构",
@@ -2525,11 +2525,11 @@
     {
       "id": "06-工具与技能",
       "counts": {
-        "A-设计": 11,
+        "A-设计": 12,
         "B-落地方案": 14,
         "C-知识": 52
       },
-      "total": 77,
+      "total": 78,
       "docs": [
         {
           "tier": "A-设计",
@@ -2635,6 +2635,29 @@
           "scope": [],
           "related": [
             "06-工具与技能/A-设计/web_search_and_browser_tools_design.md"
+          ]
+        },
+        {
+          "tier": "A-设计",
+          "path": "06-工具与技能/A-设计/tool_shell_subcommand_design.md",
+          "name": "tool_shell_subcommand_design",
+          "title": "工具壳与子命令设计（HTTP / MCP 一壳多 action）",
+          "bytes": 18980,
+          "status": "现行",
+          "scope": [
+            "common/src/config.rs",
+            "common/src/models/tool_shell.rs",
+            "src/pkg/tool_registry/http.rs",
+            "src/pkg/tool_registry/mcp.rs",
+            "src/service/dal/mcp_tool.rs",
+            "src/handlers/finance/tool/create_tool.rs",
+            "src/handlers/finance/tool/update_tool.rs",
+            "frontend/src/components/create_tool_http.rs",
+            "frontend/src/components/mcp_tool_alias_modal.rs"
+          ],
+          "related": [
+            "06-工具与技能/A-设计/tool_design.md",
+            "06-工具与技能/A-设计/mcp_tool_design.md"
           ]
         },
         {
