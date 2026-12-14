@@ -50,8 +50,14 @@ async fn create_http_tool(
         "description": "Test HTTP tool",
         "protocol": "Http",
         "config": {
-            "method": "GET",
-            "url": url,
+            // 工具壳形态：一个工具 = 一个壳（actions[]），壳级共享项
+            // （allow_local_network 等）留在壳层，不可被子命令覆盖。
+            "actions": [{
+                "action": "run",
+                "description": "Test 用单一子命令",
+                "method": "GET",
+                "url": url
+            }],
             "allow_local_network": allow_local_network
         },
         "control_mode": "Manual",
@@ -123,7 +129,8 @@ async fn test_debug_call_http_tool(pool: SqlitePool) {
         create_http_tool(&app, &jwt, &tool_name, &format!("{}/test", base_url), true).await;
 
     // 3. debug-call 调用
-    let (status, body) = debug_call_tool(&app, &jwt, &tool_id, &json!({})).await;
+    // 壳形态：真实执行必须带 action（否则 parse_shell_args 会拒绝"缺少必填参数 action"）
+    let (status, body) = debug_call_tool(&app, &jwt, &tool_id, &json!({ "action": "run" })).await;
     let data = crate::common::assert_api_ok(status, &body);
 
     // 4. 验证返回结果
@@ -156,8 +163,12 @@ async fn test_debug_call_http_ssrf_blocked(pool: SqlitePool) {
         "description": "SSRF test tool",
         "protocol": "Http",
         "config": {
-            "method": "GET",
-            "url": "http://127.0.0.1:1/test",
+            "actions": [{
+                "action": "run",
+                "description": "SSRF 校验用子命令",
+                "method": "GET",
+                "url": "http://127.0.0.1:1/test"
+            }],
             "allow_local_network": false
         },
         "control_mode": "Manual",
@@ -174,7 +185,8 @@ async fn test_debug_call_http_ssrf_blocked(pool: SqlitePool) {
             .get("id")
             .and_then(|v| v.as_str())
             .expect("missing tool id");
-        let (call_status, call_body) = debug_call_tool(&app, &jwt, tool_id, &json!({})).await;
+        let (call_status, call_body) =
+            debug_call_tool(&app, &jwt, tool_id, &json!({ "action": "run" })).await;
         // 应该返回错误
         assert!(
             call_status != axum::http::StatusCode::OK
@@ -262,7 +274,7 @@ async fn test_consumer_tool_call_request_chain(pool: SqlitePool) {
         project_id: None,
         task_id: None,
         reply_to_id: None,
-        args: serde_json::json!({}),
+        args: serde_json::json!({ "action": "run" }),
     };
 
     let message = message::domain()
@@ -376,7 +388,12 @@ async fn test_tool_call_trace_recorded(pool: SqlitePool) {
 
     let result = runtime::domain()
         .tool_execution()
-        .call_manual_tool_for_agent(call_ctx, agent_id.clone(), tool_id.clone(), json!({}))
+        .call_manual_tool_for_agent(
+            call_ctx,
+            agent_id.clone(),
+            tool_id.clone(),
+            json!({ "action": "run" }),
+        )
         .await
         .expect("call_manual_tool_for_agent failed");
     let tool_call_id = result.trace_ref.call_id.clone();
@@ -471,7 +488,7 @@ async fn test_dispatch_manual_tool_sync(pool: SqlitePool) {
     // 5. 调用 dispatch_manual_tool（同步路径：通过 request_tool_call 特殊工具转发）
     let value = ai_orz::service::domain::runtime::domain()
         .tool_execution()
-        .dispatch_manual_tool(ctx, &tool, json!({}))
+        .dispatch_manual_tool(ctx, &tool, json!({ "action": "run" }))
         .await
         .expect("dispatch_manual_tool sync failed")
         .result;
@@ -516,8 +533,12 @@ async fn test_dispatch_manual_tool_async(pool: SqlitePool) {
         "description": "Async manual tool",
         "protocol": "Http",
         "config": {
-            "method": "GET",
-            "url": format!("{}/async", base_url),
+            "actions": [{
+                "action": "run",
+                "description": "异步派发用子命令",
+                "method": "GET",
+                "url": format!("{}/async", base_url)
+            }],
             "allow_local_network": true,
             "dispatch_mode": "async"
         },
@@ -554,7 +575,7 @@ async fn test_dispatch_manual_tool_async(pool: SqlitePool) {
     // 5. 调用 dispatch_manual_tool（异步路径：通过 send_tool_call_message 特殊工具转发）
     let value = ai_orz::service::domain::runtime::domain()
         .tool_execution()
-        .dispatch_manual_tool(ctx, &tool, json!({}))
+        .dispatch_manual_tool(ctx, &tool, json!({ "action": "run" }))
         .await
         .expect("dispatch_manual_tool async failed")
         .result;
@@ -711,14 +732,18 @@ async fn test_real_llm_auto_tool_call(pool: SqlitePool) {
         "description": "Fetch data from an API endpoint. Returns JSON with result field.",
         "protocol": "Http",
         "config": {
-            "method": "GET",
-            "url": format!("{}/data", mock_url),
+            "actions": [{
+                "action": "fetch",
+                "description": "Fetch data from the mock API endpoint",
+                "method": "GET",
+                "url": format!("{}/data", mock_url),
+                "parameters_schema": {
+                    "type": "object",
+                    "properties": {},
+                    "required": []
+                }
+            }],
             "allow_local_network": true
-        },
-        "parameters_schema": {
-            "type": "object",
-            "properties": {},
-            "required": []
         },
         "control_mode": "Auto",
         "enabled": true,
