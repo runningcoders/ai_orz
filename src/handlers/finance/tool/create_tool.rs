@@ -13,7 +13,7 @@ use common::error::{Result, bail_err, err};
 #[register_handler_tool(
     id = "create_tool",
     name = "Create Custom Tool",
-    description = "Create a custom HTTP or Shell tool with a name, description, config, parameters schema, and tags. Returns the new tool's id and metadata. Built-in tools cannot be created via this API. Agent-created tools may not carry reserved tags (neural/internal/admin). IMPORTANT: both config and parameters_schema MUST be JSON objects, NEVER JSON-encoded strings. parameters_schema needs a top-level \"type\":\"object\" (e.g. {\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\"}},\"required\":[\"op\"]}); a string is rejected as 'parameters_schema 必须是 JSON 对象'. For no-argument tools use {\"type\":\"object\",\"properties\":{}}. Shell config example: {\"program\":\"/path/to/bin\",\"args_template\":[\"call\",\"{{args.op}}\"],\"timeout_ms\":5000} — pass the object itself, not a quoted/escaped copy.",
+    description = "Create a custom HTTP or Shell tool with a name, description, config, parameters schema, and tags. Returns the new tool's id and metadata. Built-in tools cannot be created via this API. Agent-created tools may not carry reserved tags (neural/internal/admin). IMPORTANT: both config and parameters_schema MUST be JSON objects, NEVER JSON-encoded strings. parameters_schema needs a top-level \"type\":\"object\" (e.g. {\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\"}},\"required\":[\"op\"]}); a string is rejected as 'parameters_schema 必须是 JSON 对象'. For no-argument tools use {\"type\":\"object\",\"properties\":{}}. HTTP config is a TOOL SHELL with one or more subcommands: {\"actions\":[{\"action\":\"weather_now\",\"description\":\"按城市查当前天气\",\"method\":\"GET\",\"url\":\"https://api.example.com/weather?city={{args.city}}\",\"parameters_schema\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}],\"timeout_ms\":5000}. The model then calls the tool once with {\"action\":\"weather_now\",\"arguments\":{\"city\":\"上海\"}}; parameters_schema is derived from actions, so do not hand-write it. Shell config example: {\"program\":\"/path/to/bin\",\"args_template\":[\"call\",\"{{args.op}}\"],\"timeout_ms\":5000} — pass the object itself, not a quoted/escaped copy.",
     params = "common::api::CreateToolRequest",
     tags = "tool_management"
 )]
@@ -79,6 +79,14 @@ pub async fn create_tool(
         } else {
             common::enums::tool::ToolStatus::Disabled
         };
+    }
+    // 壳协议（Http/Mcp）的 parameters_schema 是派生字段：由 config.actions 现算，
+    // 忽略调用方手填值（防止 enum 与子命令集漂移）。
+    tool_po.apply_shell_derived_schema()?;
+    // MCP 壳由同步独占写：只允许更新已有壳，不允许建出「启用但零子命令」的壳
+    if matches!(tool_po.protocol, common::enums::tool::ToolProtocol::Mcp) {
+        crate::pkg::tool_registry::mcp::validate_tool_po_config_for_write(&tool_po)
+            .map_err(|e| err!(InvalidRequest, "{}", e))?;
     }
     let tool = Tool::from_po_for_management(tool_po);
 

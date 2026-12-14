@@ -366,6 +366,48 @@ impl ToolPo {
             .map(|v| v as usize)
     }
 
+    /// 壳协议（Http / Mcp）按 `config.actions[]` 派生 LLM 可见参数 schema 并回填。
+    ///
+    /// 红线：壳的 `parameters_schema` 是**派生字段**，任何 config 写入路径都必须调用本方法
+    /// 重算，禁止手工填写——否则 enum 与子命令集漂移，模型会按不存在的 action 调用。
+    /// 非壳协议与空子命令集为幂等 no-op（空集的合法性由各协议的 validate 负责）。
+    pub fn apply_shell_derived_schema(&mut self) -> Result<()> {
+        match self.protocol {
+            ToolProtocol::Http => {
+                let config: common::config::HttpToolConfig =
+                    serde_json::from_value(self.config.clone()).map_err(|e| {
+                        err!(
+                            InvalidRequest,
+                            "invalid http tool config for {}: {}",
+                            self.id,
+                            e
+                        )
+                    })?;
+                if config.actions.is_empty() {
+                    return Ok(());
+                }
+                self.parameters_schema = Some(config.derived_parameters_schema());
+            }
+            ToolProtocol::Mcp => {
+                let config: common::config::McpToolConfig =
+                    serde_json::from_value(self.config.clone()).map_err(|e| {
+                        err!(
+                            InvalidRequest,
+                            "invalid mcp tool config for {}: {}",
+                            self.id,
+                            e
+                        )
+                    })?;
+                if config.actions.is_empty() {
+                    return Ok(());
+                }
+                self.parameters_schema = Some(config.derived_parameters_schema());
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     /// 为内置工具填充缺省值（sync 时调用）
     /// 确保 protocol 一定是 Builtin，control_mode 有合理默认值
     pub fn fill_defaults_for_builtin(&mut self) {

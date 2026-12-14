@@ -137,6 +137,13 @@
       </ul>
     </section>
     <section class="card ">
+      <h3>语音通话 · 耳朵与嘴巴</h3>
+      <p class="q">语音怎么进来、怎么出去：上行 ASR（字节嗅探 + 段级调上游）→ 轮次与打断 → 下行 TTS（SSE 分块 + 播放队列）；通话即「专注项目下的新任务」，一次点击完成整链</p>
+      <ul>
+        <li><a href="./diagrams/ai-orz-voice-call.html">打开专题子图</a><span class="desc">语音五官：耳朵听（ASR 字节嗅探 + 段级调上游）· 嘴巴说（TTS SSE 分块 + 播放队列）· 通话链路（一次点击完成整链 / 上行只发二进制 / 声音开关走 GainNode）· 资源生命周期托管（WS + 周期器 + SSE 三类「创建即需配对销毁」统一走 hooks 基建）</span></li>
+      </ul>
+    </section>
+    <section class="card ">
       <h3>外部 Agent · A2A 协议</h3>
       <p class="q">外部 Agent 怎么接：Agent Card 发现 + JSON-RPC 四方法（send / get / cancel / 订阅）+ 协议映射与回调 + 30s 轮询兜底 + 联邦签名</p>
       <ul>
@@ -190,12 +197,11 @@
       <p class="q">怎么保证不坏：fmt / clippy / test / docs_lint / inline-test-lint 五道门禁，CI 与本地同一套口径</p>
       <ul>
         <li><a href="./diagrams/ai-orz-testing.html">打开专题子图</a><span class="desc">门禁组合 · 测试分层 · 文档与索引</span></li>
-        <li><a href="./diagrams/ai-orz-voice-call.html">打开专题子图</a><span class="desc">语音五官：耳朵听（ASR 字节嗅探 + 段级调上游）· 嘴巴说（TTS SSE 分块 + 播放队列）· 通话=专注项目下的新任务（一次点击完成整链 / 上行只发二进制 / 声音开关走 GainNode）· 资源生命周期托管（WS + 周期器 + SSE 三类「创建即需配对销毁」统一走 hooks 基建）</span></li>
       </ul>
     </section>
   </div>
   <div class="note">
-    共 <b>16 张自包含交互图</b>（1 张容器级总图 + 14 张子系统组件图 + 1 张数据模型 ER 图），每张图内 3 个视图可切换。
+    共 <b>20 张自包含交互图</b>（1 张容器级总图 + 18 张子系统组件图 + 1 张数据模型 ER 图），每张图内 3 个视图可切换。
     工具栏支持 <b>缩放</b>、<b>查找节点</b>、<b>追踪有向路径</b>（沿箭头看一条调用链是怎么走的）；也可以按 <code>0</code> 重置、<code>+/-</code> 缩放。
     克隆仓库后本地打开效果一致；图的清单与选型理由见 <a href="https://github.com/runningcoders/ai_orz/blob/main/docs/diagrams/README.md">docs/diagrams/README.md</a>。
   </div>
@@ -285,7 +291,7 @@
     <ul>
       <li><a href="https://github.com/runningcoders/ai_orz">GitHub 仓库</a><span class="desc">源码、Issue 与提交历史</span></li>
       <li><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/modules">docs/modules/</a><span class="desc">知识库主体：15 个模块 × 三层</span></li>
-      <li><a href="https://github.com/runningcoders/ai_orz/tree/main/docs/diagrams">docs/diagrams/</a><span class="desc">19 张架构图源文件（自包含 HTML）+ 图目录清单 README</span></li>
+      <li><a href="https://github.com/runningcoders/ai_orz/tree/main/docs/diagrams">docs/diagrams/</a><span class="desc">20 张架构图源文件（自包含 HTML）+ 图目录清单 README</span></li>
     </ul>
   </div>
 

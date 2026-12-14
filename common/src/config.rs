@@ -932,46 +932,102 @@ impl CliToolConfig {
     }
 }
 
-/// HTTP 自建工具配置（存于 `ToolPo.config`）。
+/// HTTP 工具壳的一个子命令（action）。
 ///
-/// 由 `src/pkg/tool_registry/http.rs` 消费；前端 `frontend/src/components/create_tool_http.rs`
-/// 对齐同一字段集。下沉 common 作为前后端共享 SSOT。
+/// 一个工具 = 一个壳（`HttpToolConfig`），壳内一组子命令；LLM 只看见一个 function，
+/// 调用时传 `{action, arguments}`，由壳分派到对应子命令并按其 schema 校验参数。
+/// 方法白名单、模板敏感名等校验与单 endpoint 形态同源。
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct HttpToolConfig {
+pub struct HttpAction {
+    /// 子命令名（LLM 调用时传 `action`；壳内唯一，`^[a-zA-Z0-9_-]{1,64}$`）
+    pub action: String,
+    /// 子命令用途说明（进壳的参数 schema 摘要，模型据此选择 action）
+    #[serde(default)]
+    pub description: String,
     /// HTTP method, e.g. GET/POST.
     pub method: String,
     /// Fixed URL template. The model must not supply raw URL at call time.
     pub url: String,
 
     /// Header template object.
+    #[serde(default)]
     pub headers: Option<serde_json::Value>,
     /// Query template object.
+    #[serde(default)]
     pub query: Option<serde_json::Value>,
     /// Body template object.
+    #[serde(default)]
     pub body: Option<serde_json::Value>,
 
+    /// 该子命令自己的参数 JSON Schema（调用时校验 `arguments`）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parameters_schema: Option<serde_json::Value>,
+    /// Optional JSON pointer used to extract a subset from JSON response.
+    #[serde(default)]
+    pub response_json_pointer: Option<String>,
+}
+
+/// HTTP 自建工具配置（存于 `ToolPo.config`）。
+///
+/// 形态：**一个工具壳 + 壳内一组子命令**。共享项（超时/响应上限/状态码/SSRF 边界/
+/// 凭据声明）留在壳层，且不可被子命令覆盖——安全边界不能由下游接口配置绕过。
+/// 由 `src/pkg/tool_registry/http.rs` 消费；前端 `frontend/src/components/create_tool_http.rs`
+/// 对齐同一字段集。下沉 common 作为前后端共享 SSOT。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct HttpToolConfig {
+    /// 壳内子命令列表（至少一个；顺序即 schema 中 enum 的顺序）
+    pub actions: Vec<HttpAction>,
+    /// 壳级补充提示（用户填写；合入工具描述，不参与子命令分派）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hints: Option<String>,
+
     /// Per-tool timeout override.
+    #[serde(default)]
     pub timeout_ms: Option<u64>,
     /// Maximum response bytes accepted by the runtime.
+    #[serde(default)]
     pub response_max_bytes: Option<usize>,
 
     /// Accepted HTTP status codes. Defaults will be decided by runtime.
+    #[serde(default)]
     pub allowed_status_codes: Option<Vec<u16>>,
-    /// Optional JSON pointer used to extract a subset from JSON response.
-    pub response_json_pointer: Option<String>,
 
     /// Domain allow-list for SSRF protection.
+    #[serde(default)]
     pub allowed_domains: Option<Vec<String>>,
     /// Domain deny-list for SSRF protection.
+    #[serde(default)]
     pub blocked_domains: Option<Vec<String>>,
     /// Explicit risk-acknowledgement switch for localhost/private-network targets.
     /// Defaults to false when omitted.
+    #[serde(default)]
     pub allow_local_network: Option<bool>,
 
     /// Credential requirements (type-level; sensitive header/query injection
     /// is only allowed through these bindings, D15).
+    ///
+    /// 仅工具维度：注入值对所有子命令一致生效；action 级注入属后续扩展。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub credential_requirements: Vec<crate::models::CredentialRequirement>,
+}
+
+impl HttpToolConfig {
+    /// 子命令元信息视图（供 common 的壳 schema 组装/摘要渲染复用）
+    pub fn action_specs(&self) -> Vec<crate::models::ShellActionSpec<'_>> {
+        self.actions
+            .iter()
+            .map(|action| crate::models::ShellActionSpec {
+                name: action.action.as_str(),
+                description: action.description.as_str(),
+                parameters_schema: action.parameters_schema.as_ref(),
+            })
+            .collect()
+    }
+
+    /// 派生的 LLM 可见参数 schema（`{action, arguments}` 两字段，禁止按子命令摊成 oneOf）
+    pub fn derived_parameters_schema(&self) -> serde_json::Value {
+        crate::models::compose_shell_schema(&self.action_specs())
+    }
 }
 
 /// 声明式 Shell 工具配置（存于 `ToolPo.config`）。
@@ -997,17 +1053,59 @@ pub struct ShellToolConfig {
     pub credential_requirements: Vec<crate::models::CredentialRequirement>,
 }
 
+/// MCP 壳的一个子命令：远端 server `tools/list` 返回的一个 tool 的快照。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct McpAction {
+    /// 远端 tool 名（同时是 LLM 传入的 `action` 值）
+    pub name: String,
+    /// 远端描述（缺失时由同步侧补默认文案）
+    #[serde(default)]
+    pub description: String,
+    /// 远端 inputSchema（调用时据此校验 `arguments`）
+    #[serde(default = "empty_object_schema")]
+    pub parameters_schema: serde_json::Value,
+}
+
+fn empty_object_schema() -> serde_json::Value {
+    serde_json::json!({"type": "object", "properties": {}})
+}
+
 /// MCP 工具绑定配置（存于 `ToolPo.config`）。
 ///
-/// 只保存「标准工具记录 → MCP server/tool」的绑定；Server 连接/凭据/命令属于
-/// `McpServerPo.config`，不得复制进每个工具的 config。下沉 common 作为前后端共享 SSOT。
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
+/// 形态：**一个 MCP server = 一个工具壳**，壳内 `actions` 是该 server 的 tool 快照
+/// （由 sync 独占写）。Server 连接/凭据/命令属于 `McpServerPo.config`，不得复制进
+/// 工具 config。`hints` 归用户所有，sync 永不覆写。
+///
+/// `actions` 缺省为空仅用于容纳壳上线前的存量单 tool 记录（不再写入新值）。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
 pub struct McpToolConfig {
     /// ID of the MCP server/provider record.
     pub server_id: String,
-    /// Name of the concrete tool exposed by that MCP server.
-    pub tool_name: String,
+    /// 壳内子命令（远端 tool 快照；sync 独占写）
+    #[serde(default)]
+    pub actions: Vec<McpAction>,
+    /// 壳级补充提示（用户所有权，sync 不覆盖）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hints: Option<String>,
+}
+
+impl McpToolConfig {
+    /// 子命令元信息视图（供 common 的壳 schema 组装/摘要渲染复用）
+    pub fn action_specs(&self) -> Vec<crate::models::ShellActionSpec<'_>> {
+        self.actions
+            .iter()
+            .map(|action| crate::models::ShellActionSpec {
+                name: action.name.as_str(),
+                description: action.description.as_str(),
+                parameters_schema: Some(&action.parameters_schema),
+            })
+            .collect()
+    }
+
+    /// 派生的 LLM 可见参数 schema（`{action, arguments}` 两字段）
+    pub fn derived_parameters_schema(&self) -> serde_json::Value {
+        crate::models::compose_shell_schema(&self.action_specs())
+    }
 }
 
 /// `browser` 内置工具配置（存于 `ToolPo.config`）。

@@ -8,7 +8,7 @@ use crate::models::mcp_server::{McpServerPo, McpTransport};
 use crate::models::tool::{Tool, ToolExecutionRequest, ToolPo};
 use crate::pkg::RequestContext;
 use crate::pkg::credential::FetchedCredential;
-use crate::pkg::tool_registry::mcp::{McpCredentialInjection, McpToolConfig, RemoteMcpTool};
+use crate::pkg::tool_registry::mcp::{McpCredentialInjection, McpToolConfig};
 use crate::pkg::tool_tracing::entry::ToolCallEntry;
 use crate::service::dal::lark::LarkCredentialDal as _;
 use crate::service::dao::mcp_server::McpServerDao;
@@ -118,17 +118,30 @@ impl McpToolDal for McpToolDalImpl {
                 &resolve_sync_credential_injections(&ctx, &server).await?,
             )
             .await?;
-        let remote_tool_ids: std::collections::HashSet<String> = remote_tools
-            .iter()
-            .map(|remote_tool| mcp_tool_record_id(&server.id, &remote_tool.name))
-            .collect();
-        let mut synced = 0;
 
+        // 远端 tool → 壳内子命令：一个 server 只落一行壳（`mcp.{server_id}`），
+        // 子命令集是远端 `tools/list` 的快照，由本方法独占写。
+        let mut actions: Vec<common::config::McpAction> = Vec::with_capacity(remote_tools.len());
         for remote_tool in &remote_tools {
+            // `help` 是壳的系统保留子命令（本地渲染，不落库）：远端同名工具必须让位，
+            // 否则整份壳 config 会因命名冲突校验失败，连带同 server 其它子命令不可用。
+            if remote_tool
+                .name
+                .eq_ignore_ascii_case(common::models::HELP_ACTION)
+            {
+                log_warn!(
+                    ctx,
+                    "mcp_tool_sync",
+                    server_id = %server.id,
+                    tool_name = %remote_tool.name,
+                    "远端工具名与系统保留子命令 help 冲突，已跳过；如需保留请在远端改名"
+                );
+                continue;
+            }
             // MCP 服务器是**外部不可信来源**：其 inputSchema 会原样进出站 tools 数组，
             // 不合法的 schema 会毒死持有该工具的 Agent 的每一轮模型调用（详见
             // common::models::validate_tool_parameters_schema 的规则与依据）。
-            // 处理方式：跳过该工具 + 告警，同一 server 的其余工具不受影响。
+            // 处理方式：跳过该子命令 + 告警，同一 server 的其余子命令不受影响。
             if let Err(reason) =
                 common::models::validate_tool_parameters_schema(&remote_tool.input_schema)
             {
@@ -138,7 +151,7 @@ impl McpToolDal for McpToolDalImpl {
                     server_id = %server.id,
                     tool_name = %remote_tool.name,
                     reason = %reason,
-                    "MCP 工具的 inputSchema 不符合跨 provider 安全子集，已跳过该工具"
+                    "MCP 工具的 inputSchema 不符合跨 provider 安全子集，已跳过该子命令"
                 );
                 continue;
             }
@@ -161,24 +174,52 @@ impl McpToolDal for McpToolDalImpl {
                     "MCP 工具的 inputSchema 收敛后仍有对模型不可见的位置，嵌套参数有丢字段风险"
                 );
             }
-            let mut po = build_synced_tool_po(&server, remote_tool, ctx.user_id.clone());
-            if let Some(existing) = self.tool_dao.get_by_id(ctx.clone(), po.id.clone()).await? {
-                ensure_sync_target_matches(&existing, &po)?;
-                po.created_at = existing.created_at;
-                po.created_by = existing.created_by;
-                po.status = if existing.status == ToolStatus::Stale {
-                    ToolStatus::Enabled
-                } else {
-                    existing.status
-                };
-                po.updated_by = ctx.user_id.clone();
-                self.tool_dao.update_tool(ctx.clone(), &po).await?;
-            } else {
-                self.tool_dao.create_tool(ctx.clone(), &po).await?;
-            }
-            synced += 1;
+            actions.push(common::config::McpAction {
+                name: remote_tool.name.clone(),
+                description: remote_tool.description.clone().unwrap_or_else(|| {
+                    format!("MCP tool {} from server {}", remote_tool.name, server.name)
+                }),
+                parameters_schema: remote_tool.input_schema.clone(),
+            });
         }
 
+        let shell_id = mcp_shell_record_id(&server.id);
+        let existing = self
+            .tool_dao
+            .get_by_id(ctx.clone(), shell_id.clone())
+            .await?;
+        // hints 归用户所有：从存量壳继承，sync 永不覆写
+        let hints = existing
+            .as_ref()
+            .and_then(|po| {
+                serde_json::from_value::<common::config::McpToolConfig>(po.config.clone()).ok()
+            })
+            .and_then(|config| config.hints);
+        let action_count = actions.len();
+
+        let mut po = build_synced_shell_po(&server, actions, hints, ctx.user_id.clone());
+        if let Some(existing) = existing {
+            ensure_sync_target_matches(&existing, &po)?;
+            po.created_at = existing.created_at;
+            po.created_by = existing.created_by;
+            po.status = if existing.status == ToolStatus::Stale {
+                ToolStatus::Enabled
+            } else {
+                existing.status
+            };
+            // 远端当前无可用子命令 ⇒ 壳失效（Stale 语义收窄为「壳失效」）；
+            // 管理员显式 Disabled 的壳不被远端空窗期改写，避免恢复时误启用
+            if action_count == 0 && po.status != ToolStatus::Disabled {
+                po.status = ToolStatus::Stale;
+            }
+            po.updated_by = ctx.user_id.clone();
+            self.tool_dao.update_tool(ctx.clone(), &po).await?;
+        } else if action_count > 0 {
+            self.tool_dao.create_tool(ctx.clone(), &po).await?;
+        }
+
+        // 同 server 下不属于壳的存量行（壳上线前的单 tool 记录）置 Stale：
+        // 数据保留不删，但退出注入与执行面，避免同一能力出现两个入口。
         let existing_enabled_tools = self
             .tool_dao
             .query(
@@ -193,7 +234,7 @@ impl McpToolDal for McpToolDalImpl {
             .await?;
 
         for mut existing in existing_enabled_tools.items {
-            if remote_tool_ids.contains(&existing.id) {
+            if existing.id == shell_id {
                 continue;
             }
             existing.status = ToolStatus::Stale;
@@ -202,7 +243,7 @@ impl McpToolDal for McpToolDalImpl {
             self.tool_dao.update_tool(ctx.clone(), &existing).await?;
         }
 
-        Ok(synced)
+        Ok(action_count)
     }
 
     async fn list_by_server(
@@ -310,40 +351,41 @@ impl McpToolDalImpl {
     }
 }
 
-fn build_synced_tool_po(
+/// 构建一个 MCP server 的工具壳 PO（一个 server = 一个工具 = 壳内一组子命令）。
+///
+/// `parameters_schema` 由 `config.actions` 派生（壳红线），不接收手填值。
+fn build_synced_shell_po(
     server: &crate::models::mcp_server::McpServerPo,
-    remote_tool: &RemoteMcpTool,
+    actions: Vec<common::config::McpAction>,
+    hints: Option<String>,
     creator: Option<String>,
 ) -> ToolPo {
-    let id = mcp_tool_record_id(&server.id, &remote_tool.name);
-    let description = remote_tool
-        .description
-        .clone()
-        .unwrap_or_else(|| format!("MCP tool {} from server {}", remote_tool.name, server.name));
+    let id = mcp_shell_record_id(&server.id);
+    let description = format!("{}（MCP 服务，共 {} 个子命令）", server.name, actions.len());
+    let config = common::config::McpToolConfig {
+        server_id: server.id.clone(),
+        actions,
+        hints,
+    };
     let mut po = ToolPo::new(
         id.clone(),
         id,
         description,
         ToolProtocol::Mcp,
-        serde_json::json!({
-            "server_id": server.id,
-            "tool_name": remote_tool.name,
-        }),
-        Some(remote_tool.input_schema.clone()),
-        vec![
-            server.name.clone(),
-            "mcp".to_string(),
-            server.id.clone(),
-            remote_tool.name.clone(),
-        ],
+        serde_json::to_value(&config).unwrap_or_default(),
+        None,
+        vec![server.name.clone(), "mcp".to_string(), server.id.clone()],
         creator,
     );
     po.control_mode = ControlMode::Manual;
+    // 派生单点：复用 PO 方法，不在同步侧另写一份（空子命令集不写 schema，等下一次成功同步）
+    let _ = po.apply_shell_derived_schema();
     po
 }
 
-fn mcp_tool_record_id(server_id: &str, tool_name: &str) -> String {
-    format!("mcp.{}.{}", server_id, tool_name)
+/// MCP 工具壳 id：一个 server 一行（壳上线前的 `mcp.{server}.{tool}` 行不再生成）
+fn mcp_shell_record_id(server_id: &str) -> String {
+    format!("mcp.{}", server_id)
 }
 
 fn ensure_mcp_tool(po: &ToolPo) -> Result<()> {
@@ -378,15 +420,12 @@ fn ensure_sync_target_matches(existing: &ToolPo, synced: &ToolPo) -> Result<()> 
 
     let existing_config = parse_mcp_tool_config(existing)?;
     let synced_config = parse_mcp_tool_config(synced)?;
-    if existing_config.server_id != synced_config.server_id
-        || existing_config.tool_name != synced_config.tool_name
-    {
+    if existing_config.server_id != synced_config.server_id {
         bail_err!(
             Conflict,
-            "MCP sync target id {} already binds to {}/{}",
+            "MCP sync target id {} already binds to server {}",
             existing.id,
-            existing_config.server_id,
-            existing_config.tool_name
+            existing_config.server_id
         );
     }
 

@@ -14,6 +14,25 @@ use serde_json::json;
 use sqlx::sqlite::SqlitePoolOptions;
 use std::sync::Arc;
 
+/// MCP 壳配置：`server_id` + 壳内子命令（action 名即远端 tool 名）
+fn mcp_shell_config(server_id: &str, tool_name: &str) -> serde_json::Value {
+    json!({
+        "server_id": server_id,
+        "actions": [
+            {
+                "name": tool_name,
+                "description": "",
+                "parameters_schema": { "type": "object", "properties": {} }
+            }
+        ]
+    })
+}
+
+/// 壳调用参数：`{action, arguments}`（action 即远端 tool 名）
+fn shell_args(action: &str, arguments: serde_json::Value) -> serde_json::Value {
+    json!({ "action": action, "arguments": arguments })
+}
+
 fn mcp_tool_po(config: serde_json::Value) -> ToolPo {
     let mut po = ToolPo::new(
         "filesystem_read_file".to_string(),
@@ -42,10 +61,7 @@ fn mcp_tool_po_defaults_to_manual_control_mode() {
         "default-manual-mcp-tool".to_string(),
         "MCP tools should default to manual control mode".to_string(),
         ToolProtocol::Mcp,
-        json!({
-            "server_id": "filesystem-server",
-            "tool_name": "read_file"
-        }),
+        mcp_shell_config("filesystem-server", "read_file"),
         None,
         Vec::new(),
         Some("test".to_string()),
@@ -56,24 +72,25 @@ fn mcp_tool_po_defaults_to_manual_control_mode() {
 
 #[test]
 fn mcp_tool_config_roundtrips_from_tool_po_config_without_server_credentials() {
-    let po = mcp_tool_po(json!({
-        "server_id": "filesystem-server",
-        "tool_name": "read_file"
-    }));
+    let po = mcp_tool_po(mcp_shell_config("filesystem-server", "read_file"));
 
     let config: McpToolConfig = serde_json::from_value(po.config.clone())
         .expect("ToolPo.config should deserialize into McpToolConfig");
 
     assert_eq!(config.server_id, "filesystem-server");
-    assert_eq!(config.tool_name, "read_file");
+    assert_eq!(
+        config
+            .actions
+            .first()
+            .expect("shell config should carry the synced subcommand")
+            .name,
+        "read_file"
+    );
 }
 
 #[test]
 fn registry_creates_mcp_core_tool_stub_from_binding_config() {
-    let po = mcp_tool_po(json!({
-        "server_id": "filesystem-server",
-        "tool_name": "read_file"
-    }));
+    let po = mcp_tool_po(mcp_shell_config("filesystem-server", "read_file"));
 
     let registry = ToolRegistry::default();
     let tool = registry
@@ -89,18 +106,22 @@ fn registry_creates_mcp_core_tool_stub_from_binding_config() {
 fn registry_rejects_mcp_tool_config_missing_required_binding_fields() {
     let registry = ToolRegistry::default();
 
-    let missing_tool_name = mcp_tool_po(json!({
-        "server_id": "filesystem-server"
+    // 壳契约下 `server_id` 是唯一必填绑定字段（子命令由 sync 独占写）：缺失即不得创建可执行工具
+    let missing_server_id = mcp_tool_po(json!({
+        "actions": [
+            {
+                "name": "read_file",
+                "description": "",
+                "parameters_schema": { "type": "object", "properties": {} }
+            }
+        ]
     }));
     assert!(
-        registry.create_tool(missing_tool_name).is_none(),
-        "MCP config without tool_name must not create an executable tool"
+        registry.create_tool(missing_server_id).is_none(),
+        "MCP config without server_id must not create an executable tool"
     );
 
-    let blank_server_id = mcp_tool_po(json!({
-        "server_id": " ",
-        "tool_name": "read_file"
-    }));
+    let blank_server_id = mcp_tool_po(mcp_shell_config(" ", "read_file"));
     assert!(
         registry.create_tool(blank_server_id).is_none(),
         "MCP config with blank server_id must not create an executable tool"
@@ -108,19 +129,40 @@ fn registry_rejects_mcp_tool_config_missing_required_binding_fields() {
 }
 
 #[test]
-fn registry_rejects_mcp_tool_config_that_duplicates_server_credentials() {
+fn mcp_write_validation_rejects_empty_actions() {
+    // 读取侧对空 actions 宽容（存量单 tool 行要能解析并被置 Stale），写入侧必须拒绝
+    let po = mcp_tool_po(json!({"server_id": "empty-actions-server", "actions": []}));
+    assert!(
+        super::validate_tool_po_config(&po).is_ok(),
+        "读取侧应容忍空 actions"
+    );
+    assert!(
+        super::validate_tool_po_config_for_write(&po).is_err(),
+        "写入侧不得建出零子命令的 MCP 壳"
+    );
+}
+
+#[test]
+fn mcp_tool_config_rejects_duplicated_server_credentials() {
+    // server 连接/凭据只属于 `McpServerPo.config`：工具 config 多写 server_config
+    // 必须在解析期被拒绝，不得静默丢弃（否则工具侧可携带第二份连接/凭据来源）
     let po = mcp_tool_po(json!({
         "server_id": "filesystem-server",
-        "tool_name": "read_file",
+        "actions": [
+            {
+                "name": "read_file",
+                "description": "",
+                "parameters_schema": { "type": "object", "properties": {} }
+            }
+        ],
         "server_config": {
             "transport": "stdio"
         }
     }));
 
-    let registry = ToolRegistry::default();
     assert!(
-        registry.create_tool(po).is_none(),
-        "MCP ToolPo.config must only bind server_id + tool_name and must not duplicate server credentials"
+        super::validate_tool_po_config(&po).is_err(),
+        "MCP tool config duplicating server fields must be rejected"
     );
 }
 
@@ -131,10 +173,7 @@ fn mcp_factory_rejects_non_mcp_tool_po() {
         "not_mcp".to_string(),
         "Non-MCP tool must not be accepted by the MCP factory".to_string(),
         ToolProtocol::Builtin,
-        json!({
-            "server_id": "filesystem-server",
-            "tool_name": "read_file"
-        }),
+        mcp_shell_config("filesystem-server", "read_file"),
         None,
         Vec::new(),
         Some("test".to_string()),
@@ -289,10 +328,7 @@ fn assert_mcp_runtime_error_is_redacted(message: &str) {
 #[tokio::test]
 async fn mcp_core_tool_calls_stdio_server_through_rmcp_runtime() {
     let script = write_echo_mcp_server_script();
-    let po = mcp_tool_po(json!({
-        "server_id": "echo-server",
-        "tool_name": "echo"
-    }));
+    let po = mcp_tool_po(mcp_shell_config("echo-server", "echo"));
     let server = mcp_server_with_command(
         "echo-server",
         "python3".to_string(),
@@ -315,7 +351,7 @@ async fn mcp_core_tool_calls_stdio_server_through_rmcp_runtime() {
     let ctx = crate::pkg::request_context_test_support::new_test_ctx("test-user", pool);
 
     let result = tool
-        .call(ctx, json!({ "text": "hello MCP" }))
+        .call(ctx, shell_args("echo", json!({ "text": "hello MCP" })))
         .await
         .expect("MCP stdio tool should execute through rmcp runtime");
 
@@ -610,10 +646,7 @@ async fn test_ctx() -> crate::pkg::RequestContext {
 /// 声明来自 server config：credential_requirements() 透传（D17）
 #[test]
 fn mcp_core_tool_credential_requirements_come_from_server_config() {
-    let po = mcp_tool_po(json!({
-        "server_id": "env-echo-server",
-        "tool_name": "echo"
-    }));
+    let po = mcp_tool_po(mcp_shell_config("env-echo-server", "echo"));
     let runtime = Arc::new(McpClientRuntime::default());
     let (server, _script) = env_echo_server();
     let tool = create_mcp_tool(
@@ -634,10 +667,7 @@ fn mcp_core_tool_credential_requirements_come_from_server_config() {
 /// check 注入 -> 子进程 env -> 工具读到注入值（D22 全链：值来自编排层，不经 DB）
 #[tokio::test]
 async fn stdio_tool_injects_resolved_env_through_check_lifecycle() {
-    let po = mcp_tool_po(json!({
-        "server_id": "env-echo-server",
-        "tool_name": "echo"
-    }));
+    let po = mcp_tool_po(mcp_shell_config("env-echo-server", "echo"));
     let runtime = Arc::new(McpClientRuntime::default());
     let (server, _script) = env_echo_server();
     let mut tool = create_mcp_tool(
@@ -656,7 +686,10 @@ async fn stdio_tool_injects_resolved_env_through_check_lifecycle() {
     .expect("check should accept Env binding injections");
 
     let result = tool
-        .call(test_ctx().await, json!({ "text": "ignored" }))
+        .call(
+            test_ctx().await,
+            shell_args("echo", json!({ "text": "ignored" })),
+        )
         .await
         .expect("MCP stdio tool should execute with injected env");
 
@@ -667,14 +700,8 @@ async fn stdio_tool_injects_resolved_env_through_check_lifecycle() {
 ///（每调用独立连接 + 实例级注入 = 结构性 (server, 调用者) 隔离）
 #[tokio::test]
 async fn stdio_tool_injections_are_isolated_per_instance() {
-    let po_a = mcp_tool_po(json!({
-        "server_id": "env-echo-server",
-        "tool_name": "echo"
-    }));
-    let po_b = mcp_tool_po(json!({
-        "server_id": "env-echo-server",
-        "tool_name": "echo"
-    }));
+    let po_a = mcp_tool_po(mcp_shell_config("env-echo-server", "echo"));
+    let po_b = mcp_tool_po(mcp_shell_config("env-echo-server", "echo"));
     let runtime = Arc::new(McpClientRuntime::default());
     let (server, _script) = env_echo_server();
     let mut tool_a = create_mcp_tool(
@@ -708,11 +735,11 @@ async fn stdio_tool_injections_are_isolated_per_instance() {
         .unwrap();
 
     let result_a = tool_a
-        .call(test_ctx().await, json!({ "text": "x" }))
+        .call(test_ctx().await, shell_args("echo", json!({ "text": "x" })))
         .await
         .expect("tool A should execute");
     let result_b = tool_b
-        .call(test_ctx().await, json!({ "text": "x" }))
+        .call(test_ctx().await, shell_args("echo", json!({ "text": "x" })))
         .await
         .expect("tool B should execute");
 
@@ -723,10 +750,7 @@ async fn stdio_tool_injections_are_isolated_per_instance() {
 /// check 防御：stdio MCP 收到非 Env binding 的注入值 -> Err（配置期已拦截，此处兜底）
 #[tokio::test]
 async fn check_rejects_non_env_binding_for_stdio_mcp() {
-    let po = mcp_tool_po(json!({
-        "server_id": "env-echo-server",
-        "tool_name": "echo"
-    }));
+    let po = mcp_tool_po(mcp_shell_config("env-echo-server", "echo"));
     let runtime = Arc::new(McpClientRuntime::default());
     let (server, _script) = env_echo_server();
     let mut tool = create_mcp_tool(
@@ -850,10 +874,7 @@ fn streamable_http_server() -> McpServerPo {
 /// StreamableHttp MCP：check 接受 Header + Query 双形态（拓展单1；HTTP runtime 消费由拓展单2 落地）
 #[test]
 fn streamable_http_check_accepts_header_and_query_bindings() {
-    let po = mcp_tool_po(json!({
-        "server_id": "http-echo-server",
-        "tool_name": "echo"
-    }));
+    let po = mcp_tool_po(mcp_shell_config("http-echo-server", "echo"));
     let runtime = Arc::new(McpClientRuntime::default());
     let server = streamable_http_server();
     let mut tool = create_mcp_tool(
@@ -881,10 +902,7 @@ fn streamable_http_check_accepts_header_and_query_bindings() {
 /// StreamableHttp MCP：check 拒绝 Env 注入（防御兜底）
 #[test]
 fn streamable_http_check_rejects_env_binding() {
-    let po = mcp_tool_po(json!({
-        "server_id": "http-echo-server",
-        "tool_name": "echo"
-    }));
+    let po = mcp_tool_po(mcp_shell_config("http-echo-server", "echo"));
     let runtime = Arc::new(McpClientRuntime::default());
     let server = streamable_http_server();
     let mut tool = create_mcp_tool(
@@ -908,10 +926,7 @@ fn streamable_http_check_rejects_env_binding() {
 /// stdio MCP：check 仍拒绝 Query 注入（既有口径回归）
 #[test]
 fn stdio_check_still_rejects_query_binding() {
-    let po = mcp_tool_po(json!({
-        "server_id": "env-echo-server",
-        "tool_name": "echo"
-    }));
+    let po = mcp_tool_po(mcp_shell_config("env-echo-server", "echo"));
     let runtime = Arc::new(McpClientRuntime::default());
     let (server, _script) = env_echo_server();
     let mut tool = create_mcp_tool(

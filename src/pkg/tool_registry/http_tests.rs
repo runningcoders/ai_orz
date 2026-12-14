@@ -9,26 +9,140 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::thread;
 
+/// 壳级共享字段（不进子命令，且不可被子命令覆盖）
+const SHELL_LEVEL_KEYS: [&str; 8] = [
+    "hints",
+    "timeout_ms",
+    "response_max_bytes",
+    "allowed_status_codes",
+    "allowed_domains",
+    "blocked_domains",
+    "allow_local_network",
+    "credential_requirements",
+];
+
+/// 子命令参数 schema：原单 endpoint 形态的 ToolPo 入参约束，现为 `run` 子命令自己的 schema
+fn http_action_schema() -> serde_json::Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "query": { "type": "string" },
+            "limit": { "type": "integer" }
+        },
+        "required": ["query"]
+    })
+}
+
+/// 把「单 endpoint 形态」的 JSON 包成壳配置：壳内只有一个名为 `run` 的子命令。
+///
+/// 请求侧字段（method / url / headers / query / body / response_json_pointer）
+/// 落进子命令，共享项（超时/上限/状态码/SSRF 边界/凭据声明）留在壳层。
+fn shell_config(config: serde_json::Value) -> serde_json::Value {
+    let source = config
+        .as_object()
+        .cloned()
+        .expect("http test config must be a JSON object");
+    let mut shell = serde_json::Map::new();
+    let mut action = serde_json::Map::new();
+    for (key, value) in source {
+        if SHELL_LEVEL_KEYS.contains(&key.as_str()) {
+            shell.insert(key, value);
+        } else {
+            action.insert(key, value);
+        }
+    }
+    action.insert("action".to_string(), json!("run"));
+    action.insert("description".to_string(), json!(""));
+    action
+        .entry("parameters_schema".to_string())
+        .or_insert_with(http_action_schema);
+    shell.insert(
+        "actions".to_string(),
+        json!([serde_json::Value::Object(action)]),
+    );
+    serde_json::Value::Object(shell)
+}
+
+/// 壳调用参数：`{action, arguments}`
+fn shell_args(arguments: serde_json::Value) -> serde_json::Value {
+    json!({ "action": "run", "arguments": arguments })
+}
+
 fn http_tool_po(config: serde_json::Value) -> ToolPo {
     let mut po = ToolPo::new(
         "github_search_repositories".to_string(),
         "github_search_repositories".to_string(),
         "Search GitHub repositories by query".to_string(),
         ToolProtocol::Http,
-        config,
+        shell_config(config),
         Some(json!({
             "type": "object",
             "properties": {
-                "query": { "type": "string" },
-                "limit": { "type": "integer" }
+                "action": { "type": "string", "enum": ["run"] },
+                "arguments": { "type": "object" }
             },
-            "required": ["query"]
+            "required": ["action"]
         })),
         vec!["github".to_string(), "search".to_string()],
         Some("test".to_string()),
     );
     po.status = ToolStatus::Enabled;
     po
+}
+
+/// 系统 `help` 子命令：完全本地渲染，不发起网络请求（即使目标 URL 不可达也必须可用）
+#[tokio::test]
+async fn http_shell_help_is_rendered_locally() {
+    let tool = super::create_tool(http_tool_po(json!({
+        "method": "GET",
+        "url": "https://api.example.com/search"
+    })))
+    .expect("valid http shell should create a tool");
+
+    let directory = tool
+        .call(
+            test_ctx().await,
+            json!({ "action": common::models::HELP_ACTION }),
+        )
+        .await
+        .expect("help must not require network");
+    assert_eq!(directory["action_count"], 1);
+    assert_eq!(directory["actions"][0]["action"], "run");
+    assert_eq!(directory["truncated"], false);
+
+    let detail = tool
+        .call(
+            test_ctx().await,
+            json!({
+                "action": common::models::HELP_ACTION,
+                "arguments": { "action": "run" }
+            }),
+        )
+        .await
+        .expect("help with action should return the full schema");
+    assert_eq!(detail["action"], "run");
+    assert_eq!(
+        detail["parameters_schema"]["properties"]["query"]["type"],
+        "string"
+    );
+
+    let missing = tool
+        .call(
+            test_ctx().await,
+            json!({
+                "action": common::models::HELP_ACTION,
+                "arguments": { "action": "nope" }
+            }),
+        )
+        .await;
+    assert!(missing.is_err(), "unknown help target should be rejected");
+}
+
+async fn test_ctx() -> crate::pkg::request_context::RequestContext {
+    let pool = sqlx::SqlitePool::connect("sqlite::memory:")
+        .await
+        .expect("test sqlite pool should be created");
+    crate::pkg::request_context_test_support::new_test_ctx("test-user", pool)
 }
 
 #[test]
@@ -76,12 +190,17 @@ fn http_tool_config_roundtrips_from_tool_po_config() {
     let config: HttpToolConfig = serde_json::from_value(po.config.clone())
         .expect("ToolPo.config should deserialize into HttpToolConfig");
 
-    assert_eq!(config.method, "GET");
-    assert_eq!(config.url, "https://api.github.com/search/repositories");
+    let action = config
+        .actions
+        .first()
+        .expect("shell config should carry the wrapped subcommand");
+    assert_eq!(action.action, "run");
+    assert_eq!(action.method, "GET");
+    assert_eq!(action.url, "https://api.github.com/search/repositories");
     assert_eq!(config.timeout_ms, Some(10_000));
     assert_eq!(config.response_max_bytes, Some(65_536));
     assert_eq!(config.allowed_status_codes, Some(vec![200]));
-    assert_eq!(config.response_json_pointer.as_deref(), Some("/items"));
+    assert_eq!(action.response_json_pointer.as_deref(), Some("/items"));
     assert_eq!(
         config.allowed_domains,
         Some(vec!["api.github.com".to_string()])
@@ -92,7 +211,7 @@ fn http_tool_config_roundtrips_from_tool_po_config() {
     );
     assert_eq!(config.allow_local_network, Some(false));
     assert_eq!(
-        config.query.expect("query template should exist")["q"],
+        action.query.as_ref().expect("query template should exist")["q"],
         "{{args.query}}"
     );
 }
@@ -575,7 +694,7 @@ async fn http_core_tool_rejects_domain_that_resolves_to_local_network_by_default
     let ctx = crate::pkg::request_context_test_support::new_test_ctx("test-user", pool);
 
     let error = tool
-        .call(ctx, json!({ "query": "rust" }))
+        .call(ctx, shell_args(json!({ "query": "rust" })))
         .await
         .expect_err("domain resolving to local network should require explicit allow_local_network authorization");
 
@@ -643,7 +762,7 @@ async fn http_core_tool_rejects_schema_type_mismatch_before_network_request() {
     let ctx = crate::pkg::request_context_test_support::new_test_ctx("test-user", pool);
 
     let error = tool
-        .call(ctx, json!({ "query": "rust", "limit": "3" }))
+        .call(ctx, shell_args(json!({ "query": "rust", "limit": "3" })))
         .await
         .expect_err("schema type mismatch should be rejected before HTTP request");
 
@@ -677,7 +796,7 @@ async fn http_core_tool_rejects_unresolved_template_placeholder() {
     let ctx = crate::pkg::request_context_test_support::new_test_ctx("test-user", pool);
 
     let error = tool
-        .call(ctx, json!({ "query": "rust" }))
+        .call(ctx, shell_args(json!({ "query": "rust" })))
         .await
         .expect_err("unresolved template placeholders should be rejected before HTTP request");
 
@@ -737,7 +856,7 @@ async fn http_core_tool_does_not_follow_redirects_by_default() {
     let ctx = crate::pkg::request_context_test_support::new_test_ctx("test-user", pool);
 
     let error = tool
-        .call(ctx, json!({ "query": "rust" }))
+        .call(ctx, shell_args(json!({ "query": "rust" })))
         .await
         .expect_err("redirect response should not be followed by default");
 
@@ -788,7 +907,7 @@ async fn http_core_tool_executes_get_request_against_registered_endpoint() {
     let ctx = crate::pkg::request_context_test_support::new_test_ctx("test-user", pool);
 
     let result = tool
-        .call(ctx, json!({ "query": "rust", "limit": 3 }))
+        .call(ctx, shell_args(json!({ "query": "rust", "limit": 3 })))
         .await
         .expect("HTTP core tool should execute GET request successfully");
 
@@ -833,7 +952,7 @@ async fn http_core_tool_renders_url_template_and_validates_required_args() {
     let ctx = crate::pkg::request_context_test_support::new_test_ctx("test-user", pool);
 
     let missing_arg_error = tool
-        .call(ctx.clone(), json!({ "owner": "openai" }))
+        .call(ctx.clone(), shell_args(json!({ "owner": "openai" })))
         .await
         .expect_err("missing required schema args should be rejected before HTTP request");
     assert!(
@@ -846,7 +965,7 @@ async fn http_core_tool_renders_url_template_and_validates_required_args() {
     let result = tool
         .call(
             ctx,
-            json!({ "query": "unused", "owner": "openai", "repo": "codex" }),
+            shell_args(json!({ "query": "unused", "owner": "openai", "repo": "codex" })),
         )
         .await
         .expect("HTTP core tool should render URL template successfully");
@@ -893,7 +1012,7 @@ async fn http_core_tool_stops_reading_response_when_size_limit_is_exceeded() {
     let ctx = crate::pkg::request_context_test_support::new_test_ctx("test-user", pool);
 
     let error = tool
-        .call(ctx, json!({ "query": "rust" }))
+        .call(ctx, shell_args(json!({ "query": "rust" })))
         .await
         .expect_err("response larger than configured limit should be rejected");
 
@@ -934,7 +1053,10 @@ async fn http_core_tool_redacts_rendered_url_from_request_errors() {
     let ctx = crate::pkg::request_context_test_support::new_test_ctx("test-user", pool);
 
     let error = tool
-        .call(ctx, json!({ "query": "rust", "token": sensitive_value }))
+        .call(
+            ctx,
+            shell_args(json!({ "query": "rust", "token": sensitive_value })),
+        )
         .await
         .expect_err("connection failure should not expose rendered URL or secret args");
 
@@ -987,8 +1109,8 @@ async fn http_core_tool_redacts_template_derived_header_value_from_errors() {
     let error = tool
         .call(
             ctx,
-            json!({ "query": format!("{sensitive_value}
-") }),
+            shell_args(json!({ "query": format!("{sensitive_value}
+") })),
         )
         .await
         .expect_err("invalid rendered header value should fail before network request");
@@ -1036,7 +1158,7 @@ short",
     let sensitive_value = "placeholder-value";
 
     let error = tool
-        .call(ctx, json!({ "query": sensitive_value }))
+        .call(ctx, shell_args(json!({ "query": sensitive_value })))
         .await
         .expect_err("truncated body should fail with a redacted read error");
 
@@ -1227,7 +1349,7 @@ async fn http_tool_injects_basic_auth_header() {
     let ctx = crate::pkg::request_context_test_support::new_test_ctx("test-user", pool);
 
     let result = tool
-        .call(ctx, json!({ "query": "rust" }))
+        .call(ctx, shell_args(json!({ "query": "rust" })))
         .await
         .expect("HTTP core tool should execute with credential injection");
 
@@ -1291,7 +1413,7 @@ async fn http_tool_missing_credential_returns_guidance() {
     let ctx = crate::pkg::request_context_test_support::new_test_ctx("test-user", pool);
 
     let result = tool
-        .call(ctx, json!({ "query": "rust" }))
+        .call(ctx, shell_args(json!({ "query": "rust" })))
         .await
         .expect("empty resolved should still execute the request without injections");
 

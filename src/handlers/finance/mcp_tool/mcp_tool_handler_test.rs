@@ -39,9 +39,20 @@ fn mcp_tool_po(id: &str, server_id: &str, tool_name: &str) -> ToolPo {
         ToolProtocol::Mcp,
         json!({
             "server_id": server_id,
-            "tool_name": tool_name,
+            "actions": [{
+                "name": tool_name,
+                "description": format!("MCP tool {tool_name}"),
+                "parameters_schema": {"type": "object", "properties": {}}
+            }],
         }),
-        Some(json!({"type": "object", "properties": {}})),
+        Some(json!({
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": [tool_name]},
+                "arguments": {"type": "object"}
+            },
+            "required": ["action"]
+        })),
         vec![
             "mcp".to_string(),
             server_id.to_string(),
@@ -179,14 +190,20 @@ async fn sync_mcp_tools_handler_syncs_remote_tools(pool: SqlitePool) -> Result<(
     )
     .await?;
 
+    // 一个 server 一行壳：synced 计的是壳内子命令数
     assert_eq!(response.synced, 1);
     let persisted = tool::new_tool_dao()
-        .get_by_id(ctx, "mcp.echo-server.echo".to_string())
+        .get_by_id(ctx, "mcp.echo-server".to_string())
         .await?
-        .expect("synced MCP tool should be persisted");
+        .expect("synced MCP shell should be persisted");
     assert_eq!(persisted.protocol, ToolProtocol::Mcp);
     assert_eq!(persisted.control_mode, ControlMode::Manual);
     assert_eq!(persisted.config["server_id"], "echo-server");
-    assert_eq!(persisted.config["tool_name"], "echo");
+    assert_eq!(persisted.config["actions"][0]["name"], "echo");
+    // 派生 schema：action enum 与子命令集一致
+    assert_eq!(
+        persisted.parameters_schema.as_ref().unwrap()["properties"]["action"]["enum"][0],
+        "echo"
+    );
     Ok(())
 }

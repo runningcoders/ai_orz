@@ -15,23 +15,32 @@ use sqlx::SqlitePool;
 use std::sync::Arc;
 
 fn mcp_tool_po(server_id: &str, tool_name: &str) -> ToolPo {
+    // 新模型：一个 server = 一行壳，壳内 `actions` 承载远端 tool 快照
+    let config = common::config::McpToolConfig {
+        server_id: server_id.to_string(),
+        actions: vec![common::config::McpAction {
+            name: tool_name.to_string(),
+            description: "Read a file through an MCP server".to_string(),
+            parameters_schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" }
+                },
+                "required": ["path"]
+            }),
+        }],
+        hints: None,
+    };
+    let parameters_schema = config.derived_parameters_schema();
+    let id = format!("mcp.{}", server_id);
     ToolPo::new(
-        "mcp-read-file".to_string(),
-        "mcp_read_file".to_string(),
+        id.clone(),
+        id,
         "Read a file through an MCP server".to_string(),
         ToolProtocol::Mcp,
-        json!({
-            "server_id": server_id,
-            "tool_name": tool_name,
-        }),
-        Some(json!({
-            "type": "object",
-            "properties": {
-                "path": { "type": "string" }
-            },
-            "required": ["path"]
-        })),
-        vec!["mcp".to_string()],
+        serde_json::to_value(&config).expect("mcp tool config should serialize"),
+        Some(parameters_schema),
+        vec![server_id.to_string(), "mcp".to_string()],
         Some("test-user".to_string()),
     )
 }
@@ -219,40 +228,58 @@ async fn mcp_tool_dal_syncs_stdio_server_tools_into_tool_records(pool: SqlitePoo
         .await?;
 
     let synced = dal.sync_from_server(ctx.clone(), &server.id).await?;
-    assert_eq!(synced, 1);
+    assert_eq!(synced, 1, "壳内子命令数 = 远端 tools/list 的合规条目数");
 
+    // 一个 server = 一行工具壳：id = `mcp.{server_id}`（不再是 `mcp.{server}.{tool}`）
     let persisted = tool::new_tool_dao()
-        .get_by_id(ctx.clone(), "mcp.echo-server.echo".to_string())
+        .get_by_id(ctx.clone(), "mcp.echo-server".to_string())
         .await?
-        .expect("synced MCP tool should be persisted as a standard ToolPo");
+        .expect("synced MCP server should be persisted as one shell ToolPo");
 
-    assert_eq!(persisted.id, "mcp.echo-server.echo");
-    assert_eq!(persisted.name, "mcp.echo-server.echo");
-    assert_eq!(persisted.description, "Echo input text");
+    assert_eq!(persisted.id, "mcp.echo-server");
+    assert_eq!(persisted.name, "mcp.echo-server");
+    assert_eq!(persisted.description, "echo（MCP 服务，共 1 个子命令）");
     assert_eq!(persisted.protocol, ToolProtocol::Mcp);
     assert_eq!(persisted.control_mode, ControlMode::Manual);
+    // 远端 tool 快照落进 config.actions；tool 名不再是 config 顶层字段
+    assert_eq!(persisted.config["server_id"], "echo-server");
     assert_eq!(
-        persisted.config,
-        json!({
-            "server_id": "echo-server",
-            "tool_name": "echo",
-        })
+        persisted.config["actions"]
+            .as_array()
+            .expect("shell config.actions should be an array")
+            .len(),
+        1
+    );
+    assert_eq!(persisted.config["actions"][0]["name"], "echo");
+    assert!(
+        persisted.config.get("tool_name").is_none(),
+        "壳 config 不再保留单 tool 的顶层 tool_name 字段"
     );
     assert_eq!(
-        persisted.parameters_schema,
-        Some(json!({
+        persisted.config["actions"][0]["parameters_schema"],
+        json!({
             "type": "object",
             "properties": {"text": {"type": "string"}},
             "required": ["text"]
-        }))
+        }),
+        "远端 inputSchema 原样保存在对应 action 上"
     );
-    assert!(persisted.tags.contains(&"mcp".to_string()));
-    assert!(persisted.tags.contains(&"echo-server".to_string()));
-    assert!(persisted.tags.contains(&"echo".to_string()));
+    // parameters_schema 由 actions 派生（壳红线）：{action: enum, arguments: object}
+    let schema = persisted
+        .parameters_schema
+        .as_ref()
+        .expect("shell parameters_schema should be derived from actions");
+    // 业务子命令在前，系统 help 固定追加在末尾（不落库、不计入子命令数）
+    assert_eq!(
+        schema["properties"]["action"]["enum"],
+        json!(["echo", "help"])
+    );
+    assert_eq!(schema["properties"]["arguments"]["type"], "object");
+    assert_eq!(schema["required"], json!(["action"]));
     // 方案 A 位次契约：tags[0]=server.name（前端分组键）、tags[1]="mcp"（协议筛选保留位）、
-    // tags[2]=server.id、tags[3]=remote_tool.name。
-    // fixture 实值：server.id="echo-server"、server.name="echo"（恰与 tool name "echo" 同形）。
-    // tags 系 JSON string 落库形态：解析后做精确位次断言
+    // tags[2]=server.id；不再追加 remote_tool.name（壳化后 tool 名不是 tag）。
+    // fixture 实值：server.id="echo-server"、server.name="echo"（恰与 tool name 同形），
+    // 故精确位次断言是「无第 4 个 tool tag」的唯一可靠表达。
     let synced_tags: Vec<String> =
         serde_json::from_str(&persisted.tags).expect("synced tags should be a valid JSON array");
     assert_eq!(
@@ -261,16 +288,15 @@ async fn mcp_tool_dal_syncs_stdio_server_tools_into_tool_records(pool: SqlitePoo
             "echo".to_string(),
             "mcp".to_string(),
             "echo-server".to_string(),
-            "echo".to_string(),
         ]
     );
     Ok(())
 }
 
 /// ⚠️ MCP 服务器是**外部不可信来源**：其 `inputSchema` 会原样进出站 `tools` 数组。
-/// 不合法的 schema 必须**跳过该工具**（同一 server 的其余工具照常同步），
-/// 否则一个「毒工具」会让持有它的 Agent 每一轮模型调用都被整包 400，
-/// 且报错指不出是哪个工具（规则依据见 `common::models::validate_tool_parameters_schema`）。
+/// 不合法的 schema 必须**跳过该子命令**（同一 server 的其余子命令照常同步），
+/// 否则一个「毒子命令」会让持有它的 Agent 每一轮模型调用都被整包 400，
+/// 且报错指不出是哪个子命令（规则依据见 `common::models::validate_tool_parameters_schema`）。
 #[sqlx::test(migrations = "./migrations")]
 async fn mcp_tool_dal_sync_skips_remote_tool_with_unsafe_schema(pool: SqlitePool) -> Result<()> {
     let (dal, ctx) = init_test_env(pool);
@@ -311,22 +337,28 @@ async fn mcp_tool_dal_sync_skips_remote_tool_with_unsafe_schema(pool: SqlitePool
         .await?;
 
     let synced = dal.sync_from_server(ctx.clone(), &server.id).await?;
-    assert_eq!(synced, 1, "只应同步 schema 合规的那个工具");
+    assert_eq!(synced, 1, "只应同步 schema 合规的那个子命令");
 
-    let tool_dao = tool::new_tool_dao();
-    assert!(
-        tool_dao
-            .get_by_id(ctx.clone(), "mcp.mixed-server.good_echo".to_string())
-            .await?
-            .is_some(),
-        "合规工具应正常落库"
+    // 壳化后没有单 tool 行：不安全子命令的等价断言是「壳存在且 actions 不含它」
+    let shell = tool::new_tool_dao()
+        .get_by_id(ctx.clone(), "mcp.mixed-server".to_string())
+        .await?
+        .expect("存在合规子命令时壳应正常落库");
+    let action_names: Vec<&str> = shell.config["actions"]
+        .as_array()
+        .expect("shell config.actions should be an array")
+        .iter()
+        .filter_map(|action| action["name"].as_str())
+        .collect();
+    assert_eq!(
+        action_names,
+        vec!["good_echo"],
+        "含元组 schema 的 MCP 子命令必须被跳过，绝不能进壳"
     );
-    assert!(
-        tool_dao
-            .get_by_id(ctx.clone(), "mcp.mixed-server.bad_tuple".to_string())
-            .await?
-            .is_none(),
-        "含元组 schema 的 MCP 工具必须被跳过，绝不能落库"
+    assert_eq!(
+        shell.parameters_schema.as_ref().expect("derived schema")["properties"]["action"]["enum"],
+        json!(["good_echo", "help"]),
+        "派生 schema 的 action 枚举不得出现被跳过的子命令（help 是系统指令，恒在末尾）"
     );
     Ok(())
 }
@@ -348,26 +380,21 @@ async fn sync_then_call_stdio_mcp_tool_returns_result(pool: SqlitePool) -> Resul
     let synced = dal.sync_from_server(ctx.clone(), &server.id).await?;
     assert_eq!(synced, 1);
 
-    let tool_id = "mcp.echo-server.echo".to_string();
+    let tool_id = "mcp.echo-server".to_string();
     let persisted = tool::new_tool_dao()
         .get_by_id(ctx.clone(), tool_id.clone())
         .await?
-        .expect("synced MCP tool should be persisted before runtime call");
-    assert_eq!(
-        persisted.config,
-        json!({
-            "server_id": "echo-server",
-            "tool_name": "echo",
-        })
-    );
+        .expect("synced MCP shell should be persisted before runtime call");
+    assert_eq!(persisted.config["server_id"], "echo-server");
+    assert_eq!(persisted.config["actions"][0]["name"], "echo");
 
-    // 统一传参（D26）：PO 载体直传，实例由 DAL per-call 重组装
+    // 统一传参（D26）：壳参数为 {action, arguments}，PO 载体直传，实例由 DAL per-call 重组装
     let (result, _entry) = dal
         .call_tool(
             ctx.clone(),
             ToolExecutionRequest {
                 tool: persisted.clone(),
-                args: json!({ "text": "hello MCP" }),
+                args: json!({ "action": "echo", "arguments": { "text": "hello MCP" } }),
                 resolved: Vec::new(),
             },
         )
@@ -380,13 +407,13 @@ async fn sync_then_call_stdio_mcp_tool_returns_result(pool: SqlitePool) -> Resul
     let executable = dal
         .get_by_id(ctx.clone(), tool_id.clone())
         .await?
-        .expect("synced MCP tool should be executable");
+        .expect("synced MCP shell should be executable");
     let (from_management_result, _entry) = dal
         .call_tool(
             ctx.clone(),
             ToolExecutionRequest {
                 tool: executable.po.clone(),
-                args: json!({ "text": "management MCP" }),
+                args: json!({ "action": "echo", "arguments": { "text": "management MCP" } }),
                 resolved: Vec::new(),
             },
         )
@@ -402,7 +429,7 @@ async fn sync_then_call_stdio_mcp_tool_returns_result(pool: SqlitePool) -> Resul
             ctx,
             ToolExecutionRequest {
                 tool: executable.po,
-                args: json!({ "text": "manual MCP" }),
+                args: json!({ "action": "echo", "arguments": { "text": "manual MCP" } }),
                 resolved: Vec::new(),
             },
         )
@@ -430,13 +457,17 @@ async fn mcp_tool_dal_sync_upserts_existing_tool_and_preserves_audit_and_status(
         .await?;
 
     let mut existing = ToolPo::new(
-        "mcp.echo-server.echo".to_string(),
+        "mcp.echo-server".to_string(),
         "stale-name".to_string(),
         "Old local description".to_string(),
         ToolProtocol::Mcp,
         json!({
             "server_id": "echo-server",
-            "tool_name": "echo",
+            "actions": [{
+                "name": "echo",
+                "description": "old local snapshot",
+                "parameters_schema": {"type": "object", "properties": {}}
+            }]
         }),
         Some(json!({"type": "object", "properties": {}})),
         vec!["old-tag".to_string()],
@@ -453,12 +484,12 @@ async fn mcp_tool_dal_sync_upserts_existing_tool_and_preserves_audit_and_status(
     assert_eq!(synced, 1);
 
     let persisted = tool::new_tool_dao()
-        .get_by_id(ctx.clone(), "mcp.echo-server.echo".to_string())
+        .get_by_id(ctx.clone(), "mcp.echo-server".to_string())
         .await?
-        .expect("existing MCP tool should still exist after sync upsert");
+        .expect("existing MCP shell should still exist after sync upsert");
 
-    assert_eq!(persisted.name, "mcp.echo-server.echo");
-    assert_eq!(persisted.description, "Echo input text");
+    assert_eq!(persisted.name, "mcp.echo-server");
+    assert_eq!(persisted.description, "echo（MCP 服务，共 1 个子命令）");
     assert_eq!(persisted.protocol, ToolProtocol::Mcp);
     assert_eq!(persisted.control_mode, ControlMode::Manual);
     assert_eq!(persisted.status, ToolStatus::Disabled);
@@ -466,10 +497,17 @@ async fn mcp_tool_dal_sync_upserts_existing_tool_and_preserves_audit_and_status(
     assert_eq!(persisted.created_by, original_created_by);
     assert_eq!(persisted.updated_by, Some("test-user".to_string()));
     assert_eq!(persisted.config["server_id"], "echo-server");
-    assert_eq!(persisted.config["tool_name"], "echo");
+    assert_eq!(persisted.config["actions"][0]["name"], "echo");
     assert_eq!(
-        persisted.parameters_schema.as_ref().unwrap()["properties"]["text"]["type"],
+        persisted.config["actions"][0]["parameters_schema"]["properties"]["text"]["type"],
         "string"
+    );
+    assert_eq!(
+        persisted
+            .parameters_schema
+            .as_ref()
+            .expect("derived schema")["properties"]["action"]["enum"],
+        json!(["echo", "help"])
     );
     Ok(())
 }
@@ -586,17 +624,13 @@ async fn mcp_tool_dal_sync_restores_stale_tool_when_remote_reappears(
         .await?;
 
     let mut existing = ToolPo::new(
-        "mcp.echo-server.echo".to_string(),
-        "mcp.echo-server.echo".to_string(),
-        "Previously stale remote tool".to_string(),
+        "mcp.echo-server".to_string(),
+        "mcp.echo-server".to_string(),
+        "Previously stale remote shell".to_string(),
         ToolProtocol::Mcp,
-        json!({"server_id": "echo-server", "tool_name": "echo"}),
-        Some(json!({"type": "object"})),
-        vec![
-            "mcp".to_string(),
-            "echo-server".to_string(),
-            "echo".to_string(),
-        ],
+        json!({"server_id": "echo-server", "actions": []}),
+        None,
+        vec!["echo-server".to_string(), "mcp".to_string()],
         Some("original-user".to_string()),
     );
     existing.status = ToolStatus::Stale;
@@ -608,14 +642,18 @@ async fn mcp_tool_dal_sync_restores_stale_tool_when_remote_reappears(
     assert_eq!(synced, 1);
 
     let restored = tool::new_tool_dao()
-        .get_by_id(ctx.clone(), "mcp.echo-server.echo".to_string())
+        .get_by_id(ctx.clone(), "mcp.echo-server".to_string())
         .await?
-        .expect("reappeared stale MCP tool should still exist");
+        .expect("reappeared stale MCP shell should still exist");
     assert_eq!(restored.status, ToolStatus::Enabled);
-    assert_eq!(restored.description, "Echo input text");
+    assert_eq!(restored.description, "echo（MCP 服务，共 1 个子命令）");
     assert_eq!(
-        restored.parameters_schema.as_ref().unwrap()["properties"]["text"]["type"],
+        restored.config["actions"][0]["parameters_schema"]["properties"]["text"]["type"],
         "string"
+    );
+    assert_eq!(
+        restored.parameters_schema.as_ref().expect("derived schema")["properties"]["action"]["enum"],
+        json!(["echo", "help"])
     );
     Ok(())
 }
@@ -637,17 +675,13 @@ async fn mcp_tool_dal_sync_keeps_disabled_tool_disabled_when_remote_reappears(
         .await?;
 
     let mut existing = ToolPo::new(
-        "mcp.echo-server.echo".to_string(),
-        "mcp.echo-server.echo".to_string(),
-        "Admin disabled remote tool".to_string(),
+        "mcp.echo-server".to_string(),
+        "mcp.echo-server".to_string(),
+        "Admin disabled remote shell".to_string(),
         ToolProtocol::Mcp,
-        json!({"server_id": "echo-server", "tool_name": "echo"}),
-        Some(json!({"type": "object"})),
-        vec![
-            "mcp".to_string(),
-            "echo-server".to_string(),
-            "echo".to_string(),
-        ],
+        json!({"server_id": "echo-server", "actions": []}),
+        None,
+        vec!["echo-server".to_string(), "mcp".to_string()],
         Some("original-user".to_string()),
     );
     existing.status = ToolStatus::Disabled;
@@ -659,11 +693,11 @@ async fn mcp_tool_dal_sync_keeps_disabled_tool_disabled_when_remote_reappears(
     assert_eq!(synced, 1);
 
     let persisted = tool::new_tool_dao()
-        .get_by_id(ctx.clone(), "mcp.echo-server.echo".to_string())
+        .get_by_id(ctx.clone(), "mcp.echo-server".to_string())
         .await?
-        .expect("disabled MCP tool should still exist after re-sync");
+        .expect("disabled MCP shell should still exist after re-sync");
     assert_eq!(persisted.status, ToolStatus::Disabled);
-    assert_eq!(persisted.description, "Echo input text");
+    assert_eq!(persisted.description, "echo（MCP 服务，共 1 个子命令）");
     Ok(())
 }
 
@@ -682,9 +716,9 @@ async fn mcp_tool_dal_sync_rejects_non_mcp_id_collision(pool: SqlitePool) -> Res
         .await?;
 
     let collision = ToolPo::new_builtin(
-        "mcp.echo-server.echo".to_string(),
+        "mcp.echo-server".to_string(),
         "builtin_collision".to_string(),
-        "Existing non-MCP tool with MCP-generated id".to_string(),
+        "Existing non-MCP tool with MCP shell id".to_string(),
     );
     tool::new_tool_dao()
         .create_tool(ctx.clone(), &collision)
@@ -695,7 +729,9 @@ async fn mcp_tool_dal_sync_rejects_non_mcp_id_collision(pool: SqlitePool) -> Res
         .await
         .expect_err("MCP sync should reject non-MCP id collisions instead of overwriting");
 
+    assert_eq!(err.code_enum(), common::error::ErrorCode::Conflict);
     assert!(err.to_string().contains("already exists as non-MCP tool"));
+    assert!(err.to_string().contains("mcp.echo-server"));
     let persisted = tool::new_tool_dao()
         .get_by_id(ctx.clone(), collision.id.clone())
         .await?
@@ -720,13 +756,17 @@ async fn mcp_tool_dal_sync_rejects_mcp_binding_collision(pool: SqlitePool) -> Re
         .await?;
 
     let existing = ToolPo::new(
-        "mcp.echo-server.echo".to_string(),
+        "mcp.echo-server".to_string(),
         "wrong-binding".to_string(),
-        "Existing MCP tool with mismatched binding".to_string(),
+        "Existing MCP shell bound to another server".to_string(),
         ToolProtocol::Mcp,
         json!({
             "server_id": "other-server",
-            "tool_name": "echo",
+            "actions": [{
+                "name": "echo",
+                "description": "wrong binding",
+                "parameters_schema": {"type": "object", "properties": {}}
+            }]
         }),
         Some(json!({"type": "object", "properties": {}})),
         vec!["mcp".to_string()],
@@ -741,10 +781,12 @@ async fn mcp_tool_dal_sync_rejects_mcp_binding_collision(pool: SqlitePool) -> Re
         .await
         .expect_err("MCP sync should reject mismatched MCP config bindings");
 
+    assert_eq!(err.code_enum(), common::error::ErrorCode::Conflict);
     assert!(
         err.to_string()
-            .contains("already binds to other-server/echo")
+            .contains("already binds to server other-server")
     );
+    assert!(err.to_string().contains("mcp.echo-server"));
     let persisted = tool::new_tool_dao()
         .get_by_id(ctx.clone(), existing.id.clone())
         .await?

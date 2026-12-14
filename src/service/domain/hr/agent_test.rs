@@ -1446,8 +1446,15 @@ fn create_enabled_tool(name: &str, tags: Vec<&str>) -> crate::models::tool::Tool
         name.to_string(),
         format!("Tool {}", name),
         ToolProtocol::Http,
-        // HttpToolConfig 的 method / url 为必填，否则 create_tool 校验会拒绝
-        json!({"method": "POST", "url": "https://example.test/tool"}),
+        // HTTP 壳：actions 非空且子命令 url 必填，否则 create_tool 校验会拒绝
+        json!({
+            "actions": [{
+                "action": "run",
+                "description": "run once",
+                "method": "POST",
+                "url": "https://example.test/tool"
+            }]
+        }),
         Some(json!({"type":"object","properties":{}})),
         tags.into_iter().map(|s| s.to_string()).collect(),
         Some("admin".to_string()),

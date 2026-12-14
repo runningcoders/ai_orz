@@ -175,14 +175,24 @@ pub fn CreateToolModal(
                         oninput: move |e| basics.write().tags = e.value(),
                     }
                 }
-                div { class: "form-control",
-                    label { class: "form-label", "参数 Schema（JSON Schema，可选）" }
-                    textarea {
-                        class: "textarea textarea-bordered hud-input w-full font-mono text-xs",
-                        rows: 3,
-                        placeholder: r#"{{"type":"object","properties":{{"city":{{"type":"string"}}}},"required":["city"]}}"#,
-                        value: "{basics.read().parameters_schema}",
-                        oninput: move |e| basics.write().parameters_schema = e.value(),
+                if kind() == CreateToolKind::Http {
+                    // 壳协议：参数 schema 由子命令列表派生，禁止手填（否则 enum 与 action 集漂移）
+                    div { class: "form-control",
+                        label { class: "form-label", "参数 Schema（自动生成）" }
+                        p { class: "text-xs text-base-content/60",
+                            "HTTP 工具暴露给模型的参数固定为 action + arguments，由下方子命令列表派生；后端写入口会重新计算，无需手填。"
+                        }
+                    }
+                } else {
+                    div { class: "form-control",
+                        label { class: "form-label", "参数 Schema（JSON Schema，可选）" }
+                        textarea {
+                            class: "textarea textarea-bordered hud-input w-full font-mono text-xs",
+                            rows: 3,
+                            placeholder: r#"{{"type":"object","properties":{{"city":{{"type":"string"}}}},"required":["city"]}}"#,
+                            value: "{basics.read().parameters_schema}",
+                            oninput: move |e| basics.write().parameters_schema = e.value(),
+                        }
                     }
                 }
 
