@@ -1101,15 +1101,18 @@ pub fn VoicePanel(
     //
     // 判据用拨号器自己的 `begin_hang_up()`：只有 `Connected` 才返回 `true`，
     // 因此「只是进了通话场景、没拨号」不会误停 Agent 本来就在跑的专注会话。
-    // 用 `spawn_local` 而非 `spawn`：后者随组件 scope 取消，卸载时请求会被丢在半路；
-    // WS 由 `use_web_socket` 自带的 use_drop 关闭（先解绑 onclose，不误报断线）。
+    // 顺序与面板「挂断」一致：先同步断开 WS（解绑 onclose），再通知后端 —— 否则后端
+    // 主动关连可能先触发前端 onclose 的「断线收尾」，把一次主动离场误报成掉线。
+    // 用 `spawn_local` 而非 `spawn`：后者随组件 scope 取消，卸载时请求会被丢在半路。
     {
         let mut dialer = dialer;
+        let mut ws = ws;
         let unmount_agent = agent_id.clone();
         use_drop(move || {
             if !dialer.write().begin_hang_up() {
                 return;
             }
+            ws.close();
             wasm_bindgen_futures::spawn_local(async move {
                 if let Err(e) = call::http_call_end(&unmount_agent).await {
                     tracing::warn!(error = ?e, "离开通话场景时通知后端结束通话失败");
@@ -1974,9 +1977,9 @@ mod tests {
         let at = prod
             .find("if !dialer.write().begin_hang_up()")
             .expect("卸载兜底必须以拨号器的 Connected 判据为准（未拨号不得发 /call/end）");
-        // 窗口 900：锚点到断言目标之间夹着一段设计口径注释。不够就加宽，
+        // 窗口 1250：锚点到断言目标之间夹着一段设计口径注释。不够就加宽，
         // 不许靠删注释迁就断言。用 get(..) 字符安全切片：中文按字节硬切会 panic。
-        let block = prod.get(at..(at + 900).min(prod.len())).unwrap_or(prod);
+        let block = prod.get(at..(at + 1_250).min(prod.len())).unwrap_or(prod);
         assert!(
             block.contains("call::http_call_end(&unmount_agent)"),
             "卸载兜底必须真的通知后端结束通话"
@@ -1984,6 +1987,15 @@ mod tests {
         assert!(
             block.contains("wasm_bindgen_futures::spawn_local"),
             "必须用 spawn_local：组件内 spawn 会随卸载取消，请求被丢在半路"
+        );
+        // 顺序口径与面板「挂断」一致：先断 WS（解绑 onclose），再发 HTTP
+        let close_at = block.find("ws.close()").expect("卸载兜底必须先同步断开 WS");
+        let http_at = block
+            .find("wasm_bindgen_futures::spawn_local")
+            .expect("上面已断言");
+        assert!(
+            close_at < http_at,
+            "必须先断开 WS 再通知后端：否则后端关连触发的 onclose 会把主动离场误报成掉线"
         );
     }
 }
