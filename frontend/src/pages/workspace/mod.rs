@@ -112,13 +112,17 @@ pub fn Workspace(view: Option<String>) -> Element {
     let (sidebar_signal, _) = use_workspace_data();
     let navigator = use_navigator();
     let auth = use_auth_state();
-    let mut current_view = use_signal(|| WorkspaceView::Global);
+    let mut current_view = use_signal(|| view_from_query(&view));
 
     // URL 单一事实源：路由 query 解析出的 view prop 回流进 current_view 镜像。
     // 写入侧（图节点点击 / 侧栏切换）只做 navigator.push（返回可逐级回退），
     // signal 统一由本守卫回流；值相等时 set 幂等，收敛无环。
     // use_reactive 把非响应式 prop 装进内部 signal：use_effect 只追踪闭包内的响应式
     // 读取，裸捕获 prop 的 effect 在 prop 变化时不会重跑——页内切换视图会失灵。
+    //
+    // ⚠️ 初始值必须是**首帧就按 URL 解析**（曾写死 `Global`）：写死会让首帧的
+    // 会话上下文解析成默认对话，先拉一批前台接待的消息，等回流 effect 跑完再被
+    // 覆盖。深链进 1v1（`?view=agent:<id>`）时表现为「进去先看到接待消息」。
     use_effect(use_reactive!(|view| {
         let url_view = view_from_query(&view);
         if current_view() != url_view {
@@ -352,10 +356,18 @@ pub fn Workspace(view: Option<String>) -> Element {
             let anchor = task_anchor.read().clone();
 
             // 计算新的对话上下文
-            let (pid, tid, aid) = if let Some(data) = &sidebar_data {
-                resolve_chat_context(&view, data, anchor.as_ref())
-            } else {
-                (None, None, None)
+            //
+            // ⚠️ `AgentDetail` 不依赖侧栏数据（收件人就是 URL 里的 id），必须**提前**
+            // 解析：此前整包解析被 `if let Some(data) = &sidebar_data` 门控，首屏
+            // 侧栏未就绪时 aid 变成 None ⇒ `context_agent_filter` 跟着变 None ⇒
+            // 消息按「默认对话」（前台接待）加载并显示。等侧栏到位虽会重载，但已经
+            // 出现过一屏错会话；侧栏请求失败时则会一直停在错会话上。
+            let (pid, tid, aid) = match &view {
+                WorkspaceView::AgentDetail(aid) => (None, None, Some(aid.clone())),
+                _ => match &sidebar_data {
+                    Some(data) => resolve_chat_context(&view, data, anchor.as_ref()),
+                    None => (None, None, None),
+                },
             };
             let ctx = (pid.clone(), tid.clone(), aid.clone());
             if last_chat_ctx.peek().as_ref() == Some(&ctx) {
@@ -1289,6 +1301,25 @@ mod tests {
             block.contains("SceneModeAction::ExitCall"),
             "通话退出同样回消息场景"
         );
+    }
+
+    /// 路由 query 往返：`Link` / `navigator` 把 `Route::Workspace` 序列化成 URL 后，
+    /// 再解析回来必须仍是同一个 `view` 串。
+    ///
+    /// 守的是「点某个 Agent 的『消息』入口，进去却是默认对话」这一类病灶：只要
+    /// `agent:` 里的冒号在序列化时被编码、解析时没被还原，`strip_prefix("agent:")`
+    /// 就会失败 → `view_from_query` 回落 Global → 左侧显示的是默认对话（前台接待）。
+    #[test]
+    fn workspace_route_round_trips_entry_prefixes() {
+        use std::str::FromStr;
+        for view in ["agent:a1", "reflex:a1", "call:a1", "project:p1", "task:t1"] {
+            let route = crate::Route::Workspace {
+                view: Some(view.to_string()),
+            };
+            let url = route.to_string();
+            let back = crate::Route::from_str(&url).expect("生成的 URL 必须能解析回路由");
+            assert_eq!(back, route, "路由往返丢参数：{url}");
+        }
     }
 
     #[test]
