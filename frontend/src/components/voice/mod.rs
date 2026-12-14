@@ -1,0 +1,1938 @@
+//! 语音五官 · 前端媒体层（二期 V3）
+//!
+//! # 一句话职责
+//!
+//! 把「麦克风能量」「TTS 播放队列」「L0 打断」装配成一条**本地闭环**，并对
+//! **不做 AEC** 带来的回声风险做定性处理（打标上报，不打断）。
+//!
+//! # 文件分工（分层的意义就在这里）
+//!
+//! | 文件 | 内容 | host 上可单测 |
+//! |---|---|---|
+//! | [`player`] | 播放队列 `PlayQueue`（`VecDeque<AudioChunk>`） | ✅ 全部 |
+//! | [`vad`] | `VadState::feed(energy, now_ms) -> Option<VadEvent>` 纯状态机 | ✅ 全部 |
+//! | [`recorder`] | 采集状态机 + 回声判定器 | ✅ 全部 |
+//! | [`runtime`] | `AudioContext` / `getUserMedia` / `MediaRecorder` 的唯一落点 | ❌ 需真机 |
+//! | 本文件 | [`VoiceBus`] 装配 + L0 时序 + `<VoicePanel />` 真接线 | ✅ 总线部分 |
+//!
+//! 判据 P7 由此成立：`web_sys` 音频 API 只出现在 `runtime.rs`；页面组件只引
+//! `<VoicePanel />`，`grep AudioContext` 在页面文件零命中。
+//!
+//! # L0 打断的零延迟承诺（红线 1）
+//!
+//! [`VoiceBus::on_energy_frame`] **同步**产出 [`BusAction`]，由调用方就地执行：
+//! `StopPlaying` → `AudioBufferSourceNode.stop()`（同步、无过渡），
+//! `SendBargeIn` / `VadStart` / `VadStop` → 交给 [`ControlUplink`] **异步**上行。
+//! 整条链路**不 await 任何服务端响应**——服务端的 `finish-task` / `directive=cancel`
+//! 是收到 barge_in **之后**的事，前端不等它（打断不请求许可）。
+//!
+//! # 2026-12-12 F2：控制帧上行已真接
+//!
+//! 此前 `send_barge_in` **只打一行日志**（「上行由 V4 控制面承担」），打断在
+//! 前端是半截的。现在它经 [`HttpControlUplink`] 真发
+//! `POST /api/v1/voice/control`，报文**严格只有 `{"kind":"…"}` 一个键**
+//! （后端 `decode_control_frame` 的键集恒等于 `{kind}`，多一键即 400）。
+//!
+//! 时序口径（红线 1）：`stop_playing()` 在 `dispatch_actions` 里**先跑完**，
+//! 上行是 `spawn_local` 出去的 fire-and-forget —— 上行慢不会让停声慢。
+//!
+//! ## 一处**语义升级**（不是范围外顺手改，是派单明确要求）
+//!
+//! `VadStart` / `VadStop` 此前在 `dispatch_actions` 里是空实现，注释写
+//! 「VAD 边沿是观测不是副作用」。现在它们**也上行**（后端的 `vad_starts()` /
+//! `vad_ends()` 计数器就是等这个），但**仍然不触发本地打断**——打断只由
+//! `SendBargeIn` 触发，那条路径前面已经排好了 `StopPlaying`。
+//!
+//! # 红线 2 的落点
+//!
+//! [`BargeInFrame`] 只有 `session_id` 与 `at_ms` 两个标量，**没有任何音频字节字段**，
+//! 且这两个标量**只进本地日志、不进上行报文**（报文只发 `kind`）。
+//! 这不是「约定不塞」，是类型上塞不进去。
+//!
+//! # 模块级 `#![allow(dead_code)]` 已摘除（AC-F4 的机器判据）
+//!
+//! 2026-12-12：模块级 `#![allow(dead_code)]` **已删除**。摘掉后
+//! `cargo clippy --target wasm32-unknown-unknown -- -D warnings` 首批报 **29 条**，
+//! 逐条补真实调用方后归零 —— 这不是用 grep 糊过去的归零，是每条 API 都找到了
+//! 生产调用点。**若将来这里再报 dead_code，那就是新出现的真缺口：按缺口清单逐条
+//! 接线，不许把 allow 加回来。**
+//!
+//! ## 上一轮登记的 10 条未接线项：逐条去向
+//!
+//! | 原未接线项 | 现在的调用方 |
+//! |---|---|
+//! | `PlayQueue::{push,next,len,is_empty}` | `stream::PlaybackDriver` 的 `feed` / `next_chunk` / `enqueued` / `is_finished`；`push` 另由本文件 `play_one` 直接调用 |
+//! | `PlayQueue::peek` | 经 `runtime::Player::peek_seq` 间接消费：打断时用它报出「被丢掉的第一块 seq」，只看队首不取出 |
+//! | `runtime::Player::{push,queued,is_idle,play_next}` | 下行通道：`fetch_tts_stream` → `PlaybackDriver::feed` → `next_chunk` → `play_one`（`push` + `play_next().await`）→ `queued()` 回写 `VoiceBus::set_tts_playing` |
+//! | `runtime::MicCapture::{start_recorder,stop_recorder,stream}` | 上行通道：`start_recorder` 的回调里走 `api::voice::upload_asr`（容器断言 → 上行）；`stop_recorder` 由停止按钮与退出聚焦调用 |
+//! | `runtime::RECORDER_TIMESLICE_MS` | 随 `start_recorder` 一起接入 |
+//! | `RuntimeError::{DecodeFailed,RecorderStartFailed}` | 上面两条通道的错误路径现在都会构造它们 |
+//! | `VadState::speaking` | `VoiceBus::is_speaking` → UI 的「说 / 静」指示 |
+//! | `VoiceBus::set_tts_playing` | 下行通道在「开始播 / 播完」时写回；打断侧同样复位 |
+//! | `BusSink` / `dispatch_actions` | 抽成 `PanelSink` 作唯一分发出口，打断动作不再在组件内就地分发 |
+//! | `stream::PlaybackDriver::{clear,is_finished,stream_ended,enqueued}` | 停止复位 + 观测日志 |
+//!
+//! 结论：**两条网络通道都已接线**，本地闭环与上下行都不再缺调用方。
+//!
+//! ⚠️ 但**「接线完成」不等于「跑通了」**，两档必须分开读（**2026-12-13 校准**）：
+//! 服务端两个端点**都已存在并注册**（`POST /api/v1/voice/asr`、`GET /api/v1/voice/tts/stream`，
+//! 见 `src/handlers/voice/` 与 `router.rs` 的 `/voice` nest），所以「服务端缺端点」这条
+//! 结构性阻塞**已解除**。仍有两格是待验而非已验：①浏览器侧 `decodeAudioData` 未真机验证；
+//! ②`MediaRecorder` **原生**字节未在真端点跑过（服务端按魔数嗅探，同族同魔数，
+//! 联调打一行日志即可闭合）。细节见 `api::voice` 与 `stream` 的模块文档，
+//! 别把「顺序对」读成「真的播了」。
+pub mod call;
+pub mod player;
+pub mod recorder;
+pub mod runtime;
+pub mod stream;
+pub mod vad;
+
+// 播放队列经 `voice::player::PlayQueue` 路径引用；TTS 流消费侧见 `stream`
+pub use recorder::{EchoDetector, EchoMark, Recorder, RecorderState};
+pub use stream::PlaybackDriver;
+pub use vad::{VadConfig, VadEvent, VadState};
+
+use crate::api::voice::ControlKind;
+use dioxus::prelude::*;
+
+/// 能量采样节拍（毫秒）。100ms 对齐 `AnalyserNode` 的常规轮询，也保证 150ms 的
+/// VAD 开口窗口至少能采到 2 个点（更慢就会漏掉短促插话）。
+pub const ENERGY_TICK_MS: u32 = 100;
+
+/// `MediaRecorder.stop()` → `start()` 之间的等待（毫秒）。
+///
+/// `stop()` 是**排队异步**的：紧接着 `new MediaRecorder` + `start` 时旧的可能还没
+/// 真停，两段字节会交错——后果比「只有首段可转写」更糟（服务端会切出畸形段）。
+/// 所以 `vad_end` 之后的顺序是 `stop()` → 等两个 settle → `detach_recorder()`
+/// → `start()`。这个值是**起点不是标定结论**：真机上若仍观察到交错（段号日志），
+/// 调大它即可，不需要改代码路径。
+// 只在 wasm 档被用（host 档没有 MediaRecorder，也就没有重启顺序可言）
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub const RESTART_SETTLE_MS: u32 = 50;
+
+/// L0 打断的**本地**留痕（红线 2：无正文、无字节）
+///
+/// ⚠️ 2026-12-12 F2 起口径变了：这两个字段只用于**本地日志**，
+/// **不进上行报文**——线上只发 `{"kind":"barge_in"}` 一个键。后端
+/// `decode_control_frame` 把键集收紧成严格等于 `{kind}`，多带一个 `session_id`
+/// 就换来一次 400（`unexpected_control_frame_field`）。
+///
+/// 仍然成立的部分：前端**不产 SensorSignal**，打断是控制面的一条 HTTP 帧，
+/// 不是刺激通道里的信号。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BargeInFrame {
+    /// 会话 ID（**只用于本地日志**；报文里不发，后端无消费方且会 400）
+    pub session_id: String,
+    /// 事件时刻（毫秒）
+    pub at_ms: i64,
+}
+
+/// 总线产出的动作：由调用方**就地同步**执行（全本地、不 await）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BusAction {
+    /// 用户开口
+    VadStart,
+    /// 用户停顿
+    VadStop,
+    /// 停掉当前播放（对应 `AudioBufferSourceNode.stop()`，**不做淡出**）
+    StopPlaying,
+    /// 发出 barge_in 控制帧
+    SendBargeIn(BargeInFrame),
+    /// 回声打标（**不产生** `SendBargeIn`）
+    EchoObserved(EchoMark),
+}
+
+/// 打断策略
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct VoicePolicy {
+    /// TTS 播放期间，是否允许真实音频能量打断播放。
+    ///
+    /// **默认 `false`，原因必须记住**：本期不做 AEC，外放时扬声器的声音会被麦克风
+    /// 收回，与「用户插话」在能量上同构、无法区分。若默认放开，外放场景下 TTS 会
+    /// 自己把自己打断（误打断率接近 100%），比不打断更糟。
+    ///
+    /// 所以默认策略是「播放期间的高能量先按回声嫌疑处理」：只打标上报、不打断。
+    /// 代价是**外放时 TTS 播放中插话会被抑制**——这是本期明确的取舍，不是遗漏
+    /// （设计文档 §7 不做清单第 1 条）。
+    ///
+    /// 何时可以置 `true`：戴耳机（麦克风收不到扬声器）或接入 AEC 后。但「耳机检测 /
+    /// AEC 有效性」都需要真实设备标定，归联调阶段（§九.5「联调待补-3」，P-57 红线）。
+    pub interrupt_during_tts: bool,
+}
+
+/// L0 语音打断总线：把 VAD / 回声判定 / 采集状态 / 播放控制串成一条时序。
+///
+/// 纯逻辑（零浏览器 API），因此 P4 / P5 可以在 host 上真跑单测。
+pub struct VoiceBus {
+    vad: VadState,
+    echo: EchoDetector,
+    recorder: Recorder,
+    policy: VoicePolicy,
+    /// 打断次数（判据 P4 的 `assert_eq!(barge_in_count, 0)` 读它）
+    barge_in_count: u32,
+    /// 回声标记次数（红线 4 要求「计数上报」）
+    echo_count: u32,
+    /// TTS 是否正在播放（由播放层回调写入）
+    tts_playing: bool,
+    /// 会话 ID（打断帧里要带）
+    session_id: String,
+}
+
+impl VoiceBus {
+    /// 用默认参数构造
+    pub fn new(session_id: impl Into<String>) -> Self {
+        Self::with(VadConfig::default(), VoicePolicy::default(), session_id)
+    }
+
+    /// 用显式参数构造（联调阶段调阈值 / 开打断时用）
+    pub fn with(config: VadConfig, policy: VoicePolicy, session_id: impl Into<String>) -> Self {
+        Self {
+            vad: VadState::new(config),
+            echo: EchoDetector::new(config.threshold, recorder::DEFAULT_ECHO_MIN_MS),
+            recorder: Recorder::new(),
+            policy,
+            barge_in_count: 0,
+            echo_count: 0,
+            tts_playing: false,
+            session_id: session_id.into(),
+        }
+    }
+
+    /// 采集开始时调（真机 `getUserMedia` 成功后）
+    pub fn start_capture(&mut self) {
+        self.recorder.start();
+    }
+
+    /// 采集停止时调（用户点「停止」/ 麦克风被释放）
+    ///
+    /// 与 `start_capture` 对称存在：没有它，`recorder_state()` 会永远停在
+    /// `Recording`，UI 上「停止」后仍显示「采集中」——状态机与真实设备状态
+    /// 脱节，是比缺失功能更难查的一类缺陷。
+    ///
+    /// 同时清空 VAD 与回声检测器的计时：停止期间的时间流逝不该被算进
+    /// 「持续说话」或「回声嫌疑」的窗口里。
+    pub fn stop_capture(&mut self) {
+        self.recorder.stop();
+        // VadState 无 reset（它是有状态的开口/闭口计数器）：整体重建等价于清零，
+        // 且不会留下「停止时正处于 speaking」的残留状态。
+        self.vad = VadState::new(*self.vad.config());
+        self.echo = EchoDetector::new(self.vad.config().threshold, recorder::DEFAULT_ECHO_MIN_MS);
+        self.tts_playing = false;
+    }
+
+    /// 采集器当前状态（判据 P5 读它）
+    pub fn recorder_state(&self) -> RecorderState {
+        self.recorder.state()
+    }
+
+    /// 是否判定为用户正在说话（`VadState::speaking` 的对外口径）
+    ///
+    /// 与 `recorder_state` 分工：那个说「麦克风开着没」，这个说「现在有没有人在说」。
+    pub fn is_speaking(&self) -> bool {
+        self.vad.speaking()
+    }
+
+    /// 打断次数
+    pub fn barge_in_count(&self) -> u32 {
+        self.barge_in_count
+    }
+
+    /// 回声打标次数（红线 4 的「计数上报」）
+    pub fn echo_count(&self) -> u32 {
+        self.echo_count
+    }
+
+    /// 播放层告知「开始播 / 播完了」
+    pub fn set_tts_playing(&mut self, playing: bool) {
+        self.tts_playing = playing;
+        if !playing {
+            // 播放结束后不再有回声嫌疑：重建检测器清掉计时，
+            // 避免把随后的真实说话误标成回声。
+            self.echo =
+                EchoDetector::new(self.vad.config().threshold, recorder::DEFAULT_ECHO_MIN_MS);
+        }
+    }
+
+    /// 喂一帧麦克风能量（**每帧一次**，由 `AnalyserNode` 采样循环驱动）。
+    ///
+    /// 返回本帧需要执行的动作序列（多数帧为空；只有边沿那几帧非空）。
+    pub fn on_energy_frame(&mut self, energy: f32, now_ms: i64) -> Vec<BusAction> {
+        let mut actions = Vec::new();
+
+        // ① 回声嫌疑优先判定：播放中 + 超阈值 → 计时；超过 300ms → 打标（不打断）
+        if self.tts_playing
+            && let Some(mark) = self.echo.observe(true, energy, now_ms)
+        {
+            self.echo_count = self.echo_count.saturating_add(1);
+            actions.push(BusAction::EchoObserved(mark));
+        }
+
+        // ② VAD 边沿
+        if let Some(event) = self.vad.feed(energy, now_ms) {
+            match event {
+                VadEvent::Start => {
+                    actions.push(BusAction::VadStart);
+                    actions.extend(self.on_vad_start(now_ms));
+                }
+                VadEvent::Stop => actions.push(BusAction::VadStop),
+            }
+        }
+
+        actions
+    }
+
+    /// L0 核心时序：**vad start → player.clear() → 发 barge_in**（全本地、不等服务端）
+    fn on_vad_start(&mut self, now_ms: i64) -> Vec<BusAction> {
+        if !self.tts_playing {
+            // 没在说话就没有可打断的对象，不必发控制帧
+            return Vec::new();
+        }
+        if !self.policy.interrupt_during_tts {
+            // 默认路径：不做 AEC ⇒ 播放期间的高能量按回声嫌疑处理，只打标不打断
+            return Vec::new();
+        }
+        // 允许打断：立刻停播 + 发一帧控制信号；**不闭麦**（打断是为了接着说）
+        self.recorder.on_barge_in();
+        self.barge_in_count = self.barge_in_count.saturating_add(1);
+        vec![
+            BusAction::StopPlaying,
+            BusAction::SendBargeIn(BargeInFrame {
+                session_id: self.session_id.clone(),
+                at_ms: now_ms,
+            }),
+        ]
+    }
+}
+
+/// 把 [`BusAction`] 落到真实副作用上的适配器。
+///
+/// 拆成 trait 是为了让总线单测不碰浏览器：测试里换成只记调用的假实现，
+/// 就能断言「StopPlaying 确实被消费了」，而不需要 `new AudioContext`（判据 P8）。
+pub trait BusSink {
+    /// 停掉当前播放（**同步**，红线 1）
+    fn stop_playing(&mut self);
+    /// 发出 barge_in 控制帧（`frame` 只用于本地日志，不进报文）
+    fn send_barge_in(&mut self, frame: &BargeInFrame);
+    /// 发出非打断类控制帧（`vad_start` / `vad_end`）
+    ///
+    /// 与 `send_barge_in` 分开而不是共用一个 `kind` 参数：`barge_in` 前面必须
+    /// 紧挨着一次 `stop_playing`，两条路径的**时序契约不同**。合并成一个方法会让
+    /// 「VAD 边沿也顺带停播」这种错在签名上看起来合理。
+    fn send_control(&mut self, kind: ControlKind);
+}
+
+/// 控制帧上行通道（**唯一出口**）
+///
+/// 抽成 trait 的原因与 [`BusSink`] 同：让「有没有真的发出去」变成可计数的
+/// 断言，而不是「日志里有没有这句话」。host 测试里换成假实现数调用次数，
+/// 真实现（[`HttpControlUplink`]）只在 wasm 里跑。
+pub trait ControlUplink {
+    /// 送出一条控制帧。**fire-and-forget**：调用方不等结果、也不看结果。
+    fn dispatch(&mut self, kind: ControlKind);
+}
+
+/// 真上行：`spawn_local` + `post_control_frame`，失败落 `notice`、绝不吞。
+///
+/// 为什么是 fire-and-forget 而不是 `async fn`：打断的第一要素是「立刻停声」，
+/// `stop_playing()` 在调用本方法**之前**已经同步执行完了。如果这里返回一个
+/// future 交给调用方 await，那么「上行慢」就会变成「停声慢」——红线 1 不许。
+struct HttpControlUplink {
+    /// 与 TTS/ASR 失败共用的提示通道
+    notice: Signal<Option<String>>,
+}
+
+impl ControlUplink for HttpControlUplink {
+    fn dispatch(&mut self, kind: ControlKind) {
+        let mut notice = self.notice;
+        wasm_bindgen_futures::spawn_local(async move {
+            match crate::api::voice::post_control_frame(kind).await {
+                // 分叉只按 `is_normal()` 判：`ignored_not_enabled` 是配置异常
+                // （后端语音会话根本没开，打断与 VAD 计数全都不生效），其余三态
+                // 都是正常。不提示的话，界面看起来一切正常，只是什么都不做——
+                // 本仓最烦的一类缺陷。
+                //
+                // 用 `is_normal()` 而不是直接 match 那个变体：将来后端加第五态时，
+                // 未知取值会默认落到「异常」侧被看见，不会被静默当正常吞掉。
+                Ok(disposition) if !disposition.is_normal() => notice.set(Some(format!(
+                    "控制帧 {} 未生效：后端语音会话未开启（{disposition:?}）",
+                    kind.as_str()
+                ))),
+                Ok(disposition) => {
+                    tracing::debug!(kind = kind.as_str(), ?disposition, "控制帧上行已受理");
+                }
+                // 上行失败不许吞（与 TTS/ASR 失败的呈现一致）
+                Err(e) => notice.set(Some(format!("控制帧上行失败：{e}"))),
+            }
+        });
+    }
+}
+
+/// 执行总线产出的动作序列
+pub fn dispatch_actions(actions: &[BusAction], sink: &mut impl BusSink) {
+    for action in actions {
+        match action {
+            BusAction::StopPlaying => sink.stop_playing(),
+            BusAction::SendBargeIn(frame) => sink.send_barge_in(frame),
+            // ⚠️ 2026-12-12 **语义升级**（F2）：VAD 边沿此前在这里是空实现，
+            // 注释写「是观测不是副作用」——那让后端的 `vad_starts()` / `vad_ends()`
+            // 计数器永远为 0，等于两个计数器白建。
+            //
+            // 现在的口径：**边沿也上行**（后端的计数器就是等这个），但**仍然不触发
+            // 本地打断**——`VadStart` 只发控制帧，`stop_playing` 不在这里被调用，
+            // 打断只由 `SendBargeIn` 触发（那条路径前面已经排好了 `StopPlaying`）。
+            //
+            // 换句话说：观测事实进了控制面，判定权还在 `VoiceBus::on_vad_start`。
+            BusAction::VadStart => sink.send_control(ControlKind::VadStart),
+            BusAction::VadStop => sink.send_control(ControlKind::VadEnd),
+            // 回声标记仍是**纯观测**：绝不转成任何控制帧（P4 的
+            // `barge_in_count == 0` 保护）。本单只加 VAD 上行，不改这条判定。
+            BusAction::EchoObserved(_) => {}
+        }
+    }
+}
+
+/// 播一块（下行通道的单块驱动）。
+///
+/// # 为什么这里允许 `await_holding_refcell_ref`
+///
+/// 下行**必须**按块解码播放，而 [`runtime::Player::play_next`] 内部要
+/// `decodeAudioData().await` ⇒ 借用天然跨越 await 点，没有「先释放再 await」
+/// 的写法能保住「取一块、解一块、播一块」的原子性。
+///
+/// 并发风险不是靠忽略它解决的，而是在**另一侧**兜住：打断路径
+/// （[`PanelSink::stop_playing`]）用 `try_borrow_mut`，取不到借用就跳过本帧、
+/// 下个 `ENERGY_TICK_MS` 再试。wasm 单线程也不存在数据竞争。
+/// 换句话说：允许的是「借用短暂跨越 await」，不是「两个线程同时改」。
+#[allow(clippy::await_holding_refcell_ref)]
+async fn play_one(
+    player: &std::rc::Rc<std::cell::RefCell<runtime::Player>>,
+    chunk: common::api::voice::AudioChunk,
+) -> Result<usize, runtime::RuntimeError> {
+    let mut p = player.borrow_mut();
+    let accepted = p.push(chunk);
+    debug_assert!(accepted, "非终结帧必须被 Player 接收入队");
+    p.play_next().await?;
+    // 「还剩几块待播」是 TTS 播放态的唯一真实读数
+    Ok(p.queued())
+}
+
+/// 组件级 [`BusSink`]：把总线动作落到真实的播放器上。
+///
+/// 单独成结构而不是就地写 `match`，是为了让 [`dispatch_actions`] 有**唯一出口**：
+/// 将来总线新增动作时，编译器会在这里提示「有未处理的分支」，而不是
+/// 在某个组件里被 `_ => {}` 静默吞掉。
+struct PanelSink {
+    player: Option<std::rc::Rc<std::cell::RefCell<runtime::Player>>>,
+    /// 控制帧上行通道（真实现：`spawn_local` + HTTP）
+    uplink: HttpControlUplink,
+    /// 通话模式下的 WS 上行路由（有它就优先走 WS：通话期间控制帧属于这条会话，
+    /// 走 `/voice/control` 会落到另一条上下文上）
+    #[cfg(target_arch = "wasm32")]
+    ws: Option<std::rc::Rc<std::cell::RefCell<call::UplinkRouter<call::WebSocketSink>>>>,
+}
+
+impl PanelSink {
+    /// 控制帧的**唯一分流点**：有 WS 走 WS，否则走 HTTP
+    fn dispatch_control(&mut self, kind: ControlKind) {
+        #[cfg(target_arch = "wasm32")]
+        if let Some(ws) = self.ws.as_ref() {
+            ws.borrow_mut().send_control(kind);
+            return;
+        }
+        self.uplink.dispatch(kind);
+    }
+}
+
+impl BusSink for PanelSink {
+    fn stop_playing(&mut self) {
+        let Some(shared) = self.player.as_ref() else {
+            return;
+        };
+        // 用 `try_borrow_mut` 而不是 `borrow_mut`：下行通道在 `decodeAudioData`
+        // 的 await 点上持有借用，若此时能量帧恰好触发打断，`borrow_mut()` 会直接
+        // panic（`BorrowMutError`）把整个语音条打死。取不到借用就跳过本帧——
+        // 能量循环每 `ENERGY_TICK_MS` 再跑一次，打断最多晚一个 tick，不会丢。
+        let Ok(mut p) = shared.try_borrow_mut() else {
+            tracing::debug!("打断时播放器正被解码占用，下一帧重试");
+            return;
+        };
+        // `peek` 取队首**不取出**：打断要能报出「被丢掉的第一块是什么」，
+        // 而 `next()` 会真的把块取走，那就不是报账而是破坏现场了。
+        let head_seq = p.peek_seq();
+        let dropped = p.clear();
+        if dropped > 0 {
+            tracing::debug!(dropped, head_seq, "L0 打断：已停声并清空排队块");
+        }
+    }
+
+    fn send_barge_in(&mut self, frame: &BargeInFrame) {
+        // 本地留痕：`session_id` / `at_ms` **只进日志、不进报文**（后端键集恒等于
+        // `{kind}`，多一个字段就是 400）。
+        tracing::debug!(
+            session_id = %frame.session_id,
+            at_ms = frame.at_ms,
+            "L0 打断：停声已同步完成，控制帧转异步上行"
+        );
+        // 上行是第 2 步，且**不 await**：`stop_playing` 在 dispatch 里已经先跑完了。
+        self.dispatch_control(ControlKind::BargeIn);
+    }
+
+    fn send_control(&mut self, kind: ControlKind) {
+        // VAD 边沿：只上行，不碰播放器（本地不打断）
+        tracing::debug!(kind = kind.as_str(), "VAD 边沿：控制帧转异步上行");
+        self.dispatch_control(kind);
+    }
+}
+
+// ─────────────────── 五期 C6：通话链路的三个 helper ───────────────────
+
+/// 念一段文本：拉流 → [`call::speak_once`]（同一份分发代码）→ 逐块播放。
+///
+/// ⚠️ 必须在 `spawn_local` 里跑（红线 1）：WS 的 `onmessage` 回调里**不许**
+/// await 拉流，否则上行音频与控制帧会被一起堵在后面。
+///
+/// ⚠️ 本函数**不碰闸门**：闸门的两个返回值由 [`call::pump_transcripts`] 统一接住。
+/// 上一版在这里 `gate.borrow_mut().finish();` 丢掉返回值，与 `consume_transcripts`
+/// 里丢掉 `submit` 的返回值一起，把闸门永久卡在 `active = true` —— 生产路径上
+/// 一句话都念不出来（验收驳回的致命项）。现在闸门的持有者是编排函数本身，
+/// 单次播放只负责「把这一段念完」。
+async fn speak_text(
+    text: String,
+    player: std::rc::Rc<std::cell::RefCell<runtime::Player>>,
+    mut bus: Signal<VoiceBus>,
+    mut notice: Signal<Option<String>>,
+    stop: std::rc::Rc<std::cell::Cell<bool>>,
+) -> call::SpeakOutcome {
+    let endpoint = crate::api::voice::VoiceStreamEndpoint::new(crate::api::voice::TTS_STREAM_PATH);
+    let fetch_text = text.clone();
+    let play_player = std::rc::Rc::clone(&player);
+    let play_bus = bus;
+    let stop_for_fetch = std::rc::Rc::clone(&stop);
+
+    let (outcome, error) = call::speak_once(
+        text,
+        &move || stop_for_fetch.get(),
+        async move {
+            match crate::api::voice::fetch_tts_stream(&endpoint, &fetch_text).await {
+                Ok(chunks) => Ok(chunks),
+                Err(e) => Err(format!("{e}")),
+            }
+        },
+        move |chunk| {
+            let play_player = std::rc::Rc::clone(&play_player);
+            let mut play_bus = play_bus;
+            async move {
+                let remaining = play_one(&play_player, chunk)
+                    .await
+                    .map_err(|e| format!("{e}"))?;
+                play_bus.write().set_tts_playing(remaining > 0);
+                Ok::<(), String>(())
+            }
+        },
+    )
+    .await;
+
+    bus.write().set_tts_playing(false);
+    if let Some(e) = error {
+        // 拉流 / 播放失败只进 notice：**不断连、不重试**（R6-3）
+        notice.set(Some(e));
+    }
+    tracing::debug!(
+        enqueued = outcome.enqueued,
+        played = outcome.played,
+        stopped_early = outcome.stopped_early,
+        "单段 TTS 播放结束（单段口径，多段累计由编排层累加）"
+    );
+    outcome
+}
+
+/// 消费下行转写帧：**只 final 触发**，经单飞闸排队后逐段播放（R14 / R15 / R6-1）。
+///
+/// 编排本身在 [`call::pump_transcripts`]（host 单测跑的就是这份代码），这里只做
+/// **注入**：把「念一段」换成本文件里的 [`speak_text`]（真拉流 + 真 `play_one`），
+/// 其余（何时念、念哪段、丢哪段）一行都不在本文件重写。
+///
+/// 单飞不是优化而是硬要求：`play_one` 里的 `RefMut` 跨越 `play_next().await`，
+/// 两个 speak 并发走到 `borrow_mut()` 就是 `already mutably borrowed` panic。
+async fn consume_transcripts(
+    receiver: futures_channel::mpsc::UnboundedReceiver<String>,
+    player: std::rc::Rc<std::cell::RefCell<runtime::Player>>,
+    bus: Signal<VoiceBus>,
+    notice: Signal<Option<String>>,
+    stop: std::rc::Rc<std::cell::Cell<bool>>,
+) {
+    // 计数**不由闭包自己数**（闭包里的 `move` 会复制出去，数出来恒 0 —— 上一版
+    // 就在这里有一个假计数器）。权威口径是编排层返回的 `stats.spoken`：
+    // 它就是 `speak` 闭包被调用的次数，两者共用同一个来源。
+    let stats = call::pump_transcripts(receiver, call::SpeakGate::new(), move |text| {
+        let player = std::rc::Rc::clone(&player);
+        let stop = std::rc::Rc::clone(&stop);
+        async move {
+            let _ = speak_text(text, player, bus, notice, stop).await;
+        }
+    })
+    .await;
+    // starts 与 spoken 必须相等：不等就是「闸门自己涨数但没真念」（上一版的缺陷形态）
+    tracing::debug!(
+        spoken = stats.spoken,
+        starts = stats.starts,
+        left_queued = stats.left_queued,
+        ignored = stats.ignored,
+        drain_ok = stats.starts == stats.spoken && stats.left_queued == 0,
+        "下行编排结束（starts == spoken 且队列已空才算接线正确）"
+    );
+}
+
+/// 上行路由的具体 socket 类型：浏览器档是真 `WebSocket`，其余档是 `NullSocket`
+/// （不建连、但类型一致，所以上层代码只有一套）。
+#[cfg(target_arch = "wasm32")]
+type WsRouter = call::UplinkRouter<call::WebSocketSink>;
+#[cfg(not(target_arch = "wasm32"))]
+type WsRouter = call::UplinkRouter<call::NullSocket>;
+
+/// 通话 WS 的业务句柄（上行路由 + 下行文本流）。
+///
+/// 回调 Closure / 连接对象已下沉到 [`crate::hooks::use_web_socket`] 基建，
+/// 由 hook 的 `UseWebSocket` 随组件生命周期持有 —— 这里不再需要「守卫」类型。
+type CallWsHandles = (
+    std::rc::Rc<std::cell::RefCell<WsRouter>>,
+    futures_channel::mpsc::UnboundedReceiver<String>,
+);
+
+/// 建立通话 WS 并就绪上行路由。
+///
+/// 返回 `(上行路由, 下行文本 receiver)`。握手失败分两类提示（R9-2 / R16）：
+/// URL 都建不出来（origin 不可用）与握手被拒（多半是登录过期）。
+///
+/// 非浏览器目标恒返回 `None`：`WebSocket` 在 host 上构造即 panic，那里没有通话能力。
+#[cfg(target_arch = "wasm32")]
+fn connect_call_ws(
+    params: &call::CallWsParams,
+    mut notice: Signal<Option<String>>,
+    mut ws: crate::hooks::UseWebSocket,
+    on_close: EventHandler<crate::hooks::WsCloseKind>,
+) -> Option<CallWsHandles> {
+    let origin = current_api_base();
+    let url = match call::build_call_ws_url(&origin, params) {
+        Ok(url) => url,
+        Err(e) => {
+            // origin 为 "null"（sandbox iframe / file:）：不是网络错误，也别重试
+            notice.set(Some(e.to_string()));
+            return None;
+        }
+    };
+    tracing::debug!(%url, "通话 WS 握手开始");
+
+    // 握手失败文案由基建回调给出（R9-2 / R16）：登录过期导致的 302 不写「网络异常」。
+    let error_cb = EventHandler::new(move |_| {
+        notice.set(Some(call::HANDSHAKE_REJECTED_NOTICE.to_string()));
+    });
+    let callbacks = crate::hooks::WsCallbacks {
+        on_error: Some(error_cb),
+        on_close: Some(on_close),
+    };
+
+    match ws.open(&url, callbacks, true) {
+        Ok(opened) => {
+            let sink = call::WebSocketSink::new(opened.socket);
+            Some((
+                std::rc::Rc::new(std::cell::RefCell::new(call::UplinkRouter::new(sink))),
+                opened.receiver,
+            ))
+        }
+        Err(e) => {
+            notice.set(Some(format!(
+                "{}（{}）",
+                call::HANDSHAKE_REJECTED_NOTICE,
+                e.message()
+            )));
+            None
+        }
+    }
+}
+
+/// 非浏览器目标：没有 `WebSocket`，恒无通话通道。
+///
+/// 保留同签名是为了让上层「拨号 → 建 WS → 开采集」的编排**只有一份**；
+/// host 档在这里返回 `None`，上层自然退回 HTTP ASR 上行。
+#[cfg(not(target_arch = "wasm32"))]
+fn connect_call_ws(
+    _params: &call::CallWsParams,
+    _notice: Signal<Option<String>>,
+    _ws: crate::hooks::UseWebSocket,
+    _on_close: EventHandler<crate::hooks::WsCloseKind>,
+) -> Option<CallWsHandles> {
+    None
+}
+
+/// 当前同源地址（`config::current_config().api_base_url`）
+#[cfg(target_arch = "wasm32")]
+fn current_api_base() -> String {
+    crate::config::current_config().api_base_url.clone()
+}
+
+// ═══════════ 五期 C8：启动链（一次手势完成整链，返回值必被消费） ═══════════
+
+/// 启动链终态。
+///
+/// # 为什么要有这个类型（不是装饰）
+///
+/// 五期 C6 那轮 `SpeakGate` 的三分 API 就是因返回值被 `let _ =` 丢弃而静默
+/// 卡死的：纯逻辑层单测全绿，编排层一句话都念不出来。同一个形态不许重演。
+///
+/// 所以整链抽成 [`run_start_chain`] 之后，**每个出口都返回一个变体**，调用方
+/// 必须把它写进信号 + 打日志。结构上不存在「启动了但没人知道结果」的路径。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StartOutcome {
+    /// 整链走完；`call_active` = 通话 WS 是否真建立（false = 退回 HTTP 上行）
+    Started { call_active: bool },
+    /// 播放器建不起来（`AudioContext` 不可用）
+    PlayerFailed(String),
+    /// 麦克风被拒 / 不可用（含浏览器权限策略拒绝 —— 最常见的一条）
+    MicFailed(String),
+    /// 拨号失败（含 409 `switch_required`；**永不重试**）
+    DialFailed(String),
+    /// 播放器与麦克风都好，但采集器起不来
+    RecorderFailed(String),
+}
+
+impl StartOutcome {
+    /// 是否完整启动（UI 据此决定要不要显示「开始通话」主按钮）
+    pub fn is_started(&self) -> bool {
+        matches!(self, Self::Started { .. })
+    }
+
+    /// 给人看的一句话（失败原因走这里，**不静默**）
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Started { call_active } => {
+                if *call_active {
+                    "通话已建立".to_string()
+                } else {
+                    "语音已开启（通话通道未建立，退回 HTTP 上行）".to_string()
+                }
+            }
+            Self::PlayerFailed(m)
+            | Self::MicFailed(m)
+            | Self::DialFailed(m)
+            | Self::RecorderFailed(m) => m.clone(),
+        }
+    }
+}
+
+/// 启动链：**建播放器 → 解锁 context → 申请麦克风 → 拨号 → 建 WS → 开采集**。
+///
+/// # 必须在用户手势的调用栈里跑（AC1）
+///
+/// `MicCapture::start` 内部是 `getUserMedia`，浏览器要求它发生在用户手势内。
+/// 因此本函数**只被「开始通话」按钮调用**，绝不挂在 `use_effect` 上做自动拨号：
+/// `call/start` 会新建任务并把 Agent 切进 reflex，误入 call 场景就会留下
+/// 空通话任务与悬空专注态 —— 那比「什么都没发生」严重得多。
+///
+/// # 返回值
+///
+/// 每个出口都返回 [`StartOutcome`]，调用方必须消费（见该类型的注释）。
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(target_arch = "wasm32"), allow(unused_mut))]
+async fn run_start_chain(
+    panel_agent: String,
+    mut bus: Signal<VoiceBus>,
+    mut notice: Signal<Option<String>>,
+    mut player: Signal<Option<std::rc::Rc<std::cell::RefCell<runtime::Player>>>>,
+    mut mic: Signal<Option<runtime::MicCapture>>,
+    mut running: Signal<bool>,
+    ticker_stop: std::rc::Rc<std::cell::Cell<bool>>,
+    mut dialer: Signal<call::Dialer>,
+    mut ws_router: Signal<Option<std::rc::Rc<std::cell::RefCell<WsRouter>>>>,
+    ws: crate::hooks::UseWebSocket,
+    mut badge: Signal<call::CallBadge>,
+    stop_all: std::rc::Rc<std::cell::RefCell<dyn FnMut()>>,
+    // 只在 wasm 档的能量循环里被写（vad_end 重启决策）；host 档该块整体
+    // 被 cfg 掉，所以这里会出现「声明了但没使用」——与本文件 RESTART_SETTLE_MS
+    // 同款处理，不是漏接线。
+    #[cfg_attr(not(target_arch = "wasm32"), allow(unused_mut, unused_variables))]
+    mut restart_policy: Signal<call::RecorderRestartPolicy>,
+) -> StartOutcome {
+    let created = match runtime::Player::new() {
+        Ok(created) => created,
+        Err(e) => {
+            let message = format!("播放器初始化失败：{e}");
+            notice.set(Some(message.clone()));
+            return StartOutcome::PlayerFailed(message);
+        }
+    };
+
+    // 解锁只在**这条手势路径**里做一次（`Player::new()` 内刻意不做，见那里的注释）。
+    // 失败只记日志 + 提示，**不阻断**：麦克风与上行链路与能不能出声无关，
+    // 静音运行也比整条通话起不来强。
+    if !created.resume_in_gesture().await {
+        tracing::warn!(
+            state = ?created.context_state(),
+            "AudioContext 未能解锁：TTS 可能本地无声（麦克风与上行不受影响）"
+        );
+    }
+
+    let context = created.context().clone();
+    let capture = match runtime::MicCapture::start(&context).await {
+        Ok(capture) => capture,
+        Err(e) => {
+            let message = format!("麦克风不可用：{e}");
+            notice.set(Some(message.clone()));
+            return StartOutcome::MicFailed(message);
+        }
+    };
+
+    player.set(Some(std::rc::Rc::new(std::cell::RefCell::new(created))));
+    mic.set(Some(capture));
+    bus.write().start_capture();
+    running.set(true);
+    notice.set(None);
+
+    // ── 拨号 → 建 WS（尽力）→ 开采集 ──
+    //
+    // 顺序不是随便排的：WS 握手 URL 的 query 要带 `project_id` / `task_id`，
+    // 这两个值只能从 `/call/start` 的响应里来。
+    //
+    // **一套代码两种结局**（不写两份）：
+    // - 拨号 + 握手都成功 ⇒ 通话模式：音频推 WS 二进制帧、控制帧也走 WS；
+    // - 拨号失败 / 握手失败 ⇒ 退回既有 HTTP ASR 上行，通话能力不可用但语音没瞎。
+    let stream_player =
+        std::rc::Rc::clone(player.read().as_ref().expect("播放器刚设置过，必然存在"));
+    let stream_ticker_stop = std::rc::Rc::clone(&ticker_stop);
+    let upstream_agent = panel_agent.clone();
+    let mut call_active = false;
+
+    if dialer.write().begin_dial() {
+        // 一进拨号就清徽标：否则会出现「状态是新通话、徽标还是已挂断」的双真相
+        badge.write().sync_with(dialer.read().state());
+        match call::http_call_start(&upstream_agent).await {
+            Ok(ok) => {
+                dialer.write().complete_dial(Ok(ok));
+                badge.write().sync_with(dialer.read().state());
+            }
+            Err(call::CallError::Conflict) => {
+                // 撞冲突：只提示、**零重试**、不发挂断（C6-4 / R8）
+                dialer.write().complete_dial(Err(call::CallError::Conflict));
+                let message = dialer
+                    .read()
+                    .notice()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| "拨号冲突：该 Agent 正在专注中".to_string());
+                notice.set(Some(message.clone()));
+                (stop_all.borrow_mut())();
+                running.set(false);
+                return StartOutcome::DialFailed(message);
+            }
+            Err(e) => {
+                dialer.write().complete_dial(Err(e));
+                let message = dialer
+                    .read()
+                    .notice()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| "拨号失败".to_string());
+                notice.set(Some(message.clone()));
+                (stop_all.borrow_mut())();
+                running.set(false);
+                return StartOutcome::DialFailed(message);
+            }
+        }
+    }
+    let binding = dialer
+        .read()
+        .call_binding()
+        .map(|(p, t)| (p.to_string(), t.to_string()));
+
+    if let Some((project_id, task_id)) = binding {
+        let params = call::CallWsParams::new(upstream_agent.clone()).with_call(project_id, task_id);
+
+        // 被动断线收尾（onclose）：本地归位 + 通知后端，避免停在「假通话」。
+        //
+        // 主动挂断时基建的 `close()` 先解绑 onclose 回调，本闭包根本不会执行
+        // —— 因此这里不必区分「主动 / 被动」，天然不重入（时序纪律见基建文档）。
+        // Signal 都是 Copy，复制进闭包不影响外层继续使用。
+        let mut dc_dialer = dialer;
+        let mut dc_ws_router = ws_router;
+        let mut dc_badge = badge;
+        let mut dc_running = running;
+        let mut dc_notice = notice;
+        let mut dc_bus = bus;
+        let mut dc_mic = mic;
+        let dc_ticker = std::rc::Rc::clone(&ticker_stop);
+        let dc_agent = upstream_agent.clone();
+        let on_ws_close = EventHandler::new(move |kind: crate::hooks::WsCloseKind| {
+            // 收尾两种关闭都要做：握手失败时拨号 / 采集 / 计时都已启动，
+            // 跳过收尾就是「假通话」。区别只在文案——见下方 close_notice_on_disconnect。
+            //
+            // 只有 Connected 才需通知后端：Dialing 阶段 WS 还没建，到不了这里。
+            if dc_dialer.read().is_connected() {
+                dc_dialer.write().complete_hang_up(Ok(()));
+                let agent = dc_agent.clone();
+                wasm_bindgen_futures::spawn_local(async move {
+                    if let Err(e) = call::http_call_end(&agent).await {
+                        tracing::warn!(error = ?e, "断线后通知后端结束通话失败");
+                    }
+                });
+            }
+            dc_ticker.set(true);
+            dc_bus.write().stop_capture();
+            if let Some(capture) = dc_mic.write().as_mut() {
+                capture.stop_recorder();
+            }
+            dc_ws_router.set(None);
+            dc_badge.write().mark_hang_up("连接已断开");
+            // R9-2：从未 OPEN 的握手失败，on_error 已写好「登录过期」具体文案，
+            // 这里不得覆盖；连上后掉线才写泛化「可重新拨号」。
+            if let Some(text) =
+                call::close_notice_on_disconnect(kind == crate::hooks::WsCloseKind::HandshakeFailed)
+            {
+                dc_notice.set(Some(text.to_string()));
+            }
+            dc_running.set(false);
+        });
+
+        match connect_call_ws(&params, notice, ws, on_ws_close) {
+            Some((router, receiver)) => {
+                call_active = true;
+                ws_router.set(Some(std::rc::Rc::clone(&router)));
+                // 下行转写消费：**只 final 触发 TTS**，一次 spawn 出消费者。
+                // 闸门由 `pump_transcripts` 持有，这里不建也不传 —— 少一个
+                // 可以被「创建了但没接返回值」的中间对象，就少一处静默失效。
+                spawn(consume_transcripts(
+                    receiver,
+                    std::rc::Rc::clone(&stream_player),
+                    bus,
+                    notice,
+                    std::rc::Rc::clone(&stream_ticker_stop),
+                ));
+            }
+            None => {
+                // 握手建不起来：本地不能停在「以为在通话」
+                call_active = false;
+            }
+        }
+    }
+
+    // 上行分流：通话中音频**只**走 WS 二进制帧；没接通话时退回 HTTP ASR。
+    if let Some(capture) = mic.write().as_mut() {
+        let router_for_uplink = ws_router.read().clone();
+        let mut notice_uplink = notice;
+        let agent_for_uplink = upstream_agent.clone();
+        let started = capture.start_recorder(move |bytes| {
+            if let Some(router) = router_for_uplink.as_ref() {
+                // 音频只走 `push_audio`（二进制帧）；控制帧只走
+                // `send_control`（文本帧）——类型上就不可能混（红线 2）
+                router.borrow_mut().push_audio(&bytes);
+                return;
+            }
+            // 非通话：既有 HTTP ASR 路径保持可用（那条链路仍然是活的）
+            let upstream_agent = agent_for_uplink.clone();
+            let mut notice = notice_uplink;
+            wasm_bindgen_futures::spawn_local(async move {
+                match crate::api::voice::upload_asr(bytes, upstream_agent).await {
+                    Ok(transcript) => {
+                        let text = transcript.text.trim().to_string();
+                        if !text.is_empty() {
+                            let landed = match transcript.message_id.as_deref() {
+                                Some(id) => format!("已落消息 {id}"),
+                                None => "未落消息（无发送人 / 空转写）".to_string(),
+                            };
+                            notice.set(Some(format!("转写：{text}（{landed}）")));
+                        }
+                    }
+                    Err(e) => notice.set(Some(format!("上行被拦：{e}"))),
+                }
+            });
+        });
+        if let Err(e) = started {
+            let message = format!("采集器启动失败：{e}");
+            notice_uplink.set(Some(message.clone()));
+            return StartOutcome::RecorderFailed(message);
+        }
+    }
+
+    // 能量采样循环：每 ENERGY_TICK_MS 读一帧 RMS 推进 VAD 状态机，
+    // 并把产出的动作**就地同步执行**（红线 1：不等服务端）。
+    spawn(async move {
+        loop {
+            gloo_timers::future::TimeoutFuture::new(ENERGY_TICK_MS).await;
+            if ticker_stop.get() {
+                break;
+            }
+
+            // 用块作用域把 `mic` 的写守卫限制在这里：它若跨越下面的
+            // `bus.write()`，两次可变借用会在同一语句区域内共存，
+            // 编译器会判定「临时值在借用期间被 drop」。
+            let energy = {
+                let mut guard = mic.write();
+                let Some(capture) = guard.as_mut() else {
+                    break;
+                };
+                capture.read_energy()
+            };
+            let now_ms = js_sys::Date::now() as i64;
+            let actions = bus.write().on_energy_frame(energy, now_ms);
+
+            // ── 五期 C6-R1：vad_end ⇒ 重启采集，让每段自带 EBML Header ──
+            //
+            // 顺序保证（R10-3）：
+            //   ① `stop_recorder()` —— 触发补发尾片；
+            //   ② `TimeoutFuture` 让尾片回执跑完（尾片归**正在结束的那一段**）；
+            //   ③ `detach_recorder()` —— 解绑并回收旧闭包（否则旧闭包继续活着
+            //      抢同一个 `on_slice`，跨段污染，R10-1）；
+            //   ④ 再 `start_recorder()` —— 此时旧 recorder 已真停，新段自成一体。
+            #[cfg(target_arch = "wasm32")]
+            for action in &actions {
+                let event = match action {
+                    BusAction::VadStart => Some(vad::VadEvent::Start),
+                    BusAction::VadStop => Some(vad::VadEvent::Stop),
+                    _ => None,
+                };
+                let Some(event) = event else { continue };
+                let decision = restart_policy.write().on_vad_event(event);
+                let call::RecorderAction::Restart { previous_open } = decision else {
+                    continue;
+                };
+                tracing::debug!(previous_open, "vad_end：重启采集（新段自带 EBML Header）");
+                gloo_timers::future::TimeoutFuture::new(RESTART_SETTLE_MS).await;
+                if let Some(capture) = mic.write().as_mut() {
+                    capture.stop_recorder();
+                }
+                gloo_timers::future::TimeoutFuture::new(RESTART_SETTLE_MS).await;
+                match ws_router.read().clone() {
+                    Some(router) => {
+                        let router_for_slice = std::rc::Rc::clone(&router);
+                        if let Some(capture) = mic.write().as_mut() {
+                            capture.detach_recorder();
+                            let started = capture.start_recorder(move |bytes| {
+                                router_for_slice.borrow_mut().push_audio(&bytes);
+                            });
+                            if let Err(e) = started {
+                                notice.set(Some(format!("采集器重启失败：{e}")));
+                            }
+                        }
+                    }
+                    None => {
+                        if let Some(capture) = mic.write().as_mut() {
+                            capture.detach_recorder();
+                        }
+                    }
+                }
+            }
+
+            // 经 `dispatch_actions` 统一分发：动作消费逻辑只此一份，
+            // 不会出现「总线加了新动作、组件忘了处理」的静默漏接。
+            let mut sink = PanelSink {
+                player: player.read().clone(),
+                uplink: HttpControlUplink { notice },
+                // 通话中控制帧走 WS（与上行音频同一条会话）；非 wasm 档没有该字段
+                #[cfg(target_arch = "wasm32")]
+                ws: ws_router.read().clone(),
+            };
+            dispatch_actions(&actions, &mut sink);
+        }
+    });
+
+    StartOutcome::Started { call_active }
+}
+
+/// 语音状态条（挂在专注模式会话区）
+///
+/// 只做两件事：**看得见状态**（采集开没开 / 回声标了几次 / 打断了几次）与
+/// **开/关采集**。真机音频接线在 [`runtime`]，本组件只引类型。
+#[component]
+pub fn VoicePanel(
+    agent_id: String,
+    /// 跳转到本次通话任务（`Some` 时面板显示「任务 xxx」并可点）。
+    /// 由页面壳注入 `WorkspaceView::TaskDetail`，本组件不碰路由类型。
+    on_navigate: Option<EventHandler<String>>,
+    /// `true` = 嵌在左下角消息输入区（Call 场景，取代文字输入框）；
+    /// `false` = 右上浮层（Focus 场景，保留文字输入）。
+    /// 只决定外观容器，不碰通话逻辑——同一套状态机两种摆放。
+    embedded: bool,
+) -> Element {
+    // `session_id` **刻意不复用 `agent_id`**（F3 块一第 3 条的判断结论）：
+    // `VoiceBus::with(config, policy, session_id)` 的 session 语义是「这一次
+    // 通话/专注会话」，而 `agent_id` 是「说给谁」——同一个 Agent 可以开很多次
+    // 会话，把两者钉成同一个值会让「换会话」变成「换收件人」。
+    // 当前 `session_id` 只进本地日志（`barge_in` 的 `tracing::debug!`），不进
+    // 任何报文（`decode_control_frame` 键集严格等于 `{kind}`），所以此刻复用
+    // 与不复用在**行为上不可区分**；正因为不可区分，才更该按语义分开写，
+    // 免得将来 session 真被消费时才发现两个概念被焊在一起。
+    // ⇒ 保持 `String::new()` 不动，`agent_id` 单独传进上行。
+    let mut bus = use_signal(|| VoiceBus::new(String::new()));
+    let mut running = use_signal(|| false);
+    let notice = use_signal(|| Option::<String>::None);
+    // 播放器与采集器必须**跨渲染持有**：`Player` 一旦 drop，AudioContext 与
+    // 已排队的音源会被回收（听感表现为「点了开启但一句都放不出来」）。
+    // V3 交付时这里把句柄丢给 `_player` 直接丢弃，正是「判据全绿但不出声」
+    // 的前端对应物。用 `use_signal` 持句柄，`Rc` 让采集与播放共享同一 context。
+    let mut player =
+        use_signal(|| Option::<std::rc::Rc<std::cell::RefCell<runtime::Player>>>::None);
+    // 下行编排层必须与「停止」共享同一实例：否则停止时清空了播放器队列，
+    // 编排层仍以为「还有块要播」，下一帧又把旧状态接上去。
+    let mut driver_signal = use_signal(PlaybackDriver::new);
+    let mut mic = use_signal(|| Option::<runtime::MicCapture>::None);
+    // 能量采样循环的停止标志：置 true 后下一帧自行 break。
+    // 不用 Coroutine/句柄持有：spawn 出去的 future 无法从外部 drop，
+    // 用共享原子标志是唯一可靠且可跨渲染保持的停止手段。
+    let ticker_stop = use_signal(|| std::rc::Rc::new(std::cell::Cell::new(false)));
+    // ── 五期 C6：通话接线 ──
+    // 拨号器是纯决策 + 计数（`call::Dialer`），IO 在 spawn 里做；
+    // WS 上行路由跨渲染持有（控制帧与音频帧都从它出去）。
+    let dialer = use_signal(call::Dialer::new);
+    // 上行路由：wasm 档用真 socket，host 档恒 `None`（NullSocket 永不建连）。
+    // 两档**同一份类型**，代码路径不因 cfg 分裂。
+    let ws_router = use_signal(|| Option::<std::rc::Rc<std::cell::RefCell<WsRouter>>>::None);
+    // WS 连接生命周期由基建 hook 托管（Closure 持有 / 下行 channel / 幂等关闭）。
+    // 挂断 / 停止时调 `close()`，组件卸载自动兜底关闭——业务不再碰 Closure。
+    let ws = crate::hooks::use_web_socket();
+    // 采集重启策略：生产默认标准档（vad_end 重启采集）。降级档只换这一个开关。
+    // 本层只读档位标签并把句柄交给启动链；`.write()` 全在 `run_start_chain`
+    // 的 wasm 分支里，所以这里不需要 `mut`。
+    let restart_policy = use_signal(call::RecorderRestartPolicy::production);
+
+    let agent_id_for_hangup = agent_id.clone();
+    let stop_all: std::rc::Rc<std::cell::RefCell<dyn FnMut()>> =
+        std::rc::Rc::new(std::cell::RefCell::new(move || {
+            // Signal 是 Copy：闭包里复制一份，不把外层变量整体 move 走，
+            // 否则 `stop_all` 会退化成 FnOnce（每次点击都编译不过）。
+            let mut dialer_sig = dialer;
+            let mut ws_sig = ws_router;
+            let mut ws_hook = ws;
+            // 先置停止标志，避免停止后还有一帧能量推进状态机
+            ticker_stop.read().set(true);
+            // 挂断：只有接通了才发 `/call/end`（未接通不发，见 `Dialer::begin_hang_up`）。
+            // 这里同步取「要不要发」的决策，HTTP 在 spawn 里 fire-and-forget。
+            if dialer_sig.write().begin_hang_up() {
+                // 与挂断同款：HTTP 往返前先同步断开 WS，避免后端关连触发 onclose
+                // 的「断线收尾」覆盖「停止语音」语义。基建 close() 同时释放 Closure
+                // 与 sender，下行消费 task 自然收尾。
+                ws_sig.set(None);
+                ws_hook.close();
+                let agent_for_hangup = agent_id_for_hangup.clone();
+                let mut dialer_for_hangup = dialer_sig;
+                wasm_bindgen_futures::spawn_local(async move {
+                    let result = call::http_call_end(&agent_for_hangup).await;
+                    dialer_for_hangup
+                        .write()
+                        .complete_hang_up(result.map_err(|e| {
+                            tracing::warn!(error = ?e, "挂断请求失败");
+                            e
+                        }));
+                });
+            }
+            bus.write().stop_capture();
+            // 显式停采集器：只 drop `MicCapture` 依赖 Drop 顺序，而 `MediaRecorder`
+            // 自己不 stop 时浏览器可能继续吐分片（上行通道已开）⇒ 停止后仍发请求。
+            if let Some(capture) = mic.write().as_mut() {
+                // `stream()` 读的是底层 MediaStream：停止前确认它仍 active，
+                // 才能区分「用户点了停止」与「浏览器已经把流掐了」（如系统级权限回收）。
+                let still_active = capture.stream().active();
+                if still_active {
+                    capture.stop_recorder();
+                } else {
+                    tracing::warn!("停止语音时 MediaStream 已非 active（可能被浏览器回收）");
+                }
+            }
+            // 编排层同步作废这一轮（`clear` 同时复位 `stream_ended`）：
+            // 只清播放器队列而留着「流已结束」的标记，会让 UI 误报「播完了」。
+            let dropped_in_driver = driver_signal.write().clear();
+            if dropped_in_driver > 0 {
+                tracing::debug!(dropped_in_driver, "停止时编排层丢弃了未播块");
+            }
+            if let Some(shared) = player.write().take() {
+                // `is_idle` 判「队列空且没有正在播的 source」——它是停止后
+                // 「是否真的静下来了」的唯一可观测口径，比只看队列长度可靠。
+                let was_idle = shared.borrow().is_idle();
+                // 清空排队中尚未播放的块：不清的话停止后仍会继续出声
+                shared.borrow_mut().clear();
+                tracing::debug!(was_idle, "语音停止：已清空播放队列");
+            }
+            // MicCapture drop 会释放 MediaStream（浏览器随后关闭麦克风指示灯）
+            mic.set(None);
+        }));
+
+    // ── 五期 C8：启动链抽成独立函数 + 面板本地控制态 ──
+    //
+    // `stop_all` 保留（停止/挂断共用）；启动侧改由下面的 `start_call` 调
+    // `run_start_chain`，链路本体与 UI 事件彻底分开 —— 面板不再持有一条
+    // 400 行的内联异步链，也就不会出现「改 UI 顺手改坏启动顺序」。
+    let mut controls = use_signal(call::CallControls::new);
+    let mut badge = use_signal(call::CallBadge::new);
+    let mut elapsed = use_signal(|| 0u64);
+    let mut start_outcome = use_signal(|| Option::<StartOutcome>::None);
+    // 启动乐观闸门：点击入口**同步**置位，堵住「手势 → 两个 await →
+    // running.set(true)」之间的重入窗口。`running` 要过 `resume_in_gesture` 与
+    // `MicCapture::start`（麦克风授权弹窗可能停在后者很久）才置位，单靠它会让
+    // 连点建出两套 Player / 采集 / 能量 ticker（`begin_dial` 只挡住重复 HTTP）。
+    let mut starting = use_signal(|| false);
+
+    // 「开始通话」主按钮：**一次手势完成整链**（AC1）。
+    //
+    // ⚠️ 这是唯一启动入口。不进 `use_effect`、不做自动拨号 —— 见
+    // `run_start_chain` 的文档注释（`call/start` 会建任务 + 切 reflex）。
+    // `move` 闭包只能捕获一次 `agent_id`：启动链与挂断各需一份，所以提前克隆。
+    let agent_for_start = agent_id.clone();
+    let start_call = {
+        let stop_all = std::rc::Rc::clone(&stop_all);
+        move |_| {
+            // 启动中：吞掉重复点击（含授权弹窗期间的连点），不重入启动链。
+            if *starting.read() {
+                return;
+            }
+            let next = !*running.read();
+            if !next {
+                (stop_all.borrow_mut())();
+                running.set(false);
+                return;
+            }
+            starting.set(true);
+            let mut running = running;
+            let mut start_gate = starting;
+            let notice = notice;
+            let player = player;
+            let mic = mic;
+            let ticker_stop = ticker_stop.read().clone();
+            let panel_agent = agent_for_start.clone();
+            let stop_all_for_start = std::rc::Rc::clone(&stop_all);
+            // 新一轮开启前清掉上一轮的停止标志，否则循环一进来就退出
+            ticker_stop.set(false);
+            // 新通话的开关必须是默认全开 + 徽标清空：
+            // 「上一轮静音被带进新通话」比「忘记关麦」更难查。
+            controls.set(call::CallControls::new());
+            badge.set(call::CallBadge::new());
+            elapsed.set(0);
+            start_outcome.set(None);
+            spawn(async move {
+                let outcome = run_start_chain(
+                    panel_agent,
+                    bus,
+                    notice,
+                    player,
+                    mic,
+                    running,
+                    ticker_stop,
+                    dialer,
+                    ws_router,
+                    ws,
+                    badge,
+                    stop_all_for_start,
+                    restart_policy,
+                )
+                .await;
+                // 启动链结束即放行闸门（成功 / 失败都放行；成功态由 running 接管）。
+                start_gate.set(false);
+                // **返回值必须被消费**（C6 的 `let _ =` 教训）：终态落信号，
+                // 失败原因已经由链路内部写进 `notice`，这里只记一条结构化日志。
+                tracing::debug!(
+                    started = outcome.is_started(),
+                    outcome = ?outcome,
+                    "启动链终态"
+                );
+                if !outcome.is_started() {
+                    running.set(false);
+                }
+                start_outcome.set(Some(outcome));
+            });
+        }
+    };
+
+    // ── 派生读数（面板 + 诊断行共用）──
+    let state_label = match bus.read().recorder_state() {
+        RecorderState::Idle => "未采集",
+        RecorderState::Recording => "采集中",
+    };
+    let speak_label = if bus.read().is_speaking() {
+        "说"
+    } else {
+        "静"
+    };
+
+    let ws_uplink_counts = ws_router
+        .read()
+        .as_ref()
+        .map(|r| {
+            let router = r.borrow();
+            (router.audio_frames(), router.control_frames())
+        })
+        .unwrap_or((0, 0));
+    let mic_segment = mic
+        .read()
+        .as_ref()
+        .map(runtime::MicCapture::segment)
+        .unwrap_or(0);
+    let recorder_mode_label = if restart_policy.read().restart_on_vad_end() {
+        "标准档"
+    } else {
+        "降级档"
+    };
+
+    let dial_state = dialer.read().state().clone();
+    let dial_state_label = match &dial_state {
+        call::DialState::Idle => "未通话",
+        call::DialState::Dialing => "拨号中",
+        call::DialState::Connected { .. } => "通话中",
+    };
+    let is_connected = matches!(dial_state, call::DialState::Connected { .. });
+    let is_dialing = matches!(dial_state, call::DialState::Dialing);
+    let call_binding = dialer
+        .read()
+        .call_binding()
+        .map(|(p, t)| (p.to_string(), t.to_string()));
+    let controls_now = *controls.read();
+    // 下行静音态**从播放器读**，不与 `controls_now.speaker_on()` 平行存在：
+    // 开关点击后若 gain 没真的改（播放器还没建），这里会如实显示「开」——
+    // 两处都对不上时，那才是接线缺陷。
+    let output_muted = player
+        .read()
+        .as_ref()
+        .map(|p| p.borrow().is_output_muted())
+        .unwrap_or(false);
+    let badge_label = badge.read().label().map(str::to_string);
+    let duration_label = call::format_call_duration(*elapsed.read());
+    let outcome_label = start_outcome
+        .read()
+        .as_ref()
+        .filter(|o| !o.is_started())
+        .map(|o| o.describe());
+
+    // 时长 ticker：走通用基建 `use_ticker`（单例 use_future + 卸载取消）。
+    //
+    // ⚠️ 此前这里在渲染函数体内 `if is_connected { spawn(loop) }`：
+    // `elapsed.set()` 触发重渲染，重渲染又 spawn 一条新的无限循环，形成正反馈。
+    // 实测一通几分钟的通话把 elapsed 推到 8:47:38 并把主线程拖到假死（左侧
+    // 消息因此上不了屏）。周期循环现由基建统一托管，业务只留「每秒推进」这段
+    // 纯逻辑 —— 结构上杜绝重复 spawn，不靠调用方"记得别在渲染体里 spawn"。
+    //
+    // 非 Connected 态不 break：`advance_elapsed` 在 Idle/Dialing 下恒归零，
+    // 同一 ticker 继续服务下一通通话，不残留旧读数。
+    let tick_dialer = dialer;
+    let mut tick_elapsed = elapsed;
+    crate::hooks::use_ticker(1_000, move || {
+        let state = tick_dialer.read().state().clone();
+        let current = *tick_elapsed.read();
+        tick_elapsed.set(call::advance_elapsed(&state, current));
+    });
+
+    // 控制按钮：麦克风 / 声音 / 挂断
+    let mut controls_mic = controls;
+    let mut mic_for_toggle = mic;
+    let mut notice_for_mic = notice;
+    let toggle_mic = move |_| {
+        let now_on = controls_mic.write().toggle_mic();
+        let applied = mic_for_toggle
+            .write()
+            .as_mut()
+            .map(|c| c.set_mic_enabled(now_on))
+            .unwrap_or(false);
+        if !applied && !now_on {
+            // 设不到轨道 = 麦克风没真的静音，不许在 UI 上假装已关
+            notice_for_mic.set(Some("麦克风开关未能生效：没有可用音频轨".to_string()));
+        }
+    };
+
+    let mut controls_speaker = controls;
+    let mut player_for_mute = player;
+    let mut notice_for_speaker = notice;
+    let toggle_speaker = move |_| {
+        let now_on = controls_speaker.write().toggle_speaker();
+        match player_for_mute.write().as_ref() {
+            Some(shared) => {
+                // 静音只改 gain，不碰队列与正在播的 source（AC4：不丢块、不打断）
+                shared.borrow_mut().set_output_muted(!now_on);
+            }
+            None => notice_for_speaker.set(Some("声音开关：播放器尚未建立".to_string())),
+        }
+    };
+
+    // 挂断：**独立于停止采集**（AC2）。走 `stop_all` 会连播放器一起收掉，
+    // 所以这里不复用它 —— 挂断只结束通话、保留本地语音能力。
+    let mut dialer_for_hangup = dialer;
+    let mut ws_for_hangup = ws_router;
+    let mut ws_hook_for_hangup = ws;
+    let badge_for_hangup = badge;
+    let elapsed_for_hangup = elapsed;
+    let running_for_hangup = running;
+    let controls_for_hangup = controls;
+    let mut notice_for_hangup = notice;
+    let agent_for_hangup = agent_id.clone();
+    let hang_up = move |_| {
+        let should_send = dialer_for_hangup.write().begin_hang_up();
+        let agent = agent_for_hangup.clone();
+        let mut dialer_after = dialer_for_hangup;
+        let mut badge_after = badge_for_hangup;
+        let mut elapsed_after = elapsed_for_hangup;
+        let mut running_after = running_for_hangup;
+        let mut controls_after = controls_for_hangup;
+        let mut notice_after = notice_for_hangup;
+        if should_send {
+            // ⚠️ 在 HTTP 往返**之前**同步断开 WS：先丢上行 router，再调基建
+            // close()（解绑 onclose / drop sender / ws.close）。这样后端收到
+            // /call/end 主动关连时前端已无 onclose 回调 —— "断线收尾"不会与
+            // "挂断收尾"重复跑。基建 close() 幂等且同时释放 sender，下行消费
+            // task 的 recv() 返回 None 自然收尾（不再泄漏）。
+            ws_for_hangup.set(None);
+            ws_hook_for_hangup.close();
+            elapsed_after.set(0);
+            controls_after.write().reset();
+            running_after.set(false);
+            spawn(async move {
+                let result = call::http_call_end(&agent).await;
+                let failed = result.is_err();
+                dialer_after.write().complete_hang_up(result.map_err(|e| {
+                    tracing::warn!(error = ?e, "挂断请求失败");
+                    e
+                }));
+                // 徽标与状态同一处推进：先 sync（Idle 下不清），再 mark
+                badge_after.write().sync_with(dialer_after.read().state());
+                if failed {
+                    let msg = dialer_after
+                        .read()
+                        .notice()
+                        .map(str::to_string)
+                        .unwrap_or_else(|| "挂断失败".to_string());
+                    notice_after.set(Some(msg.clone()));
+                    badge_after
+                        .write()
+                        .mark_hang_up(format!("{msg}（本地已断开）"));
+                } else {
+                    badge_after.write().mark_hang_up("已挂断");
+                }
+            });
+        } else {
+            notice_for_hangup.set(Some("当前不在通话中".to_string()));
+        }
+    };
+
+    // 容器外观：内嵌档占满输入区宽度、去掉浮层阴影；浮层档维持原 22rem 卡片。
+    // 两档共用同一份面板内容与状态机，差异**只在容器 class**。
+    let panel_class = if embedded {
+        "w-full rounded-xl border border-zinc-700/70 bg-base-100/95 p-4 flex flex-col gap-3 text-base-content"
+    } else {
+        "w-[22rem] rounded-xl border border-zinc-700/70 bg-zinc-900/85 shadow-xl backdrop-blur-sm p-4 flex flex-col gap-3 text-zinc-300"
+    };
+
+    rsx! {
+        div { class: panel_class,
+
+            // ── 头部：状态 + 时长 ──
+            div { class: "flex items-center justify-between",
+                div { class: "flex items-center gap-2",
+                    span {
+                        class: if is_connected {
+                            "inline-block w-2 h-2 rounded-full bg-emerald-400"
+                        } else if is_dialing {
+                            "inline-block w-2 h-2 rounded-full bg-amber-400 animate-pulse"
+                        } else {
+                            "inline-block w-2 h-2 rounded-full bg-zinc-500"
+                        },
+                    }
+                    span { class: "text-sm font-medium text-zinc-100", "{dial_state_label}" }
+                }
+                span { class: "font-mono text-sm text-zinc-300", "{duration_label}" }
+            }
+
+            // ── 已挂断徽标（展示层事实，与 DialState 联动清空）──
+            if let Some(label) = badge_label {
+                div { class: "rounded-lg border border-zinc-600/60 bg-zinc-800/60 px-3 py-1.5 text-xs text-zinc-400",
+                    "{label}"
+                }
+            }
+
+            // ── 主按钮：一次手势完成整链（唯一启动入口）──
+            if *starting.read() {
+                // 授权弹窗期间给出明确的「启动中」反馈，杜绝连点重入。
+                button {
+                    class: "w-full rounded-lg bg-emerald-800/60 text-emerald-100/70 text-base font-medium py-3 cursor-wait",
+                    disabled: true,
+                    "启动中…"
+                }
+            } else if !*running.read() {
+                button {
+                    class: "w-full rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-base font-medium py-3 transition-colors",
+                    onclick: start_call,
+                    "开始通话"
+                }
+            } else {
+                // ── 控制面板：麦克风 / 声音 / 挂断 ──
+                div { class: "grid grid-cols-3 gap-2",
+                    button {
+                        class: if controls_now.mic_on() {
+                            "rounded-lg border border-emerald-600/70 bg-emerald-600/15 py-2 text-xs text-emerald-300 hover:bg-emerald-600/25"
+                        } else {
+                            "rounded-lg border border-zinc-600/70 bg-zinc-800/60 py-2 text-xs text-zinc-400 hover:bg-zinc-700/60"
+                        },
+                        onclick: toggle_mic,
+                        if controls_now.mic_on() { "🎤 麦克风开" } else { "🔇 麦克风关" }
+                    }
+                    button {
+                        class: if controls_now.speaker_on() {
+                            "rounded-lg border border-emerald-600/70 bg-emerald-600/15 py-2 text-xs text-emerald-300 hover:bg-emerald-600/25"
+                        } else {
+                            "rounded-lg border border-zinc-600/70 bg-zinc-800/60 py-2 text-xs text-zinc-400 hover:bg-zinc-700/60"
+                        },
+                        onclick: toggle_speaker,
+                        if controls_now.speaker_on() { "🔊 声音开" } else { "🔈 声音关" }
+                    }
+                    button {
+                        class: "rounded-lg border border-rose-600/70 bg-rose-600/15 py-2 text-xs text-rose-300 hover:bg-rose-600/25",
+                        onclick: hang_up,
+                        "挂断"
+                    }
+                }
+            }
+
+            // ── 当前绑定任务（可点跳转）──
+            if let Some((project_id, task_id)) = call_binding.clone() {
+                button {
+                    class: "truncate rounded-lg border border-zinc-700/60 bg-zinc-800/50 px-3 py-1.5 text-left text-xs text-sky-300 hover:bg-zinc-700/50",
+                    title: "打开本次通话任务",
+                    onclick: move |_| {
+                        if let Some(on_navigate) = on_navigate {
+                            on_navigate.call(task_id.clone());
+                        }
+                    },
+                    "任务 {task_id}"
+                    span { class: "ml-1 text-zinc-500", "（{project_id}）" }
+                }
+            }
+
+            // ── 失败原因 / 提示（三条失败路径都在这里可见）──
+            if let Some(msg) = outcome_label.as_ref() {
+                div { class: "rounded-lg border border-rose-700/60 bg-rose-950/40 px-3 py-2 text-xs text-rose-300",
+                    "{msg}"
+                }
+            } else if let Some(msg) = notice.read().as_ref() {
+                div { class: "rounded-lg border border-amber-700/60 bg-amber-950/30 px-3 py-2 text-xs text-amber-300",
+                    "{msg}"
+                }
+            }
+
+            // ── 诊断行：回声/打断计数、上行帧、段号、档位 ──
+            // 与面板同屏但视觉降级：排「推帧有没有真出去」时这几项是唯一读数。
+            div { class: "flex flex-wrap items-center gap-x-2 gap-y-1 border-t border-zinc-800 pt-2 text-[11px] text-zinc-500",
+                span { "{state_label}" }
+                span { "{speak_label}" }
+                span { title: "TTS 播放期间被判为回声嫌疑并打标的次数", "回声 {bus.read().echo_count()}" }
+                span { title: "本地 L0 打断触发次数", "打断 {bus.read().barge_in_count()}" }
+                span { title: "上行二进制帧（音频）/ 文本帧（控制）计数",
+                    "上行 {ws_uplink_counts.0}/{ws_uplink_counts.1}" }
+                span { title: "采集段号：vad_end 重启后递增，两段交错时能看出来",
+                    "段 {mic_segment}" }
+                span { title: "采集档位：标准档 = vad_end 重启采集；降级档 = 单一连续采集",
+                    "{recorder_mode_label}" }
+                // 出声态读的是 `GainNode` 的真实取值（经 `is_output_muted`），
+                // 不是本地开关的期望值——「点了声音开但还是静音」必须能看出来。
+                span { title: "下行输出：读的是 GainNode 实际增益态，不是开关期望值",
+                    if output_muted { "下行静音" } else { "下行出声" } }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HIGH: f32 = 0.9;
+
+    /// 记录副作用的假 sink：用它断言「动作确实被消费」而不碰任何浏览器 API
+    struct RecordingSink {
+        stops: u32,
+        frames: Vec<BargeInFrame>,
+        /// VAD 边沿上行的控制帧（`vad_start` / `vad_end`）
+        controls: Vec<ControlKind>,
+    }
+
+    impl RecordingSink {
+        fn new() -> Self {
+            Self {
+                stops: 0,
+                frames: Vec::new(),
+                controls: Vec::new(),
+            }
+        }
+    }
+
+    /// 「谁先谁后」的记录型 sink（F2-3 的顺序断言载体）。
+    ///
+    /// 只用计数无法回答「停声在上行之前」——两次计数都为 1 时，反过来跑也成立。
+    /// 所以这里把两类事件按发生顺序压进同一个 `Vec`，顺序断言才有意义。
+    ///
+    /// `uplink_fails` 用来模拟「上行会失败」：它**不影响** `stop_playing` 的记录，
+    /// 这正是要证明的东西——停声不依赖上行结果。
+    struct OrderedSink {
+        events: Vec<&'static str>,
+        uplink_fails: bool,
+        /// 假装上行失败的次数（记录后被丢弃，模拟 fire-and-forget 的失败）
+        failed_uploads: u32,
+    }
+
+    impl OrderedSink {
+        fn new(uplink_fails: bool) -> Self {
+            Self {
+                events: Vec::new(),
+                uplink_fails,
+                failed_uploads: 0,
+            }
+        }
+    }
+
+    impl BusSink for OrderedSink {
+        fn stop_playing(&mut self) {
+            self.events.push("stop");
+        }
+
+        fn send_barge_in(&mut self, _frame: &BargeInFrame) {
+            self.events.push("barge_in");
+            if self.uplink_fails {
+                // 上行失败**只影响自己**：不 panic、不回滚、不影响已记录的 stop
+                self.failed_uploads += 1;
+            }
+        }
+
+        fn send_control(&mut self, kind: ControlKind) {
+            match kind {
+                ControlKind::VadStart => self.events.push("vad_start"),
+                ControlKind::VadEnd => self.events.push("vad_end"),
+                ControlKind::BargeIn => self.events.push("barge_in"),
+            }
+        }
+    }
+
+    impl BusSink for RecordingSink {
+        fn stop_playing(&mut self) {
+            self.stops += 1;
+        }
+
+        fn send_barge_in(&mut self, frame: &BargeInFrame) {
+            self.frames.push(frame.clone());
+        }
+
+        fn send_control(&mut self, kind: ControlKind) {
+            self.controls.push(kind);
+        }
+    }
+
+    fn run_high(bus: &mut VoiceBus, times: &[i64]) -> Vec<BusAction> {
+        let mut actions = Vec::new();
+        for &t in times {
+            actions.extend(bus.on_energy_frame(HIGH, t));
+        }
+        actions
+    }
+
+    /// 判据 P4 主干：**同一条用例里先断言标记存在、再断言打断计数为 0**。
+    ///
+    /// 拆成两条用例会出现「标记那条绿了、计数那条因为压根没走进打标分支也绿了」
+    /// 的假绿（V2 那轮踩过同类形态）。
+    #[test]
+    fn p4_echo_is_marked_but_never_triggers_barge_in() {
+        let mut bus = VoiceBus::new("sess-test");
+        bus.start_capture();
+        bus.set_tts_playing(true);
+
+        let actions = run_high(&mut bus, &[0, 100, 200, 300, 400, 500]);
+        let marks = actions
+            .iter()
+            .filter(|a| matches!(a, BusAction::EchoObserved(_)))
+            .count();
+
+        // ① 先证「打标确实发生了」——不然后半句毫无意义
+        assert_eq!(
+            marks, 1,
+            "TTS 播放中高能量 500ms 必须产出回声标记：{actions:?}"
+        );
+        assert_eq!(bus.echo_count(), 1, "回声计数应同步 +1（红线 4 要求上报）");
+        // ② 再证「没据此打断」
+        assert_eq!(
+            bus.barge_in_count(),
+            0,
+            "回声标记绝不得转成 barge_in（红线 4）"
+        );
+    }
+
+    /// P4 加强：整段过程**一帧 SendBargeIn 都没出现过**（不只看计数），
+    /// 且经 sink 落地后确实没有停止播放的副作用。
+    #[test]
+    fn p4_no_barge_in_frame_emitted_while_echo_suspected() {
+        let mut bus = VoiceBus::new("sess-test");
+        bus.set_tts_playing(true);
+        let mut sink = RecordingSink::new();
+
+        let mut frames = 0;
+        for t in (0..=1_000).step_by(100) {
+            let actions = bus.on_energy_frame(HIGH, t);
+            frames += actions
+                .iter()
+                .filter(|a| matches!(a, BusAction::SendBargeIn(_)))
+                .count();
+            dispatch_actions(&actions, &mut sink);
+        }
+
+        assert_eq!(frames, 0, "默认策略下不得发出任何 barge_in 帧");
+        assert_eq!(sink.frames.len(), 0, "sink 侧同样不得收到打断帧");
+        assert_eq!(sink.stops, 0, "回声嫌疑不得停播（否则等于变相打断）");
+        assert!(bus.echo_count() >= 1, "但回声必须被标出来（否则等于留白）");
+    }
+
+    /// 判据 P5：barge_in 触发后采集器仍是 Recording。
+    ///
+    /// 用「戴耳机 / 已标定」的策略（`interrupt_during_tts = true`）走到打断分支，
+    /// 这样打断是**真的发生了**，P5 才有意义。
+    #[test]
+    fn p5_recorder_still_recording_after_real_barge_in() {
+        let policy = VoicePolicy {
+            interrupt_during_tts: true,
+        };
+        let mut bus = VoiceBus::with(VadConfig::default(), policy, "sess-test");
+        bus.start_capture();
+        bus.set_tts_playing(true);
+
+        let actions = run_high(&mut bus, &[0, 100, 200]);
+        let mut sink = RecordingSink::new();
+        dispatch_actions(&actions, &mut sink);
+
+        assert_eq!(sink.stops, 1, "允许打断时必须先停播（不留尾音）");
+        assert_eq!(sink.frames.len(), 1, "允许打断时必须发出 barge_in 帧");
+        assert_eq!(bus.barge_in_count(), 1);
+        // 红线 2：控制帧只有两个标量，没有任何音频字节字段
+        assert_eq!(sink.frames[0].session_id, "sess-test");
+        assert_eq!(sink.frames[0].at_ms, 200);
+        assert_eq!(
+            bus.recorder_state(),
+            RecorderState::Recording,
+            "打断后不得闭麦：用户打断是为了接着说（P5）"
+        );
+    }
+
+    /// L0 时序断言：StopPlaying **必须排在** SendBargeIn 之前
+    #[test]
+    fn l0_stop_playing_precedes_barge_in() {
+        let policy = VoicePolicy {
+            interrupt_during_tts: true,
+        };
+        let mut bus = VoiceBus::with(VadConfig::default(), policy, "s");
+        bus.set_tts_playing(true);
+        let actions = run_high(&mut bus, &[0, 100, 200]);
+
+        let stop_idx = actions
+            .iter()
+            .position(|a| *a == BusAction::StopPlaying)
+            .expect("应有停播动作");
+        let barge_idx = actions
+            .iter()
+            .position(|a| matches!(a, BusAction::SendBargeIn(_)))
+            .expect("应有打断帧");
+        assert!(stop_idx < barge_idx, "先停播再发帧：{actions:?}");
+    }
+
+    /// 没在播放时，开口不该产生任何打断动作（没有可打断的对象）
+    #[test]
+    fn vad_start_without_playback_emits_no_barge_in() {
+        let policy = VoicePolicy {
+            interrupt_during_tts: true,
+        };
+        let mut bus = VoiceBus::with(VadConfig::default(), policy, "s");
+        let actions = run_high(&mut bus, &[0, 100, 200]);
+
+        assert!(actions.contains(&BusAction::VadStart));
+        assert_eq!(bus.barge_in_count(), 0, "没在说话就没有打断对象");
+    }
+
+    /// 播放结束后不再打回声标：随后的真实说话不能被误标
+    #[test]
+    fn echo_detection_stops_when_playback_ends() {
+        let mut bus = VoiceBus::new("s");
+        bus.set_tts_playing(true);
+        run_high(&mut bus, &[0, 100, 200]);
+        bus.set_tts_playing(false);
+
+        let before = bus.echo_count();
+        run_high(&mut bus, &[300, 400, 500, 600, 700]);
+        assert_eq!(bus.echo_count(), before, "播放结束后不得继续打回声标");
+    }
+
+    /// 一次完整来回：开口 → 停顿 → 再开口，采集器整段不闭麦
+    #[test]
+    fn capture_survives_multiple_turns() {
+        let policy = VoicePolicy {
+            interrupt_during_tts: true,
+        };
+        let mut bus = VoiceBus::with(VadConfig::default(), policy, "s");
+        bus.start_capture();
+        bus.set_tts_playing(true);
+
+        let mut sink = RecordingSink::new();
+        dispatch_actions(&run_high(&mut bus, &[0, 200]), &mut sink);
+        // 停顿：300ms 静默窗口
+        for t in [300, 400, 600] {
+            let actions = bus.on_energy_frame(0.001, t);
+            dispatch_actions(&actions, &mut sink);
+        }
+        // 第二次开口
+        dispatch_actions(&run_high(&mut bus, &[700, 900]), &mut sink);
+
+        assert_eq!(bus.barge_in_count(), 2, "两次开口各打断一次");
+        assert_eq!(
+            bus.recorder_state(),
+            RecorderState::Recording,
+            "多轮之后仍在采集"
+        );
+    }
+
+    // ─────────────── F2：控制帧真上行 ───────────────
+    //
+    // ⚠️ 这里断言的是**上游计数**，不是日志文本。host target 上 `spawn_local`
+    // 与 fetch 都不可用，所以真 HTTP 无法在单测里跑；能测的是「总线是否真的把
+    // 一条控制帧交给了上行通道」——`ControlUplink` / `BusSink` 就是为这件事
+    // 抽出来的接缝。真 HTTP 那一跳由 `api::voice::post_control_frame` 的
+    // 单测（报文形状）+ 联调覆盖。
+
+    /// F2-2：打断确实走到了上行**恰好一次**（计数断言，不是日志断言）
+    #[test]
+    fn f2_2_barge_in_reaches_uplink_exactly_once() {
+        let policy = VoicePolicy {
+            interrupt_during_tts: true,
+        };
+        let mut bus = VoiceBus::with(VadConfig::default(), policy, "sess-f2");
+        bus.start_capture();
+        bus.set_tts_playing(true);
+
+        let actions = run_high(&mut bus, &[0, 100, 200]);
+        let mut sink = OrderedSink::new(false);
+        dispatch_actions(&actions, &mut sink);
+
+        let barge_uploads = sink.events.iter().filter(|e| **e == "barge_in").count();
+        assert_eq!(
+            barge_uploads, 1,
+            "一次 L0 打断必须恰好上行一条控制帧：{:?}",
+            sink.events
+        );
+        assert_eq!(bus.barge_in_count(), 1, "本地计数同步 +1");
+    }
+
+    /// F2-3：**停声在前、上行在后**，且上行失败不影响已完成的停声。
+    ///
+    /// 这是红线 1 的可证伪形态：如果哪天有人把上行改成 `await` 再停声，
+    /// 事件顺序会变成 `[barge_in, stop]` 甚至只剩 `[barge_in]`，这条立刻红。
+    #[test]
+    fn f2_3_stop_precedes_uplink_and_upload_failure_does_not_block_stop() {
+        let policy = VoicePolicy {
+            interrupt_during_tts: true,
+        };
+        let mut bus = VoiceBus::with(VadConfig::default(), policy, "sess-f2");
+        bus.set_tts_playing(true);
+
+        let actions = run_high(&mut bus, &[0, 100, 200]);
+        // 让上行「失败」：若停声依赖上行结果，`stop` 就不会出现或会排在后面
+        let mut sink = OrderedSink::new(true);
+        dispatch_actions(&actions, &mut sink);
+
+        // 序列里还会有 `vad_start`：开口边沿本身就要上行（F2-5 的语义升级），
+        // 它排在 stop 之前是**正确的**——VAD 边沿由 VAD 判定产生，与是否打断无关。
+        // 这里要证的是 F2-3 本身：`stop` 必须出现在 `barge_in` **之前**。
+        let stop_idx = sink
+            .events
+            .iter()
+            .position(|e| *e == "stop")
+            .expect("停声必须发生（上行失败不得影响它）");
+        let barge_idx = sink
+            .events
+            .iter()
+            .position(|e| *e == "barge_in")
+            .expect("打断帧必须上行");
+        assert!(
+            stop_idx < barge_idx,
+            "顺序必须是「先同步停声、再异步上行」：{:?}",
+            sink.events
+        );
+        assert_eq!(sink.failed_uploads, 1, "上行失败的记录也要留痕，不吞");
+    }
+
+    /// F2-5 ①：VAD 起点边沿现在会上行 `vad_start`
+    #[test]
+    fn f2_5_vad_start_is_uploaded() {
+        let mut bus = VoiceBus::new("sess-f2");
+        bus.start_capture();
+        // 不置 tts_playing：没有可打断对象，但**边沿仍要上行**
+        let actions = run_high(&mut bus, &[0, 100, 200]);
+        assert!(
+            actions.contains(&BusAction::VadStart),
+            "应有 vad start 边沿"
+        );
+
+        let mut sink = RecordingSink::new();
+        dispatch_actions(&actions, &mut sink);
+
+        assert_eq!(
+            sink.controls,
+            vec![ControlKind::VadStart],
+            "VAD 起点必须上行 vad_start（后端 vad_starts() 计数等这个）"
+        );
+    }
+
+    /// F2-5 ②：VAD 终点边沿会上行 `vad_end`，且**本地不触发打断**
+    #[test]
+    fn f2_5_vad_end_is_uploaded_without_local_interrupt() {
+        let mut bus = VoiceBus::new("sess-f2");
+        bus.start_capture();
+
+        let mut sink = RecordingSink::new();
+        // 开口（会上行 vad_start）
+        dispatch_actions(&run_high(&mut bus, &[0, 200]), &mut sink);
+        // 静默默认窗口 300ms → 产出 vad stop 边沿
+        for t in [300, 400, 700] {
+            let actions = bus.on_energy_frame(0.001, t);
+            dispatch_actions(&actions, &mut sink);
+        }
+
+        assert_eq!(
+            sink.controls,
+            vec![ControlKind::VadStart, ControlKind::VadEnd],
+            "开口与停顿各上行一条，顺序即发生顺序"
+        );
+        // 语义不变的部分：VAD 边沿**不**触发本地打断
+        assert_eq!(sink.stops, 0, "VAD 边沿不得停播（本地不打断）");
+        assert!(sink.frames.is_empty(), "VAD 边沿不得产出 barge_in 帧");
+        assert_eq!(bus.barge_in_count(), 0, "本地打断计数保持 0");
+    }
+
+    /// F2-4 复核（本单未改回声判定，但要求它仍绿）：回声标记**不**上行任何控制帧。
+    ///
+    /// 与既有 `p4_*` 用例的分工：那两条守总线侧的 `barge_in_count`，这条守
+    /// **上行侧**——即使将来有人在 `dispatch_actions` 里给 `EchoObserved` 加分支，
+    /// 也会在这里红。
+    #[test]
+    fn f2_4_echo_never_reaches_any_uplink() {
+        let mut bus = VoiceBus::new("sess-f2");
+        bus.set_tts_playing(true);
+        let mut sink = RecordingSink::new();
+
+        for t in (0..=1_000).step_by(100) {
+            let actions = bus.on_energy_frame(HIGH, t);
+            dispatch_actions(&actions, &mut sink);
+        }
+
+        assert!(bus.echo_count() >= 1, "回声必须先真的被标出来");
+        assert!(
+            sink.frames.is_empty(),
+            "回声不得上行 barge_in：{:?}",
+            sink.frames
+        );
+        assert_eq!(sink.stops, 0, "回声不得停播");
+        // ⚠️ 显式登记一条**已知且有意保留**的观测事实（不是漏掉）：
+        // TTS 播放期间的高能量，除了打回声标，VAD 自己也会判出一次开口边沿，
+        // 于是会上行一条 `vad_start`。两个判定互相独立：
+        //   - 回声检测回答「这段高能量是不是机器自己的声音」→ 只打标，不打断；
+        //   - VAD 回答「现在有没有人在说」→ 边沿上行（F2-5 要求）。
+        // 本单只加上行、不改判定，所以这条边沿照传。它的代价是后端的
+        // `vad_starts()` 会被回声污染——已作为待裁项写进交付说明，不在本单擅改。
+        assert_eq!(
+            sink.controls,
+            vec![ControlKind::VadStart],
+            "回声期间 VAD 仍会判一次开口边沿并上行（已知、有意保留；待裁项）"
+        );
+    }
+}

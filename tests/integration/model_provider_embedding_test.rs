@@ -20,14 +20,20 @@ use sqlx::SqlitePool;
 /// 清理启用态，才能拿到确定性的「首个/第二个」创建场景。
 static EMBEDDING_STATE_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// 生命周期用例的夹具用了带 base_url 的远程厂商
+///
+/// 为什么不用 FastEmbed：它是本地引擎，**当前没有任何已接入实现**，矩阵已如实判其
+/// 无能力（`pkg::provider::supports_capability`），创建会被 400 拒掉。本套件测的是
+/// 「创建不阻塞 / 切换语义」这一组业务规则，与厂商无关，故改用有实现的厂商 +
+/// 一个必然连不上的根地址（这些用例不触发真实网络往返）。
 fn embedding_req(name: &str) -> CreateModelProviderRequest {
     CreateModelProviderRequest {
         name: name.to_string(),
-        provider_type: ProviderType::FastEmbed,
+        provider_type: ProviderType::Custom,
         capability: ModelCapability::Embedding,
-        model_name: "BAAI/bge-small-en-v1.5".to_string(),
-        api_key: String::new(),
-        base_url: None,
+        model_name: "text-embedding-3-small".to_string(),
+        api_key: "test-key".to_string(),
+        base_url: Some("http://127.0.0.1:9/v1".to_string()),
         description: None,
         max_context_length: None,
         recommended_context_length: None,
@@ -38,6 +44,8 @@ fn embedding_req(name: &str) -> CreateModelProviderRequest {
         api_flavor: None,
         // Embedding 无推理强度概念：走缺省（= 能力开关关闭）
         thinking_intensity: None,
+        // Embedding 无音色概念：走缺省
+        voice: None,
     }
 }
 

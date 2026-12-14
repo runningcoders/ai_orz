@@ -104,12 +104,6 @@ pub fn to_llm_schema(mut schema: Value) -> Value {
 /// 没有可套用的「装饰符号」语义，从源头消除这种泛化。
 pub const CALL_INTENT_KEY: &str = "internal_intent";
 
-/// 附注长度上限（字符）
-///
-/// 它会进 JSONL 调用日志、思考轨迹，以及后续的检索索引——长文本只会
-/// 稀释检索信号，且每次历史回放都要重发一遍。
-const CALL_INTENT_MAX_CHARS: usize = 120;
-
 /// 给工具参数 schema 注入通用附注字段（幂等）
 ///
 /// 必须在 schema 里**声明**，不能只靠提示词：12 个内置工具开了
@@ -132,7 +126,7 @@ pub fn inject_call_intent(parameters: &mut Value) {
     props.entry(CALL_INTENT_KEY).or_insert_with(|| {
         serde_json::json!({
             "type": "string",
-            "description": "一句话说明这次调用要达成什么（给人看，不是业务参数；≤120 字）。写目的与预期产出，不要复述工具名。"
+            "description": "以第一人称、口语化地说明你这一步要做什么、为什么。它会显示在工具调用面板与思考轨迹里，也会被当作语音口播念出来。像跟人说话一样自然，能一句话说清就一句话；内容多就分句，一句一句说清楚。不要复述工具名，不要写成书面报告。"
         })
     });
 }
@@ -140,7 +134,7 @@ pub fn inject_call_intent(parameters: &mut Value) {
 /// 取出并移除参数里的调用附注
 ///
 /// 只认字符串；空串、非字符串、缺失一律返回 `None`（附注是锦上添花，
-/// 任何异常形态都不能影响调用本身）。超长按字符截断。
+/// 任何异常形态都不能影响调用本身）。**不截断、不加工**，只去首尾空白。
 pub fn take_call_intent(args: &mut Value) -> Option<String> {
     let raw = args.as_object_mut()?.remove(CALL_INTENT_KEY)?;
     normalize_intent(&raw)
@@ -151,21 +145,17 @@ pub fn read_call_intent(args: &Value) -> Option<String> {
     normalize_intent(args.get(CALL_INTENT_KEY)?)
 }
 
-/// 附注归一：非字符串 / 空白 → `None`，超长按字符截断
+/// 附注归一：非字符串 / 空白 → `None`，其余只去首尾空白后原样返回
+///
+/// **不做长度截断**：它的三处消费方（工具调用面板、思考轨迹、语音播报）
+/// 都是「完整一句」比「半句加省略号」更好用；凝练由提示词约束（见
+/// [`inject_call_intent`] 的 description 与 System 提示词 §5），不由代码兜底。
 fn normalize_intent(raw: &Value) -> Option<String> {
     let text = raw.as_str()?.trim();
     if text.is_empty() {
         return None;
     }
-    let mut out = String::new();
-    for (i, c) in text.chars().enumerate() {
-        if i >= CALL_INTENT_MAX_CHARS {
-            out.push('…');
-            break;
-        }
-        out.push(c);
-    }
-    Some(out)
+    Some(text.to_string())
 }
 
 // ==================== function.name 收敛 ====================

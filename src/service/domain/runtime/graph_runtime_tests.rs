@@ -189,6 +189,8 @@ fn retrieval_state_accumulates_terms_and_rounds() {
 fn graph_runtime_public_surface_is_registered() {
     const REGISTERED: &[&str] = &[
         "new",
+        "strength_slot",
+        "carry_strength_to_new_round",
         "queried_terms",
         "record_queried_terms",
         "discovery_rounds",

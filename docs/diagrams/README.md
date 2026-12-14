@@ -4,6 +4,36 @@
 
 > 更新方式：重新生成后**覆盖同名文件**即可；不要引用外部 CDN、不要把图拆成多文件。
 
+### ⚠️ 图纸母本（candidate.json）不在仓库内 —— 改图形必须同时改母本
+
+本目录只存**产物 HTML**，绘图源（`candidate.json`）历来留在工作区。这带来一个
+**不报错的腐坏路径**，已在 2026-12-12 的「反射模式 → 专注模式」改名中实证：
+
+> 当轮为了快，直接手改了 5 张 HTML 里的措辞（`<title>` / `<h1>` / 正文描述句），
+> 母本没同步。产物当时是对的，门禁也全绿；但**下一次从母本重编译会静默回滚**
+> 这批改名——不报错、不告警、`archify check` 依然 pass。
+
+2026-12-13 复核结论（逐张实测）：
+
+- `ai-orz-reflex.html`：母本已回填标题措辞，重编译产物与入库文件
+  **逐字节一致**（871,076 B，sha256 `63c250f2f6ba…`）⇒ 该图已自洽；
+  回填后的母本存放在项目的 `workspace/diagram-sources/ai-orz-reflex.candidate.json`。
+- `architecture` / `frontend` / `messaging` / `think-path` 四张：盘上现存母本
+  **比入库产物更旧**（`meta.repository.revision` 分别停在 `40d57819` / `241dc1a4`，
+  而入库产物是 `5613feec`；`think-path` 母本里 `cerebellum_router` 的 sublabel
+  仍是已删除的「浅答成本门 · 入口门与池已删」，证据路径也还是协议下沉前的
+  `src/service/dao/cerebellum/client.rs`）。⇒ **这四张图目前无法从现存母本复现**，
+  再次编译会同时丢掉改名与 2026-12-12 图纸笔的删门说明。
+
+因此改图形时按下面任一条执行，且**必须在提交说明里写明用的是哪条**：
+
+1. **有母本**：先改母本，再从母本重编译，最后用 `cmp` 对入库文件做逐字节比对；
+2. **母本缺失或过期**：从入库 HTML 逆向重建母本（先例见「视觉可读性专项」那节的
+   `tool-context`），重建后同样做 `cmp` 自证，并把重建出的母本一并留档。
+
+**只改 HTML 不改母本，等于给下一次重编译埋一个静默回滚点。** 这条不靠自觉：
+判据是「重编译后的 `cmp` 是否逐字节一致」，不一致就说明母本没跟上。
+
 ---
 
 ## 一、一张图一个抽象层级
@@ -12,16 +42,16 @@
 - **专题图**回答「这个子系统的能力线、链路过哪几层、口径是多少」（组件级 + 时序混合）。
 - 不把子系统塞进总图：总图连 8 个业务域都只用一行字概括，单拆某一个会破坏层级一致性。
 
-## 二、清单（19 张）
+## 二、清单（20 张）
 
 | 文件 | 层级 | 讲什么 | 视图 | 对应知识库模块 |
 |---|---|---|---|---|
 | [ai-orz-architecture.html](./ai-orz-architecture.html) | 容器级总图 | 三级 workspace、四层单向调用、存储与外部系统、认知架构分层 | 主请求路径 / 异步与 Agent 运行时 / 持久化 | 00-总览与架构 |
-| [ai-orz-think-path.html](./ai-orz-think-path.html) | 组件级 | 两阶段唤醒 → 小脑决策契约（entry_gate / entry_pool / chain_reply, close_default）→ 思考中注入新输入（两层判据：结构同上下文 + 小脑 Choice 多选相关性 → 再小脑 Pick 二选一判意图偏移 reinterpret/supplement；无时间窗、双向缓存、降级放行；循环分批 + token 预算总账）→ 三层预算循环（跨周期 RoundCollected 收集）→ 七相位图引擎 → 两段式落盘（增量 + 收尾，TraceFinishGuard 五条退出路径兜底 close 行）→ 前端时间线 → 专注浮层实时（RunObserver 骨架事件经 FocusLiveConsumer 出 SSE）；轨迹查询走 `.jsonl.idx` 旁车索引（索引过滤 + seek 命中行），返回契约为 PagedResult（items + total，total 取自索引命中数），作用域新增 `without_project` 无项目口径（带 ctx.project_id 时拒绝）；含思考强度判相对偏移、先验与兜底分离；小脑判定在每个出口写穿思考轨迹（七类出口、detail 承接场景上下文）| 一轮思考 / 两阶段唤醒 / 轨迹链路 / 认知分层 | 02-Agent运行时 |
+| [ai-orz-think-path.html](./ai-orz-think-path.html) | 组件级 | 两阶段唤醒 → 小脑决策点（summary_gate / chain_reply / memory_relevance / inbox 两层 / reflex_decision / thinking_strength；意图前置门与唤醒浅答门已于 2026-12-12 删除）→ 思考中注入新输入（两层判据：结构同上下文 + 小脑 Choice 多选相关性 → 再小脑 Pick 二选一判意图偏移 reinterpret/supplement；无时间窗、双向缓存、降级放行；循环分批 + token 预算总账）→ 三层预算循环（跨周期 RoundCollected 收集）→ 七相位图引擎 → 两段式落盘（增量 + 收尾，TraceFinishGuard 五条退出路径兜底 close 行）→ 前端时间线 → 专注浮层实时（RunObserver 骨架事件经 FocusLiveConsumer 出 SSE）；轨迹查询走 `.jsonl.idx` 旁车索引（索引过滤 + seek 命中行），返回契约为 PagedResult（items + total，total 取自索引命中数），作用域新增 `without_project` 无项目口径（带 ctx.project_id 时拒绝）；含思考强度判相对偏移、先验与兜底分离；小脑判定在每个出口写穿思考轨迹（七类出口、detail 承接场景上下文）| 一轮思考 / 两阶段唤醒 / 轨迹链路 / 认知分层 | 02-Agent运行时 |
 | [ai-orz-tools.html](./ai-orz-tools.html) | 组件级 | CoreTool 三协议路由（Builtin / HTTP / MCP）+ 工具级凭据契约与身份注入 + 策略判定（脚本注册表：`policy_sets` / `rule_fragments` 双 `kind='script'`，进程级注册表，无静态兜底）与六态授权 + 技能包装配 | 三层调用 / 策略与授权 / 注册与装配 | 06-工具与技能 |
 | [ai-orz-tool-context.html](./ai-orz-tool-context.html) | 组件级 | 工具调用中的上下文（身份）数据流转：声明（`CredentialKind` 的 `UserInfo` / `AgentInfo` 两个非凭据变体 + `field` 白名单 + `binding` 四注入点）→ 解析（`is_identity` 二元分派 + 未命中按来源分叉）→ 注入（`check` 注入 + `base_env` 九键末位硬 insert）→ 使用（git 子进程 4 个 `GIT_*` / commit-msg hook） | 四层主链路 / 失败语义分叉 / 注入与优先级 / 落点实证 | 06-工具与技能 |
 | [ai-orz-aop.html](./ai-orz-aop.html) | 组件级 | pkg/aop 六 Trait + Registry 单例 + 14 类业务消费者（20 处注册 / 10 Sync + 10 Async）+ 3 类 tick 生产者 + context_carrier 贯穿 | 一次事件流转 / 启动顺序 / 生产者与兜底 | 10-异步基建(AOP) |
-| [ai-orz-reflex.html](./ai-orz-reflex.html) | 组件级 | 反射模式：上行刺激（有界 512、满则丢最旧的开放结构）→ 来源分流纯函数（三来源→旁路大脑，其余→脚本快反射）→ 常驻 tick 会话（一轮 drain 一批积压帧、单帧异常隔离）→ 动态脚本 `decide` **每批唯一决策**（一拍积压帧整批输入、动作列表输出；必要时把小脑当子调用问一次：答案回填同批重放、超时走兜底动作）→ 协议查表把 `action_key` 翻译成输入步骤（声明式 IDL，新游戏零代码）→ 工具执行（Lightweight 档：跳 AOP 打点与失败 trace_ref，不改决策）→ Reflex 生命周期（prepare → execute → finish，与标准唤醒共用同一套规格与通用上下文）；trace 按 3 秒抽样，变化帧 / 脚本自标 `needs_reflection` / 错误帧额外落盘并推 SSE；三条硬前提：input topic 同步不排队不重试、会话表封在宿主私有字段、监督者以模式位为唯一期望态只补不复活 | 五段主链路 / 脚本+小脑+大脑三层 / 三型关键帧 / 载体分工 | 02-Agent运行时 |
+| [ai-orz-reflex.html](./ai-orz-reflex.html) | 组件级 | 专注模式：上行刺激（有界 512、满则丢最旧的开放结构）→ 来源分流纯函数（三来源→旁路大脑，其余→脚本快反射）→ 常驻 tick 会话（一轮 drain 一批积压帧、单帧异常隔离）→ 动态脚本 `decide` **每批唯一决策**（一拍积压帧整批输入、动作列表输出；必要时把小脑当子调用问一次：答案回填同批重放、超时走兜底动作）→ 协议查表把 `action_key` 翻译成输入步骤（声明式 IDL，新游戏零代码）→ 工具执行（Lightweight 档：跳 AOP 打点与失败 trace_ref，不改决策）→ Reflex 生命周期（prepare → execute → finish，与标准唤醒共用同一套规格与通用上下文）；trace 按 3 秒抽样，变化帧 / 脚本自标 `needs_reflection` / 错误帧额外落盘并推 SSE；三条硬前提：input topic 同步不排队不重试、会话表封在宿主私有字段、监督者以模式位为唯一期望态只补不复活 | 五段主链路 / 脚本+小脑+大脑三层 / 三型关键帧 / 载体分工 | 02-Agent运行时 |
 | [ai-orz-memory.html](./ai-orz-memory.html) | 组件级 | 四层记忆（Core / Working / Short / Long）+ 两条 JSONL（writer + 旁车索引）+ 融合分排序 + 短期记忆索引分层 + 睡眠沉淀（图谱 / 技能 / Soul 三层归位） | 四层记忆 / 存储面 / 检索与沉淀 | 03-记忆系统 |
 | [ai-orz-ontology.html](./ai-orz-ontology.html) | 组件级 | 受控词表 TBox + 属性定义与门闩 + 骨架三元组 + 漂移与有效性治理（口径与现网 `get_ontology_drift_dashboard` / `get_property_effectiveness` 同源） | 读侧链路 / 写入门闩 / 治理面 | 00-总览与架构 |
 | [ai-orz-org-federation.html](./ai-orz-org-federation.html) | 组件级 | 多级组织 + UserRole 并查集继承 + JWT 双模式 + 身份凭证 + 配对码建联与跨组织签名 | 组织与角色 / 认证与凭证 / 联邦组网 | 01-组织与权限 |
@@ -35,6 +65,7 @@
 | [ai-orz-infra.html](./ai-orz-infra.html) | 组件级 | 配置 → 连接池与迁移 → 路径与 JSONL（pkg/jsonl：writer + sidecar）→ 向量重建三档 → 后台任务 → 打包发布 | 启动与配置 / 运行期资源 / 构建与发布 | 12-基础设施与部署 |
 | [ai-orz-data-model.html](./ai-orz-data-model.html) | ER 图（表级） | 三族九表：身份 / 工作 / 知识图谱，字段取自现网 SQLite schema | 身份与组织 / 任务与消息 / 知识图谱三件套 | 13-数据模型 |
 | [ai-orz-testing.html](./ai-orz-testing.html) | 组件级 | fmt / clippy / test / docs_lint / inline-test-lint 五道门禁 + 护栏用例 | 门禁组合 / 测试分层 / 文档与索引 | 14-测试 |
+| [ai-orz-voice-call.html](./ai-orz-voice-call.html) | 组件级 | 语音五官：耳朵听（ASR 字节嗅探）· 嘴巴说（TTS SSE 分块）· 通话=专注项目下的新任务（一次点击整链 / 上行只发二进制 / 声音开关走 GainNode）· 资源生命周期托管（WS + 周期器 + SSE 统一走 hooks 基建） | 通话主链路 / 音频数据面 / 资源生命周期 | 11-前端应用 |
 
 ## 三、阅读顺序
 
@@ -1461,3 +1492,90 @@ frontend 几何：`properCrossings=0 / resolvedCrossovers=1 / maxBends=3 / route
 **存活体检（不可省）**：19 张图 evidence 路径 **240 条**全部命中（`MISSING_TOTAL = 0`，本轮修复 think-path 的 1 条既有 MISSING）。
 
 **未做人眼视觉复核**：只跑自动化四道门禁 + 回读 composition 信号。
+
+### 2026-12-12 增量同步（2 张重渲染：architecture / think-path，revision → `5613feec`）
+
+**本批主题**：两件事同批落地 —— ①**删除小脑的两个成本门**（`intent_gate` 意图前置门 313 行 + 测试 512 行、`wake_gate` 唤醒后浅答门 329 行 + 测试 640 行）及其唯一产物 `force_intensity` 绝对强度通道（6 处）；②**provider 能力矩阵从「按厂商白名单」纠正为「按协议登记」**（`JevProvider` → `SystemOneProvider`，`decision_provider()` 改为 `Jev | Qwen`），并补 update 的「类型 × 能力」校验、前端提供商类型下拉改矩阵驱动。
+
+**求交基数与来源命令**：`git diff --no-renames --name-only origin/main...HEAD` = **111** 条（PR 全量，含本批新增的 4 笔提交；未提交改动已归零）。图内路径集从每张 HTML 的 `archify-source-evidence-data` 的 `nodes{}` 展开（不是 `sources[]`）。19 张图合计 evidence **336 条**。
+
+| 图 | 全量 touched | 档位 | 一句话理由 |
+|---|---|---|---|
+| **think-path** | 7 | **真需刷** | ①`cerebellum_router` 组件的**唯一证据路径就是本批删除的** `legacy_awaken/wake_gate.rs`；②`cerebellum` / `cortex` 两条证据指向 `0672ac81` 迁走的 `dao/cerebellum/client.rs` / `dao/cortex/native/http.rs`（既有腐坏）；③卡片「小脑决策契约与场景矩阵」的场景排布句与本批删门直接冲突；④`think_loop` / `think_round/runner` / `think_trace` / `cerebellum_context` / `builder/default` 属组件级证据面更新 |
+| **architecture** | 5 | **真需刷** | `llm` 组件的证据 `src/service/dao/cortex/native/http.rs` 已随协议层下沉迁至 `src/pkg/provider/openai.rs`（既有腐坏，1 条 MISSING）+ `router.rs` / `dao/mod.rs` / `cortex/native/mod.rs` / `think_trace.rs` 四处证据面更新 |
+| task-project | 3 | 机械适配 | 命中 `think_loop.rs`（删 `force_intensity` 透传 3 行）、`router.rs`、`workspace/mod.rs`；该图主轴是任务 DAG 与项目容器，三处均在本图抽象层之下 |
+| frontend | 2 | 机械适配 | `workspace/mod.rs` + `router.rs`，本批未改前端路由注册形态与页面骨架 |
+| infra | 1 | 机械适配 | `dao/mod.rs` 一行模块挂载；本批未改存储 / 部署拓扑 |
+| memory | 1 | 机械适配 | `think_loop.rs` 的形参删除；记忆分层与索引机制未变 |
+| org-federation | 1 | 机械适配 | `router.rs` 路由注册；组织联邦边界未变 |
+| testing | 1 | 机械适配 | `frontend/src/components/mod.rs`；测试门禁口径未变（本批删测试已对账，见下） |
+| tools | 1 | 机械适配 | `think_loop.rs`；工具编排与策略授权未变 |
+| a2a / aop / data-model / messaging / ontology / reflex / schedule / search / stats / tool-context | 0 | 零命中 | 本批 111 条路径与这些图的 evidence 集无交集 |
+
+**本批改了什么（按图）**
+
+- **think-path（18 组件 / 17 连线 / 16 卡片 / 4 视图，几何 `0 / 2 / 0 / 1.0 / 60 / 0 / 0`，`minProjectedNodeTextPx = 6.73`）**：
+  - `cerebellum_router` 组件：`浅答成本门 · 入口门与池已删` → **`摘要门 / inbox / 反射 · 7 场景`**，证据从「已删除的 `wake_gate.rs`」换成 `legacy_awaken/summary_gate.rs` + `cerebellum_context.rs`（存活体检 3 MISSING → 0）。
+  - `cerebellum` 组件证据 `dao/cerebellum/client.rs` → `pkg/provider/systemone.rs`；`cortex` 组件证据 `dao/cortex/native/http.rs` → `pkg/provider/openai.rs`。
+  - 卡片「小脑决策契约与场景矩阵」：场景排布句由「先判有没有价值，再判要不要深聊」改为「这一次要做的判断」，并新增一条「2026-12-12：『值不值得分析』『要不要浅答』两扇成本门已删除——意图阶段已产出直答/强度偏移/检索裁剪，前置再问一次小脑属重复分流」。
+- **architecture（17 组件 / 18 连线 / 6 卡片 / 3 视图，几何 `0 / 2 / 0 / 1.0 / 24 / 0 / 0`，`minProjectedNodeTextPx = 6.33`）**：`llm` 组件证据 `src/service/dao/cortex/native/http.rs` → `src/pkg/provider/openai.rs`，label 补「协议层已下沉 pkg/provider」。组件 / 连线 / 卡片 / 视图数量零变更。
+
+**门禁（串行单进程，全部现测）**
+
+| 图 | validate | finalize（deliver / check / browser-check） | diagnostics | 产物 | sha256 前 16 |
+|---|---|---|---|---|---|
+| architecture | pass | pass / pass / pass | 0 | 866,980 B | `a7966c14f1ee5384` |
+| think-path | pass | pass / pass / pass | 0 | 878,027 B | `a55ab00011851800` |
+
+`--out-dir` 各独立（`diagrams-sync-r50/{architecture,think-path}/fin1`），未复用已绑定 browser 证据的旧目录；finalize 生成的 `*.delivery.json` 收据已清除，`docs/diagrams/*.json` 实测 **0**。几何与各自上一轮基线逐项持平：architecture `0 / 2 / 0 / 1.0 / 24 / 0 / 0`、think-path `0 / 2 / 0 / 1.0 / 60 / 0 / 0`。逐矩形坐标比对：architecture 58 个 `<rect>`、think-path 60 个，**坐标逐项相等（differing = 0）**，即本轮只改证据面与卡片文案，未动布局。
+
+**母本对齐**：architecture 复用 `diagrams-sync-r44`（其 `revision = 40d57819` 与仓内产物内嵌 evidence 的 `repository.revision` 逐字相等，组件集合一致）；think-path 复用 `diagrams-sync-r49`（其产物 sha256 与仓内现值 `63cc28a25ecbd75e…` 逐字相等）。两张均**改字段重编译，未从 HTML 逆向**。新 `revision = 5613feec08aed0217f90250e7decaefda93e18aa`（已推送、真实存在的 commit）。
+
+**入口三处已同步**：`docs/index.html`（think-path 的 desc 删「小脑决策契约」的旧表述，补「两扇成本门已删除」）、`docs/ARCHITECTURE.md`（图清单表 think-path 一行同步）、本节。
+
+**存活体检（不可省）**：19 张图 evidence 路径 **336 条**，MISSING **0**（本轮修复 4 条既有 MISSING：architecture 1 条、think-path 3 条）。
+
+**未做人眼视觉复核**：只跑自动化四道门禁 + 回读 composition 信号。
+
+### 2026-12-14 新增 1 张专题图 + 视觉重排（voice-call，revision → `4c290a2e`）
+
+**这一节是「新增」不是「重渲染」** —— 19 张里没有一张覆盖语音链路（`grep -i "voice|audio|call"` 零命中）。
+
+**判图基数**：`git diff --name-only origin/main...HEAD` = 161 条（PR 全量）。本批改动路径 7 条：`frontend/src/hooks/{use_ticker,use_web_socket,mod}.rs`、`frontend/src/components/voice/{call,mod}.rs`、`frontend/src/pages/workspace/{dock,mod}.rs`。
+
+**逐图判定（19 张全量重判，touched>0 全部列出）**
+
+| 图 | touched | 档位与理由 |
+|---|---|---|
+| ai-orz-frontend | 3 | **真需刷**：命中 `pages/workspace/dock.rs`（`hide_composer: bool` → `call_composer: Option<Element>` slot）、`pages/workspace/mod.rs`（面板挂载点从右上浮层改为输入区 slot）、`hooks/mod.rs`（新增两个基建模块）。三者都是该图「页面模块 / 组件」层的主语本体 |
+| **ai-orz-voice-call** | — | **本次新建**（原 19 张无任何一张覆盖语音/音频/通话域） |
+| 其余 18 张 | 0 | 本批 7 条路径与这些图的 evidence 集交集为空（`common/` 与 `src/` 零改动：本批全在 `frontend/`） |
+
+**frontend 图未重刷的理由（如实登记）**：本批命中的三处确实落在该图主语组件上，但**语音链路的完整结构需要一张专题图承载**（6 条后端端点 + 3 层音频面 + 资源生命周期），塞进 frontend 图会破坏「一张图一个抽象层级」。frontend 图的卡片已在 `2026-12-14` 由语音专题图反向引用，本轮不重复改动——这是**降粒度**而非漏判，下轮若 frontend 图另有改动时一并补。
+
+**新增图的规格**
+
+- 结构：**19 组件 / 22 连线 / 7 卡片 / 3 视图**（① 通话主链路 / ② 音频数据面 / ③ 资源生命周期）
+- `revision` = `4c290a2e79ec580243ff7625dfe44ba30bd7cf30`（本轮代码笔，已推送 origin）
+- 证据路径 **18 条，MISSING = 0**（逐条 `test -e` 实测）
+- 产物 **881,502 B**
+
+**几何（四道门禁全 pass，`diagnostics=0`）**
+
+| 指标 | 实测 |
+|---|---|
+| `properCrossings` / `resolvedCrossovers` | **0 / 0** |
+| `ambiguousCorridors` / `arrowheadCollisions` | **0 / 0** |
+| `maxBends` / `routesOverSuggestedBends` | **2 / 0** |
+| `maxStretch` / `routesOverSuggestedStretch` | **1.195 / 0** |
+| `labelRouteClearanceIssues` / `desktopReadabilityIssues` | **0 / 0** |
+| `minProjectedNodeTextPx` | **6.41**（硬底 6.0） |
+
+**几何收敛过程（如实记录，含一处语义让步）**
+
+1. 首版（4 列 × 6 行，21 组件 / 24 连线）：`resolvedCrossovers=13`、`routesOverSuggestedBends=6`、`routesOverSuggestedStretch=3`、`maxStretch=1.62` —— 远不达本仓「线条不打结」的既定基线。
+2. 退火搜索（24 种子 × 6 万步，几何代理模型）→ `2 / 2`；再用**真门禁**做单点移动 + 两两交换爬山（约 900 次真实渲染）→ `1 / 2`；最后端口组合穷举 → 交叉归零。
+3. 收拢两个 helper 节点（`runtime`→`panel`、`gate`→`stream`，二者本就是宿主内部的浏览器能力与播放闸门）→ 21 → **19 组件**，腾出绕行空格。
+4. **舍掉一条边**：`session → transcript`（「转写 final 落消息」）。在该拓扑下它与 `route` 的下游扇出（`route→call` / `route→tts`）必然在右侧边界跨越——已实测 6 种候选边的删除效果，只有删它能同时把交叉与弯道归零。**该语义已写入第 2 张卡**（「转写 final 落成消息并唤醒 Agent；interim 只上屏不落库；这条边在图上由 route 下游扇出承担，未单画」），与仓库既有做法（2026-12-04 reflex 图删 signal→aop 长边、2026-11-24 think-path 略去 round-live）一致：**降线条粒度、保语义在卡**。
+
+**入口三处已同步**：`docs/index.html`（新增专题卡）、`docs/ARCHITECTURE.md`（顶部清单 1 行 + 专题表 1 行）、本文件（清单 1 行 + 本节 + 标题计数 19 → 20）。

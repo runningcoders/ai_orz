@@ -274,6 +274,9 @@ fn protected_routes(config: Arc<AppConfig>) -> Router {
         .merge(task_routes())
         // Current user routes - for user profile
         .nest("/user", user_routes())
+        // Voice routes (语音五官：耳朵 ASR / 嘴巴 TTS / 控制帧)
+        // 挂在 protected_routes 内 ⇒ 自动继承外层 JWT + RequestContext + SSE 防缓冲
+        .nest("/voice", voice_routes())
         // RequestContext 提取中间件（内层，后执行）
         // 从请求头（包含 JWT 注入的用户信息）创建 RequestContext
         .layer(axum::middleware::from_fn(move |req, next| {
@@ -282,6 +285,29 @@ fn protected_routes(config: Arc<AppConfig>) -> Router {
         // JWT 认证中间件（外层，先执行）
         // axum 0.8 中后添加的 layer 在更内层；先添加的 layer 在更外层，最先执行
         .layer(axum::middleware::from_fn(jwt_auth_middleware))
+}
+
+/// 语音五官路由（耳朵 ASR / 嘴巴 TTS / 控制帧 / 通话拨号与挂断）
+///
+/// 挂在 [`protected_routes`] 内 —— 因此自动继承三层外层能力，本函数不重复声明：
+/// 1. `jwt_auth_middleware`（外层，先执行）
+/// 2. `request_context_middleware`（内层，后执行）
+/// 3. `sse_headers_middleware`（挂在 root Router 上，`router.rs:94` 的
+///    `.nest("/api/v1", protected_routes(...))` 在 `.layer(...)` 之前注册 ⇒
+///    axum 0.8 的 layer 覆盖已注册路由集合，nest 进来的子路由在集合内）
+pub(crate) fn voice_routes() -> Router {
+    use crate::handlers::voice;
+    Router::new()
+        .route("/asr", post(voice::asr::asr_handler))
+        .route("/tts/stream", get(voice::tts_stream::tts_stream_handler))
+        .route("/control", post(voice::control::control_handler))
+        // 语音通话：拨号 / 挂断（通话模式 = reflex 项目下的一个新任务，不新建概念）
+        .route("/call/start", post(voice::call::call_start_handler))
+        .route("/call/end", post(voice::call::call_end_handler))
+        // 通话 WS 会话（C5）：音频二进制帧上行 + 控制帧 + 转写下行。
+        // 裸 axum handler（upgrade 协议，不走 `generate_http_handler`），
+        // 与联邦 WS（`router.rs:183`）同模式；鉴权继承外层两条中间件。
+        .route("/call/ws", get(voice::call_session::call_ws_handler))
 }
 
 fn user_routes() -> Router {
@@ -988,6 +1014,10 @@ fn finance_routes() -> Router {
         .route(
             "/model-providers",
             get(handlers::finance::model_provider::list_model_providers::list_model_providers_handler),
+        )
+        .route(
+            "/model-providers/capabilities",
+            get(handlers::finance::model_provider::capability_matrix::get_capability_matrix_handler),
         )
         .route(
             "/model-providers/{id}",

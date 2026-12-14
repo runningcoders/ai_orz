@@ -266,14 +266,15 @@ async fn test_create_chat_provider_requires_max_context_length(pool: SqlitePool)
 
 /// Base URL 必填：域名随付费渠道/代理网关变化，后端不再内置任何默认域名。
 ///
-/// FastEmbed 是纯本地嵌入、不发出任何 HTTP 请求，是唯一的免填例外。
+/// 免填例外（本地引擎）当前不可达：FastEmbed 尚无已接入实现，矩阵已如实判其无能力，
+/// 创建入口先一步拒绝（见 `test_fastembed_is_rejected_until_local_engine_lands`）。
 #[sqlx::test]
 async fn test_create_provider_requires_base_url(pool: SqlitePool) {
     let _ = crate::common::init_full_test_env(pool.clone()).await;
     let app = TestApp::new(pool).await;
     let (_bs, jwt) = crate::common::factories::bootstrap_and_login(&app).await;
 
-    // 非 FastEmbed 缺 base_url → 400（不允许落到任何默认域名）
+    // 非本地厂商缺 base_url → 400（不允许落到任何默认域名）
     let missing = serde_json::json!({
         "name": "No-Base-Url-Chat",
         "provider_type": "OpenAI",
@@ -291,8 +292,19 @@ async fn test_create_provider_requires_base_url(pool: SqlitePool) {
         "provider without base_url should be rejected, got body: {}",
         body
     );
+}
 
-    // FastEmbed 本地嵌入允许缺省 base_url
+/// FastEmbed（本地向量）在本地引擎接入前不得可配
+///
+/// 它历史上被当成「唯一的免 base_url 例外」而放行，结果是创建成功、第一次向量化
+/// 就 `UnsupportedOperation`，而引导页还把它设成默认向量模型。矩阵改为「可配 =
+/// 有实现」后，这道门必须在本层就挡住，并给出可执行的提示。
+#[sqlx::test]
+async fn test_fastembed_is_rejected_until_local_engine_lands(pool: SqlitePool) {
+    let _ = crate::common::init_full_test_env(pool.clone()).await;
+    let app = TestApp::new(pool).await;
+    let (_bs, jwt) = crate::common::factories::bootstrap_and_login(&app).await;
+
     let local = serde_json::json!({
         "name": "Local-Embedding",
         "provider_type": "FastEmbed",
@@ -303,7 +315,17 @@ async fn test_create_provider_requires_base_url(pool: SqlitePool) {
     let (status, body) = app
         .post_with_jwt("/api/v1/finance/model-providers", &local, &jwt)
         .await;
-    crate::common::assert_api_ok(status, &body);
+    assert_eq!(
+        status,
+        axum::http::StatusCode::BAD_REQUEST,
+        "本地引擎未接入的组合必须被拒，got body: {}",
+        body
+    );
+    assert!(
+        body.to_string().contains("不支持"),
+        "错误必须说明组合不可用（而不是笼统 400），got body: {}",
+        body
+    );
 }
 
 /// 更新不允许清空 base_url（FastEmbed 除外）：后端已无默认域名兜底。

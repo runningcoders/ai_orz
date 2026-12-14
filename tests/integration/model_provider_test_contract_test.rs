@@ -36,6 +36,9 @@ fn unreachable_provider(name: &str) -> CreateModelProviderRequest {
         api_flavor: None,
         // 连通性测试契约不涉及推理强度：走缺省
         thinking_intensity: None,
+        // 出站协议：本文件用 Agent 能力，缺省等价 openai_compatible（历史唯一形态）
+        // 音色属于 Tts 专属配置，本文件不涉及：走缺省
+        voice: None,
     }
 }
 

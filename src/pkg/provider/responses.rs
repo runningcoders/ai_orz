@@ -22,16 +22,15 @@
 //!
 //! 代价：失去未来做渐进式 UI 的可能。届时再加 delta 聚合，不影响本文件的对外契约。
 
-use crate::models::cortex_types::{ChatMessage, ReasoningItem, ThinkResult, ToolDescriptor};
-use crate::models::model_provider::ModelProviderPo;
-use crate::pkg::RequestContext;
-use crate::pkg::http::presets;
-use crate::service::dao::cortex::native::http::{
+use super::openai::{
     AccumToolCall, CompletionTokensDetails, PromptTokensDetails, StreamAccumulator, Usage,
     finish_think_result, model_call_error, resolve_access_mode, resolve_base_url,
     resolve_intensity, transport_error, validate_provider_for_request,
 };
-use async_trait::async_trait;
+use crate::models::cortex_types::{ChatMessage, ReasoningItem, ThinkResult, ToolDescriptor};
+use crate::models::model_provider::ModelProviderPo;
+use crate::pkg::RequestContext;
+use crate::pkg::http::presets;
 use common::enums::ModelAccessMode;
 use common::error::{Error, ErrorCode, Result, err};
 use futures_util::{Stream, StreamExt};
@@ -39,42 +38,6 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::time::Duration;
-
-/// Responses API CortexDao 实现
-///
-/// 无状态单例：所有配置从 `&ModelProviderPo` 读取，自身仅持有共享的 reqwest::Client。
-pub struct ResponsesCortexDao {
-    client: reqwest::Client,
-}
-
-impl ResponsesCortexDao {
-    pub fn new() -> Self {
-        let client = presets::llm()
-            .build()
-            .expect("Failed to build reqwest client for ResponsesCortexDao");
-        Self { client }
-    }
-}
-
-impl Default for ResponsesCortexDao {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-#[async_trait]
-impl super::CortexDao for ResponsesCortexDao {
-    async fn think(
-        &self,
-        ctx: RequestContext,
-        provider: &ModelProviderPo,
-        messages: &[ChatMessage],
-        tools: &[ToolDescriptor],
-        options: &crate::models::cortex_types::ModelCallOptions,
-    ) -> Result<ThinkResult> {
-        call_responses(ctx, &self.client, provider, messages, tools, options).await
-    }
-}
 
 /// 调用 Responses API 并组装 [`ThinkResult`]
 pub async fn call_responses(

@@ -253,6 +253,32 @@ fn 自引用_schema_不死循环_保留_defs_兜底() {
 
 // ==================== 调用附注 `internal_intent` ====================
 
+/// schema description 是**模型真正看的那句**（`additionalProperties: false` 的内置工具
+/// 全靠它教育模型怎么写附注）。锁死两条判据：①是第一人称口语体、②不再有长度上限措辞。
+#[test]
+fn call_intent_description_is_first_person_and_has_no_length_cap() {
+    let mut schema = serde_json::json!({"type": "object", "properties": {}});
+    inject_call_intent(&mut schema);
+    let desc = schema["properties"][CALL_INTENT_KEY]["description"]
+        .as_str()
+        .expect("description 必须是字符串");
+
+    assert!(desc.contains("第一人称"), "须明确要求第一人称: {desc}");
+    assert!(desc.contains("口语化"), "须明确要求口语化: {desc}");
+    assert!(
+        desc.contains("语音口播"),
+        "须说明它会被念出来（这是改口语的动因）: {desc}"
+    );
+    assert!(
+        !desc.contains("120"),
+        "不得再出现任何长度上限措辞（已删代码截断，留着会诱导模型自我审查）: {desc}"
+    );
+    assert!(
+        !desc.contains('…') && !desc.contains("省略"),
+        "不得提示截断/省略: {desc}"
+    );
+}
+
 #[test]
 fn inject_call_intent_adds_property_idempotently() {
     let mut schema = serde_json::json!({
@@ -315,17 +341,65 @@ fn take_call_intent_tolerates_missing_and_bad_shapes() {
     assert_eq!(take_call_intent(&mut null_args), None);
 }
 
+/// 长附注**原样完整保留**：不截断、不补省略号。
+///
+/// 曾经这里断言「超长按字符截断到 120 + 补 `…`」，现按定稿口径删除代码截断
+/// （长文本稀释检索信号的理由已不成立，且半句加省略号对语音播报更差）。
+/// 删掉截断后必须留这条正向覆盖：否则「不截断」这个新行为没有任何测试兜底，
+/// 下次有人顺手加回 `take(120)` 也不会红。
 #[test]
-fn take_call_intent_truncates_by_chars() {
-    let long = "长".repeat(CALL_INTENT_MAX_CHARS + 40);
-    let mut args = serde_json::json!({CALL_INTENT_KEY: long});
-    let out = take_call_intent(&mut args).unwrap();
-    assert_eq!(
-        out.chars().count(),
-        CALL_INTENT_MAX_CHARS + 1,
-        "截断后含省略号，按字符计数（不能按字节切，中文会切坏）"
+fn take_call_intent_preserves_long_text_verbatim() {
+    // 远越过已删除的字符上限（原为三位数常量）；用中英混排确保不是按字节切
+    let long = format!("{}then read the doc", "长".repeat(400));
+    let mut args = serde_json::json!({CALL_INTENT_KEY: long.clone()});
+
+    let out = take_call_intent(&mut args).expect("长附注是合法输入，不得返回 None");
+    assert_eq!(out, long, "长附注必须逐字原样保留");
+    assert_eq!(out.chars().count(), long.chars().count(), "字符数不得变化");
+    assert!(
+        !out.contains('…'),
+        "不得补省略号——它会被语音口播念出来，也会让前端误以为内容被裁剪"
     );
-    assert!(out.ends_with('…'));
+    // 两条入口（写记录 / 轨迹展示）走同一个 normalize，行为必须一致
+    assert_eq!(
+        read_call_intent(&serde_json::json!({CALL_INTENT_KEY: long})).as_deref(),
+        Some(long.as_str())
+    );
+}
+
+/// 空白 / 非字符串 / 缺失一律 `None`，且两个入口一致。
+///
+/// 附注是锦上添花：任何异常形态都不能影响调用本身，也不能在轨迹里渲染出空串。
+#[test]
+fn call_intent_rejects_blank_and_non_string_on_both_entries() {
+    let bad_values = [
+        serde_json::json!("   "),        // 纯空白
+        serde_json::json!("\n\t "),      // 空白字符
+        serde_json::json!({"why": "x"}), // 模型偶发写成对象
+        serde_json::json!(["x"]),        // 或数组
+        serde_json::json!(42),           // 或数字
+        serde_json::json!(null),         // 或 null
+    ];
+    for value in bad_values {
+        let args = serde_json::json!({CALL_INTENT_KEY: value.clone()});
+        assert_eq!(
+            read_call_intent(&args),
+            None,
+            "读取侧必须拒绝非字符串/空白: {value}"
+        );
+        let mut mut_args = args.clone();
+        assert_eq!(
+            take_call_intent(&mut mut_args),
+            None,
+            "取出侧必须拒绝非字符串/空白: {value}"
+        );
+    }
+
+    // 缺失：两个入口都返回 None
+    let absent = serde_json::json!({"path": "work/a.md"});
+    assert_eq!(read_call_intent(&absent), None);
+    let mut absent_mut = absent.clone();
+    assert_eq!(take_call_intent(&mut absent_mut), None);
 }
 
 #[test]

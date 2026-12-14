@@ -24,6 +24,7 @@ pub async fn create_task(
     params: CreateTaskRequest,
 ) -> Result<CreateTaskResponse> {
     let current_user_id = ctx.uid();
+    let assignee_type = params.assignee_type.unwrap_or(AssigneeType::Agent);
     if current_user_id.is_empty() {
         bail_err!(InvalidRequest, "当前请求缺少用户上下文");
     }
@@ -32,6 +33,19 @@ pub async fn create_task(
     }
     if params.assignee_id.trim().is_empty() {
         bail_err!(InvalidRequest, "assignee_id 不能为空");
+    }
+
+    // 【存在性前置】assignee 是 Agent 时必须真查得到这个 Agent，否则一律不建任务。
+    //
+    // 为什么必须放在这里（而不是等投递失败再报）：任务行已落库、派单消息投递
+    // 失败（status=4）之后，接收方从未被唤醒，调用方只看到「消息发不出去」这个
+    // 下游症状；更糟的是任务会卡在「只有承接人 XXX 可以提交验收」而那个 ID
+    // 根本不存在 ⇒ 单子死结、只能按废弃归档。见 `crate::handlers::agent_guard`。
+    //
+    // assignee_type=User 时不查 Agent 表：这条路径的承接人是自然人账号，
+    // 拿 agent_id 去比对既无意义也会误伤（用户 ID 与 Agent ID 是两套命名空间）。
+    if assignee_type == AssigneeType::Agent {
+        crate::handlers::agent_guard::ensure_assignable_agent(&ctx, &params.assignee_id).await?;
     }
 
     // 归属用户是**身份**不是参数：任务落库的 `root_user_id` 会经派单消息一路传给
@@ -44,7 +58,6 @@ pub async fn create_task(
         .try_project_id(params.project_id.as_deref())
         .build();
 
-    let assignee_type = params.assignee_type.unwrap_or(AssigneeType::Agent);
     let assignee_id = params.assignee_id.clone();
     let task_description = params.description.clone();
 
@@ -191,6 +204,97 @@ mod tests {
             resolve_root_user_id("user-1", Some("  ")).expect("空串按缺省处理"),
             "user-1"
         );
+    }
+
+    /// 全套 service 初始化（`main` 用的同一入口），保证 handler 依赖的单例就位。
+    fn init_full_service() {
+        // 配置单例必须最先就位：`src/config.rs::get()` 是 `OnceLock::unwrap`，
+        // 任何走到它（如依赖注入 / 超时预算）的代码路径都会在未初始化时 panic。
+        let _ = crate::config::init();
+        // handler 层的 `log_info!` / 工具留痕会走 ToolCallLogger 单例；
+        // 测试里给它一个临时目录即可（不写业务数据）。
+        let dir = std::env::temp_dir().join(format!(
+            "ai_orz_handler_test_{}_{}",
+            std::process::id(),
+            module_path!().replace("::", "_")
+        ));
+        std::fs::create_dir_all(&dir).ok();
+        crate::pkg::tool_tracing::logger::ToolCallLogger::init(dir);
+        crate::service::init();
+    }
+
+    fn test_ctx(pool: sqlx::SqlitePool) -> RequestContext {
+        crate::pkg::request_context_test_support::new_test_ctx("user-1", pool)
+    }
+
+    fn params_for(assignee_id: &str) -> CreateTaskRequest {
+        CreateTaskRequest {
+            title: "guard-test".to_string(),
+            description: None,
+            priority: None,
+            tags: None,
+            root_user_id: None,
+            assignee_type: None,
+            assignee_id: assignee_id.to_string(),
+            project_id: None,
+            due_at: None,
+            dependencies: None,
+            acceptance_criteria: None,
+        }
+    }
+
+    /// A1 判据：assignee_id 指向不存在的 Agent ⇒ 报错，且**库中零新增任务**。
+    ///
+    /// 「零新增」是这条用例的重点：契约要求是「不建任务」，
+    /// 不是「建了再删」——后者会留下 id 空洞与事件残影。
+    #[sqlx::test]
+    async fn rejects_missing_assignee_without_persisting(pool: sqlx::SqlitePool) {
+        init_full_service();
+        let ctx = test_ctx(pool);
+
+        let before = domain()
+            .task_manage()
+            .query(ctx.clone(), Default::default())
+            .await
+            .expect("改动前任务计数")
+            .total;
+
+        // 形态照抄本案现场：24 位 ID 少写一个前导零 → 23 位
+        let err = create_task(ctx.clone(), params_for("00000006ab00ddc91e30eac"))
+            .await
+            .expect_err("不存在的 assignee_id 必须被拒");
+        let msg = err.to_string();
+        assert!(msg.contains("agent 不存在"), "实际: {msg}");
+        assert!(
+            msg.contains("00000006ab00ddc91e30eac"),
+            "必须原样回显传入的 ID，实际: {msg}"
+        );
+        assert_eq!(err.code(), "resource_not_found");
+
+        let after = domain()
+            .task_manage()
+            .query(ctx, Default::default())
+            .await
+            .expect("改动后任务计数")
+            .total;
+        assert_eq!(before, after, "拒绝时必须零新增任务（不是建了再删）");
+    }
+
+    /// A4 反例防误伤：assignee_type=User 时不走 Agent 校验，
+    /// 不能因为「用户 ID 不是 Agent」就把合法的用户指派拦下来。
+    #[sqlx::test]
+    async fn user_assignee_skips_agent_guard(pool: sqlx::SqlitePool) {
+        init_full_service();
+        let ctx = test_ctx(pool);
+
+        let mut params = params_for("BKL52KLBU3KZJYFK");
+        params.assignee_type = Some(AssigneeType::User);
+
+        let task = create_task(ctx, params)
+            .await
+            .expect("用户指派不得被 Agent 校验误伤");
+        // 返回体里的 assignee_type 是 i32（见 `response::to_detail`），0 = User
+        assert_eq!(task.assignee_type, AssigneeType::User as i32);
     }
 
     #[test]

@@ -201,13 +201,75 @@ pub fn reflex_target_from_query(query: &Option<String>) -> Option<String> {
         .map(str::to_string)
 }
 
-/// 专注页切回常规后，是否要把 reflex 深链改写成普通 Agent 视图。
+/// 入口场景：**由入口 URL 前缀唯一决定**，不从视图位置推断。
 ///
-/// 只有 URL 仍是同 Agent 的 `reflex:<id>` 时才改写：刷新后入口 effect 不会
-/// 再把用户刚退出的模式切回去。其他情况（普通 agent: 深链、聚焦席位上的
-/// 另一个 Agent、浏览器后退留下的历史 URL）一律不动，避免抢走用户的导航。
-pub fn should_normalize_reflex_url(reflex_entry: Option<&str>, switched_agent_id: &str) -> bool {
-    reflex_entry == Some(switched_agent_id)
+/// 三个入口对应三种主体归属（2026-12-12 AMan 拍板，不再重议）：
+///
+/// | 入口 | 主体 | 语音在里面的角色 |
+/// |---|---|---|
+/// | `agent:` | 我们的对话 | 可选通道（本期不开放） |
+/// | `call:`  | 我们的对话 | 通道 + 场景本身 |
+/// | `reflex:`| **它自己**（内部 tick） | 纯输入手段 |
+///
+/// 名字里带 `Entry` 是刻意的：**场景是入口定的，不是页面位置定的**。AMan 批评的
+/// 正是「把专注这个词绑到『在 AgentDetail 视图里』这个视图位置，而不是『它自己在跑』
+/// 这个运行状态」。把这个口径写进类型名，将来谁想给页面塞场景，就得先改这个类型名。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum EntryScene {
+    /// 消息：异步对话，你按发送，可以久想
+    Message,
+    /// 通话：秒级互相响应，语音既是通道也是场景本身（要能插嘴）
+    Call,
+    /// 专注：它自己在跑，几十毫秒一拍，语音只是纯输入手段
+    Focus,
+}
+
+/// 路由 query → 入口场景。只认前缀。
+///
+/// `call:` 与 `reflex:` 在视图层都解成 [`WorkspaceView::AgentDetail`]，但场景必须分开
+/// ——否则「语音条挂在哪个场景」与「谁在跑」两件事会重新耦合回去，正是本单要拆的东西。
+/// 非语音入口（`project:` / `task:` / 未知 / 缺省）一律 [`EntryScene::Message`]：
+/// 它们是对话的变体，不是它自己在跑。
+pub fn entry_scene_from_query(query: &Option<String>) -> EntryScene {
+    match query.as_deref() {
+        Some(raw) if raw.starts_with("call:") => EntryScene::Call,
+        Some(raw) if raw.starts_with("reflex:") => EntryScene::Focus,
+        _ => EntryScene::Message,
+    }
+}
+
+/// 入口场景的**主体**：只有 `call:` / `reflex:` 才带主体 id。
+///
+/// `agent:` 返回 `None` 不是「缺数据」，是语义：消息场景没有「场景主体」这个概念，
+/// 它的对话对象随时可换（点席位就换），所以不该有主体身份。
+pub fn entry_scene_agent(query: &Option<String>) -> Option<&str> {
+    query.as_deref().and_then(|raw| {
+        raw.strip_prefix("call:")
+            .or_else(|| raw.strip_prefix("reflex:"))
+    })
+}
+
+/// 语音面板是否可见：**场景 + 场景主体 + 视图主体**三者共同判定。
+///
+/// 三条全满足才可见：
+/// 1. 场景不是消息（消息场景本期不开放语音）
+/// 2. 场景带主体（入口是 `call:` / `reflex:`）
+/// 3. **场景主体 == 视图主体**
+///
+/// 第 3 条是这条判据的全部价值。它防的不是今天——[`crate::components::voice::VoicePanel`]
+/// 零参数、面板通用，挂在哪个 Agent 身上都看不出区别——而是**契约**：等 B3/F2 把
+/// 会话 id 与 reflex 桥接接上，缺了第 3 条，这条挂载条件的含义就变成「a2 的语音进
+/// a1 的会话」。**正因为现在看不见，才必须在契约层写对。**
+///
+/// 与「一碰席位就丢场景」的区别：席位聚焦只换对话对象、不改场景。点 a2 席位时面板
+/// 隐藏（a2 从没进过该场景，不该分到它的专属能力），点回 a1 立刻恢复（URL 没动过）
+/// ——状态是可恢复的，不是被销毁的。
+pub fn voice_panel_visible(
+    scene: EntryScene,
+    scene_agent: Option<&str>,
+    view_agent: Option<&str>,
+) -> bool {
+    scene != EntryScene::Message && scene_agent.is_some() && scene_agent == view_agent
 }
 
 /// 路由 query → WorkspaceView 解码（URL 即状态的读取侧）
@@ -222,8 +284,14 @@ pub fn view_from_query(query: &Option<String>) -> WorkspaceView {
             } else if let Some(id) = raw.strip_prefix("agent:") {
                 WorkspaceView::AgentDetail(id.to_string())
             } else if let Some(id) = raw.strip_prefix("reflex:") {
-                // 反射模式页 = 专注模式页的特殊版本：视图层完全复用 AgentDetail，
-                // 只在进入时由页面壳调 enter_reflex 确保状态位（见 mod.rs 的 reflex effect）。
+                // 专注场景：视图层完全复用 AgentDetail，只在进入时由页面壳调
+                // enter_reflex 确保状态位（见 mod.rs 的 reflex effect）。
+                // 场景本身不进 WorkspaceView，由 [`entry_scene_from_query`] 另行派生。
+                WorkspaceView::AgentDetail(id.to_string())
+            } else if let Some(id) = raw.strip_prefix("call:") {
+                // 通话场景：同样复用 AgentDetail 视图，场景由前缀区分。
+                // ⚠️ `call:` **故意不进 `view_to_query`**（与 `reflex:` 同形的「不动点缺失」）：
+                // 没有任何调用方需要场景存活过一次导航——场景由入口定，导航即离开该场景。
                 WorkspaceView::AgentDetail(id.to_string())
             } else if let Some(id) = raw.strip_prefix("task:") {
                 WorkspaceView::TaskDetail(id.to_string())
@@ -343,16 +411,109 @@ mod tests {
         assert_eq!(reflex_target_from_query(&None), None);
     }
 
+    /// F1-1 / F1-2 解析面：三个入口前缀解出三个不同场景，且只有语音入口带主体。
+    ///
+    /// 这条是「场景由入口定」的机器判据：把 `call:` 与 `reflex:` 混成一个场景，
+    /// 或让 `agent:` 也带主体（那样消息场景会被误判成有场景主体），都会红。
     #[test]
-    fn exiting_reflex_only_normalizes_the_same_agent_deeplink() {
-        // 切回常规的 Agent 就是 reflex 深链目标 → 改写 URL，刷新不再重进反射
-        assert!(should_normalize_reflex_url(Some("a1"), "a1"));
-        // 普通 agent: 深链没有 reflex 语义 → 不动
-        assert!(!should_normalize_reflex_url(None, "a1"));
-        // 聚焦席位上切的是别的 Agent → 不改 URL，抢导航
-        assert!(!should_normalize_reflex_url(Some("a2"), "a1"));
-        // 改写后 reflex_target 消失，入口 effect 不再触发
-        let normalized = view_to_query(&WorkspaceView::AgentDetail("a1".into()));
-        assert_eq!(reflex_target_from_query(&normalized), None);
+    fn entry_scene_separates_the_three_entry_prefixes() {
+        // 消息入口：视图是 AgentDetail，场景是 Message，且**没有场景主体**
+        let msg = Some("agent:a1".to_string());
+        assert_eq!(entry_scene_from_query(&msg), EntryScene::Message);
+        assert_eq!(entry_scene_agent(&msg), None);
+        assert_eq!(
+            view_from_query(&msg),
+            WorkspaceView::AgentDetail("a1".into())
+        );
+
+        // 通话入口：视图同为 AgentDetail，场景是 Call，主体 a1
+        let call = Some("call:a1".to_string());
+        assert_eq!(entry_scene_from_query(&call), EntryScene::Call);
+        assert_eq!(entry_scene_agent(&call), Some("a1"));
+        assert_eq!(
+            view_from_query(&call),
+            WorkspaceView::AgentDetail("a1".into())
+        );
+
+        // 专注入口：视图同为 AgentDetail，场景是 Focus，主体 a1
+        let focus = Some("reflex:a1".to_string());
+        assert_eq!(entry_scene_from_query(&focus), EntryScene::Focus);
+        assert_eq!(entry_scene_agent(&focus), Some("a1"));
+        assert_eq!(
+            view_from_query(&focus),
+            WorkspaceView::AgentDetail("a1".into())
+        );
+
+        // 非语音入口一律 Message，且不带主体（项目 / 任务 / 未知 / 缺省）
+        for q in [
+            Some("project:p1".to_string()),
+            Some("task:t1".to_string()),
+            Some("bogus".to_string()),
+            None,
+        ] {
+            assert_eq!(entry_scene_from_query(&q), EntryScene::Message);
+            assert_eq!(entry_scene_agent(&q), None);
+        }
+    }
+
+    /// 「`call:` 深链在一次内部导航后是否仍是 Call」——**不是**。
+    ///
+    /// 这条断言记录的是**有意的设计**，不是缺陷：`view_to_query` 只编码视图，
+    /// 场景不进 URL（`call:` → `AgentDetail` → `agent:`，与 `reflex:` 同形）。
+    /// 之所以成立，是因为场景只在入口那一刻有意义，任何 `navigator.push` 都是
+    /// 「换一个入口」；席位聚焦只改 `focus_seat` 信号、**不 push**，所以专注页内部
+    /// 不会出现「场景被冲掉」的路径。将来若谁给 `view_to_query` 加上场景编码，
+    /// 这条断言会红——那时应当先问「有哪个调用方需要场景存活过导航」。
+    #[test]
+    fn call_deeplink_does_not_survive_a_navigation_by_design() {
+        let call = Some("call:a1".to_string());
+        let view = view_from_query(&call);
+        let reencoded = view_to_query(&view);
+        assert_eq!(reencoded, Some("agent:a1".to_string()));
+        // 再次解析回来：场景已不是 Call（这正是「入口定场景」的必然结果）
+        assert_eq!(entry_scene_from_query(&reencoded), EntryScene::Message);
+        // 与 reflex: 完全同形，不是 call: 的特例
+        let focus = Some("reflex:a1".to_string());
+        assert_eq!(
+            view_to_query(&view_from_query(&focus)),
+            Some("agent:a1".to_string())
+        );
+    }
+
+    /// F1-2 真值表：面板跟**场景主体**，不跟视图主体。
+    ///
+    /// 5 行覆盖三种场景 × 主体一致/不一致 × 席位切换后回来。
+    /// 第 4 行是本条判据的全部价值：URL 停在 `call:a1`、席位聚焦 a2 时面板必须隐藏
+    /// ——a2 从没进过通话场景，不该分到它的专属能力。
+    #[test]
+    fn voice_panel_visible_follows_scene_subject_not_view_subject() {
+        // ① 专注场景 + 主体一致 → 显示
+        assert!(voice_panel_visible(
+            EntryScene::Focus,
+            Some("a1"),
+            Some("a1")
+        ));
+        // ② 通话场景 + 主体一致 → 显示
+        assert!(voice_panel_visible(
+            EntryScene::Call,
+            Some("a1"),
+            Some("a1")
+        ));
+        // ③ 消息场景（无场景主体）→ 不显示（不管视图停在谁身上）
+        assert!(!voice_panel_visible(EntryScene::Message, None, Some("a1")));
+        // ④ 通话场景 + 席位切到 a2（视图主体 ≠ 场景主体）→ 不显示
+        assert!(!voice_panel_visible(
+            EntryScene::Call,
+            Some("a1"),
+            Some("a2")
+        ));
+        // ⑤ 席位切回 a1（URL 从未变动）→ 恢复显示
+        assert!(voice_panel_visible(
+            EntryScene::Call,
+            Some("a1"),
+            Some("a1")
+        ));
+        // ⑥ 兜底：场景带主体但视图没有主体 → 不显示（不猜主体）
+        assert!(!voice_panel_visible(EntryScene::Focus, Some("a1"), None));
     }
 }

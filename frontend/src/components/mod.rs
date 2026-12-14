@@ -50,6 +50,7 @@ pub mod task_progress;
 pub mod thinking_intensity_field;
 pub mod time_range_picker;
 pub mod toast;
+pub mod voice;
 pub mod workspace_graph;
 
 pub use searchable_select::SearchableSelect;

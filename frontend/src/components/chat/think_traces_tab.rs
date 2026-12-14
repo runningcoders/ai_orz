@@ -44,7 +44,7 @@ pub fn scene_label(scene: &str) -> &str {
         "summary" => "总结",
         "compact" => "压缩",
         "intent-analyze" => "意图",
-        "reflex" => "反射",
+        "reflex" => "专注",
         // 没有更友好的译名时原样透出：吞成「其他」会让新场景在界面上彻底消失
         other => other,
     }

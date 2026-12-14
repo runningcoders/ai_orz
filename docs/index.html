@@ -62,7 +62,7 @@
       <h3>思维轨迹与思考图 · 组件级</h3>
       <p class="q">Agent 怎么「想」：唤醒 → 三层预算思考循环 → 七相位图引擎 → 两段式轨迹落盘 → 轨迹查询走旁车索引 → 前端时间线</p>
       <ul>
-        <li><a href="./diagrams/ai-orz-think-path.html">打开专题子图</a><span class="desc">一轮思考 · 两阶段唤醒（注入面＝前序消息 + 语义召回记忆摘要，整块历史索引已退场） · 思考中注入新输入（两层判据：相关性多选 + 意图偏移二选一，循环分批 + token 预算总账，无时间窗）· 轨迹链路（收尾守卫 + 跨周期收集 + 旁车索引分页）· 实时思考图 SSE（思考结果可读：Responses 索取 summary、Chat 合成 reasoning_content 展示项）· 认知分层（回环预算由 declared_loops 推导、总线公开面 30 方法登记钉死）· 小脑判定全程留痕（七类出口各写一条，detail 承接场景上下文）</span></li>
+        <li><a href="./diagrams/ai-orz-think-path.html">打开专题子图</a><span class="desc">一轮思考 · 两阶段唤醒（注入面＝前序消息 + 语义召回记忆摘要，整块历史索引已退场） · 思考中注入新输入（两层判据：相关性多选 + 意图偏移二选一，循环分批 + token 预算总账，无时间窗）· 轨迹链路（收尾守卫 + 跨周期收集 + 旁车索引分页）· 实时思考图 SSE（思考结果可读：Responses 索取 summary、Chat 合成 reasoning_content 展示项）· 认知分层（回环预算由 declared_loops 推导、总线公开面 30 方法登记钉死）· 小脑判定全程留痕（七类出口各写一条，detail 承接场景上下文）· 2026-12-12 删除意图前置门与唤醒浅答门两个成本门（意图阶段已产出直答/强度偏移/检索裁剪，前置再问一次小脑属重复分流）</span></li>
       </ul>
     </section>
 
@@ -91,7 +91,7 @@
     </section>
 
     <section class="card ">
-      <h3>反射模式（Reflex） · 组件级</h3>
+      <h3>专注模式（Reflex） · 组件级</h3>
       <p class="q">快慢双环：三来源（用户 / Agent / 系统）走旁路大脑深思，其余开放来源走规则集快反射；上行刺激 → 纯函数分流 → 常驻 tick 会话 → 决策（gap 够大直返，否则升级小脑）→ 协议翻译成输入步骤 → 工具执行；关键帧只推三型（判定 > 变化 > 3 秒抽样）；三条硬前提：input 同步不排队不重试、会话表封在宿主私有字段、500ms 监督者只补状态不补历史</p>
       <ul>
         <li><a href="./diagrams/ai-orz-reflex.html">打开专题子图</a><span class="desc">五段主链路 · 脚本主路径（小脑是子调用）· 批量帧协议 · 三型关键帧 · 载体分工 · 主动拉取 · 动作组与元动作</span></li>
@@ -190,6 +190,7 @@
       <p class="q">怎么保证不坏：fmt / clippy / test / docs_lint / inline-test-lint 五道门禁，CI 与本地同一套口径</p>
       <ul>
         <li><a href="./diagrams/ai-orz-testing.html">打开专题子图</a><span class="desc">门禁组合 · 测试分层 · 文档与索引</span></li>
+        <li><a href="./diagrams/ai-orz-voice-call.html">打开专题子图</a><span class="desc">语音五官：耳朵听（ASR 字节嗅探 + 段级调上游）· 嘴巴说（TTS SSE 分块 + 播放队列）· 通话=专注项目下的新任务（一次点击完成整链 / 上行只发二进制 / 声音开关走 GainNode）· 资源生命周期托管（WS + 周期器 + SSE 三类「创建即需配对销毁」统一走 hooks 基建）</span></li>
       </ul>
     </section>
   </div>

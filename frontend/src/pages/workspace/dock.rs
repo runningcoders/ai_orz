@@ -9,11 +9,10 @@ use wasm_bindgen::JsCast;
 
 use common::api::{
     AgentListItem, GetAgentRequest, GetAgentResponse, GetProjectRequest, GetProjectResponse,
-    GetTaskRequest, GetTaskResponse, MessageListItem, RuntimeModeRequest, RuntimeStatusRequest,
-    RuntimeStatusResponse,
+    GetTaskRequest, GetTaskResponse, MessageListItem, RuntimeStatusRequest, RuntimeStatusResponse,
 };
 
-use crate::api::hr::{exit_reflex, get_agent, get_runtime_status};
+use crate::api::hr::{get_agent, get_runtime_status};
 use crate::api::project::{get_project, get_task};
 use crate::components::avatar_bubble::collapse_avatar_bubble;
 use crate::components::chat::{
@@ -29,8 +28,6 @@ use crate::pages::workspace::live_center::{
     AgentLiveCenter, ContextUsageUpdate, LiveDetail, LiveDetailText, TokenUsageTotals,
 };
 use crate::store::directory::use_directory;
-use crate::store::reflex_launch::{ReflexLaunchRequest, use_reflex_launch};
-use crate::store::toast::use_toast;
 use crate::utils::{
     avatar_initials,
     number::format_compact_count,
@@ -665,18 +662,20 @@ fn FocusScenePanel(
     focus_agent_id: Option<String>,
     selected_agent: Option<AgentListItem>,
     on_exit_focus: EventHandler<()>,
-    on_exited_reflex: EventHandler<String>,
     left_detail: Signal<Option<FocusLeftDetail>>,
 ) -> Element {
     let SceneSnapshots {
-        runtime: mut focus_runtime,
+        runtime: focus_runtime,
         task: focus_task,
         profile: focus_profile,
         project: focus_project,
     } = scene;
-    let toast = use_toast();
-    let mut reflex_launch = use_reflex_launch();
-    let mut switching_mode = use_signal(|| false);
+    // ⚠️ 页内双向模式切换（`on_toggle_mode` + `switching_mode` + `reflex_launch`）已
+    // 整条删除（2026-12-12 裁定 3）：**场景靠入口定，页内不再跨场景切**。专注页只留
+    // 「✕ 退出专注」这个单向出口。随之删除的还有页面壳侧的 `on_exited_reflex` 回调
+    // ——它存在的唯一目的是「切回常规后把 reflex: 深链改写成 agent:」，toggle 一删，
+    // 前端不再有任何路径能在专注页里把 mode 改回 standard，该改写要防的
+    // 「刚退出→刷新→又弹启动窗」本身已不可能发生。
     let mut active_agent = use_signal(|| Option::<String>::None);
     // 轮次事件带出的上下文快照（事件源）。与 profile 轮询值分开存，
     // 由 resolve_context_usage 按「事件新鲜优先、无值/过期回落轮询」裁决展示值。
@@ -838,42 +837,6 @@ fn FocusScenePanel(
         }
     });
 
-    // 运行模式切换：进入统一投递全局反射入口弹窗；退出本地即时切换。
-    let on_toggle_mode = move |_| {
-        let Some(aid) = active_agent.peek().clone() else {
-            return;
-        };
-        let target_reflex = focus_runtime
-            .peek()
-            .as_ref()
-            .is_none_or(|r| r.mode != "reflex");
-        if target_reflex {
-            reflex_launch.set(Some(ReflexLaunchRequest::new(aid)));
-            return;
-        }
-        switching_mode.set(true);
-        spawn(async move {
-            match exit_reflex(RuntimeModeRequest {
-                id: aid.clone(),
-                ..Default::default()
-            })
-            .await
-            {
-                Ok(resp) => {
-                    toast.success(&resp.message);
-                    if let Some(s) = focus_runtime.write().as_mut() {
-                        s.mode = resp.mode.clone();
-                    }
-                    // 切回常规：通知页面壳把 reflex 深链改成 agent:<id>，
-                    // 否则刷新时入口 effect 会把刚退出的模式又切回来。
-                    on_exited_reflex.call(aid);
-                }
-                Err(e) => toast.error(format!("切换运行模式失败: {}", e)),
-            }
-            switching_mode.set(false);
-        });
-    };
-
     let runtime = focus_runtime.read().clone();
     let task = focus_task.read().clone();
     let project_detail = focus_project.read().clone();
@@ -936,23 +899,13 @@ fn FocusScenePanel(
                         span { class: "text-sm font-semibold", "预览" }
                     }
                     if runtime.as_ref().is_some_and(|r| r.mode == "reflex") {
-                        span { class: "badge hud-badge badge-info flex-shrink-0", "反射模式" }
+                        span { class: "badge hud-badge badge-info flex-shrink-0", "专注模式" }
                     }
+                    // 只留单向出口「✕ 退出专注」：场景由入口定，页内不再跨场景切。
+                    // 原来的双向模式切换按钮（⚡ 进入 / ↩ 常规）已删——它让「场景」变成
+                    // 可以在页面里改的状态，而这正是 AMan 说的「专注这个词被用得太广」。
                     button {
-                        class: "btn hud-btn btn-xs flex-shrink-0 ml-auto",
-                        title: "切换反射模式 / 常规模式",
-                        disabled: *switching_mode.read(),
-                        onclick: on_toggle_mode,
-                        if *switching_mode.read() {
-                            "切换中..."
-                        } else if runtime.as_ref().is_some_and(|r| r.mode == "reflex") {
-                            "↩ 常规"
-                        } else {
-                            "⚡ 反射"
-                        }
-                    }
-                    button {
-                        class: "btn hud-btn btn-ghost btn-xs flex-shrink-0",
+                        class: "btn hud-btn btn-ghost btn-xs flex-shrink-0 ml-auto",
                         title: "退出专注",
                         onclick: move |_| on_exit_focus.call(()),
                         "✕"
@@ -1110,8 +1063,6 @@ pub fn bottom_dock(
     show_receiver: bool,
     focus: bool,
     on_exit_focus: EventHandler<()>,
-    // 专注页切回常规 → 页面壳把 reflex 深链改写为 agent:<id>（普通深链不处理）
-    on_exited_reflex: EventHandler<String>,
     chat_messages: Signal<Vec<MessageListItem>>,
     chat_focused: Signal<bool>,
     chat_is_typing: Signal<bool>,
@@ -1124,6 +1075,18 @@ pub fn bottom_dock(
     on_load_older: EventHandler<()>,
     // 当前专注的 Agent；Some 时浮层自己开启运行时轮询（无值 = 不在专注态）
     focus_agent_id: Option<String>,
+    // **组件层语义：输入区画什么**。
+    //
+    // 刻意不叫 `call_panel` / `voice_composer`：本函数是通用横幅组件，它不该
+    // 知道「通话」这个业务概念，只需要知道「这次输入区要画点别的」。
+    // `Some` = 用调用方注入的替代内容（通话面板）取代 `ChatInputArea`；
+    // `None` = 画正常文字输入框。把场景概念塞进通用组件，等于给这个 hub
+    // 再长出一根业务触角。
+    //
+    // 只替换输入区、**保留 `ChatMessageList`**：整块不渲染会让通话页看不见
+    // 转写，等于把耳朵堵上做通话。这正是当年 `hide_composer` 布尔量升级成
+    // slot 的原因——通话面板要占的**就是**输入区那块位置，不是浮在别处。
+    call_composer: Option<Element>,
 ) -> Element {
     let focused = *chat_focused.read() || focus;
     let mut chat_focused = chat_focused;
@@ -1234,6 +1197,11 @@ pub fn bottom_dock(
                         FocusDetailOverlay { scene, selected_agent: selected_agent.clone(), left_detail }
                     }
                 }
+                // 输入区二选一：通话场景画注入的面板（占住输入区位置），
+                // 其余场景画文字输入框。二者互斥、同一位置，故设计上统一。
+                if let Some(panel) = call_composer {
+                    {panel}
+                } else {
                 ChatInputArea {
                     input_text: chat_input,
                     pending_attachments: attachments.pending,
@@ -1259,6 +1227,7 @@ pub fn bottom_dock(
                     on_focus: Some(EventHandler::new(move |_| chat_focused.set(true))),
                     on_blur: Some(EventHandler::new(move |_| chat_focused.set(false))),
                 }
+                }
             }
 
             // ---- 聚焦模式右侧：独立订阅的现场面板（含实时事件中心） ----
@@ -1268,7 +1237,6 @@ pub fn bottom_dock(
                     focus_agent_id: focus_agent_id.clone(),
                     selected_agent: selected_agent.clone(),
                     on_exit_focus,
-                    on_exited_reflex,
                     left_detail,
                 }
             }
@@ -1350,6 +1318,53 @@ mod problem7_placeholder_tests {
                 "bottom_dock must not inline input UI ({inline}); use the shared ChatInputArea"
             );
         }
+    }
+
+    /// AC5①④ 守卫（2026-12-14 升级为 slot 形态）：输入区必须**二选一**。
+    ///
+    /// # 为什么按切片断言，不测参数字面量
+    ///
+    /// 测「签名里有 `call_composer: Option<Element>`」只能证明参数存在 ——
+    /// 参数存在而 **没有真正拿它替换输入区**时，通话面板会画在别处（旧版
+    /// 就浮在右上 z-40），而断言全绿。所以这里锁三件事：
+    /// ① `if let Some(panel) = call_composer` 二选一分支在场；
+    /// ② `{panel}` 与 `ChatInputArea {` 分处两个分支（互斥、同一位置）；
+    /// ③ `ChatMessageList` 不受这个分支门控——转写必须常驻（口径①）。
+    #[test]
+    fn composer_slot_replaces_input_area_and_keeps_transcript() {
+        let src = include_str!("dock.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or("");
+        let shell_start = src
+            .find("pub fn bottom_dock(")
+            .expect("bottom_dock must exist");
+        let shell = &src[shell_start..];
+
+        let gate = shell
+            .find("if let Some(panel) = call_composer {")
+            .expect("输入区必须是 call_composer slot 二选一，面板占住输入区位置");
+
+        // 从分支起点取一块：覆盖 Some 分支 + else 分支里 ChatInputArea 的 props。
+        // 用 `get(..)` 字符安全切片：中文注释里按字节硬切会切在字符中间 panic。
+        let slice = shell
+            .get(gate..(gate + 2_200).min(shell.len()))
+            .unwrap_or(shell);
+        assert!(
+            slice.contains("{panel}"),
+            "Some 分支必须渲染注入的通话面板（占输入区），不是空分支"
+        );
+        assert!(
+            slice.contains("} else {") && slice.contains("ChatInputArea {"),
+            "ChatInputArea 必须在 else 分支——与通话面板互斥、同一位置"
+        );
+
+        // 反向：分支不得包住消息列表 —— 替换输入区，保留转写（口径①）
+        let before_gate = &shell[..gate];
+        assert!(
+            before_gate.contains("ChatMessageList {"),
+            "ChatMessageList 必须始终渲染（保留转写），不得被输入区二选一门控"
+        );
     }
 
     /// 滚底守卫：跟随逻辑必须在 ChatMessageList 内部用 use_effect（DOM 提交后执行），

@@ -88,7 +88,7 @@ pub struct ModelProviderInitConfig {
     ///
     /// **对话 / 决策模型必填**：压缩触发阈值与各小脑场景的上下文预算都以它为基准；
     /// 缺失时上下文裁剪退化（压缩阈值恒为 0、场景预算无法按模型容量分配）。
-    /// Embedding 模型无对话上下文概念，可省略。
+    /// 向量模型（Embedding）同样有 token 输入上限，可填但非必填——留空由服务端兜底。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_context_length: Option<i32>,
     /// 推荐上下文长度（**对话 / 决策模型必填**，且不得大于最大上下文长度）

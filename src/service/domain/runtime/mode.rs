@@ -295,7 +295,7 @@ impl RuntimeDomainImpl {
 
 /// 退出 reflex 时给旁路大脑的复盘指令（作为一条"用户消息"进流式锚点）。
 /// 与思考过程中的「贴补丁」分工：退出时做整体复盘、写回主干。
-const EXIT_REVIEW_GUIDANCE: &str = "你已退出反射模式。请对本次 reflex 会话做一次整体复盘——\
+const EXIT_REVIEW_GUIDANCE: &str = "你已退出专注模式。请对本次 reflex 会话做一次整体复盘——\
 它是及时反思的延伸，两步都要做：\
 第一步先固化产物：把本次验证过的更好战术 / 打法思路 / 决策逻辑用 fs_write 覆盖写回 reflex/manual.md、\
 reflex/game_manual.md、reflex/script.rhai（写前先 fs_read 现有正文与本体校验），\

@@ -43,16 +43,12 @@ pub struct ThinkInput {
     ///
     /// 缺失/降级意图阶段时为 0，等价于未改造前的固定口径。
     pub thinking_intensity_offset: i32,
-    /// 绝对思考强度（`Some` = 跳过 base/场景/动态偏移整条链直接采用；`None` = 逐字节等价）
-    ///
-    /// 唤醒门（`wake_gate`）判「浅答」时给 `Some(ThinkingIntensity::MIN)`：强度链是
-    /// `base + 场景偏移 + 动态偏移`（加减，不是赋值），`base=70` 时靠偏移减不到 0，
-    /// 必须新增独立通道才能表达「真 0」。
-    pub force_intensity: Option<common::enums::ThinkingIntensity>,
     /// 唤醒级用量表（思考循环每轮写回，跨周期累计）
     pub usage: Arc<Mutex<WakeUsage>>,
     /// 图级运行总线实例：`Some` 时轮级图启用 `poll_round`
     pub runtime: Option<Arc<crate::service::domain::runtime::graph_runtime::GraphRuntime>>,
+    /// 本轮强度判定槽：deliberate 判一次写入，discover / compact 复用
+    pub strength_slot: crate::service::domain::runtime::thinking_strength::StrengthSlot,
 }
 
 /// 一次「压缩 / 总结」的输入
@@ -124,7 +120,7 @@ impl ThinkBackend for LegacyBackend {
         .with_monitoring(&deps.think_runtime)
         .with_progress(&deps.progress)
         .with_thinking_intensity_offset(input.thinking_intensity_offset)
-        .with_force_intensity(input.force_intensity)
+        .with_strength_slot(&input.strength_slot)
         // 影子跑不发布实时观测事件，与根图观测者的开关保持一致
         .with_silent(deps.shadow);
         if let Some(runtime) = &input.runtime {
@@ -160,6 +156,7 @@ impl ThinkBackend for LegacyBackend {
                 &deps.trace_id,
                 &input.trace_ids,
                 input.mode,
+                &deps.runtime.strength_slot(),
             )
             .await
     }
@@ -177,6 +174,9 @@ impl ThinkBackend for LegacyBackend {
         // 回 intent 重识别时把已吸收消息的附件一并交给视觉装配（图片不另起消息）。
         let extra_attachment_ids = deps.runtime.inbox_absorbed_attachment_ids();
         let intent_seed_slot = deps.runtime.intent_seed_slot();
+        // 回意图 = 新轮次：把强度槽交给意图阶段，让它用 max(carried, base) 审题。
+        // 局部变量持有槽（strength_slot() 返回 Clone），借给 IntentPhaseInput。
+        let strength_slot = deps.runtime.strength_slot();
         deps.domain
             .analyze_input_intent_inner(
                 deps.ctx.clone(),
@@ -188,6 +188,7 @@ impl ThinkBackend for LegacyBackend {
                     revision: input.revision.as_ref(),
                     seed: Some(intent_seed_slot),
                     extra_attachment_ids: &extra_attachment_ids,
+                    strength: Some(&strength_slot),
                 },
             )
             .await
@@ -211,7 +212,8 @@ impl ThinkBackend for LegacyBackend {
                     &[],
                 )
                 .with_brain_dal(Arc::clone(&deps.brain_dal))
-                .with_rounds(1, 0),
+                .with_rounds(1, 0)
+                .with_strength_slot(&deps.runtime.strength_slot()),
             )
             .await?;
 

@@ -7,10 +7,11 @@
 //!
 //! 消费方是上一层的 [`super::DecisionPolicy`]：它把「问什么 → 读答案 → 判命中」
 //! 的骨架固定下来，场景策略只填 `scene` / `request` / `judge`。
-//! 执行（真正的网络往返）统一在 DAL：`BrainDal::decide`。
+//! 执行（真正的网络往返 + 报文双向映射）在能力 DAO：`CerebellumDao::decide`。
 //!
-//! 分层约束：本模块零业务依赖，因此协议 DTO（`common::api::cerebellum`）
-//! 与引擎契约（本模块）可以各自演化，映射只在 DAL 一处发生。
+//! 分层约束：本模块零业务依赖，协议 DTO（`common::api::cerebellum`）与引擎契约
+//! （本模块）各自演化；两者的互相映射**只发生在 `service/dao/cerebellum` 一处**
+//! ——归 DAO 而不是 DAL，因为「怎么摆成下游要的形状」是协议翻译，不是业务规则。
 
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
@@ -100,6 +101,17 @@ pub enum DecisionValue {
 }
 
 impl DecisionValue {
+    /// 取存在性概率（非 `Presence` 型返回 `None`）
+    ///
+    /// 「问了 Noul 却拿到别的形状」与「没拿到答案」对调用方是同一件事：
+    /// 都没有概率可用，不得当成「概率为 0」。
+    pub fn as_presence(&self) -> Option<f32> {
+        match self {
+            DecisionValue::Presence { value } => Some(*value),
+            _ => None,
+        }
+    }
+
     /// 一行可读描述（日志与前端展示用，禁止作为业务判定依据）
     pub fn describe(&self) -> String {
         match self {
@@ -152,6 +164,21 @@ impl DecisionAnswers {
     pub fn with(mut self, qid: impl Into<String>, value: DecisionValue) -> Self {
         self.values.insert(qid.into(), value);
         self
+    }
+
+    /// 合并另一批结论，返回**被覆盖**的题号
+    ///
+    /// qid 的命名空间是全局的（`Metrics::decision(qid)` 不带 scene）：两个场景用了
+    /// 同一个 qid 就会静默互相覆盖。覆盖本身留在明面上——把被覆盖的题号交还给
+    /// 调用方告警，而不是在本方法里打日志（本模块零 I/O）。
+    pub fn merge(&mut self, other: DecisionAnswers) -> Vec<String> {
+        let mut overwritten = Vec::new();
+        for (qid, value) in other.values {
+            if self.values.insert(qid.clone(), value).is_some() {
+                overwritten.push(qid);
+            }
+        }
+        overwritten
     }
 
     /// 读取某题结论（缺失 = None，调用方不得当作「否」）

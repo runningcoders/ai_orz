@@ -20,7 +20,7 @@ pub async fn exit_reflex(
         agent_id: params.id,
         mode: outcome.mode().as_str().to_string(),
         message: match &outcome {
-            RuntimeModeOutcome::Exited => "已退出反射模式，回到常规模式".to_string(),
+            RuntimeModeOutcome::Exited => "已退出专注模式，回到常规模式".to_string(),
             RuntimeModeOutcome::Unchanged(_) => "Agent 已处于常规模式".to_string(),
             RuntimeModeOutcome::Entered | RuntimeModeOutcome::SwitchRequired(_) => {
                 unreachable!("exit_reflex 不会返回 Entered / SwitchRequired")

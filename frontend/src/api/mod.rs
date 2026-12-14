@@ -19,6 +19,7 @@ pub mod project;
 pub mod scene;
 pub mod seed;
 pub mod system;
+pub mod voice;
 pub mod wechat_integration;
 
 use common::api::ApiResponse;
@@ -389,6 +390,37 @@ pub async fn api_delete_with_response<T: serde::de::DeserializeOwned>(
     api_resp
         .data
         .ok_or_else(|| empty_data_error(http_status, path))
+}
+
+/// POST 一个**已构造好的 JSON**，不做 `ApiResponse` 包装解包。
+///
+/// 与 `api_post` 的分工：`api_post` 面向仓内统一信封（`{code,message,data}`），
+/// 而语音链路的报文是**下游协议形状**（`{model,input,parameters}`），不是本仓信封。
+/// 硬套信封会在网关侧被当成多余字段。
+pub(crate) async fn api_post_json_raw(
+    path: &str,
+    body: &serde_json::Value,
+) -> Result<serde_json::Value, ApiError> {
+    let resp = build_request(Method::POST, path)
+        .json(body)
+        .send()
+        .await
+        .map_err(|e| network_err(e, path))?;
+    let status = resp.status();
+    let http_status = status.as_u16();
+    if !status.is_success() {
+        handle_unauthorized(http_status);
+        return Err(parse_error_response(resp, path).await);
+    }
+    let body_text = resp.text().await.map_err(|e| network_err(e, path))?;
+    serde_json::from_str::<serde_json::Value>(&body_text).map_err(|e| ApiError {
+        http_status,
+        error_code: None,
+        message: format!(
+            "解析响应错误 (path={path} status={http_status}): error={e} body_prev={}",
+            body_preview(&body_text)
+        ),
+    })
 }
 
 #[derive(Debug, Clone)]

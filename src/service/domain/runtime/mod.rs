@@ -105,6 +105,19 @@ pub trait RuntimeDomain: Send + Sync + Debug {
         agent_id: &str,
     ) -> Result<mode::RuntimeModeOutcome>;
 
+    /// 为一次语音通话在 Reflex 项目下开一个新任务（通话宿主），返回其 project/task。
+    ///
+    /// ⚠️ **只建任务、不翻状态位**：把任务绑进反射会话由调用方紧接着调
+    /// [`RuntimeDomain::enter_reflex`] 完成 —— 那是「已在别的会话 → SwitchRequired」
+    /// 的唯一判据点。两件事不能塞进同一个方法：否则撞冲突时任务已经建出来了，
+    /// 调用方没有任何机会补偿。
+    async fn start_voice_call(
+        &self,
+        ctx: RequestContext,
+        agent_id: &str,
+        title: &str,
+    ) -> Result<crate::pkg::reflex::ReflexContext>;
+
     /// 重新编译发布反射产物（工作区暂存 → 任务产物 → 刷新宿主快照）。
     ///
     /// 旁路思考中修复技能 `game.protocol.json` 后调用：重算 `protocol.json` 并落
@@ -565,6 +578,7 @@ pub(crate) trait RuntimeThink: Send + Sync {
 /// 上下文压缩 trait
 #[async_trait]
 pub(crate) trait RuntimeCompaction: Send + Sync {
+    #[allow(clippy::too_many_arguments)]
     async fn compact_context(
         &self,
         ctx: RequestContext,
@@ -573,6 +587,7 @@ pub(crate) trait RuntimeCompaction: Send + Sync {
         parent_trace_id: &str,
         trace_ids: &[String],
         mode: compaction::CompactMode,
+        strength_slot: &crate::service::domain::runtime::thinking_strength::StrengthSlot,
     ) -> Result<compaction::CompactOutcome>;
 }
 
@@ -641,7 +656,6 @@ mod inbox;
 mod inbox_intent_shift;
 mod inbox_relevance;
 mod intent_analyze;
-mod intent_gate;
 mod thinking_strength;
 // `pub(crate)`：尚未接入调用方，先作为内部可用的**影子链路**存在；
 // 影子对比通过后再决定是否抬为对外入口。
@@ -669,6 +683,11 @@ mod reflex_inbox;
 // 反射旁路大脑：Reflex 场景的一次唤醒（与 awakening/legacy_settle 平级的编排），
 // 复用同一套思考底座，只换场景词与产物落盘。
 mod reflex_guidance;
+// 语音打断接线（V4）：内容面走消息、控制面走自建入口直连 cancel hook。
+// ⚠️ 这一行是**新增模块声明**，不是对既有 runtime 逻辑的改动（W6 回报口径）。
+// 取 `pub` 而非 `mod`：入站入口（控制帧解码 + 分发）由 Adapter 层持有调用，
+// 与 `awakening` / `cancel` / `mode` 同为对外入口形态。
+pub mod reflex_audio_bridge;
 mod think_loop;
 // think_loop 退出裁决的动态脚本实现（已切生产；旧 policy_set! 仅测试影子对照）
 mod think_loop_policy_rules;
@@ -687,6 +706,9 @@ mod types;
 mod cancel_test;
 #[cfg(test)]
 mod cerebellum_log_tests;
+#[cfg(test)]
+#[path = "reflex_audio_bridge_tests.rs"]
+mod reflex_audio_bridge_tests;
 #[cfg(test)]
 mod tool_execution_test;
 
@@ -921,6 +943,15 @@ impl RuntimeDomain for RuntimeDomainImpl {
         agent_id: &str,
     ) -> Result<mode::RuntimeModeOutcome> {
         self.exit_reflex_impl(ctx, agent_id).await
+    }
+
+    async fn start_voice_call(
+        &self,
+        ctx: RequestContext,
+        agent_id: &str,
+        title: &str,
+    ) -> Result<crate::pkg::reflex::ReflexContext> {
+        self.start_voice_call_task(&ctx, agent_id, title).await
     }
 
     async fn republish_reflex_artifacts(

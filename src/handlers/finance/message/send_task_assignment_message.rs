@@ -32,6 +32,14 @@ pub async fn send_task_assignment_message(
     // 但执行者是被唤醒的 Agent（项目 / 任务 owner Agent），见 message_sender_id /
     // message_sender_role（from_id 落 Agent 时 from_role 必须同为 Agent，避免
     // 「Agent ID + System 角色」的错位记录）
+    // 【存在性前置】to_agent_id 必须指向一个真实可派活的 Agent。
+    //
+    // 没有这一步时，错号会一路走到投递域：消息落成 status=4（Failed）、重试
+    // 8 次后静默丢弃，而**接收方从未被唤醒**——调用方看到的只是「发失败了」，
+    // 看不到「ID 写错了」这个根因，也就无法自我纠正。
+    // 注意这里是「根本不入队」，不是「入队后投递失败」，两者对调用方完全不同。
+    crate::handlers::agent_guard::ensure_assignable_agent(&ctx, &params.to_agent_id).await?;
+
     let from_id = ctx.message_sender_id();
     let from_role = ctx.message_sender_role();
     // 先克隆再借用：cmd 持有 &str，若直接借 ctx 会与下方 move ctx 冲突
@@ -63,4 +71,77 @@ pub async fn send_task_assignment_message(
     Ok(SendTaskAssignmentMessageResponse {
         message_id: message.po.id,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use common::api::SendTaskAssignmentMessageParams;
+
+    fn init_full_service() {
+        // 配置单例必须最先就位：`src/config.rs::get()` 是 `OnceLock::unwrap`，
+        // 任何走到它（如依赖注入 / 超时预算）的代码路径都会在未初始化时 panic。
+        let _ = crate::config::init();
+        // handler 层的 `log_info!` / 工具留痕会走 ToolCallLogger 单例；
+        // 测试里给它一个临时目录即可（不写业务数据）。
+        let dir = std::env::temp_dir().join(format!(
+            "ai_orz_handler_test_{}_{}",
+            std::process::id(),
+            module_path!().replace("::", "_")
+        ));
+        std::fs::create_dir_all(&dir).ok();
+        crate::pkg::tool_tracing::logger::ToolCallLogger::init(dir);
+        crate::service::init();
+    }
+
+    fn test_ctx(pool: sqlx::SqlitePool) -> RequestContext {
+        crate::pkg::request_context_test_support::new_test_ctx("user-1", pool)
+    }
+
+    fn params_for(to_agent_id: &str) -> SendTaskAssignmentMessageParams {
+        SendTaskAssignmentMessageParams {
+            task_id: "task-x".to_string(),
+            task_title: "guard-test".to_string(),
+            task_description: None,
+            to_agent_id: to_agent_id.to_string(),
+            project_id: None,
+        }
+    }
+
+    async fn message_count(ctx: RequestContext) -> usize {
+        message::domain()
+            .management()
+            .query(ctx, Default::default())
+            .await
+            .expect("消息列表")
+            .len()
+    }
+
+    /// A2 判据：to_agent_id 指向不存在的 Agent ⇒ 报错，且**零新增消息**。
+    ///
+    /// 关键区别：契约要求「根本不入队」，不是「入队后投递失败（status=4）」。
+    /// 后者会让调用方看到「发送失败」这个下游症状，而看不到根因。
+    #[sqlx::test]
+    async fn rejects_missing_agent_without_queueing(pool: sqlx::SqlitePool) {
+        init_full_service();
+        let ctx = test_ctx(pool);
+
+        let before = message_count(ctx.clone()).await;
+
+        let err = send_task_assignment_message(ctx.clone(), params_for("00000006ab00ddc91e30eac"))
+            .await
+            .expect_err("不存在的 to_agent_id 必须被拒");
+        let msg = err.to_string();
+        assert!(msg.contains("agent 不存在"), "实际: {msg}");
+        assert!(
+            msg.contains("00000006ab00ddc91e30eac"),
+            "必须原样回显传入的 ID，实际: {msg}"
+        );
+
+        assert_eq!(
+            before,
+            message_count(ctx).await,
+            "拒绝时必须零新增消息（不能落一条 status=4 的失败记录）"
+        );
+    }
 }

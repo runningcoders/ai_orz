@@ -31,6 +31,21 @@ pub(crate) struct IntentPhaseInput<'a> {
     pub seed: Option<&'a std::sync::Mutex<Option<Vec<ChatMessage>>>>,
     /// 本唤醒已吸收消息携带的附件引用，合并进锚点视觉输入（首次识别为空）
     pub extra_attachment_ids: &'a [String],
+    /// 强度判定槽（仅回意图重入时由 awaken 图传入）
+    ///
+    /// 回意图 = 新轮次：槽里的 `carried` 是上一轮 deliberate 的判定值，审题阶段
+    /// 用 `max(carried, base)`，不重新判小脑。首轮意图没有上一轮，传 `None`，
+    /// 退回配置基准。
+    pub strength: Option<&'a super::thinking_strength::StrengthSlot>,
+}
+
+/// 零信息量输入的意图结论：**不拆词、不检索、不进大脑**，只给 Phase 2 留一句
+/// 自主检索提示。空输入没有可用检索词，`mark_unanalyzed` 让后续阶段知道本轮没有
+/// 预取知识，避免静默空跑。
+fn empty_input_analysis() -> IntentAnalysis {
+    let mut analysis = IntentAnalysis::default();
+    analysis.mark_unanalyzed();
+    analysis
 }
 
 impl RuntimeDomainImpl {
@@ -48,36 +63,13 @@ impl RuntimeDomainImpl {
         trace_id: &str,
         extra: IntentPhaseInput<'_>,
     ) -> Result<IntentAnalysis> {
-        // 0. 意图分析前的成本门（P3-a · K4-b）：零信息量输入本地短路；其余由小脑
-        //    判「这条消息值不值得做意图分析」。跳过 = 降级到现状（key_terms 用用户
-        //    原文），任何降级（无小脑 / 配额耗尽 / 调用失败 / 低置信）都走原逻辑。
-        //
-        //    轨迹身份：与后续意图小循环同一 run、同一场景（IntentAnalyze），
-        //    查询侧按 `(agent_id, run_id, scene)` 把这道门的留痕并进同一条轨迹。
-        let scope = crate::service::domain::runtime::think_trace::TraceSink::new(
-            &agent.po.id,
-            trace_id,
-            ThinkingScene::IntentAnalyze.as_str(),
-        )
-        .with_scope(
-            ctx.project_id().map(|s| s.as_str()),
-            ctx.task_id().map(|s| s.as_str()),
-        );
-        if let Some(skipped) = super::intent_gate::skip_if_pointless_with_default_dao(
-            &ctx,
-            agent.brain(),
-            message.content(),
-            &scope,
-        )
-        .await
-        {
-            // 跳过路径在 `skip_if_pointless` 内已往本 scope 写了一条 fact 留痕，
-            // 但直接 return 不会进入下方的 run_think_loop，因而没有 close 行。
-            // 不补这一行，`(agent, trace_id, intent-analyze)` 分组就只有 fact，
-            // 查询侧按 `kind` 判首行后标成半成品，前端永久「进行中」。
-            // 放行路径（返回 None）不在这里写，交由 run_think_loop 正常收尾。
-            scope.close_once("intent_gate_skip");
-            return Ok(skipped);
+        // 0. 零信息量本地短路（零调用、零配额）：意图分析本身是大脑的一次完整 think
+        //    loop，空输入不值得为它付一次大脑调用。这里只做形态判空，不做语义价值判断
+        //    ——「值不值得做意图分析」曾由小脑门（intent_gate）裁决，但意图识别阶段已经
+        //    产出 direct_answer / thinking_intensity_offset / 检索裁剪，前置再问一次小脑
+        //    属于重复分流，已删除。
+        if message.content().trim().is_empty() {
+            return Ok(empty_input_analysis());
         }
 
         // 1. 强制构造出 IntentAnalyze 场景专用 options（覆盖 scene）
@@ -152,21 +144,23 @@ impl RuntimeDomainImpl {
         // IntentAnalyze 是 awaken 的 Phase 1 子流程，但同样是一个完整的 think_loop，
         // 需要独立的 think_runtime（覆盖 awaken 的，awaken 循环中会重新设置）
         let think_runtime = init_think_runtime(agent, trace_id);
-        let think_result = self
-            .run_think_loop(
-                ThinkLoopParams::new(
-                    ctx.clone(),
-                    agent,
-                    ThinkingScene::IntentAnalyze,
-                    trace_id,
-                    initial_messages,
-                    &tool_descriptors,
-                )
-                .with_brain_dal(self.brain_dal_handle())
-                .with_rounds(config_resolve::intent_analyze_max_rounds(agent), 0)
-                .with_monitoring(&think_runtime),
-            )
-            .await?;
+        let mut params = ThinkLoopParams::new(
+            ctx.clone(),
+            agent,
+            ThinkingScene::IntentAnalyze,
+            trace_id,
+            initial_messages,
+            &tool_descriptors,
+        )
+        .with_brain_dal(self.brain_dal_handle())
+        .with_rounds(config_resolve::intent_analyze_max_rounds(agent), 0)
+        .with_monitoring(&think_runtime);
+        // 回意图重入：带上强度槽，让 IntentAnalyze 场景读 carried 算 max(carried, base)。
+        // 首轮没有槽（lifecycle/intent.rs 传 None），退回配置基准。
+        if let Some(slot) = extra.strength {
+            params = params.with_strength_slot(slot);
+        }
+        let think_result = self.run_think_loop(params).await?;
 
         // 9. 取最终回答文本
         let final_text = match think_result {

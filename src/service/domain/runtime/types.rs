@@ -252,12 +252,11 @@ pub struct ThinkLoopParams<'a> {
     /// 叠加在场景偏移之上（`场景偏移 + 动态偏移`），由调用方在拿到
     /// `IntentAnalysis` 后填入；意图阶段缺失/降级时保持 0，行为与未改造前一致。
     pub thinking_intensity_offset: i32,
-    /// 绝对思考强度：`Some` = 跳过 base / 场景偏移 / 动态偏移整条链，直接采用该值
+    /// 本轮强度判定槽：deliberate 判一次写入，discover / compact 复用
     ///
-    /// 与 `thinking_intensity_offset` 分工：偏移是**在基准上加**（加减语义，
-    /// `base=70` 时减不到 0）；本字段是**替换结果**，用于表达「浅答强度真为 0」。
-    /// `None` 时逐字节等价于未加本字段前。
-    pub force_intensity: Option<common::enums::ThinkingIntensity>,
+    /// 与 `runtime` 分开——后者控制轮级图是否插 `poll_round`，discover /
+    /// compact 开了会误插节点；这里只承载「本轮判过了没有、判成什么」。
+    pub strength_slot: Option<super::thinking_strength::StrengthSlot>,
     /// 唤醒级用量计量器（跨周期累计）
     ///
     /// - `Some`：awaken 传入 run 级共享表 ⇒ 轮次/token/时长在周期之间累计，
@@ -312,7 +311,7 @@ impl<'a> ThinkLoopParams<'a> {
             think_runtime: None,
             progress: None,
             thinking_intensity_offset: 0,
-            force_intensity: None,
+            strength_slot: None,
             usage: None,
             runtime: None,
             reflex_inbox: None,
@@ -386,12 +385,12 @@ impl<'a> ThinkLoopParams<'a> {
         self
     }
 
-    /// 设定绝对思考强度（`Some` = 跳过基准与全部偏移，直接采用）
+    /// 接入图总线的强度判定槽：本轮只判一次，后续阶段节点复用。
     ///
-    /// 只给「唤醒门判浅答」这一类场景用：它要求强度**真为 0**，而偏移链是加减
-    /// 语义（`base=70` 加场景/动态偏移减不到 0），假语义会骗过「小于基准」这类弱断言。
-    pub fn with_force_intensity(mut self, force: Option<common::enums::ThinkingIntensity>) -> Self {
-        self.force_intensity = force;
+    /// 只由 awaken 主链（deliberate / discover / 图内 compact）传；
+    /// 意图 / 睡眠 / Reflex 各有自己的口径，不传。
+    pub fn with_strength_slot(mut self, slot: &super::thinking_strength::StrengthSlot) -> Self {
+        self.strength_slot = Some(slot.clone());
         self
     }
 

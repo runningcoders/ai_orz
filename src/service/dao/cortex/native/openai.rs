@@ -4,9 +4,7 @@ use crate::models::cortex_types::{ThinkResult, ToolDescriptor};
 use crate::models::model_provider::ModelProviderPo;
 use crate::pkg::RequestContext;
 use crate::pkg::stats::ModelCallEvent;
-use crate::service::dao::cortex::native::http;
 use async_trait::async_trait;
-use common::enums::ProviderType;
 use common::error::Result;
 
 /// OpenAI 兼容 CortexDao
@@ -41,7 +39,23 @@ impl super::CortexDao for OpenAiCompatibleCortexDao {
         tools: &[ToolDescriptor],
         options: &crate::models::cortex_types::ModelCallOptions,
     ) -> Result<ThinkResult> {
-        http::call_chat_completions(ctx, &self.client, provider, messages, tools, options).await
+        // 协议选择下沉到 pkg::provider：api_flavor（Responses/ChatCompletions）与
+        // provider_type 共同决定 ChatProvider 实现。DAO 只做分发，不认识 wire 协议。
+        let api_flavor = crate::pkg::provider::chat_api_flavor(provider);
+        let protocol = crate::pkg::provider::chat_provider(
+            provider.provider_type,
+            api_flavor == common::enums::ChatApiFlavor::Responses,
+        )
+        .ok_or_else(|| {
+            common::error::err!(
+                UnsupportedOperation,
+                "provider type {} has no chat protocol implementation",
+                provider.provider_type
+            )
+        })?;
+        protocol
+            .chat(ctx, &self.client, provider, messages, tools, options)
+            .await
     }
 
     async fn embed(
@@ -50,12 +64,16 @@ impl super::CortexDao for OpenAiCompatibleCortexDao {
         provider: &ModelProviderPo,
         texts: &[String],
     ) -> Result<Vec<Vec<f32>>> {
-        // DoubaoVision 走 /embeddings/multimodal；其他 provider 走标准 /embeddings
-        let outcome = if provider.provider_type == ProviderType::DoubaoVision {
-            http::call_embeddings_multimodal(&self.client, provider, texts).await?
-        } else {
-            http::call_embeddings(&self.client, provider, texts).await?
-        };
+        // 协议选择下沉到 pkg::provider：由 EmbeddingProvider trait 的 impl 决定 path
+        // （DoubaoVision override 多模态端点、其余走标准）。DAO 只做分发 + 打点，
+        // 不再写 `if provider_type == DoubaoVision` 这类 vendor 特判。
+        let protocol = crate::pkg::provider::embedding_provider(provider.provider_type)
+            .ok_or_else(|| common::error::err!(
+                UnsupportedOperation,
+                "no embedding protocol implementation for provider type {}; embeddings are unavailable",
+                provider.provider_type
+            ))?;
+        let outcome = protocol.embed(&self.client, provider, texts).await?;
 
         // 向量模型被上层多处调用，统一在最底层收口打点：
         // 一次 HTTP 请求一条事件；provider 未上报 usage 时 token 为 0，仅计调用次数。

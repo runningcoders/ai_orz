@@ -1,12 +1,12 @@
-//! 反射模式启动弹窗的全局状态
+//! 专注模式启动弹窗的全局状态
 //!
-//! 所有进入反射模式的入口（workspace 深链、任务卡片、运行时面板、dock）只投递一个
+//! 所有进入专注模式的入口（workspace 深链、任务卡片、运行时面板、dock）只投递一个
 //! [`ReflexLaunchRequest`]，由应用根挂载的 `ReflexLaunchModal` 统一处理：锁定反射项目、
 //! 选择任务上下文、拦截「已在 Reflex 想换任务」的切换冲突。
 
 use dioxus::prelude::*;
 
-/// 一次反射模式启动请求。
+/// 一次专注模式启动请求。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReflexLaunchRequest {
     /// 目标 Agent（反射项目按 Agent 唯一）。

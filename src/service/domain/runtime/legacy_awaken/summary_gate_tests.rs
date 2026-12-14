@@ -256,7 +256,7 @@ fn test_policy_scene_and_labels_follow_convention() {
     assert_eq!(policy().scene(), SCENE);
     // 标签定谳：就叫 summary_gate，不造 gate.xxx 第二套命名
     assert_eq!(SCENE, "summary_gate");
-    // 置信阈值与入口门 / 唤醒门同口径
+    // 置信阈值与入口门同口径
     assert_eq!(MIN_CONFIDENCE, 0.9);
     // 两个选项 id 与轨迹决策值成对且不撞车
     assert_ne!(OPTION_SKIP, OPTION_SUMMARIZE);

@@ -836,11 +836,11 @@ fn fallback_does_not_fold_into_the_judgment_anchor() {
 #[test]
 fn instructions_use_raw_base_and_report_fallback_as_advice() {
     let base = ThinkingIntensity::new(60);
-    let fallback = strength_fallback(base, 30, 0);
+    let fallback = strength_fallback(base, 50, 0);
     let text = instructions(base, fallback, scene_importance(ThinkingScene::Settle));
     assert!(text.contains("当前基准强度 = 60 分"), "{text}");
-    assert!(!text.contains("当前基准强度 = 90 分"), "{text}");
-    assert!(text.contains("默认建议值 = 90 分"), "{text}");
+    assert!(!text.contains("当前基准强度 = 100 分"), "{text}");
+    assert!(text.contains("默认建议值 = 100 分"), "{text}");
     assert!(text.contains("场景重要度：高"), "{text}");
     assert!(text.contains("不是必须兑现"), "{text}");
 }
@@ -863,7 +863,7 @@ async fn select_folds_delta_on_raw_base_and_reports_fallback() {
     .await;
     let choice = selection.choice.expect("应产出结论");
     assert_eq!(choice.base, 60);
-    assert_eq!(choice.fallback, 90, "Settle +30 只作为默认建议值留痕");
+    assert_eq!(choice.fallback, 100, "Settle +50 只作为默认建议值留痕");
     assert_eq!(choice.delta, 20);
     assert_eq!(
         choice.strength.score(),
@@ -893,7 +893,7 @@ async fn shallow_judgment_beats_the_default_advice() {
     )
     .await;
     let choice = selection.choice.expect("应产出结论");
-    assert_eq!(choice.fallback, 100, "Settle +30 与动态 +20 的默认建议顶格");
+    assert_eq!(choice.fallback, 100, "Settle +50 与动态 +20 的默认建议顶格");
     assert_eq!(choice.delta, -30);
     assert_eq!(choice.strength.score(), 30, "向下剩余 60/50 ⇒ -30 全兑现");
     assert!(
@@ -924,7 +924,7 @@ fn scene_importance_explains_the_default_offset() {
         "五个阶段的重要度说明不得复用同一句：{all:?}"
     );
     assert!(
-        all[4].contains("高") && all[4].contains("+30"),
+        all[4].contains("高") && all[4].contains("+50"),
         "{}",
         all[4]
     );
@@ -1043,7 +1043,7 @@ fn node_goal_differs_across_all_five_stages() {
 
 /// 原值块必须区分「判断锚点（裸基准）」与「默认建议值（仅兜底）」
 ///
-/// 把 Settle +30 报成判断锚点会让题面与裁决错位：折算其实落在 50 分上。
+/// 把 Settle +50 报成判断锚点会让题面与裁决错位：折算其实落在 50 分上。
 #[test]
 fn baseline_block_separates_judgment_base_from_default_advice() {
     let brain = brain_with_base(50, 1);
@@ -1059,9 +1059,9 @@ fn baseline_block_separates_judgment_base_from_default_advice() {
         &node,
     );
     assert!(body.contains("来源：Agent 显式覆盖"), "{body}");
-    assert!(body.contains("场景固定偏移：+30"), "{body}");
+    assert!(body.contains("场景固定偏移：+50"), "{body}");
     assert!(body.contains("配置基准（本次判断锚点）：50 分"), "{body}");
-    assert!(body.contains("系统默认建议值（仅兜底）：80 分"), "{body}");
+    assert!(body.contains("系统默认建议值（仅兜底）：100 分"), "{body}");
     assert!(body.contains("场景重要度：高"), "{body}");
     assert!(body.contains("可调空间：向上 50 分 / 向下 50 分"), "{body}");
     assert!(body.contains("本节点可用工具：12 个"), "{body}");
@@ -1145,4 +1145,123 @@ fn instructions_prioritize_node_goal_and_input_facts() {
     assert!(text.contains("节点输入要点"), "{text}");
     assert!(text.contains("强度原值"), "{text}");
     assert!(text.contains("不要只看用户消息"), "{text}");
+}
+
+// ---------- ⑦ 图总线强度槽：一轮只判一次（2026-12-12） ----------
+//
+// 判定收敛到意图之后，deliberate 判一次写入，discover / compact 从同一槽读取。
+// 三态必须区分 Pending 与 Degraded：把「判过但降级」误当未判会让后续节点
+// 重复打决策模型，省不下成本。
+
+/// 槽位初始为 Pending；写入定值后按定值复用，且克隆共享同一把锁
+#[test]
+fn strength_slot_pending_then_selected_is_shared() {
+    let slot = StrengthSlot::default();
+    let clone = slot.clone();
+    assert_eq!(slot.verdict(), StrengthVerdict::Pending);
+
+    let value = ThinkingIntensity::new(72);
+    slot.record(StrengthVerdict::Selected(value));
+    assert_eq!(clone.verdict(), StrengthVerdict::Selected(value));
+}
+
+/// 降级态也必须被复用：它是「判过但小脑无结论」，不是「还没判」
+#[test]
+fn strength_slot_degraded_is_not_rejudged() {
+    let slot = StrengthSlot::default();
+    slot.record(StrengthVerdict::Degraded);
+    assert_eq!(slot.verdict(), StrengthVerdict::Degraded);
+    assert_ne!(slot.verdict(), StrengthVerdict::Pending);
+}
+
+// ---------- ⑧ 回意图 = 新轮次：强度结转 + 重判（2026-12-12） ----------
+
+/// 回意图把上一轮 Selected 结转到 carried、verdict 打回 Pending
+/// ⇒ 新轮 intent 读 carried 审题、新轮 deliberate 重新判。
+#[test]
+fn carry_to_new_round_moves_selected_and_resets_verdict() {
+    let slot = StrengthSlot::default();
+    let prev = ThinkingIntensity::new(88);
+    slot.record(StrengthVerdict::Selected(prev));
+
+    slot.carry_to_new_round();
+
+    assert_eq!(slot.carried(), Some(prev), "上一轮判定值留给 intent 审题");
+    assert_eq!(
+        slot.verdict(),
+        StrengthVerdict::Pending,
+        "新轮 deliberate 要重判"
+    );
+    // 克隆共享：节点拿到的槽副本也看到结转结果
+    assert_eq!(slot.clone().carried(), Some(prev));
+}
+
+/// 新轮 deliberate 判出的新值直接覆盖 verdict，不与 carried 比大小
+///（小脑带完整历史判定，新结论更完整——哪怕比 carried 低也以新值为准）
+#[test]
+fn new_round_verdict_overwrites_even_when_lower_than_carried() {
+    let slot = StrengthSlot::default();
+    let prev = ThinkingIntensity::new(90);
+    slot.record(StrengthVerdict::Selected(prev));
+    slot.carry_to_new_round(); // carried=90, verdict=Pending
+
+    let fresh = ThinkingIntensity::new(40); // 带完整历史重判，判出更低的值
+    slot.record(StrengthVerdict::Selected(fresh));
+
+    assert_eq!(
+        slot.verdict(),
+        StrengthVerdict::Selected(fresh),
+        "执行以新值为准"
+    );
+    assert_eq!(
+        slot.carried(),
+        Some(prev),
+        "carried 不动，只供下一轮 intent 审题"
+    );
+}
+
+/// 上一轮是降级 ⇒ carried 清空（不继承降级结论），verdict 归 Pending
+#[test]
+fn carry_to_new_round_clears_carried_on_degraded() {
+    let slot = StrengthSlot::default();
+    slot.record(StrengthVerdict::Selected(ThinkingIntensity::new(70)));
+    slot.record(StrengthVerdict::Degraded);
+
+    slot.carry_to_new_round();
+
+    assert_eq!(slot.carried(), None);
+    assert_eq!(slot.verdict(), StrengthVerdict::Pending);
+}
+
+/// 连着两次回意图、中间没有 deliberate：Pending 时保留旧 carried，不丢上一轮值
+#[test]
+fn carry_to_new_round_keeps_carried_when_still_pending() {
+    let slot = StrengthSlot::default();
+    let prev = ThinkingIntensity::new(65);
+    slot.record(StrengthVerdict::Selected(prev));
+    slot.carry_to_new_round(); // Selected(65) → carried=65, verdict=Pending
+    slot.carry_to_new_round(); // 仍 Pending ⇒ carried 保持 65
+
+    assert_eq!(slot.carried(), Some(prev));
+    assert_eq!(slot.verdict(), StrengthVerdict::Pending);
+}
+
+/// 意图阶段审题强度：有 carried 取与基准的更大值；无 carried 用基准
+#[test]
+fn intent_strength_takes_max_of_carried_and_base() {
+    let base = ThinkingIntensity::new(50);
+    // 上一轮判得更高 ⇒ 继承（审题不降级）
+    assert_eq!(
+        intent_strength(Some(ThinkingIntensity::new(82)), base),
+        ThinkingIntensity::new(82)
+    );
+    // 上一轮判得更低 ⇒ 用基准兜底
+    assert_eq!(
+        intent_strength(Some(ThinkingIntensity::new(30)), base),
+        base
+    );
+    // 持平 ⇒ 相等
+    assert_eq!(intent_strength(Some(base), base), base);
+    // 首轮无 carried ⇒ 基准
+    assert_eq!(intent_strength(None, base), base);
 }

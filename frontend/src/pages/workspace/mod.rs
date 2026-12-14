@@ -55,6 +55,7 @@ use crate::api::message::{load_latest_messages, load_older_messages, send_messag
 use crate::api::project::{list_project_tasks, query_tasks};
 use crate::api::system::get_workspace_metrics;
 use crate::components::mention_picker::{MentionCandidate, MentionState};
+use crate::components::voice::VoicePanel;
 use crate::components::workspace_graph::WorkspaceView;
 use crate::hooks::use_attachments::{compose_outbound_content, use_attachment_composer};
 use crate::hooks::use_workspace_data::use_workspace_data;
@@ -82,9 +83,9 @@ mod scene;
 mod source;
 
 use helpers::{
-    RUNTIME_METRICS_WINDOW_MINUTES, context_agent_filter, filter_in_context,
-    private_chat_participants, reflex_target_from_query, resolve_chat_context,
-    should_normalize_reflex_url, view_from_query, view_to_query,
+    RUNTIME_METRICS_WINDOW_MINUTES, context_agent_filter, entry_scene_agent,
+    entry_scene_from_query, filter_in_context, private_chat_participants, reflex_target_from_query,
+    resolve_chat_context, view_from_query, view_to_query, voice_panel_visible,
 };
 use scene::SceneField;
 use scene::seats::SEAT_COUNT;
@@ -128,20 +129,21 @@ pub fn Workspace(view: Option<String>) -> Element {
     // 附件上传：与对话页共用同一套状态机（回形针 / 粘贴 / 拖放）
     let attachments = use_attachment_composer(toast);
 
-    // 反射模式紧凑入口（?view=reflex:<id>）：投递启动请求，但已在反射时跳过。
-    // ⚠️ 深链 ?view= 本质是「视图状态」（刷新/分享恢复），不是「主动进入反射」的动作。
+    // 专注模式紧凑入口（?view=reflex:<id>）：投递启动请求，但已在专注时跳过。
+    // ⚠️ 深链 ?view= 本质是「视图状态」（刷新/分享恢复），不是「主动进入专注」的动作。
     // 弹窗进入成功后会 navigate 到 reflex: 深链，若这里无条件弹窗，就会出现
-    // 「刚进入反射 → 跳转 → 又弹一个『正在反射模式中，请先退出』」的重复弹窗。
-    // 因此先查 get_runtime_status：已在 Reflex 就直接展示视图，不再投递；只有
+    // 「刚进入专注 → 跳转 → 又弹一个『正在专注模式中，请先退出』」的重复弹窗。
+    // 因此先查 get_runtime_status：已在专注模式就直接展示视图，不再投递；只有
     // 尚未进入时才弹启动窗（锁项目 / 选任务 / 留空新建）。
-    // 主动入口（任务卡片 ⚡ / runtime_panel / dock）各自投递，不依赖本 effect。
-    // reflex_entry 记住「当前 URL 是不是 reflex 深链」：专注页切回常规时据此把
-    // URL 改写为 agent:<id>，否则刷新又会被本 effect 弹窗。
-    let mut reflex_entry = use_signal(|| reflex_target_from_query(&view));
+    // 主动入口（任务卡片 ⚡专注 / runtime_panel / 卡片三入口）各自投递，不依赖本 effect。
+    // ⚠️ 曾有一个 `reflex_entry` 信号，记住「当前 URL 是不是 reflex 深链」，供
+    // 「专注页切回常规时把 URL 改写为 agent:<id>」使用。该改写链已整条删除
+    // （2026-12-12 裁定 3）：页内双向 toggle 删掉后，前端不再有任何地方能在专注页里
+    // 把 mode 改回 standard ⇒ 它要防的「刚退出→刷新→又弹窗」路径本身已不存在。
+    // 于是 `reflex_entry` 成了只写不读的死信号（clippy 不会报，`set` 算使用），一并删。
     let mut reflex_launch = use_reflex_launch();
     use_effect(use_reactive!(|view| {
         let target = reflex_target_from_query(&view);
-        reflex_entry.set(target.clone());
         if let Some(aid) = target {
             spawn(async move {
                 let already = get_runtime_status(RuntimeStatusRequest { id: aid.clone() })
@@ -755,6 +757,24 @@ pub fn Workspace(view: Option<String>) -> Element {
         WorkspaceView::AgentDetail(aid) => Some(aid.clone()),
         _ => None,
     };
+    // === 语音场景（F1-2）：面板跟**场景主体**，不跟视图主体 ===
+    //
+    // 场景只由入口 URL 前缀决定（`agent:` / `call:` / `reflex:`），从 `view` prop 派生，
+    // **不引入 Signal**：场景是入口那一刻的事实，不是可累积的页面状态。
+    //
+    // 为什么不用 Signal 双写（上一轮曾打算这么做）：席位聚焦**不 push 路由**
+    // （`on_scene_select` 只 `focus_seat.set`），其余 4 处 push 里 3 处推的是
+    // `last_scene_view`（`last_scene_view` 的守卫保证它只存非 AgentDetail 视图），
+    // 第 4 处是即将删除的 `on_exited_reflex` ⇒ 不存在「专注页里把 URL 冲成 agent:」
+    // 的路径。给不存在的问题加第二真相源，等于制造一个必然会漂移的副本。
+    //
+    // 席位聚焦的边界（重申）：席位只换对话对象，不改场景；面板跟场景主体不跟视图主体
+    // ——否则等于给一个从没进过该场景的 Agent 画它的专属能力。
+    // 点 a2 席位时面板隐藏、点回 a1 立刻恢复（URL 从未变动），状态可恢复而非被销毁。
+    let entry_scene = entry_scene_from_query(&view);
+    let scene_agent = entry_scene_agent(&view);
+    let agent_voice_scene =
+        voice_panel_visible(entry_scene, scene_agent, focus_agent_id.as_deref());
     // Agent 之间也会互相说话，气泡头部拼出接收方（复用正文 @ 提及的 chip
     // 写法），配合旁观消息降透明度，一眼看清谁在跟谁聊。
     // 专注态与群聊视图都需要；只有默认 1:1 对话收件人显然，不重复展示。
@@ -816,16 +836,6 @@ pub fn Workspace(view: Option<String>) -> Element {
         navigator.push(Route::Workspace {
             view: view_to_query(&target),
         });
-    });
-    // 专注页切回常规：只有 URL 仍是同 Agent 的 reflex 深链才改写成 agent:<id>，
-    // 否则刷新时 reflex 入口 effect 会把用户刚退出的模式又切回来。
-    // 普通 agent: 深链、聚焦席位上的其他 Agent 都不动，避免抢走用户导航。
-    let on_exited_reflex = Callback::new(move |aid: String| {
-        if should_normalize_reflex_url(reflex_entry.peek().as_deref(), &aid) {
-            navigator.push(Route::Workspace {
-                view: view_to_query(&WorkspaceView::AgentDetail(aid)),
-            });
-        }
     });
     // 席位场点击 → 就地聚焦该 Agent（对话在底部横幅完成，不跳路由）；
     // 点空白 / 空席 → 退出聚焦回到全景
@@ -960,6 +970,41 @@ pub fn Workspace(view: Option<String>) -> Element {
         entities
     };
 
+    // === 语音面板：通话场景占住**输入区位置**，不再右上浮层 ===
+    //
+    // 设计口径（AMan 2026-12-14）：语音是文字输入的另一种形式，二者互斥地
+    // 占据同一块输入区。此前通话面板浮在 `right-4 top-4 z-40`，与左下输入区
+    // 割裂且要抬层级躲 focus 全屏层；现在注入 `dock` 的输入区 slot
+    // （见 `bottom_dock` 的 `call_composer` 参数），布局自然统一，也不再需要
+    // z-40 层级补偿。
+    //
+    // 只从本文件引用 `<VoicePanel />` 组件，**不直接引用任何 Web Audio /
+    // 音频设备 API** —— 判据 P7 的 grep 在本文件对音频 API 零命中（详情与
+    // 接线全部收在 `components/voice/` 内）。
+    //
+    // ⚠️ 判据是 `agent_voice_scene`（场景 + 场景主体）而非 `agent_focus`，
+    // 与旧挂载点同口径；`embedded: true` 让面板用输入区外观（撑满、去阴影）。
+    let call_composer = if agent_voice_scene {
+        // 场景主体 == 视图主体（`voice_panel_visible` 第 3 条已保证），故用
+        // `scene_agent` 而非 `focus_agent_id`：语音「说给谁」由入口定。
+        // `agent_voice_scene` 为真已蕴含 `scene_agent.is_some()`，兜底空串
+        // 只为让编译器满意——这条路径到不了空值。
+        Some(rsx! {
+            VoicePanel {
+                agent_id: scene_agent.unwrap_or_default().to_string(),
+                // 「任务 xxx」点击跳转：本组件不碰路由类型，由页面壳包装。
+                on_navigate: Some(EventHandler::new(move |task_id: String| {
+                    navigator.push(Route::Workspace {
+                        view: view_to_query(&WorkspaceView::TaskDetail(task_id)),
+                    });
+                })),
+                embedded: true,
+            }
+        })
+    } else {
+        None
+    };
+
     rsx! {
         AppLayout {
             // 修复：原写法 `relative h-full w-full overflow-hidden` 在 `AppLayout` 的
@@ -1010,14 +1055,20 @@ pub fn Workspace(view: Option<String>) -> Element {
                     }
                 }
 
+                // 语音面板已在 rsx! 之前构造成 `call_composer`（输入区 slot），
+                // 作为末位实参传给下面的 `bottom_dock`。
+
                 // === 底部横幅（MMORPG 式：左下 Agent 卡 / 中间对话框 / 右下预留，左右通透） ===
+                //
+                // 末位实参是 `call_composer`（通话场景注入面板占住输入区；其余为 None
+                // 画文字输入框）。判据仍是「场景是不是 Call」，`focus` 实参
+                // **保持 `agent_focus` 原样**（布局档位不动）。
                 {dock::bottom_dock(
                     chat_title,
                     selected_agent,
                     show_receiver,
                     agent_focus,
                     on_exit_focus,
-                    on_exited_reflex,
                     chat_messages,
                     chat_focused,
                     chat_is_typing,
@@ -1029,6 +1080,7 @@ pub fn Workspace(view: Option<String>) -> Element {
                     send_trigger,
                     on_load_older,
                     focus_agent_id,
+                    call_composer,
                 )}
             }
         }
@@ -1058,6 +1110,87 @@ mod tests {
     fn global_view_encodes_to_none() {
         // Global 缺省不产生 query，URL 保持 `/workspace` 干净
         assert_eq!(view_to_query(&WorkspaceView::Global), None);
+    }
+
+    /// F1-2 挂载条件守卫：**语音面板的判据是场景（`agent_voice_scene`），不是视图
+    /// （`agent_focus`）**。
+    ///
+    /// 这是本单最容易被后人「顺手优化回去」的一处，所以钉死在源码层：
+    /// - 面板必须挂在 `if agent_voice_scene` 下；
+    /// - `agent_focus` **保持原语义**（是不是 AgentDetail 视图，控制 HUD 隐藏与布局），
+    ///   不许被收窄成「专注 or 通话」——那会把消息入口从全屏退回带 HUD 的普通视图，
+    ///   属于布局变更，不在本单范围。
+    ///
+    /// 判据写成「正向断言 + 相邻性」而不是「grep 某个词 = 0」：后者在文件重排、
+    /// 注释改写后仍是恒真命题，挡不住真正的回潮。
+    #[test]
+    fn voice_panel_mounts_on_scene_not_on_view() {
+        let src = include_str!("mod.rs");
+
+        // ① 面板挂载块的判据必须是 `agent_voice_scene`
+        let anchor = "let call_composer = if agent_voice_scene {";
+        let at = src
+            .find(anchor)
+            .expect("语音面板必须挂在 agent_voice_scene 下");
+        // 窗口 900：锚点到 `VoicePanel {` 之间夹着一段设计口径注释。**窗口
+        // 不够就加宽**，不许靠删注释或缩短 class 迁就断言。
+        // 用 `get(..)` 字符安全切片：中文注释按字节硬切会切在字符中间 panic。
+        let block = src.get(at..(at + 900).min(src.len())).unwrap_or(src);
+        assert!(
+            block.contains("VoicePanel {"),
+            "agent_voice_scene 分支必须构造 VoicePanel 作为输入区 slot"
+        );
+        // F3 追加（红线 4：覆盖点改正向，不删）：面板必须**带收件人**挂载。
+        // 断言的是「传了 agent_id」这件事本身，不是某个变量名的拼写——
+        // 将来改从别处取（只要仍是场景主体）不该被这条挡。
+        assert!(
+            block.contains("agent_id: scene_agent"),
+            "VoicePanel 必须传场景主体作 agent_id——零参数挂载等于语音不知说给谁"
+        );
+
+        // ② 面板必须是**内嵌档**（占输入区），不是右上浮层。
+        // 新设计：语音作为文字输入的另一种形式，二者互斥占同一块输入区。
+        assert!(
+            block.contains("embedded: true"),
+            "通话面板必须用内嵌档（embedded: true）占住输入区，不再浮在右上"
+        );
+        // 负向断言只扫生产块（block），不扫 src 全文——否则断言串自身会被
+        // include_str! 计入而自指恒假（本文件注释里踩过这个坑）。
+        assert!(
+            !block.contains("z-40"),
+            "面板构造块内不得出现 z-40 抬层级——那是右上浮层的旧设计"
+        );
+
+        // ③ 面板必须经 `call_composer` slot 注入 dock 的输入区，而非页面壳自挂。
+        assert!(
+            block.contains("Some(rsx!"),
+            "call_composer 必须是 Some(rsx!{{VoicePanel}}) 形态的输入区替代内容"
+        );
+
+        // ③ `agent_focus` 的语义保持原样：仍用 `!agent_focus` 隐藏 HUD
+        assert!(
+            src.contains("if !agent_focus {"),
+            "agent_focus 必须仍是「是否 AgentDetail 视图」，用于隐藏 HUD；不许被收窄"
+        );
+        assert!(
+            src.contains("let agent_focus = matches!(&dock_view, WorkspaceView::AgentDetail(_));"),
+            "agent_focus 的定义不得改动（13 处消费点语义不变）"
+        );
+
+        // ④ 场景派生只从 URL 来，不引入第二真相源（Signal）
+        //
+        // 这里**刻意不做**「文件里有没有某个 Signal 名字」的负向 grep：断言串本身
+        // 就写在本文件里，`include_str!` 会把断言自己算作命中 —— 自指恒假，永远红
+        // （本轮实测踩过一次）。负向字符串判据在自含文件上一律不可用。
+        // 改用正向断言锁住「场景的来源就是 view prop 这一处」。
+        assert!(
+            src.contains("let entry_scene = entry_scene_from_query(&view);"),
+            "场景必须从 view prop 派生（入口定场景），不得改成可累积的 Signal"
+        );
+        assert!(
+            src.contains("let scene_agent = entry_scene_agent(&view);"),
+            "场景主体同样必须从 view prop 派生，与场景同源"
+        );
     }
 
     #[test]

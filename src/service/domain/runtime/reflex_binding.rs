@@ -60,6 +60,62 @@ impl RuntimeDomainImpl {
         Ok(ReflexContext::new(project_id, task_id, owner_user_id))
     }
 
+    /// 为一次**语音通话**在 Reflex 项目下开一个**新任务**（通话会话宿主），返回其上下文。
+    ///
+    /// # 与 `bind_reflex_context` 的分工
+    ///
+    /// 两者都复用同一个 Reflex 项目（`ensure_reflex_project` 幂等），差别只在任务语义：
+    /// `bind_reflex_context` 是「无显式上下文时给会话兜个宿主」，标题由 `host_task_title`
+    /// 决定；本方法是「用户按了拨号，这次通话就是一个明确的新任务」，标题形如
+    /// `语音通话 YYYY-MM-DD HH:MM`（见 `voice_call_title`）。
+    ///
+    /// # 为什么是「新建」而不是「复用」
+    ///
+    /// 一次通话 = 一个任务：转写消息与产物都归到这次通话名下，挂断后还能按任务回看。
+    /// 复用同一任务会让第二次通话的产物落到上一次的容器里，这与 AMan 2026-12-13 拍的
+    /// 口径（「通话模式就是 reflex 项目下的一个新任务」）相反。
+    ///
+    /// ⚠️ 本方法**只建任务、不翻状态位**：绑进反射会话由调用方接着调
+    /// `enter_reflex_impl` 完成（那里是「已在别的会话 → SwitchRequired」的唯一判据点）。
+    pub(crate) async fn start_voice_call_task(
+        &self,
+        ctx: &RequestContext,
+        agent_id: &str,
+        title: &str,
+    ) -> Result<ReflexContext> {
+        let user_id = ctx
+            .user_id()
+            .cloned()
+            .unwrap_or_else(|| "system".to_string());
+        let project = self.ensure_reflex_project(ctx, &user_id, agent_id).await?;
+        let project_id = project.po.id;
+
+        let task_id = common::new_id!(Task);
+        let task = Task::new(
+            task_id.clone(),
+            voice_call_title(title),
+            format!(
+                "Agent {agent_id} 的语音通话会话宿主任务：本次通话的转写消息与产物归到本任务。                 挂断（`/voice/call/end`）只落结束标记，**不改任务状态**——活有没有干完由执行人自己推进"
+            ),
+            0,
+            vec![REFLEX_PROJECT_TAG.to_string()],
+            None,
+            None,
+            None,
+            Vec::new(),
+            user_id.clone(),
+            AssigneeType::Agent,
+            agent_id.to_string(),
+            Some(project_id.clone()),
+            user_id.clone(),
+        );
+        crate::service::dal::task::dal()
+            .create(ctx.clone(), &task)
+            .await?;
+
+        Ok(ReflexContext::new(project_id, task_id, user_id))
+    }
+
     /// 按 (root_user_id, agent_id) 复用一个 Reflex 项目，避免每次进出都堆新项目。
     async fn ensure_reflex_project(
         &self,
@@ -115,14 +171,45 @@ fn host_task_title(custom: Option<&str>) -> String {
         })
 }
 
+/// 语音通话宿主任务标题：调用方显式命名优先，否则用本地日期时间。
+///
+/// 与 `host_task_title` 同口径（`YYYY-MM-DD HH:MM`），但前缀是「语音通话」而不是
+/// 「Reflex 会话」——通话任务在任务列表里要一眼可辨，否则与游戏对局宿主任务混在一起。
+/// 同一分钟拨两次号可能重名，但任务 ID 唯一，不影响消息归属与会话隔离。
+fn voice_call_title(custom: &str) -> String {
+    let trimmed = custom.trim();
+    if trimmed.is_empty() {
+        format!("语音通话 {}", chrono::Local::now().format("%Y-%m-%d %H:%M"))
+    } else {
+        trimmed.to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::host_task_title;
+    use super::voice_call_title;
 
     #[test]
     fn custom_title_is_trimmed_and_preferred() {
         assert_eq!(host_task_title(Some("  新对局  ")), "新对局".to_string());
         assert!(host_task_title(Some("   ")).contains("Reflex 会话"));
+    }
+
+    #[test]
+    fn voice_call_title_prefers_custom_and_trims() {
+        assert_eq!(voice_call_title("  开会录音  "), "开会录音".to_string());
+    }
+
+    #[test]
+    fn voice_call_title_falls_back_to_local_date_time() {
+        let title = voice_call_title("   ");
+        assert!(title.starts_with("语音通话 20"), "实际: {title}");
+        assert_eq!(
+            title.len(),
+            "语音通话 2026-12-13 10:29".len(),
+            "实际: {title}"
+        );
     }
 
     #[test]

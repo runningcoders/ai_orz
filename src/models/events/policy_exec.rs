@@ -62,7 +62,7 @@ impl PolicyExecEvent {
         self
     }
 
-    /// 从策略对象 + 裁决现场统一构造：所有入口（think_loop / wake_gate /
+    /// 从策略对象 + 裁决现场统一构造：所有入口（think_loop / summary_gate /
     /// message_route / compaction …）共用，保证事件字段齐全且口径一致。
     pub fn from_policy(
         policy: &dyn Policy,

@@ -35,7 +35,7 @@ fn App() -> Element {
     let _theme_ctrl = use_provide_theme();
     // 全局名称目录（Agent 名 / 用户名）：供消息气泡渲染发送者真实名字，一次加载全站共享
     let _directory = use_provide_directory();
-    // 反射模式启动弹窗：所有入口只投递请求，由全局弹窗统一锁定项目 / 选任务 / 拦截切换
+    // 专注模式启动弹窗：所有入口只投递请求，由全局弹窗统一锁定项目 / 选任务 / 拦截切换
     let _reflex_launch = use_provide_reflex_launch();
 
     // 全生命周期登录态探活（切 tab 回来 / 最小化恢复 / 10 分钟发呆都会自检，

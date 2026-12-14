@@ -74,28 +74,43 @@ fn make_message_event(
 /// - Consumer 正确加载消息
 /// - Agent 不存在时返回错误（不触发 LLM）
 /// - Busy 状态被正确释放（避免后续消息被永久阻塞）
+///
+/// ⚠️ 消息必须**绕过 HTTP 发送接口**直接落库：入口 `/messages/agents` 现已挂
+/// `ensure_assignable_agent` 前置守卫，不存在的 agent 在入口就被 404 拦掉，
+/// 根本进不到 Consumer。本测试要测的正是 Consumer 侧那一段容错，故用 SQL
+/// 造一条 `to_id` 指向不存在 agent 的 Pending 消息，再直接投递 `message.created`。
 #[sqlx::test]
 async fn test_consumer_nonexistent_agent_returns_error(pool: SqlitePool) {
-    let _ = crate::common::init_full_test_env(pool.clone()).await;
+    let ctx = crate::common::init_full_test_env(pool.clone()).await;
     let app = TestApp::new(pool).await;
 
-    let (bs, jwt) = crate::common::factories::bootstrap_and_login(&app).await;
+    let (bs, _jwt) = crate::common::factories::bootstrap_and_login(&app).await;
 
-    // 发送消息给一个不存在的 Agent ID
+    // 造一条发给不存在 Agent 的 Pending 消息（绕过 HTTP guard，直落全局库）
     let fake_agent_id = format!("nonexistent-{}", uuid::Uuid::now_v7());
-    let send_req = json!({
-        "to_agent_id": fake_agent_id,
-        "content": "Hello from test"
-    });
-    let (status, body) = app
-        .post_with_jwt("/api/v1/finance/messages/agents", &send_req, &jwt)
-        .await;
-    let msg_data = crate::common::assert_api_ok(status, &body);
-    let message_id = msg_data
-        .get("message_id")
-        .and_then(|v| v.as_str())
-        .expect("missing message_id")
-        .to_string();
+    let message_id = format!("msg-{}", uuid::Uuid::now_v7());
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_millis() as i64;
+    sqlx::query(
+        "INSERT INTO messages (id, from_id, to_id, from_role, to_role, message_type, status, \
+         content, file_meta, created_by, modified_by, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'Hello from test', ?, 'test', 'test', ?, ?)",
+    )
+    .bind(&message_id)
+    .bind(&bs.user_id)
+    .bind(&fake_agent_id)
+    .bind(::common::enums::MessageRole::User as i32)
+    .bind(::common::enums::MessageRole::Agent as i32)
+    .bind(::common::enums::MessageType::Text as i32)
+    .bind(::common::enums::MessageStatus::Pending as i32)
+    .bind(serde_json::to_string(&FileMeta::default()).expect("serialize file_meta"))
+    .bind(now)
+    .bind(now)
+    .execute(ctx.db_pool())
+    .await
+    .expect("应能插入测试消息行");
 
     // 直接调用 Consumer 处理消息事件
     let consumer = MessageConsumer::new();

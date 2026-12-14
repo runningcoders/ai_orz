@@ -8,10 +8,10 @@ use common::api::{
     CreateToolRequest, CreateToolResponse, DebugCallToolRequest, DebugCallToolResponse,
     GetModelProviderRequest, GetModelProviderResponse, GetToolRequest, GetToolResponse,
     ListMcpServersResponse, ListModelProvidersResponse, ListToolsRequest, MessageChannelListItem,
-    PagedResult, QueryToolCallEntriesRequest, QueryToolCallEntriesResponse,
-    RevokeAuthorizationRequest, SearchAttachmentsRequest, SearchToolsRequest,
-    SwitchEmbeddingProviderRequest, SwitchEmbeddingProviderResponse, TestConnectionResponse,
-    TestMessageChannelConnectionResponse, ToolListItem, ToolQueryRequest,
+    ModelCapabilityMatrixResponse, PagedResult, QueryToolCallEntriesRequest,
+    QueryToolCallEntriesResponse, RevokeAuthorizationRequest, SearchAttachmentsRequest,
+    SearchToolsRequest, SwitchEmbeddingProviderRequest, SwitchEmbeddingProviderResponse,
+    TestConnectionResponse, TestMessageChannelConnectionResponse, ToolListItem, ToolQueryRequest,
     UpdateAttachmentContentRequest, UpdateMcpServerRequest, UpdateMcpServerResponse,
     UpdateMcpServerStatusRequest, UpdateMessageChannelStatusRequest, UpdateModelProviderRequest,
     UpdateModelProviderResponse, UpdateToolRequest, UpdateToolResponse, UpdateToolStatusRequest,
@@ -27,6 +27,14 @@ use super::{
 
 pub async fn list_model_providers() -> Result<ListModelProvidersResponse, ApiError> {
     api_get_or_default("/api/v1/finance/model-providers").await
+}
+
+/// 能力矩阵：每个厂商当前有协议实现的能力集合
+///
+/// 创建表单「先选提供商 → 再选能力」的唯一过滤依据；后端由各能力分发表派生，
+/// 前端不自建厂商-能力映射（两套表必然漂移）。
+pub async fn get_model_capability_matrix() -> Result<ModelCapabilityMatrixResponse, ApiError> {
+    api_get_or_default("/api/v1/finance/model-providers/capabilities").await
 }
 
 pub async fn get_model_provider(

@@ -103,7 +103,11 @@ pub(crate) trait PollNodeInput: NodeBase {
     /// 回写本批判定结果与实际用量
     fn record_judged(&self, judged: &[String], used_tokens: usize) -> Result<()>;
 
-    /// 回 intent：推进游标 + 记一次吸收 + 暂存增量修订输入
+    /// 回 intent（= 新一轮）：推进游标 + 记一次吸收 + 暂存增量修订输入
+    ///
+    /// 同时结转思考强度：上一轮 deliberate 判定值存进槽的 `carried`、verdict 打回
+    /// Pending，让新轮 intent 用 `max(carried, base)` 审题、deliberate 带完整历史
+    /// 重新判一次并覆盖。回意图与新轮强度是同一个语义事件。
     fn advance_revision(&self, batch: Vec<InjectedMessage>) -> Result<()>;
 
     /// 尾插补充：推进游标 + 记一次吸收（`poll_exit` 额外标记续跑追加）
@@ -158,6 +162,10 @@ impl PollNodeInput for AwakenDeps {
     }
 
     fn advance_revision(&self, batch: Vec<InjectedMessage>) -> Result<()> {
+        // 回意图 = 新一轮：先结转强度（Selected→carried、verdict→Pending），
+        // 再推进收件箱游标 / 暂存修订输入。顺序无关（两把不同的锁），但放在
+        // 这里让「回意图」和「开新轮强度」在同一个语义入口里成对发生。
+        self.runtime.carry_strength_to_new_round();
         self.runtime.inbox_advance_revision(batch)
     }
 

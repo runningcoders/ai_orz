@@ -1087,6 +1087,61 @@ async fn publish_message_created(ctx: &RequestContext, message: &Message) {
     aop::publish(ctx, event).await;
 }
 
+/// 反射快通道直投的**前置条件判定**（五门）
+///
+/// 与 [`try_deliver_to_reflex`] 共用同一份判据：本函数回答「这条消息**具备**走
+/// 快通道的全部前置条件吗」，`try_deliver_to_reflex` 在此基础上再真的投一次。
+///
+/// # 为什么抽出来
+///
+/// 语音侧 `AsrResponse::injected` 要如实回答「这条转写有没有被直投进 reflex.input」。
+/// handler 拿不到 `try_deliver_to_reflex` 的返回值（它私有，且在写路径内部被调），
+/// 若就地重写一套判据，两处口径迟早漂移（少判一门 = 把「可能没发」包装成「发了」）。
+/// 抽成一处之后，**判据源唯一**：dal 判定用，handler 报值也用。
+///
+/// # 语义边界（写在最前面，别读漏）
+///
+/// `true` 只表示**前置条件齐备**（五门全命中），**不表示
+/// `relay_message_guidance` 已成功**。直投失败会 `log_warn` 后回退强队列，
+/// 消息仍然可达 —— 「注入未成功」≠「消息丢失」。
+///
+/// # 五门
+///
+/// | # | 门 | 说明 |
+/// |---|---|---|
+/// | 1 | `to_role == Agent` | 由调用方保证（本函数只判 agent 维度，见参数说明） |
+/// | 2 | `get_mode(agent_id) == Reflex` | 这个 Agent 现在是不是反射模式 |
+/// | 3 | `get_state(agent_id) != Resting` | 沉淀是一次完整 LLM 会话，旁路不与它并发 |
+/// | 4 | `ReflexHost::global().context(agent_id).is_some()` | 必须有绑定上下文 |
+/// | 5 | `binding.accepts(project_id, task_id)` | 消息须落在会话上下文内 |
+///
+/// 第 1 门（收件人角色）不在本函数里：它由调用方在拿到 `Message` / 明确收件人
+/// 时就已确定，重复判只会制造「同一个条件两处实现」。
+pub(crate) fn reflex_shortcut_eligible(
+    agent_id: &str,
+    project_id: Option<&str>,
+    task_id: Option<&str>,
+) -> bool {
+    // 门 2：模式
+    if AgentRuntimeStateManager::global().get_mode(agent_id) != AgentRuntimeMode::Reflex {
+        return false;
+    }
+    // 门 3：沉淀（Resting）是一次完整 LLM 会话，旁路不与它并发：回退强队列，由
+    // `MessageConsumer::can_dequeue_for` 暂缓到沉淀结束（与强链路同一道门禁）。
+    if AgentRuntimeStateManager::global().get_state(agent_id) == AgentRuntimeState::Resting {
+        return false;
+    }
+    // 门 4：只有**落在反射会话上下文内**的消息才算该 Agent 的实时消息，走 best-effort
+    // 快通道；其它上下文（别的项目/任务、IM 等异步消息）仍走普通强链路，
+    // 由出队门禁暂缓到会话结束再处理。判据与 `MessageConsumer::can_dequeue_for`
+    // 完全一致，避免两条路径口径漂移。
+    let Some(binding) = crate::pkg::reflex::ReflexHost::global().context(agent_id) else {
+        return false;
+    };
+    // 门 5：上下文归属
+    binding.accepts(project_id, task_id)
+}
+
 /// 反射快通道直投：Agent 处于反射模式时，把消息作为上行指导信号直接投进会话队列。
 ///
 /// 快通道是**实时对话**语义（best-effort）：没有会话 / 队列满就丢，不重投；
@@ -1098,22 +1153,9 @@ async fn try_deliver_to_reflex(ctx: &RequestContext, message: &Message) -> bool 
         return false;
     }
     let agent_id = message.to_id();
-    if AgentRuntimeStateManager::global().get_mode(agent_id) != AgentRuntimeMode::Reflex {
-        return false;
-    }
-    // 沉淀（Resting）是一次完整 LLM 会话，旁路不与它并发：回退强队列，由
-    // `MessageConsumer::can_dequeue_for` 暂缓到沉淀结束（与强链路同一道门禁）。
-    if AgentRuntimeStateManager::global().get_state(agent_id) == AgentRuntimeState::Resting {
-        return false;
-    }
-    // 只有**落在反射会话上下文内**的消息才算该 Agent 的实时消息，走 best-effort
-    // 快通道；其它上下文（别的项目/任务、IM 等异步消息）仍走普通强链路，
-    // 由出队门禁暂缓到会话结束再处理。判据与 `MessageConsumer::can_dequeue_for`
-    // 完全一致，避免两条路径口径漂移。
-    let Some(binding) = crate::pkg::reflex::ReflexHost::global().context(agent_id) else {
-        return false;
-    };
-    if !binding.accepts(message.project_id(), message.task_id()) {
+    // 门 2~5 抽到 `reflex_shortcut_eligible`：与语音侧 `AsrResponse::injected`
+    // 共用同一份判据（判据源唯一，见该函数文档）。本函数的**公开行为零变化**。
+    if !reflex_shortcut_eligible(agent_id, message.project_id(), message.task_id()) {
         return false;
     }
     // 跨组织委派仍走强队列：它要转交远端 Agent，不是本地实时对话。

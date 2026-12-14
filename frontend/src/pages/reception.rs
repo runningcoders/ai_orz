@@ -102,26 +102,26 @@ pub fn Reception() -> Element {
     // 向量模型配置（可选）
     let mut enable_embedding = use_signal(|| true); // 默认启用
     let mut embedding_provider_name = use_signal(String::new);
-    let mut embedding_provider_type = use_signal(|| 6i32); // 6=FastEmbed
+    // 默认 OpenAI：FastEmbed（本地引擎）尚未接入，不能作为默认选项——否则新用户
+    // 按引导建完向量模型，第一次向量化就 Unsupported。
+    let mut embedding_provider_type = use_signal(|| 0i32); // 0=OpenAI
     let mut embedding_model_name = use_signal(String::new);
     let mut embedding_api_key = use_signal(String::new);
     let mut embedding_base_url = use_signal(String::new);
 
-    // 向量模型占位符随服务商类型变化：方舟多模态与本地模型的模型名/根地址完全不同，
-    // 统一用 FastEmbed 示例会把用户引向错误配置（本次修复唤醒链路的同一类瑕疵）
+    // 向量模型占位符随服务商类型变化：方舟多模态与标准 OpenAI 兼容的模型名/根地址
+    // 完全不同，写死一个示例会把用户引向错误配置（本次修复唤醒链路的同一类瑕疵）
     let embedding_model_placeholder = match embedding_provider_type() {
         7 => "例如：doubao-embedding-vision",
         3 => "例如：doubao-embedding-large-text-240715",
         0 => "例如：text-embedding-3-small",
-        _ => "例如：BAAI/bge-small-en-v1.5",
+        _ => "例如：text-embedding-3-small",
     };
     let embedding_base_url_placeholder = match embedding_provider_type() {
         7 | 3 => "例如：https://<你的方舟网关域名>/api/v3",
-        6 => "本地模型无需填写",
         _ => "例如：https://<你的网关域名>/v1",
     };
     let embedding_api_key_placeholder = match embedding_provider_type() {
-        6 => "FastEmbed 无需填写",
         7 | 3 => "方舟 API Key",
         _ => "sk-...",
     };
@@ -490,11 +490,9 @@ pub fn Reception() -> Element {
                 toast.error("向量模型的 Provider 名称、模型名称不能为空");
                 return;
             }
-            // FastEmbed 为本地模型，无 HTTP 端点；其余向量服务商必须显式填写 base_url
-            if enable_embedding()
-                && embedding_provider_type() != 6
-                && embedding_base_url().trim().is_empty()
-            {
+            // 向量模型出站必然走 HTTP（本地引擎尚未接入，故无免填例外）：
+            // 域名随付费渠道/代理不同，无法使用默认值
+            if enable_embedding() && embedding_base_url().trim().is_empty() {
                 toast.error("请填写向量模型的 Base URL（域名随付费渠道/代理不同，无法使用默认值）");
                 return;
             }
@@ -576,7 +574,8 @@ pub fn Reception() -> Element {
                             Some(embedding_base_url())
                         },
                         description: None,
-                        // Embedding 无对话上下文概念，压缩阈值不适用
+                        // 向量模型的 token 输入上限是可选配置：初始化向导不强制填，
+                        // 留空由服务端上限兜底（创建后可到提供商详情页补填）
                         max_context_length: None,
                         recommended_context_length: None,
                     })
@@ -1298,7 +1297,7 @@ pub fn Reception() -> Element {
                                                                 option { value: "3", "Doubao" }
                                                                 option { value: "4", "Ollama" }
                                                                 option { value: "5", "Custom" }
-                                                                option { value: "6", "FastEmbed（本地，无需 API Key）" }
+                                                                option { value: "6", disabled: true, "FastEmbed（本地引擎尚未接入）" }
                                                                 option { value: "7", "DoubaoVision（豆包多模态 Embedding）" }
                                                             }
                                                         }

@@ -2,6 +2,7 @@
 //! 按方法粒度拆分，每个方法单独一个文件
 
 pub mod call_model;
+pub mod capability_matrix;
 pub mod create_model_provider;
 pub mod delete_model_provider;
 pub mod get_model_provider;
@@ -15,6 +16,7 @@ pub mod token_stats;
 pub mod update_model_provider;
 
 pub use call_model::call_model_handler;
+pub use capability_matrix::get_capability_matrix_handler;
 pub use create_model_provider::create_model_provider_handler;
 pub use delete_model_provider::delete_model_provider_handler;
 pub use get_model_provider::get_model_provider_handler;

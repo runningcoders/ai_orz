@@ -5,7 +5,25 @@ use dioxus_router::use_navigator;
 pub mod use_attachments;
 pub mod use_event_source;
 pub mod use_resource;
+pub mod use_ticker;
+pub mod use_web_socket;
 pub mod use_workspace_data;
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 浏览器资源生命周期基建（SSE / WS / 周期器）
+//
+// 这三类资源有同一个形态：**创建即需配对销毁**。凡在业务里手写「创建 → 挂回调 →
+// 卸载时清理」，几乎必然踩三个坑（本项目都真实发生过）：
+//   1. `Closure::forget()` → 回调永久泄漏，sender 不释放，消费 task 挂到卸载；
+//   2. 漏挂关闭回调 → 断线后停在假状态，还往死连接推数据；
+//   3. 渲染体内裸 `spawn` 无限循环 → 信号写触发重渲染 → 循环指数累积 → 页面假死。
+//
+// 统一纪律：这类资源一律走 hooks/ 基建，业务只提供「URL / 回调 / 断线后怎么办」，
+// 不碰 Closure 句柄、不自己 spawn 循环。三个基建：
+//   - SSE：use_event_source（Closure 收进 Resource + Drop 解绑 + close）
+//   - WS ：use_web_socket（同上，另含下行 channel + 幂等 close + 关闭时序纪律）
+//   - 周期器：use_ticker（单例 use_future + 卸载取消，杜绝裸 spawn 累积）
+// ─────────────────────────────────────────────────────────────────────────────
 
 use crate::api::organization::get_current_user_info;
 use crate::pages::Route;
@@ -26,6 +44,12 @@ static IDENTITY_HYDRATED: AtomicBool = AtomicBool::new(false);
 pub use use_event_source::{EventSourceOptions, use_event_source};
 #[allow(unused_imports)]
 pub use use_resource::{ResourceState, use_resource};
+#[allow(unused_imports)]
+pub use use_ticker::use_ticker;
+#[allow(unused_imports)]
+pub use use_web_socket::{
+    UseWebSocket, WsCallbacks, WsCloseKind, WsOpenError, WsOpened, use_web_socket,
+};
 
 pub fn use_breakpoint() -> Signal<bool> {
     use_context::<Signal<bool>>()

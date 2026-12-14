@@ -65,6 +65,20 @@ pub use server::{WsServerHandler, serve as serve_server};
 pub trait FrameTx: Send + Sync {
     /// 发送一帧文本
     async fn send_text(&self, text: String) -> Result<()>;
+
+    /// 发送一帧二进制
+    ///
+    /// # 为什么默认实现是「显式报错」而不是 `Ok(())`
+    ///
+    /// 本 trait 有三个实现，其中只有连接侧（client / server）真能发二进制。
+    /// 若默认实现静默返回 `Ok(())`，「没发出去」在调用方眼里会与「发出去了」
+    /// 同形——这正是本单红线要防的那类静默。写侧宁可直接报错。
+    async fn send_binary(&self, _bytes: &[u8]) -> Result<()> {
+        Err(err!(
+            UnsupportedOperation,
+            "FrameTx::send_binary 未实现：本实现不支持二进制出站"
+        ))
+    }
     /// 关闭连接
     async fn close(&self) -> Result<()>;
     /// 连接是否仍然存活（尽力判断：写端未关闭即视为存活）
@@ -385,6 +399,15 @@ impl WsClientState {
         let tx = self.tx.read().await.clone();
         match tx {
             Some(tx) if tx.is_alive() => tx.send_text(text).await,
+            _ => Err(err!(ThirdPartyError, "ws client not connected")),
+        }
+    }
+
+    /// 向当前连接发送一帧二进制（与 [`WsClientState::send_text`] 完全对称）
+    pub async fn send_binary(&self, bytes: &[u8]) -> Result<()> {
+        let tx = self.tx.read().await.clone();
+        match tx {
+            Some(tx) if tx.is_alive() => tx.send_binary(bytes).await,
             _ => Err(err!(ThirdPartyError, "ws client not connected")),
         }
     }
@@ -810,6 +833,13 @@ impl FrameTx for ClientFrameTx {
             .map_err(|e| err!(ThirdPartyError, "ws send error: {}", e))
     }
 
+    async fn send_binary(&self, bytes: &[u8]) -> Result<()> {
+        let mut w = self.write.lock().await;
+        w.send(Message::Binary(bytes.to_vec()))
+            .await
+            .map_err(|e| err!(ThirdPartyError, "ws send binary error: {}", e))
+    }
+
     async fn close(&self) -> Result<()> {
         self.closed.store(true, Ordering::SeqCst);
         let mut w = self.write.lock().await;
@@ -824,3 +854,7 @@ impl FrameTx for ClientFrameTx {
 #[cfg(test)]
 #[path = "ws_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "binary_tests.rs"]
+mod binary_tests;

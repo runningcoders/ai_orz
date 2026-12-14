@@ -46,7 +46,9 @@ pub use organization::{
     OrganizationStatus,
 };
 pub use project::ProjectStatus;
-pub use provider::{ChatApiFlavor, ModelAccessMode, ModelCapability, ProviderType};
+pub use provider::{
+    ChatApiFlavor, ModelAccessMode, ModelCapability, ProviderConfigField, ProviderType,
+};
 pub use skill::{SkillAuthorType, SkillStatus};
 pub use task::{AssigneeType, TaskStatus};
 pub use thinking_intensity::ThinkingIntensity;
