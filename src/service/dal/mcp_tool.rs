@@ -300,31 +300,8 @@ impl McpToolDal for McpToolDalImpl {
             self.tool_dao.create_tool(ctx.clone(), &po).await?;
         }
 
-        // 同 server 下不属于壳的存量行（壳上线前的单 tool 记录）置 Stale：
-        // 数据保留不删，但退出注入与执行面，避免同一能力出现两个入口。
-        let existing_enabled_tools = self
-            .tool_dao
-            .query(
-                ctx.clone(),
-                ToolQuery {
-                    protocol: Some(ToolProtocol::Mcp),
-                    status: Some(ToolStatus::Enabled),
-                    mcp_server_id: Some(server.id.clone()),
-                    ..Default::default()
-                },
-            )
-            .await?;
-
-        for mut existing in existing_enabled_tools.items {
-            if existing.id == shell_id {
-                continue;
-            }
-            existing.status = ToolStatus::Stale;
-            existing.updated_by = ctx.user_id.clone();
-            existing.touch(ctx.user_id.clone());
-            self.tool_dao.update_tool(ctx.clone(), &existing).await?;
-        }
-
+        // 只写壳这一行：壳上线前的 `mcp.{server}.{tool}` 旧行不由同步流程处理
+        // （不删、不置 Stale），由管理员在迁移时手工解绑并删除。
         Ok(SyncMcpToolsResponse {
             synced: action_count,
             conflicts: Vec::new(),

@@ -205,7 +205,7 @@ description 留痕里，因此不违反红线 5（不做双名别名）。
 | models | `src/models/cortex_types.rs` | `compose_tool_description`：出站把 `config.hints` 追加到描述 |
 | pkg | `src/pkg/tool_registry/http.rs` | 壳内分派（`{action, arguments}`）+ 逐子命令校验；`execute_http_call(config, action, args, ..)` |
 | pkg | `src/pkg/tool_registry/mcp.rs` | 壳内分派：`action` 即远端 `tool_name`，`arguments` 直传 |
-| dal | `src/service/dal/mcp_tool.rs` | `sync_from_server` 改为「每 server 一行壳」；壳 id `mcp.{server_id}`；非壳存量行置 `Stale`；子命令名冲突预校验（整批不写 + 冲突清单）与别名改写 |
+| dal | `src/service/dal/mcp_tool.rs` | `sync_from_server` 改为「每 server 一行壳」；壳 id `mcp.{server_id}`，只写壳这一行（旧单 tool 行不再由 sync 触碰）；子命令名冲突预校验（整批不写 + 冲突清单）与别名改写 |
 | handler | `src/handlers/finance/tool/create_tool.rs` | 写库前派生 schema；工具描述补 HTTP 壳示例 |
 | handler | `src/handlers/finance/tool/update_tool.rs` | config 变更后重算派生 schema |
 | handler | `src/handlers/finance/mcp_tool/sync_mcp_tools.rs` | 同步语义文案改为「子命令」；透传 `aliases` 并原样返回冲突清单 |
@@ -216,11 +216,15 @@ description 留痕里，因此不违反红线 5（不做双名别名）。
 
 ### 3.1 存量 MCP 记录（壳上线前）
 
-壳上线前的 `mcp.{server}.{tool}` 行不会被删除，但同步时会被本 server 的同步流程自动置
-`Stale`（不再进入注入与执行面），因此不需要手工合并或折算 id。仍建议做一次治理：
+壳上线前的 `mcp.{server}.{tool}` 行**不由同步流程处理**：sync 只写 `mcp.{server_id}` 壳，
+既不删旧行、也不改旧行状态（不做「自动置 `Stale`」的过渡兜底，避免长期留一段只为历史数据
+服务的代码）。治理靠一次手工操作：
 
-1. 从 `agent_tools` 解绑存量 MCP 工具行（Stale 只是退出执行面，绑定关系仍在）；
+1. 从 `agent_tools` 解绑存量 MCP 工具行，然后删除（或禁用）这些旧行；
 2. 每个 MCP server 触发一次 sync，生成 `mcp.{server_id}` 壳行后再按需绑定。
+
+新壳上线后 MCP 工具只能由 sync 产生（`create_tool` 不接受 MCP 协议），因此「同 server 多行
+Enabled 的 MCP 工具」这个中间态只可能来自旧数据，迁移完成后不会再出现。
 
 ---
 
@@ -235,7 +239,7 @@ description 留痕里，因此不违反红线 5（不做双名别名）。
 | 5 | action 改名即视为新子命令，不保留旧名别名 | 别名会让模型在两个名字间二次猜测，抵消合并收益 |
 | 6 | 壳内 action 数变化必须重建 schema 与 description；action 全部消失时壳置 `Stale`（管理员显式 `Disabled` 的壳保持 `Disabled`，不被远端空窗期改写） | 单个 action 消失只影响该子命令，不应让整个工具下线；`Disabled` 归管理员，不能被自动恢复覆盖 |
 | 7 | MCP 壳的 `actions` 归 sync 独占写，`hints` / 超时 / 凭据声明归用户，sync 永不覆写 | 与 builtin「键在即权威、sync 恒不覆盖 config」约定同源 |
-| 8 | 存量 MCP 工具行在解绑期间不得与新壳同时绑定到同一 Agent | 避免同一能力出现两个入口，审批与统计双重计数 |
+| 8 | 存量 MCP 工具行在解绑期间不得与新壳同时绑定到同一 Agent（手工解绑 + 删除旧行；同步不再自动兜底） | 避免同一能力出现两个入口，审批与统计双重计数 |
 | 9 | MCP 壳的写入侧（管理接口创建）必须拒绝空 `actions`；读取侧的宽松只为存量行可解析 | 否则会产出「启用但零子命令」的壳，绑定后调用必失败 |
 | 11 | 业务子命令不得占用 `help`（大小写不敏感）；`help` 必须本地渲染，不依赖远端、不注入凭据 | 保留名冲突会让 help 失效或顶掉真实能力；help 若依赖远端，MCP 掉线时就失去自纠路径 |
 | 12 | 远端工具名冲突必须「预校验 → 整批不写 → 带别名重放」，不得静默跳过 | 静默跳过是无声故障：模型只会说「没有这个能力」，管理员无从得知远端其实提供过它 |
