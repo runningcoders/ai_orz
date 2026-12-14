@@ -11,16 +11,18 @@ use common::api::{
     ModelCapabilityMatrixResponse, PagedResult, QueryToolCallEntriesRequest,
     QueryToolCallEntriesResponse, RevokeAuthorizationRequest, SearchAttachmentsRequest,
     SearchToolsRequest, SwitchEmbeddingProviderRequest, SwitchEmbeddingProviderResponse,
-    TestConnectionResponse, TestMessageChannelConnectionResponse, ToolListItem, ToolQueryRequest,
-    UpdateAttachmentContentRequest, UpdateMcpServerRequest, UpdateMcpServerResponse,
-    UpdateMcpServerStatusRequest, UpdateMessageChannelStatusRequest, UpdateModelProviderRequest,
-    UpdateModelProviderResponse, UpdateToolRequest, UpdateToolResponse, UpdateToolStatusRequest,
+    SyncMcpToolsResponse, TestConnectionResponse, TestMessageChannelConnectionResponse,
+    ToolListItem, ToolQueryRequest, UpdateAttachmentContentRequest, UpdateMcpServerRequest,
+    UpdateMcpServerResponse, UpdateMcpServerStatusRequest, UpdateMessageChannelStatusRequest,
+    UpdateModelProviderRequest, UpdateModelProviderResponse, UpdateToolRequest, UpdateToolResponse,
+    UpdateToolStatusRequest,
 };
+use std::collections::BTreeMap;
 use web_sys::FormData;
 
 use super::{
-    ApiError, api_delete, api_get, api_get_or_default, api_post, api_post_empty,
-    api_post_multipart, api_put, api_put_empty,
+    ApiError, api_delete, api_get, api_get_or_default, api_post, api_post_multipart, api_put,
+    api_put_empty,
 };
 
 // ===== 模型提供商 =====
@@ -261,9 +263,16 @@ pub async fn delete_mcp_server(id: &str) -> Result<(), ApiError> {
     api_delete(&format!("/api/v1/finance/mcp-servers/{}", id)).await
 }
 
-pub async fn sync_mcp_tools(id: &str) -> Result<(), ApiError> {
-    let body = serde_json::json!({});
-    api_post_empty(
+/// 同步远端 MCP 工具到该 server 的工具壳。
+///
+/// `aliases`（远端工具名 → 本地子命令名）只在上一次返回 `conflicts` 后回传，用于消解
+/// 命名冲突；有冲突时后端整批不写库，响应里的 `conflicts` 交给别名弹窗收集。
+pub async fn sync_mcp_tools(
+    id: &str,
+    aliases: &BTreeMap<String, String>,
+) -> Result<SyncMcpToolsResponse, ApiError> {
+    let body = serde_json::json!({ "aliases": aliases });
+    api_post(
         &format!("/api/v1/finance/mcp-servers/{}/tools/sync", id),
         &body,
     )

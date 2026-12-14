@@ -4,7 +4,7 @@
 //! 用户可通过修改外部配置文件自定义程序行为。
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 /// 固定的基础数据根目录
@@ -1084,6 +1084,13 @@ pub struct McpToolConfig {
     /// 壳内子命令（远端 tool 快照；sync 独占写）
     #[serde(default)]
     pub actions: Vec<McpAction>,
+    /// 远端工具名 → 本地子命令名（仅在命名冲突时由管理员在同步弹窗指定）
+    ///
+    /// 归 sync 写、由同步预校验读取：存量值作为下一次同步的基线，因此一次指定后
+    /// 后续同步自愈，不会每次都要重新弹窗。键是远端 `tools/list` 里的原名，
+    /// 值是落进 `actions[].name` 的本地名；两者相同/等价时不入库。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub aliases: BTreeMap<String, String>,
     /// 壳级补充提示（用户所有权，sync 不覆盖）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hints: Option<String>,

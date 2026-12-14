@@ -140,6 +140,30 @@ fn validate_action_specs_rejects_empty_duplicate_and_bad_names() {
 }
 
 #[test]
+fn suggested_alias_is_always_a_valid_action_name() {
+    // 远端名带点/斜杠/空格：非法字符就地替换，保留可读形态
+    assert_eq!(suggest_action_alias("evernote.search"), "evernote_search");
+    assert_eq!(suggest_action_alias("a/b c"), "a_b_c");
+    // 与系统保留子命令同名（大小写不敏感）：追加后缀让位
+    assert_eq!(suggest_action_alias("help"), "help_tool");
+    assert_eq!(suggest_action_alias("HELP"), "HELP_tool");
+    // 纯符号 / 空白：退化成可读兜底名，而不是一串下划线
+    assert_eq!(suggest_action_alias("***"), "action");
+    assert_eq!(suggest_action_alias("   "), "action");
+
+    // 超长截断到上限，且每条建议都能通过命名校验
+    let long = "x".repeat(ACTION_NAME_MAX_LEN + 20);
+    let suggested = suggest_action_alias(&long);
+    assert_eq!(suggested.chars().count(), ACTION_NAME_MAX_LEN);
+    for remote in ["evernote.search", "help", "***", "a/b c", long.as_str()] {
+        assert!(
+            validate_action_name(&suggest_action_alias(remote)).is_ok(),
+            "建议别名必须合法：{remote}"
+        );
+    }
+}
+
+#[test]
 fn usage_guidance_tells_simple_calls_and_help_entry() {
     let guidance = shell_usage_guidance(7);
     assert!(guidance.contains("共 7 个"), "unexpected: {guidance}");

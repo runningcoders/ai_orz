@@ -72,6 +72,38 @@ pub fn validate_action_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// 远端工具名 → 可用的本地子命令名建议（同步冲突弹窗的预填值）
+///
+/// 只保证「单独看合法」：非法字符替换为 `_`、无字母数字时兜底 `action`、
+/// 与系统保留 [`HELP_ACTION`] 同名（大小写不敏感）时追加 `_tool`、超长截断到
+/// [`ACTION_NAME_MAX_LEN`]。组内唯一由调用方结合已用名去重（本函数不接收全量上下文）。
+pub fn suggest_action_alias(remote: &str) -> String {
+    let sanitized: String = remote
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    // 远端名可能是 `evernote.search` 这类带点的写法，也可能是纯符号：前者留形，
+    // 后者退化成可读的兜底名（`_` / `__` 本身合法但没有语义）
+    let base = if sanitized.chars().any(|c| c.is_ascii_alphanumeric()) {
+        sanitized
+    } else {
+        "action".to_string()
+    };
+    let base = if base.eq_ignore_ascii_case(HELP_ACTION) {
+        format!("{}_tool", base)
+    } else {
+        base
+    };
+    base.chars().take(ACTION_NAME_MAX_LEN).collect()
+}
+
 /// 校验整组子命令：非空、逐个命名合法、组内唯一、各自 schema 合法
 pub fn validate_action_specs(specs: &[ShellActionSpec<'_>]) -> Result<(), String> {
     if specs.is_empty() {

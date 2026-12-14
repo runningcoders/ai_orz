@@ -12,6 +12,7 @@ use common::enums::{ControlMode, ToolProtocol, ToolStatus};
 use common::error::Result;
 use serde_json::json;
 use sqlx::SqlitePool;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 fn mcp_tool_po(server_id: &str, tool_name: &str) -> ToolPo {
@@ -29,6 +30,7 @@ fn mcp_tool_po(server_id: &str, tool_name: &str) -> ToolPo {
                 "required": ["path"]
             }),
         }],
+        aliases: BTreeMap::new(),
         hints: None,
     };
     let parameters_schema = config.derived_parameters_schema();
@@ -227,8 +229,13 @@ async fn mcp_tool_dal_syncs_stdio_server_tools_into_tool_records(pool: SqlitePoo
         .insert(ctx.clone(), &server)
         .await?;
 
-    let synced = dal.sync_from_server(ctx.clone(), &server.id).await?;
-    assert_eq!(synced, 1, "壳内子命令数 = 远端 tools/list 的合规条目数");
+    let synced = dal
+        .sync_from_server(ctx.clone(), &server.id, &BTreeMap::new())
+        .await?;
+    assert_eq!(
+        synced.synced, 1,
+        "壳内子命令数 = 远端 tools/list 的合规条目数"
+    );
 
     // 一个 server = 一行工具壳：id = `mcp.{server_id}`（不再是 `mcp.{server}.{tool}`）
     let persisted = tool::new_tool_dao()
@@ -336,8 +343,10 @@ async fn mcp_tool_dal_sync_skips_remote_tool_with_unsafe_schema(pool: SqlitePool
         .insert(ctx.clone(), &server)
         .await?;
 
-    let synced = dal.sync_from_server(ctx.clone(), &server.id).await?;
-    assert_eq!(synced, 1, "只应同步 schema 合规的那个子命令");
+    let synced = dal
+        .sync_from_server(ctx.clone(), &server.id, &BTreeMap::new())
+        .await?;
+    assert_eq!(synced.synced, 1, "只应同步 schema 合规的那个子命令");
 
     // 壳化后没有单 tool 行：不安全子命令的等价断言是「壳存在且 actions 不含它」
     let shell = tool::new_tool_dao()
@@ -363,6 +372,130 @@ async fn mcp_tool_dal_sync_skips_remote_tool_with_unsafe_schema(pool: SqlitePool
     Ok(())
 }
 
+/// 远端自带一个叫 `help` 的工具：`help` 是壳的系统保留子命令，同步必须**先预校验再写库**。
+/// 有冲突 ⇒ 整批不写（连合规的 echo 也不落库），把冲突清单 + 建议别名交回前端弹窗。
+#[sqlx::test(migrations = "./migrations")]
+async fn mcp_tool_dal_sync_reports_name_conflicts_without_writing(pool: SqlitePool) -> Result<()> {
+    let (dal, ctx) = init_test_env(pool);
+    let script = write_mcp_server_script_with_tools(&json!([
+        {
+            "name": "echo",
+            "description": "Echo input text",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"text": {"type": "string"}}
+            }
+        },
+        {
+            "name": "help",
+            "description": "远端自带的帮助工具，与保留子命令同名",
+            "inputSchema": {"type": "object", "properties": {}}
+        }
+    ]));
+    let server = mcp_server_with_command(
+        "help-server",
+        "python3".to_string(),
+        vec![script.path().to_string_lossy().to_string()],
+    );
+    mcp_server::new_mcp_server_dao()
+        .insert(ctx.clone(), &server)
+        .await?;
+
+    let response = dal
+        .sync_from_server(ctx.clone(), &server.id, &BTreeMap::new())
+        .await?;
+
+    assert_eq!(response.synced, 0, "有命名冲突时不得写入任何子命令");
+    assert_eq!(response.conflicts.len(), 1);
+    assert_eq!(response.conflicts[0].remote_name, "help");
+    assert!(
+        response.conflicts[0].reason.contains("help"),
+        "冲突原因必须点名保留子命令：{}",
+        response.conflicts[0].reason
+    );
+    assert_eq!(response.conflicts[0].suggested_alias, "help_tool");
+    assert!(
+        tool::new_tool_dao()
+            .get_by_id(ctx.clone(), "mcp.help-server".to_string())
+            .await?
+            .is_none(),
+        "预校验失败必须整批不写：壳不落库，保持上一次成功同步的快照"
+    );
+    Ok(())
+}
+
+/// 带别名重放同一接口：按别名改写 action 名并持久化映射，后续同步自动复用（不再弹窗）。
+#[sqlx::test(migrations = "./migrations")]
+async fn mcp_tool_dal_sync_applies_aliases_and_reuses_them(pool: SqlitePool) -> Result<()> {
+    let (dal, ctx) = init_test_env(pool);
+    let script = write_mcp_server_script_with_tools(&json!([
+        {
+            "name": "echo",
+            "description": "Echo input text",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"text": {"type": "string"}}
+            }
+        },
+        {
+            "name": "help",
+            "description": "远端自带的帮助工具，与保留子命令同名",
+            "inputSchema": {"type": "object", "properties": {}}
+        }
+    ]));
+    let server = mcp_server_with_command(
+        "help-server",
+        "python3".to_string(),
+        vec![script.path().to_string_lossy().to_string()],
+    );
+    mcp_server::new_mcp_server_dao()
+        .insert(ctx.clone(), &server)
+        .await?;
+
+    let aliases = BTreeMap::from([("help".to_string(), "help_tool".to_string())]);
+    let response = dal
+        .sync_from_server(ctx.clone(), &server.id, &aliases)
+        .await?;
+
+    assert_eq!(response.synced, 2, "带别名后两个远端工具都应落库");
+    assert!(response.conflicts.is_empty());
+    assert_eq!(
+        response.aliases.get("help").map(String::as_str),
+        Some("help_tool")
+    );
+
+    let shell = tool::new_tool_dao()
+        .get_by_id(ctx.clone(), "mcp.help-server".to_string())
+        .await?
+        .expect("带别名重放后壳应落库");
+    let action_names: Vec<&str> = shell.config["actions"]
+        .as_array()
+        .expect("shell config.actions should be an array")
+        .iter()
+        .filter_map(|action| action["name"].as_str())
+        .collect();
+    assert_eq!(action_names, vec!["echo", "help_tool"]);
+    assert_eq!(
+        shell.config["aliases"]["help"], "help_tool",
+        "别名映射必须随壳 config 持久化，作为后续同步的基线"
+    );
+    assert!(
+        shell.config["actions"][1]["description"]
+            .as_str()
+            .expect("aliased action description")
+            .contains("远端工具：help"),
+        "别名子命令的描述应留痕远端原名"
+    );
+
+    // 后续同步不带 aliases：从 config.aliases 继承，不再报冲突
+    let again = dal
+        .sync_from_server(ctx.clone(), &server.id, &BTreeMap::new())
+        .await?;
+    assert_eq!(again.synced, 2);
+    assert!(again.conflicts.is_empty());
+    Ok(())
+}
+
 #[sqlx::test(migrations = "./migrations")]
 async fn sync_then_call_stdio_mcp_tool_returns_result(pool: SqlitePool) -> Result<()> {
     let (dal, ctx) = init_test_env(pool);
@@ -377,8 +510,10 @@ async fn sync_then_call_stdio_mcp_tool_returns_result(pool: SqlitePool) -> Resul
         .insert(ctx.clone(), &server)
         .await?;
 
-    let synced = dal.sync_from_server(ctx.clone(), &server.id).await?;
-    assert_eq!(synced, 1);
+    let synced = dal
+        .sync_from_server(ctx.clone(), &server.id, &BTreeMap::new())
+        .await?;
+    assert_eq!(synced.synced, 1);
 
     let tool_id = "mcp.echo-server".to_string();
     let persisted = tool::new_tool_dao()
@@ -480,8 +615,10 @@ async fn mcp_tool_dal_sync_upserts_existing_tool_and_preserves_audit_and_status(
         .create_tool(ctx.clone(), &existing)
         .await?;
 
-    let synced = dal.sync_from_server(ctx.clone(), &server.id).await?;
-    assert_eq!(synced, 1);
+    let synced = dal
+        .sync_from_server(ctx.clone(), &server.id, &BTreeMap::new())
+        .await?;
+    assert_eq!(synced.synced, 1);
 
     let persisted = tool::new_tool_dao()
         .get_by_id(ctx.clone(), "mcp.echo-server".to_string())
@@ -575,8 +712,10 @@ async fn mcp_tool_dal_sync_marks_missing_enabled_tools_stale_and_preserves_disab
         )
         .await?;
 
-    let synced = dal.sync_from_server(ctx.clone(), &server.id).await?;
-    assert_eq!(synced, 1);
+    let synced = dal
+        .sync_from_server(ctx.clone(), &server.id, &BTreeMap::new())
+        .await?;
+    assert_eq!(synced.synced, 1);
 
     let stale = tool::new_tool_dao()
         .get_by_id(ctx.clone(), "mcp.echo-server.old".to_string())
@@ -638,8 +777,10 @@ async fn mcp_tool_dal_sync_restores_stale_tool_when_remote_reappears(
         .create_tool(ctx.clone(), &existing)
         .await?;
 
-    let synced = dal.sync_from_server(ctx.clone(), &server.id).await?;
-    assert_eq!(synced, 1);
+    let synced = dal
+        .sync_from_server(ctx.clone(), &server.id, &BTreeMap::new())
+        .await?;
+    assert_eq!(synced.synced, 1);
 
     let restored = tool::new_tool_dao()
         .get_by_id(ctx.clone(), "mcp.echo-server".to_string())
@@ -689,8 +830,10 @@ async fn mcp_tool_dal_sync_keeps_disabled_tool_disabled_when_remote_reappears(
         .create_tool(ctx.clone(), &existing)
         .await?;
 
-    let synced = dal.sync_from_server(ctx.clone(), &server.id).await?;
-    assert_eq!(synced, 1);
+    let synced = dal
+        .sync_from_server(ctx.clone(), &server.id, &BTreeMap::new())
+        .await?;
+    assert_eq!(synced.synced, 1);
 
     let persisted = tool::new_tool_dao()
         .get_by_id(ctx.clone(), "mcp.echo-server".to_string())
@@ -725,7 +868,7 @@ async fn mcp_tool_dal_sync_rejects_non_mcp_id_collision(pool: SqlitePool) -> Res
         .await?;
 
     let err = dal
-        .sync_from_server(ctx.clone(), &server.id)
+        .sync_from_server(ctx.clone(), &server.id, &BTreeMap::new())
         .await
         .expect_err("MCP sync should reject non-MCP id collisions instead of overwriting");
 
@@ -777,7 +920,7 @@ async fn mcp_tool_dal_sync_rejects_mcp_binding_collision(pool: SqlitePool) -> Re
         .await?;
 
     let err = dal
-        .sync_from_server(ctx.clone(), &server.id)
+        .sync_from_server(ctx.clone(), &server.id, &BTreeMap::new())
         .await
         .expect_err("MCP sync should reject mismatched MCP config bindings");
 
@@ -1101,10 +1244,10 @@ HTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
         .unwrap();
 
     let synced = dal
-        .sync_from_server(ctx.clone(), &server.id)
+        .sync_from_server(ctx.clone(), &server.id, &BTreeMap::new())
         .await
         .expect("sync with seeded default credential should succeed");
-    assert_eq!(synced, 1, "mock exposes exactly one tool");
+    assert_eq!(synced.synced, 1, "mock exposes exactly one tool");
 
     child.kill().expect("mock server should be stopped");
     let _ = child.wait();
@@ -1132,7 +1275,7 @@ async fn mcp_tool_dal_sync_fails_with_guidance_when_credential_missing(pool: Sql
         .unwrap();
 
     let error = dal
-        .sync_from_server(ctx.clone(), &server.id)
+        .sync_from_server(ctx.clone(), &server.id, &BTreeMap::new())
         .await
         .expect_err("sync must fail when the default credential is missing");
     let message = error.to_string();
@@ -1175,7 +1318,7 @@ async fn mcp_tool_dal_sync_agent_ctx_without_user_id_fails_with_guidance(pool: S
         .unwrap();
 
     let error = dal
-        .sync_from_server(ctx, &server.id)
+        .sync_from_server(ctx, &server.id, &BTreeMap::new())
         .await
         .expect_err("agent ctx without user_id must fail with guidance");
     assert!(

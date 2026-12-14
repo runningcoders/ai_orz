@@ -186,6 +186,7 @@ async fn sync_mcp_tools_handler_syncs_remote_tools(pool: SqlitePool) -> Result<(
         ctx.clone(),
         SyncMcpToolsRequest {
             server_id: "echo-server".to_string(),
+            aliases: Default::default(),
         },
     )
     .await?;

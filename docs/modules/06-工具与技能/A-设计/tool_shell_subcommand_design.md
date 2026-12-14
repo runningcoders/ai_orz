@@ -13,6 +13,7 @@ scope:
 - src/handlers/finance/tool/create_tool.rs
 - src/handlers/finance/tool/update_tool.rs
 - frontend/src/components/create_tool_http.rs
+- frontend/src/components/mcp_tool_alias_modal.rs
 related:
 - 06-工具与技能/A-设计/tool_design.md
 - 06-工具与技能/A-设计/mcp_tool_design.md
@@ -122,11 +123,12 @@ MCP 壳：一个 server 一行，`actions` 是远端 `tools/list` 的快照，�
 pub struct McpToolConfig {
     pub server_id: String,
     pub actions: Vec<McpAction>,
+    pub aliases: BTreeMap<String, String>,     // 远端工具名 → 本地子命令名（冲突时由管理员在同步弹窗指定）
     pub hints: Option<String>,
 }
 
 pub struct McpAction {
-    pub name: String,                          // = 远端 tool_name，即 LLM 传入的 action 值
+    pub name: String,                          // = 本地子命令名（默认等于远端 tool_name，冲突时取别名）
     pub description: String,
     pub parameters_schema: serde_json::Value,
 }
@@ -172,6 +174,24 @@ pub struct McpAction {
 | 模板渲染 | `{{args.x}}` 语义不变，指向 `arguments.x` |
 | action 命名 | `^[a-zA-Z0-9_-]{1,64}$`，壳内唯一 |
 
+### 2.5 命名冲突与别名（同步预校验）
+
+远端 MCP server 自带一个 `help` 工具、或工具名不在 `^[a-zA-Z0-9_-]{1,64}$` 内时，壳无法直接
+落库：`help` 是系统保留子命令（协议填入、本地渲染），非法名会让整份 config 校验失败。处理
+方式不是静默跳过，而是**同步接口内先预校验 → 有冲突整批不写 → 带别名重放**：
+
+| 阶段 | 行为 |
+|------|------|
+| 定名 | 本地名优先级：本次请求 `aliases`（远端名 → 本地名）> 存量 `config.aliases` > 远端原名 |
+| 预校验 | 冲突三类：与 `help` 同名（大小写不敏感）、名称非法（字符集/长度/空）、壳内重名；每条带 `reason` 与 `suggested_alias`（`suggest_action_alias`：非法字符 → `_`、`help` → `help_tool`、纯符号 → `action`、超长截断 64） |
+| 有冲突 | **整批不写库**，返回 `{synced: 0, conflicts[], aliases}`；壳保持上一次成功同步的快照（不落半份壳） |
+| 重放 | 前端弹窗让管理员逐条确认/修改别名，带 `aliases` 重放同一接口；成功时 `actions[].name` 取别名，`config.aliases` 持久化映射 |
+| 后续同步 | 不带 `aliases` 也从 `config.aliases` 继承，不再弹窗；别名子命令的 description 追加「（远端工具：<原名>）」留痕 |
+
+`aliases` 与 `actions` 同属 sync 独占写，请求里的 `aliases` 只是本次覆盖；`config.aliases` 只保留
+「本地名 ≠ 远端名」的条目。`actions[].name` 是唯一对 LLM 暴露的取值，远端原名只出现在
+description 留痕里，因此不违反红线 5（不做双名别名）。
+
 ---
 
 ## 三、文件清单与分层职责
@@ -185,13 +205,14 @@ pub struct McpAction {
 | models | `src/models/cortex_types.rs` | `compose_tool_description`：出站把 `config.hints` 追加到描述 |
 | pkg | `src/pkg/tool_registry/http.rs` | 壳内分派（`{action, arguments}`）+ 逐子命令校验；`execute_http_call(config, action, args, ..)` |
 | pkg | `src/pkg/tool_registry/mcp.rs` | 壳内分派：`action` 即远端 `tool_name`，`arguments` 直传 |
-| dal | `src/service/dal/mcp_tool.rs` | `sync_from_server` 改为「每 server 一行壳」；壳 id `mcp.{server_id}`；非壳存量行置 `Stale` |
+| dal | `src/service/dal/mcp_tool.rs` | `sync_from_server` 改为「每 server 一行壳」；壳 id `mcp.{server_id}`；非壳存量行置 `Stale`；子命令名冲突预校验（整批不写 + 冲突清单）与别名改写 |
 | handler | `src/handlers/finance/tool/create_tool.rs` | 写库前派生 schema；工具描述补 HTTP 壳示例 |
 | handler | `src/handlers/finance/tool/update_tool.rs` | config 变更后重算派生 schema |
-| handler | `src/handlers/finance/mcp_tool/sync_mcp_tools.rs` | 同步语义文案改为「子命令」 |
+| handler | `src/handlers/finance/mcp_tool/sync_mcp_tools.rs` | 同步语义文案改为「子命令」；透传 `aliases` 并原样返回冲突清单 |
 | frontend | `frontend/src/components/create_tool_http.rs` | 子命令列表编辑器（增删 / 排序 / 复制 / 逐 action 参数 Schema）+ 壳级共享项分区 + 派生 schema 只读预览；HTTP 的 schema 由 actions 派生 |
 | frontend | `frontend/src/components/create_tool.rs` | HTTP 协议隐藏手填 schema 输入，改为派生说明 |
 | frontend | `frontend/src/pages/finance/tool_detail.rs` | 无需改字段：复用同一子表单，保存只回传 config（schema 由后端派生） |
+| frontend | `frontend/src/components/mcp_tool_alias_modal.rs`（新增） | 同步命名冲突弹窗：逐条展示远端名 + 原因 + 预填建议别名，确认后回传映射供重放同步（列表页 / 详情页共用） |
 
 ### 3.1 存量 MCP 记录（壳上线前）
 
@@ -217,6 +238,7 @@ pub struct McpAction {
 | 8 | 存量 MCP 工具行在解绑期间不得与新壳同时绑定到同一 Agent | 避免同一能力出现两个入口，审批与统计双重计数 |
 | 9 | MCP 壳的写入侧（管理接口创建）必须拒绝空 `actions`；读取侧的宽松只为存量行可解析 | 否则会产出「启用但零子命令」的壳，绑定后调用必失败 |
 | 11 | 业务子命令不得占用 `help`（大小写不敏感）；`help` 必须本地渲染，不依赖远端、不注入凭据 | 保留名冲突会让 help 失效或顶掉真实能力；help 若依赖远端，MCP 掉线时就失去自纠路径 |
+| 12 | 远端工具名冲突必须「预校验 → 整批不写 → 带别名重放」，不得静默跳过 | 静默跳过是无声故障：模型只会说「没有这个能力」，管理员无从得知远端其实提供过它 |
 
 ---
 

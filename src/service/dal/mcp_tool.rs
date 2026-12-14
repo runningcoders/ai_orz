@@ -16,7 +16,9 @@ use crate::service::dao::tool::{ToolDao, ToolQuery};
 use crate::service::dao::tool_call::{self, McpToolCallDao};
 use anyhow::Result as AnyhowResult;
 use async_trait::async_trait;
-use common::api::{ListMcpToolsByServerRequest, PagedResult};
+use common::api::{
+    ListMcpToolsByServerRequest, McpToolNameConflict, PagedResult, SyncMcpToolsResponse,
+};
 use common::enums::{ControlMode, ToolProtocol, ToolStatus};
 use common::error::{Result, bail_err, err};
 use common::models::{CredentialBinding, CredentialDetail, CredentialKind, CredentialRequirement};
@@ -56,7 +58,16 @@ pub trait McpToolDal: Send + Sync {
     async fn get_by_id(&self, ctx: RequestContext, tool_id: String) -> Result<Option<Tool>>;
 
     /// Sync remote MCP tools from one server into standard ToolPo records.
-    async fn sync_from_server(&self, ctx: RequestContext, server_id: &str) -> Result<usize>;
+    ///
+    /// `requested_aliases`（远端名 → 本地子命令名）用于消解命名冲突：同步先在内存里
+    /// 预校验全部子命令名，冲突时**整批不写库**并返回冲突清单，前端弹窗收集别名后
+    /// 带同一接口重放；成功时别名随壳 config 持久化，后续同步自动复用。
+    async fn sync_from_server(
+        &self,
+        ctx: RequestContext,
+        server_id: &str,
+        requested_aliases: &BTreeMap<String, String>,
+    ) -> Result<SyncMcpToolsResponse>;
 
     /// List standard Tool records synced from one MCP Server.
     async fn list_by_server(
@@ -102,7 +113,12 @@ impl McpToolDal for McpToolDalImpl {
         Ok(Some(self.assemble_executable_tool(ctx, &po).await?))
     }
 
-    async fn sync_from_server(&self, ctx: RequestContext, server_id: &str) -> Result<usize> {
+    async fn sync_from_server(
+        &self,
+        ctx: RequestContext,
+        server_id: &str,
+        requested_aliases: &BTreeMap<String, String>,
+    ) -> Result<SyncMcpToolsResponse> {
         let Some(server) = self
             .mcp_server_dao
             .find_by_id(ctx.clone(), server_id)
@@ -119,25 +135,46 @@ impl McpToolDal for McpToolDalImpl {
             )
             .await?;
 
+        // 存量壳负责两件事：hints / aliases 归用户所有（从存量继承、本次请求优先），
+        // 同时充当「同 server 只落一行壳」的更新目标。别名必须先于子命令构建，
+        // 本次重放才能从一开始就按别名生成 action 名。
+        let shell_id = mcp_shell_record_id(&server.id);
+        let existing = self
+            .tool_dao
+            .get_by_id(ctx.clone(), shell_id.clone())
+            .await?;
+        let existing_config = existing
+            .as_ref()
+            .filter(|po| po.protocol == ToolProtocol::Mcp)
+            .and_then(|po| {
+                serde_json::from_value::<common::config::McpToolConfig>(po.config.clone()).ok()
+            });
+        let hints = existing_config
+            .as_ref()
+            .and_then(|config| config.hints.clone());
+        let mut aliases = existing_config
+            .map(|config| config.aliases)
+            .unwrap_or_default();
+        for (remote_name, alias) in requested_aliases {
+            aliases.insert(remote_name.trim().to_string(), alias.trim().to_string());
+        }
+
         // 远端 tool → 壳内子命令：一个 server 只落一行壳（`mcp.{server_id}`），
         // 子命令集是远端 `tools/list` 的快照，由本方法独占写。
+        //
+        // 命名冲突（`help` 保留名 / 非法名 / 壳内重名）在写库前统一预校验：收集成
+        // conflicts 整批返回，壳保持上一次成功同步的快照，等管理员带别名重放。
         let mut actions: Vec<common::config::McpAction> = Vec::with_capacity(remote_tools.len());
+        let mut conflicts: Vec<McpToolNameConflict> = Vec::new();
+        let mut used_names: Vec<String> = Vec::with_capacity(remote_tools.len());
+        let mut effective_aliases: BTreeMap<String, String> = BTreeMap::new();
         for remote_tool in &remote_tools {
-            // `help` 是壳的系统保留子命令（本地渲染，不落库）：远端同名工具必须让位，
-            // 否则整份壳 config 会因命名冲突校验失败，连带同 server 其它子命令不可用。
-            if remote_tool
-                .name
-                .eq_ignore_ascii_case(common::models::HELP_ACTION)
-            {
-                log_warn!(
-                    ctx,
-                    "mcp_tool_sync",
-                    server_id = %server.id,
-                    tool_name = %remote_tool.name,
-                    "远端工具名与系统保留子命令 help 冲突，已跳过；如需保留请在远端改名"
-                );
-                continue;
-            }
+            // 别名优先（管理员为消解冲突指定），否则沿用远端原名
+            let remote_name = remote_tool.name.trim();
+            let local_name = aliases
+                .get(remote_name)
+                .cloned()
+                .unwrap_or_else(|| remote_name.to_string());
             // MCP 服务器是**外部不可信来源**：其 inputSchema 会原样进出站 tools 数组，
             // 不合法的 schema 会毒死持有该工具的 Agent 的每一轮模型调用（详见
             // common::models::validate_tool_parameters_schema 的规则与依据）。
@@ -174,30 +211,75 @@ impl McpToolDal for McpToolDalImpl {
                     "MCP 工具的 inputSchema 收敛后仍有对模型不可见的位置，嵌套参数有丢字段风险"
                 );
             }
+            // 命名预校验：别名来自管理员输入、原名来自远端，两者都必须合法且壳内唯一。
+            // 冲突只记录不抛错——一次同步把全部冲突摊给管理员，比逐个试错省一轮往返。
+            let name_error = if local_name.eq_ignore_ascii_case(common::models::HELP_ACTION) {
+                Some(format!(
+                    "与系统保留子命令 {} 同名",
+                    common::models::HELP_ACTION
+                ))
+            } else {
+                common::models::validate_action_name(&local_name).err()
+            };
+            if let Some(reason) = name_error {
+                conflicts.push(McpToolNameConflict {
+                    remote_name: remote_tool.name.clone(),
+                    reason,
+                    suggested_alias: unique_action_alias(
+                        &common::models::suggest_action_alias(remote_name),
+                        &used_names,
+                    ),
+                });
+                continue;
+            }
+            if used_names.contains(&local_name) {
+                conflicts.push(McpToolNameConflict {
+                    remote_name: remote_tool.name.clone(),
+                    reason: format!("子命令名 {} 与同一 server 的其它远端工具重名", local_name),
+                    suggested_alias: unique_action_alias(
+                        &common::models::suggest_action_alias(remote_name),
+                        &used_names,
+                    ),
+                });
+                continue;
+            }
+
+            let mut description = remote_tool.description.clone().unwrap_or_else(|| {
+                format!("MCP tool {} from server {}", remote_tool.name, server.name)
+            });
+            if local_name != remote_name {
+                // 别名把远端原名挤出 LLM 视图，这里留痕，避免排查时对不上远端
+                description.push_str(&format!("（远端工具：{}）", remote_name));
+                effective_aliases.insert(remote_name.to_string(), local_name.clone());
+            }
+            used_names.push(local_name.clone());
             actions.push(common::config::McpAction {
-                name: remote_tool.name.clone(),
-                description: remote_tool.description.clone().unwrap_or_else(|| {
-                    format!("MCP tool {} from server {}", remote_tool.name, server.name)
-                }),
+                name: local_name,
+                description,
                 parameters_schema: remote_tool.input_schema.clone(),
             });
         }
 
-        let shell_id = mcp_shell_record_id(&server.id);
-        let existing = self
-            .tool_dao
-            .get_by_id(ctx.clone(), shell_id.clone())
-            .await?;
-        // hints 归用户所有：从存量壳继承，sync 永不覆写
-        let hints = existing
-            .as_ref()
-            .and_then(|po| {
-                serde_json::from_value::<common::config::McpToolConfig>(po.config.clone()).ok()
-            })
-            .and_then(|config| config.hints);
+        if !conflicts.is_empty() {
+            // 预校验失败即整批不写：半份壳会让模型看到不存在的 action，
+            // 也会让管理员误以为「部分已同步」。壳保持上一次成功同步的快照。
+            return Ok(SyncMcpToolsResponse {
+                synced: 0,
+                conflicts,
+                // 未写库 ⇒ 本次没有任何别名落地
+                aliases: BTreeMap::new(),
+            });
+        }
+
         let action_count = actions.len();
 
-        let mut po = build_synced_shell_po(&server, actions, hints, ctx.user_id.clone());
+        let mut po = build_synced_shell_po(
+            &server,
+            actions,
+            effective_aliases.clone(),
+            hints,
+            ctx.user_id.clone(),
+        );
         if let Some(existing) = existing {
             ensure_sync_target_matches(&existing, &po)?;
             po.created_at = existing.created_at;
@@ -243,7 +325,11 @@ impl McpToolDal for McpToolDalImpl {
             self.tool_dao.update_tool(ctx.clone(), &existing).await?;
         }
 
-        Ok(action_count)
+        Ok(SyncMcpToolsResponse {
+            synced: action_count,
+            conflicts: Vec::new(),
+            aliases: effective_aliases,
+        })
     }
 
     async fn list_by_server(
@@ -357,6 +443,7 @@ impl McpToolDalImpl {
 fn build_synced_shell_po(
     server: &crate::models::mcp_server::McpServerPo,
     actions: Vec<common::config::McpAction>,
+    aliases: BTreeMap<String, String>,
     hints: Option<String>,
     creator: Option<String>,
 ) -> ToolPo {
@@ -365,6 +452,7 @@ fn build_synced_shell_po(
     let config = common::config::McpToolConfig {
         server_id: server.id.clone(),
         actions,
+        aliases,
         hints,
     };
     let mut po = ToolPo::new(
@@ -386,6 +474,26 @@ fn build_synced_shell_po(
 /// MCP 工具壳 id：一个 server 一行（壳上线前的 `mcp.{server}.{tool}` 行不再生成）
 fn mcp_shell_record_id(server_id: &str) -> String {
     format!("mcp.{}", server_id)
+}
+
+/// 在「壳内已占用名」范围内去重别名建议（`_2` / `_3` 后缀，截断保证不超长）
+///
+/// 只用于冲突弹窗的预填值与冲突行的建议值：真正的合法性由
+/// [`common::models::validate_action_name`] 在写库前再校验一次，这里不负责权威判定。
+fn unique_action_alias(base: &str, used: &[String]) -> String {
+    if !used.iter().any(|name| name == base) {
+        return base.to_string();
+    }
+    let mut index = 2u32;
+    loop {
+        let suffix = format!("_{}", index);
+        let keep = common::models::ACTION_NAME_MAX_LEN.saturating_sub(suffix.len());
+        let candidate = format!("{}{}", base.chars().take(keep).collect::<String>(), suffix);
+        if !used.iter().any(|name| name == &candidate) {
+            return candidate;
+        }
+        index += 1;
+    }
 }
 
 fn ensure_mcp_tool(po: &ToolPo) -> Result<()> {

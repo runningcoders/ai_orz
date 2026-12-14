@@ -817,7 +817,12 @@ mod tests {
             }))
         }
 
-        async fn sync_from_server(&self, _ctx: RequestContext, _server_id: &str) -> Result<usize> {
+        async fn sync_from_server(
+            &self,
+            _ctx: RequestContext,
+            _server_id: &str,
+            _aliases: &std::collections::BTreeMap<String, String>,
+        ) -> Result<common::api::SyncMcpToolsResponse> {
             unimplemented!("not needed by tool execution routing tests")
         }
 

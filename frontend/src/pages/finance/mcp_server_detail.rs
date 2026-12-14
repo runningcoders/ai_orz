@@ -7,6 +7,7 @@ use crate::components::confirm_dialog::ConfirmDialog;
 use crate::components::credential_requirements::CredentialRequirementsTable;
 use crate::components::hud::{HudPanel, PageHeader};
 use crate::components::mcp_server_edit_modal::{McpServerEditModal, McpServerEditSnapshot};
+use crate::components::mcp_tool_alias_modal::McpToolAliasModal;
 use crate::components::state::{EmptyState, Loading};
 use crate::layouts::app_layout::AppLayout;
 use crate::store::toast::use_toast;
@@ -15,6 +16,7 @@ use common::api::{GetMcpServerResponse, UpdateMcpServerStatusRequest};
 use common::enums::McpServerStatus;
 use dioxus::prelude::*;
 use dioxus_router::{Link, use_navigator};
+use std::collections::BTreeMap;
 
 #[component]
 pub fn FinanceMcpServerDetail(id: String) -> Element {
@@ -25,6 +27,9 @@ pub fn FinanceMcpServerDetail(id: String) -> Element {
     let mut toggling = use_signal(|| false);
     let mut show_delete_confirm = use_signal(|| false);
     let mut show_edit_modal = use_signal(|| false);
+    // 同步命名冲突：预校验失败（未写库）时弹窗收别名，确认后带别名重放同一接口
+    let mut alias_conflicts = use_signal(Vec::<common::api::McpToolNameConflict>::new);
+    let mut show_alias_modal = use_signal(|| false);
 
     // M1 修复（方案 B）：响应式 id + use_resource，拉取仅在 :id 变化时触发，
     // 切换本地状态（如弹窗）不再误重拉
@@ -40,25 +45,32 @@ pub fn FinanceMcpServerDetail(id: String) -> Element {
         async move { get_mcp_server(&id).await }
     });
 
-    let on_sync = {
+    // 同步入口：有命名冲突就弹窗收别名（后端整批未写库），确认后带别名重放
+    let mut run_sync = move |aliases: BTreeMap<String, String>| {
         let id = id();
-        move |_| {
-            let id = id.clone();
-            let id_reload = id.clone();
-            syncing.set(true);
-            spawn(async move {
-                match sync_mcp_tools(&id).await {
-                    Ok(_) => toast.success("工具同步已触发"),
-                    Err(e) => toast.error(format!("同步失败: {}", e)),
+        let id_reload = id.clone();
+        syncing.set(true);
+        spawn(async move {
+            match sync_mcp_tools(&id, &aliases).await {
+                Ok(response) if !response.conflicts.is_empty() => {
+                    alias_conflicts.set(response.conflicts);
+                    show_alias_modal.set(true);
                 }
-                syncing.set(false);
-                match get_mcp_server(&id_reload).await {
-                    Ok(s) => server_res.set(Some(Ok(s))),
-                    Err(e) => toast.error(format!("刷新失败: {}", e)),
+                Ok(response) => {
+                    toast.success(format!("工具同步成功（{} 个子命令）", response.synced));
+                    show_alias_modal.set(false);
+                    alias_conflicts.set(Vec::new());
                 }
-            });
-        }
+                Err(e) => toast.error(format!("同步失败: {}", e)),
+            }
+            syncing.set(false);
+            match get_mcp_server(&id_reload).await {
+                Ok(s) => server_res.set(Some(Ok(s))),
+                Err(e) => toast.error(format!("刷新失败: {}", e)),
+            }
+        });
     };
+    let on_sync = move |_| run_sync(BTreeMap::new());
 
     let mut on_toggle = {
         let id = id();
@@ -233,6 +245,27 @@ pub fn FinanceMcpServerDetail(id: String) -> Element {
                             },
                         }
                     }
+                }
+            }
+
+            // ===== 同步命名冲突 Modal（带别名重放同一接口）=====
+            if show_alias_modal() {
+                McpToolAliasModal {
+                    server_name: server_view
+                        .as_ref()
+                        .and_then(|result| result.as_ref().ok())
+                        .map(|s| s.name.clone())
+                        .unwrap_or_default(),
+                    conflicts: alias_conflicts(),
+                    on_close: move |_| {
+                        show_alias_modal.set(false);
+                        alias_conflicts.set(Vec::new());
+                    },
+                    on_confirm: move |pairs: Vec<(String, String)>| {
+                        let aliases: BTreeMap<String, String> = pairs.into_iter().collect();
+                        show_alias_modal.set(false);
+                        run_sync(aliases);
+                    },
                 }
             }
 
