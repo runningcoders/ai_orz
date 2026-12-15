@@ -1201,19 +1201,42 @@ fn validate_rejects_sensitive_static_header() {
 }
 
 #[test]
-fn validate_rejects_sensitive_templated_header() {
+fn validate_accepts_dynamic_sensitive_header() {
+    // 2026-12-15 口径：名字可以敏感，值必须全部来自调用参数。
+    // cookie 拼接 / csrf / bearer 三种形态都在允许范围内。
     let po = http_tool_po(json!({
         "method": "GET",
         "url": "https://api.example.com/search",
         "headers": {
-            "x-api-key": "{{args.k}}"
+            "x-api-key": "{{args.k}}",
+            "Cookie": "sid={{args.sid}}; csrf={{args.csrf}}",
+            "X-Suda-CSRF-Token": "{{args.csrf}}",
+            "Authorization": "Bearer {{args.token}}"
+        }
+    }));
+
+    let registry = ToolRegistry::default();
+    assert!(
+        registry.create_tool(po).is_some(),
+        "sensitive header names with purely dynamic values must be accepted"
+    );
+}
+
+#[test]
+fn validate_rejects_sensitive_header_with_partial_literal() {
+    // 只要残留字面量（这里是 `abc123`），就仍按静态密钥拒绝
+    let po = http_tool_po(json!({
+        "method": "GET",
+        "url": "https://api.example.com/search",
+        "headers": {
+            "Cookie": "sid=abc123; csrf={{args.csrf}}"
         }
     }));
 
     let registry = ToolRegistry::default();
     assert!(
         registry.create_tool(po).is_none(),
-        "sensitive-name detection is value-form independent: templated values are rejected too"
+        "literal fragments in a sensitive value must stay rejected"
     );
 }
 

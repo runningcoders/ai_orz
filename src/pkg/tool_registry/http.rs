@@ -473,22 +473,17 @@ fn validate_action(config: &HttpToolConfig, action: &HttpAction) -> Result<()> {
     Ok(())
 }
 
-/// Sensitive credential names must not appear as fixed header/query template
-/// keys: they are only allowed via `credential_requirements` injection (D15).
+/// 敏感注入名（`authorization` / `cookie` / `x-...-token` …）的值必须**全部来自
+/// 调用参数占位符**；字面量密钥不允许写进工具配置，只能走 `credential_requirements`
+/// 注入（D15 收口，2026-12-15 口径：名可以敏感，值不能是字面量）。
 fn validate_no_sensitive_template_keys(field_name: &str, template: Option<&Value>) -> Result<()> {
     let Some(Value::Object(object)) = template else {
         return Ok(());
     };
 
-    for key in object.keys() {
-        if is_sensitive_header(key) {
-            return Err(anyhow!(
-                "http {} key {} is sensitive: use credential_requirements injection instead",
-                field_name,
-                key
-            )
-            .into());
-        }
+    for (key, value) in object {
+        common::models::validate_sensitive_template_key(key, value)
+            .map_err(|msg| anyhow!("http {field_name}: {msg}"))?;
     }
 
     Ok(())

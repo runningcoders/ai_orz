@@ -8,6 +8,53 @@
 
 use super::*;
 
+/// 敏感注入名的值形态判定（D15 收口，2026-12-15）：名字可以敏感，值不能是字面量。
+///
+/// 放开的是「每局/每次可变的动态身份」（cookie、csrf、临时 token）——它们由调用参数
+/// 注入；字面量密钥仍然只能走 credential_requirements，不得落进工具配置。
+#[test]
+fn sensitive_template_values_must_be_dynamic() {
+    // 放行：纯占位符 / Bearer 前缀 / cookie 拼接
+    for (key, value) in [
+        ("Authorization", serde_json::json!("{{args.token}}")),
+        ("Authorization", serde_json::json!("Bearer {{args.token}}")),
+        ("Cookie", serde_json::json!("sid={{args.sid}}")),
+        (
+            "Cookie",
+            serde_json::json!("sid={{args.sid}}; csrf={{args.csrf}}"),
+        ),
+        ("X-Suda-CSRF-Token", serde_json::json!("{{args.csrf}}")),
+    ] {
+        assert!(
+            validate_sensitive_template_key(key, &value).is_ok(),
+            "{key}={value} 应放行"
+        );
+    }
+
+    // 拒绝：字面量、部分字面量、旧占位符语法、非字符串
+    for (key, value) in [
+        ("Authorization", serde_json::json!("Bearer sk-live-xxx")),
+        ("Cookie", serde_json::json!("session=abc123")),
+        (
+            "Cookie",
+            serde_json::json!("sid=abc123; csrf={{args.csrf}}"),
+        ),
+        ("X-Suda-CSRF-Token", serde_json::json!("{{token}}")),
+        ("Cookie", serde_json::json!(123)),
+    ] {
+        assert!(
+            validate_sensitive_template_key(key, &value).is_err(),
+            "{key}={value} 应拒绝"
+        );
+    }
+
+    // 非敏感名不受值形态限制
+    assert!(
+        validate_sensitive_template_key("X-Trace-Id", &serde_json::json!("abc")).is_ok(),
+        "非敏感名不参与值形态校验"
+    );
+}
+
 #[test]
 fn test_credential_kind_serde_snake_case() {
     assert_eq!(

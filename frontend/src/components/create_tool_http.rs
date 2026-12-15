@@ -13,8 +13,8 @@ use dioxus::prelude::*;
 use crate::components::create_tool::{ToolBasicsState, validate_basics};
 use crate::components::credential_form::{
     available_enhancers, binding_name, enhancer_display, enhancer_from_value, enhancer_to_value,
-    has_any_enhancer_support, injection_value_preview, is_sensitive_name, kind_from_value,
-    normalize_requirements, recommended_binding_name, validate_requirements_scoped,
+    has_any_enhancer_support, injection_value_preview, kind_from_value, normalize_requirements,
+    recommended_binding_name, validate_requirements_scoped,
 };
 use common::api::CreateToolRequest;
 use common::enums::ToolProtocol;
@@ -149,8 +149,12 @@ pub fn parse_status_codes(text: &str) -> Result<Option<Vec<u16>>, String> {
     Ok(Some(codes))
 }
 
-/// headers/query 模板文本中的敏感名 key 列表（None = 无法判定：空白/非法 JSON/非对象）
-pub fn find_sensitive_json_keys(text: &str) -> Option<Vec<String>> {
+/// headers/query 模板文本中「敏感名且值不是纯动态」的 key 列表
+/// （None = 无法判定：空白/非法 JSON/非对象）
+///
+/// 与后端 `validate_no_sensitive_template_keys` 同源：名字可以敏感，值必须全部
+/// 来自调用参数占位符（`{{args.x}}` / `Bearer {{args.x}}` / `name={{args.x}}`）。
+pub fn find_static_secret_keys(text: &str) -> Option<Vec<String>> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return None;
@@ -161,20 +165,23 @@ pub fn find_sensitive_json_keys(text: &str) -> Option<Vec<String>> {
     };
     Some(
         object
-            .keys()
-            .filter(|k| is_sensitive_name(k))
-            .cloned()
+            .iter()
+            .filter(|(k, v)| common::models::validate_sensitive_template_key(k, v).is_err())
+            .map(|(k, _)| k.clone())
             .collect(),
     )
 }
 
 /// headers/query 模板文本域的敏感名即时提示文案（None = 不提示）
 pub fn sensitive_keys_hint(text: &str) -> Option<String> {
-    let keys = find_sensitive_json_keys(text)?;
+    let keys = find_static_secret_keys(text)?;
     if keys.is_empty() {
         return None;
     }
-    Some(format!("⚠ 敏感头只能通过凭据需求注入：{}", keys.join("、")))
+    Some(format!(
+        "⚠ 敏感名 {} 的值必须全部来自调用参数（如 {{{{args.value}}}}），不能写死字面量；长期密钥请用凭据需求注入",
+        keys.join("、")
+    ))
 }
 
 /// 提交期敏感名拦截（对齐后端 `validate_no_sensitive_template_keys`）
@@ -185,13 +192,9 @@ fn validate_no_sensitive_keys(
     let Some(serde_json::Value::Object(object)) = template else {
         return Ok(());
     };
-    for key in object.keys() {
-        if is_sensitive_name(key) {
-            return Err(format!(
-                "{} 中的 {} 是敏感名，敏感头只能通过凭据需求注入",
-                field_name, key
-            ));
-        }
+    for (key, value) in object {
+        common::models::validate_sensitive_template_key(key, value)
+            .map_err(|msg| format!("{} 中的 {}", field_name, msg))?;
     }
     Ok(())
 }
@@ -1120,6 +1123,24 @@ mod tests {
         assert!(err.contains("Authorization"), "unexpected: {err}");
     }
 
+    /// 敏感名 + 纯动态值必须放行（每局/每次可变的 cookie、csrf、临时 token）
+    #[test]
+    fn build_request_allows_dynamic_sensitive_headers() {
+        let mut form = base_http();
+        form.actions[0].headers = r#"{"Cookie": "sid={{args.sid}}; csrf={{args.csrf}}", "X-Suda-CSRF-Token": "{{args.csrf}}", "Authorization": "Bearer {{args.token}}"}"#.to_string();
+        build_http_create_request(&base_basics(), &form).expect("纯动态的敏感头必须放行");
+    }
+
+    /// 敏感名 + 字面量值仍然拒绝（长期密钥只能走凭据需求）
+    #[test]
+    fn build_request_rejects_cookie_with_literal_value() {
+        let mut form = base_http();
+        form.actions[0].headers = r#"{"Cookie": "sid=abc123"}"#.to_string();
+        let err = build_http_create_request(&base_basics(), &form).unwrap_err();
+        assert!(err.contains("Cookie"), "unexpected: {err}");
+        assert!(err.contains("调用参数"), "unexpected: {err}");
+    }
+
     #[test]
     fn build_request_rejects_sensitive_query_key() {
         let mut form = base_http();
@@ -1130,21 +1151,30 @@ mod tests {
 
     #[test]
     fn sensitive_keys_hint_reports_live() {
-        // 命中：含敏感 key 的合法 JSON
+        // 命中：敏感名 + 字面量值
         let hint = sensitive_keys_hint(r#"{"X-Token": "v", "Accept": "json"}"#).unwrap();
         assert!(hint.contains("X-Token"), "unexpected: {hint}");
-        assert!(hint.contains("敏感头只能通过凭据需求注入"));
+        assert!(hint.contains("必须全部来自调用参数"), "unexpected: {hint}");
+        // 纯动态的敏感名不提示（cookie 拼接 / csrf / bearer 三形态）
+        assert!(sensitive_keys_hint(
+            r#"{"Cookie": "sid={{args.sid}}; csrf={{args.csrf}}", "X-Suda-CSRF-Token": "{{args.csrf}}", "Authorization": "Bearer {{args.token}}"}"#
+        )
+        .is_none());
         // 合法 JSON 无敏感 key → 不提示
         assert!(sensitive_keys_hint(r#"{"Content-Type": "application/json"}"#).is_none());
         // 空白 / 非法 JSON / 非对象 → 不提示（合法性由既有 JSON 校验负责）
         assert!(sensitive_keys_hint("   ").is_none());
         assert!(sensitive_keys_hint("{invalid").is_none());
         assert!(sensitive_keys_hint(r#""scalar""#).is_none());
-        // find_sensitive_json_keys：None 表示无法判定
-        assert!(find_sensitive_json_keys("{invalid").is_none());
+        // find_static_secret_keys：None 表示无法判定
+        assert!(find_static_secret_keys("{invalid").is_none());
         assert_eq!(
-            find_sensitive_json_keys(r#"{"token": "v"}"#),
+            find_static_secret_keys(r#"{"token": "v"}"#),
             Some(vec!["token".to_string()])
+        );
+        assert_eq!(
+            find_static_secret_keys(r#"{"token": "{{args.token}}"}"#),
+            Some(Vec::new())
         );
     }
 
