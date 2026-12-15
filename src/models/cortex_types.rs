@@ -173,10 +173,51 @@ impl From<&crate::models::tool::Tool> for ToolDescriptor {
             // （报错还指不出是哪个工具 ⇒ 该 Agent 每轮全挂）。从 id 现算 wire name；
             // 回站匹配（think_loop）用同一函数，进出对称。
             name: common::llm_schema::to_wire_tool_name(&tool.po.id),
-            description: tool.po.description.clone(),
+            description: compose_tool_description(&tool.po),
             parameters,
         }
     }
+}
+
+/// 出站工具描述 = DB 描述 + config.hints（工具壳的补充提示）
+///
+/// 提示信息存在 config 而非描述列：HTTP 由用户编辑、MCP 由同步保留用户改写的那份，
+/// 这样 sync 重算描述时不会把提示冲掉（`hints` 归用户所有）。
+fn compose_tool_description(po: &crate::models::tool::ToolPo) -> String {
+    let hints = po
+        .config
+        .get("hints")
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|hints| !hints.is_empty());
+
+    let mut description = po.description.clone();
+    if let Some(guidance) = shell_usage_guidance(po) {
+        description = format!("{}\n\n{}", description, guidance);
+    }
+    match hints {
+        Some(hints) => format!("{}\n\n{}", description, hints),
+        None => description,
+    }
+}
+
+/// 壳工具（Http/Mcp）的工具级引导：子命令数量 + help 入口
+///
+/// 只数 `config.actions` 数组长度，不完整反序列化：出站装配是热路径，不能为了一句描述
+/// 去克隆并解析整份 config（MCP 壳的 actions 可能包含几十份 schema）。
+fn shell_usage_guidance(po: &crate::models::tool::ToolPo) -> Option<String> {
+    let action_count = match po.protocol {
+        common::enums::tool::ToolProtocol::Http | common::enums::tool::ToolProtocol::Mcp => po
+            .config
+            .get("actions")
+            .and_then(|value| value.as_array())
+            .map(Vec::len)?,
+        _ => return None,
+    };
+    if action_count == 0 {
+        return None;
+    }
+    Some(common::models::shell_usage_guidance(action_count))
 }
 
 /// 模型发起的工具调用请求
@@ -468,6 +509,50 @@ mod tests {
         assert_eq!(
             summary,
             "[reasoning] id=rs_abc (2 summary items, encrypted omitted)"
+        );
+    }
+
+    #[test]
+    fn shell_tool_description_carries_usage_guidance_and_hints() {
+        let config = serde_json::json!({
+            "actions": [
+                { "action": "search", "description": "搜索", "method": "GET", "url": "https://api.example.com/search" },
+                { "action": "detail", "description": "详情", "method": "GET", "url": "https://api.example.com/detail" }
+            ],
+            "hints": "先 search 拿 id，再 detail"
+        });
+        let mut po = crate::models::tool::ToolPo::new(
+            "http.downstream".to_string(),
+            "downstream".to_string(),
+            "下游接口".to_string(),
+            common::enums::tool::ToolProtocol::Http,
+            config,
+            None,
+            vec![],
+            Some("tester".to_string()),
+        );
+        po.status = common::enums::tool::ToolStatus::Enabled;
+
+        let tool = crate::models::tool::Tool::from_po_for_management(po);
+        let descriptor = ToolDescriptor::from(&tool);
+
+        // 工具级描述 = 摘要说明（子命令数量 + 简单直接调 / 复杂先 help）+ 用户 hints
+        assert!(
+            descriptor.description.contains("共 2 个"),
+            "unexpected: {}",
+            descriptor.description
+        );
+        assert!(
+            descriptor.description.contains(common::models::HELP_ACTION),
+            "unexpected: {}",
+            descriptor.description
+        );
+        assert!(
+            descriptor
+                .description
+                .ends_with("先 search 拿 id，再 detail"),
+            "unexpected: {}",
+            descriptor.description
         );
     }
 }

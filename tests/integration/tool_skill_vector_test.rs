@@ -90,8 +90,13 @@ async fn create_tool(app: &TestApp, jwt: &str, name: &str, description: &str) ->
         "description": description,
         "protocol": "Http",
         "config": {
-            "method": "GET",
-            "url": "https://httpbin.org/get"
+            // 工具壳形态：一个工具 = 一个壳（actions[]）
+            "actions": [{
+                "action": "run",
+                "description": "测试用单一子命令",
+                "method": "GET",
+                "url": "https://httpbin.org/get"
+            }]
         },
         "tags": ["test-tool"],
         "enabled": true,

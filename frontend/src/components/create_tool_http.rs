@@ -23,22 +23,68 @@ use common::models::{
     enhancer_supports,
 };
 
-/// HTTP 工具协议特定表单状态（全部为文本输入，提交时统一解析校验）
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct HttpToolFormState {
+/// HTTP 壳的单个子命令表单状态（全部为文本输入，提交时统一解析校验）
+#[derive(Debug, Clone, PartialEq)]
+pub struct HttpActionFormState {
+    pub action: String,
+    pub description: String,
     pub method: String,
     pub url: String,
     pub headers: String,
     pub query: String,
     pub body: String,
+    pub parameters_schema: String,
+    pub response_json_pointer: String,
+}
+
+impl Default for HttpActionFormState {
+    fn default() -> Self {
+        Self {
+            action: String::new(),
+            description: String::new(),
+            method: "GET".to_string(),
+            url: String::new(),
+            headers: String::new(),
+            query: String::new(),
+            body: String::new(),
+            parameters_schema: String::new(),
+            response_json_pointer: String::new(),
+        }
+    }
+}
+
+/// HTTP 工具壳表单状态：壳级共享项 + 子命令列表
+///
+/// 形态对齐后端的「一个工具 = 一个壳 + 壳内一组 action」；共享项（超时/响应上限/
+/// 状态码/SSRF 边界/凭据）留在壳层，子命令各自持请求模板与参数 Schema。
+#[derive(Debug, Clone, PartialEq)]
+pub struct HttpToolFormState {
+    pub actions: Vec<HttpActionFormState>,
+    pub hints: String,
     pub timeout_ms: String,
     pub response_max_bytes: String,
     pub allowed_status_codes: String,
-    pub response_json_pointer: String,
     pub allowed_domains: String,
     pub blocked_domains: String,
     pub allow_local_network: bool,
     pub credential_requirements: Vec<CredentialRequirement>,
+}
+
+impl Default for HttpToolFormState {
+    fn default() -> Self {
+        Self {
+            // 默认给一个空子命令，避免空表单无输入入口
+            actions: vec![HttpActionFormState::default()],
+            hints: String::new(),
+            timeout_ms: String::new(),
+            response_max_bytes: String::new(),
+            allowed_status_codes: String::new(),
+            allowed_domains: String::new(),
+            blocked_domains: String::new(),
+            allow_local_network: false,
+            credential_requirements: Vec::new(),
+        }
+    }
 }
 
 /// 解析可选 JSON 文本域：空白返回 None，非法 JSON 返回错误信息
@@ -157,20 +203,59 @@ fn validate_no_sensitive_keys(
 pub fn http_config_from_form(
     form: &HttpToolFormState,
 ) -> Result<common::config::HttpToolConfig, String> {
-    if form.url.trim().is_empty() {
-        return Err("URL 模板不能为空".to_string());
-    }
-    // 白名单单点在 common `is_supported_http_method`（与后端 parse_supported_method 共用）
-    if !common::models::is_supported_http_method(&form.method) {
-        return Err("方法仅支持 GET/POST".to_string());
+    if form.actions.is_empty() {
+        return Err("至少需要一个子命令".to_string());
     }
 
-    let headers = parse_optional_json(&form.headers, "headers")?;
-    let query = parse_optional_json(&form.query, "query")?;
-    // 敏感名二次拦截（输入期已有即时提示，此处兜底）
-    validate_no_sensitive_keys("headers", &headers)?;
-    validate_no_sensitive_keys("query", &query)?;
-    let body = parse_optional_json(&form.body, "body")?;
+    let mut actions = Vec::with_capacity(form.actions.len());
+    let mut seen: Vec<String> = Vec::with_capacity(form.actions.len());
+    for (idx, action) in form.actions.iter().enumerate() {
+        let position = idx + 1;
+        let name = action.action.trim().to_string();
+        common::models::validate_action_name(&name)
+            .map_err(|msg| format!("子命令 #{}：{}", position, msg))?;
+        if seen.contains(&name) {
+            return Err(format!("子命令名 {} 重复", name));
+        }
+        seen.push(name.clone());
+
+        if action.url.trim().is_empty() {
+            return Err(format!("子命令 {} 的 URL 模板不能为空", name));
+        }
+        // 白名单单点在 common `is_supported_http_method`（与后端 parse_supported_method 共用）
+        if !common::models::is_supported_http_method(&action.method) {
+            return Err(format!("子命令 {} 的方法仅支持 GET/POST", name));
+        }
+
+        let headers = parse_optional_json(&action.headers, "headers")?;
+        let query = parse_optional_json(&action.query, "query")?;
+        // 敏感名二次拦截（输入期已有即时提示，此处兜底）
+        validate_no_sensitive_keys("headers", &headers)?;
+        validate_no_sensitive_keys("query", &query)?;
+        let body = parse_optional_json(&action.body, "body")?;
+        let parameters_schema = parse_parameters_schema(&action.parameters_schema)?;
+        let response_json_pointer = {
+            let pointer = action.response_json_pointer.trim();
+            if pointer.is_empty() {
+                None
+            } else {
+                Some(pointer.to_string())
+            }
+        };
+
+        actions.push(common::config::HttpAction {
+            action: name,
+            description: action.description.trim().to_string(),
+            method: action.method.clone(),
+            url: action.url.trim().to_string(),
+            headers,
+            query,
+            body,
+            parameters_schema,
+            response_json_pointer,
+        });
+    }
+
     let timeout_ms = parse_optional_u64(&form.timeout_ms, "超时时间")?;
     // common::config::HttpToolConfig.response_max_bytes 为 usize：显式转换，越界报错（不静默截断）
     let response_max_bytes = parse_optional_u64(&form.response_max_bytes, "响应上限字节数")?
@@ -182,27 +267,23 @@ pub fn http_config_from_form(
     let requirements = normalize_requirements(form.credential_requirements.clone());
     validate_requirements_scoped(&requirements, CredentialRequirementScope::HttpTool)?;
 
-    let response_json_pointer = {
-        let p = form.response_json_pointer.trim();
-        if p.is_empty() {
-            None
-        } else {
-            Some(p.to_string())
-        }
-    };
     let allowed_domains = parse_comma_list(&form.allowed_domains);
     let blocked_domains = parse_comma_list(&form.blocked_domains);
+    let hints = {
+        let text = form.hints.trim();
+        if text.is_empty() {
+            None
+        } else {
+            Some(text.to_string())
+        }
+    };
 
     Ok(common::config::HttpToolConfig {
-        method: form.method.clone(),
-        url: form.url.trim().to_string(),
-        headers,
-        query,
-        body,
+        actions,
+        hints,
         timeout_ms,
         response_max_bytes,
         allowed_status_codes,
-        response_json_pointer,
         allowed_domains: if allowed_domains.is_empty() {
             None
         } else {
@@ -222,41 +303,43 @@ pub fn http_config_from_form(
 ///
 /// 与 [`http_config_from_form`] 互逆：`HttpToolConfig` 增删 / 改名字段时两处都要同步。
 pub fn http_form_from_config(config: Option<&serde_json::Value>) -> HttpToolFormState {
-    let Some(object) = config.and_then(|c| c.as_object()) else {
-        return HttpToolFormState::default();
-    };
+    let object = config.and_then(|config| config.as_object());
+    let actions = object
+        .and_then(|object| object.get("actions"))
+        .and_then(|value| value.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .map(action_form_from_value)
+                .collect::<Vec<HttpActionFormState>>()
+        })
+        .filter(|items| !items.is_empty())
+        .unwrap_or_else(|| vec![HttpActionFormState::default()]);
+
     let text = |key: &str| {
         object
-            .get(key)
-            .and_then(|v| v.as_str())
+            .and_then(|object| object.get(key))
+            .and_then(|value| value.as_str())
             .unwrap_or_default()
             .to_string()
     };
     let number = |key: &str| {
         object
-            .get(key)
-            .and_then(|v| v.as_u64())
-            .map(|n| n.to_string())
-            .unwrap_or_default()
-    };
-    // 模板类字段：对象 / 数组美化为 JSON 文本；null 与缺失同为「未配置」
-    let json_text = |key: &str| {
-        object
-            .get(key)
-            .filter(|v| !v.is_null())
-            .map(|v| serde_json::to_string_pretty(v).unwrap_or_default())
+            .and_then(|object| object.get(key))
+            .and_then(|value| value.as_u64())
+            .map(|value| value.to_string())
             .unwrap_or_default()
     };
     // 列表类字段：`200,201` / `api.example.com` 形态（与 parse_comma_list / parse_status_codes 互逆）
     let list_text = |key: &str| {
         object
-            .get(key)
-            .and_then(|v| v.as_array())
+            .and_then(|object| object.get(key))
+            .and_then(|value| value.as_array())
             .map(|items| {
                 items
                     .iter()
                     .map(|item| match item {
-                        serde_json::Value::String(s) => s.clone(),
+                        serde_json::Value::String(text) => text.clone(),
                         other => other.to_string(),
                     })
                     .collect::<Vec<_>>()
@@ -264,30 +347,62 @@ pub fn http_form_from_config(config: Option<&serde_json::Value>) -> HttpToolForm
             })
             .unwrap_or_default()
     };
-    let method = {
-        let m = text("method").to_ascii_uppercase();
-        if m.is_empty() { "GET".to_string() } else { m }
-    };
+
     HttpToolFormState {
+        actions,
+        hints: text("hints"),
+        timeout_ms: number("timeout_ms"),
+        response_max_bytes: number("response_max_bytes"),
+        allowed_status_codes: list_text("allowed_status_codes"),
+        allowed_domains: list_text("allowed_domains"),
+        blocked_domains: list_text("blocked_domains"),
+        allow_local_network: object
+            .and_then(|object| object.get("allow_local_network"))
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false),
+        credential_requirements: object
+            .and_then(|object| object.get("credential_requirements"))
+            .and_then(|value| serde_json::from_value(value.clone()).ok())
+            .unwrap_or_default(),
+    }
+}
+
+/// 单个子命令的 config 值 → 表单状态（`http_form_from_config` 的子步骤）
+fn action_form_from_value(value: &serde_json::Value) -> HttpActionFormState {
+    let object = value.as_object();
+    let text = |key: &str| {
+        object
+            .and_then(|object| object.get(key))
+            .and_then(|value| value.as_str())
+            .unwrap_or_default()
+            .to_string()
+    };
+    let json_text = |key: &str| {
+        object
+            .and_then(|object| object.get(key))
+            .filter(|value| !value.is_null())
+            .map(|value| serde_json::to_string_pretty(value).unwrap_or_default())
+            .unwrap_or_default()
+    };
+    let method = {
+        let method = text("method").to_ascii_uppercase();
+        if method.is_empty() {
+            "GET".to_string()
+        } else {
+            method
+        }
+    };
+
+    HttpActionFormState {
+        action: text("action"),
+        description: text("description"),
         method,
         url: text("url"),
         headers: json_text("headers"),
         query: json_text("query"),
         body: json_text("body"),
-        timeout_ms: number("timeout_ms"),
-        response_max_bytes: number("response_max_bytes"),
-        allowed_status_codes: list_text("allowed_status_codes"),
+        parameters_schema: json_text("parameters_schema"),
         response_json_pointer: text("response_json_pointer"),
-        allowed_domains: list_text("allowed_domains"),
-        blocked_domains: list_text("blocked_domains"),
-        allow_local_network: object
-            .get("allow_local_network")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false),
-        credential_requirements: object
-            .get("credential_requirements")
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
-            .unwrap_or_default(),
     }
 }
 
@@ -300,10 +415,14 @@ pub fn build_http_create_request(
 
     // 构造 common SSOT 结构体 `HttpToolConfig`（前后端共享同一类型定义，杜绝键名漂移）；
     // 空 credential_requirements 经 `skip_serializing_if` 自动省略（对齐后端）。
-    // ⚠️ 先于 schema/tags 解析：保持既有错误报告顺序（字段级错误优先于 schema JSON 错误）
-    let config = serde_json::to_value(http_config_from_form(form)?)
-        .map_err(|e| format!("HTTP 配置序列化失败: {}", e))?;
-    let parameters_schema = parse_parameters_schema(&basics.parameters_schema)?;
+    let config_struct = http_config_from_form(form)?;
+    // 壳的参数 schema 是派生字段：由 actions 现算，忽略基础表单里的手填值
+    // （后端写入口会做同一件事，这里同步做是为了让提交前的预览与落库一致）
+    let parameters_schema = Some(common::models::compose_shell_schema(
+        &config_struct.action_specs(),
+    ));
+    let config =
+        serde_json::to_value(&config_struct).map_err(|e| format!("HTTP 配置序列化失败: {}", e))?;
     let tags = parse_comma_list(&basics.tags);
 
     Ok(CreateToolRequest {
@@ -324,9 +443,22 @@ pub fn build_http_create_request(
 #[component]
 pub fn HttpToolSubForm(mut form: Signal<HttpToolFormState>) -> Element {
     // 敏感名即时提示（输入期预检）
-    let headers_sensitive_hint = sensitive_keys_hint(&form.read().headers);
-    let query_sensitive_hint = sensitive_keys_hint(&form.read().query);
+    let actions_snapshot = form.read().actions.clone();
     let requirements_list = form.read().credential_requirements.clone();
+
+    // 派生 schema 预览：与提交、后端写入口同源（common::models::compose_shell_schema）。
+    // 让用户在配置期就能看到模型实际的 {action, arguments} 契约与子命令顺序。
+    let derived_preview = match http_config_from_form(&form.read()) {
+        Ok(config) => serde_json::to_string_pretty(&common::models::compose_shell_schema(
+            &config.action_specs(),
+        ))
+        .unwrap_or_default(),
+        Err(err) => format!("// 尚未生成：{}", err),
+    };
+
+    let on_add_action = move |_| {
+        form.write().actions.push(HttpActionFormState::default());
+    };
 
     let on_add_requirement = move |_| {
         form.write()
@@ -343,65 +475,180 @@ pub fn HttpToolSubForm(mut form: Signal<HttpToolFormState>) -> Element {
     };
 
     rsx! {
-        // ===== HTTP 配置 =====
-        div { class: "flex gap-3",
-            div { class: "form-control w-32",
-                label { class: "form-label", "方法 *" }
-                select {
-                    class: "select select-bordered hud-input w-full",
-                    value: "{form.read().method}",
-                    onchange: move |e| form.write().method = e.value(),
-                    // 每个 option 显式给 selected：仅绑 value 在重渲染/首屏（详情页反填）会丢选中
-                    option { value: "GET", selected: form.read().method == "GET", "GET" }
-                    option { value: "POST", selected: form.read().method == "POST", "POST" }
+        // ===== 子命令列表（一个壳 + 壳内一组 action）=====
+        div { class: "form-control",
+            div { class: "flex justify-between items-center",
+                span { class: "label-text font-medium", "子命令（action）*" }
+                button { class: "btn hud-btn btn-ghost btn-xs", onclick: on_add_action, "＋ 添加子命令" }
+            }
+            p { class: "text-xs text-base-content/60 mt-1",
+                "一个工具承载一组同源接口：LLM 只看到一个 function，调用时用 action 选择子命令。每个子命令持有自己的请求模板与参数 Schema。" }
+            if actions_snapshot.is_empty() {
+                p { class: "text-xs text-error mt-2", "至少需要一个子命令" }
+            }
+            div { class: "mt-2 space-y-3",
+                for (idx, action) in actions_snapshot.iter().enumerate() {
+                    {
+                        let headers_hint = sensitive_keys_hint(&action.headers);
+                        let query_hint = sensitive_keys_hint(&action.query);
+                        let action_label = if action.action.trim().is_empty() {
+                            format!("子命令 #{}", idx + 1)
+                        } else {
+                            action.action.clone()
+                        };
+
+                        rsx! {
+                            div { class: "border border-base-300 rounded-box p-3 space-y-2", key: "{idx}",
+                                div { class: "flex justify-between items-center",
+                                    span { class: "text-xs font-semibold text-base-content/60", "{action_label}" }
+                                    div { class: "flex items-center gap-1",
+                                        button {
+                                            class: "btn hud-btn btn-ghost btn-xs",
+                                            disabled: idx == 0,
+                                            onclick: move |_| {
+                                                form.write().actions.swap(idx, idx - 1);
+                                            },
+                                            "↑ 上移"
+                                        }
+                                        button {
+                                            class: "btn hud-btn btn-ghost btn-xs",
+                                            disabled: idx + 1 >= actions_snapshot.len(),
+                                            onclick: move |_| {
+                                                form.write().actions.swap(idx, idx + 1);
+                                            },
+                                            "↓ 下移"
+                                        }
+                                        button {
+                                            class: "btn hud-btn btn-ghost btn-xs",
+                                            onclick: move |_| {
+                                                let copy = form.read().actions[idx].clone();
+                                                form.write().actions.insert(idx + 1, copy);
+                                            },
+                                            "复制"
+                                        }
+                                        button {
+                                            class: "btn hud-btn btn-ghost btn-xs text-error",
+                                            onclick: move |_| { form.write().actions.remove(idx); },
+                                            "✕ 移除"
+                                        }
+                                    }
+                                }
+                                div { class: "flex gap-3",
+                                    div { class: "form-control w-48",
+                                        label { class: "form-label", "子命令名 *" }
+                                        input {
+                                            class: "input input-bordered hud-input input-sm w-full",
+                                            placeholder: "例如：weather_now",
+                                            value: "{action.action}",
+                                            oninput: move |e| form.write().actions[idx].action = e.value(),
+                                        }
+                                    }
+                                    div { class: "form-control flex-1",
+                                        label { class: "form-label", "说明（模型据此选择子命令）" }
+                                        input {
+                                            class: "input input-bordered hud-input input-sm w-full",
+                                            placeholder: "按城市名查询当前天气",
+                                            value: "{action.description}",
+                                            oninput: move |e| form.write().actions[idx].description = e.value(),
+                                        }
+                                    }
+                                }
+                                div { class: "flex gap-3",
+                                    div { class: "form-control w-32",
+                                        label { class: "form-label", "方法 *" }
+                                        select {
+                                            class: "select select-bordered hud-input select-sm w-full",
+                                            value: "{action.method}",
+                                            onchange: move |e| form.write().actions[idx].method = e.value(),
+                                            option { value: "GET", selected: action.method == "GET", "GET" }
+                                            option { value: "POST", selected: action.method == "POST", "POST" }
+                                        }
+                                    }
+                                    div { class: "form-control flex-1",
+                                        label { class: "form-label", "URL 模板 *" }
+                                        input {
+                                            class: "input input-bordered hud-input input-sm w-full",
+                                            placeholder: "https://api.example.com/v1/weather?city={{args.city}}",
+                                            value: "{action.url}",
+                                            oninput: move |e| form.write().actions[idx].url = e.value(),
+                                        }
+                                    }
+                                }
+                                div { class: "form-control",
+                                    label { class: "form-label", "Headers 模板（JSON，可选）" }
+                                    textarea {
+                                        class: "textarea textarea-bordered hud-input w-full font-mono text-xs",
+                                        rows: 2,
+                                        placeholder: r#"{{"Content-Type": "application/json"}}"#,
+                                        value: "{action.headers}",
+                                        oninput: move |e| form.write().actions[idx].headers = e.value(),
+                                    }
+                                    if let Some(hint) = headers_hint {
+                                        p { class: "text-xs text-error mt-1", "{hint}" }
+                                    }
+                                }
+                                div { class: "form-control",
+                                    label { class: "form-label", "Query 模板（JSON，可选）" }
+                                    textarea {
+                                        class: "textarea textarea-bordered hud-input w-full font-mono text-xs",
+                                        rows: 2,
+                                        placeholder: r#"{{"city": "{{args.city}}"}}"#,
+                                        value: "{action.query}",
+                                        oninput: move |e| form.write().actions[idx].query = e.value(),
+                                    }
+                                    if let Some(hint) = query_hint {
+                                        p { class: "text-xs text-error mt-1", "{hint}" }
+                                    }
+                                }
+                                div { class: "form-control",
+                                    label { class: "form-label", "Body 模板（JSON，可选，POST 用）" }
+                                    textarea {
+                                        class: "textarea textarea-bordered hud-input w-full font-mono text-xs",
+                                        rows: 2,
+                                        placeholder: r#"{{"query": "{{args.q}}"}}"#,
+                                        value: "{action.body}",
+                                        oninput: move |e| form.write().actions[idx].body = e.value(),
+                                    }
+                                }
+                                div { class: "flex gap-4",
+                                    div { class: "form-control flex-1",
+                                        label { class: "form-label", "参数 Schema（JSON，可选）" }
+                                        textarea {
+                                            class: "textarea textarea-bordered hud-input w-full font-mono text-xs",
+                                            rows: 3,
+                                            placeholder: r#"{{"type":"object","properties":{{"city":{{"type":"string"}}}},"required":["city"]}}"#,
+                                            value: "{action.parameters_schema}",
+                                            oninput: move |e| form.write().actions[idx].parameters_schema = e.value(),
+                                        }
+                                    }
+                                    div { class: "form-control w-48",
+                                        label { class: "form-label", "响应 JSON Pointer（可选）" }
+                                        input {
+                                            class: "input input-bordered hud-input input-sm w-full",
+                                            placeholder: "/data",
+                                            value: "{action.response_json_pointer}",
+                                            oninput: move |e| form.write().actions[idx].response_json_pointer = e.value(),
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
-            div { class: "form-control flex-1",
-                label { class: "form-label", "URL 模板 *" }
-                input {
-                    class: "input input-bordered hud-input w-full",
-                    placeholder: "https://api.example.com/v1/weather?city={{city}}",
-                    value: "{form.read().url}",
-                    oninput: move |e| form.write().url = e.value(),
-                }
-            }
         }
+
+        // ===== 模型可见参数 Schema（派生，只读）=====
         div { class: "form-control",
-            label { class: "form-label", "Headers 模板（JSON，可选）" }
-            textarea {
-                class: "textarea textarea-bordered hud-input w-full font-mono text-xs",
-                rows: 2,
-                placeholder: r#"{{"Content-Type": "application/json"}}"#,
-                value: "{form.read().headers}",
-                oninput: move |e| form.write().headers = e.value(),
+            label { class: "form-label", "模型可见参数 Schema（自动生成，只读）" }
+            pre { class: "text-xs font-mono bg-base-200/50 rounded-box p-3 max-h-64 overflow-auto whitespace-pre-wrap",
+                "{derived_preview}"
             }
-            if let Some(hint) = headers_sensitive_hint {
-                p { class: "text-xs text-error mt-1", "{hint}" }
-            }
+            p { class: "text-xs text-base-content/60 mt-1",
+                "子命令顺序即枚举顺序；说明与参数摘要都会进入模型可见描述。" }
         }
-        div { class: "form-control",
-            label { class: "form-label", "Query 模板（JSON，可选）" }
-            textarea {
-                class: "textarea textarea-bordered hud-input w-full font-mono text-xs",
-                rows: 2,
-                placeholder: r#"{{"city": "{{city}}"}}"#,
-                value: "{form.read().query}",
-                oninput: move |e| form.write().query = e.value(),
-            }
-            if let Some(hint) = query_sensitive_hint {
-                p { class: "text-xs text-error mt-1", "{hint}" }
-            }
-        }
-        div { class: "form-control",
-            label { class: "form-label", "Body 模板（JSON，可选，POST 用）" }
-            textarea {
-                class: "textarea textarea-bordered hud-input w-full font-mono text-xs",
-                rows: 2,
-                placeholder: r#"{{"query": "{{q}}"}}"#,
-                value: "{form.read().body}",
-                oninput: move |e| form.write().body = e.value(),
-            }
-        }
+
+        // ===== 壳级共享配置（子命令不可覆盖：安全边界与预算归工具）=====
         div { class: "flex gap-3",
             div { class: "form-control flex-1",
                 label { class: "form-label", "超时（ms，可选）" }
@@ -422,24 +669,13 @@ pub fn HttpToolSubForm(mut form: Signal<HttpToolFormState>) -> Element {
                 }
             }
         }
-        div { class: "flex gap-3",
-            div { class: "form-control flex-1",
-                label { class: "form-label", "允许状态码（逗号分隔，可选）" }
-                input {
-                    class: "input input-bordered hud-input w-full",
-                    placeholder: "200,201",
-                    value: "{form.read().allowed_status_codes}",
-                    oninput: move |e| form.write().allowed_status_codes = e.value(),
-                }
-            }
-            div { class: "form-control flex-1",
-                label { class: "form-label", "响应 JSON Pointer（可选）" }
-                input {
-                    class: "input input-bordered hud-input w-full",
-                    placeholder: "/data",
-                    value: "{form.read().response_json_pointer}",
-                    oninput: move |e| form.write().response_json_pointer = e.value(),
-                }
+        div { class: "form-control",
+            label { class: "form-label", "允许状态码（逗号分隔，可选）" }
+            input {
+                class: "input input-bordered hud-input w-full",
+                placeholder: "200,201",
+                value: "{form.read().allowed_status_codes}",
+                oninput: move |e| form.write().allowed_status_codes = e.value(),
             }
         }
         div { class: "flex gap-3",
@@ -473,6 +709,16 @@ pub fn HttpToolSubForm(mut form: Signal<HttpToolFormState>) -> Element {
                 },
             }
             span { class: "label-text", "允许访问本机/内网地址（SSRF 风险确认）" }
+        }
+        div { class: "form-control",
+            label { class: "form-label", "补充提示（可选，合入工具描述）" }
+            textarea {
+                class: "textarea textarea-bordered hud-input w-full",
+                rows: 2,
+                placeholder: "例如：查询类子命令可并行调用；下单前先调 query_order 确认状态",
+                value: "{form.read().hints}",
+                oninput: move |e| form.write().hints = e.value(),
+            }
         }
 
         // ===== 凭据需求动态列表（HttpTool scope：Header/Query binding） =====
@@ -708,11 +954,11 @@ mod tests {
     }
 
     fn base_http() -> HttpToolFormState {
-        HttpToolFormState {
-            url: "https://api.example.com/weather".to_string(),
-            method: "GET".to_string(),
-            ..Default::default()
-        }
+        let mut form = HttpToolFormState::default();
+        form.actions[0].action = "run".to_string();
+        form.actions[0].url = "https://api.example.com/weather".to_string();
+        form.actions[0].method = "GET".to_string();
+        form
     }
 
     fn header_req() -> CredentialRequirement {
@@ -734,16 +980,48 @@ mod tests {
         assert!(build_http_create_request(&basics, &base_http()).is_err());
 
         let mut form = base_http();
-        form.url = String::new();
+        form.actions[0].url = String::new();
         assert!(build_http_create_request(&base_basics(), &form).is_err());
     }
 
     #[test]
     fn build_request_rejects_unsupported_method() {
         let mut form = base_http();
-        form.method = "DELETE".to_string();
+        form.actions[0].method = "DELETE".to_string();
         let err = build_http_create_request(&base_basics(), &form).unwrap_err();
         assert!(err.contains("GET/POST"));
+    }
+
+    #[test]
+    fn build_request_rejects_reserved_help_action_name() {
+        // help 是协议填入的系统基础指令，业务子命令必须改名
+        let mut form = base_http();
+        form.actions[0].action = "help".to_string();
+        let err = build_http_create_request(&base_basics(), &form).unwrap_err();
+        assert!(err.contains("保留"), "unexpected: {err}");
+    }
+
+    #[test]
+    fn build_request_requires_at_least_one_action() {
+        let mut form = base_http();
+        form.actions.clear();
+        let err = build_http_create_request(&base_basics(), &form).unwrap_err();
+        assert!(err.contains("至少需要一个子命令"), "unexpected: {err}");
+    }
+
+    #[test]
+    fn build_request_rejects_duplicate_and_bad_action_names() {
+        let mut form = base_http();
+        let mut second = form.actions[0].clone();
+        second.url = "https://api.example.com/other".to_string();
+        form.actions.push(second);
+        let err = build_http_create_request(&base_basics(), &form).unwrap_err();
+        assert!(err.contains("重复"), "unexpected: {err}");
+
+        let mut form = base_http();
+        form.actions[0].action = "has space".to_string();
+        let err = build_http_create_request(&base_basics(), &form).unwrap_err();
+        assert!(err.contains("子命令"), "unexpected: {err}");
     }
 
     #[test]
@@ -752,7 +1030,7 @@ mod tests {
         basics.tags = "weather, query".to_string();
         basics.parameters_schema = r#"{"type":"object"}"#.to_string();
         let mut form = base_http();
-        form.headers = r#"{"X-Api": "k"}"#.to_string();
+        form.actions[0].headers = r#"{"X-Api": "k"}"#.to_string();
         form.timeout_ms = "30000".to_string();
         form.allowed_status_codes = "200,201".to_string();
         form.allowed_domains = "api.example.com, ".to_string();
@@ -763,10 +1041,31 @@ mod tests {
             req.tags,
             Some(vec!["weather".to_string(), "query".to_string()])
         );
-        assert!(req.parameters_schema.is_some());
+        // 派生 schema：固定 action / arguments 两字段，与基础表单手填值无关
+        let schema = req.parameters_schema.expect("derived schema should exist");
+        assert_eq!(schema.get("required"), Some(&serde_json::json!(["action"])));
+        assert!(
+            schema
+                .pointer("/properties/action/enum")
+                .and_then(|v| v.as_array())
+                .is_some_and(|items| {
+                    items.len() == 2
+                        && items.iter().any(|item| item == "run")
+                        && items.iter().any(|item| item == common::models::HELP_ACTION)
+                }),
+            "enum 应包含业务子命令与系统 help"
+        );
 
         let config = req.config.expect("config should be present");
-        assert_eq!(config.get("method").and_then(|v| v.as_str()), Some("GET"));
+        assert_eq!(config.get("method"), None, "壳层不再有 method");
+        assert_eq!(
+            config.pointer("/actions/0/method").and_then(|v| v.as_str()),
+            Some("GET")
+        );
+        assert_eq!(
+            config.pointer("/actions/0/action").and_then(|v| v.as_str()),
+            Some("run")
+        );
         assert_eq!(
             config.get("timeout_ms").and_then(|v| v.as_u64()),
             Some(30000)
@@ -788,7 +1087,7 @@ mod tests {
     #[test]
     fn invalid_json_field_reports_error() {
         let mut form = base_http();
-        form.headers = "{invalid".to_string();
+        form.actions[0].headers = "{invalid".to_string();
         let err = build_http_create_request(&base_basics(), &form).unwrap_err();
         assert!(err.contains("headers"));
     }
@@ -815,7 +1114,7 @@ mod tests {
     #[test]
     fn build_request_rejects_sensitive_header_key() {
         let mut form = base_http();
-        form.headers = r#"{"Authorization": "Bearer xxx"}"#.to_string();
+        form.actions[0].headers = r#"{"Authorization": "Bearer xxx"}"#.to_string();
         let err = build_http_create_request(&base_basics(), &form).unwrap_err();
         assert!(err.contains("敏感"), "unexpected: {err}");
         assert!(err.contains("Authorization"), "unexpected: {err}");
@@ -824,7 +1123,7 @@ mod tests {
     #[test]
     fn build_request_rejects_sensitive_query_key() {
         let mut form = base_http();
-        form.query = r#"{"token": "{{token}}" }"#.to_string();
+        form.actions[0].query = r#"{"token": "{{token}}" }"#.to_string();
         let err = build_http_create_request(&base_basics(), &form).unwrap_err();
         assert!(err.contains("token"), "unexpected: {err}");
     }
@@ -933,15 +1232,21 @@ mod tests {
     #[test]
     fn http_form_from_config_fills_all_fields() {
         let config = serde_json::json!({
-            "method": "post",
-            "url": "https://api.example.com/v1/weather",
-            "headers": { "Content-Type": "application/json" },
-            "query": { "city": "{{city}}" },
-            "body": { "q": "{{q}}" },
+            "actions": [{
+                "action": "query_weather",
+                "description": "按城市查询天气",
+                "method": "post",
+                "url": "https://api.example.com/v1/weather",
+                "headers": { "Content-Type": "application/json" },
+                "query": { "city": "{{args.city}}" },
+                "body": { "q": "{{args.q}}" },
+                "response_json_pointer": "/data",
+                "parameters_schema": { "type": "object", "properties": { "city": { "type": "string" } } }
+            }],
+            "hints": "查询类可并行",
             "timeout_ms": 30000,
             "response_max_bytes": 1048576,
             "allowed_status_codes": [200, 201],
-            "response_json_pointer": "/data",
             "allowed_domains": ["api.example.com"],
             "blocked_domains": ["internal.example.com"],
             "allow_local_network": true,
@@ -950,16 +1255,26 @@ mod tests {
             ]
         });
         let form = http_form_from_config(Some(&config));
+        assert_eq!(form.actions.len(), 1);
+        let action = &form.actions[0];
+        assert_eq!(action.action, "query_weather");
+        assert_eq!(action.description, "按城市查询天气");
         // 方法归一化为大写（选择框只有 GET/POST 两个选项，小写会显示空）
-        assert_eq!(form.method, "POST");
-        assert_eq!(form.url, "https://api.example.com/v1/weather");
-        assert!(form.headers.contains("Content-Type"), "{}", form.headers);
-        assert!(form.query.contains("{{city}}"), "{}", form.query);
-        assert!(form.body.contains("{{q}}"), "{}", form.body);
+        assert_eq!(action.method, "POST");
+        assert_eq!(action.url, "https://api.example.com/v1/weather");
+        assert!(
+            action.headers.contains("Content-Type"),
+            "{}",
+            action.headers
+        );
+        assert!(action.query.contains("{{args.city}}"), "{}", action.query);
+        assert!(action.body.contains("{{args.q}}"), "{}", action.body);
+        assert_eq!(action.response_json_pointer, "/data");
+        assert!(action.parameters_schema.contains("city"));
+        assert_eq!(form.hints, "查询类可并行");
         assert_eq!(form.timeout_ms, "30000");
         assert_eq!(form.response_max_bytes, "1048576");
         assert_eq!(form.allowed_status_codes, "200,201");
-        assert_eq!(form.response_json_pointer, "/data");
         assert_eq!(form.allowed_domains, "api.example.com");
         assert_eq!(form.blocked_domains, "internal.example.com");
         assert!(form.allow_local_network);
@@ -970,12 +1285,18 @@ mod tests {
     fn http_config_round_trip_preserves_fields() {
         // 创建页 → config → 详情页表单 → config：字段集必须等价（否则详情页保存会丢字段）
         let mut form = base_http();
+        form.hints = "先查再改".to_string();
         form.timeout_ms = "30000".to_string();
         form.allowed_status_codes = "200,201".to_string();
         form.allowed_domains = "api.example.com".to_string();
         form.blocked_domains = "internal.example.com".to_string();
         form.response_max_bytes = "1048576".to_string();
-        form.response_json_pointer = "/data".to_string();
+        form.actions[0].response_json_pointer = "/data".to_string();
+        form.actions[0].parameters_schema = serde_json::to_string_pretty(&serde_json::json!({
+            "type": "object",
+            "properties": { "city": { "type": "string" } }
+        }))
+        .unwrap();
         form.allow_local_network = true;
         form.credential_requirements = vec![header_req()];
 

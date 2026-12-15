@@ -46,11 +46,11 @@ use dioxus_router::use_navigator;
 
 use crate::Route;
 use common::api::{
-    GetReceptionAgentResponse, GetWorkspaceMetricsRequest, RuntimeStatusRequest,
-    WorkspaceMetricsResponse,
+    GetReceptionAgentResponse, GetWorkspaceMetricsRequest, RuntimeModeRequest,
+    RuntimeStatusRequest, WorkspaceMetricsResponse,
 };
 
-use crate::api::hr::{get_reception_agent, get_runtime_status};
+use crate::api::hr::{exit_reflex, get_reception_agent, get_runtime_status};
 use crate::api::message::{load_latest_messages, load_older_messages, send_message_to_agent};
 use crate::api::project::{list_project_tasks, query_tasks};
 use crate::api::system::get_workspace_metrics;
@@ -112,13 +112,17 @@ pub fn Workspace(view: Option<String>) -> Element {
     let (sidebar_signal, _) = use_workspace_data();
     let navigator = use_navigator();
     let auth = use_auth_state();
-    let mut current_view = use_signal(|| WorkspaceView::Global);
+    let mut current_view = use_signal(|| view_from_query(&view));
 
     // URL 单一事实源：路由 query 解析出的 view prop 回流进 current_view 镜像。
     // 写入侧（图节点点击 / 侧栏切换）只做 navigator.push（返回可逐级回退），
     // signal 统一由本守卫回流；值相等时 set 幂等，收敛无环。
     // use_reactive 把非响应式 prop 装进内部 signal：use_effect 只追踪闭包内的响应式
     // 读取，裸捕获 prop 的 effect 在 prop 变化时不会重跑——页内切换视图会失灵。
+    //
+    // ⚠️ 初始值必须是**首帧就按 URL 解析**（曾写死 `Global`）：写死会让首帧的
+    // 会话上下文解析成默认对话，先拉一批前台接待的消息，等回流 effect 跑完再被
+    // 覆盖。深链进 1v1（`?view=agent:<id>`）时表现为「进去先看到接待消息」。
     use_effect(use_reactive!(|view| {
         let url_view = view_from_query(&view);
         if current_view() != url_view {
@@ -352,10 +356,18 @@ pub fn Workspace(view: Option<String>) -> Element {
             let anchor = task_anchor.read().clone();
 
             // 计算新的对话上下文
-            let (pid, tid, aid) = if let Some(data) = &sidebar_data {
-                resolve_chat_context(&view, data, anchor.as_ref())
-            } else {
-                (None, None, None)
+            //
+            // ⚠️ `AgentDetail` 不依赖侧栏数据（收件人就是 URL 里的 id），必须**提前**
+            // 解析：此前整包解析被 `if let Some(data) = &sidebar_data` 门控，首屏
+            // 侧栏未就绪时 aid 变成 None ⇒ `context_agent_filter` 跟着变 None ⇒
+            // 消息按「默认对话」（前台接待）加载并显示。等侧栏到位虽会重载，但已经
+            // 出现过一屏错会话；侧栏请求失败时则会一直停在错会话上。
+            let (pid, tid, aid) = match &view {
+                WorkspaceView::AgentDetail(aid) => (None, None, Some(aid.clone())),
+                _ => match &sidebar_data {
+                    Some(data) => resolve_chat_context(&view, data, anchor.as_ref()),
+                    None => (None, None, None),
+                },
             };
             let ctx = (pid.clone(), tid.clone(), aid.clone());
             if last_chat_ctx.peek().as_ref() == Some(&ctx) {
@@ -837,6 +849,57 @@ pub fn Workspace(view: Option<String>) -> Element {
             view: view_to_query(&target),
         });
     });
+    // 1V1 页标题行的场景快捷入口（对齐个人名片上的 ⚡ 专注 / ☎ 通话）：
+    // 只做导航，**不写任何本地模式状态** —— 场景仍由入口 URL 唯一决定。
+    //
+    // - 进入专注 = 跳 `reflex:<id>`：与名片入口同一条路（上面的 reflex effect 先查
+    //   运行时状态，未在专注时才弹统一启动窗；已在专注则直接展示视图，不重复弹窗）。
+    // - 进入通话 = 跳 `call:<id>`：语音面板挂在输入区，场景由前缀定。
+    // - 退出 = 回 `agent:<id>`：专注先调 `exit_reflex` 清状态位；通话的「挂断」由
+    //   `VoicePanel` 卸载兜底（判据是拨号器已接通，未拨号不发），这里只负责离场。
+    //   用 `replace` 而非 `push`：否则「退出 → 浏览器后退」会退回 `reflex:` 深链，
+    //   被 reflex effect 立刻再弹一次启动窗。
+    let scene_mode_agent = focus_agent_id.clone();
+    let on_scene_mode = Callback::new(move |action: dock::SceneModeAction| {
+        let Some(aid) = scene_mode_agent.clone() else {
+            return;
+        };
+        let message_view = || Route::Workspace {
+            view: Some(format!("agent:{aid}")),
+        };
+        match action {
+            dock::SceneModeAction::EnterFocus => {
+                navigator.push(Route::Workspace {
+                    view: Some(format!("reflex:{aid}")),
+                });
+            }
+            dock::SceneModeAction::EnterCall => {
+                navigator.push(Route::Workspace {
+                    view: Some(format!("call:{aid}")),
+                });
+            }
+            dock::SceneModeAction::ExitFocus => {
+                let exit_id = aid.clone();
+                spawn(async move {
+                    match exit_reflex(RuntimeModeRequest {
+                        id: exit_id,
+                        ..Default::default()
+                    })
+                    .await
+                    {
+                        Ok(resp) => toast.success(&resp.message),
+                        Err(e) => toast.error(format!("退出专注模式失败: {}", e)),
+                    }
+                });
+                navigator.replace(message_view());
+            }
+            dock::SceneModeAction::ExitCall => {
+                // 只离场：若通话已接通，`VoicePanel` 卸载时会按拨号器判据补发
+                // `/call/end`（退出 = 先挂断再离场，见 components/voice 的卸载兜底）。
+                navigator.replace(message_view());
+            }
+        }
+    });
     // 席位场点击 → 就地聚焦该 Agent（对话在底部横幅完成，不跳路由）；
     // 点空白 / 空席 → 退出聚焦回到全景
     let mut agent_unread = agent_unread;
@@ -1068,6 +1131,8 @@ pub fn Workspace(view: Option<String>) -> Element {
                     selected_agent,
                     show_receiver,
                     agent_focus,
+                    entry_scene,
+                    on_scene_mode,
                     on_exit_focus,
                     chat_messages,
                     chat_focused,
@@ -1191,6 +1256,70 @@ mod tests {
             src.contains("let scene_agent = entry_scene_agent(&view);"),
             "场景主体同样必须从 view prop 派生，与场景同源"
         );
+    }
+
+    /// 场景快捷入口（1V1 页标题行 ⚡ / ☎）只做导航 + 状态位，不写本地模式状态：
+    /// 四种动作分别落到 `reflex:` / `call:` / `agent:` 三个入口。
+    ///
+    /// 退出用 `replace` 而不是 `push`：`push` 时「退出 → 浏览器后退」会退回 `reflex:`
+    /// 深链，被 reflex effect 立刻再弹一次启动窗。这条断言钉的是导航形态，不是文案。
+    #[test]
+    fn scene_mode_actions_navigate_to_entry_urls() {
+        let src = include_str!("mod.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or("");
+        let at = src
+            .find("let on_scene_mode = Callback::new(")
+            .expect("场景快捷入口回调必须存在");
+        let end = src[at..]
+            .find("// 席位场点击")
+            .map(|i| at + i)
+            .unwrap_or(src.len());
+        let block = &src[at..end];
+        assert!(
+            block.contains("format!(\"reflex:{aid}\")"),
+            "进入专注必须走 reflex: 入口（统一启动弹窗）"
+        );
+        assert!(
+            block.contains("format!(\"call:{aid}\")"),
+            "进入通话必须走 call: 入口"
+        );
+        assert!(
+            block.contains("format!(\"agent:{aid}\")"),
+            "退出必须回 agent: 入口（消息场景）"
+        );
+        assert!(
+            block.contains("exit_reflex("),
+            "退出专注必须先清后端状态位，否则 Agent 仍在它自己跑"
+        );
+        assert!(
+            block.contains("navigator.replace("),
+            "退出用 replace：否则后退落回 reflex: 深链会再弹启动窗"
+        );
+        assert!(
+            block.contains("SceneModeAction::ExitCall"),
+            "通话退出同样回消息场景"
+        );
+    }
+
+    /// 路由 query 往返：`Link` / `navigator` 把 `Route::Workspace` 序列化成 URL 后，
+    /// 再解析回来必须仍是同一个 `view` 串。
+    ///
+    /// 守的是「点某个 Agent 的『消息』入口，进去却是默认对话」这一类病灶：只要
+    /// `agent:` 里的冒号在序列化时被编码、解析时没被还原，`strip_prefix("agent:")`
+    /// 就会失败 → `view_from_query` 回落 Global → 左侧显示的是默认对话（前台接待）。
+    #[test]
+    fn workspace_route_round_trips_entry_prefixes() {
+        use std::str::FromStr;
+        for view in ["agent:a1", "reflex:a1", "call:a1", "project:p1", "task:t1"] {
+            let route = crate::Route::Workspace {
+                view: Some(view.to_string()),
+            };
+            let url = route.to_string();
+            let back = crate::Route::from_str(&url).expect("生成的 URL 必须能解析回路由");
+            assert_eq!(back, route, "路由往返丢参数：{url}");
+        }
     }
 
     #[test]

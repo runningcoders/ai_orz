@@ -780,7 +780,15 @@ pub trait McpServerManage: Send + Sync {
 #[async_trait]
 pub trait McpToolManage: Send + Sync {
     /// 从指定 MCP Server 同步远端 tools/list 到本地 Tool 记录。
-    async fn sync_mcp_tools(&self, ctx: RequestContext, server_id: &str) -> Result<usize>;
+    ///
+    /// `aliases`（远端名 → 本地子命令名）用于消解命名冲突：有冲突时不写库，
+    /// 返回冲突清单；带别名重放即完成同步。
+    async fn sync_mcp_tools(
+        &self,
+        ctx: RequestContext,
+        server_id: &str,
+        aliases: &std::collections::BTreeMap<String, String>,
+    ) -> Result<common::api::SyncMcpToolsResponse>;
 
     /// 查询指定 MCP Server 绑定的本地 MCP Tool 记录。
     async fn list_mcp_tools_by_server(

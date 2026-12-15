@@ -32,6 +32,7 @@ pub mod injection_strategy_editor;
 pub mod kanban_canvas;
 pub mod markdown;
 pub mod mcp_server_edit_modal;
+pub mod mcp_tool_alias_modal;
 pub mod mention_picker;
 pub mod modal;
 pub mod model_provider_bubble;

@@ -48,7 +48,7 @@
 |---|---|---|---|---|
 | [ai-orz-architecture.html](./ai-orz-architecture.html) | 容器级总图 | 三级 workspace、四层单向调用、存储与外部系统、认知架构分层 | 主请求路径 / 异步与 Agent 运行时 / 持久化 | 00-总览与架构 |
 | [ai-orz-think-path.html](./ai-orz-think-path.html) | 组件级 | 两阶段唤醒 → 小脑决策点（summary_gate / chain_reply / memory_relevance / inbox 两层 / reflex_decision / thinking_strength；意图前置门与唤醒浅答门已于 2026-12-12 删除）→ 思考中注入新输入（两层判据：结构同上下文 + 小脑 Choice 多选相关性 → 再小脑 Pick 二选一判意图偏移 reinterpret/supplement；无时间窗、双向缓存、降级放行；循环分批 + token 预算总账）→ 三层预算循环（跨周期 RoundCollected 收集）→ 七相位图引擎 → 两段式落盘（增量 + 收尾，TraceFinishGuard 五条退出路径兜底 close 行）→ 前端时间线 → 专注浮层实时（RunObserver 骨架事件经 FocusLiveConsumer 出 SSE）；轨迹查询走 `.jsonl.idx` 旁车索引（索引过滤 + seek 命中行），返回契约为 PagedResult（items + total，total 取自索引命中数），作用域新增 `without_project` 无项目口径（带 ctx.project_id 时拒绝）；含思考强度判相对偏移、先验与兜底分离；小脑判定在每个出口写穿思考轨迹（七类出口、detail 承接场景上下文）| 一轮思考 / 两阶段唤醒 / 轨迹链路 / 认知分层 | 02-Agent运行时 |
-| [ai-orz-tools.html](./ai-orz-tools.html) | 组件级 | CoreTool 三协议路由（Builtin / HTTP / MCP）+ 工具级凭据契约与身份注入 + 策略判定（脚本注册表：`policy_sets` / `rule_fragments` 双 `kind='script'`，进程级注册表，无静态兜底）与六态授权 + 技能包装配 | 三层调用 / 策略与授权 / 注册与装配 | 06-工具与技能 |
+| [ai-orz-tools.html](./ai-orz-tools.html) | 组件级 | CoreTool 三协议路由（Builtin / HTTP / MCP）+ **工具壳与子命令**（HTTP / MCP 收敛为「一个壳 + 一组 action」：模型只见 `{action, arguments}`；`help` 是基础指令、本地渲染、不落库、不依赖远端；壳级共享项不可被单个 action 覆盖；schema 为派生字段，写入口必重算；MCP 壳 id = `mcp.{server_id}`，sync 命名冲突整批不写、带别名重放）+ 工具级凭据契约与身份注入 + 策略判定（脚本注册表：`policy_sets` / `rule_fragments` 双 `kind='script'`，进程级注册表，无静态兜底）与六态授权 + 技能包装配 | 三层调用 / 策略与授权 / 注册与装配 | 06-工具与技能 |
 | [ai-orz-tool-context.html](./ai-orz-tool-context.html) | 组件级 | 工具调用中的上下文（身份）数据流转：声明（`CredentialKind` 的 `UserInfo` / `AgentInfo` 两个非凭据变体 + `field` 白名单 + `binding` 四注入点）→ 解析（`is_identity` 二元分派 + 未命中按来源分叉）→ 注入（`check` 注入 + `base_env` 九键末位硬 insert）→ 使用（git 子进程 4 个 `GIT_*` / commit-msg hook） | 四层主链路 / 失败语义分叉 / 注入与优先级 / 落点实证 | 06-工具与技能 |
 | [ai-orz-aop.html](./ai-orz-aop.html) | 组件级 | pkg/aop 六 Trait + Registry 单例 + 14 类业务消费者（20 处注册 / 10 Sync + 10 Async）+ 3 类 tick 生产者 + context_carrier 贯穿 | 一次事件流转 / 启动顺序 / 生产者与兜底 | 10-异步基建(AOP) |
 | [ai-orz-reflex.html](./ai-orz-reflex.html) | 组件级 | 专注模式：上行刺激（有界 512、满则丢最旧的开放结构）→ 来源分流纯函数（三来源→旁路大脑，其余→脚本快反射）→ 常驻 tick 会话（一轮 drain 一批积压帧、单帧异常隔离）→ 动态脚本 `decide` **每批唯一决策**（一拍积压帧整批输入、动作列表输出；必要时把小脑当子调用问一次：答案回填同批重放、超时走兜底动作）→ 协议查表把 `action_key` 翻译成输入步骤（声明式 IDL，新游戏零代码）→ 工具执行（Lightweight 档：跳 AOP 打点与失败 trace_ref，不改决策）→ Reflex 生命周期（prepare → execute → finish，与标准唤醒共用同一套规格与通用上下文）；trace 按 3 秒抽样，变化帧 / 脚本自标 `needs_reflection` / 错误帧额外落盘并推 SSE；三条硬前提：input topic 同步不排队不重试、会话表封在宿主私有字段、监督者以模式位为唯一期望态只补不复活 | 五段主链路 / 脚本+小脑+大脑三层 / 三型关键帧 / 载体分工 | 02-Agent运行时 |
@@ -1050,7 +1050,7 @@ frontend 几何：`properCrossings=0 / resolvedCrossovers=1 / maxBends=3 / route
 
 全量口径的必要性来源是「**求交需要全量，否则会漏判**」——但它的真正语义是**每条路径在被首次引入的那个批里必须判一次**，而不是每轮把所有历史路径重判一遍。历史路径的档位判定一旦落定且路径内容未变，结论在本 PR 内恒真。
 
-因此本轮起启用**增量判定台账**（本文件各「增量同步」节即为台账本体，共 16 节；口径＝`grep -cE '^#{2,6} .*增量同步' docs/diagrams/README.md`，原写「22 节」为早期自述值，与本文件实测标题数不符，现已按实测更正）：
+因此本轮起启用**增量判定台账**（本文件各「增量同步」节即为台账本体，共 23 节；口径＝`grep -cE '^#{2,6} .*增量同步' docs/diagrams/README.md`。⚠️ 该自述值历史上反复漂移（先写 22、再改 16、随后又涨到 23），**每次追加前请以命令实测为准，不要凭上一版数字加一**）：
 
 - **判图基数改用「本批路径」**，逐条判定；全量基数只用于**季度体检 / 图 evidence 存活检查**。
 - **保留两条不可省的全量检查**：① `MISSING_TOTAL`（图内路径是否仍存在，防 rename 延迟炸弹）——本轮实测 **0**；② 本批命中的图必须给档位理由。
@@ -1579,3 +1579,61 @@ frontend 几何：`properCrossings=0 / resolvedCrossovers=1 / maxBends=3 / route
 4. **舍掉一条边**：`session → transcript`（「转写 final 落消息」）。在该拓扑下它与 `route` 的下游扇出（`route→call` / `route→tts`）必然在右侧边界跨越——已实测 6 种候选边的删除效果，只有删它能同时把交叉与弯道归零。**该语义已写入第 2 张卡**（「转写 final 落成消息并唤醒 Agent；interim 只上屏不落库；这条边在图上由 route 下游扇出承担，未单画」），与仓库既有做法（2026-12-04 reflex 图删 signal→aop 长边、2026-11-24 think-path 略去 round-live）一致：**降线条粒度、保语义在卡**。
 
 **入口三处已同步**：`docs/index.html`（新增专题卡）、`docs/ARCHITECTURE.md`（顶部清单 1 行 + 专题表 1 行）、本文件（清单 1 行 + 本节 + 标题计数 19 → 20）。
+
+### 2026-12-15 增量同步（2 张重渲染：tools / voice-call，revision → `eb85fb72`）
+
+**这一节是「重渲染」不是「新增」** —— 张数仍为 20。
+
+**判图基数**：`git diff --no-renames --name-only origin/main...HEAD` = **37 条**（PR 全量，含本轮新增的 3 个 wiki 索引文件与本节）。求交取每张图内嵌 `archify-source-evidence-data` 的 `nodes{}` 展开路径集 ∩ 上述集合，20 张全量重判（不继承上一轮结论）。
+
+**逐图判定（touched>0 全列，touched=0 给领域理由）**
+
+| 图 | touched | 档位与理由 |
+|---|---|---|
+| ai-orz-tools | **0（路径求交漏判，按内容层补判为真需刷）** | 本批是工具域的**形态级重写**：新增 `common/src/models/tool_shell.rs`、`HttpToolConfig` / `McpToolConfig` 结构换形、`sync_from_server` 语义变更、`help` 成为基础指令。该图 16 个节点的证据路径无一命中，但 `httptool`（HTTP 工具）与 `mcp`（MCP 工具）正是被重写的主角组件 ⇒ 按「命中主角组件且本批重写其行为」档判**真需刷**。证据路径未命中是因为该图把证据挂在 `tool_provider.rs` / `tool_call/mcp.rs`（装配与执行侧），而本批改的是 `pkg/tool_registry/{http,mcp}.rs`（壳内分派侧）——本轮顺带把这两个文件的证据补上 |
+| ai-orz-voice-call | **2** | `frontend/src/components/voice/mod.rs`（卸载兜底补 `/call/end`）、`frontend/src/pages/workspace/dock.rs`（标题行场景快捷入口）—— 二者都是该图主语组件本体，且改的是行为而非签名 ⇒ **真需刷** |
+| ai-orz-frontend | 1 | `frontend/src/pages/workspace/mod.rs`（深链首帧按 URL 解析 + 场景动作翻译）。该图讲的是「入口 → 路由与布局 → 页面模块 → 组件/HUD 与 API 客户端」的**骨架层**，本批改的是页面内部行为，不改变页面清单与路由数 ⇒ **抽象层不符，不刷** |
+| ai-orz-task-project | 1 | 同上，命中项是该图的 `board` 节点（`pages/workspace/`），本批未动任务状态机 / DAG / 制品聚合的任何一条链路 ⇒ **抽象层不符，不刷** |
+| ai-orz-infra | 1 | `common/src/config.rs`（+118/−13，`HttpToolConfig` / `McpToolConfig` 结构变更）。该图的 `cfg` 节点讲的是「配置装载」这一层，本批改的是**工具配置的字段形状**，不改变装载时序、路径约定与发布面 ⇒ **机械适配，不刷** |
+| ai-orz-testing | 1 | `frontend/src/components/mod.rs` 仅新增一行 `pub mod mcp_tool_alias_modal;`（注册行）。该图讲五道门禁与测试分层，门禁组合与阈值本批零变更 ⇒ **机械适配，不刷** |
+| 其余 14 张 | 0 | 本批 37 条路径与这些图的 evidence 集交集为空（`a2a` / `aop` / `architecture` / `data-model` / `memory` / `messaging` / `ontology` / `org-federation` / `reflex` / `schedule` / `search` / `stats` / `think-path` / `tool-context`） |
+
+**两张图改了什么（语义零变更自证）**
+
+| 图 | 组件集合 | 连线（id/from/to/label） | 卡片数 | 视图 focus | 标题 | 矩形坐标 |
+|---|---|---|---|---|---|---|
+| tools | 16 = 16（相等） | 16 条逐字段相等 | 7 = 7 | 3 视图相等 | 相等 | **逐项相等，differing = 0** |
+| voice-call | 19 = 19（相等） | 22 条逐字段相等 | 7 = 7 | 3 视图相等 | 相等 | **逐项相等，differing = 0** |
+
+- **tools**：`httptool` / `mcp` 两个节点的 `sublabel` 与 `sources` 改了（各 +1~2 条证据路径指向本轮新增/重写的分派入口）；`meta.subtitle` 补「HTTP / MCP 收敛为壳 + 子命令」；`callchain` / `assembly` 两个视图 note 同步；第 2 张卡标题改为「三协议怎么选 · 一个下游接口收敛为一个壳」并 +3 条 items；另两张卡标题去掉「（本批）」前缀（该批已合入，不再有相对当下的批次标记）。
+- **voice-call**：第 2 张卡 +2 条（离开场景＝先挂断再离场）、第 5 张卡 +1 条（能「忘掉」的资源不该交给业务层记着）、第 7 张卡 +1 条（标题行场景入口只上报动作）；`revision` 更新。
+
+**几何（四道门禁全 pass，`diagnostics = 0`）**
+
+| 图 | 交叉 | 弯道 | 伸展 | 最短段 | 可读性 | 与上一轮基线 |
+|---|---|---|---|---|---|---|
+| tools | 0 / 0 / 0 / 0 | 2 / 0 | 1.0 / 0 | 24px | 0 / 0 | **持平**（`0 / 2 / 0 / 1.0 / 24 / 0 / 0`） |
+| voice-call | 0 / 0 / 0 / 0 | 2 / 0 | 1.195 / 0 | 24px | 0 / 0（`minProjectedNodeTextPx = 6.41`） | **持平**（`0 / 2 / 0 / 1.195 / 24 / 0 / 0`） |
+
+（交叉四列依次为 `properCrossings / resolvedCrossovers / ambiguousCorridors / arrowheadCollisions`；弯道两列为 `maxBends / routesOverSuggestedBends`；伸展两列为 `maxStretch / routesOverSuggestedStretch`；可读性为 `labelRouteClearanceIssues / desktopReadabilityIssues`。）
+
+**门禁（每张图独立 `--out-dir`，未复用已绑定 browser 证据的旧目录）**
+
+| 图 | validate | finalize（deliver / check / browser-check） | diagnostics | 产物 | sha256 前 16 |
+|---|---|---|---|---|---|
+| tools | pass | pass / pass / pass | 0 | 866,476 B | `cdd708184a40189d` |
+| voice-call | pass | pass / pass / pass | 0 | 877,013 B | `a73a54f7bb312f9e` |
+
+`finalize` 生成的 `*.delivery.json` 与 `*.finalize*.json` 收据已清除，`docs/diagrams/*.json` 实测 **0**。
+
+**母本对齐（本轮最关键的一条纪律）**：两张图均**改字段重编译，未从 HTML 逆向**。
+- `voice-call` 复用 `diagrams-sync-r51/voice-call/final.json`，**先做 4.0 节的前置对齐**：逐 `data-node-id` 解出仓内产物的 `<rect>`，与候选稿 `pos`/`size` 比对，**19 个节点逐项相等（differing = 0）** ⇒ 母本未落后于已交付产物。
+- `tools` 复用 `diagrams-sync-r48/tools/candidate.json`，同一比对 **16 个节点逐项相等（differing = 0）**。
+- 新 `revision = eb85fb721dc7065fbce84e079444601294b253a4`（已在 `origin/feature/tool-subcommand` 上真实存在，validate 的 `repository-evidence` 已核）。
+- 两张图 evidence 路径各 **22 条，缺失 0**（逐条 `test -e` 实测）。
+
+**入口三处已同步**：`docs/index.html`（工具卡正文 + desc）、`docs/ARCHITECTURE.md`（顶部清单 1 行 + 专题表 1 行）、本文件（清单 1 行 + 本节）。
+
+**既有腐坏登记（本轮未修，如实记录）**：`diagrams-sync-r16/infra/candidate.json` 的 16 个节点坐标与仓内产物**全部不等**（母本 revision `1664ec22`，远早于产物），`diagrams-sync-r29/{frontend,task-project}` 的 `pages` 节点 size 差 32px（`96` vs `64`）。⇒ 这三张图本轮判「不刷」，其母本与产物不对齐的问题**留到下次真需刷这三张时必须先做 4.0 对齐或逆向重建**，不得直接拿现存母本重编译（会静默回滚布局）。
+
+**未做人眼视觉复核**：只跑自动化四道门禁 + 回读 `composition.metrics`。

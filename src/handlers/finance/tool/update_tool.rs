@@ -85,6 +85,10 @@ pub async fn update_tool(
     if let Some(tags) = params.tags {
         tool.po.tags = serde_json::to_string(&tags).unwrap_or_else(|_| "[]".to_string());
     }
+    // 壳协议（Http/Mcp）派生字段重算：config 变更后必须同步刷新 parameters_schema
+    tool.po
+        .apply_shell_derived_schema()
+        .map_err(|e| err!(InvalidRequest, "{}", e))?;
     if let Some(enabled) = params.enabled {
         let target_status = if enabled {
             ToolStatus::Enabled

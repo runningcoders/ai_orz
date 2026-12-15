@@ -16,6 +16,7 @@ use crate::components::credential_form::{
     normalize_requirements, recommended_binding_name, validate_requirements_scoped,
 };
 use crate::components::mcp_server_edit_modal::{McpServerEditModal, McpServerEditSnapshot};
+use crate::components::mcp_tool_alias_modal::McpToolAliasModal;
 use crate::components::modal::Modal;
 use crate::components::state::{EmptyState, Loading};
 use crate::layouts::app_layout::AppLayout;
@@ -23,10 +24,12 @@ use crate::store::toast::use_toast;
 use crate::utils::format_datetime_full as format_timestamp;
 use crate::utils::status::{mcp_status_text, mcp_transport_text};
 use common::api::{
-    CreateMcpServerRequest, McpServerConfigDto, McpServerListItem, UpdateMcpServerStatusRequest,
+    CreateMcpServerRequest, McpServerConfigDto, McpServerListItem, SyncMcpToolsResponse,
+    UpdateMcpServerStatusRequest,
 };
 use common::enums::{McpServerStatus, McpTransport};
 use common::models::{CredentialBinding, CredentialKind, CredentialRequirement, enhancer_supports};
+use std::collections::BTreeMap;
 
 // ==================== MCP 表单本地辅助（共享纯函数见 components/credential_form.rs） ====================
 
@@ -49,6 +52,9 @@ pub fn FinanceMcpServers() -> Element {
     let toast = use_toast();
     let mut show_add_modal = use_signal(|| false);
     let mut edit_server = use_signal(|| None::<McpServerEditSnapshot>);
+    // 同步命名冲突：接口预校验失败时整批不写库，这里收集别名后带同一接口重放
+    let mut alias_conflicts = use_signal(Vec::<common::api::McpToolNameConflict>::new);
+    let mut alias_server = use_signal(|| None::<(String, String)>);
 
     let mut new_name = use_signal(String::new);
     let mut new_transport = use_signal(|| "0".to_string());
@@ -174,6 +180,29 @@ pub fn FinanceMcpServers() -> Element {
         });
     };
 
+    // 同步入口：先不带别名试同步；后端预校验出命名冲突就弹窗收别名，确认后带别名重放
+    let run_sync =
+        move |server_id: String, server_name: String, aliases: BTreeMap<String, String>| {
+            spawn(async move {
+                match sync_mcp_tools(&server_id, &aliases).await {
+                    Ok(SyncMcpToolsResponse { conflicts, .. }) if !conflicts.is_empty() => {
+                        alias_server.set(Some((server_id, server_name)));
+                        alias_conflicts.set(conflicts);
+                    }
+                    Ok(response) => {
+                        toast.success(format!("工具同步成功（{} 个子命令）", response.synced));
+                        alias_server.set(None);
+                        alias_conflicts.set(Vec::new());
+                        match list_mcp_servers().await {
+                            Ok(list) => servers.set(list.servers),
+                            Err(e) => toast.error(&e),
+                        }
+                    }
+                    Err(e) => toast.error(format!("同步失败: {}", e)),
+                }
+            });
+        };
+
     rsx! {
         AppLayout {
             HudPanel { signal: Some(true),
@@ -214,6 +243,7 @@ pub fn FinanceMcpServers() -> Element {
                                         let id_enable = id.clone();
                                         let id_delete = id.clone();
                                         let id_sync = id.clone();
+                                        let name_sync = name.clone();
                                         let edit_snap = McpServerEditSnapshot {
                                             id: id.clone(),
                                             name: name.clone(),
@@ -280,18 +310,7 @@ pub fn FinanceMcpServers() -> Element {
                                                     }
                                                     button { class: "btn hud-btn btn-secondary btn-sm",
                                                         onclick: move |_| {
-                                                            let id_sync = id_sync.clone();
-                                                            spawn(async move {
-                                                                if let Err(e) = sync_mcp_tools(&id_sync).await {
-                                                                    toast.error(format!("同步失败: {}", e));
-                                                                } else {
-                                                                    toast.success("工具同步成功");
-                                                                    match list_mcp_servers().await {
-                                                                        Ok(list) => servers.set(list.servers),
-                                                                        Err(e) => toast.error(&e),
-                                                                    }
-                                                                }
-                                                            });
+                                                            run_sync(id_sync.clone(), name_sync.clone(), BTreeMap::new());
                                                         }, "同步工具"
                                                     }
                                                     button { class: "btn hud-btn btn-error btn-sm",
@@ -593,6 +612,23 @@ pub fn FinanceMcpServers() -> Element {
                         },
                     }
                 }
+            }
+        }
+
+        // ===== 同步命名冲突 Modal（带别名重放同一接口）=====
+        if let Some((server_id, server_name)) = alias_server() {
+            McpToolAliasModal {
+                key: "{server_id}",
+                server_name: server_name.clone(),
+                conflicts: alias_conflicts(),
+                on_close: move |_| {
+                    alias_server.set(None);
+                    alias_conflicts.set(Vec::new());
+                },
+                on_confirm: move |pairs: Vec<(String, String)>| {
+                    let aliases: BTreeMap<String, String> = pairs.into_iter().collect();
+                    run_sync(server_id.clone(), server_name.clone(), aliases);
+                },
             }
         }
 

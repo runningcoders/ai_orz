@@ -1,10 +1,12 @@
 //! HTTP Tool Runtime.
-//! HTTP Tool Runtime.
-//! HTTP Tool Runtime.
 //!
 //! HTTP tools are database-registered tools. `ToolPo.config` stores a JSON
-//! serialized `HttpToolConfig`, and the registry turns that persistent metadata
-//! into an executable `HttpCoreTool`.
+//! serialized `HttpToolConfig` — a **tool shell** carrying a list of subcommands
+//! (`actions`): the model sees one function (`{action, arguments}`) and the shell
+//! dispatches to the matching action after validating `arguments` against that
+//! action's own schema. Shared settings (timeout / response cap / status codes /
+//! SSRF boundary / credentials) stay at shell level and cannot be overridden per
+//! action.
 
 use crate::models::tool::{CoreTool, ToolPo};
 use crate::pkg::http::presets;
@@ -39,7 +41,7 @@ impl HttpToolFactory for DefaultHttpToolFactory {
 }
 
 /// `HttpToolConfig` 已下沉至 [`common::config::HttpToolConfig`]（前后端共享 SSOT），此处仅转发兼容。
-pub use common::config::HttpToolConfig;
+pub use common::config::{HttpAction, HttpToolConfig};
 
 /// Executable HTTP core tool created from `ToolPo + HttpToolConfig`.
 #[derive(Debug, Clone)]
@@ -76,10 +78,42 @@ impl HttpCoreTool {
 #[async_trait]
 impl CoreTool for HttpCoreTool {
     async fn call(&self, _ctx: RequestContext, args: Value) -> Result<Value> {
+        // 壳内分派：模型只传 {action, arguments}，参数校验按被选中子命令自己的 schema
+        let (action_name, arguments) = common::models::parse_shell_args(&args)
+            .map_err(|msg| err!(InvalidRequest, "{}", msg))?;
+
+        // 系统基础指令：本地渲染，不发请求、不注入凭据
+        if action_name == common::models::HELP_ACTION {
+            let target = arguments
+                .get(common::models::ACTION_KEY)
+                .and_then(Value::as_str);
+            return common::models::render_shell_help(&self.config.action_specs(), target)
+                .map_err(|msg| err!(InvalidRequest, "{}", msg));
+        }
+
+        let available: Vec<&str> = self
+            .config
+            .actions
+            .iter()
+            .map(|action| action.action.as_str())
+            .collect();
+        let action = self
+            .config
+            .actions
+            .iter()
+            .find(|action| action.action == action_name)
+            .ok_or_else(|| {
+                err!(
+                    InvalidRequest,
+                    "{}",
+                    common::models::unknown_action_message(&action_name, &available)
+                )
+            })?;
+
         execute_http_call(
             &self.config,
-            self.po.parameters_schema.as_ref(),
-            args,
+            action,
+            &arguments,
             &self.header_injections,
             &self.query_injections,
         )
@@ -138,15 +172,15 @@ pub fn validate_tool_po_config(po: &ToolPo) -> Result<()> {
 
 async fn execute_http_call(
     config: &HttpToolConfig,
-    parameters_schema: Option<&Value>,
-    args: Value,
+    action: &HttpAction,
+    args: &Value,
     header_injections: &[(String, String)],
     query_injections: &[(String, String)],
 ) -> Result<Value> {
-    validate_args_schema(parameters_schema, &args)?;
+    validate_args_schema(action.parameters_schema.as_ref(), args)?;
 
-    let method = parse_supported_method(&config.method)?;
-    let rendered_url = render_string_template(&config.url, &args)?;
+    let method = parse_supported_method(&action.method)?;
+    let rendered_url = render_string_template(&action.url, args)?;
     let url = Url::parse(&rendered_url).map_err(|e| anyhow!("invalid rendered http url: {}", e))?;
     let pinned_addresses = validate_target_url(
         config.allow_local_network,
@@ -169,7 +203,7 @@ async fn execute_http_call(
 
     let mut request = client.request(method.clone(), url);
 
-    if let Some(query) = render_object_template(config.query.as_ref(), &args)? {
+    if let Some(query) = render_object_template(action.query.as_ref(), args)? {
         request = request.query(&query);
     }
 
@@ -179,7 +213,7 @@ async fn execute_http_call(
         request = request.query(query_injections);
     }
 
-    if let Some(headers) = render_object_template(config.headers.as_ref(), &args)? {
+    if let Some(headers) = render_object_template(action.headers.as_ref(), args)? {
         for (name, value) in headers {
             request = request.header(
                 HeaderName::from_str(&name).map_err(|_| anyhow!("invalid http header name"))?,
@@ -196,9 +230,9 @@ async fn execute_http_call(
     }
 
     if method == Method::POST
-        && let Some(body) = &config.body
+        && let Some(body) = &action.body
     {
-        request = request.json(&render_value_template(body, &args)?);
+        request = request.json(&render_value_template(body, args)?);
     }
 
     let mut response = request
@@ -226,7 +260,7 @@ async fn execute_http_call(
             .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).to_string()))
     };
 
-    let body = if let Some(pointer) = &config.response_json_pointer {
+    let body = if let Some(pointer) = &action.response_json_pointer {
         body.pointer(pointer)
             .cloned()
             .ok_or_else(|| anyhow!("response json pointer not found"))
@@ -395,32 +429,46 @@ pub(crate) fn render_string_template(template: &str, args: &Value) -> Result<Str
 }
 
 fn validate_config(config: &HttpToolConfig) -> Result<()> {
-    if config.method.trim().is_empty() {
-        return Err(anyhow!("http tool method is required").into());
+    // 壳级：子命令非空 / 命名合法 / 组内唯一 / 各自 schema 可出站
+    common::models::validate_action_specs(&config.action_specs())
+        .map_err(|msg| anyhow!("{msg}"))?;
+
+    for action in &config.actions {
+        validate_action(config, action)?;
     }
 
-    parse_supported_method(&config.method)?;
-
-    if config.url.trim().is_empty() {
-        return Err(anyhow!("http tool url is required").into());
-    }
-
-    validate_url_template_boundary(&config.url)?;
-    validate_supported_placeholders(&config.url)?;
-    validate_fixed_target_policy(config)?;
-    validate_scalar_template_object("headers", config.headers.as_ref())?;
-    validate_scalar_template_object("query", config.query.as_ref())?;
-    validate_no_sensitive_template_keys("headers", config.headers.as_ref())?;
-    validate_no_sensitive_template_keys("query", config.query.as_ref())?;
-    validate_body_template(config.body.as_ref())?;
     validate_allowed_status_codes(config.allowed_status_codes.as_ref())?;
-    validate_response_json_pointer(config.response_json_pointer.as_deref())?;
     timeout(config)?;
     response_max_bytes(config)?;
     crate::pkg::credential::validate_requirements(
         &config.credential_requirements,
         common::models::CredentialRequirementScope::HttpTool,
     )?;
+
+    Ok(())
+}
+
+/// 单个子命令的配置校验（方法白名单 / URL 边界 / 模板 / 敏感名 / JSON Pointer）
+fn validate_action(config: &HttpToolConfig, action: &HttpAction) -> Result<()> {
+    if action.method.trim().is_empty() {
+        return Err(anyhow!("http tool method is required").into());
+    }
+
+    parse_supported_method(&action.method)?;
+
+    if action.url.trim().is_empty() {
+        return Err(anyhow!("http tool url is required").into());
+    }
+
+    validate_url_template_boundary(&action.url)?;
+    validate_supported_placeholders(&action.url)?;
+    validate_fixed_target_policy(config, &action.url)?;
+    validate_scalar_template_object("headers", action.headers.as_ref())?;
+    validate_scalar_template_object("query", action.query.as_ref())?;
+    validate_no_sensitive_template_keys("headers", action.headers.as_ref())?;
+    validate_no_sensitive_template_keys("query", action.query.as_ref())?;
+    validate_body_template(action.body.as_ref())?;
+    validate_response_json_pointer(action.response_json_pointer.as_deref())?;
 
     Ok(())
 }
@@ -497,8 +545,8 @@ fn validate_response_json_pointer(pointer: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-fn validate_fixed_target_policy(config: &HttpToolConfig) -> Result<()> {
-    let parseable_url = url_template_with_placeholder_sentinels(&config.url)?;
+fn validate_fixed_target_policy(config: &HttpToolConfig, url_template: &str) -> Result<()> {
+    let parseable_url = url_template_with_placeholder_sentinels(url_template)?;
     let parsed = Url::parse(&parseable_url).map_err(|_| anyhow!("invalid http tool url"))?;
     let host = normalize_domain(
         parsed

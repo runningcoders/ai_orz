@@ -1092,6 +1092,35 @@ pub fn VoicePanel(
     // 的 wasm 分支里，所以这里不需要 `mut`。
     let restart_policy = use_signal(call::RecorderRestartPolicy::production);
 
+    // ── 离开场景 = 挂断（AMan 2026-12-15 口径：退出 = 先挂断再离场）──
+    //
+    // 标题行「退出」、切席位、退出专注页都会让本面板卸载。此时若这通电话**已接通**，
+    // 必须补发一次 `/call/end`：WS 断开只让后端做 ASR 尾片收尾（`call_session` 的
+    // `on_closed`），**不会**退出反射会话 —— 不补这一步，界面走了但 Agent 仍留在
+    // 「没人在听、还在自己跑」的假通话里。
+    //
+    // 判据用拨号器自己的 `begin_hang_up()`：只有 `Connected` 才返回 `true`，
+    // 因此「只是进了通话场景、没拨号」不会误停 Agent 本来就在跑的专注会话。
+    // 顺序与面板「挂断」一致：先同步断开 WS（解绑 onclose），再通知后端 —— 否则后端
+    // 主动关连可能先触发前端 onclose 的「断线收尾」，把一次主动离场误报成掉线。
+    // 用 `spawn_local` 而非 `spawn`：后者随组件 scope 取消，卸载时请求会被丢在半路。
+    {
+        let mut dialer = dialer;
+        let mut ws = ws;
+        let unmount_agent = agent_id.clone();
+        use_drop(move || {
+            if !dialer.write().begin_hang_up() {
+                return;
+            }
+            ws.close();
+            wasm_bindgen_futures::spawn_local(async move {
+                if let Err(e) = call::http_call_end(&unmount_agent).await {
+                    tracing::warn!(error = ?e, "离开通话场景时通知后端结束通话失败");
+                }
+            });
+        });
+    }
+
     let agent_id_for_hangup = agent_id.clone();
     let stop_all: std::rc::Rc<std::cell::RefCell<dyn FnMut()>> =
         std::rc::Rc::new(std::cell::RefCell::new(move || {
@@ -1933,6 +1962,40 @@ mod tests {
             sink.controls,
             vec![ControlKind::VadStart],
             "回声期间 VAD 仍会判一次开口边沿并上行（已知、有意保留；待裁项）"
+        );
+    }
+
+    /// 退出通话 = 先挂断再离场（AMan 2026-12-15 拍板）：面板卸载时必须按拨号器判据
+    /// 补发 `/call/end`，且请求不能挂在会随组件销毁而取消的 `spawn` 上。
+    ///
+    /// 漏发这一步的代价：WS 断开只做 ASR 尾片收尾（`call_session::on_closed`），
+    /// **不退出反射会话** —— 界面走了，Agent 还在「没人在听却自己跑」的假通话里。
+    #[test]
+    fn unmount_hangs_up_when_the_call_was_connected() {
+        let src = include_str!("mod.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or("");
+        let at = prod
+            .find("if !dialer.write().begin_hang_up()")
+            .expect("卸载兜底必须以拨号器的 Connected 判据为准（未拨号不得发 /call/end）");
+        // 窗口 1250：锚点到断言目标之间夹着一段设计口径注释。不够就加宽，
+        // 不许靠删注释迁就断言。用 get(..) 字符安全切片：中文按字节硬切会 panic。
+        let block = prod.get(at..(at + 1_250).min(prod.len())).unwrap_or(prod);
+        assert!(
+            block.contains("call::http_call_end(&unmount_agent)"),
+            "卸载兜底必须真的通知后端结束通话"
+        );
+        assert!(
+            block.contains("wasm_bindgen_futures::spawn_local"),
+            "必须用 spawn_local：组件内 spawn 会随卸载取消，请求被丢在半路"
+        );
+        // 顺序口径与面板「挂断」一致：先断 WS（解绑 onclose），再发 HTTP
+        let close_at = block.find("ws.close()").expect("卸载兜底必须先同步断开 WS");
+        let http_at = block
+            .find("wasm_bindgen_futures::spawn_local")
+            .expect("上面已断言");
+        assert!(
+            close_at < http_at,
+            "必须先断开 WS 再通知后端：否则后端关连触发的 onclose 会把主动离场误报成掉线"
         );
     }
 }

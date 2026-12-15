@@ -38,7 +38,9 @@ use crate::utils::{
     time::{format_datetime, now_ms},
 };
 
-use super::helpers::{WORKSPACE_CHAT_INPUT_ID, WORKSPACE_CHAT_SCROLL_ID, agent_runtime_label};
+use super::helpers::{
+    EntryScene, WORKSPACE_CHAT_INPUT_ID, WORKSPACE_CHAT_SCROLL_ID, agent_runtime_label,
+};
 
 /// 专注态左侧主区当前展示的详情页
 #[derive(Clone, PartialEq)]
@@ -51,6 +53,91 @@ pub(crate) enum FocusLeftDetail {
     LiveText(LiveDetailText),
     /// 完整思考轨迹
     LiveTrace,
+}
+
+/// 1V1 页标题行的场景快捷入口动作：进入 / 退出「专注」与「通话」。
+///
+/// 与个人名片上的两个图标同源（⚡ 专注 / ☎ 通话），但**本组件只上报动作，不写状态**
+/// —— 页面壳把四种动作翻译成导航（`reflex:<id>` / `call:<id>` / `agent:<id>`），
+/// 场景仍由入口 URL 唯一决定（见 `helpers::EntryScene` 的口径）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum SceneModeAction {
+    EnterFocus,
+    ExitFocus,
+    EnterCall,
+    ExitCall,
+}
+
+/// 场景快捷入口的两个模式（对应个人名片上的两个图标）
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum SceneModeKind {
+    /// 专注：它自己在跑（`reflex:` 入口）
+    Focus,
+    /// 通话：秒级互答（`call:` 入口）
+    Call,
+}
+
+/// 单个场景快捷按钮的展示状态（[`scene_mode_button`] 的产物，便于单测）
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct SceneModeButton {
+    /// 该模式是否已生效：生效时按钮退化为「退出」
+    pub(crate) active: bool,
+    /// 另一模式生效期间禁用 —— 用户明确要求：必须先退出当前模式，才能进入下一个
+    pub(crate) disabled: bool,
+    /// hover 文案（写清「进入什么 / 退出什么」）
+    pub(crate) title: &'static str,
+}
+
+/// 入口场景 → 某个模式按钮的展示状态。
+///
+/// 真值表（行 = 入口场景，列 = 按钮）：
+///
+/// | 场景 | 专注按钮 | 通话按钮 |
+/// |---|---|---|
+/// | `agent:`（未进入） | 进入 | 进入 |
+/// | `reflex:`（专注中） | 退出 | 禁用（先退出专注） |
+/// | `call:`（通话中） | 禁用（先退出通话） | 退出 |
+///
+/// 判据是**入口场景**而不是运行时状态位：同一页面里「此刻在哪个场景」只有 URL 一个
+/// 真相源，运行时 `mode` 要等 5s 轮询才更新，拿它做按钮态会闪。
+pub(crate) fn scene_mode_button(scene: EntryScene, mode: SceneModeKind) -> SceneModeButton {
+    let active = matches!(
+        (scene, mode),
+        (EntryScene::Focus, SceneModeKind::Focus) | (EntryScene::Call, SceneModeKind::Call)
+    );
+    let blocked = scene != EntryScene::Message && !active;
+    let title = match (mode, active, blocked) {
+        (SceneModeKind::Focus, true, _) => "退出专注模式（它不再自己跑）",
+        (SceneModeKind::Focus, false, true) => "需先退出通话，才能进入专注模式",
+        (SceneModeKind::Focus, false, false) => "进入专注模式（它自己在跑）",
+        (SceneModeKind::Call, true, _) => "退出通话（先挂断，再回消息）",
+        (SceneModeKind::Call, false, true) => "需先退出专注模式，才能进入通话",
+        (SceneModeKind::Call, false, false) => "进入通话（秒级互答）",
+    };
+    SceneModeButton {
+        active,
+        disabled: blocked,
+        title,
+    }
+}
+
+/// 场景快捷图标：与个人名片同一组语义（⚡ 专注 / 听筒 通话）
+fn scene_mode_icon(mode: SceneModeKind) -> Element {
+    let d = match mode {
+        // 闪电：它自己在跑
+        SceneModeKind::Focus => "M13 2L3 14h7l-1 8 10-12h-7l1-8z",
+        // 听筒：秒级互答
+        SceneModeKind::Call => {
+            "M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6A19.79 19.79 0 0 1 2.12 4.18 2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.13.96.36 1.9.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.91.34 1.85.57 2.81.7A2 2 0 0 1 22 16.92z"
+        }
+    };
+    rsx! {
+        svg {
+            width: 14, height: 14, view_box: "0 0 24 24",
+            fill: "none", stroke: "currentColor", stroke_width: 1.9,
+            path { d: "{d}" }
+        }
+    }
 }
 
 /// 思考场景中文标签（后端 `scene` 为英文标识）
@@ -663,6 +750,11 @@ fn FocusScenePanel(
     selected_agent: Option<AgentListItem>,
     on_exit_focus: EventHandler<()>,
     left_detail: Signal<Option<FocusLeftDetail>>,
+    /// 入口场景（`agent:` / `call:` / `reflex:`），标题行两个场景快捷按钮据此显示
+    /// 「进入」还是「退出」
+    entry_scene: EntryScene,
+    /// 场景快捷入口：组件只上报动作，导航与后端状态位由页面壳处理
+    on_scene_mode: EventHandler<SceneModeAction>,
 ) -> Element {
     let SceneSnapshots {
         runtime: focus_runtime,
@@ -671,11 +763,11 @@ fn FocusScenePanel(
         project: focus_project,
     } = scene;
     // ⚠️ 页内双向模式切换（`on_toggle_mode` + `switching_mode` + `reflex_launch`）已
-    // 整条删除（2026-12-12 裁定 3）：**场景靠入口定，页内不再跨场景切**。专注页只留
-    // 「✕ 退出专注」这个单向出口。随之删除的还有页面壳侧的 `on_exited_reflex` 回调
-    // ——它存在的唯一目的是「切回常规后把 reflex: 深链改写成 agent:」，toggle 一删，
-    // 前端不再有任何路径能在专注页里把 mode 改回 standard，该改写要防的
-    // 「刚退出→刷新→又弹启动窗」本身已不可能发生。
+    // 整条删除（2026-12-12 裁定 3）：**场景靠入口定，页内不再跨场景切**。
+    // 现在的标题行快捷入口（[`SceneModeAction`]）不是那次删除的回潮：它们**不写本地
+    // 模式状态**，只让页面壳导航到对应入口 URL（`reflex:` / `call:` / `agent:`），
+    // 场景仍然只有 URL 一个真相源；按钮态也由 `entry_scene` 反推，不额外存一份。
+    // 「✕」仍是退出专注页面（回上一个场景视图）的单向出口，与两个模式按钮不同层。
     let mut active_agent = use_signal(|| Option::<String>::None);
     // 轮次事件带出的上下文快照（事件源）。与 profile 轮询值分开存，
     // 由 resolve_context_usage 按「事件新鲜优先、无值/过期回落轮询」裁决展示值。
@@ -879,6 +971,9 @@ fn FocusScenePanel(
             .map(|len| (len, p.context_length_threshold))
     });
     let context_usage = resolve_context_usage(event_context(), polled_context, now_ms());
+    // 标题行两个场景快捷入口的展示状态（纯函数，真值表见 [`scene_mode_button`]）
+    let focus_button = scene_mode_button(entry_scene, SceneModeKind::Focus);
+    let call_button = scene_mode_button(entry_scene, SceneModeKind::Call);
 
     rsx! {
         div { class: "pointer-events-auto flex-1 min-w-[300px] min-h-0 h-full hud-glass rounded-xl border border-base-content/10 flex flex-col overflow-hidden",
@@ -901,14 +996,69 @@ fn FocusScenePanel(
                     if runtime.as_ref().is_some_and(|r| r.mode == "reflex") {
                         span { class: "badge hud-badge badge-info flex-shrink-0", "专注模式" }
                     }
-                    // 只留单向出口「✕ 退出专注」：场景由入口定，页内不再跨场景切。
-                    // 原来的双向模式切换按钮（⚡ 进入 / ↩ 常规）已删——它让「场景」变成
-                    // 可以在页面里改的状态，而这正是 AMan 说的「专注这个词被用得太广」。
-                    button {
-                        class: "btn hud-btn btn-ghost btn-xs flex-shrink-0 ml-auto",
-                        title: "退出专注",
-                        onclick: move |_| on_exit_focus.call(()),
-                        "✕"
+                    // 场景快捷入口（复用个人名片上的两个图标 ⚡ / ☎）：
+                    // 未进入模式 → 进入对应模式；已进入 → 该模式按钮退化为「退出」，
+                    // 另一个禁用（必须先退出当前模式，才能进入下一个）。
+                    // 组件只上报动作，导航与专注状态位在页面壳，见 [`SceneModeAction`]。
+                    // title 挂在外层 span：禁用态按钮在部分浏览器不显示原生 tooltip，
+                    // 而「为什么点不了」正是最需要说明的那一句。
+                    div { class: "ml-auto flex flex-shrink-0 items-center gap-1",
+                        span {
+                            class: "flex flex-shrink-0",
+                            title: "{focus_button.title}",
+                            button {
+                                class: if focus_button.active {
+                                    "btn hud-btn btn-warning btn-xs"
+                                } else {
+                                    "btn hud-btn btn-ghost btn-xs"
+                                },
+                                disabled: focus_button.disabled,
+                                onclick: move |_| {
+                                    on_scene_mode
+                                        .call(if focus_button.active {
+                                            SceneModeAction::ExitFocus
+                                        } else {
+                                            SceneModeAction::EnterFocus
+                                        })
+                                },
+                                {scene_mode_icon(SceneModeKind::Focus)}
+                                if focus_button.active {
+                                    span { class: "ml-1", "退出" }
+                                }
+                            }
+                        }
+                        span {
+                            class: "flex flex-shrink-0",
+                            title: "{call_button.title}",
+                            button {
+                                class: if call_button.active {
+                                    "btn hud-btn btn-warning btn-xs"
+                                } else {
+                                    "btn hud-btn btn-ghost btn-xs"
+                                },
+                                disabled: call_button.disabled,
+                                onclick: move |_| {
+                                    on_scene_mode
+                                        .call(if call_button.active {
+                                            SceneModeAction::ExitCall
+                                        } else {
+                                            SceneModeAction::EnterCall
+                                        })
+                                },
+                                {scene_mode_icon(SceneModeKind::Call)}
+                                if call_button.active {
+                                    span { class: "ml-1", "退出" }
+                                }
+                            }
+                        }
+                        // 退出专注页（回上一个场景视图）。与上面两个「退出某模式」不同层：
+                        // 文案写「页」以免与场景退出混淆。
+                        button {
+                            class: "btn hud-btn btn-ghost btn-xs flex-shrink-0",
+                            title: "退出专注页",
+                            onclick: move |_| on_exit_focus.call(()),
+                            "✕"
+                        }
                     }
                 }
                 if let Some(desc) = selected_agent.as_ref().and_then(|a| a.description.as_deref()) {
@@ -1062,6 +1212,10 @@ pub fn bottom_dock(
     selected_agent: Option<AgentListItem>,
     show_receiver: bool,
     focus: bool,
+    // 入口场景（`agent:` / `call:` / `reflex:`）：场景快捷按钮据此显示「进入」/「退出」
+    entry_scene: EntryScene,
+    // 场景快捷入口动作：本函数只上报，导航与专注状态位由页面壳执行
+    on_scene_mode: EventHandler<SceneModeAction>,
     on_exit_focus: EventHandler<()>,
     chat_messages: Signal<Vec<MessageListItem>>,
     chat_focused: Signal<bool>,
@@ -1238,6 +1392,8 @@ pub fn bottom_dock(
                     selected_agent: selected_agent.clone(),
                     on_exit_focus,
                     left_detail,
+                    entry_scene,
+                    on_scene_mode,
                 }
             }
 
@@ -1495,5 +1651,94 @@ mod token_usage_source_tests {
     #[test]
     fn no_event_no_poll_is_empty() {
         assert_eq!(resolve_token_usage(None, None), None);
+    }
+}
+
+#[cfg(test)]
+mod scene_mode_button_tests {
+    use super::{EntryScene, SceneModeKind, scene_mode_button};
+
+    /// 真值表守卫：未进入 → 两个入口都可点；已进入 → 该模式退化为「退出」，
+    /// 另一模式禁用（AMan 口径：必须先退出当前模式，才能进入下一个）。
+    #[test]
+    fn mode_buttons_follow_entry_scene_truth_table() {
+        // ① 消息场景（1V1 页）：两个入口都可点，且都不是「退出」态
+        for mode in [SceneModeKind::Focus, SceneModeKind::Call] {
+            let b = scene_mode_button(EntryScene::Message, mode);
+            assert!(!b.active && !b.disabled, "消息场景下两个入口都应可点");
+            assert!(b.title.starts_with("进入"), "未进入时文案应是「进入…」");
+        }
+
+        // ② 专注中：专注按钮退化为退出，通话按钮禁用
+        let focus = scene_mode_button(EntryScene::Focus, SceneModeKind::Focus);
+        assert!(focus.active && !focus.disabled);
+        assert!(focus.title.starts_with("退出"), "已进入专注应显示「退出…」");
+        let call = scene_mode_button(EntryScene::Focus, SceneModeKind::Call);
+        assert!(!call.active && call.disabled, "专注中必须禁用通话入口");
+        assert!(call.title.contains("先退出专注"));
+
+        // ③ 通话中：镜像
+        let call = scene_mode_button(EntryScene::Call, SceneModeKind::Call);
+        assert!(call.active && !call.disabled);
+        assert!(call.title.starts_with("退出"), "已进入通话应显示「退出…」");
+        let focus = scene_mode_button(EntryScene::Call, SceneModeKind::Focus);
+        assert!(!focus.active && focus.disabled, "通话中必须禁用专注入口");
+        assert!(focus.title.contains("先退出通话"));
+    }
+
+    /// 源码守卫：两个快捷入口长在 1V1 页**标题行**，复用个人名片的图标语义，
+    /// 且只上报 [`super::SceneModeAction`] —— 面板自己不投递模式切换（不存本地模式态）。
+    #[test]
+    fn scene_mode_entries_live_in_title_row_and_only_report_actions() {
+        let src = include_str!("dock.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or("");
+        let panel_start = src
+            .find("fn FocusScenePanel(")
+            .expect("FocusScenePanel must exist");
+        let panel_end = src
+            .find("pub fn bottom_dock(")
+            .expect("bottom_dock must exist");
+        let panel = &src[panel_start..panel_end];
+
+        // ① 按钮态由入口场景反推（不另存一份模式信号）
+        assert!(
+            panel.contains("scene_mode_button(entry_scene, SceneModeKind::Focus)"),
+            "专注按钮态必须由 entry_scene 派生"
+        );
+        assert!(
+            panel.contains("scene_mode_button(entry_scene, SceneModeKind::Call)"),
+            "通话按钮态必须由 entry_scene 派生"
+        );
+
+        // ② 四种动作齐全：未进入 → 进入，已进入 → 退出
+        for action in [
+            "SceneModeAction::EnterFocus",
+            "SceneModeAction::ExitFocus",
+            "SceneModeAction::EnterCall",
+            "SceneModeAction::ExitCall",
+        ] {
+            assert!(panel.contains(action), "标题行快捷入口缺少 {action}");
+        }
+
+        // ③ 图标与个人名片同源：闪电（专注）/ 听筒（通话）
+        assert!(
+            panel.contains("scene_mode_icon(SceneModeKind::Focus)")
+                && panel.contains("scene_mode_icon(SceneModeKind::Call)"),
+            "两个入口必须复用 scene_mode_icon 的闪电 / 听筒图标"
+        );
+
+        // ④ 面板不自己去改运行模式（曾经的双向 toggle 不允许以另一种形式回潮）
+        assert!(
+            !panel.contains("reflex_launch.set("),
+            "面板不得自行投递专注启动弹窗：场景只由入口 URL 决定"
+        );
+
+        // ⑤ 退出专注页的「✕」与两个模式按钮不同层，文案需带「页」
+        assert!(
+            panel.contains("title: \"退出专注页\""),
+            "✕ 是退出专注页，不是退出模式；文案必须区分"
+        );
     }
 }

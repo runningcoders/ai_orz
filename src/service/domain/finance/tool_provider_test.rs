@@ -13,8 +13,12 @@ mod tests {
 
     fn valid_http_config() -> Value {
         json!({
-            "method": "GET",
-            "url": "https://api.example.com/search",
+            "actions": [{
+                "action": "search",
+                "description": "关键词搜索",
+                "method": "GET",
+                "url": "https://api.example.com/search"
+            }],
             "timeout_ms": 1000,
             "response_max_bytes": 1024
         })
@@ -40,7 +44,14 @@ mod tests {
             name.to_string(),
             "Domain MCP tool".to_string(),
             ToolProtocol::Mcp,
-            json!({"server_id": "echo-server", "tool_name": name}),
+            json!({
+                "server_id": "echo-server",
+                "actions": [{
+                    "name": "echo",
+                    "description": "回显",
+                    "parameters_schema": {"type": "object", "properties": {}}
+                }]
+            }),
             Some(json!({
                 "type": "object",
                 "properties": {"text": {"type": "string"}},

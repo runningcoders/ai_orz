@@ -1,10 +1,12 @@
 //! MCP (Model Context Protocol) tool provider.
 //!
-//! MCP tools are database-registered tools. `ToolPo.config` stores only the
-//! binding from a standard tool record to an MCP server/tool pair:
-//! `{ "server_id": "...", "tool_name": "..." }`.
+//! One MCP server maps to one tool shell: `ToolPo.config` stores
+//! `{ "server_id": "...", "actions": [{ name, description, parameters_schema }] }`
+//! where `actions` is the snapshot of the remote `tools/list` (written by sync).
+//! The model calls the shell with `{action, arguments}`; `action` is the remote
+//! tool name and `arguments` is forwarded as-is.
 //! Server connection details, credentials, and commands belong to
-//! `McpServerPo.config` and must not be duplicated into each MCP tool config.
+//! `McpServerPo.config` and must not be duplicated into the tool config.
 
 use crate::models::mcp_server::{McpServerConfig, McpServerPo, McpTransport};
 use crate::models::tool::{CoreTool, ToolPo};
@@ -596,30 +598,55 @@ impl McpCoreTool {
 #[async_trait]
 impl CoreTool for McpCoreTool {
     async fn call(&self, _ctx: RequestContext, args: Value) -> Result<Value> {
+        // 壳内分派：action 即远端 tool 名，arguments 直传
+        let (action_name, arguments) = common::models::parse_shell_args(&args)
+            .map_err(|msg| err!(InvalidRequest, "{}", msg))?;
+
+        // 系统基础指令：完全本地渲染，即使 server 不可达也必须可用（help 不依赖远端）
+        if action_name == common::models::HELP_ACTION {
+            let target = arguments
+                .get(common::models::ACTION_KEY)
+                .and_then(Value::as_str);
+            return common::models::render_shell_help(&self.config.action_specs(), target)
+                .map_err(|msg| err!(InvalidRequest, "{}", msg));
+        }
+
         let server = self.server.as_ref().ok_or_else(|| {
             err!(
                 ToolExecutionFailed,
-                "MCP tool {} on server {} is not executable: MCP runtime is not enabled",
-                self.config.tool_name,
+                "MCP tool on server {} is not executable: MCP runtime is not enabled",
                 self.config.server_id
             )
         })?;
         let client_runtime = self.client_runtime.as_ref().ok_or_else(|| {
             err!(
                 ToolExecutionFailed,
-                "MCP tool {} on server {} is not executable: MCP runtime is not enabled",
-                self.config.tool_name,
+                "MCP tool on server {} is not executable: MCP runtime is not enabled",
                 self.config.server_id
             )
         })?;
 
+        let available: Vec<&str> = self
+            .config
+            .actions
+            .iter()
+            .map(|action| action.name.as_str())
+            .collect();
+        if !self
+            .config
+            .actions
+            .iter()
+            .any(|action| action.name == action_name)
+        {
+            return Err(err!(
+                InvalidRequest,
+                "{}",
+                common::models::unknown_action_message(&action_name, &available)
+            ));
+        }
+
         client_runtime
-            .call_tool(
-                server,
-                &self.config.tool_name,
-                args,
-                &self.credential_injections,
-            )
+            .call_tool(server, &action_name, arguments, &self.credential_injections)
             .await
             .map_err(|e| {
                 let msg: String = e.to_string();
@@ -695,9 +722,53 @@ pub fn validate_tool_po_config(po: &ToolPo) -> Result<()> {
     parse_and_validate_config(po).map(|_| ())
 }
 
+/// 管理写入路径的严格校验：空子命令集只允许出现在读取存量数据时。
+///
+/// 读取侧对空 `actions` 宽容（存量单 tool 行仍需可解析、随后被同步置 Stale），
+/// 但新建一个「启用却没有任何子命令」的壳只会得到绑定后必然失败的工具。
+pub fn validate_tool_po_config_for_write(po: &ToolPo) -> Result<()> {
+    let config = parse_and_validate_config(po)?;
+    // 只有 help（或完全没有子命令）的壳同样不可执行：help 恒由壳提供，不算业务能力
+    let has_business_action = config.actions.iter().any(|action| {
+        !action
+            .name
+            .eq_ignore_ascii_case(common::models::HELP_ACTION)
+    });
+    if !has_business_action {
+        return Err(anyhow!(
+            "mcp tool {} has no subcommands: sync the MCP server before creating the tool",
+            po.id
+        )
+        .into());
+    }
+    Ok(())
+}
+
 fn parse_and_validate_config(po: &ToolPo) -> Result<McpToolConfig> {
     if po.protocol != ToolProtocol::Mcp {
         return Err(anyhow!("mcp tool factory only accepts ToolProtocol::Mcp").into());
+    }
+
+    // server 连接/凭据只属于 `McpServerPo.config`，工具 config 出现这些键一律拒绝。
+    // 不用 `deny_unknown_fields`：存量单 tool 记录带 `tool_name` 需要仍可解析。
+    for field in [
+        "server_config",
+        "credential_requirements",
+        "transport",
+        "command",
+        "args",
+        "env",
+        "url",
+        "headers",
+    ] {
+        if po.config.get(field).is_some() {
+            return Err(anyhow!(
+                "mcp tool config must not duplicate server field `{}` for {}: keep it in McpServerPo.config",
+                field,
+                po.id
+            )
+            .into());
+        }
     }
 
     let config: McpToolConfig = serde_json::from_value(po.config.clone())
@@ -712,9 +783,23 @@ fn validate_config(config: &McpToolConfig) -> Result<()> {
         return Err(anyhow!("mcp tool server_id is required").into());
     }
 
-    if config.tool_name.trim().is_empty() {
-        return Err(anyhow!("mcp tool tool_name is required").into());
+    // 空 actions 只可能来自壳上线前的存量单 tool 记录（sync 不再写入）：
+    // 允许解析但运行时会以「尚未同步任何子命令」拒绝，避免整行不可读。
+    if config.actions.is_empty() {
+        return Ok(());
     }
+
+    // 远端可能自带名为 help 的工具（无法改名）：同步会跳过它，这里同样忽略，
+    // 避免一条历史快照让整个壳因保留名校验失败而不可用（help 恒由壳自己提供）。
+    let specs: Vec<common::models::ShellActionSpec<'_>> = config
+        .action_specs()
+        .into_iter()
+        .filter(|spec| !spec.name.eq_ignore_ascii_case(common::models::HELP_ACTION))
+        .collect();
+    if specs.is_empty() {
+        return Ok(());
+    }
+    common::models::validate_action_specs(&specs).map_err(|msg| anyhow!("{msg}"))?;
 
     Ok(())
 }
