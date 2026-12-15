@@ -368,6 +368,13 @@ fn reflex_tail_splits_guidance_and_review_scenes() {
         assert!(text.contains("`ask`"), "{text}");
         assert!(text.contains("timeout_ms"), "{text}");
         assert!(text.contains("兜底动作"), "{text}");
+        // 脚本契约：route 列举必须含 tactic，且战术脑不受 timeout_ms 限制（撤销短超时后口径）。
+        assert!(
+            text.contains("act / cerebellum / tactic / brain / wait"),
+            "route 列举漏 tactic 会让大脑写出旧脚本: {text}"
+        );
+        assert!(text.contains("问战术大脑"), "{text}");
+        assert!(text.contains("不受 `timeout_ms` 限制"), "{text}");
         assert!(
             !text.contains("不再做动作兜底"),
             "小脑不可用已改为按兜底动作继续，旧表述会让脚本盲目升大脑: {text}"

@@ -2,8 +2,16 @@
 //!
 //! 决策只有一条主路径：产物内联的决策脚本（`script.rhai`）。运行时把一拍里的
 //! **整批**原始刺激交给脚本（framework ↔ script 是批量，不逐帧调用），由脚本自己
-//! 解析并给出 `route`（act / cerebellum / brain / wait）与**动作列表**，
+//! 解析并给出 `route`（act / cerebellum / tactic / brain / wait）与**动作列表**，
 //! 运行时只做校验、路由与留痕。
+//!
+//! 四档决策阶梯（同步性 × 模型）：
+//! - `act`：脚本直返，无模型调用；
+//! - `cerebellum`：系统一小脑 `decide()` 单次 Pick（上下文轻、实时优先）；
+//! - `tactic`：Agent 自己的大脑模型 `think` **单次零工具**裁决本回合动作——
+//!   把大脑当小脑用，同步等待、无循环、不写产物；失败强制退回小脑（不再升级）；
+//! - `brain`：异步战略脑 think loop（多轮 + 工具 + 改产物），走 GuidanceStream 单飞，
+//!   与 `tactic` 物理隔离、互不占用。
 //!
 //! ⚠️ 没有脚本的旧产物不再走规则集 / 小脑兼容链：直接拦截并交给大脑，提示用户
 //! 把产物更新到新版后重新发布。脚本抛错 / 输出非法同样只上报大脑；但小脑超时 /
@@ -15,7 +23,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::models::cortex_types::ImagePart;
+use crate::models::cortex_types::{ChatMessage, ImagePart, ModelCallOptions, ThinkResult};
 use crate::models::reflex_artifact::{ReflexArtifact, ReflexPollSpec};
 use crate::pkg::RequestContext;
 use crate::pkg::policy::decision::{DecisionRequest, DecisionValue, QuestionSpec};
@@ -28,6 +36,7 @@ use crate::pkg::reflex::script::{
     memory_snapshot, restore_memory,
 };
 use crate::pkg::reflex::signal::SensorSignal;
+use crate::pkg::reflex::state_view::project_state;
 use crate::service::domain::runtime::cerebellum_context::share;
 use crate::service::domain::runtime::think_trace::{ThinkTraceRound, TraceSink};
 use crate::service::domain::runtime::{RuntimeAwakening, RuntimeDomainImpl, RuntimeToolExecution};
@@ -59,6 +68,14 @@ pub(crate) const BRAIN_INTERVENE_DESCRIPTION: &str =
 pub(crate) const STRATEGY_UPDATE_ACTION_KEY: &str = "update_strategy";
 pub(crate) const STRATEGY_UPDATE_DESCRIPTION: &str =
     "请求大脑更新策略（现有规则 / 手册反复绕不出当前局面、动作全试过仍卡住时选它，由大脑改规则树）";
+/// 战术大脑提示词里「本回合」的说明：与异步战略脑（改产物 / 流程操作）区分开。
+const TACTIC_SYSTEM_PROMPT: &str = "\
+你是回合制游戏的战术决策助手。目标：只解决**当前这一回合**，从给定候选动作里选一个最能推进局面的动作。\
+这不是战略反思——不要修改策略、不要写产物、不要调用工具、不要解释游戏规则。";
+/// 战术大脑失败后的强制小脑提示词：逼它落在一个真实游戏动作上，不再升级。
+const FORCED_CEREBELLUM_INSTRUCTIONS: &str = "\
+战术大脑本回合决策失败，现在必须由你裁决。从候选里选一个能立即执行的游戏动作，\
+不要选「交给大脑」或「更新策略」，不要再升级——本回合必须给出一个动作。";
 
 /// 按**模型推荐容量**的占比换算 token 预算并截断输入文本。
 ///
@@ -261,15 +278,37 @@ impl ReflexDecisionImpl {
             }
         };
 
-        // 脚本请求小脑：问 → 回滚记忆 → 带着结论重跑**同一批帧**，结论由脚本自己消费。
+        // 脚本请求模型裁决（小脑 / 战术大脑）：问 → 回滚记忆 → 带结论重跑**同一批帧**，
+        // 结论由脚本自己消费（`input.brain.pick`），两条路共用同一套 replay 机制。
         //
         // ⚠️ 只重放一次。重跑后仍在请求说明脚本没消费 `input.brain`，属契约问题，
         // 用脚本自己给的兜底动作收尾，绝不在这里循环问模型。
-        if output.route == ScriptRoute::Cerebellum {
-            match self
-                .ask_cerebellum(ctx, agent_id, artifact, signal, trace, &output)
-                .await
-            {
+        if matches!(output.route, ScriptRoute::Cerebellum | ScriptRoute::Tactic) {
+            let requested = output.route;
+            let answer = if requested == ScriptRoute::Tactic {
+                // 战术大脑（同步单次，Agent 自己的大脑模型）失败 → 强制退回小脑，
+                // 逼它在本回合给出一个真实动作；不异步升级战略脑。
+                match self
+                    .ask_tactic_brain(ctx, agent_id, artifact, signal, trace, &output)
+                    .await
+                {
+                    Some(answer) => Some(answer),
+                    None => {
+                        crate::sys_warn!(
+                            ctx,
+                            "reflex_tactic_brain_failed",
+                            agent_id = %agent_id,
+                            "战术大脑未产出动作：强制退回小脑裁决本回合"
+                        );
+                        self.ask_cerebellum_forced(ctx, agent_id, artifact, signal, trace, &output)
+                            .await
+                    }
+                }
+            } else {
+                self.ask_cerebellum(ctx, agent_id, artifact, signal, trace, &output)
+                    .await
+            };
+            match answer {
                 Some(answer) => {
                     restore_memory(&memory, &snapshot);
                     let replay = build_input(
@@ -280,12 +319,16 @@ impl ReflexDecisionImpl {
                         Some(&answer),
                     );
                     match program.run(replay, Arc::clone(&memory)) {
-                        Ok(replayed) if replayed.route != ScriptRoute::Cerebellum => {
+                        Ok(replayed)
+                            if replayed.route != ScriptRoute::Cerebellum
+                                && replayed.route != ScriptRoute::Tactic =>
+                        {
                             output = replayed;
                         }
                         Ok(_) => {
                             output.route = fallback_route(&output.actions);
-                            output.reason = "重放后仍在请求小脑：已用兜底动作收尾".to_string();
+                            output.reason =
+                                format!("重放后仍在请求{}：已用兜底动作收尾", requested.as_str());
                         }
                         Err(error) => {
                             output.route = fallback_route(&output.actions);
@@ -293,7 +336,7 @@ impl ReflexDecisionImpl {
                         }
                     }
                 }
-                // 超时 / 不可用 / 超场景上限：不阻塞、不升级大脑，直接执行兜底动作。
+                // 超时 / 不可用 / 超场景上限：不阻塞、不升级战略脑，直接执行兜底动作。
                 None => {
                     output.route = fallback_route(&output.actions);
                 }
@@ -321,7 +364,7 @@ impl ReflexDecisionImpl {
             ),
             ScriptRoute::Brain => script_brain_decision(signal, &output),
             // 重放没能替换掉请求（脚本没消费 `input.brain`）：兜底动作收尾，不再问一次模型。
-            ScriptRoute::Cerebellum => ReflexDecision::from_script(
+            ScriptRoute::Cerebellum | ScriptRoute::Tactic => ReflexDecision::from_script(
                 fallback_actions(&output.actions),
                 output.needs_reflection,
             ),
@@ -344,6 +387,147 @@ impl ReflexDecisionImpl {
         Some(decision)
     }
 
+    /// 脚本请求战术大脑：用 Agent **自己的大脑模型**同步单次裁决本回合动作。
+    ///
+    /// 与小脑的关键差异：小脑是系统一模型（`/systemone` 的 Pick），上下文轻；
+    /// 战术大脑走 cortex `think` 的**单次、零工具**调用——它读得懂玩法手册和协议
+    /// 投影状态，专门解「当前这一步怎么走」。无循环、不写产物、不调用工具，
+    /// 所以不会占用异步战略脑的单飞 worker，也不产生工具副作用。
+    ///
+    /// 输出解析成与 `input.brain.pick` 同形的 `{ pick, confidence }`，脚本无需
+    /// 区分答案来自小脑还是战术大脑。`None` = 失败 / 超时 / 解析不出候选动作，
+    /// 调用方据此强制退回小脑。
+    async fn ask_tactic_brain(
+        &self,
+        ctx: &RequestContext,
+        agent_id: &str,
+        artifact: &ReflexArtifact,
+        signal: &SensorSignal,
+        trace: &ReflexTraceContext,
+        output: &ScriptOutput,
+    ) -> Option<Value> {
+        let capacity = crate::service::dal::brain::cerebellum_context_capacity(ctx).await;
+        let options = script_cerebellum_options(artifact, output);
+
+        // 上下文 = 小脑同款（脚本 ask + 局面 + 倾向动作 + 战术手册）再加玩法手册与
+        // 协议投影状态——这正是战术大脑比小脑「多懂一层」的地方。
+        let mut state_text = String::new();
+        if !output.ask.trim().is_empty() {
+            state_text.push_str(&format!("脚本请求：{}\n", output.ask.trim()));
+        }
+        state_text.push_str(&format!(
+            "game_id={} game_name={}\nsignal={}/{}\nround={}\n",
+            artifact.game_id, artifact.game_name, signal.source, signal.kind, trace.round,
+        ));
+        if let Some(hint) = cerebellum_hold_hint(&output.actions) {
+            state_text.push_str(&hint);
+        }
+        if !artifact.manual.trim().is_empty() {
+            state_text.push_str("战术手册（脚本/产物维护）：\n");
+            state_text.push_str(&within_budget(
+                artifact.manual.trim(),
+                capacity,
+                share::REFLEX_MANUAL_BP,
+            ));
+        }
+        if !artifact.game_manual.trim().is_empty() {
+            state_text.push_str("玩法手册（操作全集）：\n");
+            state_text.push_str(&within_budget(
+                artifact.game_manual.trim(),
+                capacity,
+                share::REFLEX_MANUAL_BP,
+            ));
+        }
+        let projected = project_state(&signal.payload, artifact.protocol.as_ref());
+        if projected.declared && !projected.is_empty() {
+            state_text.push_str("协议重点字段：\n");
+            state_text.push_str(&projected.render_within(512));
+        }
+
+        // 候选动作清单：让模型从**协议声明的可行动作**里挑，避免编造 bindings 外的键。
+        let candidate_lines = options
+            .iter()
+            .map(|(key, desc)| format!("- {key}: {desc}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let user_text = format!(
+            "当前局面：\n{state_text}\n\n候选动作：\n{candidate_lines}\n\n\
+             只回复候选项里的一个动作 key，不要解释、不要加标点、不要写产物。\
+             若确需交给大脑做流程操作才回 brain_intervene。"
+        );
+
+        let mut messages = vec![ChatMessage::system(TACTIC_SYSTEM_PROMPT)];
+        if signal.images().is_empty() {
+            messages.push(ChatMessage::user(user_text));
+        } else {
+            messages.push(ChatMessage::UserMultimodal {
+                text: user_text,
+                images: signal.images(),
+            });
+        }
+
+        let mut agent = self
+            .domain
+            .agent_dal
+            .get_agent(
+                ctx.clone(),
+                agent_id,
+                crate::service::dal::agent::AgentFetchOptions {
+                    with_tools: Some(false),
+                    with_skills: Some(false),
+                    ..Default::default()
+                },
+            )
+            .await
+            .ok()
+            .flatten()?;
+        let brain_ctx = self
+            .domain
+            .wake_agent_brain(ctx.clone(), &mut agent)
+            .await
+            .ok()?;
+        let brain = agent.brain.as_ref().cloned()?;
+        // 零工具：单次问答，不进 think loop、不写产物、不产生外部副作用。
+        // ⚠️ 大脑调用不设调用级短超时：大脑推理本就耗时几十秒（长上下文 / 工具循环），
+        // 用脚本为实时小脑设计的 `timeout_ms`（钳到 800ms~5s）去砍它会腰斩回合制决策。
+        // 等待上限交给底层 LLM 超时兜底（空闲 60s / 总时长 MAX_TIMEOUT），只在下游真
+        // 挂死时中断；「这回合等到什么时候」由上层回合窗口 / 策略节奏决定，不是模型
+        // 调用级的事。失败 / 解析不出动作 → 调用方强制退小脑，不留空帧。
+        let result = self
+            .domain
+            .brain_dal()
+            .think(
+                brain_ctx,
+                &brain,
+                &messages,
+                &[],
+                &ModelCallOptions::default(),
+            )
+            .await
+            .ok()?;
+        let ThinkResult::Final { content, .. } = result else {
+            return None;
+        };
+        parse_tactic_pick(&content, &options)
+            .map(|pick| serde_json::json!({ "pick": pick, "confidence": 1.0 }))
+    }
+
+    /// 战术大脑失败后的强制小脑：同普通小脑，但无场景次数上限、提示词改为
+    /// 「必须选一个真实游戏动作」，且剔除两个「升级到大脑」的一等选项——
+    /// 这是决策链的最后兜底，再退回就只能空帧。
+    async fn ask_cerebellum_forced(
+        &self,
+        ctx: &RequestContext,
+        agent_id: &str,
+        artifact: &ReflexArtifact,
+        signal: &SensorSignal,
+        trace: &ReflexTraceContext,
+        output: &ScriptOutput,
+    ) -> Option<Value> {
+        self.ask_cerebellum_inner(ctx, agent_id, artifact, signal, trace, output, true)
+            .await
+    }
+
     /// 脚本请求小脑：问一个问题，拿回一个结论。
     ///
     /// 上下文由脚本给（`ask`），框架只在前面拼通用信息（game_id / 战术手册）；
@@ -360,14 +544,48 @@ impl ReflexDecisionImpl {
         trace: &ReflexTraceContext,
         output: &ScriptOutput,
     ) -> Option<Value> {
+        self.ask_cerebellum_inner(ctx, agent_id, artifact, signal, trace, output, false)
+            .await
+    }
+
+    /// 小脑决策内核：`forced=true` 时绕过场景上限、换强制提示词、剔除升级选项。
+    #[allow(clippy::too_many_arguments)]
+    async fn ask_cerebellum_inner(
+        &self,
+        ctx: &RequestContext,
+        agent_id: &str,
+        artifact: &ReflexArtifact,
+        signal: &SensorSignal,
+        trace: &ReflexTraceContext,
+        output: &ScriptOutput,
+        forced: bool,
+    ) -> Option<Value> {
         let scene = script_scene(signal, output);
         // 硬上限：同场景连续问够次数就不再问，避免脚本退化成「拿不准就问」的定时器。
-        if trace.decision_history.scene_cerebellum_count(&scene) >= STRATEGY_STUCK_CEREBELLUM_N {
+        // 强制兜底不受此限——它是战术大脑失败后的最后一环。
+        if !forced
+            && trace.decision_history.scene_cerebellum_count(&scene) >= STRATEGY_STUCK_CEREBELLUM_N
+        {
             return None;
         }
         trace.decision_history.note_cerebellum(&scene);
 
-        let options = script_cerebellum_options(artifact, output);
+        let mut options = script_cerebellum_options(artifact, output);
+        if forced {
+            options.remove(BRAIN_INTERVENE_ACTION_KEY);
+            options.remove(STRATEGY_UPDATE_ACTION_KEY);
+        }
+        if options.is_empty() {
+            return None;
+        }
+        let instructions = if forced {
+            FORCED_CEREBELLUM_INSTRUCTIONS.to_string()
+        } else {
+            "决策脚本已解析过游戏输出并给出倾向动作。结合战术手册确认它是否可行：\
+                       可行就选它，不可行则从候选中选一个更保守的；\
+                       只有确定需要大脑介入时才选 brain_intervene / update_strategy。"
+                .to_string()
+        };
         let capacity = crate::service::dal::brain::cerebellum_context_capacity(ctx).await;
 
         let mut state_text = String::new();
@@ -396,11 +614,7 @@ impl ReflexDecisionImpl {
             questions: BTreeMap::from([(
                 QUESTION_ID.to_string(),
                 QuestionSpec::Pick {
-                    instructions:
-                        "决策脚本已解析过游戏输出并给出倾向动作。结合战术手册确认它是否可行：\
-                                   可行就选它，不可行则从候选中选一个更保守的；\
-                                   只有确定需要大脑介入时才选 brain_intervene / update_strategy。"
-                            .to_string(),
+                    instructions,
                     options,
                 },
             )]),
@@ -886,6 +1100,30 @@ fn track_change_script(
     let action_group = decision.execution_keys().join(",");
     let change = trace.change_detector.observe(&signal.kind, &action_group);
     decision.with_change(change)
+}
+
+/// 从战术大脑的自由文本回复里提取一个候选动作 key。
+///
+/// 只认候选项里的 key（大小写不敏感、忽略空白）：先取整段，再退而求其次找
+/// 唯一出现在回复里的候选；匹配到多个或零个都视为失败（`None`），由调用方
+/// 强制退回小脑——绝不猜 bindings 外的键，也不让模型发明动作。
+fn parse_tactic_pick(content: &str, options: &BTreeMap<String, String>) -> Option<String> {
+    let trimmed = content.trim().trim_matches(['`', '"', '\'']).trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // 整段恰好是一个候选 key（最常见、最可靠）。
+    if let Some(exact) = options.keys().find(|key| key.eq_ignore_ascii_case(trimmed)) {
+        return Some(exact.clone());
+    }
+    // 退而求其次：回复里只出现了一个候选 key 才算命中；多个 = 模型没决断。
+    let lower = content.to_ascii_lowercase();
+    let mut matched = options
+        .keys()
+        .filter(|key| lower.contains(&key.to_ascii_lowercase()))
+        .cloned();
+    let first = matched.next()?;
+    matched.next().is_none().then_some(first)
 }
 
 /// 小脑 `state` 装配：无图保持单键对象；有图切 OpenAI vision content parts。

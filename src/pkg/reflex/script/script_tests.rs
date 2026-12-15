@@ -35,6 +35,29 @@ fn act_route_returns_action_group() {
 }
 
 #[test]
+fn tactic_route_accepts_aliases_without_requiring_actions() {
+    for alias in ["tactic", "ask_tactic", "tactic_brain"] {
+        let output = run(
+            &format!(
+                r#"
+                fn decide(input) {{
+                    #{{ route: "{alias}", ask: "本回合走哪步", actions: ["game_action_wait"] }}
+                }}
+                "#
+            ),
+            json!({"signal": {"payload": {}}}),
+        )
+        .expect("tactic 是合法 route");
+        assert_eq!(
+            output.route,
+            ScriptRoute::Tactic,
+            "别名 {alias} 应解析到 tactic"
+        );
+    }
+    assert_eq!(ScriptRoute::Tactic.as_str(), "tactic");
+}
+
+#[test]
 fn build_input_exposes_batch_and_protocol_declaration() {
     use crate::models::reflex_artifact::ReflexArtifact;
     use crate::pkg::adapter::game::{
