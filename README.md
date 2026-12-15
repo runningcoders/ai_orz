@@ -17,14 +17,21 @@
 **① 在线文档站** — **<https://runningcoders.github.io/ai_orz/>**
 文档地图 + 全部架构图的在线总入口，GitHub Pages 直出，**不用克隆仓库**。
 
-**② 四张交互式架构图** — 点开即看，支持缩放、查找节点、追踪有向路径（图比文字快）：
+**② 20 张交互式架构图** — 点开即看，支持缩放、查找节点、追踪有向路径（图比文字快）。
+一图一抽象层：1 张总览卖「全」，19 张专题卖「透」，覆盖 Agent 运行时 / 记忆 / 本体 / 工具 / 语音 / 消息 / 联邦 / 前端等全部能力域。
 
 | 图 | 讲什么 | 在线看（推荐） | 仓库内文件 |
 |---|---|---|---|
-| **架构总览 · 容器级** ⭐ | 系统由哪些容器组成、请求怎么流；细节下沉下面三张专题子图 | [打开](https://runningcoders.github.io/ai_orz/diagrams/ai-orz-architecture.html) | [本地](./docs/diagrams/ai-orz-architecture.html) |
+| **架构总览 · 容器级** ⭐ | 系统由哪些容器组成、请求怎么流；细节下沉各专题子图 | [打开](https://runningcoders.github.io/ai_orz/diagrams/ai-orz-architecture.html) | [本地](./docs/diagrams/ai-orz-architecture.html) |
 | 思维轨迹与思考图 | Agent 怎么「想」：唤醒 → 三层预算思考循环 → 图引擎 → 轮级轨迹落盘 | [打开](https://runningcoders.github.io/ai_orz/diagrams/ai-orz-think-path.html) | [本地](./docs/diagrams/ai-orz-think-path.html) |
 | 记忆子系统 | 四层记忆（Core / Working / Short-term / Long-term）+ 两条 JSONL + 向量与全文索引 + 睡眠沉淀 | [打开](https://runningcoders.github.io/ai_orz/diagrams/ai-orz-memory.html) | [本地](./docs/diagrams/ai-orz-memory.html) |
 | 本体子系统 | 受控词表 TBox / 属性定义与五道门闩 / 骨架三元组 / 漂移与有效性治理 | [打开](https://runningcoders.github.io/ai_orz/diagrams/ai-orz-ontology.html) | [本地](./docs/diagrams/ai-orz-ontology.html) |
+| 工具与技能子系统 | CoreTool 三协议路由（Builtin / HTTP / MCP）+ 凭据编排 + 策略拦截与六态授权 + 调用事件；HTTP / MCP 收敛为「一个工具壳 + 壳内一组子命令」 | [打开](https://runningcoders.github.io/ai_orz/diagrams/ai-orz-tools.html) | [本地](./docs/diagrams/ai-orz-tools.html) |
+| 工具调用上下文 | 声明 → 解析 → 注入 → 使用 四层：身份复用凭据通道，`base_env` 九键末位不可绕 | [打开](https://runningcoders.github.io/ai_orz/diagrams/ai-orz-tool-context.html) | [本地](./docs/diagrams/ai-orz-tool-context.html) |
+| 语音与通话 | 三条语音通道：ASR 一次性 / SSE 流式、TTS 流式下行、WS 通话会话（段边界服务端自持） | [打开](https://runningcoders.github.io/ai_orz/diagrams/ai-orz-voice-call.html) | [本地](./docs/diagrams/ai-orz-voice-call.html) |
+| 反射模式 | 策略判定全面脚本化：Rhai 片段 + 批量帧协议 + 注册表整表替换 | [打开](https://runningcoders.github.io/ai_orz/diagrams/ai-orz-reflex.html) | [本地](./docs/diagrams/ai-orz-reflex.html) |
+
+> 其余 12 张专题图（A2A / AOP / 数据模型 / 前端 / 基础设施 / 消息渠道 / 组织联邦 / 定时触发 / 搜索 / 统计 / 任务与项目 / 测试）同在文档站与 [`docs/diagrams/`](./docs/diagrams/) 下，逐图台账见 [docs/diagrams/README.md](./docs/diagrams/README.md)。
 
 > ⚠️ **GitHub 仓库页对 `.html` 只显示源码、不渲染**（平台限制）。想看交互效果请走「在线看」列；或克隆后用自己的浏览器打开「本地」列文件，效果与在线版一致。
 
@@ -54,7 +61,7 @@
 | 维度 | 现状 |
 |------|------|
 | **后端** | Rust + Axum + SQLite + 原生 CortexDao（OpenAI 兼容），单二进制可部署 |
-| **前端** | Dioxus 0.7 (WASM) + Tailwind CSS v4 + DaisyUI v5，44 条路由，30+ 主题切换 |
+| **前端** | Dioxus 0.7 (WASM) + Tailwind CSS v4 + DaisyUI v5，46 条路由，双主题（`orz-hud` 深色 HUD / `orz-light` 浅色） |
 | **架构** | Adapter（Handler/Producer）→ Domain → DAL → DAO 四层严格单向依赖；启动分两阶段（单例注册 + 基础数据注入） |
 | **测试** | 全量测试 100% 通过（后端单元/集成 + 前端 + common） |
 | **CI 质量** | clippy `-D warnings` 零容忍（后端 + 前端 wasm32） + cargo-llvm-cov 覆盖率门槛（PR 38% / main 45%） + E2E Playwright 仅本地 |
@@ -67,7 +74,10 @@
 - ⚡ **小脑快判断（System One）**：进入主循环前的亚秒级预判，覆盖入口门直回、意图分析价值门、对话链深收敛判定；依赖可选配置的决策模型 Provider（`Jev` / `Decision`），未配置或调用失败静默降级、不影响基础对话，留痕进思考轨迹。⚠️ System One 协议口径依据公开文档交叉实证，尚未经真实端点实测
 - 🔌 **A2A 协议完整支持**：作为 Client 注册外部 Agent（CLI/Remote）委派任务；作为 Server 对外暴露协议端点；异步结果回传（Push 回调 + 30 秒轮询兜底）
 - 🧠 **四层记忆**：Core / Working / Short-term / Long-term（含知识图谱），FTS5 + 向量混合搜索；定时沉淀（agent_rest）自动将短期记忆整理入长期图谱
-- 🛠️ **工具与技能体系**：Auto（LLM 原生）/ Manual（提示词转发）双模式 + 调用追踪；12 份预置技能（7 个神经技能常驻 Prompt），技能摘要 + id 常驻、全文 get_skill 按需加载；实践沉淀可更新技能副本 / 创建新技能（自我进化）
+- 🎙️ **语音五官（输入 / 输出 / 通话）**：三条通道——ASR 一次性与 SSE 流式转写、TTS 流式下行、**WebSocket 通话会话**（段边界由服务端从字节流自带魔数判定，interim / final 两段式，只认 final 落库；超时可注入，不硬编码）
+- 🧩 **反射模式（Reflex）**：策略判定全面脚本化（Rhai 片段 + 批量帧协议），脚本注册表**整表替换**（停用即真停用）、失败语义按领域分档（拦截器 fail-closed、其余 fail-open 告警）；进入快通道后可连续快速反应，退出时回到标准模式
+- 🧾 **上下文注入**：Agent 唤醒上下文改为「前序消息 + 语义记忆召回」按预算分配，不再依赖历史对话索引
+- 🛠️ **工具与技能体系**：Auto（LLM 原生）/ Manual（提示词转发）双模式 + 调用追踪；**14 份预置技能**（`BASE_AGENT_PACKS` 中的 `neural` 包＝出生自带，其余按岗位/组织配置装配），技能摘要 + id 常驻、全文 get_skill 按需加载；实践沉淀可更新技能副本 / 创建新技能（自我进化）
 - 🔗 **MCP 工具接入**：作为 MCP Client 连接外部 MCP Server（stdio / streamable HTTP 双传输），远端工具同步进统一工具注册中心与调用追踪，管理面支持 Server/Tool 的增删改查与同步刷新
 - 📨 **消息渠道系统**：飞书 P2P 私信已上线（WebSocket 长连接 + 出站推送 + 退避重连），微信（iLink 长轮询）与邮件（IMAP 受管轮询）入站已接入，多渠道适配器架构就绪（Slack/Webhook 待实现）
 - 🔑 **用户身份凭证**：用户级凭证中枢（加密存储），渠道仅存凭证引用；前端身份凭证管理页（飞书为首个凭证类型：应用绑定/OAuth 设备流/自动绑定）
@@ -77,7 +87,7 @@
 - 🔍 **综合搜索**：FTS5 关键词 + 向量语义 + 知识图谱三合一
 - 📊 **多维统计与监控**：Agent / Project / Task / Tool / ModelProvider 五维度统计、AOP 队列监控、系统健康仪表盘
 - 🛠️ **系统管理**：数据备份与恢复、日志在线查询、基于角色的权限控制、后台进程管理
-- 📡 **AOP 事件中心**：统一生产-消费事件框架，同步/异步消费模式，Producer/Consumer 完全解耦（15 类消费者：渠道入站/任务/统计/联邦/定时）
+- 📡 **AOP 事件中心**：统一生产-消费事件框架，同步/异步消费模式，Producer/Consumer 完全解耦（22 个消费者注册：渠道入站/任务/统计/联邦/定时/策略执行/技能事件/本体认证等）
 - 🧪 **质量工程**：集成测试覆盖 Auth/SysInit + CRUD + 消息投递 + 向量降级 + A2A + 飞书集成全链路；E2E Playwright 仅本地
 
 > 功能现状以 [docs/modules/](./docs/modules/) 为准，开发规范见 [AGENTS.md](./AGENTS.md)
