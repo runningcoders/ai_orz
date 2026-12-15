@@ -14,15 +14,18 @@ use super::*;
 /// 注入；字面量密钥仍然只能走 credential_requirements，不得落进工具配置。
 #[test]
 fn sensitive_template_values_must_be_dynamic() {
-    // 放行：纯占位符 / Bearer 前缀 / cookie 拼接
+    // 放行：纯占位符 / 认证 scheme 前缀 / cookie 拼接（键名不受敏感名判定影响）
     for (key, value) in [
         ("Authorization", serde_json::json!("{{args.token}}")),
         ("Authorization", serde_json::json!("Bearer {{args.token}}")),
+        ("Authorization", serde_json::json!("Token {{args.token}}")),
         ("Cookie", serde_json::json!("sid={{args.sid}}")),
         (
             "Cookie",
             serde_json::json!("sid={{args.sid}}; csrf={{args.csrf}}"),
         ),
+        // cookie 内键名含 token 也是数据，不是注入点名
+        ("Cookie", serde_json::json!("X-CSRF-TOKEN={{args.csrf}}")),
         ("X-Suda-CSRF-Token", serde_json::json!("{{args.csrf}}")),
     ] {
         assert!(
@@ -31,9 +34,13 @@ fn sensitive_template_values_must_be_dynamic() {
         );
     }
 
-    // 拒绝：字面量、部分字面量、旧占位符语法、非字符串
+    // 拒绝：字面量、部分字面量、尾部残留、旧占位符语法、非字符串
     for (key, value) in [
         ("Authorization", serde_json::json!("Bearer sk-live-xxx")),
+        (
+            "Authorization",
+            serde_json::json!("Bearer {{args.token}} trailing"),
+        ),
         ("Cookie", serde_json::json!("session=abc123")),
         (
             "Cookie",

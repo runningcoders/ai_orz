@@ -1127,7 +1127,7 @@ mod tests {
     #[test]
     fn build_request_allows_dynamic_sensitive_headers() {
         let mut form = base_http();
-        form.actions[0].headers = r#"{"Cookie": "sid={{args.sid}}; csrf={{args.csrf}}", "X-Suda-CSRF-Token": "{{args.csrf}}", "Authorization": "Bearer {{args.token}}"}"#.to_string();
+        form.actions[0].headers = r#"{"Cookie": "sid={{args.sid}}; X-CSRF-TOKEN={{args.csrf}}", "X-Suda-CSRF-Token": "{{args.csrf}}", "Authorization": "Bearer {{args.token}}"}"#.to_string();
         build_http_create_request(&base_basics(), &form).expect("纯动态的敏感头必须放行");
     }
 

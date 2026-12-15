@@ -1209,7 +1209,7 @@ fn validate_accepts_dynamic_sensitive_header() {
         "url": "https://api.example.com/search",
         "headers": {
             "x-api-key": "{{args.k}}",
-            "Cookie": "sid={{args.sid}}; csrf={{args.csrf}}",
+            "Cookie": "sid={{args.sid}}; X-CSRF-TOKEN={{args.csrf}}",
             "X-Suda-CSRF-Token": "{{args.csrf}}",
             "Authorization": "Bearer {{args.token}}"
         }

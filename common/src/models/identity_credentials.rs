@@ -984,12 +984,14 @@ pub fn is_sensitive_credential_name(name: &str) -> bool {
 /// headers/query 模板里，只要它的值完全由调用参数占位符拼成；长期密钥仍必须
 /// 走 `credential_requirements` 注入，不得以字面量落进工具配置。
 ///
-/// 允许的形态（按 `;` 分段，每段独立判定）：
-/// - `{{args.x}}`
-/// - `Bearer {{args.x}}` / `Basic {{args.x}}`（前缀大小写不敏感）
-/// - `name={{args.x}}`（`name` 自身不得敏感，用于 cookie 拼接）
+/// 结构化口径：按 `;` 分段，每段先剥「键名/认证方案」再只看**值部分**
+/// - `{{args.x}}`（整段即值）
+/// - `<scheme> {{args.x}}`（`Bearer` / `Basic` / `Token` … 任意纯字母 scheme）
+/// - `<name>={{args.x}}`（cookie 内键名，**不再参与敏感名判定**：header 名在
+///   [`validate_sensitive_template_key`] 那层已判过，这里的键名只是数据）
 ///
-/// 其余一律拒绝：去掉占位符后仍有残留字面量，即视为静态密钥。
+/// 值部分仍受两条硬约束：含至少一个 `{{args.*}}` 占位符；去掉占位符后不得残留
+/// 任何字面量（残留即静态密钥，拒绝）。
 pub fn sensitive_template_value_is_dynamic(value: &serde_json::Value) -> bool {
     let Some(text) = value.as_str() else {
         return false;
@@ -1000,27 +1002,32 @@ pub fn sensitive_template_value_is_dynamic(value: &serde_json::Value) -> bool {
         if segment.is_empty() {
             continue;
         }
-        let mut rest = segment;
-        let lowered = rest.to_ascii_lowercase();
-        for prefix in ["bearer ", "basic "] {
-            if lowered.starts_with(prefix) {
-                rest = rest[prefix.len()..].trim_start();
-                break;
-            }
-        }
-        // cookie 拼接：去掉非敏感的 `name=` 段前缀
-        if let Some(eq) = rest.find('=') {
-            let name = rest[..eq].trim();
-            if !name.is_empty() && !is_sensitive_credential_name(name) {
-                rest = rest[eq + 1..].trim();
-            }
-        }
-        if !rest.contains("{{") || !strip_args_placeholders(rest).trim().is_empty() {
+        let value_part = value_part_of_segment(segment);
+        if !value_part.contains("{{") || !strip_args_placeholders(value_part).trim().is_empty() {
             return false;
         }
         saw_placeholder = true;
     }
     saw_placeholder
+}
+
+/// 取一段的「值部分」：`name=value` 取等号右侧，`scheme value` 取 scheme 之后，
+/// 都不是则整段即值。
+fn value_part_of_segment(segment: &str) -> &str {
+    if let Some(eq) = segment.find('=') {
+        let name = segment[..eq].trim();
+        // 等号左侧是字面量才当键名；若左侧已含占位符，说明整个段都是值
+        if !name.is_empty() && !name.contains("{{") {
+            return segment[eq + 1..].trim();
+        }
+    }
+    if let Some((scheme, rest)) = segment.split_once(' ')
+        && !scheme.is_empty()
+        && scheme.chars().all(|c| c.is_ascii_alphabetic())
+    {
+        return rest.trim_start();
+    }
+    segment
 }
 
 /// 去掉所有 `{{args.<key>}}` 占位符，返回剩余字面量
