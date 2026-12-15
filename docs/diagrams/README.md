@@ -51,7 +51,7 @@
 | [ai-orz-tools.html](./ai-orz-tools.html) | 组件级 | CoreTool 三协议路由（Builtin / HTTP / MCP）+ **工具壳与子命令**（HTTP / MCP 收敛为「一个壳 + 一组 action」：模型只见 `{action, arguments}`；`help` 是基础指令、本地渲染、不落库、不依赖远端；壳级共享项不可被单个 action 覆盖；schema 为派生字段，写入口必重算；MCP 壳 id = `mcp.{server_id}`，sync 命名冲突整批不写、带别名重放）+ 工具级凭据契约与身份注入 + 策略判定（脚本注册表：`policy_sets` / `rule_fragments` 双 `kind='script'`，进程级注册表，无静态兜底）与六态授权 + 技能包装配 | 三层调用 / 策略与授权 / 注册与装配 | 06-工具与技能 |
 | [ai-orz-tool-context.html](./ai-orz-tool-context.html) | 组件级 | 工具调用中的上下文（身份）数据流转：声明（`CredentialKind` 的 `UserInfo` / `AgentInfo` 两个非凭据变体 + `field` 白名单 + `binding` 四注入点）→ 解析（`is_identity` 二元分派 + 未命中按来源分叉）→ 注入（`check` 注入 + `base_env` 九键末位硬 insert）→ 使用（git 子进程 4 个 `GIT_*` / commit-msg hook） | 四层主链路 / 失败语义分叉 / 注入与优先级 / 落点实证 | 06-工具与技能 |
 | [ai-orz-aop.html](./ai-orz-aop.html) | 组件级 | pkg/aop 六 Trait + Registry 单例 + 14 类业务消费者（20 处注册 / 10 Sync + 10 Async）+ 3 类 tick 生产者 + context_carrier 贯穿 | 一次事件流转 / 启动顺序 / 生产者与兜底 | 10-异步基建(AOP) |
-| [ai-orz-reflex.html](./ai-orz-reflex.html) | 组件级 | 专注模式：上行刺激（有界 512、满则丢最旧的开放结构）→ 来源分流纯函数（三来源→旁路大脑，其余→脚本快反射）→ 常驻 tick 会话（一轮 drain 一批积压帧、单帧异常隔离）→ 动态脚本 `decide` **每批唯一决策**（一拍积压帧整批输入、动作列表输出；必要时把小脑当子调用问一次：答案回填同批重放、超时走兜底动作）→ 协议查表把 `action_key` 翻译成输入步骤（声明式 IDL，新游戏零代码）→ 工具执行（Lightweight 档：跳 AOP 打点与失败 trace_ref，不改决策）→ Reflex 生命周期（prepare → execute → finish，与标准唤醒共用同一套规格与通用上下文）；trace 按 3 秒抽样，变化帧 / 脚本自标 `needs_reflection` / 错误帧额外落盘并推 SSE；三条硬前提：input topic 同步不排队不重试、会话表封在宿主私有字段、监督者以模式位为唯一期望态只补不复活 | 五段主链路 / 脚本+小脑+大脑三层 / 三型关键帧 / 载体分工 | 02-Agent运行时 |
+| [ai-orz-reflex.html](./ai-orz-reflex.html) | 组件级 | 专注模式：上行刺激（有界 512、满则丢最旧的开放结构）→ 来源分流纯函数（三来源→旁路大脑，其余→脚本快反射）→ 常驻 tick 会话（一轮 drain 一批积压帧、单帧异常隔离）→ 动态脚本 `decide` **每批唯一决策**（一拍积压帧整批输入、动作列表输出；必要时把小脑 / 战术脑当子调用问：答案回填同批重放、超时走兜底动作（战术脑＝Agent 自己的大脑模型同步单次零工具，失败强制退回小脑））→ 协议查表把 `action_key` 翻译成输入步骤（声明式 IDL，新游戏零代码）→ 工具执行（Lightweight 档：跳 AOP 打点与失败 trace_ref，不改决策）→ Reflex 生命周期（prepare → execute → finish，与标准唤醒共用同一套规格与通用上下文）；trace 按 3 秒抽样，变化帧 / 脚本自标 `needs_reflection` / 错误帧额外落盘并推 SSE；三条硬前提：input topic 同步不排队不重试、会话表封在宿主私有字段、监督者以模式位为唯一期望态只补不复活 | 五段主链路 / 四档决策阶梯 act·cerebellum·tactic·brain / 三型关键帧 / 载体分工 | 02-Agent运行时 |
 | [ai-orz-memory.html](./ai-orz-memory.html) | 组件级 | 四层记忆（Core / Working / Short / Long）+ 两条 JSONL（writer + 旁车索引）+ 融合分排序 + 短期记忆索引分层 + 睡眠沉淀（图谱 / 技能 / Soul 三层归位） | 四层记忆 / 存储面 / 检索与沉淀 | 03-记忆系统 |
 | [ai-orz-ontology.html](./ai-orz-ontology.html) | 组件级 | 受控词表 TBox + 属性定义与门闩 + 骨架三元组 + 漂移与有效性治理（口径与现网 `get_ontology_drift_dashboard` / `get_property_effectiveness` 同源） | 读侧链路 / 写入门闩 / 治理面 | 00-总览与架构 |
 | [ai-orz-org-federation.html](./ai-orz-org-federation.html) | 组件级 | 多级组织 + UserRole 并查集继承 + JWT 双模式 + 身份凭证 + 配对码建联与跨组织签名 | 组织与角色 / 认证与凭证 / 联邦组网 | 01-组织与权限 |
@@ -1637,3 +1637,52 @@ frontend 几何：`properCrossings=0 / resolvedCrossovers=1 / maxBends=3 / route
 **既有腐坏登记（本轮未修，如实记录）**：`diagrams-sync-r16/infra/candidate.json` 的 16 个节点坐标与仓内产物**全部不等**（母本 revision `1664ec22`，远早于产物），`diagrams-sync-r29/{frontend,task-project}` 的 `pages` 节点 size 差 32px（`96` vs `64`）。⇒ 这三张图本轮判「不刷」，其母本与产物不对齐的问题**留到下次真需刷这三张时必须先做 4.0 对齐或逆向重建**，不得直接拿现存母本重编译（会静默回滚布局）。
 
 **未做人眼视觉复核**：只跑自动化四道门禁 + 回读 `composition.metrics`。
+
+### 2026-12-16 增量同步（1 张重渲染：reflex，revision → `1d92fbf7`）
+
+**触发**：PR #30 追加批新增 `route=tactic`（战术脑：Agent 自己的大脑模型同步单次零工具），决策链从「脚本 + 小脑 + 大脑三层」变成 **act / cerebellum / tactic / brain 四档阶梯**。这是 `ai-orz-reflex.html` 承载域的**形态级变更**（新增一档决策去向 + 一条失败降级链），而该图 evidence 路径只引用了 `reflex_decision.rs` 一个文件 ⇒ 只做 `nodes{}` 求交会得到 touched=1 但看不出「少画了一档」。
+
+**求交矩阵（基数 = PR 全量 19 路径：`origin/main...HEAD` 8 + 工作区未提交 11）**
+
+| 图 | touched | 档位 | 一句话理由 |
+|---|---:|---|---|
+| `ai-orz-reflex.html` | 1 | **真需刷** | 命中 `src/service/domain/runtime/reflex_decision.rs`（+257/−19，新增 `ask_tactic_brain` / `ask_cerebellum_forced` / `parse_tactic_pick`）；且本批正是该图承载域的形态级变更——旧的「两级补位」卡片只写了 cerebellum / brain，没有 tactic 这一档 |
+| `ai-orz-think-path.html` | 1 | 抽象层不符 / 不刷 | 命中 `src/service/dal/agent/builder/default.rs`（reflex_tail 提示词 +4/−2，属 Prompt 文案）；该图讲的是通用思考链路（唤醒 → 小脑决策点 → 注入 → 预算 → 图引擎 → 落盘），reflex 的 route 档位是另一张图的承载域。内容层复核：图内 0 处 `tactic`、0 处 `两级补位`，「四档」唯一命中是 memory 的「四档 4:3:2:1 阶梯已退场」历史说明，与本次无关 |
+| `ai-orz-tool-context.html` | 1 | 不刷 | 命中 `common/src/models/identity_credentials.rs`，属上一批（AMan 的敏感值判定）；该图讲身份凭据四层流转，「敏感」字样计数 0 |
+| `ai-orz-tools.html` | 1 | 不刷 | 命中 `src/pkg/tool_registry/http.rs`，同上批；图讲 CoreTool 三协议路由 + 工具壳 + 凭据 + 授权，「敏感」字样计数 0 |
+| 其余 16 张 | 0 | 不刷 | 领域理由见下：`a2a` / `data-model` / `org-federation` / `testing`（结构层无涉）、`aop`（新增 sys_warn 走既有 AOP 通道）、`architecture`（总图只到域级：小脑/决策脚本各 1 行概括，档位属组件级细节）、`frontend`（本批零前端改动）、`infra` / `stats` / `schedule` / `search` / `ontology`（零涉及）、`memory`（记忆系统，本批不动）、`messaging`（入站路由；小脑相关性门是另一条链路）、`task-project`（任务/项目）、`voice-call`（语音）、`tool-context`（见上） |
+
+**touched=0 的两问回答（针对 reflex 图，虽 touched=1，但「遗漏的是内容层」同理适用）**
+1. 本批是否重写了该图承载域的形态？**是** —— 决策去向枚举从 4 值（act/cerebellum/brain/wait）扩到 5 值（+tactic），并新增一条「战术脑失败 → 强制小脑」的降级链。
+2. 该图 evidence revision 距 HEAD 多远？旧 revision `241dc1a4`（2026-12-09），距 HEAD 跨 **7 批**实质改动（PR #27 / #28 / #29 / #30 各批 + 本批），且不在 `origin/main` 祖先链上（锚点游离）。
+
+**重渲染内容（语义增量 vs 语义零变更）**
+
+本次是**语义增量**（不是纯文案重排）：
+- `meta.subtitle`：三层描述 → 四档阶梯 + 「战术脑＝Agent 自己的大脑模型同步单次零工具、失败强制退回小脑」；
+- 卡片 `脚本主路径与两级补位` → **`脚本主路径与四档决策阶梯（act / cerebellum / tactic / brain）`**，items 3 → 4 条（补 tactic 的调用形态与失败降级链；把「timeout_ms 只约束小脑」写进第 4 条）；
+- 视图 note：`① 五段主链路` 与 `② 快慢双环` 各补一句「cerebellum / tactic 都是脚本发起的同步子调用」。
+
+**组件 / 连线零变更**：16 组件、15 连线、15 卡片数与基线逐项相等（`tactic` 是脚本的一个 route 去向，不是新组件——它在 `decision` 组件内部按 route 分派，画成组件会把「一次决策」拆成两条链路，收益为负）。
+
+**门禁（逐项 exit code）**
+
+| 门禁 | exit | 实测 |
+|---|---:|---|
+| `archify validate architecture <candidate> --repo-root` | **0** | `ok … (9 artifact checks; composition showcase: 0 errors, 0 warnings)` |
+| `archify finalize … --browser-check --json` | **0** | `ok=true status=pass`；`gates={validate:pass, deliver:pass, check:pass, browser-check:pass}`；`diagnostics=0`；`browserCheck={requested:true, ran:true}` |
+| `archify check <out.html> --json`（产物自检） | **0** | `ok=true` |
+| `cmp` 重编译产物 vs 入库文件 | **0** | 逐字节一致（872,340 B / sha256 `62e51e3e76682440…`） |
+| 装产物后再 `archify check` | **0** | `ok=true` |
+
+**几何指标与基线逐项相等**（`properCrossings=0 / maxBends=3 / routesOverSuggestedBends=1 / maxStretch=1.164 / minSegmentPx=24 / ambiguousCorridors=0 / desktopReadabilityIssues=0 / minProjectedNodeTextPx=7.2336`）——只改文本，不动坐标，所以逐项相同是预期结果，不是巧合。
+
+**母本出处与自洽自证（按本文件开头两条路径的第 1 条）**
+- 母本：`workspace/diagram-sources/ai-orz-reflex.candidate.json`（2026-12-13 那轮回填的官方母本），改动前先做**前置对齐**：用它原样重编译一次，产出与 `HEAD:docs/diagrams/ai-orz-reflex.html` `cmp` **逐字节一致**（871,076 B / `63c250f2f6ba…`）⇒ 母本没落后于产物，可以直接在其上改字段；
+- 改完后母本已**同步回 `diagram-sources`**（下次重编译不会静默回滚本次改动）。
+
+**入口三处已同步**：`docs/index.html`（reflex 卡片 desc）、`docs/ARCHITECTURE.md`（专题图 1 行）、本文件（清单 1 行 + 本节）。
+
+**未做人眼视觉复核**：只跑自动化四道门禁 + 回读 `composition.metrics`。
+
+**既有腐坏登记（本轮未修，如实记录）**：20 张图中有 16 张的 evidence `revision` 不在 `origin/main` 祖先链上（`git merge-base --is-ancestor` exit 1），含本轮刷的 reflex（旧 `241dc1a4`）。这些锚点已游离，属既存问题，不在本批范围。
