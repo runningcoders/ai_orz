@@ -7,7 +7,7 @@
 > 覆盖三个层：`A-设计`（为什么）· `B-落地方案`（要去哪）· `C-知识`（是什么）。
 > 机器可读版见 `INDEX.json`；Agent 实现需求请从 `docs/AGENT_GUIDE.md` 进入。
 
-**合计 686 篇 / 14,546,857 B**，分布于 15 个模块。
+**合计 687 篇 / 14,556,072 B**，分布于 15 个模块。
 
 ## 模块概览
 
@@ -15,11 +15,11 @@
 |---|---:|---:|---:|---:|---:|
 | [00-总览与架构](#00-总览与架构) | 0 | 2 | 35 | 37 | 652,418 |
 | [01-组织与权限](#01-组织与权限) | 4 | 7 | 36 | 47 | 906,320 |
-| [02-Agent运行时](#02-agent运行时) | 11 | 18 | 19 | 48 | 1,339,538 |
+| [02-Agent运行时](#02-agent运行时) | 12 | 18 | 19 | 49 | 1,347,468 |
 | [03-记忆系统](#03-记忆系统) | 1 | 4 | 13 | 18 | 385,379 |
 | [04-对话与消息](#04-对话与消息) | 8 | 9 | 21 | 38 | 916,405 |
 | [05-任务与项目](#05-任务与项目) | 7 | 11 | 53 | 71 | 1,289,911 |
-| [06-工具与技能](#06-工具与技能) | 12 | 14 | 52 | 78 | 1,843,728 |
+| [06-工具与技能](#06-工具与技能) | 12 | 14 | 52 | 78 | 1,845,013 |
 | [07-外部Agent(A2A)](#07-外部agenta2a) | 3 | 3 | 20 | 26 | 515,641 |
 | [08-搜索](#08-搜索) | 5 | 10 | 21 | 36 | 853,895 |
 | [09-统计与监控](#09-统计与监控) | 3 | 6 | 8 | 17 | 299,745 |
@@ -146,7 +146,7 @@
 
 ### 02-Agent运行时
 
-#### A 设计（design，11 篇）
+#### A 设计（design，12 篇）
 
 | # | 页面 | 状态 | 字节 |
 |---:|---|---|---:|
@@ -154,13 +154,14 @@
 | 2 | [决策型策略设计（策略引擎承载小脑场景）](<02-Agent运行时/A-设计/cerebellum_decision_strategy_design.md>) | 现行 | 24,633 |
 | 3 | [思考循环中的新输入收集与意图回退设计（可中断唤醒）](<02-Agent运行时/A-设计/inbox_poll_and_intent_revision_design.md>) | 现行 | 28,424 |
 | 4 | [意图感知两阶段唤醒设计](<02-Agent运行时/A-设计/intent_aware_two_stage_awaken_design.md>) | 已废弃 | 27,455 |
-| 5 | [运行时数据总线设计（收集、移交与写穿）](<02-Agent运行时/A-设计/runtime_data_bus_design.md>) | 现行 | 15,829 |
-| 6 | [Runtime Domain 设计](<02-Agent运行时/A-设计/runtime_design.md>) | 现行 | 143,315 |
-| 7 | [Runtime Domain 推进路线图](<02-Agent运行时/A-设计/runtime_domain_roadmap.md>) | 已废弃 | 31,664 |
-| 8 | [思考生命周期设计（Think Lifecycle）](<02-Agent运行时/A-设计/think_lifecycle_design.md>) | 现行 | 43,584 |
-| 9 | [思考图引擎改造设计（Awaken 主思考路径节点化）](<02-Agent运行时/A-设计/thinking_graph_engine_design.md>) | 落地中 | 10,531 |
-| 10 | [Agent 思考运行时 + 策略引擎设计](<02-Agent运行时/A-设计/thinking_task_policy_engine_design.md>) | 现行 | 47,942 |
-| 11 | [两阶段唤醒 Prompt 追加化与前缀缓存设计](<02-Agent运行时/A-设计/two_stage_append_only_prompt_design.md>) | 现行 | 24,690 |
+| 5 | [Reflex 四档决策阶梯设计（策略 → 小脑 → 战术脑 → 战略脑）](<02-Agent运行时/A-设计/reflex_four_tier_decision_design.md>) | 现行 | 7,930 |
+| 6 | [运行时数据总线设计（收集、移交与写穿）](<02-Agent运行时/A-设计/runtime_data_bus_design.md>) | 现行 | 15,829 |
+| 7 | [Runtime Domain 设计](<02-Agent运行时/A-设计/runtime_design.md>) | 现行 | 143,315 |
+| 8 | [Runtime Domain 推进路线图](<02-Agent运行时/A-设计/runtime_domain_roadmap.md>) | 已废弃 | 31,664 |
+| 9 | [思考生命周期设计（Think Lifecycle）](<02-Agent运行时/A-设计/think_lifecycle_design.md>) | 现行 | 43,584 |
+| 10 | [思考图引擎改造设计（Awaken 主思考路径节点化）](<02-Agent运行时/A-设计/thinking_graph_engine_design.md>) | 落地中 | 10,531 |
+| 11 | [Agent 思考运行时 + 策略引擎设计](<02-Agent运行时/A-设计/thinking_task_policy_engine_design.md>) | 现行 | 47,942 |
+| 12 | [两阶段唤醒 Prompt 追加化与前缀缓存设计](<02-Agent运行时/A-设计/two_stage_append_only_prompt_design.md>) | 现行 | 24,690 |
 
 #### B 落地方案（plan，18 篇）
 
@@ -400,7 +401,7 @@
 | 5 | [技能系统设计文档](<06-工具与技能/A-设计/skill_design.md>) | 已废弃 | 31,507 |
 | 6 | [技能导入方式扩展与统一导入框架设计](<06-工具与技能/A-设计/skill_import_methods_design.md>) | 草案 | 21,674 |
 | 7 | [技能系统增强（tag 过滤 + 技能包 + 唤醒注入）设计](<06-工具与技能/A-设计/skill_system_enhancement_design.md>) | 已废弃 | 11,633 |
-| 8 | [共享工具凭据增强器设计（MCP / HTTP 工具接入身份凭证体系）](<06-工具与技能/A-设计/tool_credential_requirement_design.md>) | 现行 | 56,092 |
+| 8 | [共享工具凭据增强器设计（MCP / HTTP 工具接入身份凭证体系）](<06-工具与技能/A-设计/tool_credential_requirement_design.md>) | 现行 | 56,806 |
 | 9 | [ai_orz 工具模块设计与开发总结](<06-工具与技能/A-设计/tool_design.md>) | 已废弃 | 76,360 |
 | 10 | [工具输出三分边界设计（运行时输出 / 最终结果 / 产物）](<06-工具与技能/A-设计/tool_output_boundary_design.md>) | 现行 | 13,962 |
 | 11 | [工具壳与子命令设计（HTTP / MCP 一壳多 action）](<06-工具与技能/A-设计/tool_shell_subcommand_design.md>) | 现行 | 18,980 |
@@ -448,7 +449,7 @@
 | 17 | [pkg/authorization 工具授权系统（拦截门 + 审批状态机 + 工具执行融合）](<06-工具与技能/C-知识/pkg/authorization 工具授权系统（拦截门 + 审批状态机 + 工具执行融合）/pkg/authorization 工具授权系统（拦截门 + 审批状态机 + 工具执行融合）.md>) | 13,773 |
 | 18 | [pkg 基建统一](<06-工具与技能/C-知识/pkg 基建统一.md>) | 11,374 |
 | 19 | [sync_seed_skill 预置技能同步工具（运行期数据目录增量导入）](<06-工具与技能/C-知识/sync_seed_skill 预置技能同步工具（运行期数据目录增量导入）/sync_seed_skill 预置技能同步工具（运行期数据目录增量导入）.md>) | 8,975 |
-| 20 | [共享工具凭据增强器](<06-工具与技能/C-知识/共享工具凭据增强器.md>) | 48,217 |
+| 20 | [共享工具凭据增强器](<06-工具与技能/C-知识/共享工具凭据增强器.md>) | 48,788 |
 | 21 | [共享工具凭据增强器：类型级需求声明 + domain 编排注入 + check 单次实例](<06-工具与技能/C-知识/共享工具凭据增强器：类型级需求声明 + domain 编排注入 + check 单次实例/共享工具凭据增强器：类型级需求声明 + domain 编排注入 + check 单次实例.md>) | 15,540 |
 | 22 | [内置工具](<06-工具与技能/C-知识/内置工具.md>) | 22,278 |
 | 23 | [内置工具系统（框架层）](<06-工具与技能/C-知识/内置工具系统.md>) | 18,968 |
