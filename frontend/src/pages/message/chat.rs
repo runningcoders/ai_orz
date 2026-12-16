@@ -603,7 +603,10 @@ pub fn MessageChat(project: Option<String>) -> Element {
     // `peek` 而非 `read`：本闭包会在 `use_effect` 里同步执行，`read` 会把 `auth`
     // 注册成 effect 依赖——登录态探活回填会重跑 effect，误把当前 tab 重置。
     let load_project_page = move |(kind, status, page): (ProjectKind, Option<i32>, usize)| {
-        let my_id = filter_request_id() + 1;
+        // `peek` 而非 `filter_request_id()`：本闭包会在 `use_effect` 里同步执行，
+        // 普通读取会把 request_id 注册成 effect 依赖——随后 set 自增会再次触发
+        // effect，形成「effect → 请求 → 写 id → effect」死循环（请求风暴 + 白屏）。
+        let my_id = *filter_request_id.peek() + 1;
         filter_request_id.set(my_id);
         projects.set(Vec::new());
         project_page.set(page);
@@ -2366,9 +2369,9 @@ mod project_kind_filter_tests {
         );
         // 唯一竞态守卫入口：切 tab / 翻页 / 首屏共用
         assert_eq!(
-            src.matches("filter_request_id() + 1").count(),
+            src.matches("filter_request_id.peek() + 1").count(),
             1,
-            "请求应统一走 load_project_page 的单点竞态守卫"
+            "请求应统一走 load_project_page 的单点竞态守卫（peek 读，避免 effect 依赖自循环）"
         );
         // 首屏/初始化不得把 auth 注册成 use_effect 依赖（否则登录态探活重跑 effect）
         assert!(
