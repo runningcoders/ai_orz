@@ -1706,13 +1706,15 @@ async fn c4_1_c4_2_two_calls_share_project_but_own_tasks(pool: SqlitePool) {
         common::constants::reflex::reflex_project_name(&agent_id),
         "项目名必须是 `Reflex · {{agent_id}}`"
     );
-    // `tags` 在 PO 里是 JSON 字符串，不是 `Vec`：用包含判断（够用且不引入解析）
+    // 项目类型由持久化列 kind 决定；tags 回归纯用户标签，不再承担类型判据
+    assert_eq!(
+        reflex_project.po.kind,
+        common::enums::ProjectKind::Reflex,
+        "项目类型必须为 Reflex（scheduler 停滞巡检豁免的判据）"
+    );
     assert!(
-        reflex_project
-            .po
-            .tags
-            .contains(common::constants::reflex::REFLEX_PROJECT_TAG),
-        "项目必须带 reflex tag（scheduler 停滞巡检豁免的判据），实际: {}",
+        reflex_project.po.get_tags().is_empty(),
+        "反射项目创建不应写入 reflex 标签，实际 tags: {}",
         reflex_project.po.tags
     );
 }
