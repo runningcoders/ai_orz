@@ -56,7 +56,7 @@ DAL/Domain 层 (业务逻辑)
 **核心机制要点：**
 
 1. **STRICT 表模式强制开启**：所有 `CREATE TABLE` 末尾必须加 `STRICT;`，SQLite 强制校验列类型；未开启时即使 NOT NULL 列 sqlx 也推断为 `Option<T>`，导致大面积类型不匹配。TEXT NOT NULL 默认 `''`，INTEGER NOT NULL 默认 `0`。
-2. **枚举 i32 类型安全映射五件套**：`#[repr(i32)]`（整数表示）+ `#[derive(sqlx::Type)]`（sqlx 识别）+ `#[sqlx(type_name = "INTEGER")]`（数据库类型匹配）+ `From<i32>` + `From<i64>`（SQLite 默认返回 i64）。严禁加 `#[sqlx(rename_all = "lowercase")]`——这是字符串枚举专用，会导致解析失败。前端 WASM 侧用 `#[cfg(feature = "sqlx")]` 条件编译隔离。
+2. **持久化枚举两类合法形态**：① 整数枚举五件套：`#[repr(i32)]`（整数表示）+ `#[derive(sqlx::Type)]`（sqlx 识别）+ `#[sqlx(type_name = "INTEGER")]`（数据库类型匹配）+ `From<i32>` + `From<i64>`（SQLite 默认返回 i64）；严禁给整数枚举加 `#[sqlx(rename_all = ...)]`（会导致 sqlx 按字符串解析而报错）。② 字符串枚举（TEXT 列，如 `ProjectKind` / `CredentialKind`）：**不加 `#[repr]`** + `#[derive(sqlx::Type)]` + `#[sqlx(rename_all = "snake_case")]`（与 `#[serde(rename_all = "snake_case")]` 同口径，DB 值 = API 值）；不可用值时解码直接报错，不静默回退。前端 WASM 侧用 `#[cfg(feature = "sqlx")]` 条件编译隔离。
 3. **查询宏三要素一致**：列数、`?` 占位符数、绑定参数数三者必须完全一致。INSERT 末尾字段禁止多余逗号（会生成多余占位符报 16 values for 15 columns）。SQLite 关键字（status/role/message_type/assignee_type）作为列名必须用**双引号**转义：`"status"`，否则报 no such column。
 4. **FTS5 全文检索工程链路**：每个实体对应 `{实体}_fts` 虚拟表（`USING fts5(... tokenize='trigram')`），外部内容模式 `content='源表名' content_rowid='rowid'`。三触发器自动同步：INSERT 直接插入；UPDATE 先 DELETE 旧再 INSERT 新；DELETE 用 `skills_fts(skills_fts, rowid, ...)` 语法。用户关键词必须走 `escape_fts5_keyword` 转义（双引号包裹短语匹配），禁止直接拼接。trigram 分词器 3 字符以下无法命中，属于已知限制。
 5. **.sqlx 离线查询缓存与 CI 构建**：修改 SQL 查询后必须重新生成 `.sqlx/` 目录下的 query-*.json 缓存文件；缓存纳入 git 版本控制，CI 走离线编译不需要连接数据库。初始化顺序严格 DAO→DAL→Domain，否则 Option::unwrap() on None panic。sqlx::test 宏每个测试自动创建独立 sqlite::memory: 内存库、自动运行迁移、测试结束自动销毁，完全隔离无污染。
@@ -64,8 +64,8 @@ DAL/Domain 层 (业务逻辑)
 ## §4 硬约束与红线
 
 1. **所有建表必须 STRICT**：新增迁移文件 `CREATE TABLE` 遗漏 STRICT 为一级红线，会导致 sqlx 可空性全盘推断错误。
-2. **枚举五件套缺一不可**：新增持久化枚举缺任何一件（repr/Type/type_name/From<i32>/From<i64>）直接编译失败或运行时枚举解码失败。
-3. **禁止 rename_all = "lowercase" 给整数枚举**：给 i32 枚举加字符串 rename_all 会导致 sqlx 期望解析字符串而非整数，触发 "invalid value 0 for enum" 错误。
+2. **枚举形态与派生齐备**：新增持久化枚举必须明确选形态——整数枚举齐备 `repr(i32)` / `Type` / `type_name = "INTEGER"` / `From<i32>` / `From<i64>`；字符串枚举（TEXT）必须**不带 repr** 且同时派生 `Type`、`sqlx(rename_all = "snake_case")`、`serde(rename_all = "snake_case")`，缺项直接编译失败或运行时枚举解码失败。
+3. **整数/字符串枚举的 rename 规则不可混用**：整数枚举加 `sqlx(rename_all)` 会按字符串解析报 `invalid value 0 for enum`；字符串枚举漏 `sqlx(rename_all = "snake_case")` 则按变体名（PascalCase）匹配、与落库 snake_case 不一致。
 4. **SQL 关键字必须双引号转义**：status/role/assignee_type/message_type 作为列名遗漏双引号会报 "no such column"，改完必须重新生成 .sqlx 缓存。
 5. **软删除默认 AND "status" != 0**：所有 find_by_id/list_by_*/count_* 查询遗漏软删除过滤属于数据正确性红线，测试会断言删除后查不到。
 6. **FTS5 禁止 LIKE 关键词搜索**：全文搜索必须走 FTS5 MATCH + BM25，用 LIKE 属于性能红线。

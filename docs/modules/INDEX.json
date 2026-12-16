@@ -3,7 +3,7 @@
   "schema": 1,
   "note": "机器可读知识库索引，由 `make wiki-index` 重建，请勿手工编辑。path 相对 docs/modules/；status 只从文档显式信号推导，未标注表示需人工确认。",
   "total": 687,
-  "total_bytes": 14556072,
+  "total_bytes": 14557857,
   "modules": [
     {
       "id": "00-总览与架构",
@@ -2497,7 +2497,7 @@
           "path": "05-任务与项目/C-知识/项目 CRUD 操作.md",
           "name": "项目 CRUD 操作",
           "title": "项目 CRUD 操作",
-          "bytes": 20431
+          "bytes": 20471
         },
         {
           "tier": "C-知识",
@@ -2511,7 +2511,7 @@
           "path": "05-任务与项目/C-知识/项目处理器.md",
           "name": "项目处理器",
           "title": "项目处理器",
-          "bytes": 22202
+          "bytes": 22347
         },
         {
           "tier": "C-知识",
@@ -3700,7 +3700,7 @@
           "path": "08-搜索/C-知识/SQLite + SQLx 0.8 存储工程规范：STRICT 表模式 + FTS5 全文检索 + 枚举 i32 类型安全 + .sqlx 离线构建 + sqlx::test 隔离/SQLite + SQLx 0.8 存储工程规范：STRICT 表模式 + FTS5 全文检索 + 枚举 i32 类型安全 + .sqlx 离线构建 + sqlx::test 隔离.md",
           "name": "SQLite + SQLx 0.8 存储工程规范：STRICT 表模式 + FTS5 全文检索 + 枚举 i32 类型安全 + .sqlx 离线构建 + sqlx::test 隔离",
           "title": "SQLite + SQLx 0.8 存储工程规范：STRICT 表模式 + FTS5 全文检索 + 枚举 i32 类型安全 + .sqlx 离线构建 + sqlx::test 隔离",
-          "bytes": 7452
+          "bytes": 8067
         },
         {
           "tier": "C-知识",
@@ -6151,7 +6151,7 @@
           "path": "13-数据模型/C-知识/项目管理.md",
           "name": "项目管理",
           "title": "项目管理（数据模型层）",
-          "bytes": 21355
+          "bytes": 22340
         },
         {
           "tier": "C-知识",
