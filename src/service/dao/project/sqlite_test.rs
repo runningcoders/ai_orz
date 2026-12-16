@@ -626,3 +626,108 @@ async fn test_search_projects_workflow_guidance(pool: SqlitePool) -> Result<()> 
     assert_eq!(results2.len(), 1);
     Ok(())
 }
+
+/// 搜索路径（FTS5 MATCH 与短词 LIKE 兜底）应同样应用 `kind` 类型过滤；
+/// 类型只看 `projects.kind` 列，tag/名字不再决定类型。
+#[sqlx::test]
+async fn test_search_projects_filters_by_kind(pool: SqlitePool) -> Result<()> {
+    use crate::service::dao::project::ProjectQuery;
+    use common::constants::reflex::{REFLEX_PROJECT_NAME_PREFIX, REFLEX_PROJECT_TAG};
+    use common::enums::ProjectKind;
+
+    let dao = init_test_env();
+    let ctx = new_ctx("test-user", pool);
+
+    let normal = create_searchable_project(
+        "Shared Searchable Normal",
+        "共用语料 shareddesc",
+        None,
+        None,
+        "user1",
+    );
+    // 带 reflex 标签但 kind 仍是 Normal：tag 不再决定项目类型
+    let mut tagged_normal = create_searchable_project(
+        "Shared Searchable TagOnly",
+        "共用语料 shareddesc",
+        None,
+        None,
+        "user1",
+    );
+    tagged_normal.tags = serde_json::to_string(&vec![REFLEX_PROJECT_TAG.to_string()]).unwrap();
+    // 反射项目：只由 kind 列决定，带名字前缀只是为了覆盖展示命名约定
+    let mut reflex = create_searchable_project(
+        &format!("{REFLEX_PROJECT_NAME_PREFIX}Shared Searchable Reflex"),
+        "共用语料 shareddesc",
+        None,
+        None,
+        "user1",
+    );
+    reflex.kind = ProjectKind::Reflex;
+    reflex.tags = serde_json::to_string(&vec!["game".to_string()]).unwrap();
+    dao.insert(ctx.clone(), &normal).await?;
+    dao.insert(ctx.clone(), &tagged_normal).await?;
+    dao.insert(ctx.clone(), &reflex).await?;
+
+    // FTS5 MATCH 路径（英文词元 >=3 字符）
+    let reflex_fts = dao
+        .search_projects(
+            ctx.clone(),
+            ProjectSearch {
+                keyword: Some("Searchable".to_string()),
+                filters: ProjectQuery {
+                    kind: Some(ProjectKind::Reflex),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert_eq!(reflex_fts.len(), 1, "只有 kind=reflex 的项目归为 Reflex");
+    assert_eq!(reflex_fts[0].0.id, reflex.id);
+
+    let normal_fts = dao
+        .search_projects(
+            ctx.clone(),
+            ProjectSearch {
+                keyword: Some("Searchable".to_string()),
+                filters: ProjectQuery {
+                    kind: Some(ProjectKind::Normal),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert_eq!(
+        normal_fts.len(),
+        2,
+        "带 reflex tag 但 kind=normal 的项目仍归 Normal"
+    );
+    assert!(
+        normal_fts
+            .iter()
+            .all(|(po, _)| po.id != reflex.id && po.kind == ProjectKind::Normal)
+    );
+
+    // 短词 LIKE 兜底路径（2 字中文词元 <3 字符）
+    let reflex_like = dao
+        .search_projects(
+            ctx,
+            ProjectSearch {
+                keyword: Some("共用".to_string()),
+                filters: ProjectQuery {
+                    kind: Some(ProjectKind::Reflex),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert_eq!(reflex_like.len(), 1, "LIKE 路径同样应按 kind 过滤");
+    assert_eq!(reflex_like[0].0.id, reflex.id);
+    assert!(
+        reflex_like.iter().all(|(_, rank)| rank.is_none()),
+        "LIKE 兜底命中不带 BM25 rank"
+    );
+    Ok(())
+}
