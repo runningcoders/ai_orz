@@ -55,7 +55,7 @@
 | [ai-orz-memory.html](./ai-orz-memory.html) | 组件级 | 四层记忆（Core / Working / Short / Long）+ 两条 JSONL（writer + 旁车索引）+ 融合分排序 + 短期记忆索引分层 + 睡眠沉淀（图谱 / 技能 / Soul 三层归位） | 四层记忆 / 存储面 / 检索与沉淀 | 03-记忆系统 |
 | [ai-orz-ontology.html](./ai-orz-ontology.html) | 组件级 | 受控词表 TBox + 属性定义与门闩 + 骨架三元组 + 漂移与有效性治理（口径与现网 `get_ontology_drift_dashboard` / `get_property_effectiveness` 同源） | 读侧链路 / 写入门闩 / 治理面 | 00-总览与架构 |
 | [ai-orz-org-federation.html](./ai-orz-org-federation.html) | 组件级 | 多级组织 + UserRole 并查集继承 + JWT 双模式 + 身份凭证 + 配对码建联与跨组织签名 | 组织与角色 / 认证与凭证 / 联邦组网 | 01-组织与权限 |
-| [ai-orz-task-project.html](./ai-orz-task-project.html) | 组件级 | TaskStatus 六态（含 PendingReview=5）+ 验收闭环 + dependencies DAG（`DependencyReadiness` 单一口径：pending/stale 分箱，创建时未就绪不派发、就绪后按任务去重补发）+ execution_plan / result 增量 + Project 五字段注入；看板/工作台落 `frontend/src/pages/workspace/`（三栏布局 + 固定席位场，`WorkspaceView` 四变体）| 任务状态机 / DAG 与唤醒 / 项目聚合 | 05-任务与项目 |
+| [ai-orz-task-project.html](./ai-orz-task-project.html) | 组件级 | TaskStatus 六态（含 PendingReview=5）+ 验收闭环 + dependencies DAG（`DependencyReadiness` 单一口径：pending/stale 分箱，创建时未就绪不派发、就绪后按任务去重补发）+ execution_plan / result 增量 + Project 五字段注入 + `projects.kind` 项目类型字段（创建时定、更新接口不改，停滞巡检与专注工作区判据一律按 kind，不再靠名字前缀 / tag 猜）；入口先做承接 Agent 存在性校验（拒绝即零落库）；唤醒门闩判定外置成策略脚本（缺失或出错一律放行并告警）；看板/工作台落 `frontend/src/pages/workspace/`（三栏布局 + 固定席位场，`WorkspaceView` 四变体）| 任务状态机 / DAG 与唤醒 / 项目聚合 | 05-任务与项目 |
 | [ai-orz-messaging.html](./ai-orz-messaging.html) | 组件级 | 渠道入站归一化 → 路由策略（含回复仲裁与协作压力）→ 入站过滤（规则门 + 小脑相关性门，渠道无关）→ MessageDomain（builder / delivery）→ 出站媒体分类（MIME 单点判定 / 超限跳过）→ 附件字节流与正文引用 → DAL/DAO → SSE 与唤醒；读侧收窄一律下推 SQL（对话页左栏项目列表同口径：类型 + 状态过滤与分页全部下推，前端筛会让分页与总数失真）| 入站与路由 / 编排与投递 / 存储与唤醒 | 04-对话与消息 |
 | [ai-orz-a2a.html](./ai-orz-a2a.html) | 组件级 | Agent Card + JSON-RPC 四方法 + 协议映射与回调 + 30s 轮询兜底 + 联邦签名 | 协议入口 / 结果与兜底 / 联邦与长连接 | 07-外部Agent(A2A) |
 | [ai-orz-search.html](./ai-orz-search.html) | 组件级 | FTS5 全文 + 向量检索 + 图谱遍历三路召回 + 属性精确过滤 + `ids` 直取与 `include_retired` / `include_history` 受控出口 + 融合排序唯一入口与种子推荐双路径 | 工具入口 / 三路召回 / 存储面 | 08-搜索 |
@@ -1757,3 +1757,46 @@ frontend 几何：`properCrossings=0 / resolvedCrossovers=1 / maxBends=3 / route
 - ⚠️ **仍在**：20 张中 16 张 evidence `revision` 不在 `origin/main` 祖先链上（既有问题，非本批引入）。本轮刷的三张已把 `revision` 指到本批代码笔 `87eb2c94`（已推送、真实存在）。
 
 - **新 `revision` = `87eb2c94b6993d40de1597869f74d9641f4c4890`**（本批最后一笔代码/文档提交，已推送 origin，validate 的 `repository-evidence` 已核）。
+
+### 2026-12-17 增量同步（2 张重渲染：task-project / schedule，revision → `1c06dc76`）
+
+**前置对齐（本轮最关键的一步）**：台账记这两张的母本「不可用」（`diagrams-sync-r33/task-project` diff 47.64%、`diagrams-sync-r32/schedule` diff 48.6%）。实测复核发现落后的是那两版**中间稿**，而 `work/cards-concision/out/{task-project,schedule}/candidate.json`（2026-11-29 卡片收口批）原样重编译与入库产物 `cmp` **逐字节一致**（884,912 / 866,813 B 两侧相等）⇒ 母本没落后于已交付产物，可在其上改字段重编译，不需要 HTML 逆向重建。
+
+| 图 | 全量 touched | 46e93b03..HEAD 命中 | 档位 | 一句话理由 |
+|---|---|---|---|---|
+| ai-orz-task-project.html | 2 | 6 | **真需刷** | 命中 `src/models/project.rs`（新增 `ProjectPo.kind`）与 `src/consumer/scheduler.rs`（停滞巡检改按 `kind == Reflex` 判，删掉名字前缀 / tag 双启发式）；另命中 `wake_gate_policy.rs`（门闩判定整体外置成策略脚本，本文件只剩「查库事实 → 脚本输入 → 翻译跳过原因」）、`workspace/mod.rs`（工作台十一模块化）、`think_loop.rs`、`router.rs`。图承载域的**类型判据**换代，不是调用签名级适配 |
+| ai-orz-schedule.html | 1 | 4 | **不刷（机械适配），仅前进 revision** | 唯一 PR 内命中 `src/consumer/scheduler.rs` 是同一文件里的**项目停滞巡检**分支，不是日程域逻辑；另三处命中为 `trigger_detail.rs` / `triggers.rs`（`trigger_type_text` 收到 `utils::status` 单点、行为文案改函数调用）与 `pkg/stats/collector.rs`（注册一行 `PolicyDecisionStatTable`）。日程图七张卡讲的四组参数 / occurrence 展开 / 派发队列 / 三分派 / DuckDB 留痕 / 读侧取舍**一条未变**（`common/src/schedule`、`cron_dispatch_queue.rs`、`cron_trigger.rs`、`dal|dao/cron_trigger*` 在 46e93b03..HEAD **零改动**）|
+
+**改动明细**
+- **task-project**：`meta.subtitle` 补 `projects.kind` 项目类型字段；`po` 副标 `SQLite 三表 · projects.kind`；`projectdomain` 副标补「kind 类型字段」；`gate` 副标改「脚本判定」并补证据 `src/pkg/policy/builtin_scripts.rs`；`cron` 副标改「project_followup · kind 判据」；`board` 补证据 `live_center.rs`。卡片 8 张不变，三张增条目：第 3 张改题「身份守卫 fail-closed：入口存在性 + 验收身份」并补入口守卫一条、第 7 张补门闩脚本化与「脚本缺失即放行并告警」、第 8 张改题「Project：五字段按需注入 + kind 类型字段」并补三条（kind 创建时定不可经更新接口变更 / 类型判据换代 / 向量载荷复用 `entity_type` 列）。组件 22 / 连线 28 / 视图 3 零变更。
+- **schedule**：`meta.repository.revision` 由 `46e93b03` 前进到 `1c06dc76`，**语义零变更**（组件 17 / 连线 16 / 卡片 7 / 视图 3 与文本逐字相同）。
+
+**几何指标与基线逐项对照（新产物对旧产物）**
+| 指标 | task-project 旧 → 新 | schedule 旧 → 新 |
+|---|---|---|
+| properCrossings | 0 → 0 | 0 → 0 |
+| maxBends | 2 → 2 | 3 → 3 |
+| routesOverSuggestedBends | 0 → 0 | 1 → 1 |
+| maxStretch | 1 → 1 | 1.34 → 1.34 |
+| minSegmentPx | 24 → 24 | 22.5 → 22.5 |
+| minInteriorSegmentPx | 156 → 156 | 54 → 54 |
+| ambiguousCorridors | 0 → 0 | 0 → 0 |
+| desktopReadabilityIssues | 0 → 0 | 0 → 0 |
+
+两张全部逐项相等（`schedule` 的 `1 条 3 弯道 / stretch 1.34` 是 2026-11-28 起的既有基线，非本轮引入）。体积：task-project 884,912 → **886,177** B（`0edc5a0e5ec2b7e0…`）；schedule 866,813 → 866,813 B、哈希变（`853e01529c784831…`，仅 revision 位）。
+
+**门禁（本地实测 exit code）**
+- 两张 `archify validate --repo-root` → 0（各 9 artifact checks、composition showcase 0 errors / 0 warnings）
+- 两张 `archify finalize --browser-check --out-dir <新目录>` → 0（validate / deliver / check / browser-check 四道 pass）
+- 装产物后 `archify check <入库文件>` → 0（ok=true）
+- 产物 vs 母本重编译 `cmp` → 0（两张逐字节一致）；`docs/diagrams/*.json` 收据 **0**
+
+**入口三处已同步**：`docs/diagrams/README.md`（清单 1 行 + 本节）、`docs/ARCHITECTURE.md`（导航行 + 图清单行）、`docs/index.html`（卡片 desc）。
+
+**未做人眼视觉复核**：以上结论全部来自自动几何度量与门禁 exit code。
+
+**既有腐坏登记（本轮核对与更新）**
+- ✅ **已核销**：`diagrams-sync-r33/task-project`（47.64%）与 `diagrams-sync-r32/schedule`（48.6%）的「母本不可用」欠账——实际可用母本是 `cards-concision/out/{task-project,schedule}`（前置对齐 `cmp` 逐字节一致），本轮据此重渲染，两张已与母本一致。台账里那两版中间稿的落后比例属**历史快照**，不再是当前障碍。
+- ⚠️ **仍在**：两张的旧 `revision` 均为 `46e93b03`（在 `origin/main` 祖先链上，距 HEAD 21 笔），本批统一前进到 `1c06dc76`。
+
+- **新 `revision` = `1c06dc764ba929703eb806f86b94aa0136106fe1`**（PR #30 分支已推送 HEAD，validate 的 `repository-evidence` 已核）。
