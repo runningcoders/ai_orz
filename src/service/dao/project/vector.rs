@@ -96,7 +96,11 @@ impl ProjectVectorDao for ProjectVectorDaoImpl {
 
 /// ProjectQuery → VectorFilter 白名单转译（转译下沉 DAO：哪些字段能下推只有本 DAO 知道）
 ///
-/// 白名单：owner_agent_id（与 payload.agent_id 同构）。
+/// 白名单：
+/// - owner_agent_id → AgentId（与 payload.agent_id 同构）
+/// - kind → EntityType（payload.entity_type 落的是 `ProjectKind::as_str()` 字符串，
+///   两端值域一致：`normal` / `reflex`）
+///
 /// 未覆盖字段（root_user_id / status_in / ids / keyword / pagination）由回业务表
 /// 过滤兜底；payload 未落 status，故 status_in 不下推。
 pub(crate) fn translate_filters(query: &ProjectQuery) -> Option<VectorFilter> {
@@ -106,6 +110,12 @@ pub(crate) fn translate_filters(query: &ProjectQuery) -> Option<VectorFilter> {
         conditions.push(VectorFilter::Eq(
             VectorField::AgentId,
             FilterValue::Str(owner_agent_id.clone()),
+        ));
+    }
+    if let Some(kind) = query.kind {
+        conditions.push(VectorFilter::Eq(
+            VectorField::EntityType,
+            FilterValue::Str(kind.as_str().to_string()),
         ));
     }
 
@@ -143,5 +153,35 @@ mod translate_tests {
             ..Default::default()
         };
         assert!(translate_filters(&q).is_none());
+    }
+
+    #[test]
+    fn test_translate_kind_into_entity_type() {
+        // kind 下推为 entity_type 等值（值与 ProjectPo::vector_payload 同源）
+        let q = ProjectQuery {
+            kind: Some(common::enums::ProjectKind::Reflex),
+            ..Default::default()
+        };
+        assert_eq!(
+            translate_filters(&q),
+            Some(VectorFilter::Eq(
+                VectorField::EntityType,
+                FilterValue::Str("reflex".into())
+            ))
+        );
+
+        // 与 owner_agent_id 同时存在时为 All 组合
+        let q = ProjectQuery {
+            owner_agent_id: Some("agent-1".into()),
+            kind: Some(common::enums::ProjectKind::Normal),
+            ..Default::default()
+        };
+        assert_eq!(
+            translate_filters(&q),
+            Some(VectorFilter::All(vec![
+                VectorFilter::Eq(VectorField::AgentId, FilterValue::Str("agent-1".into())),
+                VectorFilter::Eq(VectorField::EntityType, FilterValue::Str("normal".into())),
+            ]))
+        );
     }
 }

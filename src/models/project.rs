@@ -7,7 +7,7 @@
 use crate::pkg::request_context::{EnrichContext, RequestContextBuilder};
 use common::api::ArtifactDetail;
 use common::constants::utils;
-use common::enums::project::ProjectStatus;
+use common::enums::project::{ProjectKind, ProjectStatus};
 use common::models::{ModelCallStats, ProjectProgressSummary, ProjectStats};
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
@@ -27,6 +27,8 @@ pub struct ProjectPo {
     pub guidance: Option<String>,
     /// 项目状态
     pub status: ProjectStatus,
+    /// 项目类型（普通项目 / Reflex 工作区等；创建时确定，后续不可经更新接口变更）
+    pub kind: ProjectKind,
     /// 优先级（数值越大优先级越高）
     pub priority: i32,
     /// 标签列表（JSON 数组字符串）
@@ -269,6 +271,7 @@ impl ProjectPo {
             workflow,
             guidance,
             status: ProjectStatus::default(),
+            kind: ProjectKind::default(),
             priority,
             tags: tags_json,
             root_user_id,
@@ -338,8 +341,12 @@ impl crate::models::vector::Vectorizable for ProjectPo {
     }
 
     fn vector_payload(&self) -> crate::models::vector::VectorPayload {
+        // entity_type 复用为项目 kind（与附件 file_type→entity_type 同一范式）：
+        // VectorPayload 是 bincode 宽结构，不能新增字段（会让存量向量解码失败），
+        // 且 entity_type 在 Lance/SqliteVss 平铺列已存在，无需改 schema。
         crate::models::vector::VectorPayload {
             agent_id: self.owner_agent_id.clone(),
+            entity_type: Some(self.kind.as_str().to_string()),
             tags: Some(self.tags.clone()),
             ..Default::default()
         }

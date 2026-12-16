@@ -21,6 +21,10 @@ pub struct ProjectQuery {
     pub keyword: Option<String>,
     /// 按 Owner Agent ID 过滤（查询 Agent 当前负责的项目）
     pub owner_agent_id: Option<String>,
+    /// 按项目类型过滤（Normal=普通项目 / Reflex=反射工作区；缺省不过滤）
+    ///
+    /// 类型持久化在 `projects.kind` 列（TEXT snake_case），DAO 直接按列比较。
+    pub kind: Option<common::enums::ProjectKind>,
 }
 
 /// ✅ Project 搜索统一入参（关键词搜索 + 向量语义搜索共用）

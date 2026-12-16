@@ -7,7 +7,7 @@ use super::{ProjectDao, ProjectQuery, ProjectSearch};
 use crate::models::project::ProjectPo;
 use crate::pkg::RequestContext;
 use crate::pkg::storage::{build_fts5_search_plan, merge_fts5_results, push_fts5_like_conditions};
-use common::enums::project::ProjectStatus;
+use common::enums::project::{ProjectKind, ProjectStatus};
 use common::error::Result;
 use sqlx::FromRow;
 
@@ -22,6 +22,7 @@ struct ProjectSearchRow {
     workflow: Option<String>,
     guidance: Option<String>,
     status: i32,
+    kind: ProjectKind,
     priority: i32,
     tags: String,
     root_user_id: String,
@@ -78,8 +79,8 @@ impl ProjectDao for ProjectDaoSqliteImpl {
         let pool = ctx.db_pool();
         let status_i32 = project.status as i32;
         sqlx::query!(
-            "INSERT INTO projects (id, name, description, workflow, guidance, \"status\", priority, tags, root_user_id, owner_agent_id, start_at, due_at, end_at, created_by, modified_by, created_at, updated_at, execution_plan, execution_result, last_followup_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            project.id, project.name, project.description, project.workflow, project.guidance, status_i32, project.priority, project.tags, project.root_user_id, project.owner_agent_id, project.start_at, project.due_at, project.end_at, project.created_by, project.modified_by, project.created_at, project.updated_at, project.execution_plan, project.execution_result, project.last_followup_at
+            "INSERT INTO projects (id, name, description, workflow, guidance, \"status\", kind, priority, tags, root_user_id, owner_agent_id, start_at, due_at, end_at, created_by, modified_by, created_at, updated_at, execution_plan, execution_result, last_followup_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            project.id, project.name, project.description, project.workflow, project.guidance, status_i32, project.kind, project.priority, project.tags, project.root_user_id, project.owner_agent_id, project.start_at, project.due_at, project.end_at, project.created_by, project.modified_by, project.created_at, project.updated_at, project.execution_plan, project.execution_result, project.last_followup_at
         )
         .execute(pool)
         .await?;
@@ -90,7 +91,7 @@ impl ProjectDao for ProjectDaoSqliteImpl {
         let pool = ctx.db_pool();
         let project = sqlx::query_as!(
             ProjectPo,
-            "SELECT id, name, description, workflow, guidance, \"status\" as \"status: ProjectStatus\", priority as \"priority: i32\", tags, root_user_id, owner_agent_id, start_at, due_at, end_at, created_by, modified_by, created_at, updated_at, execution_plan, execution_result, last_followup_at FROM projects WHERE id = ? AND \"status\" != 0",
+            "SELECT id, name, description, workflow, guidance, \"status\" as \"status: ProjectStatus\", kind as \"kind: ProjectKind\", priority as \"priority: i32\", tags, root_user_id, owner_agent_id, start_at, due_at, end_at, created_by, modified_by, created_at, updated_at, execution_plan, execution_result, last_followup_at FROM projects WHERE id = ? AND \"status\" != 0",
             id
         )
         .fetch_optional(pool)
@@ -111,12 +112,13 @@ impl ProjectDao for ProjectDaoSqliteImpl {
 
         // 使用 sqlx::QueryBuilder 动态构建查询
         let mut list_builder = sqlx::QueryBuilder::new(
-            "SELECT id, name, description, workflow, guidance, \"status\" as \"status\", priority, tags, root_user_id, owner_agent_id, start_at, due_at, end_at, created_by, modified_by, created_at, updated_at, execution_plan, execution_result, last_followup_at FROM projects WHERE 1=1",
+            "SELECT id, name, description, workflow, guidance, \"status\" as \"status\", kind, priority, tags, root_user_id, owner_agent_id, start_at, due_at, end_at, created_by, modified_by, created_at, updated_at, execution_plan, execution_result, last_followup_at FROM projects WHERE 1=1",
         );
         push_query_filters(&mut list_builder, &query);
 
-        // 排序
-        list_builder.push(" ORDER BY priority DESC, created_at DESC");
+        // 排序：id DESC 作末位兜底，保证 priority/created_at 相同时翻页顺序确定，
+        // 否则同刻创建的项目在 offset 分页间可能重复或漏出。
+        list_builder.push(" ORDER BY priority DESC, created_at DESC, id DESC");
 
         if let Some(limit) = query.pagination.limit {
             list_builder.push(" LIMIT ").push_bind(limit as i64);
@@ -211,6 +213,7 @@ impl ProjectDao for ProjectDaoSqliteImpl {
         let pool = ctx.db_pool();
         let now = common::constants::utils::current_timestamp_ms();
         let status_i32 = project.status as i32;
+        // 刻意不更新 kind：项目类型创建时确定，不随普通更新接口变更
         sqlx::query!(
             "UPDATE projects SET name = ?, description = ?, workflow = ?, guidance = ?, \"status\" = ?, priority = ?, tags = ?, root_user_id = ?, owner_agent_id = ?, start_at = ?, due_at = ?, end_at = ?, modified_by = ?, updated_at = ?, execution_plan = ?, execution_result = ?, last_followup_at = ? WHERE id = ?",
             project.name, project.description, project.workflow, project.guidance, status_i32, project.priority, project.tags, project.root_user_id, project.owner_agent_id, project.start_at, project.due_at, project.end_at, project.modified_by, now, project.execution_plan, project.execution_result, project.last_followup_at, project.id
@@ -348,6 +351,10 @@ impl ProjectDao for ProjectDaoSqliteImpl {
                 }
                 separated.push_unseparated(")");
             }
+            if let Some(kind) = filters.kind {
+                // kind 是持久化列（TEXT snake_case），直接比较，无需再复刻 tag/name 判据
+                builder.push(" AND p.kind = ").push_bind(kind);
+            }
             // 默认排除软删除
             builder.push(" AND p.\"status\" != 0");
         };
@@ -361,6 +368,7 @@ impl ProjectDao for ProjectDaoSqliteImpl {
                 workflow: row.workflow,
                 guidance: row.guidance,
                 status: ProjectStatus::from(row.status),
+                kind: row.kind,
                 priority: row.priority,
                 tags: row.tags,
                 root_user_id: row.root_user_id,
@@ -387,7 +395,7 @@ impl ProjectDao for ProjectDaoSqliteImpl {
         if let Some(match_expr) = &plan.match_expr {
             let mut builder = QueryBuilder::new(
                 r#"SELECT p.id, p.name, p.description, p.workflow, p.guidance, p."status" as status,
-                  p.priority, p.tags, p.root_user_id, p.owner_agent_id,
+                  p.kind, p.priority, p.tags, p.root_user_id, p.owner_agent_id,
                   p.start_at, p.due_at, p.end_at, p.created_by, p.modified_by,
                   p.created_at, p.updated_at, p.execution_plan, p.execution_result, p.last_followup_at,
                   projects_fts.rank as fts_rank
@@ -416,7 +424,7 @@ impl ProjectDao for ProjectDaoSqliteImpl {
         if !plan.like_patterns.is_empty() {
             let mut builder = QueryBuilder::new(
                 r#"SELECT p.id, p.name, p.description, p.workflow, p.guidance, p."status" as status,
-              p.priority, p.tags, p.root_user_id, p.owner_agent_id,
+              p.kind, p.priority, p.tags, p.root_user_id, p.owner_agent_id,
               p.start_at, p.due_at, p.end_at, p.created_by, p.modified_by,
               p.created_at, p.updated_at, p.execution_plan, p.execution_result, p.last_followup_at,
               NULL as fts_rank
@@ -493,5 +501,9 @@ fn push_query_filters<'args>(
             separated.push_bind(*s as i32);
         }
         builder.push(")");
+    }
+    // 项目类型过滤：`kind` 是持久化列，直接比较
+    if let Some(kind) = query.kind {
+        builder.push(" AND kind = ").push_bind(kind);
     }
 }
