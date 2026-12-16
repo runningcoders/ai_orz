@@ -58,7 +58,6 @@ use crate::components::hud::{HudPanel, HudProgress};
 use crate::components::identity_chip::IdentityChip;
 use crate::components::markdown::MarkdownRenderer;
 use crate::components::modal::Modal;
-use crate::components::reflex_launch_modal::is_reflex_project;
 use crate::components::state::Loading;
 use crate::components::stats::AgentStatsPanelCompact;
 use crate::store::reflex_launch::{ReflexLaunchRequest, use_reflex_launch};
@@ -75,7 +74,7 @@ use common::api::{
     ArtifactDetail, GetAgentRequest, GetAgentResponse, GetProjectRequest, GetProjectResponse,
     GetTaskRequest, GetTaskResponse, PaginationParams, TaskListItem, TaskQueryRequest,
 };
-use common::enums::{AssigneeType, TaskStatus};
+use common::enums::{AssigneeType, ProjectKind, TaskStatus};
 use common::models::{AgentStats, ModelCallStats};
 
 /// SSE 消息触发的防抖刷新等待时长（毫秒）
@@ -124,6 +123,9 @@ const TASK_GRAPH_ZOOM_H: f64 = 620.0;
 struct ArtifactPreviewScope {
     /// 所属项目名（空串 = 未知，弹窗不展示该行）
     project_name: String,
+    /// 所属项目类型（`None` = 默认对话/游离任务，无项目上下文）；
+    /// 任务卡片据此决定是否展示「进入专注模式」入口，不再靠项目名判据
+    project_kind: Option<ProjectKind>,
     /// 当前打开的预览目标；`None` = 没有弹窗
     target: Signal<Option<ArtifactPreviewTarget>>,
 }
@@ -625,6 +627,7 @@ pub fn ChatSidePanel(
                         .as_ref()
                         .map(|p| p.name.clone())
                         .unwrap_or_default(),
+                    project_kind: project_data.as_ref().map(|p| p.kind),
                     target: artifact_preview,
                 },
             ),
@@ -679,6 +682,7 @@ pub fn ChatSidePanel(
                 ArtifactPreviewScope {
                     // 游离任务没有所属项目名：弹窗里不展示该行
                     project_name: String::new(),
+                    project_kind: None,
                     target: artifact_preview,
                 },
             ),
@@ -1034,8 +1038,8 @@ fn tasks_tab(
     if tasks.is_empty() {
         return empty_hint("暂无任务");
     }
-    // ⚡ 专注入口只出现在专注运行项目下：项目名由上层按 scope 注入，游离任务为空串。
-    let in_reflex_project = is_reflex_project(&preview_scope.project_name, &[]);
+    // ⚡ 专注入口只出现在专注运行项目下：项目类型由 kind 列决定，游离任务无项目上下文。
+    let in_reflex_project = preview_scope.project_kind == Some(ProjectKind::Reflex);
     // 缩略图与放大弹窗共用同一套图数据：仅画布尺寸不同
     let (graph_nodes, raw_edges) = build_task_graph_data(tasks, TASK_GRAPH_W, TASK_GRAPH_H, true);
     rsx! {

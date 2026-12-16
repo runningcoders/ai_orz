@@ -14,7 +14,7 @@ pub struct ReflexLaunchRequest {
     /// 入口自带的任务上下文 `(project_id, task_id)`；两者同时有值才算「预选」。
     ///
     /// 任务卡片入口自带，弹窗会优先用它锁定项目并预选任务；其余入口（深链 /
-    /// 运行时面板 / dock）没有预选，由弹窗按 `Reflex · {agent_id}` 反查反射项目。
+    /// 运行时面板 / dock）没有预选，由弹窗按 `kind=reflex + 负责人 Agent` 反查反射项目。
     /// ⚠️ 必须与后端 `explicit_reflex_context` 的成对契约一致：缺一即按未指定处理。
     pub preset: Option<(String, String)>,
 }

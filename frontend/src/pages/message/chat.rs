@@ -7,7 +7,7 @@ use crate::api::hr::{get_agent, get_reception_agent, list_agents};
 use crate::api::message::{
     load_latest_messages, load_older_messages, poll_new_messages, send_message_to_agent,
 };
-use crate::api::project::{create_project, get_project, list_projects, query_projects};
+use crate::api::project::{create_project, get_project, query_projects};
 use crate::components::artifact_preview_modal::{ArtifactPreviewModal, ArtifactPreviewTarget};
 use crate::components::avatar_bubble::{
     AvatarBubble, AvatarTone, BubbleAlign, collapse_avatar_bubble,
@@ -34,9 +34,14 @@ use crate::utils::{
 };
 use common::api::{
     AgentListItem, CreateProjectRequest, GetAgentRequest, GetAgentResponse, GetProjectRequest,
-    GetReceptionAgentResponse, ListAgentsRequest, ListProjectsRequest, ListProjectsResponseItem,
-    MessageListItem, ProjectQueryRequest, SendMessageToAgentParams,
+    GetProjectResponse, GetReceptionAgentResponse, ListAgentsRequest, ListProjectsResponseItem,
+    MessageListItem, PaginationParams, ProjectQueryRequest, SendMessageToAgentParams,
 };
+use common::enums::ProjectKind;
+
+/// 对话页左栏项目列表每页条数。过滤（类型 + 状态）与分页（limit/offset）全部在后端完成，
+/// 前端只持有当前页下标与后端返回的 total。
+const SIDEBAR_PROJECT_PAGE_SIZE: usize = 20;
 
 /// 从消息正文的产物 chip 点击里取 artifact id。
 ///
@@ -87,15 +92,75 @@ fn open_artifact_preview_from_click(
     });
 }
 
-/// 问题一：左栏项目列表状态子过滤器标签组（单选互斥 + 显式「全部」，AMan 拍板①）
-/// 标签→状态映射：未完成=InProgress(1)、已完成=Completed(2)、已归档=Archived(3)；
-/// Deleted=0 由后端 list_projects 排除不可达，前端无需处理（方案 §4.2）。
-const FILTER_TABS: [(&str, Option<i32>); 4] = [
-    ("全部", None),
-    ("未完成", Some(1)), // InProgress
-    ("已完成", Some(2)), // Completed
-    ("已归档", Some(3)), // Archived
+/// 左栏项目列表子过滤器标签组（单选互斥 + 显式「全部」，AMan 拍板①）
+///
+/// 每项 = (标签, 项目类型, 状态)。前 4 项只看普通项目（kind=Normal），是状态维度：
+/// 全部=None、未完成=InProgress(1)、已完成=Completed(2)、已归档=Archived(3)；
+/// Deleted=0 由后端排除不可达。末项「反射」切到类型维度 kind=Reflex、不限状态，
+/// 把 Reflex 工作区项目从普通列表里彻底拆出去。
+///
+/// ⚠️ 过滤**全部在后端 query_projects 完成**（tag/名字判据 + status + 真分页）：
+/// 前端不再拉全量内存过滤，也不再依赖 name/tag 判据——那份逻辑只在 DAO 里有一处。
+const FILTER_TABS: [(&str, ProjectKind, Option<i32>); 5] = [
+    ("全部", ProjectKind::Normal, None),
+    ("未完成", ProjectKind::Normal, Some(1)), // InProgress
+    ("已完成", ProjectKind::Normal, Some(2)), // Completed
+    ("已归档", ProjectKind::Normal, Some(3)), // Archived
+    ("反射", ProjectKind::Reflex, None),      // 不限状态
 ];
+
+/// 默认选中的过滤器下标（「未完成」+ 普通项目）：初始 `status_filter` 与首屏拉取共用，
+/// 避免重排 `FILTER_TABS` 时两处口径漂移。
+const DEFAULT_FILTER_INDEX: usize = 1;
+
+/// tab 是否为「反射」类型维度（仅用于空状态文案区分）。按类型判据而非硬编码下标，
+/// 与 tab 表同源。
+fn is_reflex_tab(idx: usize) -> bool {
+    FILTER_TABS[idx].1 == ProjectKind::Reflex
+}
+
+/// 项目列表总页数（至少 1 页，供分页条下标归一与按钮 disabled 判定共用）。
+fn project_total_pages(total: usize) -> usize {
+    total.div_ceil(SIDEBAR_PROJECT_PAGE_SIZE).max(1)
+}
+
+/// 侧栏项目列表唯一查询请求构造：初始化 / tab 切换 / 翻页同源，
+/// 后端按 kind + status 过滤并按 limit/offset 真分页。
+fn sidebar_projects_request(
+    kind: ProjectKind,
+    status: Option<i32>,
+    user_id: String,
+    page: usize,
+) -> ProjectQueryRequest {
+    ProjectQueryRequest {
+        kind: Some(kind),
+        status_in: status.map(|s| vec![common::enums::ProjectStatus::from(s)]),
+        root_user_id: Some(user_id),
+        pagination: PaginationParams {
+            limit: Some(SIDEBAR_PROJECT_PAGE_SIZE),
+            offset: Some(page * SIDEBAR_PROJECT_PAGE_SIZE),
+        },
+        ..Default::default()
+    }
+}
+
+/// `get_project` 详情 → 侧栏项目列表项：侧栏是真分页，选中项目可能不在当前页
+/// （翻页 / 切过滤器 / 刚新建），页头标题与负责人用详情兜底解析。
+fn project_item_from_detail(detail: &GetProjectResponse) -> ListProjectsResponseItem {
+    ListProjectsResponseItem {
+        id: detail.id.clone(),
+        name: detail.name.clone(),
+        description: detail.description.clone(),
+        status: detail.status,
+        kind: detail.kind,
+        priority: detail.priority,
+        tags: detail.tags.clone(),
+        root_user_id: detail.root_user_id.clone(),
+        owner_agent_id: detail.owner_agent_id.clone(),
+        created_at: detail.created_at,
+        updated_at: detail.updated_at,
+    }
+}
 
 /// 对话页「现场」快照句柄：页面壳只创建、不 `.read()`。
 ///
@@ -374,13 +439,19 @@ pub fn MessageChat(project: Option<String>) -> Element {
     let mut input_text = use_signal(String::new);
     // 修复 L1：删除未使用的 error signal（之前从未 set，is_empty() 永远为 true）
     let mut loading_projects = use_signal(|| true);
-    // 问题一：左栏状态子过滤器当前选中下标（AMan 拍板②：默认「未完成」，见 FILTER_TABS 下标 1）
-    let status_filter = use_signal(|| 1usize);
+    // 问题一：左栏状态子过滤器当前选中下标（AMan 拍板②：默认「未完成」+ 普通项目）
+    let status_filter = use_signal(|| DEFAULT_FILTER_INDEX);
     // 问题一（第三批·候选一）：过滤器点击改走后端 query_projects 拉最新数据。
     // filter_loading=局部加载态（仅标签组细条提示，不复用全局 loading_projects 避免整块闪烁）；
     // filter_request_id=自增竞态守卫（快速连点丢弃过期响应，与项目页 search_request_id 同款）。
     let mut filter_loading = use_signal(|| false);
     let mut filter_request_id = use_signal(|| 0u32);
+    // 项目列表真分页：当前页下标（0 基）与当前过滤器下的总条数（后端 total）。
+    let mut project_page = use_signal(|| 0usize);
+    let mut project_total = use_signal(|| 0usize);
+    // 项目列表加载失败信息：切换 tab / 翻页后以新数据为准，失败时清空旧数据并
+    // 展示错误态（不把上一个 tab 或上一页的数据留在当前高亮下）。
+    let mut project_load_error = use_signal(|| Option::<String>::None);
     let mut has_more = use_signal(|| true);
     let mut loading_messages = use_signal(|| false);
     let mut sse_connected = use_signal(|| false);
@@ -470,6 +541,9 @@ pub fn MessageChat(project: Option<String>) -> Element {
     // 刷新 / 分页未覆盖）时轮询目标会退化成 None，置底状态气泡归零、侧栏退回自身懒加载
     // 而不再实时刷新。现在统一以 `get_project` 为事实源，`projects` 列表只负责左侧导航。
     let mut target_agent_id = use_signal(|| Option::<String>::None);
+    // 当前选中项目详情兜底：侧栏项目列表为真分页，翻页 / 切过滤器 / 刚新建时
+    // 选中项可能不在当前页列表里，页头不能只靠 `projects` 列表查找。
+    let mut selected_project_detail = use_signal(|| Option::<ListProjectsResponseItem>::None);
     use_effect(move || {
         // 思考状态跨会话污染修复（任务 01a11b5b，排查 01a11b41，方案 A）：会话切换
         // （selected_project 变化）时立即重置思考状态为干净初始值，杜绝旧会话状态串台。
@@ -479,22 +553,39 @@ pub fn MessageChat(project: Option<String>) -> Element {
         is_typing.set(false);
         agent_state_owner.set(None);
         target_agent_info.set(None);
-        let Some(pid) = selected_project() else {
+        let selected_id = selected_project();
+        let detail_matches = selected_project_detail
+            .peek()
+            .as_ref()
+            .is_some_and(|d| selected_id.as_deref() == Some(d.id.as_str()));
+        if !detail_matches {
+            selected_project_detail.set(None);
+        }
+        let Some(pid) = selected_id else {
             // 默认对话：前台 Agent（后端在无前台 Agent 时会回退 resolve_agent 兜底）
             target_agent_id.set(reception_agent().map(|a| a.agent_id));
             return;
         };
         spawn(async move {
-            let owner = get_project(GetProjectRequest {
-                id: pid,
+            let detail = get_project(GetProjectRequest {
+                id: pid.clone(),
                 ..Default::default()
             })
             .await
-            .ok()
-            .and_then(|p| p.owner_agent_id);
+            .ok();
+            // 竞态守卫：详情回包前已切会话则丢弃
+            if selected_project().as_deref() != Some(pid.as_str()) {
+                return;
+            }
             // 无需比较相等：本 effect 只读 selected_project / reception_agent，
             // 不订阅 target_agent_id，写回不会自触发重跑构成循环
-            target_agent_id.set(owner);
+            match detail {
+                Some(p) => {
+                    target_agent_id.set(p.owner_agent_id.clone());
+                    selected_project_detail.set(Some(project_item_from_detail(&p)));
+                }
+                None => target_agent_id.set(None),
+            }
         });
     });
 
@@ -504,49 +595,74 @@ pub fn MessageChat(project: Option<String>) -> Element {
     // 当前用户身份：判定「这条消息是不是跟我有关」（旁观消息视觉弱化）
     let auth = use_auth_state();
 
-    let mut load_projects = move || {
-        loading_projects.set(true);
-        spawn(async move {
-            match list_projects(ListProjectsRequest::default()).await {
-                Ok(resp) => {
-                    projects.set(resp.items);
-                    // 不自动选择第一个项目，让用户从「默认对话」开始
-                }
-                Err(e) => {
-                    toast.error(format!("加载项目列表失败: {}", e));
-                }
-            }
-            loading_projects.set(false);
-        });
-    };
-
-    // 问题一（第三批·候选一）：点击过滤器时按状态调 query_projects 拉取最新项目列表。
-    // 竞态守卫：request_id 自增，响应回来时 id 不匹配（已有点击）则丢弃，旧不覆新；
-    // 失败兜底：保留旧数据（projects 不动）+ toast 报错；全部=None 不过滤状态（语义与
-    // 排查报告拍板④一致）；root_user_id 显式传当前用户 —— 后端现在会把它收敛到 ctx.uid()
-    // （缺省即自己、传别人的值直接拒绝），显式传入只是与 list_projects 同口径的冗余声明。
-    let reload_projects_filtered = move |status_in: Option<i32>| {
+    // 项目列表统一拉取入口：初始化 / tab 切换 / 翻页都走同一条 query_projects 链路
+    // （后端按 kind + status 过滤 + limit/offset 真分页，前端不再内存过滤）。
+    // 竞态守卫：request_id 自增，回包 id 不匹配（已切 tab / 连续翻页）则丢弃过期响应，
+    // 旧不覆新；新数据为准：发起请求即清空旧列表与总数，失败仅记录错误态（不保留
+    // 上一个 tab / 上一页的数据），由侧栏展示失败信息与重试。
+    // `peek` 而非 `read`：本闭包会在 `use_effect` 里同步执行，`read` 会把 `auth`
+    // 注册成 effect 依赖——登录态探活回填会重跑 effect，误把当前 tab 重置。
+    let load_project_page = move |(kind, status, page): (ProjectKind, Option<i32>, usize)| {
         let my_id = filter_request_id() + 1;
         filter_request_id.set(my_id);
+        projects.set(Vec::new());
+        project_page.set(page);
+        project_total.set(0);
+        project_load_error.set(None);
         filter_loading.set(true);
-        let my_user_id = auth.read().user_id.clone();
+        let my_user_id = auth.peek().user_id.clone();
         spawn(async move {
-            let result = query_projects(&ProjectQueryRequest {
-                status_in: status_in.map(|s| vec![common::enums::ProjectStatus::from(s)]),
-                root_user_id: Some(my_user_id),
-                ..Default::default()
-            })
+            let mut target_page = page;
+            let mut result = query_projects(&sidebar_projects_request(
+                kind,
+                status,
+                my_user_id.clone(),
+                target_page,
+            ))
             .await;
-            // 竞态守卫：期间有新点击（id 已变）则丢弃本次过期响应
+            // 越界页兜底（项目被删/归档导致总数缩减）：回退到最后一页重查一次，
+            // 不让用户停在空页只能手动点上一页。
+            if let Ok(resp) = &result
+                && filter_request_id() == my_id
+                && target_page > 0
+                && resp.items.is_empty()
+                && resp.total > 0
+            {
+                target_page = project_total_pages(resp.total) - 1;
+                result = query_projects(&sidebar_projects_request(
+                    kind,
+                    status,
+                    my_user_id,
+                    target_page,
+                ))
+                .await;
+            }
+            // 竞态守卫：期间已切 tab / 翻页则丢弃本次过期响应
             if filter_request_id() != my_id {
                 return;
             }
             match result {
-                Ok(resp) => projects.set(resp.items),
-                Err(e) => toast.error(format!("刷新项目列表失败: {}", e)),
+                Ok(resp) => {
+                    project_page.set(target_page);
+                    project_total.set(resp.total);
+                    projects.set(resp.items);
+                    project_load_error.set(None);
+                }
+                Err(e) => {
+                    // 失败不保留旧数据：列表已在请求发起时清空，这里只落错误信息。
+                    // project_page 保持目标页，重试时仍拉同一页。
+                    project_load_error.set(Some(e.to_string()));
+                }
             }
             filter_loading.set(false);
+            loading_projects.set(false);
         });
+    };
+
+    // 切换过滤器：类型 + 状态变化时回到第一页重新拉取。
+    let reload_projects_filtered = move |(kind, status): (ProjectKind, Option<i32>)| {
+        let mut load = load_project_page;
+        load((kind, status, 0));
     };
 
     // 加载前台 Agent 信息（用于默认对话框顶部展示）
@@ -753,7 +869,13 @@ pub fn MessageChat(project: Option<String>) -> Element {
     };
 
     use_effect(move || {
-        load_projects();
+        // 首屏与默认选中态一致（`DEFAULT_FILTER_INDEX` = 未完成 + 普通项目），从第 0 页拉取。
+        let (kind, status) = (
+            FILTER_TABS[DEFAULT_FILTER_INDEX].1,
+            FILTER_TABS[DEFAULT_FILTER_INDEX].2,
+        );
+        let mut load = load_project_page;
+        load((kind, status, 0));
         load_reception_agent();
     });
 
@@ -1113,6 +1235,7 @@ pub fn MessageChat(project: Option<String>) -> Element {
                         name: resp.name.clone(),
                         description: resp.description,
                         status: resp.status,
+                        kind: resp.kind,
                         priority: resp.priority,
                         tags: resp.tags,
                         root_user_id: resp.root_user_id,
@@ -1120,11 +1243,16 @@ pub fn MessageChat(project: Option<String>) -> Element {
                         created_at: resp.created_at,
                         updated_at: resp.updated_at,
                     };
+                    // 新建项目可能不在当前页/当前 tab 的列表里：页头先由详情兜底，
+                    // 随后按当前过滤器重新拉第 0 页让真分页列表与新总数一致。
+                    selected_project_detail.set(Some(new_project.clone()));
                     // URL 即状态：新建会话直接进路由（replace 保持历史栈单条）
                     navigator.replace(Route::MessageChat {
                         project: Some(new_project.id.clone()),
                     });
-                    projects.write().push(new_project.clone());
+                    let tab = FILTER_TABS[status_filter()];
+                    let mut load = load_project_page;
+                    load((tab.1, tab.2, 0));
                     messages.set(Vec::new());
                     has_more.set(true);
                     show_create_project.set(false);
@@ -1154,11 +1282,21 @@ pub fn MessageChat(project: Option<String>) -> Element {
         show_create_project.set(true);
     };
 
-    let current_project = projects
+    // 页头项目信息：优先取当前页列表项；真分页下选中项目可能不在当前页
+    // （翻页 / 切过滤器 / 刚新建），用 get_project 详情快照兜底，页头不退化成默认对话。
+    let selected_id = selected_project();
+    let listed_project = projects
         .read()
         .iter()
-        .find(|p| selected_project().as_deref() == Some(&p.id))
+        .find(|p| selected_id.as_deref() == Some(&p.id))
         .cloned();
+    let current_project = listed_project.or_else(|| {
+        selected_project_detail
+            .read()
+            .as_ref()
+            .filter(|d| selected_id.as_deref() == Some(d.id.as_str()))
+            .cloned()
+    });
 
     // 输入框回复条预览：正在回复谁 + 内容摘要（读 reply_target 使组件订阅其变化）
     let reply_preview = reply_target().map(|rt| {
@@ -1174,9 +1312,29 @@ pub fn MessageChat(project: Option<String>) -> Element {
     let on_default_chat = EventHandler::new(move |_: ()| handle_default_chat_click(()));
     let on_open_create = EventHandler::new(move |_: ()| open_create_project(()));
     let on_project_click = EventHandler::new(move |id: String| handle_project_click(id));
-    let on_filter = EventHandler::new(move |status: Option<i32>| {
-        let mut reload = reload_projects_filtered;
-        reload(status)
+    let on_filter = EventHandler::new(move |spec: (ProjectKind, Option<i32>)| {
+        let reload = reload_projects_filtered;
+        reload(spec)
+    });
+    // 翻页：沿用当前 tab 的 (类型, 状态)，只换页下标（后端 offset 真分页）
+    let handle_page_change = move |page: usize| {
+        let tab = FILTER_TABS[status_filter()];
+        let mut load = load_project_page;
+        load((tab.1, tab.2, page));
+    };
+    let on_page_change = EventHandler::new(move |page: usize| {
+        let handle = handle_page_change;
+        handle(page);
+    });
+    // 失败重试：沿用当前 tab 的 (类型, 状态) 与目标页（发起失败时已写入 project_page）
+    let handle_retry_projects = move |_: ()| {
+        let tab = FILTER_TABS[status_filter()];
+        let mut load = load_project_page;
+        load((tab.1, tab.2, project_page()));
+    };
+    let on_retry_projects = EventHandler::new(move |_: ()| {
+        let retry = handle_retry_projects;
+        retry(());
     });
 
     // 停止思考成功后的乐观回写：runtime_state 是 3s 周期轮询的，不立刻归零的话
@@ -1441,6 +1599,9 @@ pub fn MessageChat(project: Option<String>) -> Element {
                 projects,
                 selected_project,
                 status_filter,
+                project_page,
+                project_total,
+                project_load_error,
                 loading_projects,
                 filter_loading,
                 unread_badges,
@@ -1448,6 +1609,8 @@ pub fn MessageChat(project: Option<String>) -> Element {
                 on_default_chat,
                 on_project_click,
                 on_filter,
+                on_page_change,
+                on_retry: on_retry_projects,
             }
 
             div { class: "relative flex-1 flex flex-col min-w-0",
@@ -1640,30 +1803,36 @@ fn ChatProjectSidebar(
     projects: Signal<Vec<ListProjectsResponseItem>>,
     selected_project: Signal<Option<String>>,
     status_filter: Signal<usize>,
+    project_page: Signal<usize>,
+    project_total: Signal<usize>,
+    project_load_error: Signal<Option<String>>,
     loading_projects: Signal<bool>,
     filter_loading: Signal<bool>,
     unread_badges: Signal<local_store::UnreadBadges>,
     on_open_create: EventHandler<()>,
     on_default_chat: EventHandler<()>,
     on_project_click: EventHandler<String>,
-    on_filter: EventHandler<Option<i32>>,
+    on_filter: EventHandler<(ProjectKind, Option<i32>)>,
+    on_page_change: EventHandler<usize>,
+    on_retry: EventHandler<()>,
 ) -> Element {
     let mut sidebar_open = sidebar_open;
     let mut status_filter = status_filter;
     let visible = *sidebar_open.read();
     let active_filter = *status_filter.read();
-    // 默认「未完成」过滤下项目可能为空：内存筛选兜底保持选中项可见，
-    // 选中项目被隐藏时不闪变（与后端过滤拉取并存）。
-    let project_items: Vec<ListProjectsResponseItem> = projects
-        .read()
-        .iter()
-        .filter(|p| FILTER_TABS[active_filter].1.is_none_or(|s| p.status == s))
-        .cloned()
-        .collect();
+    // 项目已由后端按当前 tab 的 (类型, 状态) 过滤 + 真分页返回，前端直接渲染。
+    let project_items = projects.read();
     let selected = selected_project.read();
     let loading = *loading_projects.read();
     let filtering = *filter_loading.read();
+    // 请求中（首屏 / 切 tab / 翻页）：列表已清空等待新数据，展示加载态而非旧数据
+    let busy = loading || filtering;
+    let load_error = project_load_error.read().clone();
     let badges = unread_badges.read();
+    // 当前页（0 基）与总页数：页脚分页条与按钮 disabled 判定的唯一数据源。
+    let page = *project_page.read();
+    let total = *project_total.read();
+    let total_pages = project_total_pages(total);
 
     rsx! {
         // 遮罩仅依赖 sidebar_open：默认对话（selected=None）下不再恒显示
@@ -1695,13 +1864,14 @@ fn ChatProjectSidebar(
             }
             // 状态子过滤器：单选互斥 + 显式「全部」，flex-wrap 自适应抽屉宽度
             div { class: "flex flex-wrap gap-1 px-3 py-2 border-b border-base-300",
-                for (idx, (label, _)) in FILTER_TABS.iter().enumerate() {
+                for (idx, (label, kind, status)) in FILTER_TABS.iter().enumerate() {
                     {
                         let chip_class = if active_filter == idx {
                             "btn hud-btn btn-xs bg-primary/10 border border-primary text-primary"
                         } else {
                             "btn hud-btn btn-xs bg-base-100 border border-base-300 text-base-content/70"
                         };
+                        let (kind, status) = (*kind, *status);
                         rsx! {
                             button {
                                 key: "{idx}",
@@ -1709,7 +1879,7 @@ fn ChatProjectSidebar(
                                 r#type: "button",
                                 onclick: move |_| {
                                     status_filter.set(idx);
-                                    on_filter.call(FILTER_TABS[idx].1);
+                                    on_filter.call((kind, status));
                                 },
                                 "{label}"
                             }
@@ -1717,13 +1887,9 @@ fn ChatProjectSidebar(
                     }
                 }
             }
-            // 过滤器拉取中的局部加载提示（细条，不复用全局 loading）
-            if filtering {
-                div { class: "flex items-center gap-2 px-3 py-1 text-xs text-base-content/60 border-b border-base-300",
-                    span { class: "loading loading-dots loading-xs" }
-                    "刷新中…"
-                }
-            }
+            // 过滤器拉取中的局部加载提示（细条，不复用全局 loading）；首屏加载时
+            // 下方已有整块 loading，不重复显示细条。
+            // 列表区请求中已直接显示加载态（新数据为准，不保留旧列表），不再额外加细条。
             div { class: "flex-1 overflow-y-auto",
                 {
                     let is_active = selected.is_none();
@@ -1748,14 +1914,30 @@ fn ChatProjectSidebar(
                         }
                     }
                 }
-                if !loading && project_items.is_empty() {
-                    div { class: "text-center text-sm text-base-content/50 py-8",
-                        "该状态下暂无项目"
+                if let Some(err) = load_error {
+                    // 请求失败：列表已在发起时清空，这里展示错误与重试，不显示旧数据
+                    div { class: "px-3 py-8 text-center text-sm",
+                        div { class: "font-medium text-error", "项目列表加载失败" }
+                        div { class: "mt-1 text-xs text-base-content/60 break-all", "{err}" }
+                        button {
+                            class: "btn hud-btn btn-outline btn-xs mt-3",
+                            r#type: "button",
+                            onclick: move |_| on_retry.call(()),
+                            "重试"
+                        }
                     }
-                } else if loading {
+                } else if busy {
                     div { class: "flex items-center justify-center py-8",
                         Loading { size: "sm" }
                         span { class: "ml-2 text-sm text-base-content/60", "加载中..." }
+                    }
+                } else if project_items.is_empty() {
+                    div { class: "text-center text-sm text-base-content/50 py-8",
+                        if is_reflex_tab(active_filter) {
+                            "暂无反射项目"
+                        } else {
+                            "该状态下暂无项目"
+                        }
                     }
                 } else {
                     for project in project_items.iter() {
@@ -1782,6 +1964,37 @@ fn ChatProjectSidebar(
                                 }
                             }
                         }
+                    }
+                }
+            }
+            // 真分页页脚：上一页 / 下一页 + 当前页信息。翻页只改 offset 由后端重查，
+            // 拉取中或失败时隐藏（total 清 0 且 busy），避免旧页码与新 tab/页错位。
+            if !busy && total > 0 {
+                div { class: "border-t border-base-300 px-2 py-2 flex items-center justify-between gap-1",
+                    button {
+                        class: "btn hud-btn btn-ghost btn-xs shrink-0",
+                        r#type: "button",
+                        disabled: filtering || page == 0,
+                        onclick: move |_| {
+                            if page > 0 {
+                                on_page_change.call(page - 1);
+                            }
+                        },
+                        "上一页"
+                    }
+                    span { class: "text-[11px] text-base-content/60 text-center truncate",
+                        "第 {page + 1} / {total_pages} 页 · 共 {total} 个"
+                    }
+                    button {
+                        class: "btn hud-btn btn-ghost btn-xs shrink-0",
+                        r#type: "button",
+                        disabled: filtering || page + 1 >= total_pages,
+                        onclick: move |_| {
+                            if page + 1 < total_pages {
+                                on_page_change.call(page + 1);
+                            }
+                        },
+                        "下一页"
                     }
                 }
             }
@@ -2093,5 +2306,155 @@ mod chat_state_fix_tests {
                 "MessageChat must not inline {inline}; move it back into its panel component"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod project_kind_filter_tests {
+    use super::project_total_pages;
+
+    fn code_region() -> String {
+        include_str!("chat.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    #[test]
+    fn tabs_carry_kind_and_backend_does_filtering() {
+        let src = code_region();
+        // 反射项目由后端按类型过滤，前端不再内存筛（防止两套判据漂移）
+        assert!(!src.contains("is_reflex_project"), "前端不应再判据反射项目");
+        assert!(!src.contains("projects_for_tab"), "前端不应再内存过滤项目");
+        // 5 个 tab：4 个普通状态 + 1 个反射类型
+        assert!(
+            src.contains("(\"反射\", ProjectKind::Reflex, None)"),
+            "反射 tab 应按 ProjectKind::Reflex 过滤"
+        );
+        assert_eq!(
+            src.matches("ProjectKind::Normal").count(),
+            4,
+            "四个状态 tab 应都是 Normal 类型"
+        );
+    }
+
+    #[test]
+    fn single_query_builder_drives_kind_status_and_offset_paging() {
+        let src = code_region();
+        // 唯一请求构造点：kind + status + limit/offset 真分页，首屏/tab/翻页共用
+        assert_eq!(
+            src.matches("kind: Some(kind),").count(),
+            1,
+            "请求构造应收敛到 sidebar_projects_request 单点"
+        );
+        assert_eq!(
+            src.matches("limit: Some(SIDEBAR_PROJECT_PAGE_SIZE),")
+                .count(),
+            1,
+            "页长应只在请求构造点声明一次"
+        );
+        assert_eq!(
+            src.matches("offset: Some(page * SIDEBAR_PROJECT_PAGE_SIZE),")
+                .count(),
+            1,
+            "真分页必须把页下标换算成 offset 传给后端"
+        );
+        assert!(
+            src.contains("const SIDEBAR_PROJECT_PAGE_SIZE: usize = 20;"),
+            "侧栏一页 20 条"
+        );
+        // 唯一竞态守卫入口：切 tab / 翻页 / 首屏共用
+        assert_eq!(
+            src.matches("filter_request_id() + 1").count(),
+            1,
+            "请求应统一走 load_project_page 的单点竞态守卫"
+        );
+        // 首屏/初始化不得把 auth 注册成 use_effect 依赖（否则登录态探活重跑 effect）
+        assert!(
+            src.contains("auth.peek()"),
+            "加载应 peek auth，避免 effect 订阅 auth 信号"
+        );
+        // 三条触发路径：首屏/tab 回第 0 页，翻页带目标页下标
+        assert!(
+            src.matches("load((kind, status, 0));").count() >= 2,
+            "首屏与 tab 切换都应重置到第 0 页"
+        );
+        assert!(
+            src.contains("load((tab.1, tab.2, page));"),
+            "翻页应沿用当前 tab 的 kind/status，只换页下标"
+        );
+        // 越界页（总数缩减）回退最后一页重查
+        assert!(
+            src.contains("project_total_pages(resp.total) - 1"),
+            "空页应回退到最后一页"
+        );
+        // 选中项不在当前页时页头用详情兜底，不退化成默认对话
+        assert!(
+            src.contains("let current_project = listed_project.or_else(")
+                && src.contains("selected_project_detail"),
+            "页头项目解析应保留详情兜底锚点"
+        );
+    }
+
+    #[test]
+    fn sidebar_has_prev_next_pager() {
+        let src = code_region();
+        assert!(
+            src.contains("on_page_change: EventHandler<usize>"),
+            "侧栏应接翻页回调"
+        );
+        assert!(src.contains("\"上一页\""), "分页条应有上一页按钮");
+        assert!(src.contains("\"下一页\""), "分页条应有下一页按钮");
+        assert!(src.contains("disabled: filtering || page == 0"));
+        assert!(src.contains("disabled: filtering || page + 1 >= total_pages"));
+        assert!(src.contains("let total_pages = project_total_pages(total);"));
+    }
+
+    #[test]
+    fn tab_and_page_requests_clear_stale_data_and_show_failure() {
+        let src = code_region();
+        // 发起新请求即清空旧列表/总数/错误：加载中与失败都不展示上一个 tab/页的数据
+        assert!(
+            src.contains("projects.set(Vec::new());"),
+            "新请求发起时应先清空旧列表"
+        );
+        assert!(
+            src.contains("project_total.set(0);"),
+            "新请求发起时应清空旧总数（避免分页条与旧数据错位）"
+        );
+        assert!(
+            src.contains("project_load_error.set(None);"),
+            "新请求（切 tab/翻页/重试）应清除上次错误态"
+        );
+        assert!(
+            src.contains("project_load_error.set(Some(e.to_string()));"),
+            "加载失败应落到错误态"
+        );
+        assert!(
+            !src.contains("加载项目列表失败:"),
+            "失败应在侧栏内展示错误态，不再只靠 toast 并保留旧数据"
+        );
+        assert!(src.contains("项目列表加载失败"), "侧栏应展示失败文案");
+        assert!(src.contains("\"重试\""), "失败态应提供重试按钮");
+        assert!(src.contains("on_retry: EventHandler<()>"));
+        assert!(
+            src.contains("on_retry: on_retry_projects"),
+            "页面壳应把重试回调传给侧栏"
+        );
+        assert!(
+            src.contains("load((tab.1, tab.2, project_page()));"),
+            "重试应按当前 tab 与失败目标页重拉"
+        );
+    }
+
+    #[test]
+    fn total_pages_rounds_up_with_20_per_page() {
+        assert_eq!(project_total_pages(0), 1);
+        assert_eq!(project_total_pages(1), 1);
+        assert_eq!(project_total_pages(20), 1);
+        assert_eq!(project_total_pages(21), 2);
+        assert_eq!(project_total_pages(40), 2);
+        assert_eq!(project_total_pages(41), 3);
     }
 }

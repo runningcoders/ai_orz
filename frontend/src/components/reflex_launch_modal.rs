@@ -11,15 +11,16 @@
 use dioxus::prelude::*;
 
 use crate::api::hr::{enter_reflex, exit_reflex, get_agent, get_runtime_status};
-use crate::api::project::{get_project, get_task, list_project_tasks, list_projects};
+use crate::api::project::{get_project, get_task, list_project_tasks, query_projects};
 use crate::components::modal::Modal;
 use crate::store::reflex_launch::use_reflex_launch;
 use crate::store::toast::use_toast;
 use common::api::{
-    GetAgentRequest, GetProjectRequest, GetTaskRequest, ListProjectsRequest, PaginationParams,
+    GetAgentRequest, GetProjectRequest, GetTaskRequest, PaginationParams, ProjectQueryRequest,
     ReflexSwitchInfo, RuntimeModeRequest, RuntimeStatusRequest, RuntimeStatusResponse,
     TaskListItem,
 };
+use common::enums::ProjectKind;
 
 /// SPA 跳转到工作台视图（不刷新页面、不丢 toast）。
 ///
@@ -46,14 +47,9 @@ fn navigate_workspace(view: &str) {
     }
 }
 
-/// 反射项目名（判据与后端同源，统一在 `common::constants::reflex`）。
+/// 反射项目名（命名约定，与后端同源，统一在 `common::constants::reflex`）。
 pub fn reflex_project_name(agent_id: &str) -> String {
     common::constants::reflex::reflex_project_name(agent_id)
-}
-
-/// 是否反射项目（供任务卡片入口限定与图标展示）。
-pub fn is_reflex_project(name: &str, tags: &[String]) -> bool {
-    common::constants::reflex::is_reflex_project(name, tags)
 }
 
 #[component]
@@ -107,7 +103,7 @@ pub fn ReflexLaunchModal() -> Element {
             .ok();
 
             // 锁定反射项目：preset 自带 project_id 时直接用它（详情补名字），
-            // 否则按唯一反射项目名 `Reflex · {agent_id}` 反查。
+            // 否则按 (类型=Reflex, 负责人=该 Agent) 反查，不再依赖项目名判据。
             let found = if let Some((pid, _)) = &preset {
                 let name = get_project(GetProjectRequest {
                     id: pid.clone(),
@@ -118,19 +114,22 @@ pub fn ReflexLaunchModal() -> Element {
                 .unwrap_or_else(|_| reflex_project_name(&agent_id));
                 Some((pid.clone(), name))
             } else {
-                let projects = list_projects(ListProjectsRequest {
+                // owner_agent_id 交由后端过滤并只取 1 条，避免固定头条数窗口漏掉目标项目
+                query_projects(&ProjectQueryRequest {
+                    kind: Some(ProjectKind::Reflex),
+                    owner_agent_id: Some(agent_id.clone()),
                     pagination: PaginationParams {
-                        limit: Some(200),
+                        limit: Some(1),
                         offset: Some(0),
                     },
+                    ..Default::default()
                 })
                 .await
                 .map(|p| p.items)
-                .unwrap_or_default();
-                projects
-                    .into_iter()
-                    .find(|p| p.name == reflex_project_name(&agent_id))
-                    .map(|p| (p.id, p.name))
+                .unwrap_or_default()
+                .into_iter()
+                .next()
+                .map(|p| (p.id, p.name))
             };
             let pid = found.as_ref().map(|(id, _)| id.clone());
             let list = match &pid {
