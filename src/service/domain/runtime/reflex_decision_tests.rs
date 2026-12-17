@@ -1,6 +1,13 @@
 use super::*;
 use serde_json::json;
 
+fn key_action(action_key: &str) -> ScriptAction {
+    ScriptAction {
+        action_key: action_key.to_string(),
+        args: None,
+    }
+}
+
 fn script_output(route: ScriptRoute) -> ScriptOutput {
     ScriptOutput {
         route,
@@ -26,20 +33,21 @@ fn validate_script_actions_accepts_protocol_actions_and_trims() {
         ],
         ..Default::default()
     };
+    let validated = validate_script_actions(
+        &artifact,
+        &[
+            key_action(" game_action_move.up "),
+            key_action(""),
+            key_action("game_action_wait"),
+        ],
+    )
+    .unwrap();
     assert_eq!(
-        validate_script_actions(
-            &artifact,
-            &[
-                " game_action_move.up ".to_string(),
-                String::new(),
-                "game_action_wait".to_string(),
-            ],
-        )
-        .unwrap(),
-        vec![
-            "game_action_move.up".to_string(),
-            "game_action_wait".to_string()
-        ]
+        validated
+            .iter()
+            .map(|action| action.action_key.as_str())
+            .collect::<Vec<_>>(),
+        vec!["game_action_move.up", "game_action_wait"]
     );
 }
 
@@ -56,13 +64,13 @@ fn validate_script_actions_rejects_sentinels_empty_and_out_of_protocol() {
         GameAction::AskBrain.action_key(),
     ] {
         assert!(
-            validate_script_actions(&artifact, &[sentinel.to_string()]).is_err(),
+            validate_script_actions(&artifact, &[key_action(sentinel)]).is_err(),
             "元动作哨兵 `{sentinel}` 不能作为游戏动作下发"
         );
     }
     assert!(validate_script_actions(&artifact, &[]).is_err());
     assert!(
-        validate_script_actions(&artifact, &["game_action_move.up".to_string()]).is_err(),
+        validate_script_actions(&artifact, &[key_action("game_action_move.up")]).is_err(),
         "协议外动作必须拒绝"
     );
 }
@@ -256,16 +264,20 @@ fn resolve_action_tool_calls_reads_idl_bindings() {
         .unwrap();
 
     assert_eq!(
-        resolve_action_tool_calls(game_id, "game_action_move.up"),
+        resolve_action_tool_calls(game_id, "game_action_move.up", None).unwrap(),
         vec![("game_move".to_string(), json!({"direction": "up"}))],
         "按键步骤应被过滤，只留工具调用"
     );
     assert!(
-        resolve_action_tool_calls(game_id, "game_action_wait").is_empty(),
+        resolve_action_tool_calls(game_id, "game_action_wait", None)
+            .unwrap()
+            .is_empty(),
         "未声明动作不猜工具"
     );
     assert!(
-        resolve_action_tool_calls("unknown-game", "game_action_move.up").is_empty(),
+        resolve_action_tool_calls("unknown-game", "game_action_move.up", None)
+            .unwrap()
+            .is_empty(),
         "未注册游戏不猜工具"
     );
 }
@@ -312,7 +324,7 @@ fn resolve_group_tool_calls_prefers_batch_then_falls_back() {
         false,
     );
     assert_eq!(
-        resolve_group_tool_calls(game_id, &decision),
+        resolve_group_tool_calls(game_id, &decision).unwrap(),
         vec![(
             "game_batch".to_string(),
             json!({"op": "act:batch:up,right"})
@@ -322,7 +334,7 @@ fn resolve_group_tool_calls_prefers_batch_then_falls_back() {
 
     let single = ReflexDecision::from_script(vec!["game_action_move.up".to_string()], false);
     assert_eq!(
-        resolve_group_tool_calls(game_id, &single),
+        resolve_group_tool_calls(game_id, &single).unwrap(),
         vec![("game_batch".to_string(), json!({"op": "act:up"}))],
         "单动作仍走原 binding，不套批量"
     );
@@ -350,13 +362,142 @@ fn resolve_group_tool_calls_prefers_batch_then_falls_back() {
         .upsert(crate::pkg::adapter::game::CompiledGameProtocol::compile(no_batch).unwrap())
         .unwrap();
     assert_eq!(
-        resolve_group_tool_calls(no_batch_id, &decision),
+        resolve_group_tool_calls(no_batch_id, &decision).unwrap(),
         vec![
             ("game_move".to_string(), json!({"op": "act:up"})),
             ("game_move".to_string(), json!({"op": "act:right"})),
         ],
         "无批量声明时按 bindings 逐条单发"
     );
+}
+
+/// 脚本动作带 args：与 binding 基础 args 合并（脚本同名键覆盖），
+/// 且整组含带参动作时回退逐条单发，不套批量模板。
+#[test]
+fn resolve_group_tool_calls_merges_action_args_and_skips_batch() {
+    use crate::pkg::adapter::game::{
+        CompiledGameProtocol, GameBatchSpec, GameInput, GameProtocol, registry,
+    };
+
+    let game_id = "action-args-merge-test";
+    let protocol = GameProtocol {
+        game_id: game_id.to_string(),
+        version: 1,
+        state: None,
+        batch: Some(GameBatchSpec {
+            tool: "game_batch".to_string(),
+            op_template: "act:batch:{actions}".to_string(),
+            separator: ",".to_string(),
+            max_actions: 8,
+            hint: String::new(),
+        }),
+        bindings: [
+            (
+                "game_action_move.up".to_string(),
+                vec![GameInput::tool(
+                    "game_batch",
+                    json!({"op": "act:up", "speed": 1}),
+                )],
+            ),
+            (
+                "game_action_move.right".to_string(),
+                vec![GameInput::tool("game_batch", json!({"op": "act:right"}))],
+            ),
+        ]
+        .into_iter()
+        .collect(),
+    };
+    registry()
+        .upsert(CompiledGameProtocol::compile(protocol).unwrap())
+        .unwrap();
+
+    let decision = ReflexDecision::from_script_actions(
+        vec![
+            ScriptAction {
+                action_key: "game_action_move.up".to_string(),
+                args: Some(json!({"speed": 9, "room_id": 12345})),
+            },
+            key_action("game_action_move.right"),
+        ],
+        false,
+    );
+    assert_eq!(
+        resolve_group_tool_calls(game_id, &decision).unwrap(),
+        vec![
+            (
+                "game_batch".to_string(),
+                json!({"op": "act:up", "speed": 9, "room_id": 12345})
+            ),
+            ("game_batch".to_string(), json!({"op": "act:right"})),
+        ],
+        "带动作参数时逐条单发：脚本值与 binding 基础 args 合并，同名键脚本优先"
+    );
+}
+
+#[test]
+fn validate_script_actions_requires_single_tool_step_for_action_args() {
+    use crate::pkg::adapter::game::{GameInput, GameProtocol};
+
+    let protocol = GameProtocol {
+        game_id: "args-validation-test".to_string(),
+        version: 1,
+        state: None,
+        batch: None,
+        bindings: [
+            (
+                "game_action_move.up".to_string(),
+                vec![GameInput::tool("game_move", json!({"op": "act:up"}))],
+            ),
+            (
+                "game_action_interact".to_string(),
+                vec![
+                    GameInput::tool("game_move", json!({"op": "act:interact"})),
+                    GameInput::tool("game_report", json!({"op": "act:report"})),
+                ],
+            ),
+        ]
+        .into_iter()
+        .collect(),
+    };
+    let artifact = ReflexArtifact {
+        game_id: protocol.game_id.clone(),
+        protocol_actions: vec![
+            "game_action_move.up".to_string(),
+            "game_action_interact".to_string(),
+        ],
+        protocol: Some(protocol),
+        ..Default::default()
+    };
+
+    let single_step = validate_script_actions(
+        &artifact,
+        &[ScriptAction {
+            action_key: "game_action_move.up".to_string(),
+            args: Some(json!({"x": 1})),
+        }],
+    )
+    .unwrap();
+    assert_eq!(single_step[0].args, Some(json!({"x": 1})));
+
+    let multi_step = validate_script_actions(
+        &artifact,
+        &[ScriptAction {
+            action_key: "game_action_interact".to_string(),
+            args: Some(json!({"x": 1})),
+        }],
+    )
+    .expect_err("多工具步骤 binding 无法确定 args 合并目标，必须拒绝");
+    assert!(multi_step.contains("恰好一个工具步骤"), "{multi_step}");
+
+    let non_object = validate_script_actions(
+        &artifact,
+        &[ScriptAction {
+            action_key: "game_action_move.up".to_string(),
+            args: Some(json!([1, 2])),
+        }],
+    )
+    .expect_err("args 非对象必须拒绝");
+    assert!(non_object.contains("JSON 对象"), "{non_object}");
 }
 
 #[test]
@@ -412,7 +553,9 @@ fn meta_action_keys_are_never_translated_to_tools() {
     for key in [GameAction::AskCerebellum, GameAction::AskBrain] {
         assert!(is_meta_action_key(key.action_key()));
         assert!(
-            resolve_action_tool_calls("bomberman", key.action_key()).is_empty(),
+            resolve_action_tool_calls("bomberman", key.action_key(), None)
+                .unwrap()
+                .is_empty(),
             "元动作不进协议 binding"
         );
     }
@@ -459,7 +602,7 @@ fn meta_action_keys_are_filtered_out_of_action_groups() {
         ],
         false,
     );
-    let calls = resolve_group_tool_calls(game_id, &decision);
+    let calls = resolve_group_tool_calls(game_id, &decision).unwrap();
     let serialized = serde_json::to_string(&calls).unwrap();
     assert!(
         !serialized.contains(TERM_ASK_BRAIN),

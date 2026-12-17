@@ -13,8 +13,9 @@ pub mod engine;
 pub mod memory;
 
 pub use engine::{
-    DEFAULT_ASK_TIMEOUT_MS, MAX_ASK_TIMEOUT_MS, MIN_ASK_TIMEOUT_MS, ScriptError, ScriptOutput,
-    ScriptProgram, ScriptRoute, SharedModule, compile_module, memory_snapshot, restore_memory,
+    DEFAULT_ASK_TIMEOUT_MS, MAX_ASK_TIMEOUT_MS, MIN_ASK_TIMEOUT_MS, ScriptAction, ScriptError,
+    ScriptOutput, ScriptProgram, ScriptRoute, SharedModule, compile_module, memory_snapshot,
+    restore_memory,
 };
 pub use memory::{ScriptMemory, clear_session, memory_handle};
 
