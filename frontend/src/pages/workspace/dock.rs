@@ -17,7 +17,7 @@ use crate::api::project::{get_project, get_task};
 use crate::components::avatar_bubble::collapse_avatar_bubble;
 use crate::components::chat::{
     AgentTracePanel, CancelThinkingButton, ChatInputArea, QuotedPreview, ReplyPreview,
-    RichMessageItem, ThreadChain, TypingIndicator, message_preview_text, truncate_preview,
+    RichMessageItem, ThreadChain, message_preview_text, truncate_preview,
 };
 use crate::components::hud::HudProgress;
 use crate::components::markdown::MarkdownRenderer;
@@ -118,6 +118,35 @@ pub(crate) fn scene_mode_button(scene: EntryScene, mode: SceneModeKind) -> Scene
         active,
         disabled: blocked,
         title,
+    }
+}
+
+/// 按钮展示用场景：入口是 `reflex:` 但运行时已明确处于常规模式（Agent 自行退出 /
+/// 其它入口退出后轮询回流），按钮不能再显示「退出」，按消息场景展示「进入专注」。
+/// 运行时首帧未到（None）保持入口判定，避免进入专注瞬间闪回「进入」。
+pub(crate) fn resolve_scene_for_buttons(
+    entry_scene: EntryScene,
+    runtime_mode: Option<&str>,
+) -> EntryScene {
+    match entry_scene {
+        EntryScene::Focus => match runtime_mode {
+            Some(mode) if mode != "reflex" => EntryScene::Message,
+            _ => EntryScene::Focus,
+        },
+        other => other,
+    }
+}
+
+/// 置底状态气泡文案：与 Agent 运行时状态匹配；None 表示不显示气泡。
+///
+/// 优先级：Busy（思考中）> Resting（休息中）> 刚发送等待回复 > 不显示。
+/// 与对话页 `agent_status_line` 同口径，保证两处状态气泡文案一致。
+fn agent_status_line(awaiting_reply: bool, state: i32) -> Option<&'static str> {
+    match state {
+        2 => Some("正在思考中…"),
+        1 => Some("正在休息，恢复精力…"),
+        _ if awaiting_reply => Some("正在等待回复…"),
+        _ => None,
     }
 }
 
@@ -337,14 +366,70 @@ fn project_detail_body(p: &GetProjectResponse) -> Element {
 /// 每 5s 写 signal，若列表与现场共处一个渲染作用域，任何一次写入都会
 /// 重建消息 DOM、`scrollTop` 归零 —— 表现为「一抖回到最上边」。
 /// 独立订阅后，本组件只读消息相关 signal，现场变化不再波及滚动位置。
+/// 消息区置底状态气泡（对齐对话页 `ChatAgentStatusBubble`）：Busy 时给出停止思考入口。
+///
+/// 独立组件订阅 `runtime` 信号：现场轮询变化只重渲染本组件，不波及消息列表
+/// （避免周期性重建消息 DOM 导致滚动位置归零）。
+#[component]
+fn WorkspaceAgentStatusBubble(
+    runtime: Signal<Option<RuntimeStatusResponse>>,
+    chat_is_typing: Signal<bool>,
+    target_agent_id: Option<String>,
+) -> Element {
+    let rt = runtime.read();
+    let typing = *chat_is_typing.read();
+    let state = match rt.as_ref().map(|r| r.state.as_str()) {
+        Some("busy") => 2,
+        Some("resting") => 1,
+        _ => 0,
+    };
+    let Some(status) = agent_status_line(typing, state) else {
+        return rsx! {};
+    };
+    let mut runtime_on_cancel = runtime;
+    let mut chat_typing_on_cancel = chat_is_typing;
+    let on_cancelled = EventHandler::new(move |_: ()| {
+        if let Some(rt) = runtime_on_cancel.write().as_mut() {
+            rt.state = "idle".to_string();
+            rt.think_runtime = None;
+        }
+        chat_typing_on_cancel.set(false);
+    });
+    rsx! {
+        div { class: "message-item agent",
+            div { class: "message-avatar", "A" }
+            div { class: "flex items-center gap-2 px-1 py-1",
+                if state == 1 {
+                    span { "🌙" }
+                } else {
+                    div { class: "typing-indicator",
+                        div { class: "typing-dot" }
+                        div { class: "typing-dot" }
+                        div { class: "typing-dot" }
+                    }
+                }
+                span { class: "text-sm opacity-70", "{status}" }
+                // Busy(2) 才给就地停止入口；Resting(1) 取消思考无意义。
+                if state == 2 {
+                    if let Some(aid) = target_agent_id {
+                        CancelThinkingButton { agent_id: aid, on_cancelled }
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[component]
 fn ChatMessageList(
     focus: bool,
     focused: bool,
     chat_messages: Signal<Vec<MessageListItem>>,
     chat_is_typing: Signal<bool>,
+    /// 现场运行时快照（只透传给状态气泡订阅，本组件不 read，保持列表隔离）
+    runtime: Signal<Option<RuntimeStatusResponse>>,
     show_receiver: bool,
-    /// 会话目标 Agent（专注态的 Agent）：只决定气泡配色档位，不影响左右
+    /// 会话目标 Agent（专注态的 Agent）：只决定气泡配色档位 / 停止思考目标
     target_agent_id: Option<String>,
     on_load_older: EventHandler<()>,
     thread_root: Signal<Option<String>>,
@@ -445,27 +530,29 @@ fn ChatMessageList(
                 div { class: "text-center text-sm text-base-content/40 py-2",
                     "💬 输入消息开始对话"
                 }
-            } else {
-                div { class: "space-y-1",
-                    for msg in (if focused { msgs.iter().collect::<Vec<_>>() } else { msgs.iter().rev().take(3).rev().collect::<Vec<_>>() }).into_iter() {
-                        RichMessageItem {
-                            key: "{msg.message_id}",
-                            msg: msg.clone(),
-                            show_receiver,
-                            avatar_popover: focus,
-                            collapse_height: if focus { 300 } else if focused { 180 } else { 96 },
-                            target_agent_id: target_agent_id.clone(),
-                            quoted: reply_map.get(&msg.message_id).map(|r| QuotedPreview {
-                                sender: r.sender.clone(),
-                                content: r.text.clone(),
-                                root_id: r.root_id.clone(),
-                            }),
-                            on_open_thread,
-                        }
+            }
+            div { class: "space-y-1",
+                for msg in (if focused { msgs.iter().collect::<Vec<_>>() } else { msgs.iter().rev().take(3).rev().collect::<Vec<_>>() }).into_iter() {
+                    RichMessageItem {
+                        key: "{msg.message_id}",
+                        msg: msg.clone(),
+                        show_receiver,
+                        avatar_popover: focus,
+                        collapse_height: if focus { 300 } else if focused { 180 } else { 96 },
+                        target_agent_id: target_agent_id.clone(),
+                        quoted: reply_map.get(&msg.message_id).map(|r| QuotedPreview {
+                            sender: r.sender.clone(),
+                            content: r.text.clone(),
+                            root_id: r.root_id.clone(),
+                        }),
+                        on_open_thread,
                     }
-                    if is_typing {
-                        TypingIndicator {}
-                    }
+                }
+                // 停止思考入口落在消息区置底状态气泡内（对齐对话页），不再放右侧面板标题行
+                WorkspaceAgentStatusBubble {
+                    runtime,
+                    chat_is_typing,
+                    target_agent_id,
                 }
             }
         }
@@ -750,7 +837,6 @@ fn FocusScenePanel(
     selected_agent: Option<AgentListItem>,
     on_exit_focus: EventHandler<()>,
     left_detail: Signal<Option<FocusLeftDetail>>,
-    chat_is_typing: Signal<bool>,
     /// 入口场景（`agent:` / `call:` / `reflex:`），标题行两个场景快捷按钮据此显示
     /// 「进入」还是「退出」
     entry_scene: EntryScene,
@@ -972,28 +1058,13 @@ fn FocusScenePanel(
             .map(|len| (len, p.context_length_threshold))
     });
     let context_usage = resolve_context_usage(event_context(), polled_context, now_ms());
-    // 标题行两个场景快捷入口的展示状态（纯函数，真值表见 [`scene_mode_button`]）
-    let focus_button = scene_mode_button(entry_scene, SceneModeKind::Focus);
-    let call_button = scene_mode_button(entry_scene, SceneModeKind::Call);
-    // 专注模式停止思考：Busy 时在标题行给就地出口，复用对话页同一确认弹窗与取消接口
-    let busy_agent_id = runtime
-        .as_ref()
-        .filter(|rt| rt.state == "busy")
-        .and_then(|_| {
-            selected_agent
-                .as_ref()
-                .map(|a| a.id.clone())
-                .or_else(|| focus_agent_id.clone())
-        });
-    let mut focus_runtime_on_cancel = focus_runtime;
-    let mut chat_typing_on_cancel = chat_is_typing;
-    let on_thinking_cancelled = EventHandler::new(move |_: ()| {
-        if let Some(rt) = focus_runtime_on_cancel.write().as_mut() {
-            rt.state = "idle".to_string();
-            rt.think_runtime = None;
-        }
-        chat_typing_on_cancel.set(false);
-    });
+    // 标题行两个场景快捷入口的展示状态（纯函数，真值表见 [`scene_mode_button`]）。
+    // 入口可能是 reflex: 深链但运行时已退出专注（如 Agent 自行 exit_reflex / 其它入口
+    // 退出后轮询回流）：按运行时真实 mode 校正，不能继续显示「退出」。
+    let button_scene =
+        resolve_scene_for_buttons(entry_scene, runtime.as_ref().map(|rt| rt.mode.as_str()));
+    let focus_button = scene_mode_button(button_scene, SceneModeKind::Focus);
+    let call_button = scene_mode_button(button_scene, SceneModeKind::Call);
 
     rsx! {
         div { class: "pointer-events-auto flex-1 min-w-[300px] min-h-0 h-full hud-glass rounded-xl border border-base-content/10 flex flex-col overflow-hidden",
@@ -1015,12 +1086,6 @@ fn FocusScenePanel(
                     }
                     if runtime.as_ref().is_some_and(|r| r.mode == "reflex") {
                         span { class: "badge hud-badge badge-info flex-shrink-0", "专注模式" }
-                    }
-                    if let Some(agent_id) = busy_agent_id {
-                        CancelThinkingButton {
-                            agent_id,
-                            on_cancelled: on_thinking_cancelled,
-                        }
                     }
                     // 场景快捷入口（复用个人名片上的两个图标 ⚡ / ☎）：
                     // 未进入模式 → 进入对应模式；已进入 → 该模式按钮退化为「退出」，
@@ -1365,6 +1430,7 @@ pub fn bottom_dock(
                         focused,
                         chat_messages,
                         chat_is_typing,
+                        runtime: scene.runtime,
                         show_receiver,
                         target_agent_id: focus_agent_id.clone(),
                         on_load_older,
@@ -1418,7 +1484,6 @@ pub fn bottom_dock(
                     selected_agent: selected_agent.clone(),
                     on_exit_focus,
                     left_detail,
-                    chat_is_typing,
                     entry_scene,
                     on_scene_mode,
                 }
@@ -1683,7 +1748,7 @@ mod token_usage_source_tests {
 
 #[cfg(test)]
 mod scene_mode_button_tests {
-    use super::{EntryScene, SceneModeKind, scene_mode_button};
+    use super::{EntryScene, SceneModeKind, resolve_scene_for_buttons, scene_mode_button};
 
     /// 真值表守卫：未进入 → 两个入口都可点；已进入 → 该模式退化为「退出」，
     /// 另一模式禁用（AMan 口径：必须先退出当前模式，才能进入下一个）。
@@ -1729,14 +1794,19 @@ mod scene_mode_button_tests {
             .expect("bottom_dock must exist");
         let panel = &src[panel_start..panel_end];
 
-        // ① 按钮态由入口场景反推（不另存一份模式信号）
+        // ① 按钮态由入口场景反推（不另存一份模式信号），并按运行时真实 mode 校正：
+        //    入口仍是 reflex: 但 Agent 已退出专注时不能再显示「退出」
         assert!(
-            panel.contains("scene_mode_button(entry_scene, SceneModeKind::Focus)"),
-            "专注按钮态必须由 entry_scene 派生"
+            panel.contains("resolve_scene_for_buttons(entry_scene, runtime"),
+            "专注按钮态必须由 entry_scene + 运行时 mode 校正"
         );
         assert!(
-            panel.contains("scene_mode_button(entry_scene, SceneModeKind::Call)"),
-            "通话按钮态必须由 entry_scene 派生"
+            panel.contains("scene_mode_button(button_scene, SceneModeKind::Focus)"),
+            "专注按钮态必须由校正后的场景派生"
+        );
+        assert!(
+            panel.contains("scene_mode_button(button_scene, SceneModeKind::Call)"),
+            "通话按钮态必须由校正后的场景派生"
         );
 
         // ② 四种动作齐全：未进入 → 进入，已进入 → 退出
@@ -1766,6 +1836,69 @@ mod scene_mode_button_tests {
         assert!(
             panel.contains("title: \"退出专注页\""),
             "✕ 是退出专注页，不是退出模式；文案必须区分"
+        );
+    }
+
+    /// 停止思考入口：对齐对话页，落在消息区置底状态气泡里，不再挂右侧面板标题行。
+    #[test]
+    fn stop_thinking_lives_in_message_status_bubble_not_panel_header() {
+        let src = include_str!("dock.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or("");
+        let panel_start = src
+            .find("fn FocusScenePanel(")
+            .expect("FocusScenePanel must exist");
+        let panel = &src[panel_start..];
+        assert!(
+            !panel.contains("CancelThinkingButton"),
+            "右侧面板标题行不再承载停止思考入口（移入消息区状态气泡）"
+        );
+
+        let msg_start = src
+            .find("fn ChatMessageList(")
+            .expect("ChatMessageList must exist");
+        let msg_end = panel_start;
+        let msg_list = &src[msg_start..msg_end];
+        assert!(
+            msg_list.contains("WorkspaceAgentStatusBubble"),
+            "消息区必须渲染置底状态气泡"
+        );
+
+        let bubble_start = src
+            .find("fn WorkspaceAgentStatusBubble(")
+            .expect("WorkspaceAgentStatusBubble must exist");
+        let bubble = &src[bubble_start..msg_start];
+        assert!(
+            bubble.contains("CancelThinkingButton") && bubble.contains("state == 2"),
+            "状态气泡仅在 Busy(2) 时给出停止思考按钮"
+        );
+    }
+
+    /// 退出专注后按钮态校正：入口 reflex: 但运行时已非 reflex → 按消息场景展示「进入」。
+    #[test]
+    fn resolve_scene_for_buttons_prefers_runtime_mode() {
+        assert_eq!(
+            resolve_scene_for_buttons(EntryScene::Focus, Some("reflex")),
+            EntryScene::Focus
+        );
+        assert_eq!(
+            resolve_scene_for_buttons(EntryScene::Focus, Some("standard")),
+            EntryScene::Message,
+            "已退出专注后不能再显示「退出」按钮"
+        );
+        assert_eq!(
+            resolve_scene_for_buttons(EntryScene::Focus, None),
+            EntryScene::Focus,
+            "运行时首帧未到保持入口判定，避免闪回"
+        );
+        assert_eq!(
+            resolve_scene_for_buttons(EntryScene::Call, Some("standard")),
+            EntryScene::Call
+        );
+        assert_eq!(
+            resolve_scene_for_buttons(EntryScene::Message, Some("reflex")),
+            EntryScene::Message
         );
     }
 }
