@@ -209,7 +209,7 @@ pub fn reflex_target_from_query(query: &Option<String>) -> Option<String> {
 /// |---|---|---|
 /// | `agent:` | 我们的对话 | 可选通道（本期不开放） |
 /// | `call:`  | 我们的对话 | 通道 + 场景本身 |
-/// | `reflex:`| **它自己**（内部 tick） | 纯输入手段 |
+/// | `reflex:`| **它自己**（内部 tick） | 不展示通话面板（保留普通文字输入区） |
 ///
 /// 名字里带 `Entry` 是刻意的：**场景是入口定的，不是页面位置定的**。AMan 批评的
 /// 正是「把专注这个词绑到『在 AgentDetail 视图里』这个视图位置，而不是『它自己在跑』
@@ -252,8 +252,8 @@ pub fn entry_scene_agent(query: &Option<String>) -> Option<&str> {
 /// 语音面板是否可见：**场景 + 场景主体 + 视图主体**三者共同判定。
 ///
 /// 三条全满足才可见：
-/// 1. 场景不是消息（消息场景本期不开放语音）
-/// 2. 场景带主体（入口是 `call:` / `reflex:`）
+/// 1. 场景是通话（`call:`）——专注模式 `reflex:` 保留普通文字输入区，不替换成通话框
+/// 2. 场景带主体（入口只认 `call:` / `reflex:`，此处必然带主体）
 /// 3. **场景主体 == 视图主体**
 ///
 /// 第 3 条是这条判据的全部价值。它防的不是今天——[`crate::components::voice::VoicePanel`]
@@ -269,7 +269,7 @@ pub fn voice_panel_visible(
     scene_agent: Option<&str>,
     view_agent: Option<&str>,
 ) -> bool {
-    scene != EntryScene::Message && scene_agent.is_some() && scene_agent == view_agent
+    scene == EntryScene::Call && scene_agent.is_some() && scene_agent == view_agent
 }
 
 /// 路由 query → WorkspaceView 解码（URL 即状态的读取侧）
@@ -482,13 +482,13 @@ mod tests {
 
     /// F1-2 真值表：面板跟**场景主体**，不跟视图主体。
     ///
-    /// 5 行覆盖三种场景 × 主体一致/不一致 × 席位切换后回来。
+    /// 覆盖三种场景 × 主体一致/不一致 × 席位切换后回来。
     /// 第 4 行是本条判据的全部价值：URL 停在 `call:a1`、席位聚焦 a2 时面板必须隐藏
     /// ——a2 从没进过通话场景，不该分到它的专属能力。
     #[test]
     fn voice_panel_visible_follows_scene_subject_not_view_subject() {
-        // ① 专注场景 + 主体一致 → 显示
-        assert!(voice_panel_visible(
+        // ① 专注场景 + 主体一致 → 不显示：专注页保留普通文字输入区，不换成通话框
+        assert!(!voice_panel_visible(
             EntryScene::Focus,
             Some("a1"),
             Some("a1")
