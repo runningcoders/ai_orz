@@ -615,7 +615,7 @@ impl ReflexHost {
     ///
     /// 由标准产物事件消费者调用（`artifact.created` / `artifact.updated`）。
     pub async fn refresh_artifact(&self, ctx: &RequestContext, agent_id: &str) {
-        self.refresh_artifact_inner(ctx, agent_id, None).await;
+        self.refresh_artifact_inner(ctx, agent_id, None, true).await;
     }
 
     /// 按任务上下文刷新：任务产物是权威源；工作区加载仅用于模式入口兜底。
@@ -625,7 +625,22 @@ impl ReflexHost {
         agent_id: &str,
         scope: &ReflexArtifactScope,
     ) {
-        self.refresh_artifact_inner(ctx, agent_id, Some(scope))
+        self.refresh_artifact_inner(ctx, agent_id, Some(scope), true)
+            .await;
+    }
+
+    /// 模式入口加载产物：失败只记日志，**不自动给大脑派发修复指导**。
+    ///
+    /// 进入专注模式只是启动快通道，不应因为「首次尚未配置产物」就自动拉起
+    /// 一次大脑思考（空产物 / 新任务无任务产物都是正常初始态，不是修改失败）。
+    /// 运行期产物更新失败仍走 [`Self::refresh_artifact_scoped`] 通知大脑闭环修正。
+    pub async fn refresh_artifact_on_entry(
+        &self,
+        ctx: &RequestContext,
+        agent_id: &str,
+        scope: Option<&ReflexArtifactScope>,
+    ) {
+        self.refresh_artifact_inner(ctx, agent_id, scope, false)
             .await;
     }
 
@@ -634,6 +649,7 @@ impl ReflexHost {
         ctx: &RequestContext,
         agent_id: &str,
         scope: Option<&ReflexArtifactScope>,
+        notify_failure: bool,
     ) {
         let Some(store) = self
             .artifact_store
@@ -651,13 +667,16 @@ impl ReflexHost {
             Ok(artifact) => artifact,
             Err(reason) => {
                 // 解析失败 / 文件缺失：保留上一版快照，不影响快通道继续跑；
-                // 反射模式内再把原因发回 Agent，让它修正产物后重注册，形成闭环。
+                // 只有运行期更新才把原因发回 Agent 让它修正产物后重注册形成闭环；
+                // 模式入口首次加载失败不自动拉起大脑思考（见 refresh_artifact_on_entry）。
                 crate::sys_warn!(
                     "[reflex] 产物加载失败，保留上一版快照: agent_id={} reason={}",
                     agent_id,
                     reason
                 );
-                self.notify_artifact_failure(ctx, agent_id, &reason);
+                if notify_failure {
+                    self.notify_artifact_failure(ctx, agent_id, &reason);
+                }
                 return;
             }
         };

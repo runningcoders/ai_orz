@@ -290,6 +290,46 @@ async fn enqueue_after_idle_starts_a_new_worker() {
     );
 }
 
+/// 进入专注模式的首次产物加载失败（还没有任何产物）只记日志，不自动拉起大脑思考；
+/// 运行期产物更新失败才通知大脑闭环修正。
+#[tokio::test]
+async fn artifact_load_failure_on_entry_does_not_spawn_brain() {
+    crate::pkg::storage::test_support::init_for_test().await;
+    let host = ReflexHost::new();
+    let store = Arc::new(StubArtifactStore::default());
+    host.bind_artifact_store(store);
+    let brain = Arc::new(RecordingBrain::default());
+    host.bind_brain_hook(brain.clone());
+    let ctx = RequestContext::new_system();
+    let agent_id = "agent-entry-silent-test";
+
+    AgentRuntimeStateManager::global().enter_reflex(agent_id, None, None);
+    host.refresh_artifact_on_entry(&ctx, agent_id, None).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        brain
+            .handled
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty(),
+        "进入专注模式时缺产物不得自动拉起大脑思考"
+    );
+
+    host.refresh_artifact(&ctx, agent_id).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let handled = brain
+        .handled
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    assert_eq!(handled.len(), 1, "运行期更新失败仍应通知大脑一次");
+    assert!(
+        handled[0].contains("反射产物加载失败"),
+        "通知正文应说明产物加载失败: {handled:?}"
+    );
+    AgentRuntimeStateManager::global().exit_reflex(agent_id);
+}
+
 /// 大脑思考失败清掉本 build 的已反馈记录，保证同情况可重试；
 /// 成功推进轮次只切 trace run_id，不动判重状态（它按产物 build 分区）。
 #[tokio::test]

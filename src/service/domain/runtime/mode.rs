@@ -197,20 +197,20 @@ impl RuntimeDomainImpl {
         );
         // 首次/重新进入时先载入现有产物：快照刷新已改为事件驱动，进程重启后
         // 不会再有「轮询发现文件存在」这次机会，这里补一次初始加载（幂等，内容没变不替换）。
-        // 放在 enter_reflex 之后：加载失败的通知只发给「当前处于反射模式」的 Agent。
-        // 有任务上下文时按任务产物加载（权威源），否则回退工作区暂存。
-        match (&project_id, &task_id) {
+        // ⚠️ 入口加载走静默失败：首次尚无产物是正常初始态，不自动拉起大脑思考；
+        // 运行期产物更新失败仍由事件消费者路径通知大脑修正。
+        let scope = match (&project_id, &task_id) {
             (Some(project_id), Some(task_id)) => {
-                let scope = crate::models::reflex_artifact::ReflexArtifactScope {
+                Some(crate::models::reflex_artifact::ReflexArtifactScope {
                     project_id: project_id.clone(),
                     task_id: task_id.clone(),
-                };
-                ReflexHost::global()
-                    .refresh_artifact_scoped(&ctx, agent_id, &scope)
-                    .await;
+                })
             }
-            _ => ReflexHost::global().refresh_artifact(&ctx, agent_id).await,
-        }
+            _ => None,
+        };
+        ReflexHost::global()
+            .refresh_artifact_on_entry(&ctx, agent_id, scope.as_ref())
+            .await;
         log_info!(
             &ctx,
             "enter_reflex",

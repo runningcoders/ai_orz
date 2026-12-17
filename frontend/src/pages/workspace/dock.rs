@@ -16,8 +16,8 @@ use crate::api::hr::{get_agent, get_runtime_status};
 use crate::api::project::{get_project, get_task};
 use crate::components::avatar_bubble::collapse_avatar_bubble;
 use crate::components::chat::{
-    AgentTracePanel, ChatInputArea, QuotedPreview, ReplyPreview, RichMessageItem, ThreadChain,
-    TypingIndicator, message_preview_text, truncate_preview,
+    AgentTracePanel, CancelThinkingButton, ChatInputArea, QuotedPreview, ReplyPreview,
+    RichMessageItem, ThreadChain, TypingIndicator, message_preview_text, truncate_preview,
 };
 use crate::components::hud::HudProgress;
 use crate::components::markdown::MarkdownRenderer;
@@ -750,6 +750,7 @@ fn FocusScenePanel(
     selected_agent: Option<AgentListItem>,
     on_exit_focus: EventHandler<()>,
     left_detail: Signal<Option<FocusLeftDetail>>,
+    chat_is_typing: Signal<bool>,
     /// 入口场景（`agent:` / `call:` / `reflex:`），标题行两个场景快捷按钮据此显示
     /// 「进入」还是「退出」
     entry_scene: EntryScene,
@@ -974,6 +975,25 @@ fn FocusScenePanel(
     // 标题行两个场景快捷入口的展示状态（纯函数，真值表见 [`scene_mode_button`]）
     let focus_button = scene_mode_button(entry_scene, SceneModeKind::Focus);
     let call_button = scene_mode_button(entry_scene, SceneModeKind::Call);
+    // 专注模式停止思考：Busy 时在标题行给就地出口，复用对话页同一确认弹窗与取消接口
+    let busy_agent_id = runtime
+        .as_ref()
+        .filter(|rt| rt.state == "busy")
+        .and_then(|_| {
+            selected_agent
+                .as_ref()
+                .map(|a| a.id.clone())
+                .or_else(|| focus_agent_id.clone())
+        });
+    let mut focus_runtime_on_cancel = focus_runtime;
+    let mut chat_typing_on_cancel = chat_is_typing;
+    let on_thinking_cancelled = EventHandler::new(move |_: ()| {
+        if let Some(rt) = focus_runtime_on_cancel.write().as_mut() {
+            rt.state = "idle".to_string();
+            rt.think_runtime = None;
+        }
+        chat_typing_on_cancel.set(false);
+    });
 
     rsx! {
         div { class: "pointer-events-auto flex-1 min-w-[300px] min-h-0 h-full hud-glass rounded-xl border border-base-content/10 flex flex-col overflow-hidden",
@@ -995,6 +1015,12 @@ fn FocusScenePanel(
                     }
                     if runtime.as_ref().is_some_and(|r| r.mode == "reflex") {
                         span { class: "badge hud-badge badge-info flex-shrink-0", "专注模式" }
+                    }
+                    if let Some(agent_id) = busy_agent_id {
+                        CancelThinkingButton {
+                            agent_id,
+                            on_cancelled: on_thinking_cancelled,
+                        }
                     }
                     // 场景快捷入口（复用个人名片上的两个图标 ⚡ / ☎）：
                     // 未进入模式 → 进入对应模式；已进入 → 该模式按钮退化为「退出」，
@@ -1392,6 +1418,7 @@ pub fn bottom_dock(
                     selected_agent: selected_agent.clone(),
                     on_exit_focus,
                     left_detail,
+                    chat_is_typing,
                     entry_scene,
                     on_scene_mode,
                 }
