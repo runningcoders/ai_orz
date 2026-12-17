@@ -12,6 +12,7 @@ use crate::pkg::agent_runtime_state::AgentRuntimeStateManager;
 use crate::pkg::aop::Event;
 use crate::pkg::reflex::SensorSignal;
 use crate::pkg::reflex::bridge::{ReflexArtifactStore, ReflexBrainHook};
+use crate::pkg::reflex::context::ReflexContext;
 use crate::pkg::reflex::stream::{GuidanceItem, SharedGuidanceStream};
 
 #[test]
@@ -37,6 +38,24 @@ async fn host_start_stop_is_idempotent() {
 
     assert!(host.stop("agent-1").await);
     assert!(!host.stop("agent-1").await, "重复停机是幂等 no-op");
+}
+
+/// 旁路系统 ctx 必须继承会话绑定的 organization_id，否则大脑回复落库时
+/// organization_id 为 NULL，刷新后被按组织隔离的历史查询过滤掉（仅实时 SSE 可见）。
+#[tokio::test]
+async fn system_ctx_for_agent_carries_binding_organization_id() {
+    crate::pkg::storage::test_support::init_for_test().await;
+    let binding = ReflexContext::new("proj-1", "task-1", "user-1").with_organization_id("org-1");
+    let ctx = super::system_ctx_for_agent("agent-1", Some(&binding));
+    assert_eq!(ctx.organization_id(), Some(&"org-1".to_string()));
+    assert_eq!(ctx.user_id(), Some(&"user-1".to_string()));
+    assert_eq!(ctx.project_id(), Some(&"proj-1".to_string()));
+    assert_eq!(ctx.task_id(), Some(&"task-1".to_string()));
+
+    // 无组织绑定（旧调用 / 测试）不写空串
+    let legacy = ReflexContext::new("proj-1", "task-1", "user-1");
+    let ctx = super::system_ctx_for_agent("agent-1", Some(&legacy));
+    assert_eq!(ctx.organization_id(), None);
 }
 
 #[test]

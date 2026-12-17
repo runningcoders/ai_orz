@@ -1420,6 +1420,9 @@ pub(crate) fn system_ctx_for_agent(
             .user_id(binding.user_id.clone())
             .project_id(binding.project_id.clone())
             .task_id(binding.task_id.clone());
+        if !binding.organization_id.is_empty() {
+            builder = builder.organization_id(binding.organization_id.clone());
+        }
     }
     builder.build()
 }

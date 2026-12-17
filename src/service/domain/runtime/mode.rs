@@ -178,7 +178,11 @@ impl RuntimeDomainImpl {
                 .user_id()
                 .cloned()
                 .unwrap_or_else(|| "system".to_string());
-            Some(ReflexContext::new(project_id, task_id, user_id))
+            let organization_id = ctx.organization_id().cloned().unwrap_or_default();
+            Some(
+                ReflexContext::new(project_id, task_id, user_id)
+                    .with_organization_id(organization_id),
+            )
         } else if already {
             None
         } else {
@@ -249,6 +253,16 @@ impl RuntimeDomainImpl {
         // 会把这条追加进下一轮，没在跑就起一个 worker；退出状态不打断已启动思考。
         if changed {
             let review_ctx = review_ctx_for_agent(agent_id, binding.as_ref());
+            // 会话绑定可能缺失/来自无组织信息的恢复会话：用退出请求 ctx 兜底，
+            // 否则复盘回复落库 organization_id 仍为空，刷新后不可见。
+            let review_ctx = if review_ctx.organization_id().is_none() {
+                review_ctx
+                    .to_builder()
+                    .try_organization_id(ctx.organization_id().cloned())
+                    .build()
+            } else {
+                review_ctx
+            };
             ReflexHost::global().enqueue_guidance(
                 &review_ctx,
                 agent_id,
@@ -321,6 +335,9 @@ fn review_ctx_for_agent(
             .user_id(binding.user_id.clone())
             .project_id(binding.project_id.clone())
             .task_id(binding.task_id.clone());
+        if !binding.organization_id.is_empty() {
+            builder = builder.organization_id(binding.organization_id.clone());
+        }
     }
     builder.build()
 }
