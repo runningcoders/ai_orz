@@ -809,6 +809,49 @@ async fn http_core_tool_rejects_unresolved_template_placeholder() {
 }
 
 #[test]
+fn render_value_template_preserves_arg_types_for_single_placeholders() {
+    let args = json!({
+        "room_id": 12345,
+        "ratio": 1.5,
+        "flag": true,
+        "name": "abc",
+        "nested": {"x": 1},
+        "nil": null
+    });
+    let rendered = super::render_value_template(
+        &json!({
+            "room_id": "{{args.room_id}}",
+            "ratio": "{{args.ratio}}",
+            "flag": "{{args.flag}}",
+            "name": "{{args.name}}",
+            "nested": "{{args.nested}}",
+            "nil": "{{args.nil}}",
+            "label": "room-{{args.room_id}}",
+            "multi": "{{args.room_id}}:{{args.flag}}",
+            "literal": 7
+        }),
+        &args,
+    )
+    .expect("value template should render");
+
+    assert_eq!(
+        rendered,
+        json!({
+            "room_id": 12345,
+            "ratio": 1.5,
+            "flag": true,
+            "name": "abc",
+            "nested": {"x": 1},
+            "nil": null,
+            "label": "room-12345",
+            "multi": "12345:true",
+            "literal": 7
+        }),
+        "完整单占位符保留 args 的 JSON 类型；混排文本与字面量保持原语义"
+    );
+}
+
+#[test]
 fn registry_rejects_unsupported_template_placeholder_at_config_time() {
     let po = http_tool_po(json!({
         "method": "GET",

@@ -399,9 +399,28 @@ fn render_object_template(
     Ok(Some(rendered))
 }
 
+/// 递归渲染 HTTP body 的 JSON 模板。
+///
+/// ⚠️ JSON body 是有类型的，不能在渲染阶段一律转成字符串：
+/// - 字符串值若**正好是一个完整 `{{args.<key>}}` 占位符**，直接返回 args 的原始
+///   JSON 值（数字 / 布尔 / 对象 / 数组 / null 均保型）；
+/// - 混排文本（如 `"room-{{args.id}}"`）才按字符串模板拼接。
+///
+/// URL / query / Shell `args_template` 仍走 `render_string_template`（它们本身就是
+/// 字符串通道）。
 fn render_value_template(value: &Value, args: &Value) -> Result<Value> {
     match value {
-        Value::String(s) => Ok(Value::String(render_string_template(s, args)?)),
+        Value::String(s) => {
+            if let Some(key) = s
+                .strip_prefix("{{args.")
+                .and_then(|rest| rest.strip_suffix("}}"))
+                && !key.is_empty()
+                && let Some(value) = args.as_object().and_then(|object| object.get(key))
+            {
+                return Ok(value.clone());
+            }
+            Ok(Value::String(render_string_template(s, args)?))
+        }
         Value::Array(items) => items
             .iter()
             .map(|item| render_value_template(item, args))

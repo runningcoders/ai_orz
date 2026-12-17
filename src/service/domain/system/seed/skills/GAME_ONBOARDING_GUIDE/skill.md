@@ -432,6 +432,7 @@ HTTP / Shell 自建工具在配置里声明对局变量注入（目标名 → �
 ```
 
 - 模板只支持 `{{match.<key>}}`（可带字面量 scheme / 前缀）；`headers` 静态模板已**不支持** `{{args.x}}` 占位符，`url` / `query` / `body` / `args_template` 仍用 `{{args.x}}`。
+- HTTP `body` 模板里字符串值若**正好是单个 `{{args.<key>}}`**，会原样保留该参数的 JSON 类型（数字 / 布尔 / 对象 / 数组 / null）；混排文本（如 `"room-{{args.id}}"`）、`url`、`query`、Shell `args_template` 始终渲染为字符串。
 - 调用时缺少对应 `match.<key>` → 工具调用**直接失败**（不注入空串）；检查 `artifact.json.match` 是否已写入该键。
 - 敏感目标名（authorization / cookie / token / secret / password）的值必须全部由 `{{match.*}}` 组成，不得混入字面量密钥；长期密钥仍走 `credential_requirements`。
 
