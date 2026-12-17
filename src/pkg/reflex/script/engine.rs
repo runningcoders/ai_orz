@@ -18,13 +18,13 @@
 //!   brain: (),                           // 首轮；小脑答完后重放为 #{ pick, confidence }
 //! }
 //! output = {
-//!   route: "act" | "cerebellum" | "brain" | "wait",  // 缺省 act
+//!   route: "act" | "cerebellum" | "tactic" | "brain" | "wait",  // 缺省 act
 //!   actions: ["game_action_move.up", "game_action_move.right"], // 动作**列表**
 //!   action:  "game_action_wait",       // actions 的单值简写
 //!   reason:  "...",                    // 进 trace
-//!   ask:     "...",                    // 问小脑/大脑的问题 + 关键上下文
-//!   options: ["..."],                  // route=cerebellum 的候选；缺省用协议动作全集
-//!   timeout_ms: 1200,                  // 等小脑（800~5000，缺省 3000）
+//!   ask:     "...",                    // 问模型的问题 + 关键上下文
+//!   options: ["..."],                  // route=cerebellum/tactic 的候选；缺省用协议动作全集
+//!   timeout_ms: 1200,                  // 等小脑（800~5000，缺省 3000）；战术脑不受它限制
 //!   confidence: 0.8,
 //!   brain_reason: "flow" | "strategy",
 //!   scene: "...",                      // 小脑计数键 + 大脑去重场景
@@ -111,6 +111,9 @@ pub enum ScriptRoute {
     Act,
     /// 请小脑回答脚本提出的问题；结论回灌脚本后重跑本帧。
     Cerebellum,
+    /// 请战术大脑（Agent 自己的大脑模型，同步单次、零工具）裁决本回合动作；
+    /// 结论回灌脚本后重跑本帧。失败强制退回小脑，不异步升级战略脑。
+    Tactic,
     /// 交大脑（流程操作 / 策略失效）。
     Brain,
     /// 原地等待。
@@ -122,6 +125,7 @@ impl ScriptRoute {
         match self {
             Self::Act => "act",
             Self::Cerebellum => "cerebellum",
+            Self::Tactic => "tactic",
             Self::Brain => "brain",
             Self::Wait => "wait",
         }
@@ -131,10 +135,11 @@ impl ScriptRoute {
         match raw.trim().to_ascii_lowercase().as_str() {
             "" | "act" | "action" => Ok(Self::Act),
             "cerebellum" | "ask_cerebellum" | "small_brain" => Ok(Self::Cerebellum),
+            "tactic" | "ask_tactic" | "tactic_brain" => Ok(Self::Tactic),
             "brain" | "ask_brain" => Ok(Self::Brain),
             "wait" | "none" | "noop" => Ok(Self::Wait),
             other => Err(ScriptError::Contract(format!(
-                "未知 route `{other}`（只支持 act / cerebellum / brain / wait）"
+                "未知 route `{other}`（只支持 act / cerebellum / tactic / brain / wait）"
             ))),
         }
     }
@@ -147,7 +152,7 @@ pub struct ScriptOutput {
     /// 动作组。
     ///
     /// - `route=act`：必填，直接下发；
-    /// - `route=cerebellum` / `brain`：可选，作为等待期的**兜底动作**——
+    /// - `route=cerebellum` / `tactic` / `brain`：可选，作为等待期的**兜底动作**——
     ///   超时 / 模型不可用 / 超场景上限时照常下发，不留空帧，也不因此升级大脑。
     pub actions: Vec<String>,
     pub reason: String,
@@ -165,8 +170,11 @@ pub struct ScriptOutput {
     pub scene: String,
     /// 等待小脑回答的上限；`None` = [`DEFAULT_ASK_TIMEOUT_MS`]。
     ///
-    /// 回合制游戏可以放宽（至多 [`MAX_ASK_TIMEOUT_MS`]），实时游戏应压低——
-    /// 等不如直接执行兜底动作。低于 [`MIN_ASK_TIMEOUT_MS`] 的请求会大面积作废。
+    /// ⚠️ 只约束 `route=cerebellum` 的小脑。战术脑 / 战略脑是大模型推理，本就耗时
+    /// 几十秒，不设调用级短超时——只靠底层 LLM 超时兜底（空闲 60s / 总时长 MAX_TIMEOUT），
+    /// 在本回合内返回即可，等待窗口由上层回合节奏负责。
+    /// 实时游戏的小脑应压低（等不如直接执行兜底动作）；低于 [`MIN_ASK_TIMEOUT_MS`] 的请求
+    /// 会大面积作废，故钳到 [`MIN_ASK_TIMEOUT_MS`]..[`MAX_ASK_TIMEOUT_MS`]。
     pub timeout_ms: Option<u64>,
     /// 直接改会话拉取节奏；`Some(0)` = 暂停。
     pub poll_interval_ms: Option<u64>,

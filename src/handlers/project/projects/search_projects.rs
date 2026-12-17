@@ -16,7 +16,7 @@ use common::error::Result;
 #[register_handler_tool(
     id = "search_projects",
     name = "Search Projects",
-    description = "Search projects by free-text keyword using hybrid FTS5 full-text and vector semantic matching ranked by relevance, optionally narrowed by ids, status_in, or owner_agent_id. Results are always scoped to the calling user's own projects (root_user_id may only be your own; omitting it means your own). Prefer this over query_projects when you have natural-language text rather than exact field values.",
+    description = "Search projects by free-text keyword using hybrid FTS5 full-text and vector semantic matching ranked by relevance, optionally narrowed by ids, status_in, owner_agent_id, or kind (Normal=ordinary projects / Reflex=reflex workspace projects). Results are always scoped to the calling user's own projects (root_user_id may only be your own; omitting it means your own). Prefer this over query_projects when you have natural-language text rather than exact field values.",
     params = "common::api::SearchProjectsRequest",
     tags = "project_management"
 )]
@@ -35,6 +35,7 @@ pub async fn search_projects(
             root_user_id,
             status_in: params.status_in,
             owner_agent_id: params.owner_agent_id,
+            kind: params.kind,
             pagination: params.pagination,
             ..Default::default()
         },

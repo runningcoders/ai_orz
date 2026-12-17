@@ -6,7 +6,9 @@
 //! - 混合搜索（FTS5 关键词 + 向量语义）
 
 use crate::models::project::Project;
-use crate::models::vector::{MatchType, SearchMatchInfo, Vectorizable, sort_by_relevance};
+use crate::models::vector::{
+    MatchType, ReindexDecision, SearchMatchInfo, Vectorizable, sort_by_relevance,
+};
 use crate::pkg::RequestContext;
 use crate::pkg::background_task::TaskProgressCounter;
 use crate::pkg::stats::{ModelCallEvent, ProjectEvent};
@@ -393,28 +395,24 @@ impl ProjectDal for ProjectDalImpl {
         // 1. 更新数据库
         self.project_dao.update(ctx.clone(), &project.po).await?;
 
-        // 2. 向量索引自动维护：内容变化时重新索引（失败仅 warn 降级）
-        // 先检查内容哈希是否变化，避免不必要的重索引
-        let old_hash = self
+        // 2. 向量索引自动维护（三态：Skip / PayloadOnly / FullReindex；失败仅 warn 降级）
+        // - PayloadOnly：过滤字段（owner/tags 等）变化但向量文本未变，只刷 payload，
+        //   避免 pre-filter 仍用旧值导致漏召回；
+        // - FullReindex：向量文本变化，重新向量化后 upsert。
+        if let Ok(Some(row)) = self
             .project_vector_dao
             .get_vector_row(ctx.clone(), &project.po.id)
-            .await?
-            .map(|r| r.meta.content_hash);
-        let new_hash = project.po.vector_content_hash();
-
-        if old_hash.as_deref() != Some(&new_hash) {
-            match try_build_vector_params_for_entity(
-                ctx.clone(),
-                &self.cortex_dao,
-                &self.model_provider_dao,
-                &project.po,
-            )
             .await
+        {
+            match project
+                .po
+                .reindex_decision(&row.meta.content_hash, &row.meta.payload_hash)
             {
-                Ok(Some(vec_params)) => {
-                    if let Err(e) = self
-                        .project_vector_dao
-                        .upsert_vector(ctx.clone(), &project.po.id, &vec_params)
+                ReindexDecision::Skip => return Ok(()),
+                ReindexDecision::PayloadOnly => {
+                    if let Err(e) = ctx
+                        .vector_store()
+                        .update_payload("projects", &project.po.id, &project.po.vector_payload())
                         .await
                     {
                         log_warn!(
@@ -422,27 +420,54 @@ impl ProjectDal for ProjectDalImpl {
                             "vector_index",
                             project_id = %project.po.id,
                             error = ?e,
-                            "项目向量索引更新失败，已降级"
+                            "项目向量 payload 刷新失败，已降级"
                         );
                     }
+                    return Ok(());
                 }
-                Ok(None) => {
-                    log_debug!(
-                        &ctx,
-                        "vector_index",
-                        project_id = %project.po.id,
-                        "无可用 Embedding Provider，跳过项目向量索引更新"
-                    );
-                }
-                Err(e) => {
+                ReindexDecision::FullReindex => {}
+            }
+        }
+
+        match try_build_vector_params_for_entity(
+            ctx.clone(),
+            &self.cortex_dao,
+            &self.model_provider_dao,
+            &project.po,
+        )
+        .await
+        {
+            Ok(Some(vec_params)) => {
+                if let Err(e) = self
+                    .project_vector_dao
+                    .upsert_vector(ctx.clone(), &project.po.id, &vec_params)
+                    .await
+                {
                     log_warn!(
                         &ctx,
                         "vector_index",
                         project_id = %project.po.id,
                         error = ?e,
-                        "项目向量化失败，跳过向量索引更新"
+                        "项目向量索引更新失败，已降级"
                     );
                 }
+            }
+            Ok(None) => {
+                log_debug!(
+                    &ctx,
+                    "vector_index",
+                    project_id = %project.po.id,
+                    "无可用 Embedding Provider，跳过项目向量索引更新"
+                );
+            }
+            Err(e) => {
+                log_warn!(
+                    &ctx,
+                    "vector_index",
+                    project_id = %project.po.id,
+                    error = ?e,
+                    "项目向量化失败，跳过向量索引更新"
+                );
             }
         }
 
@@ -723,7 +748,7 @@ impl ProjectDal for ProjectDalImpl {
         &self,
         ctx: RequestContext,
         progress: &TaskProgressCounter,
-        _mode: VectorRebuildMode,
+        mode: VectorRebuildMode,
     ) -> Result<()> {
         // 1. 获取当前启用的 Embedding Provider
         let Some(provider) = self
@@ -740,13 +765,14 @@ impl ProjectDal for ProjectDalImpl {
         };
         let current_provider_id = provider.id.clone();
 
-        // 2. 检查集合元数据：model_provider_id 一致则跳过重建
+        // 2. 检查集合元数据：model_provider_id 一致则跳过重建（Force 除外——强制全量
+        //    用于刷新存量向量 payload，如 entity_type 过滤字段映射变更后补值）
         let collection_name = "projects";
         let stored_id = ctx
             .vector_store()
             .get_collection_model_provider_id(collection_name)
             .await?;
-        if stored_id.as_ref() == Some(&current_provider_id) {
+        if mode != VectorRebuildMode::Force && stored_id.as_ref() == Some(&current_provider_id) {
             log_info!(
                 &ctx,
                 "rebuild_vectors",

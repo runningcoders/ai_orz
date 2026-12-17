@@ -45,7 +45,7 @@ pub use organization::{
     FederationContractKind, FederationContractState, OrganizationLinkStatus, OrganizationScope,
     OrganizationStatus,
 };
-pub use project::ProjectStatus;
+pub use project::{ProjectKind, ProjectStatus};
 pub use provider::{
     ChatApiFlavor, ModelAccessMode, ModelCapability, ProviderConfigField, ProviderType,
 };

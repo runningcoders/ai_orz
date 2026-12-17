@@ -62,7 +62,7 @@ related:
 | D12 | 增强器对各凭据类型的可用性 | **supports 矩阵 v1（精确表）**：BearerToken → generic_token + oauth；BasicAuth → user_password；AccessToken → oauth；**专用 kind（lark_app / github_token / tavily_key）零支持，前后端一致拒绝**；真实需求出现再放开（§五.2） | 两端同一套规则（前端禁用下拉 + 后端 validate 拒绝），配置数据干净；GitHub 类 Bearer 需求真实出现时放开矩阵即一行改动 |
 | D13 | OAuth refresh→access 生命周期 | **内聚在 AccessToken 增强器**（pkg）：`get_access_token` 内存 TTL 缓存（命中且剩余 > 60s 直返；miss 则校验 endpoint SSRF → POST refresh_token → 解析 access_token/expires_in → 提前 60s 过期写缓存）；刷新失败不缓存失败结果 | 生命周期单点收敛；缓存避免每次调用都刷；提前过期防边界穿透；工具不感知刷新只消费结果 |
 | D14 | 存量 env/headers 字段处置（MCP） | **字段整体移除，无兼容层**：`McpServerConfig` / `McpServerConfigDto` 删除 `env`、`headers`；stdio 子进程环境变量唯一来源是 Env binding 注入 | 测试阶段无生产包袱（沿 [user_credentials_design D10](docs/modules/01-组织与权限/A-设计/user_credentials_design.md) 同款决策）；「字段不存在」比「字段存在但校验拒绝」的保证强一个量级 |
-| D15 | HTTP 工具 headers/query 处置 | **保留字段（协议必需：Content-Type / Accept 等），配置期拒绝敏感名条目**——静态值与 `{{args.*}}` 模板同禁，命中 [is_sensitive_header](../../src/pkg/tool_registry/tool_security.rs#L173-L182) 判定一律报错 | HTTP 工具的 headers/query 一半是协议语义一半是凭据载体，无法一刀切；敏感注入唯一路径是 Header / Query binding |
+| D15 | HTTP 工具 headers/query 处置 | **保留字段（协议必需：Content-Type / Accept 等），敏感名按「值形态」判定**（2026-12-15 修正，同日结构化收口）：名字可以敏感（`cookie` / `x-suda-csrf-token` / `authorization`…），只要**值全部来自 `{{args.*}}` 占位符**即放行；值形态按结构解析——按 `;` 分段，每段剥「纯字母 scheme + 空格」（`Bearer` / `Basic` / `Token`…）或「`name=` 键名」后，只看值部分是否纯占位符（cookie 内键名不参与敏感名判定）。字面量值一律拒绝，长期密钥的唯一路径仍是 Header / Query binding。判定单点：`common::models::validate_sensitive_template_key`（名单 `is_sensitive_credential_name` 不动，响应头脱敏仍复用它） | 原决策「静态值与模板同禁」把「每局/每次可变的动态身份」（局内 cookie、csrf、临时 token）与「长期密钥」一刀切了；真正要防的是密钥以明文落进工具配置（入库/展示/导出），而不是名字本身 |
 | D16 | 运行时如何拿到调用者身份 | **编排层持有 ctx 取数，实例携带用户维度**：service 编排（domain）以 ctx.user_id 调 user dal 取数；工具实例经 check 持凭据值与 user 维度（stdio 连接隔离键，D23）；CoreTool::call(ctx, args) 的 ctx 保留给日志/审计，凭据路径不依赖它 | 取数发生在 service 层（本就有 ctx，正路调用 user dal）；pkg 零数据访问；连接隔离键随实例走 |
 | D17 | 「找凭据」的归属与 pkg 的数据访问 | **pkg 零数据访问，取数上移编排层，生产端二元化**（用户决策 v1.4/v1.5）：三方分工——dal 生产凭据（**两个合法生产者**：user dal 凭据增删改查 `find_default(kind, platform)`；lark dal `resolve_credentials_for_user` 渠道路径产出 LarkApp 凭据 + 派生属性），pkg 凭据模块纯值加工（解密 / 增强器 / canonical / OAuth 刷新 / 校验），工具实例声明需求 + 消费值；编排链：`读 requirements → domain 生产路由（LarkApp → lark dal，其余 → user dal）→ pkg 加工 → 工厂 create + check(credentials) → call`；**无 per-tool resolver trait、无 CredentialDataProvider 端口、无 OnceLock 注入注册**（`service::init` 凭据注册三行全删——Gh/Tavily/Lark）；gh_cli / tavily / lark_cli 统一工厂化（D22）：静态声明 requirements，编排层统一取数注入（tavily 共享 config 兜底随 D27 废除，纯 user dal 单轨） | 编排层本就有 ctx 与合法 dal 访问权，端口反转依赖是绕远路；Lark「渠道复合语义」实为生产端逻辑（凭据选择内核同为 find_default，仅路径经渠道表 + mode 派生），消费端无特殊性，统一无障碍；工厂注册表现状已是 per-request create，零基础设施新增 |
 | D18 | tools/list 同步用什么身份 | 操作者 ctx；声明了 requirements 但解析不到 → api_key_missing 结构化引导（绑个人凭据或设组织默认） | 同步是管理动作，与调用走同一解析链；所有 requirements 均为必选（YAGNI） |
@@ -102,7 +102,7 @@ related:
 │             ] }                                                │
 └────────────────────────────────────────────────────────────────┘
 │  配置期校验（创建/更新 handler，前端预校验同规则）：
-│  · HTTP 敏感名条目（静态值或 {{args.*}} 模板）→ 拒绝
+│  · HTTP 敏感名条目：值含字面量 → 拒绝；值全为 {{args.*}} 占位符 → 放行
 │  · binding ↔ 协议不匹配（stdio↔Header 等）→ 拒绝
 │  · (kind, platform, 注入点名) 三元组重复 → 拒绝
 │  · platform ↔ kind 匹配（generic 类必填、专用 kind 必空）
@@ -353,7 +353,7 @@ pub struct CredentialDetailOAuth {
 | 修改 | [mcp.rs](../../src/pkg/tool_registry/mcp.rs#L72-L101) | `call_tool` / `list_tools` 增 ctx 参数（list 同步路径取数用，D18） |
 | 修改 | [http.rs](../../src/pkg/tool_registry/http.rs#L42-L73) | `HttpToolConfig` 增 `credential_requirements` |
 | 修改 | [http.rs](../../src/pkg/tool_registry/http.rs#L100-L220) | `HttpCoreTool` 增 requirements（从 config）+ `check`（存 header/query 注入值）；`execute_http_call` 模板渲染后叠加实例注入值 |
-| 修改 | [http.rs](../../src/pkg/tool_registry/http.rs#L369-L392) | `validate_config` 增：敏感名条目拒绝（静态 + 模板，复用 `is_sensitive_header`）、requirements 校验（仅 Header/Query binding） |
+| 修改 | [http.rs](../../src/pkg/tool_registry/http.rs#L369-L392) | `validate_config` 增：敏感名条目按值形态判定（字面量拒绝 / 纯 `{{args.*}}` 放行，走 `common::models::validate_sensitive_template_key`）、requirements 校验（仅 Header/Query binding） |
 
 ### service 层
 

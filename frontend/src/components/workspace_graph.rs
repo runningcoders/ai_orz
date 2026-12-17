@@ -816,6 +816,7 @@ mod tests {
             name: "订单中台".to_string(),
             description: Some("支撑订单全链路".to_string()),
             status: 1,
+            kind: common::enums::ProjectKind::Normal,
             priority: 0,
             tags: vec!["核心".to_string()],
             root_user_id: "u".to_string(),

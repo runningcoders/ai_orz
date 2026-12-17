@@ -478,7 +478,7 @@ L --> CT["CortexDao"]
 ### 通用查询
 - 路径：POST /api/v1/projects/query
 - 请求体：ProjectQueryRequest
-  - ids/status_in/owner_agent_id/root_user_id/pagination
+  - ids/status_in/owner_agent_id/root_user_id/kind/pagination（不执行关键词过滤）
 - 响应：PagedResult<ProjectListItem>
 
 章节来源
@@ -487,7 +487,7 @@ L --> CT["CortexDao"]
 ### 搜索项目
 - 路径：POST /api/v1/projects/search
 - 请求体：SearchProjectsRequest
-  - keyword/ids/status_in/owner_agent_id/root_user_id/pagination
+  - keyword/ids/status_in/owner_agent_id/kind/root_user_id/pagination
 - 响应：SearchProjectsResponse（PagedResult<ProjectListItem>）
 
 章节来源

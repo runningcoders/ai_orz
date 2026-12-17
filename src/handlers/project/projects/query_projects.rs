@@ -16,7 +16,7 @@ use common::error::Result;
 #[register_handler_tool(
     id = "query_projects",
     name = "Query Projects (Advanced)",
-    description = "Filter projects by structured fields with pagination: ids, status_in (OR list), owner_agent_id, and an optional keyword. Results are always scoped to the calling user's own projects (root_user_id may only be your own; omitting it means your own). Use it when you know exact field values; use list_projects for unfiltered browsing and search_projects for relevance-ranked keyword search.",
+    description = "Filter projects by structured fields with pagination: ids, status_in (OR list), owner_agent_id, and kind (Normal=ordinary projects / Reflex=reflex workspace projects). Results are always scoped to the calling user's own projects (root_user_id may only be your own; omitting it means your own). Use it when you know exact field values; use list_projects for unfiltered browsing and search_projects for keyword/relevance search (this endpoint does not filter by keyword).",
     params = "common::api::ProjectQueryRequest",
     tags = "project_management"
 )]
@@ -38,6 +38,7 @@ pub async fn query_projects(
                 root_user_id,
                 status_in: params.status_in,
                 owner_agent_id: params.owner_agent_id,
+                kind: params.kind,
                 pagination: params.pagination,
             },
         )

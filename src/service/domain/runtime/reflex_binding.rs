@@ -125,23 +125,36 @@ impl RuntimeDomainImpl {
     ) -> Result<Project> {
         let dal = crate::service::dal::project::dal();
         let name = reflex_project_name(agent_id);
-        if let Some(project) = dal
-            .list_by_root_user(ctx.clone(), user_id, Some(200))
-            .await?
-            .into_iter()
-            .find(|p| p.po.name == name)
-        {
+        // 按 (类型, 负责人) 精确查询复用：类型由 kind 列唯一决定，不再依赖名字/tag 判据。
+        // 不再走 list_by_root_user 固定 200 条内存扫描——项目多时反射项目可能落在窗口外，
+        // 造成重复创建，破坏「每 (user, agent) 复用一个 Reflex 项目」的约定。
+        let existing = dal
+            .query(
+                ctx.clone(),
+                crate::service::dao::project::ProjectQuery {
+                    root_user_id: Some(user_id.to_string()),
+                    owner_agent_id: Some(agent_id.to_string()),
+                    kind: Some(common::enums::ProjectKind::Reflex),
+                    pagination: common::api::PaginationParams {
+                        limit: Some(1),
+                        offset: Some(0),
+                    },
+                    ..Default::default()
+                },
+            )
+            .await?;
+        if let Some(project) = existing.items.into_iter().next() {
             return Ok(project);
         }
 
-        let project = Project::new(
+        let mut project = Project::new(
             common::new_id!(Project),
             name,
             "Reflex 模式工作区：旁路大脑在此管理游戏任务与产物".to_string(),
             None,
             None,
             0,
-            vec![REFLEX_PROJECT_TAG.to_string()],
+            vec![],
             user_id.to_string(),
             Some(agent_id.to_string()),
             Some(current_timestamp_ms()),
@@ -149,6 +162,7 @@ impl RuntimeDomainImpl {
             None,
             user_id.to_string(),
         );
+        project.po.kind = common::enums::ProjectKind::Reflex;
         dal.create(ctx.clone(), &project).await?;
         Ok(project)
     }

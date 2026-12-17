@@ -51,19 +51,19 @@
 | [ai-orz-tools.html](./ai-orz-tools.html) | 组件级 | CoreTool 三协议路由（Builtin / HTTP / MCP）+ **工具壳与子命令**（HTTP / MCP 收敛为「一个壳 + 一组 action」：模型只见 `{action, arguments}`；`help` 是基础指令、本地渲染、不落库、不依赖远端；壳级共享项不可被单个 action 覆盖；schema 为派生字段，写入口必重算；MCP 壳 id = `mcp.{server_id}`，sync 命名冲突整批不写、带别名重放）+ 工具级凭据契约与身份注入 + 策略判定（脚本注册表：`policy_sets` / `rule_fragments` 双 `kind='script'`，进程级注册表，无静态兜底）与六态授权 + 技能包装配 | 三层调用 / 策略与授权 / 注册与装配 | 06-工具与技能 |
 | [ai-orz-tool-context.html](./ai-orz-tool-context.html) | 组件级 | 工具调用中的上下文（身份）数据流转：声明（`CredentialKind` 的 `UserInfo` / `AgentInfo` 两个非凭据变体 + `field` 白名单 + `binding` 四注入点）→ 解析（`is_identity` 二元分派 + 未命中按来源分叉）→ 注入（`check` 注入 + `base_env` 九键末位硬 insert）→ 使用（git 子进程 4 个 `GIT_*` / commit-msg hook） | 四层主链路 / 失败语义分叉 / 注入与优先级 / 落点实证 | 06-工具与技能 |
 | [ai-orz-aop.html](./ai-orz-aop.html) | 组件级 | pkg/aop 六 Trait + Registry 单例 + 14 类业务消费者（20 处注册 / 10 Sync + 10 Async）+ 3 类 tick 生产者 + context_carrier 贯穿 | 一次事件流转 / 启动顺序 / 生产者与兜底 | 10-异步基建(AOP) |
-| [ai-orz-reflex.html](./ai-orz-reflex.html) | 组件级 | 专注模式：上行刺激（有界 512、满则丢最旧的开放结构）→ 来源分流纯函数（三来源→旁路大脑，其余→脚本快反射）→ 常驻 tick 会话（一轮 drain 一批积压帧、单帧异常隔离）→ 动态脚本 `decide` **每批唯一决策**（一拍积压帧整批输入、动作列表输出；必要时把小脑当子调用问一次：答案回填同批重放、超时走兜底动作）→ 协议查表把 `action_key` 翻译成输入步骤（声明式 IDL，新游戏零代码）→ 工具执行（Lightweight 档：跳 AOP 打点与失败 trace_ref，不改决策）→ Reflex 生命周期（prepare → execute → finish，与标准唤醒共用同一套规格与通用上下文）；trace 按 3 秒抽样，变化帧 / 脚本自标 `needs_reflection` / 错误帧额外落盘并推 SSE；三条硬前提：input topic 同步不排队不重试、会话表封在宿主私有字段、监督者以模式位为唯一期望态只补不复活 | 五段主链路 / 脚本+小脑+大脑三层 / 三型关键帧 / 载体分工 | 02-Agent运行时 |
+| [ai-orz-reflex.html](./ai-orz-reflex.html) | 组件级 | 专注模式：上行刺激（有界 512、满则丢最旧的开放结构）→ 来源分流纯函数（三来源→旁路大脑，其余→脚本快反射）→ 常驻 tick 会话（一轮 drain 一批积压帧、单帧异常隔离）→ 动态脚本 `decide` **每批唯一决策**（一拍积压帧整批输入、动作列表输出；必要时把小脑 / 战术脑当子调用问：答案回填同批重放、超时走兜底动作（战术脑＝Agent 自己的大脑模型同步单次零工具，失败强制退回小脑））→ 协议查表把 `action_key` 翻译成输入步骤（声明式 IDL，新游戏零代码）→ 工具执行（Lightweight 档：跳 AOP 打点与失败 trace_ref，不改决策）→ Reflex 生命周期（prepare → execute → finish，与标准唤醒共用同一套规格与通用上下文）；trace 按 3 秒抽样，变化帧 / 脚本自标 `needs_reflection` / 错误帧额外落盘并推 SSE；三条硬前提：input topic 同步不排队不重试、会话表封在宿主私有字段、监督者以模式位为唯一期望态只补不复活 | 五段主链路 / 四档决策阶梯 act·cerebellum·tactic·brain / 三型关键帧 / 载体分工 | 02-Agent运行时 |
 | [ai-orz-memory.html](./ai-orz-memory.html) | 组件级 | 四层记忆（Core / Working / Short / Long）+ 两条 JSONL（writer + 旁车索引）+ 融合分排序 + 短期记忆索引分层 + 睡眠沉淀（图谱 / 技能 / Soul 三层归位） | 四层记忆 / 存储面 / 检索与沉淀 | 03-记忆系统 |
 | [ai-orz-ontology.html](./ai-orz-ontology.html) | 组件级 | 受控词表 TBox + 属性定义与门闩 + 骨架三元组 + 漂移与有效性治理（口径与现网 `get_ontology_drift_dashboard` / `get_property_effectiveness` 同源） | 读侧链路 / 写入门闩 / 治理面 | 00-总览与架构 |
 | [ai-orz-org-federation.html](./ai-orz-org-federation.html) | 组件级 | 多级组织 + UserRole 并查集继承 + JWT 双模式 + 身份凭证 + 配对码建联与跨组织签名 | 组织与角色 / 认证与凭证 / 联邦组网 | 01-组织与权限 |
-| [ai-orz-task-project.html](./ai-orz-task-project.html) | 组件级 | TaskStatus 六态（含 PendingReview=5）+ 验收闭环 + dependencies DAG（`DependencyReadiness` 单一口径：pending/stale 分箱，创建时未就绪不派发、就绪后按任务去重补发）+ execution_plan / result 增量 + Project 五字段注入；看板/工作台落 `frontend/src/pages/workspace/`（三栏布局 + 固定席位场，`WorkspaceView` 四变体）| 任务状态机 / DAG 与唤醒 / 项目聚合 | 05-任务与项目 |
-| [ai-orz-messaging.html](./ai-orz-messaging.html) | 组件级 | 渠道入站归一化 → 路由策略（含回复仲裁与协作压力）→ 入站过滤（规则门 + 小脑相关性门，渠道无关）→ MessageDomain（builder / delivery）→ 出站媒体分类（MIME 单点判定 / 超限跳过）→ 附件字节流与正文引用 → DAL/DAO → SSE 与唤醒 | 入站与路由 / 编排与投递 / 存储与唤醒 | 04-对话与消息 |
+| [ai-orz-task-project.html](./ai-orz-task-project.html) | 组件级 | TaskStatus 六态（含 PendingReview=5）+ 验收闭环 + dependencies DAG（`DependencyReadiness` 单一口径：pending/stale 分箱，创建时未就绪不派发、就绪后按任务去重补发）+ execution_plan / result 增量 + Project 五字段注入 + `projects.kind` 项目类型字段（创建时定、更新接口不改，停滞巡检与专注工作区判据一律按 kind，不再靠名字前缀 / tag 猜）；入口先做承接 Agent 存在性校验（拒绝即零落库）；唤醒门闩判定外置成策略脚本（缺失或出错一律放行并告警）；看板/工作台落 `frontend/src/pages/workspace/`（三栏布局 + 固定席位场，`WorkspaceView` 四变体）| 任务状态机 / DAG 与唤醒 / 项目聚合 | 05-任务与项目 |
+| [ai-orz-messaging.html](./ai-orz-messaging.html) | 组件级 | 渠道入站归一化 → 路由策略（含回复仲裁与协作压力）→ 入站过滤（规则门 + 小脑相关性门，渠道无关）→ MessageDomain（builder / delivery）→ 出站媒体分类（MIME 单点判定 / 超限跳过）→ 附件字节流与正文引用 → DAL/DAO → SSE 与唤醒；读侧收窄一律下推 SQL（对话页左栏项目列表同口径：类型 + 状态过滤与分页全部下推，前端筛会让分页与总数失真）| 入站与路由 / 编排与投递 / 存储与唤醒 | 04-对话与消息 |
 | [ai-orz-a2a.html](./ai-orz-a2a.html) | 组件级 | Agent Card + JSON-RPC 四方法 + 协议映射与回调 + 30s 轮询兜底 + 联邦签名 | 协议入口 / 结果与兜底 / 联邦与长连接 | 07-外部Agent(A2A) |
 | [ai-orz-search.html](./ai-orz-search.html) | 组件级 | FTS5 全文 + 向量检索 + 图谱遍历三路召回 + 属性精确过滤 + `ids` 直取与 `include_retired` / `include_history` 受控出口 + 融合排序唯一入口与种子推荐双路径 | 工具入口 / 三路召回 / 存储面 | 08-搜索 |
 | [ai-orz-stats.html](./ai-orz-stats.html) | 组件级 | 业务事件 → AOP 同步消费 → 四类指标落库（含按时序桶的耗时统计）→ 采集器落 pkg/stats/runtime（全局单例，handler 直读）→ 监控 API 与看板 | 采集 / 聚合 / 读取与看板 | 09-统计与监控 |
 | [ai-orz-schedule.html](./ai-orz-schedule.html) | 组件级 | `cron_triggers` 四组顶层参数（When 时间规则三选一 / Who 三字段分工 / What action 列优先回落 payload / How behavior 三值静态决定消费语义） → `common/schedule/` 纯计算（`cron` > `interval` > `run_at` 优先级 · occurrence 展开 · `MAX_SCAN_STEPS=100_000`） → `CronDispatchQueue` 事件驱动派发（`schedule.changed` 即时入队 · 1s tick · 60s 兜底扫 DB · 版本两道防线）→ Scheduler Consumer 租约领取后三分派（SyncMaintenance / AsyncNotify / AsyncAgentWakeup）→ 时刻型按 `fired_at` / Interval 按 `finished_at` 推进 → `TriggerExecEvent` 按「一次 attempt」落 DuckDB `trigger_exec_events`（success / skipped / failed 都记，与 `cron_triggers.total_runs` 配额游标是两张账） → 管理端列表（状态过滤与分页下沉数据端、筛选变更自动重查）与详情页（编辑区按需展开） | 配置写入 / 触发与留痕 / 管理端回读 | 05-任务与项目 |
-| [ai-orz-frontend.html](./ai-orz-frontend.html) | 组件级 | Dioxus WASM 入口 / 路由（46 条）/ 页面模块（75 个 .rs）/ 聊天输入区单一实现（ChatInputArea，页面壳只建信号不读）/ HUD / API 客户端 + 产物预览（HtmlPreview 唯一渲染出口）+ 工作台现场化（workspace/ 十一模块，固定席位场 + 5s 场景投影轮询）+ 缓存管理页 + 专注浮层（轮次+强度+上下文水位，水位改事件驱动、轮询兜底；累计用量走事件账本、逐轮相加无 TTL）+ build.rs 产物 | 应用骨架 / 页面与组件 / 数据与产物 | 11-前端应用 |
+| [ai-orz-frontend.html](./ai-orz-frontend.html) | 组件级 | Dioxus WASM 入口 / 路由（46 条）/ 页面模块（75 个 .rs）/ 聊天输入区单一实现（ChatInputArea，页面壳只建信号不读）/ 对话页左栏项目列表真分页（类型 + 状态过滤与 limit/offset 全部下推后端，前端只持当前页下标与后端 total；专注项目按 `projects.kind` 单独成 tab）/ HUD / API 客户端 + 产物预览（HtmlPreview 唯一渲染出口）+ 工作台现场化（workspace/ 十一模块，固定席位场 + 5s 场景投影轮询）+ 缓存管理页 + 专注浮层（轮次+强度+上下文水位，水位改事件驱动、轮询兜底；累计用量走事件账本、逐轮相加无 TTL）+ build.rs 产物 | 应用骨架 / 页面与组件 / 数据与产物 | 11-前端应用 |
 | [ai-orz-infra.html](./ai-orz-infra.html) | 组件级 | 配置 → 连接池与迁移 → 路径与 JSONL（pkg/jsonl：writer + sidecar）→ 向量重建三档 → 后台任务 → 打包发布 | 启动与配置 / 运行期资源 / 构建与发布 | 12-基础设施与部署 |
-| [ai-orz-data-model.html](./ai-orz-data-model.html) | ER 图（表级） | 三族九表：身份 / 工作 / 知识图谱，字段取自现网 SQLite schema | 身份与组织 / 任务与消息 / 知识图谱三件套 | 13-数据模型 |
+| [ai-orz-data-model.html](./ai-orz-data-model.html) | ER 图（表级） | 三族九表：身份 / 工作 / 知识图谱，字段取自现网 SQLite schema（`projects` 含 `kind` 项目类型列：`normal` / `reflex`）| 身份与组织 / 任务与消息 / 知识图谱三件套 | 13-数据模型 |
 | [ai-orz-testing.html](./ai-orz-testing.html) | 组件级 | fmt / clippy / test / docs_lint / inline-test-lint 五道门禁 + 护栏用例 | 门禁组合 / 测试分层 / 文档与索引 | 14-测试 |
 | [ai-orz-voice-call.html](./ai-orz-voice-call.html) | 组件级 | 语音五官：耳朵听（ASR 字节嗅探）· 嘴巴说（TTS SSE 分块）· 通话=专注项目下的新任务（一次点击整链 / 上行只发二进制 / 声音开关走 GainNode）· 资源生命周期托管（WS + 周期器 + SSE 统一走 hooks 基建） | 通话主链路 / 音频数据面 / 资源生命周期 | 11-前端应用 |
 
@@ -1637,3 +1637,166 @@ frontend 几何：`properCrossings=0 / resolvedCrossovers=1 / maxBends=3 / route
 **既有腐坏登记（本轮未修，如实记录）**：`diagrams-sync-r16/infra/candidate.json` 的 16 个节点坐标与仓内产物**全部不等**（母本 revision `1664ec22`，远早于产物），`diagrams-sync-r29/{frontend,task-project}` 的 `pages` 节点 size 差 32px（`96` vs `64`）。⇒ 这三张图本轮判「不刷」，其母本与产物不对齐的问题**留到下次真需刷这三张时必须先做 4.0 对齐或逆向重建**，不得直接拿现存母本重编译（会静默回滚布局）。
 
 **未做人眼视觉复核**：只跑自动化四道门禁 + 回读 `composition.metrics`。
+
+### 2026-12-16 增量同步（1 张重渲染：reflex，revision → `1d92fbf7`）
+
+**触发**：PR #30 追加批新增 `route=tactic`（战术脑：Agent 自己的大脑模型同步单次零工具），决策链从「脚本 + 小脑 + 大脑三层」变成 **act / cerebellum / tactic / brain 四档阶梯**。这是 `ai-orz-reflex.html` 承载域的**形态级变更**（新增一档决策去向 + 一条失败降级链），而该图 evidence 路径只引用了 `reflex_decision.rs` 一个文件 ⇒ 只做 `nodes{}` 求交会得到 touched=1 但看不出「少画了一档」。
+
+**求交矩阵（基数 = PR 全量 19 路径：`origin/main...HEAD` 8 + 工作区未提交 11）**
+
+| 图 | touched | 档位 | 一句话理由 |
+|---|---:|---|---|
+| `ai-orz-reflex.html` | 1 | **真需刷** | 命中 `src/service/domain/runtime/reflex_decision.rs`（+257/−19，新增 `ask_tactic_brain` / `ask_cerebellum_forced` / `parse_tactic_pick`）；且本批正是该图承载域的形态级变更——旧的「两级补位」卡片只写了 cerebellum / brain，没有 tactic 这一档 |
+| `ai-orz-think-path.html` | 1 | 抽象层不符 / 不刷 | 命中 `src/service/dal/agent/builder/default.rs`（reflex_tail 提示词 +4/−2，属 Prompt 文案）；该图讲的是通用思考链路（唤醒 → 小脑决策点 → 注入 → 预算 → 图引擎 → 落盘），reflex 的 route 档位是另一张图的承载域。内容层复核：图内 0 处 `tactic`、0 处 `两级补位`，「四档」唯一命中是 memory 的「四档 4:3:2:1 阶梯已退场」历史说明，与本次无关 |
+| `ai-orz-tool-context.html` | 1 | 不刷 | 命中 `common/src/models/identity_credentials.rs`，属上一批（AMan 的敏感值判定）；该图讲身份凭据四层流转，「敏感」字样计数 0 |
+| `ai-orz-tools.html` | 1 | 不刷 | 命中 `src/pkg/tool_registry/http.rs`，同上批；图讲 CoreTool 三协议路由 + 工具壳 + 凭据 + 授权，「敏感」字样计数 0 |
+| 其余 16 张 | 0 | 不刷 | 领域理由见下：`a2a` / `data-model` / `org-federation` / `testing`（结构层无涉）、`aop`（新增 sys_warn 走既有 AOP 通道）、`architecture`（总图只到域级：小脑/决策脚本各 1 行概括，档位属组件级细节）、`frontend`（本批零前端改动）、`infra` / `stats` / `schedule` / `search` / `ontology`（零涉及）、`memory`（记忆系统，本批不动）、`messaging`（入站路由；小脑相关性门是另一条链路）、`task-project`（任务/项目）、`voice-call`（语音）、`tool-context`（见上） |
+
+**touched=0 的两问回答（针对 reflex 图，虽 touched=1，但「遗漏的是内容层」同理适用）**
+1. 本批是否重写了该图承载域的形态？**是** —— 决策去向枚举从 4 值（act/cerebellum/brain/wait）扩到 5 值（+tactic），并新增一条「战术脑失败 → 强制小脑」的降级链。
+2. 该图 evidence revision 距 HEAD 多远？旧 revision `241dc1a4`（2026-12-09），距 HEAD 跨 **7 批**实质改动（PR #27 / #28 / #29 / #30 各批 + 本批），且不在 `origin/main` 祖先链上（锚点游离）。
+
+**重渲染内容（语义增量 vs 语义零变更）**
+
+本次是**语义增量**（不是纯文案重排）：
+- `meta.subtitle`：三层描述 → 四档阶梯 + 「战术脑＝Agent 自己的大脑模型同步单次零工具、失败强制退回小脑」；
+- 卡片 `脚本主路径与两级补位` → **`脚本主路径与四档决策阶梯（act / cerebellum / tactic / brain）`**，items 3 → 4 条（补 tactic 的调用形态与失败降级链；把「timeout_ms 只约束小脑」写进第 4 条）；
+- 视图 note：`① 五段主链路` 与 `② 快慢双环` 各补一句「cerebellum / tactic 都是脚本发起的同步子调用」。
+
+**组件 / 连线零变更**：16 组件、15 连线、15 卡片数与基线逐项相等（`tactic` 是脚本的一个 route 去向，不是新组件——它在 `decision` 组件内部按 route 分派，画成组件会把「一次决策」拆成两条链路，收益为负）。
+
+**门禁（逐项 exit code）**
+
+| 门禁 | exit | 实测 |
+|---|---:|---|
+| `archify validate architecture <candidate> --repo-root` | **0** | `ok … (9 artifact checks; composition showcase: 0 errors, 0 warnings)` |
+| `archify finalize … --browser-check --json` | **0** | `ok=true status=pass`；`gates={validate:pass, deliver:pass, check:pass, browser-check:pass}`；`diagnostics=0`；`browserCheck={requested:true, ran:true}` |
+| `archify check <out.html> --json`（产物自检） | **0** | `ok=true` |
+| `cmp` 重编译产物 vs 入库文件 | **0** | 逐字节一致（872,340 B / sha256 `62e51e3e76682440…`） |
+| 装产物后再 `archify check` | **0** | `ok=true` |
+
+**几何指标与基线逐项相等**（`properCrossings=0 / maxBends=3 / routesOverSuggestedBends=1 / maxStretch=1.164 / minSegmentPx=24 / ambiguousCorridors=0 / desktopReadabilityIssues=0 / minProjectedNodeTextPx=7.2336`）——只改文本，不动坐标，所以逐项相同是预期结果，不是巧合。
+
+**母本出处与自洽自证（按本文件开头两条路径的第 1 条）**
+- 母本：`workspace/diagram-sources/ai-orz-reflex.candidate.json`（2026-12-13 那轮回填的官方母本），改动前先做**前置对齐**：用它原样重编译一次，产出与 `HEAD:docs/diagrams/ai-orz-reflex.html` `cmp` **逐字节一致**（871,076 B / `63c250f2f6ba…`）⇒ 母本没落后于产物，可以直接在其上改字段；
+- 改完后母本已**同步回 `diagram-sources`**（下次重编译不会静默回滚本次改动）。
+
+**入口三处已同步**：`docs/index.html`（reflex 卡片 desc）、`docs/ARCHITECTURE.md`（专题图 1 行）、本文件（清单 1 行 + 本节）。
+
+**未做人眼视觉复核**：只跑自动化四道门禁 + 回读 `composition.metrics`。
+
+**既有腐坏登记（本轮未修，如实记录）**：20 张图中有 16 张的 evidence `revision` 不在 `origin/main` 祖先链上（`git merge-base --is-ancestor` exit 1），含本轮刷的 reflex（旧 `241dc1a4`）。这些锚点已游离，属既存问题，不在本批范围。
+
+### 2026-12-16 增量同步 · 第二批（3 张重渲染：data-model / frontend / messaging，revision → `87eb2c94`）
+
+**触发**：PR #30 追加批「项目类型字段化」——新增 `projects.kind`（`normal` / `reflex`），把「是不是专注模式工作区」从「名字前缀 OR tags 含 reflex」的双启发式收口到持久化列。三张图分别承载这条变更的三个面：
+
+| 图 | 全量 touched | 本批命中 | 档位 | 一句话理由 |
+|---|---|---|---|---|
+| ai-orz-data-model.html | 0 | 0 | **真需刷（两问全中）** | ① `projects` 表的字段清单就是该图承载域，本批给它加了一列 `kind`——这是**表结构形态级变更**；② evidence revision 停在 `b5eac4ee`，距 HEAD **22 个 commit**。touched=0 是因为该图 evidence 只引 `migrations/20260420000000_initial.sql`，新增迁移不在其路径集内——路径求交看不出「少了一列」，正是任务书要求的两问兜底场景 |
+| ai-orz-frontend.html | 1 | 1 | **真需刷** | 命中 `frontend/src/pages/message/chat.rs`，而 `chat` 是这张图的**主语组件**：本批把它的左栏项目列表从「拉全量 + 内存筛」重写成真分页（后端 kind + status + limit/offset），并把专注入口判据从项目名换成 `kind`——不是调用签名一类的机械适配 |
+| ai-orz-messaging.html | 1 | 1 | **真需刷** | 命中同样是 `chat.rs`。该图已有一条「收窄必须下推 SQL：前端再筛会让分页与总数失真」的判据，本批把项目列表也纳入同一口径，属该卡承载域的**判据扩展**（同一原则覆盖到新对象），故补一条而非仅改副标 |
+| ai-orz-task-project.html | 2 | 2 | **不刷（母本不可用，登记）** | 命中 `src/consumer/scheduler.rs` + `src/models/project.rs`：前者是本批改的**停滞巡检豁免判据**（`is_reflex_project` → `kind == Reflex`），后者新增 `ProjectPo.kind` 字段。语义上确属该图「项目」一侧的变更，但母本 `diagrams-sync-r33` 重编译与入库产物差 **47.64%**（其一 `revision` 停在 `f5dd6208`，入库为 `46e93b03`，且期间布局与卡片多轮演进）⇒ 按 README 开头的第 2 条，只能先逆向重建再改，本轮不硬做 |
+| ai-orz-schedule.html | 1 | 1 | **不刷（母本不可用，登记）** | 命中 `src/consumer/scheduler.rs`，但本批改的是同一文件里的**项目停滞巡检**分支（`handle_project_followup`），不是日程域的任何逻辑；该图 subtitle 描述的是「cron_triggers 四组参数 + schedule.changed 派发队列 + 三分派 + DuckDB 留痕」，一处未变 ⇒ **机械适配**（同文件、不同关注点）。附：其母本 `diagrams-sync-r32` 也早已落后（subtitle 缺 `schedule.changed` 事件驱动一句，diff 48.6%），即便将来要刷也须先逆向重建 |
+
+**其余 15 张（逐张本轮重算，均 touched=0）**
+
+| 图 | 两问① 承载域被本批形态级重写？ | 两问② evidence revision 距 HEAD | 结论 |
+|---|---|---|---|
+| ai-orz-a2a.html | 否（A2A 协议面零改动） | 22 | 不刷 |
+| ai-orz-aop.html | 否（消费者清单与注册数未变） | 11 | 不刷 |
+| ai-orz-architecture.html | 否（容器级总图，本批未改分层与依赖方向） | 9 | 不刷 |
+| ai-orz-infra.html | 否（启动/存储/发布链未变） | 11 | 不刷 |
+| ai-orz-memory.html | 否（四层记忆与 JSONL 双链未变） | 10 | 不刷 |
+| ai-orz-ontology.html | 否（TBox 零变更） | 15 | 不刷 |
+| ai-orz-org-federation.html | 否 | 22 | 不刷 |
+| ai-orz-reflex.html | 否（本批 reflex 侧改的是**项目判据**，不是决策链；四档阶梯已在上一轮刷入） | 3 | 不刷 |
+| ai-orz-search.html | 否（kind 只作为项目过滤维度，三路召回结构未变） | 15 | 不刷 |
+| ai-orz-stats.html | 否 | 11 | 不刷 |
+| ai-orz-testing.html | 否（门禁组合未变） | 22 | 不刷 |
+| ai-orz-think-path.html | 否（决策链与轨迹未变） | 9 | 不刷 |
+| ai-orz-tool-context.html | 否（身份注入四层未变） | 11 | 不刷 |
+| ai-orz-tools.html | 否（工具壳与策略判定未变） | 8 | 不刷 |
+| ai-orz-voice-call.html | 否（语音五官链路未变；`voice_tests` 改动是断言口径跟随 kind，非能力变更） | 8 | 不刷 |
+
+**改动明细**
+- **data-model**：`projects` 实体按真实 schema 顺序在 `status` 之后插入 `kind text`；清单行补一句 `kind` 语义。9 实体 / 6 关系 / 4 卡片**零变更**。
+- **frontend**：第 7 张卡（聊天输入区统一 + 消息身份视角）+1 条（左栏项目列表真分页、专注项目按 kind 分型、专注入口判据换代）。组件 / 连线 / 卡片数零变更。
+- **messaging**：项目收窄卡 +1 条（项目列表过滤与分页同样必须下推，前端内存筛会让分页与总数失真）。组件 / 连线 / 卡片数零变更。
+
+**母本对齐（本轮最关键的一步）**
+- `data-model` 复用 `diagrams-sync-r28`：原样重编译与入库产物 **differing=0，逐字节一致** ⇒ 母本没落后，直接改字段。
+- `frontend` / `messaging` 复用 `diagrams-sync-r47`：原样重编译与入库产物**字节数相同但各有 1～2 个字符不同**——差异正是 2026-12-12「反射模式 → 专注模式」改名时**只改了 HTML、母本没同步**留下的静默回滚点（母本仍写「反射模式」，产物已是「专注模式」）。本轮先把母本这两处措辞回填，重编译即与 HEAD 产物 `cmp` 逐字节一致，**再**改本批字段。⇒ 这两个长期潜伏的回滚点本轮被顺手清除，已记录在下方腐坏登记中。
+
+**几何指标与基线逐项对照（新产物对旧产物）**
+| 指标 | data-model 旧 → 新 | frontend 旧 → 新 | messaging 旧 → 新 |
+|---|---|---|---|
+| properCrossings | 0 → 0 | 0 → 0 | 0 → 0 |
+| maxBends | 3 → 3 | 3 → 3 | 2 → 2 |
+| routesOverSuggestedBends | 1 → 1 | 1 → 1 | 0 → 0 |
+| maxStretch | 1 → 1 | 1.128 → 1.128 | 1 → 1 |
+| minSegmentPx | 24 → 24 | 16 → 16 | 55 → 55 |
+| minInteriorSegmentPx | 70 → **80** | 124 → 124 | 157 → 157 |
+| ambiguousCorridors | 0 → 0 | 0 → 0 | 0 → 0 |
+| desktopReadabilityIssues | 0 → 0 | 0 → 0 | 0 → 0 |
+
+`minInteriorSegmentPx` 唯一变化且方向为**变好**（新增 `kind` 行把 projects 实体撑高、相邻实体间距反而增大），其余全部逐项相等 ⇒ 语义变更零几何代价。
+
+**门禁（本地实测 exit code）**
+- 三张 `archify validate` → 0（各 9 artifact checks、composition 0 errors / 0 warnings）
+- 三张 `archify finalize --out-dir <新目录>` → 0（validate / deliver / check / browser-check 四道 pass）
+- 装产物后 `archify check <入库文件>` → 0（ok=true）
+- 母本重编译 vs 入库产物 `cmp` → 0（**三张全部逐字节一致**）
+- `./scripts/check.sh docs-lint` → 0（718 files, 0 violations）
+
+**入口三处已同步**：`docs/diagrams/README.md`（3 条清单行 + 本节）、`docs/ARCHITECTURE.md`（frontend / data-model / messaging 3 条清单行）、`docs/index.html`（对应卡片 desc）。
+
+**既有腐坏登记（本轮核对与更新）**
+- ✅ **已修**：`diagrams-sync-r47/{frontend,messaging}` 的改名残留（「反射模式」→「专注模式」）——本轮刷这两张时顺手回填，母本现与 HEAD 产物逐字节一致。
+- ⚠️ **仍在**：`diagrams-sync-r33/task-project`（diff 47.64%，revision 停 `f5dd6208`）与 `diagrams-sync-r32/schedule`（diff 48.6%，subtitle 缺 `schedule.changed`）——本轮判「不刷」，其母本与产物不对齐的问题**留到下次真需刷时必须先逆向重建**，不得直接拿现存母本重编译（会静默回滚布局与卡片）。
+- ⚠️ **仍在**：20 张中 16 张 evidence `revision` 不在 `origin/main` 祖先链上（既有问题，非本批引入）。本轮刷的三张已把 `revision` 指到本批代码笔 `87eb2c94`（已推送、真实存在）。
+
+- **新 `revision` = `87eb2c94b6993d40de1597869f74d9641f4c4890`**（本批最后一笔代码/文档提交，已推送 origin，validate 的 `repository-evidence` 已核）。
+
+### 2026-12-17 增量同步（2 张重渲染：task-project / schedule，revision → `1c06dc76`）
+
+**前置对齐（本轮最关键的一步）**：台账记这两张的母本「不可用」（`diagrams-sync-r33/task-project` diff 47.64%、`diagrams-sync-r32/schedule` diff 48.6%）。实测复核发现落后的是那两版**中间稿**，而 `work/cards-concision/out/{task-project,schedule}/candidate.json`（2026-11-29 卡片收口批）原样重编译与入库产物 `cmp` **逐字节一致**（884,912 / 866,813 B 两侧相等）⇒ 母本没落后于已交付产物，可在其上改字段重编译，不需要 HTML 逆向重建。
+
+| 图 | 全量 touched | 46e93b03..HEAD 命中 | 档位 | 一句话理由 |
+|---|---|---|---|---|
+| ai-orz-task-project.html | 2 | 6 | **真需刷** | 命中 `src/models/project.rs`（新增 `ProjectPo.kind`）与 `src/consumer/scheduler.rs`（停滞巡检改按 `kind == Reflex` 判，删掉名字前缀 / tag 双启发式）；另命中 `wake_gate_policy.rs`（门闩判定整体外置成策略脚本，本文件只剩「查库事实 → 脚本输入 → 翻译跳过原因」）、`workspace/mod.rs`（工作台十一模块化）、`think_loop.rs`、`router.rs`。图承载域的**类型判据**换代，不是调用签名级适配 |
+| ai-orz-schedule.html | 1 | 4 | **不刷（机械适配），仅前进 revision** | 唯一 PR 内命中 `src/consumer/scheduler.rs` 是同一文件里的**项目停滞巡检**分支，不是日程域逻辑；另三处命中为 `trigger_detail.rs` / `triggers.rs`（`trigger_type_text` 收到 `utils::status` 单点、行为文案改函数调用）与 `pkg/stats/collector.rs`（注册一行 `PolicyDecisionStatTable`）。日程图七张卡讲的四组参数 / occurrence 展开 / 派发队列 / 三分派 / DuckDB 留痕 / 读侧取舍**一条未变**（`common/src/schedule`、`cron_dispatch_queue.rs`、`cron_trigger.rs`、`dal|dao/cron_trigger*` 在 46e93b03..HEAD **零改动**）|
+
+**改动明细**
+- **task-project**：`meta.subtitle` 补 `projects.kind` 项目类型字段；`po` 副标 `SQLite 三表 · projects.kind`；`projectdomain` 副标补「kind 类型字段」；`gate` 副标改「脚本判定」并补证据 `src/pkg/policy/builtin_scripts.rs`；`cron` 副标改「project_followup · kind 判据」；`board` 补证据 `live_center.rs`。卡片 8 张不变，三张增条目：第 3 张改题「身份守卫 fail-closed：入口存在性 + 验收身份」并补入口守卫一条、第 7 张补门闩脚本化与「脚本缺失即放行并告警」、第 8 张改题「Project：五字段按需注入 + kind 类型字段」并补三条（kind 创建时定不可经更新接口变更 / 类型判据换代 / 向量载荷复用 `entity_type` 列）。组件 22 / 连线 28 / 视图 3 零变更。
+- **schedule**：`meta.repository.revision` 由 `46e93b03` 前进到 `1c06dc76`，**语义零变更**（组件 17 / 连线 16 / 卡片 7 / 视图 3 与文本逐字相同）。
+
+**几何指标与基线逐项对照（新产物对旧产物）**
+| 指标 | task-project 旧 → 新 | schedule 旧 → 新 |
+|---|---|---|
+| properCrossings | 0 → 0 | 0 → 0 |
+| maxBends | 2 → 2 | 3 → 3 |
+| routesOverSuggestedBends | 0 → 0 | 1 → 1 |
+| maxStretch | 1 → 1 | 1.34 → 1.34 |
+| minSegmentPx | 24 → 24 | 22.5 → 22.5 |
+| minInteriorSegmentPx | 156 → 156 | 54 → 54 |
+| ambiguousCorridors | 0 → 0 | 0 → 0 |
+| desktopReadabilityIssues | 0 → 0 | 0 → 0 |
+
+两张全部逐项相等（`schedule` 的 `1 条 3 弯道 / stretch 1.34` 是 2026-11-28 起的既有基线，非本轮引入）。体积：task-project 884,912 → **886,177** B（`0edc5a0e5ec2b7e0…`）；schedule 866,813 → 866,813 B、哈希变（`853e01529c784831…`，仅 revision 位）。
+
+**门禁（本地实测 exit code）**
+- 两张 `archify validate --repo-root` → 0（各 9 artifact checks、composition showcase 0 errors / 0 warnings）
+- 两张 `archify finalize --browser-check --out-dir <新目录>` → 0（validate / deliver / check / browser-check 四道 pass）
+- 装产物后 `archify check <入库文件>` → 0（ok=true）
+- 产物 vs 母本重编译 `cmp` → 0（两张逐字节一致）；`docs/diagrams/*.json` 收据 **0**
+
+**入口三处已同步**：`docs/diagrams/README.md`（清单 1 行 + 本节）、`docs/ARCHITECTURE.md`（导航行 + 图清单行）、`docs/index.html`（卡片 desc）。
+
+**未做人眼视觉复核**：以上结论全部来自自动几何度量与门禁 exit code。
+
+**既有腐坏登记（本轮核对与更新）**
+- ✅ **已核销**：`diagrams-sync-r33/task-project`（47.64%）与 `diagrams-sync-r32/schedule`（48.6%）的「母本不可用」欠账——实际可用母本是 `cards-concision/out/{task-project,schedule}`（前置对齐 `cmp` 逐字节一致），本轮据此重渲染，两张已与母本一致。台账里那两版中间稿的落后比例属**历史快照**，不再是当前障碍。
+- ⚠️ **仍在**：两张的旧 `revision` 均为 `46e93b03`（在 `origin/main` 祖先链上，距 HEAD 21 笔），本批统一前进到 `1c06dc76`。
+
+- **新 `revision` = `1c06dc764ba929703eb806f86b94aa0136106fe1`**（PR #30 分支已推送 HEAD，validate 的 `repository-evidence` 已核）。

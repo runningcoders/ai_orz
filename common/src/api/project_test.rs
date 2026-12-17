@@ -4,7 +4,7 @@ use super::{
     ApiResponse, CreateProjectRequest, GetProjectResponse, ProjectListItem, UpdateProjectRequest,
     UpdateProjectStatusRequest, UpdateProjectStatusResponse,
 };
-use crate::enums::ProjectStatus;
+use crate::enums::{ProjectKind, ProjectStatus};
 
 #[test]
 fn project_requests_and_responses_serialize_contract() {
@@ -27,6 +27,7 @@ fn project_requests_and_responses_serialize_contract() {
         name: "Project Alpha".to_string(),
         description: Some("Build the first project".to_string()),
         status: ProjectStatus::InProgress as i32,
+        kind: ProjectKind::Normal,
         priority: 3,
         tags: vec!["alpha".to_string()],
         root_user_id: "user-1".to_string(),
@@ -67,6 +68,7 @@ fn update_project_status_response_uses_project_detail_contract() {
             workflow: None,
             guidance: None,
             status: ProjectStatus::Completed as i32,
+            kind: ProjectKind::Normal,
             priority: 3,
             tags: vec!["alpha".to_string()],
             root_user_id: "user-1".to_string(),

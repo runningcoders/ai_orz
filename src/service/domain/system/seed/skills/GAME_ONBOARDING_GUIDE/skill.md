@@ -148,7 +148,7 @@ input = #{
     }
   },
   actions: [ "..." ],         // 协议允许的动作键，等价于 context.protocol_actions
-  brain: null                 // 首轮恒为 null；小脑答完后**带同一批帧**重放时为 #{ pick, confidence }
+  brain: null                 // 首轮恒为 null；小脑/战术脑答完后**带同一批帧**重放时为 #{ pick, confidence }
 }
 ```
 
@@ -158,12 +158,12 @@ input = #{
 
 | 字段 | 含义 |
 |---|---|
-| `route` | `act`（缺省）/ `cerebellum` / `brain` / `wait` |
-| `actions` / `action` | 动作组（协议 action_key）。`route=act` 必填；`cerebellum` / `brain` 时是**兜底动作**（超时 / 不可用 / 超上限就执行它） |
+| `route` | `act`（缺省）/ `cerebellum` / `tactic` / `brain` / `wait` |
+| `actions` / `action` | 动作组（协议 action_key）。`route=act` 必填；`cerebellum` / `tactic` / `brain` 时是**兜底动作**（超时 / 不可用 / 超上限就执行它） |
 | `reason` | 本次判据，写入 trace |
-| `ask` | 你要问模型的问题 + 回答它所需的**关键上下文**。`cerebellum` / `brain` 时使用，长度由你自己控（框架只拼玩法手册和 game_id） |
-| `timeout_ms` | 等小脑多久（毫秒）。缺省 3000，钳在 800~5000。实时游戏调低、回合制调高；低于 800 的请求会大面积作废 |
-| `options` | `cerebellum` 的候选动作键；空 = 协议动作全集 |
+| `ask` | 你要问模型的问题 + 回答它所需的**关键上下文**。`cerebellum` / `tactic` / `brain` 时使用，长度由你自己控（框架只拼玩法手册和 game_id） |
+| `timeout_ms` | **只约束小脑**（`route=cerebellum`）：等它多久（毫秒），缺省 3000，钳在 800~5000。实时游戏调低；战术脑 / 大脑是大模型，不受此值限制 |
+| `options` | `cerebellum` / `tactic` 的候选动作键；空 = 协议动作全集 |
 | `confidence` | 小脑/大脑介入的置信度（0~1） |
 | `brain_reason` | `flow`（流程操作）或 `strategy`（策略失效） |
 | `scene` | 同一场景的小脑调用计数键 + 大脑去重键；空 = `source:kind` |
@@ -179,7 +179,7 @@ input = #{
 | `context.protocol.state` / `batch` | `game.protocol.json` 的 `state` / `batch` 段 | 字段路径与批量提交约定由协议声明，框架不替脚本解析 payload |
 | `context.protocol_actions` / 顶层 `actions` | `game.protocol.json.bindings` 的 key | 动作白名单的唯一来源，脚本不要自己造 key |
 | `output.actions` / `output.action` | 同上动作键 | 每批校验；协议外 key、元动作哨兵一律拒绝并上报大脑 |
-| `output.ask` / `options` / `confidence` | 小脑（`route=cerebellum`） | `ask` 写清要判什么 + 你已解析出的关键上下文，不要再让框架猜 payload 字段 |
+| `output.ask` / `options` / `confidence` | 小脑 / 战术脑（`route=cerebellum` / `tactic`） | `ask` 写清要判什么 + 你已解析出的关键上下文，不要再让框架猜 payload 字段 |
 | `output.scene` / `brain_reason` | 大脑去重（`route=brain`） | `flow`=开局/匹配/结算，`strategy`=策略失效 |
 | `output.poll_interval_ms` | `artifact.json.poll.interval_ms`（初始基线） | 运行期覆盖基线；`0`=暂停；下限 100ms |
 | `output.reason` / `note()` | trace | 只留痕，不参与路由 |
@@ -196,9 +196,23 @@ input = #{
   - 超时 / 模型不可用 / 同场景问够 2 次：**直接用你给的 `actions` 继续跑**，
     不阻塞、不升级大脑。所以 `actions` 必须给，而且应当是可接受的保守动作。
   - 重放前框架会回滚 `mem_*`，脚本副作用（`mem_incr` 等）不会被记两次。
-- `brain`：交大脑改策略。`flow` = 开局/匹配/结算等流程操作，`strategy` = 策略反复失效。
+- `tactic`：**问战术大脑本回合怎么走，答案回到脚本继续处理**（回合制专用档）。
+  和小脑同形——`#{ pick, confidence }` 回填 `input.brain`、带同一批帧重跑 `decide`，
+  用法与 `cerebellum` 完全一致，只是换了个更懂玩法的裁判：
+  - 战术大脑是**你自己的大脑模型**同步单次调用（零工具、不写产物、不做战略反思），
+    它看得到玩法手册和协议投影状态，专解「当前这一步选哪个动作」；
+  - 用它当小脑的升级：小脑只能从候选里凭轻量信息挑，战术大脑能结合玩法做战术判断；
+  - **失败不会卡住也不会异步升级**：战术大脑调用失败 / 没给出候选内的动作，框架会
+    强制退回小脑「必须选一个」，`actions` 兜底仍需给；
+  - 它不占异步战略脑的 worker，等待期没有工具副作用——回合制等答案时游戏侧零多余操作。
+  - ⚠️ 它是**同步等待、不设调用级短超时**：大脑推理本就耗时几十秒，不受 `timeout_ms`
+    钳制；只靠底层 LLM 超时兜底（防下游挂死），本回合内返回即可。回合窗口节奏由
+    `poll_interval_ms` / 上层回合时钟控制，两者不要混用。
+- `brain`：交大脑改策略（异步）。`flow` = 开局/匹配/结算等流程操作，`strategy` = 策略反复失效。
   `ask` 写清**具体问题和场景诉求**（大脑据此改脚本 / 补片段）。`actions` 同样作为兜底动作
   在它思考期间照常执行——大脑一次要几十秒，这期间不能站着不动。
+  ⚠️ `tactic` 与 `brain` 虽用同一个大脑模型，但 `tactic` 是同步单次解本回合、`brain` 是异步
+  多轮改产物；解本回合用 `tactic`，不要为了一个动作去写 `brain`（那会拖几十秒且改坏产物）。
 - 脚本抛错 / 输出违反协议：说明脚本本身有问题，**直接上报大脑**，不再用任何规则集接盘。
 - `wait`：原地等待。
 
@@ -339,7 +353,7 @@ return #{ route: "wait", reason: "状态未知" };
 4. **跨对局复用**：读技能 `reflex.script.rhai` → `fs_write` 到 `work/reflex/script.rhai` → 重新注册索引；按游戏派生新脚本时沿用同一份函数与 `mem_*` 约定。
 5. **脚本内组织**：把可复用的解析 / 判定抽成 Rhai `fn`（如 `parse_state`、`choose_action`），`decide` 只做编排；**平台无关的**顺手沉到片段，脚本里只留本游戏的规则与编排，跨游戏差异用参数或分支隔离，不要把平台细节写死进公共函数。
 6. **状态自持**：历史、重复、振荡一律用 `mem_*` 自己维护；框架不注入 `hist_*`，也不提供任何隐式规则集兜底。
-7. **显式降级**：所有异常分支都要 `return` 明确的 `route`（`cerebellum` / `brain` / `wait`），不要指望框架拿别的策略接盘。
+7. **显式降级**：所有异常分支都要 `return` 明确的 `route`（`cerebellum` / `tactic` / `brain` / `wait`），不要指望框架拿别的策略接盘。
 
 片段形态（注册名 `frame_lib`，脚本侧 `frame_lib::` 调用）：
 
@@ -478,11 +492,15 @@ Reflex 场景不暴露 `tool_management`：**工具必须在进入 Reflex 前由
 - `route=cerebellum`：脚本问小脑一个问题（`ask` + `options` + 兜底 `actions`），答案回填
   `input.brain` 后**带同一批帧重跑** `decide`，由脚本自己消费结论；超时 / 不可用 / 同场景已问够 2 次，
   就直接执行兜底动作，**不升级大脑**。
+- `route=tactic`：脚本问战术大脑（Agent 自己的大脑模型，同步单次零工具）本回合怎么走，
+  `ask` + `options` + 兜底 `actions` 同小脑；答案回填 `input.brain` 后带同一批帧重跑 `decide`。
+  失败强制退回小脑「必须选一个」，仍失败才走兜底动作，**不异步升级战略脑**；
+  等待期无工具副作用。回合制解本回合用 `tactic`，解本回合别用 `brain`。
 - `route=brain`：转大脑，`actions` 作为兜底动作在大脑思考期间照常下发。`flow` = 开局/匹配/结算等
   流程操作；`strategy` = 策略反复失效。`ask` 写具体问题与诉求（大脑据此改脚本）。
   去重键 = (产物 build, `scene` 或 `source:kind`, 上次真实动作)；同一版本同一情况只通知一次。
 - 脚本抛错 / 输出非法：说明脚本本身有问题，**直接上报大脑**，并在 trace 记录错误与记忆快照。
-- 关键值：小脑置信度 <0.6 标 `needs_reflection`；`timeout_ms` 钳在 800~5000ms；动作未绑定协议直接拒绝。
+- 关键值：小脑置信度 <0.6 标 `needs_reflection`；`timeout_ms` 只钳小脑（800~5000ms），大脑调用不设短超时；动作未绑定协议直接拒绝。
 - 留痕：每轮 trace 记录 route / 动作 / 脚本 reason / 记忆快照；`needs_reflection` 标记的帧推 SSE。
 - 大脑指导 / 复盘走同一 `GuidanceStream`；改脚本后**必须重新注册索引**才进入下一帧。
 

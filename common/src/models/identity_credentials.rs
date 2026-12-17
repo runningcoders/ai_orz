@@ -961,7 +961,11 @@ pub fn default_enhancer(kind: CredentialKind) -> Option<CredentialEnhancerKind> 
 ///
 /// 规则：authorization / cookie / set-cookie 精确匹配，api-key / token / secret / password
 /// 子串匹配（注意 api-key 为连字符形态，api_key 下划线不命中），忽略大小写。
-/// 命中的 header/query/env 名只能经 credential_requirements 注入，禁止静态配置。
+///
+/// ⚠️ 命中只代表「值不能是字面量」，**不是**禁止使用该名字（2026-12-15 收口）：
+/// - 值全部来自调用参数占位符的，允许（每局/每次可变的动态身份，如局内 cookie、
+///   csrf、临时 token），判定见 [`sensitive_template_value_is_dynamic`]；
+/// - 字面量值（长期密钥）仍只能经 `credential_requirements` 注入。
 pub fn is_sensitive_credential_name(name: &str) -> bool {
     let normalized = name.to_ascii_lowercase();
     normalized == "authorization"
@@ -971,6 +975,94 @@ pub fn is_sensitive_credential_name(name: &str) -> bool {
         || normalized.contains("token")
         || normalized.contains("secret")
         || normalized.contains("password")
+}
+
+/// 敏感注入名的**值**是否「纯动态」（前后端共用单点）。
+///
+/// 口径（2026-12-15 AMan 拍板）：名字可以敏感，**值不能是字面量**。
+/// 敏感名（`cookie` / `x-suda-csrf-token` / `authorization` …）允许出现在
+/// headers/query 模板里，只要它的值完全由调用参数占位符拼成；长期密钥仍必须
+/// 走 `credential_requirements` 注入，不得以字面量落进工具配置。
+///
+/// 结构化口径：按 `;` 分段，每段先剥「键名/认证方案」再只看**值部分**
+/// - `{{args.x}}`（整段即值）
+/// - `<scheme> {{args.x}}`（`Bearer` / `Basic` / `Token` … 任意纯字母 scheme）
+/// - `<name>={{args.x}}`（cookie 内键名，**不再参与敏感名判定**：header 名在
+///   [`validate_sensitive_template_key`] 那层已判过，这里的键名只是数据）
+///
+/// 值部分仍受两条硬约束：含至少一个 `{{args.*}}` 占位符；去掉占位符后不得残留
+/// 任何字面量（残留即静态密钥，拒绝）。
+pub fn sensitive_template_value_is_dynamic(value: &serde_json::Value) -> bool {
+    let Some(text) = value.as_str() else {
+        return false;
+    };
+    let mut saw_placeholder = false;
+    for segment in text.split(';') {
+        let segment = segment.trim();
+        if segment.is_empty() {
+            continue;
+        }
+        let value_part = value_part_of_segment(segment);
+        if !value_part.contains("{{") || !strip_args_placeholders(value_part).trim().is_empty() {
+            return false;
+        }
+        saw_placeholder = true;
+    }
+    saw_placeholder
+}
+
+/// 取一段的「值部分」：`name=value` 取等号右侧，`scheme value` 取 scheme 之后，
+/// 都不是则整段即值。
+fn value_part_of_segment(segment: &str) -> &str {
+    if let Some(eq) = segment.find('=') {
+        let name = segment[..eq].trim();
+        // 等号左侧是字面量才当键名；若左侧已含占位符，说明整个段都是值
+        if !name.is_empty() && !name.contains("{{") {
+            return segment[eq + 1..].trim();
+        }
+    }
+    if let Some((scheme, rest)) = segment.split_once(' ')
+        && !scheme.is_empty()
+        && scheme.chars().all(|c| c.is_ascii_alphabetic())
+    {
+        return rest.trim_start();
+    }
+    segment
+}
+
+/// 去掉所有 `{{args.<key>}}` 占位符，返回剩余字面量
+fn strip_args_placeholders(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("{{args.") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        match after.find("}}") {
+            Some(end) => rest = &after[end + 2..],
+            None => {
+                // 未闭合：原样保留，交由调用方按「残留字面量」拒绝
+                out.push_str(&rest[start..]);
+                return out;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// 单个模板键的校验（敏感名 + 值形态），错误文案前后端共用。
+pub fn validate_sensitive_template_key(
+    key: &str,
+    value: &serde_json::Value,
+) -> std::result::Result<(), String> {
+    if !is_sensitive_credential_name(key) || sensitive_template_value_is_dynamic(value) {
+        return Ok(());
+    }
+    Err(format!(
+        "{} 是敏感注入名，它的值必须全部来自调用参数（如 {{{{args.value}}}}）；\
+         字面量密钥不允许写进工具配置，请改用 credential_requirements 注入",
+        key
+    ))
 }
 
 impl CredentialEnhancerKind {

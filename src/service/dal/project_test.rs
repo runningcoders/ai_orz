@@ -9,7 +9,7 @@ use crate::service::dal::project::{ProjectDal, new};
 use crate::service::dao::cortex::CortexDao;
 use crate::service::dao::model_provider::ModelProviderDao;
 use crate::service::dao::project::{self, ProjectQuery, ProjectSearch};
-use common::enums::ProjectStatus;
+use common::enums::{ProjectKind, ProjectStatus};
 use common::error::Result;
 use sqlx::SqlitePool;
 use std::sync::Arc;
@@ -189,6 +189,9 @@ async fn init_test_with_mocks(
 ) -> (Arc<dyn ProjectDal + Send + Sync>, RequestContext) {
     // 初始化基础 DAO 单例（ProjectDao + ProjectVectorDao）
     crate::service::dao::project::init();
+    // stats_dao() 内部 unwrap OnceLock：绕过 dal::project::init() 直连 new 时必须自身补齐
+    crate::service::dao::project::stats_init();
+    crate::service::dao::model_provider::stats_init();
 
     // 创建 vector_metadata 表（测试环境可能未迁移）
     let _ = sqlx::query(
@@ -341,6 +344,124 @@ async fn test_query(pool: SqlitePool) {
 
     let projects = dal.query(ctx, query).await.unwrap();
     assert_eq!(projects.items.len(), 2);
+}
+
+/// 项目类型过滤：`projects.kind` 持久化列是唯一判据；tag / 名字不再承担类型语义。
+#[sqlx::test]
+async fn test_query_by_project_kind(pool: SqlitePool) {
+    use common::enums::ProjectKind;
+
+    let (dal, ctx) = init_test_env(pool).await;
+    let root_user_id = Uuid::now_v7().to_string();
+    let reflex_tag = common::constants::reflex::REFLEX_PROJECT_TAG;
+    let reflex_prefix = common::constants::reflex::REFLEX_PROJECT_NAME_PREFIX;
+
+    let plain = create_test_project("普通项目", &root_user_id);
+    // 历史残留形态：tag 带 reflex / 名字带前缀，但 kind 仍是 Normal——类型应以 kind 为准
+    let mut tagged_normal = create_test_project("带反射标签的普通项目", &root_user_id);
+    tagged_normal.po.tags = serde_json::to_string(&vec![reflex_tag.to_string()]).unwrap();
+    let named_normal = create_test_project(&format!("{reflex_prefix}普通项目"), &root_user_id);
+    // 反射项目：只由 kind 列决定，不带 reflex tag、名字也不是前缀
+    let mut reflex = create_test_project("专注项目", &root_user_id);
+    reflex.po.kind = ProjectKind::Reflex;
+    reflex.po.tags = serde_json::to_string(&vec!["game".to_string()]).unwrap();
+
+    let reflex_id = reflex.po.id.clone();
+    let normal_ids: std::collections::HashSet<_> = [&plain, &tagged_normal, &named_normal]
+        .iter()
+        .map(|p| p.po.id.clone())
+        .collect();
+    for p in [&plain, &tagged_normal, &named_normal, &reflex] {
+        dal.create(ctx.clone(), p).await.unwrap();
+    }
+
+    let reflex_page = dal
+        .query(
+            ctx.clone(),
+            ProjectQuery {
+                root_user_id: Some(root_user_id.clone()),
+                kind: Some(ProjectKind::Reflex),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(reflex_page.total, 1, "只有 kind=reflex 的项目归为 Reflex");
+    assert_eq!(reflex_page.items[0].po.id, reflex_id);
+
+    let normal_page = dal
+        .query(
+            ctx,
+            ProjectQuery {
+                root_user_id: Some(root_user_id),
+                kind: Some(ProjectKind::Normal),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        normal_page.total, 3,
+        "tag/名字不再决定类型，kind=normal 的项目全归 Normal"
+    );
+    let got: std::collections::HashSet<_> =
+        normal_page.items.iter().map(|p| p.po.id.clone()).collect();
+    assert_eq!(got, normal_ids);
+}
+
+#[sqlx::test]
+async fn test_query_pagination_is_stable_on_ties(pool: SqlitePool) {
+    let (dal, ctx) = init_test_env(pool).await;
+    let root_user_id = Uuid::now_v7().to_string();
+    let mut ids = Vec::new();
+    for i in 0..5 {
+        let mut project = create_test_project(&format!("同刻项目 {}", i), &root_user_id);
+        project.po.priority = 7;
+        project.po.created_at = 1_700_000_000_000;
+        project.po.updated_at = 1_700_000_000_000;
+        dal.create(ctx.clone(), &project).await.unwrap();
+        ids.push(project.po.id.clone());
+    }
+    // priority/created_at 全相同：顺序必须由 id DESC 唯一确定
+    ids.sort();
+    ids.reverse();
+
+    let page = |offset: usize, limit: usize| {
+        let dal = dal.clone();
+        let ctx = ctx.clone();
+        let root_user_id = root_user_id.clone();
+        async move {
+            dal.query(
+                ctx,
+                ProjectQuery {
+                    root_user_id: Some(root_user_id),
+                    pagination: common::api::PaginationParams {
+                        limit: Some(limit),
+                        offset: Some(offset),
+                    },
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+        }
+    };
+
+    let all: Vec<String> = page(0, 5)
+        .await
+        .items
+        .iter()
+        .map(|p| p.po.id.clone())
+        .collect();
+    assert_eq!(all, ids, "同刻项目应按 id DESC 确定排序");
+
+    let mut paged = Vec::new();
+    for page_idx in 0..3 {
+        let resp = page(page_idx * 2, 2).await;
+        assert_eq!(resp.total, 5);
+        paged.extend(resp.items.iter().map(|p| p.po.id.clone()));
+    }
+    assert_eq!(paged, ids, "offset 翻页应不重不漏且顺序一致");
 }
 
 #[sqlx::test]
@@ -533,6 +654,101 @@ async fn test_search_vector_match(pool: SqlitePool) {
     assert_eq!(match_info.match_type, MatchType::Vector);
     assert!(match_info.vector_distance.is_some());
     assert!(match_info.vector_distance.unwrap() < 0.8);
+}
+
+/// 向量语义搜索的 kind 过滤下推：payload.entity_type 落 ProjectKind::as_str()，
+/// DAO 将 kind 转译为 entity_type 谓词预筛，Top-K 不再被其他类型项目挤占。
+#[sqlx::test]
+async fn test_search_vector_filters_by_kind_pushdown(pool: SqlitePool) {
+    let (dal, ctx) = init_test_with_mocks(pool).await;
+    let root_user_id = Uuid::now_v7().to_string();
+
+    let normal = create_searchable_project(
+        "Beta Similar Normal",
+        "a similar normal project",
+        &root_user_id,
+    );
+    let mut reflex = create_searchable_project(
+        "Beta Similar Reflex",
+        "a similar reflex project",
+        &root_user_id,
+    );
+    reflex.po.kind = ProjectKind::Reflex;
+
+    dal.create(ctx.clone(), &normal).await.unwrap();
+    dal.create(ctx.clone(), &reflex).await.unwrap();
+
+    // 1. 落库断言：payload.entity_type 与项目 kind 同口径（不新增 bincode 字段）
+    let vector_dao = project::vector_dao();
+    let normal_row = vector_dao
+        .get_vector_row(ctx.clone(), &normal.po.id)
+        .await
+        .unwrap()
+        .expect("普通项目应已写入向量");
+    assert_eq!(normal_row.payload.entity_type.as_deref(), Some("normal"));
+    let reflex_row = vector_dao
+        .get_vector_row(ctx.clone(), &reflex.po.id)
+        .await
+        .unwrap()
+        .expect("反射项目应已写入向量");
+    assert_eq!(reflex_row.payload.entity_type.as_deref(), Some("reflex"));
+
+    // 2. 直接调 DAO 纯向量搜索（不经回表过滤）：两条语义都接近查询向量，
+    //    只有 kind 下推生效时才会只返回目标类型
+    let query_vector = [0.0, 1.0, 1.0];
+    let reflex_hits = vector_dao
+        .search_vector(
+            ctx.clone(),
+            &query_vector,
+            20,
+            &ProjectQuery {
+                kind: Some(ProjectKind::Reflex),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(reflex_hits.len(), 1, "向量预筛应只返回 reflex 类型");
+    assert_eq!(reflex_hits[0].row.id, reflex.po.id);
+
+    let normal_hits = vector_dao
+        .search_vector(
+            ctx.clone(),
+            &query_vector,
+            20,
+            &ProjectQuery {
+                kind: Some(ProjectKind::Normal),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(normal_hits.len(), 1, "向量预筛应只返回 normal 类型");
+    assert_eq!(normal_hits[0].row.id, normal.po.id);
+
+    // 3. 混合搜索端到端：带 kind 过滤只返回对应项目
+    let results = dal
+        .search(
+            ctx,
+            ProjectSearch {
+                keyword: Some("alpha".to_string()),
+                filters: ProjectQuery {
+                    root_user_id: Some(root_user_id),
+                    kind: Some(ProjectKind::Reflex),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(results.items.len(), 1);
+    assert_eq!(results.items[0].po.id, reflex.po.id);
+    let match_info = results.items[0]
+        .search_match
+        .as_ref()
+        .expect("应有匹配信息");
+    assert_eq!(match_info.match_type, MatchType::Vector);
 }
 
 /// 测试混合搜索三态匹配：Hybrid / Vector / Keyword
@@ -767,4 +983,141 @@ async fn test_vector_index_skip_when_unchanged(pool: SqlitePool) {
 
     let found = results.items.iter().find(|p| p.po.id == project_id);
     assert!(found.is_some(), "内容未变化时索引应保留，仍可搜索到");
+}
+
+/// 仅过滤字段（不等于向量文本）变化时应走 PayloadOnly：刷新 payload 但不重算 embedding。
+/// 否则 owner_agent_id / tags 等预筛字段会落后于业务表，造成向量路漏召回。
+#[sqlx::test]
+async fn test_update_payload_only_refresh(pool: SqlitePool) {
+    let (dal, ctx) = init_test_with_mocks(pool).await;
+    let root_user_id = Uuid::now_v7().to_string();
+    let mut project = create_searchable_project(
+        "Payload Refresh Project",
+        "stable semantic description",
+        &root_user_id,
+    );
+    dal.create(ctx.clone(), &project).await.unwrap();
+
+    let vector_dao = project::vector_dao();
+    let before = vector_dao
+        .get_vector_row(ctx.clone(), &project.po.id)
+        .await
+        .unwrap()
+        .expect("创建后应有向量行");
+    assert_eq!(before.payload.agent_id, None);
+    assert_eq!(before.payload.entity_type.as_deref(), Some("normal"));
+
+    // 只改 owner（影响 payload，不影响向量化文本）
+    project.po.owner_agent_id = Some("agent-payload-refresh".to_string());
+    dal.update(ctx.clone(), &project).await.unwrap();
+
+    let after = vector_dao
+        .get_vector_row(ctx.clone(), &project.po.id)
+        .await
+        .unwrap()
+        .expect("更新后向量行应保留");
+    assert_eq!(
+        after.payload.agent_id.as_deref(),
+        Some("agent-payload-refresh"),
+        "PayloadOnly 应刷新向量 payload"
+    );
+    assert_eq!(
+        after.meta.content_hash, before.meta.content_hash,
+        "内容文本未变，不应重算 embedding（content_hash 保持）"
+    );
+    assert_ne!(
+        after.meta.payload_hash, before.meta.payload_hash,
+        "payload_hash 应随 payload 更新"
+    );
+}
+
+/// 存量向量 payload 刷新：Auto 在 provider 口径一致时短路；Force 清空重建并补齐
+/// entity_type（供 kind 过滤下推使用）。
+#[sqlx::test]
+async fn test_rebuild_vectors_force_refreshes_legacy_payload(pool: SqlitePool) {
+    use crate::models::vector::{VectorIndexParams, VectorPayload, Vectorizable as _};
+    use common::enums::VectorRebuildMode;
+
+    let (dal, ctx) = init_test_with_mocks(pool).await;
+    let root_user_id = Uuid::now_v7().to_string();
+    let provider = mock_provider();
+    let project = create_searchable_project(
+        "Legacy Payload Project",
+        "a similar legacy semantic description",
+        &root_user_id,
+    );
+    dal.create(ctx.clone(), &project).await.unwrap();
+
+    let vector_dao = project::vector_dao();
+    // 模拟升级前写入的存量向量：payload 缺 entity_type（旧映射没有 kind）
+    let legacy_payload = VectorPayload {
+        agent_id: None,
+        tags: project.po.vector_payload().tags,
+        ..Default::default()
+    };
+    vector_dao
+        .upsert_vector(
+            ctx.clone(),
+            &project.po.id,
+            &VectorIndexParams {
+                vector: vec![0.0, 1.0, 0.9],
+                content_hash: project.po.vector_content_hash(),
+                payload_hash: legacy_payload.hash(),
+                payload: legacy_payload,
+                model_provider_id: provider.id.clone(),
+                embedding_model: provider.model_name.clone(),
+                expire_at: None,
+            },
+        )
+        .await
+        .unwrap();
+    // 盖上当前 provider 章：模拟「provider 未变 → Auto 短路」
+    ctx.vector_store()
+        .set_collection_model_provider_id("projects", &provider.id)
+        .await
+        .unwrap();
+
+    let legacy_row = vector_dao
+        .get_vector_row(ctx.clone(), &project.po.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(legacy_row.payload.entity_type, None);
+
+    // Auto：provider 一致 → 跳过，存量 payload 保持缺失
+    dal.rebuild_vectors(
+        ctx.clone(),
+        &crate::pkg::background_task::TaskProgressCounter::new(),
+        VectorRebuildMode::Auto,
+    )
+    .await
+    .unwrap();
+    let after_auto = vector_dao
+        .get_vector_row(ctx.clone(), &project.po.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        after_auto.payload.entity_type, None,
+        "Auto 模式下 provider 一致应跳过重建"
+    );
+
+    // Force：清空全量重建 → 存量向量补齐 entity_type
+    dal.rebuild_vectors(
+        ctx.clone(),
+        &crate::pkg::background_task::TaskProgressCounter::new(),
+        VectorRebuildMode::Force,
+    )
+    .await
+    .unwrap();
+    let after_force = vector_dao
+        .get_vector_row(ctx.clone(), &project.po.id)
+        .await
+        .unwrap()
+        .expect("Force 重建后应有向量行");
+    assert_eq!(
+        after_force.payload.entity_type.as_deref(),
+        Some("normal"),
+        "Force 重建后 payload 应补齐 kind→entity_type 映射"
+    );
 }

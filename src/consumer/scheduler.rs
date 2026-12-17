@@ -638,11 +638,8 @@ impl CronTriggerConsumer {
 
             // ⓪ Reflex 工作区豁免：这类项目由反射 poll 循环自驱动（游戏任务/产物快照），
             // 判定「停滞」是误判——它没有常规协作活动，也不该被催办消息打断会话。
-            // 判据与前端同源（名字前缀或 tag），兼容早期未打 tag 的存量项目。
-            if common::constants::reflex::is_reflex_project(
-                &project.po.name,
-                &project.po.get_tags(),
-            ) {
+            // 项目类型由持久化列 `projects.kind` 唯一决定。
+            if project.po.kind == common::enums::ProjectKind::Reflex {
                 sys_info!("Reflex 工作区项目 {} 跳过停滞巡检催办", project.po.id);
                 continue;
             }

@@ -497,3 +497,42 @@ fn script_round_trace_is_sampled_except_for_key_frames() {
         false, &changed, false
     ));
 }
+
+#[test]
+fn parse_tactic_pick_accepts_exact_and_single_mention() {
+    let options = BTreeMap::from([
+        ("game_action_move.up".to_string(), "向上".to_string()),
+        ("game_action_wait".to_string(), "等待".to_string()),
+    ]);
+    // 整段恰好是候选 key（大小写不敏感）。
+    assert_eq!(
+        parse_tactic_pick(" GAME_ACTION_MOVE.UP ", &options),
+        Some("game_action_move.up".to_string())
+    );
+    // 带引号/反引号包裹也能解析。
+    assert_eq!(
+        parse_tactic_pick("`game_action_wait`", &options),
+        Some("game_action_wait".to_string())
+    );
+    // 回复里只提到一个候选。
+    assert_eq!(
+        parse_tactic_pick("我选 game_action_wait。", &options),
+        Some("game_action_wait".to_string())
+    );
+}
+
+#[test]
+fn parse_tactic_pick_rejects_ambiguous_unknown_and_empty() {
+    let options = BTreeMap::from([
+        ("game_action_move.up".to_string(), "向上".to_string()),
+        ("game_action_wait".to_string(), "等待".to_string()),
+    ]);
+    // 提到多个候选 = 没决断 → 失败，退回小脑。
+    assert_eq!(
+        parse_tactic_pick("game_action_move.up 或 game_action_wait 都行", &options),
+        None
+    );
+    // 编造 bindings 外的动作 → 失败。
+    assert_eq!(parse_tactic_pick("game_action_fly", &options), None);
+    assert_eq!(parse_tactic_pick("   ", &options), None);
+}

@@ -2,7 +2,7 @@
 
 use crate::api::ArtifactDetail;
 use crate::api::{PagedResult, PaginationParams};
-use crate::enums::ProjectStatus;
+use crate::enums::{ProjectKind, ProjectStatus};
 use ai_orz_macros::Params;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -86,6 +86,8 @@ pub struct ProjectListItem {
     pub description: Option<String>,
     /// 项目状态
     pub status: i32,
+    /// 项目类型（normal=普通项目 / reflex=Reflex 工作区）
+    pub kind: ProjectKind,
     /// 优先级
     pub priority: i32,
     /// 标签列表
@@ -115,6 +117,8 @@ pub struct GetProjectResponse {
     pub guidance: Option<String>,
     /// 项目状态
     pub status: i32,
+    /// 项目类型（normal=普通项目 / reflex=Reflex 工作区）
+    pub kind: ProjectKind,
     /// 优先级
     pub priority: i32,
     /// 标签列表
@@ -164,6 +168,7 @@ impl From<&GetProjectResponse> for ProjectListItem {
             name: p.name.clone(),
             description: p.description.clone(),
             status: p.status,
+            kind: p.kind,
             priority: p.priority,
             tags: p.tags.clone(),
             root_user_id: p.root_user_id.clone(),
@@ -246,7 +251,8 @@ pub struct ListProjectsResponse {
 pub struct ProjectQueryRequest {
     /// 按 ID 批量查询
     pub ids: Option<Vec<String>>,
-    /// 关键词搜索
+    /// 关键词过滤字段（保留兼容；`query_projects` 不执行关键词过滤，
+    /// 关键词/语义检索请用 `search_projects`）
     pub keyword: Option<String>,
     /// 根用户 ID（读侧只能是自己：缺省即当前用户，传他人的值会被拒绝）
     pub root_user_id: Option<String>,
@@ -254,6 +260,9 @@ pub struct ProjectQueryRequest {
     pub status_in: Option<Vec<ProjectStatus>>,
     /// 按 Owner Agent ID 过滤（查询 Agent 当前负责的项目）
     pub owner_agent_id: Option<String>,
+    /// 按项目类型过滤（normal=普通项目，reflex=Reflex 工作区）。缺省不过滤。
+    /// 类型持久化在 `projects.kind` 列；见 `ProjectKind`。
+    pub kind: Option<ProjectKind>,
     /// 分页参数（limit + offset）
     #[serde(flatten)]
     pub pagination: PaginationParams,
@@ -272,6 +281,8 @@ pub struct SearchProjectsRequest {
     pub status_in: Option<Vec<ProjectStatus>>,
     /// 按 Owner Agent ID 过滤
     pub owner_agent_id: Option<String>,
+    /// 按项目类型过滤（normal=普通项目，reflex=Reflex 工作区）。缺省不过滤。
+    pub kind: Option<ProjectKind>,
     /// 分页参数（limit + offset）
     #[serde(flatten)]
     pub pagination: PaginationParams,
