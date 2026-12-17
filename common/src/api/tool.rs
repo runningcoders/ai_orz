@@ -20,6 +20,11 @@ pub struct CreateToolRequest {
     /// ⚠️ 必须是 JSON 对象，**不是** JSON 字符串。模型常把整个 config
     /// 序列化成转义字符串，Shell 工具随后在 `shell_tool.rs` 反序列化时失败；
     /// create/update 入口用 `normalize_tool_config` 兜底解析为对象。
+    ///
+    /// 动态注入：HTTP `header_injections` / Shell `env_injections` 为名称→模板 map，
+    /// 模板可用 `{{match.<key>}}`（Reflex 对局变量）与 `{{args.<key>}}`（本次调用标量入参）；
+    /// 缺失/为空的 HTTP 头被跳过，Shell 报错；敏感名称（authorization/cookie/token/secret/password）
+    /// 必须全占位符，长期密钥走 `credential_requirements`；`headers` 静态模板不接受占位符。
     #[schemars(with = "Option<serde_json::Map<String, serde_json::Value>>")]
     pub config: Option<serde_json::Value>,
     /// Parameters JSON Schema (required for dynamic tools, optional for built-in tools)
@@ -379,6 +384,7 @@ pub struct UpdateToolRequest {
     /// New protocol configuration JSON
     ///
     /// ⚠️ 必须是 JSON 对象，不是 JSON 字符串（同 create）；入口兜底解析转义字符串。
+    /// 动态注入字段同 create：HTTP `header_injections` / Shell `env_injections`（模板 `{{match.<key>}}` / `{{args.<key>}}`）。
     #[schemars(with = "Option<serde_json::Map<String, serde_json::Value>>")]
     pub config: Option<serde_json::Value>,
     /// New parameters JSON Schema — 必须是 JSON 对象（根部 `type: "object"`），不是 JSON 字符串

@@ -4,6 +4,11 @@
 
 你通过 function calling 调用平台工具，系统按工具的 `dispatch_mode` 配置**自动决定同步/异步分发**，你无需关心内部路由细节，只需处理结果：**同步立即用、异步等下一轮 ToolCallResult 消息**。
 
+## 创建与更新自定义工具
+
+- 缺外部能力时先 `query_tools` 查重，再 `create_tool` 新建；已有工具用 `update_tool` 局部修改（只传变更字段）。HTTP 工具的 `parameters_schema` 由 `actions` 派生，不要手写。
+- 配置字段（含 HTTP `header_injections` / Shell `env_injections` 动态注入、`credential_requirements`）以工具描述与参数 Schema 为准；鉴权头不要硬编码进静态 `headers`。
+
 ## 你可能调用的工具查询（出生自带）
 
 不熟悉当前可用工具时，先用以下 4 个查清楚再调用（tags 均为 `tool_management`，属 `BASE_AGENT_PACKS` 出生自带、卸载受保护，但**不是 neural**；参数与默认值见工具 Schema，此处只记 Schema 看不出来的语义）：
