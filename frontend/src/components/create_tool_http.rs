@@ -103,11 +103,11 @@ pub fn parse_match_injections(text: &str, field: &str) -> Result<BTreeMap<String
         serde_json::from_str(trimmed).map_err(|e| format!("{} 不是合法 JSON: {}", field, e))?;
     let map: BTreeMap<String, String> = serde_json::from_value(value).map_err(|_| {
         format!(
-            "{} 必须是「目标名 → 模板字符串」的 JSON 对象（如 {{\"X-Match-Token\": \"{{{{match.token}}}}\"}}）",
+            "{} 必须是「目标名 → 模板字符串」的 JSON 对象（如 {{\"X-Token\": \"{{{{match.token}}}}\"}} 或 {{\"Authorization\": \"Bearer {{{{args.token}}}}\"}}）",
             field
         )
     })?;
-    common::config::validate_match_injections(field, &map)?;
+    common::config::validate_injection_templates(field, &map)?;
     Ok(map)
 }
 
@@ -808,7 +808,7 @@ pub fn HttpToolSubForm(mut form: Signal<HttpToolFormState>) -> Element {
             }
         }
         div { class: "form-control",
-            label { class: "form-label", "对局变量请求头注入（JSON，可选）" }
+            label { class: "form-label", "动态请求头注入（JSON，可选）" }
             textarea {
                 class: "textarea textarea-bordered hud-input w-full font-mono text-xs",
                 rows: 2,
@@ -817,7 +817,7 @@ pub fn HttpToolSubForm(mut form: Signal<HttpToolFormState>) -> Element {
                 oninput: move |e| form.write().header_injections = e.value(),
             }
             div { class: "text-xs opacity-60 mt-1",
-                "值模板只支持 {{{{match.<key>}}}}，运行时从对局 artifact.match 取值；缺失变量直接调用失败。敏感头只能在此注入或走凭据需求。" }
+                "值模板支持 {{{{match.<key>}}}}（对局变量 artifact.match）与 {{{{args.<key>}}}}（本次工具调用入参，大脑直接调用时传动态值）；变量缺失或为空时忽略该请求头继续调用（不遮蔽真实报错）。敏感头只能在此注入或走凭据需求。" }
         }
 
         // ===== 凭据需求动态列表（HttpTool scope：Header/Query binding） =====
@@ -1228,7 +1228,7 @@ mod tests {
         assert!(err.contains("header_injections"), "unexpected: {err}");
     }
 
-    /// 动态敏感头改走 header_injections（`{{match.<key>}}` 对局变量注入）
+    /// 动态敏感头改走 header_injections（`{{match.<key>}}` / `{{args.<key>}}` 注入）
     #[test]
     fn build_request_accepts_match_header_injections() {
         let mut form = base_http();
@@ -1241,13 +1241,23 @@ mod tests {
             "Bearer {{match.token}}"
         );
 
+        // 大脑直接调用：动态值经工具入参传入，header_injections 用 {{args.<key>}}
+        let mut args_form = base_http();
+        args_form.header_injections =
+            r#"{"Authorization": "Bearer {{args.token}}", "X-Trace": "{{match.match_id}}-{{args.trace}}"}"#.to_string();
+        let req = build_http_create_request(&base_basics(), &args_form).expect("入参动态头应放行");
+        assert_eq!(
+            req.config.unwrap()["header_injections"]["Authorization"],
+            "Bearer {{args.token}}"
+        );
+
         // 敏感注入值混入字面量密钥仍拒绝
         let mut bad = base_http();
         bad.header_injections = r#"{"Cookie": "sid=abc123; csrf={{match.csrf}}"}"#.to_string();
         assert!(build_http_create_request(&base_basics(), &bad).is_err());
         // 其它命名空间占位符拒绝
         let mut wrong_ns = base_http();
-        wrong_ns.header_injections = r#"{"X-Token": "{{args.token}}"}"#.to_string();
+        wrong_ns.header_injections = r#"{"X-Token": "{{env.token}}"}"#.to_string();
         assert!(build_http_create_request(&base_basics(), &wrong_ns).is_err());
 
         // 与静态 headers / 凭据 Header 重名（大小写不敏感）拒绝

@@ -236,7 +236,7 @@ async fn execute_shell_call(
     // shell_env::resolve 是三条子进程链路的唯一合法出口，不自行拼装 env。
     let mut extra_env = credential_injections.clone();
     for (name, template) in &config.env_injections {
-        let value = common::config::render_match_template(template, ctx.match_vars())
+        let value = common::config::render_injection_template(template, ctx.match_vars(), &args)
             .map_err(|msg| anyhow!("env injection {name}: {msg}"))?;
         extra_env.insert(name.clone(), value);
     }

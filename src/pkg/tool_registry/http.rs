@@ -232,11 +232,18 @@ async fn execute_http_call(
         }
     }
 
-    // 对局变量注入：从 RequestContext::match_vars 渲染 {{match.<key>}}，缺失即失败。
-    // 值不落 args / 日志 / trace；渲染错误只报变量键名，不泄露取值。
+    // 动态头注入：{{match.<key>}} 取 RequestContext::match_vars（对局变量），
+    // {{args.<key>}} 取本次调用入参（大脑直接调用时传动态值）。
+    // 工具内不同子命令不一定都需要完整头集合：变量缺失 / 为空时忽略该头继续请求，
+    // 让下游真实报错暴露出来，而不是被本地注入失败遮蔽。
+    // 值不落日志 / trace；渲染错误只报变量键名，不泄露取值。
     for (name, template) in &config.header_injections {
-        let value = common::config::render_match_template(template, ctx.match_vars())
-            .map_err(|msg| anyhow!("header injection {name}: {msg}"))?;
+        let Some(value) =
+            common::config::render_optional_injection_template(template, ctx.match_vars(), args)
+                .map_err(|msg| anyhow!("header injection {name}: {msg}"))?
+        else {
+            continue;
+        };
         request = request.header(
             HeaderName::from_str(name).map_err(|_| anyhow!("invalid http header name"))?,
             HeaderValue::from_str(&value).map_err(|_| anyhow!("invalid http header value"))?,
@@ -484,7 +491,7 @@ fn validate_config(config: &HttpToolConfig) -> Result<()> {
         &config.credential_requirements,
         common::models::CredentialRequirementScope::HttpTool,
     )?;
-    common::config::validate_match_injections("header_injections", &config.header_injections)
+    common::config::validate_injection_templates("header_injections", &config.header_injections)
         .map_err(|msg| anyhow!("{msg}"))?;
     for name in config.header_injections.keys() {
         HeaderName::from_str(name).map_err(|_| anyhow!("invalid http header name"))?;

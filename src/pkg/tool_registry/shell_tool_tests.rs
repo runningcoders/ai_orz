@@ -222,13 +222,48 @@ async fn call_injects_match_env_from_context() {
     assert_eq!(out["stdout"], json!("tk-1/m-2"));
 }
 
+#[tokio::test]
+async fn call_injects_args_env_from_call_arguments() {
+    let po = po_with_config(json!({
+        "program": "sh",
+        "args_template": ["-c", "printf %s \"$GAME_MATCH_TOKEN/$GAME_MATCH_ID\""],
+        "timeout_ms": 5000,
+        "env_injections": {
+            "GAME_MATCH_TOKEN": "{{args.token}}",
+            "GAME_MATCH_ID": "{{match.match_id}}"
+        }
+    }));
+    let tool = ShellCoreTool::from_po(po).unwrap();
+
+    let ctx_no_token = test_ctx("u1", None)
+        .to_builder()
+        .match_vars(std::collections::BTreeMap::from([(
+            "match_id".to_string(),
+            "m-2".to_string(),
+        )]))
+        .build();
+    // 缺失调用参数 → 调用失败，不注入空串
+    let missing = tool
+        .call(ctx_no_token.clone(), json!({"file": "x"}))
+        .await
+        .expect_err("missing call argument must fail fast");
+    assert!(missing.to_string().contains("args.token"), "{missing}");
+
+    let out = tool
+        .call(ctx_no_token, json!({"file": "x", "token": "tk-9"}))
+        .await
+        .unwrap();
+    assert_eq!(out["success"], json!(true));
+    assert_eq!(out["stdout"], json!("tk-9/m-2"));
+}
+
 #[test]
 fn validate_config_rejects_bad_injections() {
     for env_injections in [
         json!({"AI_ORZ_AGENT_ID": "{{match.id}}"}),
-        json!({"GAME_TOKEN": "{{args.token}}"}),
         json!({"GAME_TOKEN": "literal"}),
         json!({"GAME_TOKEN": "abc-{{match.token}}"}),
+        json!({"GAME_TOKEN": "{{env.token}}"}),
         json!({"BAD NAME": "{{match.id}}"}),
     ] {
         let config: ShellToolConfig = serde_json::from_value(json!({

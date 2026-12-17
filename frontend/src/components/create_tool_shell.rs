@@ -219,7 +219,7 @@ pub fn ShellToolSubForm(mut form: Signal<ShellToolFormState>) -> Element {
             }
         }
         div { class: "form-control",
-            label { class: "form-label", "对局变量环境注入（JSON，可选）" }
+            label { class: "form-label", "动态环境变量注入（JSON，可选）" }
             textarea {
                 class: "textarea textarea-bordered hud-input w-full font-mono text-xs",
                 rows: 2,
@@ -228,7 +228,7 @@ pub fn ShellToolSubForm(mut form: Signal<ShellToolFormState>) -> Element {
                 oninput: move |e| form.write().env_injections = e.value(),
             }
             div { class: "text-xs opacity-60 mt-1",
-                "值模板只支持 {{{{match.<key>}}}}，运行时从对局 artifact.match 取值后注入子进程 env；缺失变量直接调用失败。" }
+                "值模板支持 {{{{match.<key>}}}}（对局变量 artifact.match）与 {{{{args.<key>}}}}（本次工具调用入参，大脑直接调用时传动态值）；缺失变量直接调用失败。" }
         }
         div { class: "border border-base-300 rounded-box p-3 space-y-2",
             div { class: "flex justify-between items-center",

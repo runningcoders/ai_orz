@@ -419,22 +419,33 @@ if frame_lib::seen_before("last_frame") {
 - **不再需要 `poll_tune`**：拉取节奏由脚本 `poll_interval_ms` 直接控制；`poll.interval_ms` 只是初始基线。
 - `poll` 可选：低频场景（私信 / 游戏内消息）不填，靠消息投递驱动。
 
-### 3.4.1 工具侧对局变量注入
+### 3.4.1 工具侧动态注入（对局变量 / 调用入参）
 
-HTTP / Shell 自建工具在配置里声明对局变量注入（目标名 → 模板，同一工具级别生效）：
+HTTP / Shell 自建工具在配置里声明动态注入（目标名 → 模板，同一工具级别生效）：
 
 ```json
 // HTTP 工具：注入请求头（敏感头只能走这里或 credential_requirements）
-"header_injections": { "X-Match-Token": "{{match.token}}", "Authorization": "Bearer {{match.token}}" }
+"header_injections": {
+  "X-Match-Token": "{{match.token}}",
+  "Authorization": "Bearer {{match.token}}",
+  "X-Call-Token": "{{args.token}}"
+}
 
 // Shell 工具：注入子进程环境变量
-"env_injections": { "GAME_MATCH_TOKEN": "{{match.token}}", "GAME_MATCH_ID": "{{match.match_id}}" }
+"env_injections": {
+  "GAME_MATCH_TOKEN": "{{match.token}}",
+  "GAME_MATCH_ID": "{{match.match_id}}",
+  "CALL_TOKEN": "{{args.token}}"
+}
 ```
 
-- 模板只支持 `{{match.<key>}}`（可带字面量 scheme / 前缀）；`headers` 静态模板已**不支持** `{{args.x}}` 占位符，`url` / `query` / `body` / `args_template` 仍用 `{{args.x}}`。
+- 模板支持两种命名空间（可混用、可带字面量 scheme / 前缀）：
+  - `{{match.<key>}}`：运行时从对局变量 `artifact.match`（`RequestContext::match_vars`）取值，脚本动作与大脑调用都生效；
+  - `{{args.<key>}}`：运行时从本次工具调用入参取值（仅标量），**大脑直接调用工具时**用它传动态值（如刚拿到的临时 token / 房间号），无需先写回 `artifact.match`。
+- `headers` 静态模板已**不支持** `{{args.x}}` 占位符，`url` / `query` / `body` / `args_template` 仍用 `{{args.x}}`。
 - HTTP `body` 模板里字符串值若**正好是单个 `{{args.<key>}}`**，会原样保留该参数的 JSON 类型（数字 / 布尔 / 对象 / 数组 / null）；混排文本（如 `"room-{{args.id}}"`）、`url`、`query`、Shell `args_template` 始终渲染为字符串。
-- 调用时缺少对应 `match.<key>` → 工具调用**直接失败**（不注入空串）；检查 `artifact.json.match` 是否已写入该键。
-- 敏感目标名（authorization / cookie / token / secret / password）的值必须全部由 `{{match.*}}` 组成，不得混入字面量密钥；长期密钥仍走 `credential_requirements`。
+- HTTP `header_injections`：同一工具的不同子命令不一定都需要完整的头集合，变量缺失 / 为空时**忽略该注入头**继续请求，让下游真实报错暴露出来（如 401 / 参数错误）；Shell `env_injections` 仍缺失即调用失败。若请求因缺少该头被下游拒绝，再检查 `artifact.json.match` 是否已写入该键或本次调用入参是否带该字段。
+- 敏感目标名（authorization / cookie / token / secret / password）的值必须全部由 `{{match.*}}` / `{{args.*}}` 占位符组成，不得混入字面量密钥；长期密钥仍走 `credential_requirements`。
 
 ### 3.5 视觉输入
 
@@ -545,7 +556,7 @@ Reflex 场景不暴露 `tool_management`：**工具必须在进入 Reflex 前由
 | 脚本拿不到状态 | `input.signal.payload` 的形状；poll 是否在跑 | 取数 pointer 错；工具失败；脚本解析路径与真实输出不一致 |
 | `protocol.json` bindings 空 | 技能 category / name / 可见性；artifact.game_id；快照 version | category 不是 `reflex_manual`；name≠game_id；技能未安装；**协议文件已改但快照仍 `version:0`——在有对局上下文处重写一次 `game.protocol.json` 补触发** |
 | poll 无信号 | `poll.enabled` / interval / tool_name / pointer | disabled；interval 0；工具失败；pointer 未命中（跳过本拍） |
-| 工具报「缺少对局变量 match.xxx」 | `artifact.json.match` 是否含该键；工具 `header_injections` / `env_injections` 键名 | 大脑还没写入 / 拼写不一致 / 改了工具配置未保存 |
+| HTTP 头缺失导致下游 401 / 校验失败（或 Shell 报「缺少对局变量 match.xxx」/「缺少调用参数 args.xxx」） | `artifact.json.match` 是否含该键 / 本次调用入参是否带该字段；工具 `header_injections` / `env_injections` 键名 | 大脑还没写入 / 调用没传参 / 拼写不一致 / 改了工具配置未保存（HTTP 空头被自动忽略） |
 | 脚本没感知到新对局 | `input.context["match"]` 的取值 | `artifact.json.match` 未更新或未重新注册索引 |
 | 脚本记忆没保留 | 会话是否重建；`build` 是否变化 | 新会话 / 新 build 会清空记忆；要跨会话沉淀写回产物 / 技能 |
 | 工具缺失 / 不可见 | 工具是否存在、绑定、`reflex` tag | **立即停并发引导消息**；不要重试或用 shell/browser 绕过 |
@@ -576,7 +587,7 @@ Reflex 场景不暴露 `tool_management`：**工具必须在进入 Reflex 前由
 - ❌ 把大数组 / 全量日志塞进 `ask` → 小脑/大脑上下文会被撑爆；只给决策真正需要的字段。
 - ❌ 工具缺失还继续写产物 / 用 `shell` 绕过 → 应立即停，按第 5 节一次性发清引导。
 - ❌ 把某平台的命令 / 环境变量 / 目录写进本指南或跨游戏产物 → 平台细节只进该平台自己的操作手册。
-- ❌ 在 HTTP `headers` 里写 `{{args.x}}` 或硬编码对局 token → `headers` 只收静态字面量；动态头用 `header_injections` + `{{match.<key>}}`，长期密钥用 `credential_requirements`。
+- ❌ 在 HTTP `headers` 里写 `{{args.x}}` 或硬编码对局 token → `headers` 只收静态字面量；动态头用 `header_injections` + `{{match.<key>}}` / `{{args.<key>}}`（大脑直接调用传动态值用后者），长期密钥用 `credential_requirements`。
 - ❌ 期望框架在换局时自动清脚本 `mem_*` → 不会清；脚本自己根据 `input.context["match"]` 的对局标识决定是否重置缓存。
 
 ## 9. 契约锚点（改代码时同步本指南）
