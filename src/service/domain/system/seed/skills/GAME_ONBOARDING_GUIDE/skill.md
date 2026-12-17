@@ -33,6 +33,7 @@
 | **决策逻辑** | **动态脚本 `script.rhai`** | 脚本自己解析游戏输出、返回结构化决策；**所有判断都显式写在脚本里**，框架不提供隐式兜底 |
 | 动作 → 输入 | `game.protocol.json` | 产出 IDL |
 | 状态拉取 | `artifact.json.poll` | 声明工具 / 初始间隔 / 信号形状 |
+| 对局变量 | `artifact.json.match` | 扁平字符串 map（对局标识 / 校验 token 等），随产物刷新；脚本从 `context.match` 读，工具按 `header_injections` / `env_injections` 注入 |
 | 外部工具 | 平台工具 `tool:<name>` | 只按全局唯一 name 引用 |
 
 一句话：**「怎么玩」在外部，「怎么解析、怎么想、怎么翻译」在脚本；框架只定输入输出协议。**
@@ -46,7 +47,7 @@
 | `reflex.script.rhai`（**脚本长期源**） | `script.rhai`（**决策主路径**） | Agent 写 | 写技能时联动落库；写运行态后重注册索引生效 |
 | `reflex.script`（声明：**一行**脚本资产 id） | —— | 写 `reflex.script.rhai` 时框架同步 | 建技能时必带 |
 | `game.protocol.json`（IDL） | `protocol.json`（只读快照） | **框架自动编译** | 协议变更事件 / 重新发布 |
-| `artifact.json`（索引） | 任务产物 `reflex-artifact` | Agent 写 + 注册 | 注册即触发编译发布 |
+| `artifact.json`（索引 + 当前对局变量） | 任务产物 `reflex-artifact` | Agent 写 + 注册 | 注册即触发编译发布 / 快照刷新 |
 
 > 旧版 `reflex.ruleset` / `reflex.ruleset.json` / `ruleset.json` **已完全移除**，运行时不再读取；存量技能必须把逻辑迁移进 `reflex.script.rhai` 并删除旧声明。
 
@@ -145,6 +146,10 @@ input = #{
       version: 1,
       state: #{ root_pointer: "/stdout", fields: [ /* name/path/label/semantic/volatile */ ] },
       batch: #{ tool: "...", op_template: "act:batch:{actions}", separator: ",", max_actions: 8 }
+    },
+    match: #{                 // artifact.json 的 match 扁平字符串 map；未填为 #{}
+      match_id: "m-42",
+      token: "per-match-token"
     }
   },
   actions: [ "..." ],         // 协议允许的动作键，等价于 context.protocol_actions
@@ -153,6 +158,8 @@ input = #{
 ```
 
 ⚠️ **framework ↔ script 是批量接口**：`signals` 是完整输入，`signal` 只是最新帧别名；小脑介入时回滚 `mem_*` 后重放的是**同一批帧**，不是只重放最新一帧。输出 `actions` 是**列表**，由协议 `batch` 决定一次提交还是按 `bindings` 逐条单发。`context.protocol.state` 里的字段路径相对 `payload`（或 `root_pointer` 指向的位置），脚本按声明取字段，不靠猜信封结构；`volatile` 字段仍可进 `mem_*`，但不要拿来做场景键。
+
+⚠️ **对局变量（`context.match`）**：来自 `artifact.json.match`（扁平字符串 map，随产物快照刷新）。新一局 / 新一轮由大脑更新 artifact.json 后，脚本自己按 `context.match` 里的对局标识（如 `match_id`）判断是否清理 `mem_*` 记忆——框架不代清（上下局可能有关联）。工具调用时的 header / env 注入也取同一份 `match`，按工具配置的 `{{match.<key>}}` 模板渲染；脚本与工具调用看到的永远同一份 `match`。
 
 输出（字段均可选，除 `route` 与 `act` 的 `actions`）：
 
@@ -177,6 +184,7 @@ input = #{
 | `input.signals[]` / `input.signal` | 一拍积压的全部帧（旧→新）/ 最新帧别名 | 一次 `decide` 看完整批；小脑重放也是同一批；不要假设逐帧调用 |
 | `context.game_id` | 技能 name / `game.protocol.json.game_id` | 大小写不敏感相等；不一致协议会被跳过 |
 | `context.protocol.state` / `batch` | `game.protocol.json` 的 `state` / `batch` 段 | 字段路径与批量提交约定由协议声明，框架不替脚本解析 payload |
+| `context.match` | `artifact.json.match` | 扁平字符串 map；脚本按其中的对局标识自行决定是否清 `mem_*`，框架不自动重置记忆 |
 | `context.protocol_actions` / 顶层 `actions` | `game.protocol.json.bindings` 的 key | 动作白名单的唯一来源，脚本不要自己造 key |
 | `output.actions` / `output.action` | 同上动作键 | 每批校验；协议外 key、元动作哨兵一律拒绝并上报大脑 |
 | `output.ask` / `options` / `confidence` | 小脑 / 战术脑（`route=cerebellum` / `tactic`） | `ask` 写清要判什么 + 你已解析出的关键上下文，不要再让框架猜 payload 字段 |
@@ -393,17 +401,38 @@ if frame_lib::seen_before("last_frame") {
     "interval_ms": 1000,
     "signal": { "source": "game", "kind": "state" },
     "enabled": true
+  },
+  "match": {
+    "match_id": "<本局/本轮对局标识>",
+    "token": "<对局校验 token>"
   }
 }
 ```
 
 - `skills` 是技能 **name** 列表；为空时回退用 `game_id` 当技能名。`game_id` 与 `skills` 至少一个非空。
 - `poll.args` 是**直接传给外部取数工具的参数**，内容由平台决定。
+- `match` 是**本轮对局变量**（扁平字符串 map）：开局 / 每轮由旁路大脑写入 `artifact.json` 并重新注册；不参与 `build` 计算（变更不会重置脚本 `mem_*` 记忆），脚本通过 `context.match` 自主判断是否切局清状态；工具侧通过 `header_injections` / `env_injections` 的 `{{match.<key>}}` 模板取值注入。含 token 等敏感值时不要写进 `manual.md` / 脚本日志。
 - ⚠️ `payload_pointer` 只做**粗取数**：挑出状态根那一坨；字段级解析交给脚本。
 - `reflection` / `manual_draft` 只供复盘参考，**不参与快判**。
 - `build` 与三份正文是宿主内存字段，不写进 JSON。
 - **不再需要 `poll_tune`**：拉取节奏由脚本 `poll_interval_ms` 直接控制；`poll.interval_ms` 只是初始基线。
 - `poll` 可选：低频场景（私信 / 游戏内消息）不填，靠消息投递驱动。
+
+### 3.4.1 工具侧对局变量注入
+
+HTTP / Shell 自建工具在配置里声明对局变量注入（目标名 → 模板，同一工具级别生效）：
+
+```json
+// HTTP 工具：注入请求头（敏感头只能走这里或 credential_requirements）
+"header_injections": { "X-Match-Token": "{{match.token}}", "Authorization": "Bearer {{match.token}}" }
+
+// Shell 工具：注入子进程环境变量
+"env_injections": { "GAME_MATCH_TOKEN": "{{match.token}}", "GAME_MATCH_ID": "{{match.match_id}}" }
+```
+
+- 模板只支持 `{{match.<key>}}`（可带字面量 scheme / 前缀）；`headers` 静态模板已**不支持** `{{args.x}}` 占位符，`url` / `query` / `body` / `args_template` 仍用 `{{args.x}}`。
+- 调用时缺少对应 `match.<key>` → 工具调用**直接失败**（不注入空串）；检查 `artifact.json.match` 是否已写入该键。
+- 敏感目标名（authorization / cookie / token / secret / password）的值必须全部由 `{{match.*}}` 组成，不得混入字面量密钥；长期密钥仍走 `credential_requirements`。
 
 ### 3.5 视觉输入
 
@@ -424,7 +453,7 @@ if frame_lib::seen_before("last_frame") {
    2. `update_skill(category=reflex_manual)`（纯类目切换，允许暂不带脚本声明）。
    3. `update_skill_file_content("reflex.script.rhai", <源码>)` —— 框架编译后落脚本资产 `<game_id>.script`，并自动回写 `reflex.script` 声明；编译失败会拒绝落库。
    4. `update_skill_file_content("game.protocol.json", ...)`；最后 `install_skill_to_agent` 装给目标 Agent。
-7. **写运行态产物**：`manual.md`、`game_manual.md`、`script.rhai`、`artifact.json` 写到 `work/reflex/`；`artifact.skills` 指向具体游戏技能 name。脚本可直接从技能 `reflex.script.rhai` 复制一份改。
+7. **写运行态产物**：`manual.md`、`game_manual.md`、`script.rhai`、`artifact.json` 写到 `work/reflex/`；`artifact.skills` 指向具体游戏技能 name；开局 / 每轮把对局标识、校验 token 等写进 `artifact.match`，并在工具配置里用 `header_injections` / `env_injections` 声明注入。脚本可直接从技能 `reflex.script.rhai` 复制一份改。
 8. **注册发布**：`register_artifact_from_path(source_path="work/reflex/artifact.json", name="reflex-artifact", project_id, task_id)`。这一步才会编译 `protocol.json`、发布其余任务产物并重载快照；脚本编译失败会拒绝替换并返回原因。
 9. **验证闭环**：`protocol_actions` 非空 → poll 有信号 → 脚本 `route=act` 出动作 → 动作执行 → 状态变化；再看 trace 里的 route / reason / memory。需要换策略就改 `script.rhai` 再注册。
 10. **退出 Reflex / 用户要求总结时收口（三件事，一件不能少）**：
@@ -514,6 +543,8 @@ Reflex 场景不暴露 `tool_management`：**工具必须在进入 Reflex 前由
 | 脚本拿不到状态 | `input.signal.payload` 的形状；poll 是否在跑 | 取数 pointer 错；工具失败；脚本解析路径与真实输出不一致 |
 | `protocol.json` bindings 空 | 技能 category / name / 可见性；artifact.game_id；快照 version | category 不是 `reflex_manual`；name≠game_id；技能未安装；**协议文件已改但快照仍 `version:0`——在有对局上下文处重写一次 `game.protocol.json` 补触发** |
 | poll 无信号 | `poll.enabled` / interval / tool_name / pointer | disabled；interval 0；工具失败；pointer 未命中（跳过本拍） |
+| 工具报「缺少对局变量 match.xxx」 | `artifact.json.match` 是否含该键；工具 `header_injections` / `env_injections` 键名 | 大脑还没写入 / 拼写不一致 / 改了工具配置未保存 |
+| 脚本没感知到新对局 | `context.match` 的取值 | `artifact.json.match` 未更新或未重新注册索引 |
 | 脚本记忆没保留 | 会话是否重建；`build` 是否变化 | 新会话 / 新 build 会清空记忆；要跨会话沉淀写回产物 / 技能 |
 | 工具缺失 / 不可见 | 工具是否存在、绑定、`reflex` tag | **立即停并发引导消息**；不要重试或用 shell/browser 绕过 |
 | 工具结果与在外层直接调用不一致 | 环境变量 / 工作目录 / HOME、凭据、实例或配置选择 | 本系统侧先确认工具是否在隔离 HOME 下执行；CLI 类还要区分调研期 `shell_exec` 与注册后标准 Shell 工具的 HOME 策略差异（§4） |
@@ -543,6 +574,8 @@ Reflex 场景不暴露 `tool_management`：**工具必须在进入 Reflex 前由
 - ❌ 把大数组 / 全量日志塞进 `ask` → 小脑/大脑上下文会被撑爆；只给决策真正需要的字段。
 - ❌ 工具缺失还继续写产物 / 用 `shell` 绕过 → 应立即停，按第 5 节一次性发清引导。
 - ❌ 把某平台的命令 / 环境变量 / 目录写进本指南或跨游戏产物 → 平台细节只进该平台自己的操作手册。
+- ❌ 在 HTTP `headers` 里写 `{{args.x}}` 或硬编码对局 token → `headers` 只收静态字面量；动态头用 `header_injections` + `{{match.<key>}}`，长期密钥用 `credential_requirements`。
+- ❌ 期望框架在换局时自动清脚本 `mem_*` → 不会清；脚本自己根据 `context.match` 的对局标识决定是否重置缓存。
 
 ## 9. 契约锚点（改代码时同步本指南）
 
