@@ -70,7 +70,7 @@
       <h3>工具与技能 · 组件级</h3>
       <p class="q">Agent 怎么「动手」：三层调用（think_loop → domain 编排 → DAL → Builtin / HTTP / MCP）+ 凭据编排 + 策略拦截与六态授权 + 技能包装配；HTTP / MCP 收敛为「一个工具壳 + 壳内一组子命令」，模型只面对 <code>{action, arguments}</code></p>
       <ul>
-        <li><a href="./diagrams/ai-orz-tools.html">打开专题子图</a><span class="desc">三层调用（HTTP / MCP 在壳内按 action 分派，壳级共享项不可被单个子命令覆盖）· 策略判定（脚本注册表）与授权 · 注册与装配（MCP 壳由 sync 生成，命名冲突整批不写、带别名重放）</span></li>
+        <li><a href="./diagrams/ai-orz-tools.html">打开专题子图</a><span class="desc">三层调用（HTTP / MCP 在壳内按 action 分派，壳级共享项不可被单个子命令覆盖）· 动态注入模板（header_injections / env_injections，{{match.<key>}} / {{args.<key>}}）· 策略判定（脚本注册表）与授权 · 注册与装配（MCP 壳由 sync 生成，命名冲突整批不写、带别名重放）</span></li>
       </ul>
     </section>
 
@@ -78,7 +78,7 @@
       <h3>工具调用 · 上下文（身份）数据流转 · 组件级</h3>
       <p class="q">身份怎么进子进程 env：声明（CredentialKind 的 UserInfo / AgentInfo 两个非凭据变体 + field 白名单 + binding 注入点）→ 解析（is_identity 二元分派，未命中按来源分叉）→ 注入（check 注入 + base_env 九键末位硬 insert）→ 使用（git 子进程 4 个 GIT_* 与 commit-msg hook）</p>
       <ul>
-        <li><a href="./diagrams/ai-orz-tool-context.html">打开专题子图</a><span class="desc">四层链路 · 失败语义分叉 · 注入与优先级</span></li>
+        <li><a href="./diagrams/ai-orz-tool-context.html">打开专题子图</a><span class="desc">四层链路 · 失败语义分叉 · 注入与优先级 · 对局变量注入（match_vars 不进 base_env）</span></li>
       </ul>
     </section>
 
@@ -94,7 +94,7 @@
       <h3>专注模式（Reflex） · 组件级</h3>
       <p class="q">快慢双环：三来源（用户 / Agent / 系统）走旁路大脑深思，其余开放来源走规则集快反射；上行刺激 → 纯函数分流 → 常驻 tick 会话 → 决策（gap 够大直返，否则升级小脑）→ 协议翻译成输入步骤 → 工具执行；关键帧只推三型（判定 > 变化 > 3 秒抽样）；三条硬前提：input 同步不排队不重试、会话表封在宿主私有字段、500ms 监督者只补状态不补历史</p>
       <ul>
-        <li><a href="./diagrams/ai-orz-reflex.html">打开专题子图</a><span class="desc">五段主链路 · 脚本主路径与四档阶梯（小脑 / 战术脑都是脚本发起的子调用）· 批量帧协议 · 三型关键帧 · 载体分工 · 主动拉取 · 动作组与元动作</span></li>
+        <li><a href="./diagrams/ai-orz-reflex.html">打开专题子图</a><span class="desc">五段主链路 · 脚本主路径与四档阶梯（小脑 / 战术脑都是脚本发起的子调用）· 批量帧协议 · 三型关键帧 · 载体分工 · 主动拉取 · 动作组与元动作 · 对局变量注入</span></li>
       </ul>
     </section>
 
@@ -140,7 +140,7 @@
       <h3>语音通话 · 耳朵与嘴巴</h3>
       <p class="q">语音怎么进来、怎么出去：上行 ASR（字节嗅探 + 段级调上游）→ 轮次与打断 → 下行 TTS（SSE 分块 + 播放队列）；通话即「专注项目下的新任务」，一次点击完成整链</p>
       <ul>
-        <li><a href="./diagrams/ai-orz-voice-call.html">打开专题子图</a><span class="desc">语音五官：耳朵听（ASR 字节嗅探 + 段级调上游）· 嘴巴说（TTS SSE 分块 + 播放队列）· 通话链路（一次点击完成整链 / 上行只发二进制 / 声音开关走 GainNode）· 资源生命周期托管（WS + 周期器 + SSE 三类「创建即需配对销毁」统一走 hooks 基建）</span></li>
+        <li><a href="./diagrams/ai-orz-voice-call.html">打开专题子图</a><span class="desc">语音五官：耳朵听（ASR 字节嗅探 + 段级调上游）· 嘴巴说（TTS SSE 分块 + 播放队列）· 通话链路（一次点击完成整链 / 上行只发二进制 / 声音开关走 GainNode）· 资源生命周期托管（WS + 周期器 + SSE 三类「创建即需配对销毁」统一走 hooks 基建）· 语音面板仅 call: 场景可见</span></li>
       </ul>
     </section>
     <section class="card ">

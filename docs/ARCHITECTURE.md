@@ -18,10 +18,10 @@
 > - [docs/diagrams/ai-orz-ontology.html](docs/diagrams/ai-orz-ontology.html) — 本体子系统专题图
 > - [docs/diagrams/ai-orz-think-path.html](docs/diagrams/ai-orz-think-path.html) — 思维轨迹 / 思考图专题图
 > - [docs/diagrams/ai-orz-memory.html](docs/diagrams/ai-orz-memory.html) — 记忆子系统专题图
-> - [docs/diagrams/ai-orz-tools.html](docs/diagrams/ai-orz-tools.html) — 工具与技能专题图（三层调用 / 工具壳与子命令 / 策略判定与授权 / 技能装配）
-> - [docs/diagrams/ai-orz-tool-context.html](docs/diagrams/ai-orz-tool-context.html) — 工具调用上下文（身份）数据流转专题图（声明 / 解析 / 注入 / 使用四层）
+> - [docs/diagrams/ai-orz-tools.html](docs/diagrams/ai-orz-tools.html) — 工具与技能专题图（三层调用 / 工具壳与子命令 / 动态注入模板 / 策略判定与授权 / 技能装配）
+> - [docs/diagrams/ai-orz-tool-context.html](docs/diagrams/ai-orz-tool-context.html) — 工具调用上下文（身份）数据流转专题图（声明 / 解析 / 注入 / 使用四层 + 对局变量注入）
 > - [docs/diagrams/ai-orz-aop.html](docs/diagrams/ai-orz-aop.html) — 异步基建专题图（AOP 生产消费事件中心 · 20 处消费者注册）
-> - [docs/diagrams/ai-orz-reflex.html](docs/diagrams/ai-orz-reflex.html) — 专注模式专题图（五段主链路 / 脚本主路径与四档决策阶梯 act·cerebellum·tactic·brain / 批量帧协议 / 三型关键帧 / 载体分工 / 主动拉取 / 动作组与元动作）
+> - [docs/diagrams/ai-orz-reflex.html](docs/diagrams/ai-orz-reflex.html) — 专注模式专题图（五段主链路 / 脚本主路径与四档决策阶梯 act·cerebellum·tactic·brain / 批量帧协议 / 三型关键帧 / 载体分工 / 主动拉取 / 动作组与元动作 / 对局变量注入）
 > - [docs/diagrams/ai-orz-org-federation.html](docs/diagrams/ai-orz-org-federation.html) — 组织与权限专题图（含联邦组网）
 > - [docs/diagrams/ai-orz-task-project.html](docs/diagrams/ai-orz-task-project.html) — 任务与项目专题图（六态状态机 / 验收闭环 / DAG 依赖就绪判定 / 入口存在性校验 / 制品 / `projects.kind` 项目类型）
 > - [docs/diagrams/ai-orz-messaging.html](docs/diagrams/ai-orz-messaging.html) — 对话与消息专题图（渠道入站 / 入站过滤 / 消息编排 / SSE / @ 绑定上下文 / 哨兵单点判定 / 读侧收窄与分页一律下推 SQL）
@@ -33,7 +33,7 @@
 > - [docs/diagrams/ai-orz-infra.html](docs/diagrams/ai-orz-infra.html) — 基础设施与部署专题图（启动装配 / 存储 / 发布）
 > - [docs/diagrams/ai-orz-data-model.html](docs/diagrams/ai-orz-data-model.html) — 数据模型 ER 图（三族九表 / 字段来自现网 schema / `projects.kind` 项目类型列）
 > - [docs/diagrams/ai-orz-testing.html](docs/diagrams/ai-orz-testing.html) — 测试与门禁专题图（五道关 / 测试分层 / 文档机检）
-> - [docs/diagrams/ai-orz-voice-call.html](docs/diagrams/ai-orz-voice-call.html) — 语音五官专题图（ASR / TTS / 通话 WS 双向流 / 资源生命周期基建）
+> - [docs/diagrams/ai-orz-voice-call.html](docs/diagrams/ai-orz-voice-call.html) — 语音五官专题图（ASR / TTS / 通话 WS 双向流 / 资源生命周期基建 / 面板可见判据）
 >
 //! > 最后更新：2026-10-31
 
@@ -344,8 +344,8 @@ data/
 | [docs/diagrams/ai-orz-ontology.html](docs/diagrams/ai-orz-ontology.html) | 本体子系统：四条能力线 + 五道门闩 + 治理看板 | 读侧 / 写入门闩 / 治理面 |
 | [docs/diagrams/ai-orz-think-path.html](docs/diagrams/ai-orz-think-path.html) | 思维轨迹：两阶段唤醒（注入面＝前序消息 + 语义召回记忆摘要；整块历史对话索引与 `MemoryIndexPlan` 阶梯已退场） → 快判断 → 输入注入（两层判据：结构同上下文 + 小脑 Choice 多选相关性 → 再 Pick 二选一判意图偏移，循环分批 + token 预算总账，无时间窗、双向缓存、降级放行；跨节点共享状态收在图级运行总线 GraphRuntime）→ 轮次（跨周期收集 + 收尾守卫）→ 相位 → 两段式落盘 → 查询（旁车索引 + seek，PagedResult 分页 + 无项目口径）→ 前端（专注浮层可读到可读思考：Responses 索取 summary、Chat 合成 reasoning_content 展示项）；含思考强度判相对偏移、先验与兜底分离，强度随 think.output 事件下发；图引擎激活预算 = 1 + Σ 所在回环上限（declared_loops 推导）+ 总线公开面 30 方法登记；小脑判定全程留痕（inbox_relevance 七类出口各写一条，detail 承接平表装不下的场景上下文）；2026-12-12 删除 intent_gate（意图前置门）与 wake_gate（唤醒浅答门）两个成本门及其唯一产物 force_intensity，决策点收敛为七场景| 一轮思考 / 两阶段唤醒 / 轨迹链路 / 认知分层 |
 | [docs/diagrams/ai-orz-memory.html](docs/diagrams/ai-orz-memory.html) | 记忆子系统：四层记忆 + 两条 JSONL + 融合分排序 + 三层沉淀（图谱 / 技能 / Soul）；唤醒注入面＝前序消息（链头+N-1 / 同会话最近 N）+ 语义召回记忆摘要（top_k），旧四档索引阶梯已退场 | 四层 / 存储面 / 检索与沉淀 |
-| [docs/diagrams/ai-orz-tools.html](docs/diagrams/ai-orz-tools.html) | 工具与技能：三层调用 + **工具壳与子命令**（HTTP / MCP 收敛为「一个壳 + 一组 action」：模型只见 `{action, arguments}`；`help` 本地渲染不落库不依赖远端；壳级共享项不可被 action 覆盖；schema 为派生字段，create / update 双入口必重算；MCP 壳 id = `mcp.{server_id}`，sync 命名冲突整批不写、带别名重放）+ 凭据编排 + 策略判定（脚本注册表）与六态授权 + 技能包 | 三层调用 / 策略与授权 / 注册与装配 |
-| [docs/diagrams/ai-orz-tool-context.html](docs/diagrams/ai-orz-tool-context.html) | 工具调用上下文（身份）数据流转：声明（CredentialKind 的 UserInfo / AgentInfo + field 白名单 + binding）→ 解析（is_identity 二元分派 + 失败语义按来源分叉）→ 注入（check + base_env 九键末位 insert）→ 使用（git 子进程 / commit-msg hook） | 四层主链路 / 失败语义分叉 / 注入与优先级 |
+| [docs/diagrams/ai-orz-tools.html](docs/diagrams/ai-orz-tools.html) | 工具与技能：三层调用 + **工具壳与子命令**（HTTP / MCP 收敛为「一个壳 + 一组 action」：模型只见 `{action, arguments}`；`help` 本地渲染不落库不依赖远端；壳级共享项不可被 action 覆盖；schema 为派生字段，create / update 双入口必重算；MCP 壳 id = `mcp.{server_id}`，sync 命名冲突整批不写、带别名重放）+ 凭据编排 + **动态注入模板**（HTTP `header_injections` / Shell `env_injections`，`{{match.<key>}}` / `{{args.<key>}}`，静态 headers 收窄为纯字面量）+ 策略判定（脚本注册表）与六态授权 + 技能包 | 三层调用 / 策略与授权 / 注册与装配 |
+| [docs/diagrams/ai-orz-tool-context.html](docs/diagrams/ai-orz-tool-context.html) | 工具调用上下文（身份）数据流转：声明（CredentialKind 的 UserInfo / AgentInfo + field 白名单 + binding）→ 解析（is_identity 二元分派 + 失败语义按来源分叉）→ 注入（check + base_env 九键末位 insert）→ 使用（git 子进程 / commit-msg hook）；另有**对局变量注入** `{{match.<key>}}` / `{{args.<key>}}`（`RequestContext.match_vars`，不进 base_env / 上下文载体） | 四层主链路 / 失败语义分叉 / 注入与优先级 |
 | [docs/diagrams/ai-orz-aop.html](docs/diagrams/ai-orz-aop.html) | 异步基建：pkg/aop 六 Trait + Registry + 14 类消费者（20 处注册 / 10 Sync + 10 Async）+ 3 生产者 | 一次事件流转 / 启动顺序 / 生产者与兜底 |
 | [docs/diagrams/ai-orz-org-federation.html](docs/diagrams/ai-orz-org-federation.html) | 组织与权限：多级组织 + 角色继承 + 双模式认证 + 联邦组网 | 组织与角色 / 认证与凭证 / 联邦组网 |
 | [docs/diagrams/ai-orz-task-project.html](docs/diagrams/ai-orz-task-project.html) | 任务与项目：六态状态机（含 PendingReview）+ 验收闭环 + DAG 唤醒（依赖就绪判定下沉 project domain，创建/门闩/补发共用同一口径；门闩判定外置成策略脚本，脚本缺失即放行并告警）+ 入口承接 Agent 存在性校验（拒绝即零落库）+ 制品聚合 + `projects.kind` 项目类型字段（创建时定、更新接口不改）；看板/工作台落 `pages/workspace/`（三栏 + 固定席位场） | 任务状态机 / DAG 与唤醒 / 项目聚合 |
@@ -358,7 +358,7 @@ data/
 | [docs/diagrams/ai-orz-infra.html](docs/diagrams/ai-orz-infra.html) | 基础设施：配置 → 连接池与迁移 → 路径与 JSONL → 后台任务 → 发布；Cron 纯计算住在 common/schedule（前后端共用，含失控扫描护栏） | 启动与配置 / 运行期资源 / 构建与发布 |
 | [docs/diagrams/ai-orz-data-model.html](docs/diagrams/ai-orz-data-model.html) | 数据模型（ER 图）：三族九表，字段取自现网 SQLite schema | 身份与组织 / 任务与消息 / 知识图谱三件套 |
 | [docs/diagrams/ai-orz-testing.html](docs/diagrams/ai-orz-testing.html) | 测试与门禁：fmt / clippy / test / docs_lint / inline-lint 五道关 | 门禁组合 / 测试分层 / 文档与索引 |
-| [docs/diagrams/ai-orz-voice-call.html](docs/diagrams/ai-orz-voice-call.html) | 语音五官：耳朵听（ASR 字节嗅探 + 段级调上游）/ 嘴巴说（TTS SSE 分块 + 播放队列 + GainNode 静音）/ 口条第一人称播报（internal_intent）/ 通话=专注项目下的新任务（一次点击完成整链：拿麦→拨号→建 WS→连续采集；上行只发二进制、下行只收文本；转写 final 才落消息触发下游）/ 资源生命周期托管（WS / 周期器 / SSE 三类「创建即需配对销毁」统一走 hooks 基建：单例 + 卸载取消 + 幂等 close + Drop 兜底；两类关闭区分握手失败与连上后掉线） | 通话主链路 / 音频数据面 / 资源生命周期 |
+| [docs/diagrams/ai-orz-voice-call.html](docs/diagrams/ai-orz-voice-call.html) | 语音五官：耳朵听（ASR 字节嗅探 + 段级调上游）/ 嘴巴说（TTS SSE 分块 + 播放队列 + GainNode 静音）/ 口条第一人称播报（internal_intent）/ 通话=专注项目下的新任务（一次点击完成整链：拿麦→拨号→建 WS→连续采集；上行只发二进制、下行只收文本；转写 final 才落消息触发下游）/ 资源生命周期托管（WS / 周期器 / SSE 三类「创建即需配对销毁」统一走 hooks 基建：单例 + 卸载取消 + 幂等 close + Drop 兜底；两类关闭区分握手失败与连上后掉线）/ **语音面板只对 `call:` 场景可见**（专注 `reflex:` 保留文字输入区），场景快捷按钮态按运行时 mode 校正 | 通话主链路 / 音频数据面 / 资源生命周期 |
 
 ---
 

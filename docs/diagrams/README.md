@@ -48,10 +48,10 @@
 |---|---|---|---|---|
 | [ai-orz-architecture.html](./ai-orz-architecture.html) | 容器级总图 | 三级 workspace、四层单向调用、存储与外部系统、认知架构分层 | 主请求路径 / 异步与 Agent 运行时 / 持久化 | 00-总览与架构 |
 | [ai-orz-think-path.html](./ai-orz-think-path.html) | 组件级 | 两阶段唤醒 → 小脑决策点（summary_gate / chain_reply / memory_relevance / inbox 两层 / reflex_decision / thinking_strength；意图前置门与唤醒浅答门已于 2026-12-12 删除）→ 思考中注入新输入（两层判据：结构同上下文 + 小脑 Choice 多选相关性 → 再小脑 Pick 二选一判意图偏移 reinterpret/supplement；无时间窗、双向缓存、降级放行；循环分批 + token 预算总账）→ 三层预算循环（跨周期 RoundCollected 收集）→ 七相位图引擎 → 两段式落盘（增量 + 收尾，TraceFinishGuard 五条退出路径兜底 close 行）→ 前端时间线 → 专注浮层实时（RunObserver 骨架事件经 FocusLiveConsumer 出 SSE）；轨迹查询走 `.jsonl.idx` 旁车索引（索引过滤 + seek 命中行），返回契约为 PagedResult（items + total，total 取自索引命中数），作用域新增 `without_project` 无项目口径（带 ctx.project_id 时拒绝）；含思考强度判相对偏移、先验与兜底分离；小脑判定在每个出口写穿思考轨迹（七类出口、detail 承接场景上下文）| 一轮思考 / 两阶段唤醒 / 轨迹链路 / 认知分层 | 02-Agent运行时 |
-| [ai-orz-tools.html](./ai-orz-tools.html) | 组件级 | CoreTool 三协议路由（Builtin / HTTP / MCP）+ **工具壳与子命令**（HTTP / MCP 收敛为「一个壳 + 一组 action」：模型只见 `{action, arguments}`；`help` 是基础指令、本地渲染、不落库、不依赖远端；壳级共享项不可被单个 action 覆盖；schema 为派生字段，写入口必重算；MCP 壳 id = `mcp.{server_id}`，sync 命名冲突整批不写、带别名重放）+ 工具级凭据契约与身份注入 + 策略判定（脚本注册表：`policy_sets` / `rule_fragments` 双 `kind='script'`，进程级注册表，无静态兜底）与六态授权 + 技能包装配 | 三层调用 / 策略与授权 / 注册与装配 | 06-工具与技能 |
-| [ai-orz-tool-context.html](./ai-orz-tool-context.html) | 组件级 | 工具调用中的上下文（身份）数据流转：声明（`CredentialKind` 的 `UserInfo` / `AgentInfo` 两个非凭据变体 + `field` 白名单 + `binding` 四注入点）→ 解析（`is_identity` 二元分派 + 未命中按来源分叉）→ 注入（`check` 注入 + `base_env` 九键末位硬 insert）→ 使用（git 子进程 4 个 `GIT_*` / commit-msg hook） | 四层主链路 / 失败语义分叉 / 注入与优先级 / 落点实证 | 06-工具与技能 |
+| [ai-orz-tools.html](./ai-orz-tools.html) | 组件级 | CoreTool 三协议路由（Builtin / HTTP / MCP）+ **工具壳与子命令**（HTTP / MCP 收敛为「一个壳 + 一组 action」：模型只见 `{action, arguments}`；`help` 是基础指令、本地渲染、不落库、不依赖远端；壳级共享项不可被单个 action 覆盖；schema 为派生字段，写入口必重算；MCP 壳 id = `mcp.{server_id}`，sync 命名冲突整批不写、带别名重放）+ 工具级凭据契约与身份注入 + **动态注入模板**（HTTP `header_injections` / Shell `env_injections`，占位符只认 `{{match.<key>}}` / `{{args.<key>}}`，静态 headers 收窄为纯字面量，同源头冲突配置期全拒）+ 策略判定（脚本注册表：`policy_sets` / `rule_fragments` 双 `kind='script'`，进程级注册表，无静态兜底）与六态授权 + 技能包装配 | 三层调用 / 策略与授权 / 注册与装配 | 06-工具与技能 |
+| [ai-orz-tool-context.html](./ai-orz-tool-context.html) | 组件级 | 工具调用中的上下文（身份）数据流转：声明（`CredentialKind` 的 `UserInfo` / `AgentInfo` 两个非凭据变体 + `field` 白名单 + `binding` 四注入点）→ 解析（`is_identity` 二元分派 + 未命中按来源分叉）→ 注入（`check` 注入 + `base_env` 九键末位硬 insert）→ 使用（git 子进程 4 个 `GIT_*` / commit-msg hook）；另有**对局变量注入**：`{{match.<key>}}` 取 `RequestContext.match_vars`、`{{args.<key>}}` 取调用入参，**不进 base_env / 上下文载体**（Debug 脱敏），HTTP 缺变量跳过该头 / Shell 硬失败 | 四层主链路 / 失败语义分叉 / 注入与优先级 / 落点实证 | 06-工具与技能 |
 | [ai-orz-aop.html](./ai-orz-aop.html) | 组件级 | pkg/aop 六 Trait + Registry 单例 + 14 类业务消费者（20 处注册 / 10 Sync + 10 Async）+ 3 类 tick 生产者 + context_carrier 贯穿 | 一次事件流转 / 启动顺序 / 生产者与兜底 | 10-异步基建(AOP) |
-| [ai-orz-reflex.html](./ai-orz-reflex.html) | 组件级 | 专注模式：上行刺激（有界 512、满则丢最旧的开放结构）→ 来源分流纯函数（三来源→旁路大脑，其余→脚本快反射）→ 常驻 tick 会话（一轮 drain 一批积压帧、单帧异常隔离）→ 动态脚本 `decide` **每批唯一决策**（一拍积压帧整批输入、动作列表输出；必要时把小脑 / 战术脑当子调用问：答案回填同批重放、超时走兜底动作（战术脑＝Agent 自己的大脑模型同步单次零工具，失败强制退回小脑））→ 协议查表把 `action_key` 翻译成输入步骤（声明式 IDL，新游戏零代码）→ 工具执行（Lightweight 档：跳 AOP 打点与失败 trace_ref，不改决策）→ Reflex 生命周期（prepare → execute → finish，与标准唤醒共用同一套规格与通用上下文）；trace 按 3 秒抽样，变化帧 / 脚本自标 `needs_reflection` / 错误帧额外落盘并推 SSE；三条硬前提：input topic 同步不排队不重试、会话表封在宿主私有字段、监督者以模式位为唯一期望态只补不复活 | 五段主链路 / 四档决策阶梯 act·cerebellum·tactic·brain / 三型关键帧 / 载体分工 | 02-Agent运行时 |
+| [ai-orz-reflex.html](./ai-orz-reflex.html) | 组件级 | 专注模式：上行刺激（有界 512、满则丢最旧的开放结构）→ 来源分流纯函数（三来源→旁路大脑，其余→脚本快反射）→ 常驻 tick 会话（一轮 drain 一批积压帧、单帧异常隔离）→ 动态脚本 `decide` **每批唯一决策**（一拍积压帧整批输入、动作列表输出；必要时把小脑 / 战术脑当子调用问：答案回填同批重放、超时走兜底动作（战术脑＝Agent 自己的大脑模型同步单次零工具，失败强制退回小脑））→ 协议查表把 `action_key` 翻译成输入步骤（声明式 IDL，新游戏零代码）→ 工具执行（Lightweight 档：跳 AOP 打点与失败 trace_ref，不改决策）→ Reflex 生命周期（prepare → execute → finish，与标准唤醒共用同一套规格与通用上下文）；trace 按 3 秒抽样，变化帧 / 脚本自标 `needs_reflection` / 错误帧额外落盘并推 SSE；**对局变量 `artifact.match` → `RequestContext.match_vars` → 工具注入（`{{match.<key>}}`）**，动作项可带 `args`（与 binding 基础 args 合并，整组退出批量）；三条硬前提：input topic 同步不排队不重试、会话表封在宿主私有字段、监督者以模式位为唯一期望态只补不复活 | 五段主链路 / 四档决策阶梯 act·cerebellum·tactic·brain / 三型关键帧 / 载体分工 | 02-Agent运行时 |
 | [ai-orz-memory.html](./ai-orz-memory.html) | 组件级 | 四层记忆（Core / Working / Short / Long）+ 两条 JSONL（writer + 旁车索引）+ 融合分排序 + 短期记忆索引分层 + 睡眠沉淀（图谱 / 技能 / Soul 三层归位） | 四层记忆 / 存储面 / 检索与沉淀 | 03-记忆系统 |
 | [ai-orz-ontology.html](./ai-orz-ontology.html) | 组件级 | 受控词表 TBox + 属性定义与门闩 + 骨架三元组 + 漂移与有效性治理（口径与现网 `get_ontology_drift_dashboard` / `get_property_effectiveness` 同源） | 读侧链路 / 写入门闩 / 治理面 | 00-总览与架构 |
 | [ai-orz-org-federation.html](./ai-orz-org-federation.html) | 组件级 | 多级组织 + UserRole 并查集继承 + JWT 双模式 + 身份凭证 + 配对码建联与跨组织签名 | 组织与角色 / 认证与凭证 / 联邦组网 | 01-组织与权限 |
@@ -65,7 +65,7 @@
 | [ai-orz-infra.html](./ai-orz-infra.html) | 组件级 | 配置 → 连接池与迁移 → 路径与 JSONL（pkg/jsonl：writer + sidecar）→ 向量重建三档 → 后台任务 → 打包发布 | 启动与配置 / 运行期资源 / 构建与发布 | 12-基础设施与部署 |
 | [ai-orz-data-model.html](./ai-orz-data-model.html) | ER 图（表级） | 三族九表：身份 / 工作 / 知识图谱，字段取自现网 SQLite schema（`projects` 含 `kind` 项目类型列：`normal` / `reflex`）| 身份与组织 / 任务与消息 / 知识图谱三件套 | 13-数据模型 |
 | [ai-orz-testing.html](./ai-orz-testing.html) | 组件级 | fmt / clippy / test / docs_lint / inline-test-lint 五道门禁 + 护栏用例 | 门禁组合 / 测试分层 / 文档与索引 | 14-测试 |
-| [ai-orz-voice-call.html](./ai-orz-voice-call.html) | 组件级 | 语音五官：耳朵听（ASR 字节嗅探）· 嘴巴说（TTS SSE 分块）· 通话=专注项目下的新任务（一次点击整链 / 上行只发二进制 / 声音开关走 GainNode）· 资源生命周期托管（WS + 周期器 + SSE 统一走 hooks 基建） | 通话主链路 / 音频数据面 / 资源生命周期 | 11-前端应用 |
+| [ai-orz-voice-call.html](./ai-orz-voice-call.html) | 组件级 | 语音五官：耳朵听（ASR 字节嗅探）· 嘴巴说（TTS SSE 分块）· 通话=专注项目下的新任务（一次点击整链 / 上行只发二进制 / 声音开关走 GainNode）· 资源生命周期托管（WS + 周期器 + SSE 统一走 hooks 基建）· **语音面板只对 `call:` 场景可见**（专注 `reflex:` 保留文字输入区），场景快捷按钮态按运行时 mode 校正 | 通话主链路 / 音频数据面 / 资源生命周期 | 11-前端应用 |
 
 ## 三、阅读顺序
 
@@ -1050,7 +1050,7 @@ frontend 几何：`properCrossings=0 / resolvedCrossovers=1 / maxBends=3 / route
 
 全量口径的必要性来源是「**求交需要全量，否则会漏判**」——但它的真正语义是**每条路径在被首次引入的那个批里必须判一次**，而不是每轮把所有历史路径重判一遍。历史路径的档位判定一旦落定且路径内容未变，结论在本 PR 内恒真。
 
-因此本轮起启用**增量判定台账**（本文件各「增量同步」节即为台账本体，共 23 节；口径＝`grep -cE '^#{2,6} .*增量同步' docs/diagrams/README.md`。⚠️ 该自述值历史上反复漂移（先写 22、再改 16、随后又涨到 23），**每次追加前请以命令实测为准，不要凭上一版数字加一**）：
+因此本轮起启用**增量判定台账**（本文件各「增量同步」节即为台账本体，共 27 节；口径＝`grep -cE '^#{2,6} .*增量同步' docs/diagrams/README.md`。⚠️ 该自述值历史上反复漂移（先写 22、再改 16、随后又涨到 23），**每次追加前请以命令实测为准，不要凭上一版数字加一**）：
 
 - **判图基数改用「本批路径」**，逐条判定；全量基数只用于**季度体检 / 图 evidence 存活检查**。
 - **保留两条不可省的全量检查**：① `MISSING_TOTAL`（图内路径是否仍存在，防 rename 延迟炸弹）——本轮实测 **0**；② 本批命中的图必须给档位理由。
@@ -1800,3 +1800,61 @@ frontend 几何：`properCrossings=0 / resolvedCrossovers=1 / maxBends=3 / route
 - ⚠️ **仍在**：两张的旧 `revision` 均为 `46e93b03`（在 `origin/main` 祖先链上，距 HEAD 21 笔），本批统一前进到 `1c06dc76`。
 
 - **新 `revision` = `1c06dc764ba929703eb806f86b94aa0136106fe1`**（PR #30 分支已推送 HEAD，validate 的 `repository-evidence` 已核）。
+
+### 2026-12-18 增量同步（4 张重渲染：reflex / tools / tool-context / voice-call，revision → `de83de50`）
+
+**判图基数**：`git diff --no-renames --name-only origin/main...HEAD` = **37 条**（PR #31 全量，base=`b6c4f10b`、head=`de83de50`）。20 张全量重判（**不继承上一轮结论**），求交取每张图内嵌 `archify-source-evidence-data` 的 `nodes{}` 展开路径集 ∩ 上述 37 条。
+
+**逐图判定（touched>0 全列；touched=0 的 12 张见下表，均给领域理由）**
+
+| 图 | touched | 档位 | 一句话理由 |
+|---|---:|---|---|
+| ai-orz-reflex.html | 6 | **真需刷** | 命中 `reflex_artifact.rs` / `reflex/context.rs` / `reflex/host.rs` / `request_context.rs` / `runtime/mode.rs` / `runtime/reflex_decision.rs` —— 全是该图主语组件的证据。本批在其承载域**新增一条机制**：`artifact.match` → `RequestContext.match_vars` → HTTP `header_injections` / Shell `env_injections` 的 `{{match.<key>}}` 模板；动作项可带 `args`（与 binding 基础 args 合并、整组退出批量）；入口加载改静默失败；旁路系统 ctx 补 `organization_id`。不是签名级适配 |
+| ai-orz-tools.html | 1 | **真需刷** | 命中 `src/pkg/tool_registry/http.rs`（`httptool` 主语组件的证据）。本批给它加了**动态注入字段** `header_injections` + 模板渲染；静态 `headers` 收窄为纯字面量 |
+| ai-orz-tool-context.html | 2 | **真需刷** | 命中 `common/src/models/identity_credentials.rs` + `src/pkg/request_context.rs`（`kind` / `field` / `base_env` 三个节点）。本批新增 `RequestContext.match_vars`（**不进 base_env / ContextCarrier、Debug 脱敏**）与 `{{match.<key>}}` / `{{args.<key>}}` 模板注入 —— 正是该图「声明 → 解析 → 注入 → 使用」承载域的**新增数据面** |
+| ai-orz-voice-call.html | 1 | **真需刷** | 命中 `frontend/src/pages/workspace/dock.rs`（`dock` 主语组件本体）。本批改了两条**行为**：① 语音面板可见判据收窄为仅 `call:` 场景（`voice_panel_visible`，专注 `reflex:` 保留文字输入区，不再被通话面板替换）；② 场景快捷按钮态按运行时真实 mode 校正（`resolve_scene_for_buttons`） |
+| ai-orz-frontend.html | 1 | 抽象层不符 | 命中 `frontend/src/pages/workspace/mod.rs`（`workbench` 节点）—— 该图讲「入口 → 路由与布局 → 页面模块 → 组件/HUD 与 API 客户端」骨架层，本批改的是页面内行为（专注按钮态 / 停止思考入口），页面清单与路由数未变 |
+| ai-orz-infra.html | 1 | 机械适配 | 命中 `common/src/config.rs`（`cfg` 节点）—— 本批只改**工具配置的字段形状**（`HttpToolConfig.header_injections` / `ShellToolConfig.env_injections`），装载时序 / 路径约定 / 发布面未变（与 2026-12-15 同一判据） |
+| ai-orz-task-project.html | 1 | 抽象层不符 | 命中 `frontend/src/pages/workspace/mod.rs`（`board` 节点）—— 任务状态机 / DAG / 制品聚合本批零变更 |
+| ai-orz-org-federation.html | 1 | 抽象层不符 | 命中 `src/pkg/request_context.rs`（`user` 节点）—— 本批只在旁路系统 ctx 上补 `organization_id` 透传，角色继承 / JWT 双模式 / 联邦签名一处未变 |
+| 其余 12 张 | 0 | 不刷 | 两问体检（承载域是否被本批形态级重写 / evidence revision 距 HEAD）：① 均**否**——本批改动域只有 reflex（match 注入 / 动作 args / 入口静默 / org 透传）、工具（header_injections / env_injections / 静态 headers 收窄）、前端工作台（按钮态 / 停止思考入口）、消息回填迁移（只刷数据不改表形）；② revision 距 HEAD 12~27 笔（见下），无一是 0 或 1 笔。逐张领域理由：`a2a`（A2A 协议面零改动）/ `aop`（消费者清单与注册数未变）/ `architecture`（容器级总图，分层与依赖方向未变）/ `data-model`（九表字段清单未变，新迁移是回填 DML 非 DDL）/ `memory` / `ontology` / `search` / `stats` / `testing` / `think-path`（思考链路未动）/ `messaging`（消息表加的是**回填**不是结构；`organization_id` 早已在建表 schema 里）/ `schedule`
+
+**改动明细（语义增量，不是纯文案）**
+- **reflex**：`meta.subtitle` 补「对局变量 artifact.match 经 RequestContext.match_vars 注入工具（{{match.<key>}}），动作项可带 args（整组退出批量）」；5 张卡增条目：第 3 张卡（四档阶梯）+1 条 `{ action, args }` 形态与「含带参动作整组单发」，第 4 张卡（生命周期）+1 条入口静默失败，第 5 张卡（载体分工）+1 条 `match` 是扁平 map 且不参与 build 计算，第 8 张卡（动作怎么落地）+3 条（args 合并校验 / match_vars 供模板 / 对局变量注入全链），第 15 张卡（上下文共用）+1 条旁路 ctx 必带 `organization_id`；组件 `ruleset` / `artifact` 各 +1 条证据（`script/engine.rs` / `request_context.rs`）。组件 16 / 连线 15 / 卡片 15 / 视图 5 **零变更**
+- **tools**：第 2 张卡（三协议）+1 条动态注入字段，第 5 张卡（凭据契约）+2 条（`{{match.<key>}}` / `{{args.<key>}}` 取值来源 + 同名冲突配置期全拒）。组件 16 / 连线 16 / 卡片 7 / 视图 3 零变更
+- **tool-context**：第 1 张卡（优先级铁律）+1 条动态注入排在「声明通道注入」同档；**新增第 6 张卡**「对局变量注入：match_vars 不在 base_env / 上下文载体里」4 条（不标 log_field / 不进 ContextCarrier / Debug 脱敏 / HTTP 跳过 vs Shell 硬失败 / `{{args.<key>}}` 仅标量 + body 完整占位符保型）；`base_env` 组件 +1 条证据。组件 16 / 连线 11 / 卡片 5→6 / 视图 5
+- **voice-call**：第 7 张卡（语音占输入区）改 1 条（按钮态按运行时 mode 校正）+1 条（语音面板只对 `call:` 可见，专注保留文字输入区）。组件 19 / 连线 22 / 卡片 7 / 视图 3 零变更
+
+**门禁红时降粒度（本轮如实记）**
+- `composition/desktop-readability` 对 reflex **新增第 16 张卡**判红：`viewBox 1470 > 1435`（6.4px 源文本 @1346px 桌面预算）。按 4.4 降粒度：**放弃新增组件/卡片**，把要义压成第 8 张卡的一条 —— 复跑 validate **ok**。
+- `schema/maxItems` 对 tools 的 `httptool` 判红：`sources` 上限 3，新增两条证据被拒 ⇒ 撤回该两条（证据由 `common/src/config.rs` 自己的节点承接）。
+- 另一处探针：把 `artifact` 的 sublabel 改长（加 `/ match`）同样触发 desktop-readability 红 ⇒ 回退 sublabel，改由卡片承接。
+
+**几何指标与基线逐项对照（新产物对旧产物）**
+| 指标 | reflex 旧 → 新 | tools 旧 → 新 | tool-context 旧 → 新 | voice-call 旧 → 新 |
+|---|---|---|---|---|
+| properCrossings | 0 → 0 | 0 → 0 | 0 → 0 | 0 → 0 |
+| maxBends | 3 → 3 | 2 → 2 | 2 → 2 | 2 → 2 |
+| routesOverSuggestedBends | 1 → 1 | 0 → 0 | 0 → 0 | 0 → 0 |
+| maxStretch | 1.164 → 1.164 | 1 → 1 | 1 → 1 | 1.195 → 1.195 |
+| minSegmentPx | 24 → 24 | 24 → 24 | 24 → 24 | 24 → 24 |
+| ambiguousCorridors | 0 → 0 | 0 → 0 | 0 → 0 | 0 → 0 |
+| desktopReadabilityIssues | 0 → 0 | 0 → 0 | 0 → 0 | 0 → 0 |
+
+四张全部逐项相等 ⇒ 语义变更零几何代价。体积：reflex 872,340 → **874,495** B；tools 866,476 → **867,675** B；tool-context 858,677 → **860,274** B；voice-call 877,013 → **877,426** B。
+
+**母本对齐（4.0 前置，本轮最关键的一步）**：四张母本原样重编译后与 `HEAD:docs/diagrams/ai-orz-*.html` `cmp` **逐字节一致**（`diagrams-sync-r54/reflex`、`diagrams-sync-r53/{tools,voice-call}`、`diagrams-sync-r45/tool-context`）⇒ 母本没落后于已交付产物，可直接在其上改字段重编译；未从 HTML 逆向。新母本存 `diagrams-sync-r56/<图>/candidate.json`。
+
+**门禁（本地实测 exit code）**
+- 四张 `archify validate --repo-root` → 0（各 9 artifact checks、composition showcase 0 errors / 0 warnings）
+- 四张 `archify finalize --browser-check --out-dir diagrams-sync-r56/<图>/fin1` → 0（validate / deliver / check / browser-check 四道 pass，diagnostics = 0）
+- 装产物后 `archify check docs/diagrams/ai-orz-*.html --json` → 0（ok=true，四张）
+- `docs/diagrams/*.json` 收据实测 **0**
+
+**入口三处已同步**：`docs/diagrams/README.md`（4 条清单行 + 本节）、`docs/ARCHITECTURE.md`（4 行导航 + 4 行图清单）、`docs/index.html`（4 张卡片 desc）。
+
+**未做人眼视觉复核**：以上结论全部来自自动几何度量与门禁 exit code。
+
+**既有腐坏登记（本轮核对与更新）**
+- ⚠️ **仍在**：20 张中 16 张 evidence `revision` 不在 `origin/main` 祖先链上（既有问题，非本批引入）。本轮刷的四张已把 `revision` 指到本批代码笔 `de83de50`（已推送、真实存在）。
+- **新 `revision` = `de83de5001910147e7b889a472679943203767ad`**（PR #31 分支已推送 HEAD，validate 的 `repository-evidence` 已核）。
