@@ -96,6 +96,29 @@ fn render_index_lists_platform_actions_from_protocol_snapshot() {
 }
 
 #[test]
+fn match_vars_serde_roundtrip_and_default_empty() {
+    let artifact = serde_json::from_str::<super::ReflexArtifact>(
+        r#"{"game_id":"tetris","match":{"match_id":"m-1","token":"tk"}}"#,
+    )
+    .expect("match 字段应可解析");
+    assert_eq!(
+        artifact.match_vars.get("match_id").map(String::as_str),
+        Some("m-1")
+    );
+    assert_eq!(
+        artifact.match_vars.get("token").map(String::as_str),
+        Some("tk")
+    );
+
+    let json = serde_json::to_value(&artifact).expect("索引应可序列化");
+    assert_eq!(json["match"]["match_id"], "m-1");
+
+    let legacy = serde_json::from_str::<super::ReflexArtifact>(r#"{"game_id":"tetris"}"#)
+        .expect("旧索引缺 match 应兼容");
+    assert!(legacy.match_vars.is_empty());
+}
+
+#[test]
 fn build_changes_with_any_compiled_body_and_is_stable() {
     let b = compute_build("m1", "g1", "s1");
     assert_eq!(b, compute_build("m1", "g1", "s1"));

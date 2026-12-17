@@ -63,6 +63,35 @@ fn sensitive_template_values_must_be_dynamic() {
 }
 
 #[test]
+fn match_injection_sensitive_values_must_be_dynamic() {
+    // 放行：值全部来自 {{match.*}}（含 scheme / cookie 键名包装）
+    for (key, value) in [
+        ("Authorization", serde_json::json!("Bearer {{match.token}}")),
+        (
+            "Cookie",
+            serde_json::json!("sid={{match.sid}}; csrf={{match.csrf}}"),
+        ),
+        ("X-Suda-CSRF-Token", serde_json::json!("{{match.csrf}}")),
+    ] {
+        assert!(
+            validate_sensitive_match_template_key(key, &value).is_ok(),
+            "{key}={value} 应放行"
+        );
+    }
+    // 拒绝：字面量 / 混入字面量 / 旧 args 命名空间
+    for (key, value) in [
+        ("Authorization", serde_json::json!("Bearer sk-live")),
+        ("Cookie", serde_json::json!("sid=abc; csrf={{match.csrf}}")),
+        ("X-Suda-CSRF-Token", serde_json::json!("{{args.csrf}}")),
+    ] {
+        assert!(
+            validate_sensitive_match_template_key(key, &value).is_err(),
+            "{key}={value} 应拒绝"
+        );
+    }
+}
+
+#[test]
 fn test_credential_kind_serde_snake_case() {
     assert_eq!(
         serde_json::to_value(CredentialKind::LarkApp).unwrap(),

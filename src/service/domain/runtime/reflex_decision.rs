@@ -168,6 +168,7 @@ impl ReflexDecisionImpl {
             let tool_ctx = ctx
                 .to_builder()
                 .call_profile(crate::pkg::request_context::CallProfile::Lightweight)
+                .match_vars(artifact.match_vars.clone())
                 .build();
             if let Err(e) = self
                 .domain
@@ -813,9 +814,15 @@ impl ReflexPollHook for ReflexDecisionImpl {
         let tool_name = spec.tool_name.clone();
 
         // 轻量档：高频 poll 不打 AOP，避免几秒写满日志；凭据编排仍复用同一入口。
+        // 对局变量来自宿主最新产物快照（poll 只拿到 spec，不经 decide 传入 artifact）。
+        let match_vars = crate::pkg::reflex::ReflexHost::global()
+            .artifact(agent_id)
+            .map(|artifact| artifact.match_vars)
+            .unwrap_or_default();
         let poll_ctx = ctx
             .to_builder()
             .call_profile(crate::pkg::request_context::CallProfile::Lightweight)
+            .match_vars(match_vars)
             .build();
         let result = self
             .domain

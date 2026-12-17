@@ -232,9 +232,14 @@ async fn execute_shell_call(
     }
     // 统一环境变量出口：PATH 补全（服务进程 PATH 常缺 node/cargo 等目录）
     // + 身份变量注入（与 shell_exec 一致，供 git commit-msg hook 读取）
-    // 凭据值只经 extra_env 进子进程 env，绝不进 args / trace（设计红线 2）；
+    // 凭据值 / 对局变量只经 extra_env 进子进程 env，绝不进 args / trace（设计红线 2）；
     // shell_env::resolve 是三条子进程链路的唯一合法出口，不自行拼装 env。
-    let extra_env = credential_injections.clone();
+    let mut extra_env = credential_injections.clone();
+    for (name, template) in &config.env_injections {
+        let value = common::config::render_match_template(template, ctx.match_vars())
+            .map_err(|msg| anyhow!("env injection {name}: {msg}"))?;
+        extra_env.insert(name.clone(), value);
+    }
     // 平台基础身份（与 shell_exec 同源：ctx 摊平，末位注入不可绕）
     let base_env = ctx.base_env();
     let env = shell_env::resolve(&shell_env::ShellEnvRequest {
@@ -301,6 +306,8 @@ pub fn validate_config(config: &ShellToolConfig) -> Result<()> {
         &config.credential_requirements,
         common::models::CredentialRequirementScope::Shell,
     )?;
+    // 对局变量环境注入：模板/敏感名 + 变量名 + AI_ORZ_ 保留前缀 + 凭据重名（common 单点）
+    common::config::validate_shell_env_injections(config).map_err(|msg| anyhow!("{msg}"))?;
     Ok(())
 }
 

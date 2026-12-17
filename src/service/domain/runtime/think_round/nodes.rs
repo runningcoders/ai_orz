@@ -12,6 +12,7 @@ use super::state::{OutputKind, RoundState, pending_tool_trace, tool_result_previ
 use crate::models::cortex_types::{ChatMessage, ThinkResult};
 use crate::models::events::ThinkRoundEvent;
 use crate::pkg::agent_runtime_state::AgentRuntimeStateManager;
+use crate::pkg::request_context::RequestContext;
 use crate::pkg::think_path::{
     ActivationBudget, NodeId, NodeOutcome, NodeSignal, PhaseId, ThinkBus, ThinkNode,
 };
@@ -684,6 +685,28 @@ async fn run_think(deps: &Arc<RoundDeps>) -> Result<NodeOutcome> {
 
 // ==================== dispatch ====================
 
+/// 反射场景的工具调用取宿主持有的最新产物对局变量。
+///
+/// 大脑可能在同一次思考里先写 `artifact.json` 并注册刷新，再立刻调用带
+/// `header_injections` / `env_injections` 的工具；若只用生命周期开始时的
+/// `turn.ctx`，拿到的 match_vars 会落后于刚写入的产物。非反射场景或无快照时
+/// 原样返回 ctx。
+fn reflex_tool_ctx(ctx: &RequestContext, scene: ThinkingScene) -> RequestContext {
+    if scene != ThinkingScene::Reflex {
+        return ctx.clone();
+    }
+    let Some(agent_id) = ctx.agent_id.as_deref() else {
+        return ctx.clone();
+    };
+    let Some(artifact) = crate::pkg::reflex::ReflexHost::global().artifact(agent_id) else {
+        return ctx.clone();
+    };
+    if artifact.match_vars == *ctx.match_vars() {
+        return ctx.clone();
+    }
+    ctx.to_builder().match_vars(artifact.match_vars).build()
+}
+
 /// 执行本轮工具调用，并完成进度快照 / 事件 / 疲劳提示 / 运行时快照
 async fn run_dispatch(deps: &Arc<RoundDeps>) -> Result<NodeOutcome> {
     let d = deps;
@@ -825,13 +848,14 @@ async fn run_dispatch(deps: &Arc<RoundDeps>) -> Result<NodeOutcome> {
                     );
                     continue;
                 }
+                let tool_ctx = reflex_tool_ctx(&ctx, d.scene);
                 let call_result = match tool.po.control_mode {
                     common::enums::tool::ControlMode::Auto => {
-                        d.domain.call_tool(ctx.clone(), tool, tc.arguments).await
+                        d.domain.call_tool(tool_ctx, tool, tc.arguments).await
                     }
                     common::enums::tool::ControlMode::Manual => {
                         d.domain
-                            .dispatch_manual_tool(ctx.clone(), tool, tc.arguments)
+                            .dispatch_manual_tool(tool_ctx, tool, tc.arguments)
                             .await
                     }
                 };
@@ -1188,6 +1212,19 @@ async fn run_evaluate(deps: &Arc<RoundDeps>) -> Result<NodeOutcome> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 非反射场景不读反射产物快照，原样保留调用方 ctx（含 match_vars）
+    #[tokio::test]
+    async fn reflex_tool_ctx_keeps_other_scenes_untouched() {
+        crate::pkg::storage::test_support::init_for_test().await;
+        let vars = std::collections::BTreeMap::from([("token".to_string(), "k".to_string())]);
+        let ctx = RequestContext::builder()
+            .agent_id("agent-1")
+            .match_vars(vars.clone())
+            .build();
+        let refreshed = reflex_tool_ctx(&ctx, ThinkingScene::IntentAnalyze);
+        assert_eq!(refreshed.match_vars(), &vars);
+    }
 
     /// 达到阈值且未自省过的工具才进自省名单；自省过的工具不重复提示
     #[test]

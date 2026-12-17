@@ -28,6 +28,7 @@
 //! ⚠️ 一个 Reflex Agent 同一时刻只服务一款游戏：锚点按 agent_id 唯一，后一次反思
 //! 覆盖前一次产物；切游戏先退出 reflex 再重新进入，不做多任务并行选路。
 
+use std::collections::BTreeMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -139,6 +140,16 @@ pub struct ReflexArtifact {
     /// 低频场景（私信 / 游戏内消息）不填，靠消息直投快通道即可。
     #[serde(default)]
     pub poll: Option<ReflexPollSpec>,
+    /// 本轮对局上下文变量：扁平字符串 map，由旁路大脑随每局/每轮写入 `artifact.json`。
+    ///
+    /// - 暴露给脚本 `context.match`（脚本自己按对局标识决定是否清 `mem_*`，框架不代清）
+    /// - 脚本触发的工具调用（poll / 动作）按工具配置 `header_injections` /
+    ///   `env_injections` 的 `{{match.<key>}}` 模板取值注入
+    /// - **不参与 build 计算**（只有 `manual` / `game_manual` / `script` 变更才换 build，
+    ///   避免对局变量更新重置脚本记忆）；但参与 `PartialEq`，变更会触发宿主快照刷新
+    /// - 可能含 token / 校验凭据，不进 Prompt 索引、不打日志
+    #[serde(rename = "match", default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub match_vars: BTreeMap<String, String>,
     /// 索引写入时间（毫秒）
     #[serde(default = "current_timestamp_ms")]
     pub updated_at: i64,
@@ -239,6 +250,7 @@ impl Default for ReflexArtifact {
             reflection: String::new(),
             manual_draft: String::new(),
             poll: None,
+            match_vars: BTreeMap::new(),
             updated_at: current_timestamp_ms(),
             build: String::new(),
             manual: String::new(),

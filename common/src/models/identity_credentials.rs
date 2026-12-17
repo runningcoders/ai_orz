@@ -993,6 +993,16 @@ pub fn is_sensitive_credential_name(name: &str) -> bool {
 /// 值部分仍受两条硬约束：含至少一个 `{{args.*}}` 占位符；去掉占位符后不得残留
 /// 任何字面量（残留即静态密钥，拒绝）。
 pub fn sensitive_template_value_is_dynamic(value: &serde_json::Value) -> bool {
+    template_value_is_dynamic_for(value, "args")
+}
+
+/// 对局变量模板（`{{match.<key>}}`）的值是否「纯动态」（口径同
+/// [`sensitive_template_value_is_dynamic`]，命名空间换成 `match`）。
+pub fn sensitive_match_template_value_is_dynamic(value: &serde_json::Value) -> bool {
+    template_value_is_dynamic_for(value, "match")
+}
+
+fn template_value_is_dynamic_for(value: &serde_json::Value, namespace: &str) -> bool {
     let Some(text) = value.as_str() else {
         return false;
     };
@@ -1003,7 +1013,11 @@ pub fn sensitive_template_value_is_dynamic(value: &serde_json::Value) -> bool {
             continue;
         }
         let value_part = value_part_of_segment(segment);
-        if !value_part.contains("{{") || !strip_args_placeholders(value_part).trim().is_empty() {
+        if !value_part.contains("{{")
+            || !strip_namespace_placeholders(value_part, namespace)
+                .trim()
+                .is_empty()
+        {
             return false;
         }
         saw_placeholder = true;
@@ -1030,11 +1044,12 @@ fn value_part_of_segment(segment: &str) -> &str {
     segment
 }
 
-/// 去掉所有 `{{args.<key>}}` 占位符，返回剩余字面量
-fn strip_args_placeholders(text: &str) -> String {
+/// 去掉所有 `{{<namespace>.<key>}}` 占位符，返回剩余字面量
+fn strip_namespace_placeholders(text: &str, namespace: &str) -> String {
+    let needle = format!("{{{{{namespace}.");
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
-    while let Some(start) = rest.find("{{args.") {
+    while let Some(start) = rest.find(&needle) {
         out.push_str(&rest[..start]);
         let after = &rest[start + 2..];
         match after.find("}}") {
@@ -1060,6 +1075,22 @@ pub fn validate_sensitive_template_key(
     }
     Err(format!(
         "{} 是敏感注入名，它的值必须全部来自调用参数（如 {{{{args.value}}}}）；\
+         字面量密钥不允许写进工具配置，请改用 credential_requirements 注入",
+        key
+    ))
+}
+
+/// 对局变量注入项（HTTP header / Shell env）的敏感名校验：名字可以敏感，
+/// 值必须全部来自 `{{match.<key>}}`，不得混入字面量密钥。
+pub fn validate_sensitive_match_template_key(
+    key: &str,
+    value: &serde_json::Value,
+) -> std::result::Result<(), String> {
+    if !is_sensitive_credential_name(key) || sensitive_match_template_value_is_dynamic(value) {
+        return Ok(());
+    }
+    Err(format!(
+        "{} 是敏感注入名，它的值必须全部来自对局变量（如 {{{{match.token}}}}）；\
          字面量密钥不允许写进工具配置，请改用 credential_requirements 注入",
         key
     ))

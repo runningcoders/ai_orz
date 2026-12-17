@@ -67,6 +67,10 @@ fn build_input_exposes_batch_and_protocol_declaration() {
 
     let artifact = ReflexArtifact {
         game_id: "g".into(),
+        match_vars: std::collections::BTreeMap::from([
+            ("match_id".to_string(), "m-42".to_string()),
+            ("token".to_string(), "tk-1".to_string()),
+        ]),
         protocol: Some(GameProtocol {
             game_id: "g".into(),
             version: 3,
@@ -122,6 +126,8 @@ fn build_input_exposes_batch_and_protocol_declaration() {
         "hp"
     );
     assert_eq!(input["context"]["protocol"]["batch"]["tool"], "batch_tool");
+    assert_eq!(input["context"]["match"]["match_id"], "m-42");
+    assert_eq!(input["context"]["match"]["token"], "tk-1");
     assert!(input["brain"].is_null(), "首轮 brain 为 null");
 }
 

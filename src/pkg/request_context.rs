@@ -6,6 +6,7 @@ use common::constants::http_header;
 use common::enums::{CallerType, MessageRole};
 use serde::{Deserialize, Serialize};
 use sqlx::sqlite::SqlitePool;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// 工具调用的可观测档位（决定 `ToolCallDao::execute` 是否发 AOP 留痕）。
@@ -42,7 +43,7 @@ impl CallProfile {
 /// - 业务维度：agent_id, project_id, task_id
 /// - 模型维度：model_provider_id, model_name
 /// - 基础设施：storage（SQLite + Vector + Stats）
-#[derive(Debug, Clone, LogFields)]
+#[derive(Clone, LogFields)]
 pub struct RequestContext {
     /// 日志追踪 ID
     #[log_field]
@@ -107,8 +108,48 @@ pub struct RequestContext {
     /// ⚠️ 随 `to_builder` 透传，不进 `ContextCarrier` / `base_env`。
     pub call_profile: CallProfile,
 
+    /// 对局上下文变量（Reflex 对局内从 `artifact.match` 注入的扁平字符串 map）。
+    ///
+    /// 供 HTTP `header_injections` / Shell `env_injections` 的 `{{match.<key>}}`
+    /// 模板渲染取值；**可能含对局 token / 校验凭据**，因此不标 `#[log_field]`、
+    /// 不随 [`ContextCarrier`] 传播、不进 [`Self::base_env`] / Prompt / trace。
+    pub match_vars: BTreeMap<String, String>,
+
     /// 统一存储门面（SQLite + Vector）
     storage: Storage,
+}
+
+/// Debug 输出时隐藏 match_vars 的值（只保留键数量），避免对局 token 经 {:?} 泄露
+struct RedactedMatchVars<'a>(&'a BTreeMap<String, String>);
+
+impl std::fmt::Debug for RedactedMatchVars<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "<redacted {} keys>", self.0.len())
+    }
+}
+
+impl std::fmt::Debug for RequestContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RequestContext")
+            .field("log_id", &self.log_id)
+            .field("user_id", &self.user_id)
+            .field("username", &self.username)
+            .field("organization_id", &self.organization_id)
+            .field("caller_organization_id", &self.caller_organization_id)
+            .field("user_role", &self.user_role)
+            .field("caller_type", &self.caller_type)
+            .field("agent_id", &self.agent_id)
+            .field("task_id", &self.task_id)
+            .field("project_id", &self.project_id)
+            .field("model_provider_id", &self.model_provider_id)
+            .field("model_name", &self.model_name)
+            .field("tool_call_id", &self.tool_call_id)
+            .field("trigger_message_id", &self.trigger_message_id)
+            .field("call_profile", &self.call_profile)
+            .field("match_vars", &RedactedMatchVars(&self.match_vars))
+            .field("storage", &self.storage)
+            .finish()
+    }
 }
 
 // ==================== Builder ====================
@@ -129,7 +170,6 @@ pub struct RequestContext {
 ///     .project_id("proj-001")
 ///     .build();
 /// ```
-#[derive(Debug)]
 pub struct RequestContextBuilder {
     log_id: Option<String>,
     user_id: Option<String>,
@@ -146,7 +186,32 @@ pub struct RequestContextBuilder {
     tool_call_id: Option<String>,
     trigger_message_id: Option<String>,
     call_profile: CallProfile,
+    match_vars: BTreeMap<String, String>,
     storage: Option<Storage>,
+}
+
+impl std::fmt::Debug for RequestContextBuilder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RequestContextBuilder")
+            .field("log_id", &self.log_id)
+            .field("user_id", &self.user_id)
+            .field("username", &self.username)
+            .field("organization_id", &self.organization_id)
+            .field("caller_organization_id", &self.caller_organization_id)
+            .field("user_role", &self.user_role)
+            .field("caller_type", &self.caller_type)
+            .field("agent_id", &self.agent_id)
+            .field("task_id", &self.task_id)
+            .field("project_id", &self.project_id)
+            .field("model_provider_id", &self.model_provider_id)
+            .field("model_name", &self.model_name)
+            .field("tool_call_id", &self.tool_call_id)
+            .field("trigger_message_id", &self.trigger_message_id)
+            .field("call_profile", &self.call_profile)
+            .field("match_vars", &RedactedMatchVars(&self.match_vars))
+            .field("storage", &self.storage)
+            .finish()
+    }
 }
 
 impl RequestContextBuilder {
@@ -167,6 +232,7 @@ impl RequestContextBuilder {
             tool_call_id: None,
             trigger_message_id: None,
             call_profile: CallProfile::default(),
+            match_vars: BTreeMap::new(),
             storage: None,
         }
     }
@@ -249,6 +315,12 @@ impl RequestContextBuilder {
     /// 设置工具调用可观测档位（高频快判链路传 Lightweight，见 [`CallProfile`]）
     pub fn call_profile(mut self, profile: CallProfile) -> Self {
         self.call_profile = profile;
+        self
+    }
+
+    /// 设置对局上下文变量（Reflex 对局内从产物 `artifact.match` 注入）
+    pub fn match_vars(mut self, match_vars: BTreeMap<String, String>) -> Self {
+        self.match_vars = match_vars;
         self
     }
 
@@ -354,6 +426,7 @@ impl RequestContextBuilder {
             tool_call_id: self.tool_call_id,
             trigger_message_id: self.trigger_message_id,
             call_profile: self.call_profile,
+            match_vars: self.match_vars,
             storage: self.storage.unwrap_or_else(|| storage::get().clone()),
         }
     }
@@ -389,6 +462,7 @@ impl RequestContext {
             tool_call_id: self.tool_call_id.clone(),
             trigger_message_id: self.trigger_message_id.clone(),
             call_profile: self.call_profile,
+            match_vars: self.match_vars.clone(),
             storage: Some(self.storage.clone()),
         }
     }
@@ -530,6 +604,11 @@ impl RequestContext {
     /// 工具调用可观测档位（轻量链路跳过 AOP 打点，见 [`CallProfile`]）
     pub fn call_profile(&self) -> CallProfile {
         self.call_profile
+    }
+
+    /// 对局上下文变量（Reflex 产物 `artifact.match`）
+    pub fn match_vars(&self) -> &BTreeMap<String, String> {
+        &self.match_vars
     }
 
     /// 获取当前 Task ID
@@ -1242,6 +1321,51 @@ mod base_env_tests {
             .find(|(key, _)| *key == ENV_PROJECT_ID)
             .map(|(_, value)| value.as_str());
         assert_eq!(project, Some("p1"));
+    }
+
+    /// 对局变量是敏感运行态：随 to_builder 透传，但不进 carrier / base_env
+    #[tokio::test]
+    async fn match_vars_propagate_without_leaking_to_carrier_or_base_env() {
+        init().await;
+        let vars =
+            std::collections::BTreeMap::from([("token".to_string(), "match-secret".to_string())]);
+        let ctx = RequestContext::builder()
+            .caller_type(CallerType::System)
+            .match_vars(vars.clone())
+            .build();
+        assert_eq!(ctx.match_vars(), &vars);
+        assert_eq!(ctx.to_builder().build().match_vars(), &vars);
+
+        // Debug 输出必须脱敏 match_vars 值
+        let debug = format!("{ctx:?}");
+        assert!(
+            !debug.contains("match-secret"),
+            "Debug 泄露了对局变量: {debug}"
+        );
+        assert!(
+            debug.contains("<redacted 1 keys>"),
+            "Debug 应标记脱敏: {debug}"
+        );
+        let builder_debug = format!("{:?}", ctx.to_builder());
+        assert!(
+            !builder_debug.contains("match-secret"),
+            "Builder Debug 泄露了对局变量: {builder_debug}"
+        );
+
+        let carrier_json = serde_json::to_value(ctx.to_carrier()).expect("carrier serialize");
+        assert!(!carrier_json.to_string().contains("match-secret"));
+        let restored = ContextCarrier::from_json(&serde_json::json!({
+            AOP_CONTEXT_CARRIER_KEY: carrier_json
+        }))
+        .expect("carrier present")
+        .into_context();
+        assert!(restored.match_vars().is_empty());
+        assert!(
+            !ctx.base_env()
+                .iter()
+                .any(|(_, value)| value.contains("match-secret")),
+            "对局变量不得进 base_env"
+        );
     }
 
     /// 键名是公开契约：改名等于破坏 git hook / 脚本兼容，锁死字面值

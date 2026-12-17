@@ -67,6 +67,7 @@ pub fn build_input(
             "poll_interval_ms": artifact.poll.as_ref().map(|poll| poll.interval_ms),
             "batch_size": signals.len(),
             "protocol": protocol_contract(artifact),
+            "match": &artifact.match_vars,
         },
         "actions": artifact.protocol_actions,
         "brain": brain.cloned().unwrap_or(Value::Null),
