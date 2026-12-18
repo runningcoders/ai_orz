@@ -30,6 +30,15 @@
 //! **绝不复活**；AOP 停机屏障也会阻止重建。监督者只恢复循环，丢过的信号不补。
 
 pub mod brain_report;
+
+/// 反射通路内部旁路思考占用 Busy 时的占位 `current_message_id`。
+///
+/// 定义落在状态模块（这些值写进 `current_message_id` 槽，归属那里更准确，
+/// 也避免状态模块反向依赖 reflex 成环）；此处 re-export 保持既有引用路径不变。
+pub use crate::pkg::agent_runtime_state::{
+    REFLEX_GUIDANCE_BUSY_ID, REFLEX_REVIEW_BUSY_ID, is_reflex_busy_sentinel,
+};
+
 pub mod bridge;
 pub mod change_detector;
 pub mod context;
@@ -39,6 +48,7 @@ pub mod hit_stats;
 pub mod host;
 pub mod poll_control;
 pub mod route;
+pub mod routing;
 pub mod sample_clock;
 pub mod scene;
 pub mod script;
@@ -61,6 +71,7 @@ pub use decision_history::{ReflexDecisionHistory, STRATEGY_STUCK_CEREBELLUM_N};
 pub use hit_stats::ReflexHitStats;
 pub use host::ReflexHost;
 pub use route::{ReflexRoute, route_signal};
+pub use routing::routes_to_reflex;
 pub use scene::{scene_fingerprint, scene_fingerprint_with};
 pub use session::{NoopReflexExecutor, ReflexExecutor, ReflexSession, ReflexTick};
 pub use signal::{DEFAULT_SIGNAL_CAPACITY, ReflexSignalSender, SensorSignal};

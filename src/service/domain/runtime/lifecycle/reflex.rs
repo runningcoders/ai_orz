@@ -21,24 +21,28 @@ use crate::models::reflex_artifact::{
 };
 use crate::models::skill::{Skill, SkillPo};
 use crate::pkg::agent_runtime_state::{AgentRuntimeStateManager, AgentThinkRuntime};
+use crate::pkg::reflex::{REFLEX_GUIDANCE_BUSY_ID, REFLEX_REVIEW_BUSY_ID};
 use crate::service::domain::runtime::RuntimeAwakening;
 use crate::service::domain::runtime::RuntimeDomainImpl;
 use crate::service::domain::runtime::awakening::{
-    PromptBaseInput, build_scene_tool_descriptors, fill_prompt_base, init_think_runtime,
+    PromptBaseInput, build_scene_tool_descriptors, fill_prompt_base, init_think_runtime_in,
 };
 use crate::service::domain::runtime::busy_guard::BusyGuard;
 use crate::service::domain::runtime::lifecycle::{AgentLifecycle, LifecycleSpec, LifecycleTurn};
 use crate::service::domain::runtime::reflex_inbox::ReflexInbox;
 use crate::service::domain::runtime::types::{ThinkLoopParams, ThinkLoopResult, ThinkingOptions};
+use common::enums::AgentRuntimeMode;
 use common::enums::{MessageRole, MessageType, ThinkingScene};
-use common::error::{Result, err};
+use common::error::{Error, Result, err};
 
-/// 内部旁路思考占用 Busy 时的占位消息 ID（`current_message_id` 必须有值）。
-///
-/// 外部指导走真实触发消息 ID（撤回可按消息反查到 Agent）；只有无来源的内部
-/// 复盘才用占位值。两个值都不会与真实消息 ID 冲突。
-const REFLEX_REVIEW_BUSY_ID: &str = "reflex-review";
-const REFLEX_GUIDANCE_BUSY_ID: &str = "reflex-guidance";
+// 内部旁路思考占用 Busy 时的占位消息 ID 详见 `crate::pkg::reflex`（`REFLEX_REVIEW_BUSY_ID` /
+// `REFLEX_GUIDANCE_BUSY_ID`）：外部指导走真实触发消息 ID（撤回可按消息反查到 Agent），
+// 只有无来源的内部复盘才用占位值。
+
+/// 反射通路抢占等待上限：抢不到（全局静默沉淀中 / 本通路已有在飞 run）时等待释放，
+/// 超时则中止本次思考（绝不无 guard 地并发跑同一通路）。
+const REFLEX_LANE_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+const REFLEX_LANE_WAIT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
 
 /// Reflex 场景一次唤醒的生命周期实现
 pub(crate) struct ReflexLifecycle {
@@ -114,15 +118,12 @@ impl AgentLifecycle for ReflexLifecycle {
     }
 
     async fn prepare(&mut self, turn: &mut LifecycleTurn) -> Result<()> {
-        // ⚠️ 反射模式是正交状态位，表达的是「常驻快通道」，不等于「正在思考」。
-        // 用户消息触发的旁路大脑是一次完整 LLM run：必须显式占用 Busy，前端
-        // runtime-status / 工作台才能即时显示忙碌；否则消息直投快通道时绕过了
-        // consumer 的 try_set_busy，Agent 会一直显示 Idle（2026-12-06 实测）。
-        //
-        // 复盘同样占用 Busy（它和常规唤醒争同一个 Agent 的思考资源）。循环退出
-        // （含 ? 提前返回 / panic）时 guard drop → 清 think_runtime 并置 Idle。
-        // 已在 Busy / Resting 时不抢占：状态由原持有者收尾，思考仍照常跑（退出不打断）。
-        // 反射模式下 busy_context 会用进入时锁定的 project/task，不被消息空值抹掉。
+        // ⚠️ 反射通路独立运行态上下文（`ReflexRuntime`）：本 run 只抢**反射通路**的槽，
+        // 不碰常规通路（常规 run 可以同时在跑，各槽各的 think_runtime/state）。
+        // 反射通路内单飞（idle 才抢得到）；全局 Resting（沉淀）期间抢不到。
+        // 复盘同样占用反射通路的 Busy（与指导 run 互斥，但都不影响常规通路）。
+        // 循环退出（含 ? 提前返回 / panic）时 guard drop → 清**反射通路** think_runtime 并置 Idle。
+        // 抢不到时：状态由原持有者收尾，思考仍照常跑（不打断），只是不挂 guard。
         let busy_message_id = self.busy_message_id.clone().unwrap_or_else(|| {
             match self.scene {
                 ReflexPromptScene::Review => REFLEX_REVIEW_BUSY_ID,
@@ -130,14 +131,37 @@ impl AgentLifecycle for ReflexLifecycle {
             }
             .to_string()
         });
-        self.scene_busy = AgentRuntimeStateManager::global()
-            .try_set_busy(
+        // ⚠️ 反射通路独立运行态上下文（`ReflexRuntime`）：本 run 只抢**反射通路**的槽，
+        // 不碰常规通路（常规 run 可以同时在跑，各槽各的 think_runtime/state）。
+        // 道内串行：抢不到（全局 Resting 沉淀中 / 本通路已有在飞 run）时等待释放，超时
+        // 则中止本次思考 —— **绝不无 guard 继续跑**（否则并发覆盖同一槽的 think_runtime，
+        // 且 Resting 窗口里会留下无人清理的 think_runtime 残留）。
+        // 抢到后立刻挂 BusyGuard：此后任何 `?` 提前返回 / panic 都由 `finish` / Drop 兜底：
+        // 清**反射通路** think_runtime 并置 Idle（焦点已回常规时顺带解锁锁定上下文）。
+        let mgr = AgentRuntimeStateManager::global();
+        let deadline = tokio::time::Instant::now() + REFLEX_LANE_WAIT_TIMEOUT;
+        loop {
+            if mgr.try_set_busy_in(
                 &self.agent_id,
+                AgentRuntimeMode::Reflex,
                 &busy_message_id,
                 Some(&self.task_id),
                 Some(&self.project_id),
-            )
-            .then(|| BusyGuard::new(self.agent_id.clone()));
+            ) {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(err!(
+                    Conflict,
+                    "反射通路不可用（全局静默或本通路已有 run 在跑），跳过本次思考"
+                ));
+            }
+            tokio::time::sleep(REFLEX_LANE_WAIT_INTERVAL).await;
+        }
+        self.scene_busy = Some(BusyGuard::for_lane(
+            self.agent_id.clone(),
+            AgentRuntimeMode::Reflex,
+        ));
 
         // 1. Agent 由上层经 HR domain 装配（tools + skills）后随 turn 传入。
         //    ⚠️ 绝不退回 `RuntimeDomainImpl.agent_dal`：DAL 的 `get_agent` 忽略
@@ -273,12 +297,25 @@ impl AgentLifecycle for ReflexLifecycle {
         // 6. 场景工具集：FS 写锚点 + 产物注册 + 项目任务上下文 + 神经工具
         let tool_descriptors = build_scene_tool_descriptors(turn.agent()?, ThinkingScene::Reflex);
 
-        // 7. 独立 think_runtime，不污染主路径（退出脚本由 run_think_loop 装载）
-        let think_runtime = init_think_runtime(turn.agent()?, &turn.run_id);
+        // 7. 反射通路独立的 think_runtime（挂到反射槽，不污染常规通路的槽；
+        //    退出脚本由 run_think_loop 装载）
+        let think_runtime =
+            init_think_runtime_in(turn.agent()?, &turn.run_id, AgentRuntimeMode::Reflex);
 
         self.initial_messages = initial_messages;
         self.tool_descriptors = tool_descriptors;
         self.think_runtime = Some(think_runtime);
+        Ok(())
+    }
+
+    /// 收尾：显式释放反射通路 Busy 与思考运行时句柄
+    ///
+    /// `scene_busy.take()` drop 会清反射槽 `think_runtime` 并置 Idle（焦点已回常规时
+    /// 顺手解锁锁定 task/project）。成功 / 失败 / prepare 半途返回都由 TurnRunner 恰好
+    /// 调一次；panic 由字段 Drop 兜底。
+    async fn finish(&mut self, _turn: &LifecycleTurn, _failure: Option<&Error>) -> Result<()> {
+        self.scene_busy.take();
+        self.think_runtime.take();
         Ok(())
     }
 

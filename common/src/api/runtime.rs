@@ -20,25 +20,61 @@ pub struct RuntimeStatusRequest {
 
 /// GET /agents/{id}/runtime-status 响应
 ///
-/// 包含 Agent 运行时状态 + 思考运行时快照（如有）
+/// 顶层字段（`state` / `current_message_id` / `task_id` / `project_id` / `think_runtime`）
+/// 一律是**焦点通路（主路）**的快照——展示"以谁为准"由注意力焦点决定；
+/// `lanes` 则把每条通路（主路 + 旁路）各自正在干什么都完整带出来。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct RuntimeStatusResponse {
     /// Agent ID
     pub agent_id: String,
-    /// 运行时状态："idle" / "busy" / "resting"
+    /// 焦点通路（主路）的运行时状态："idle" / "busy" / "resting"
     pub state: String,
-    /// 运行模式（与 state 正交）："standard" / "reflex"
-    /// Reflex 为常驻快通道，可与 Busy 并存。
+    /// 注意力焦点（主路）："standard" / "reflex"（原 mode 字段，语义升级为焦点）
     pub mode: String,
-    /// 当前处理的消息 ID（仅 Busy 时有值）
+    /// 焦点通路当前处理的消息 ID（仅 Busy 时有值）
     pub current_message_id: Option<String>,
-    /// 当前关联的任务 ID
+    /// 焦点通路关联的任务 ID
     pub task_id: Option<String>,
-    /// 当前关联的项目 ID
+    /// 焦点通路关联的项目 ID
     pub project_id: Option<String>,
-    /// 状态开始时间戳（毫秒）
+    /// 焦点通路状态开始时间戳（毫秒）
     pub state_started_at: i64,
-    /// 思考运行时快照（仅 Busy 时有值）
+    /// 焦点通路思考运行时快照（仅 Busy 时有值）
+    pub think_runtime: Option<ThinkRuntimeInfo>,
+    /// 全部通路（standard / reflex）的运行快照，含主路与旁路
+    ///
+    /// 前端按「注意力视角」展示：`primary == true` 的主路放主位，其余旁路并排/次要展示。
+    #[serde(default)]
+    pub lanes: Vec<LaneRuntimeInfo>,
+}
+
+/// 单条信息通路（lane）的运行快照
+///
+/// 每条通路有自己的上下文槽（state / message / task+project / think_runtime），
+/// 道内串行、道间并行；`primary` 标记它此刻是不是注意力焦点（主路）。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct LaneRuntimeInfo {
+    /// 通路："standard" / "reflex"
+    pub lane: String,
+    /// 是否为主路（注意力焦点所在通路）
+    pub primary: bool,
+    /// 该通路状态："idle" / "busy" / "resting"
+    pub state: String,
+    /// 该通路当前处理的消息 ID（仅 Busy 时有值）
+    pub current_message_id: Option<String>,
+    /// 该通路关联的任务 ID
+    pub task_id: Option<String>,
+    /// 该通路关联的项目 ID
+    pub project_id: Option<String>,
+    /// 该通路状态开始时间戳（毫秒）
+    pub state_started_at: i64,
+    /// 该通路最近一次 LLM 调用的上下文长度（prompt token 数）
+    #[serde(default)]
+    pub context_length: u64,
+    /// 该通路上下文压缩阈值（0 = 未配置）
+    #[serde(default)]
+    pub context_length_threshold: u64,
+    /// 该通路思考运行时快照（仅 Busy 时有值）
     pub think_runtime: Option<ThinkRuntimeInfo>,
 }
 

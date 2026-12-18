@@ -1391,7 +1391,17 @@ fn enqueue_guidance_impl(
                 }
                 break;
             };
-            hook.handle_guidance(&worker_ctx, &worker_agent, &item, &worker_stream)
+            // 本次 run 的入口消息锚点（按 run owner 归属）：真实消息级 guidance 带
+            // trigger_message_id，内部指令（退出复盘等）不伪造锚点，沿用原 ctx。
+            let item_ctx = if item.message_id.is_empty() {
+                worker_ctx.clone()
+            } else {
+                worker_ctx
+                    .to_builder()
+                    .trigger_message_id(item.message_id.clone())
+                    .build()
+            };
+            hook.handle_guidance(&item_ctx, &worker_agent, &item, &worker_stream)
                 .await;
         }
     });

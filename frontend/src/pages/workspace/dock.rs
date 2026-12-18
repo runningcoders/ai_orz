@@ -23,24 +23,27 @@ use crate::components::hud::HudProgress;
 use crate::components::markdown::MarkdownRenderer;
 use crate::components::mention_picker::{MentionState, mention_kinds_for, mention_tabs};
 use crate::components::ring_progress::RingProgress;
+use crate::components::runtime_badge::{runtime_badge_i32, runtime_badge_str};
 use crate::hooks::use_attachments::AttachmentComposer;
 use crate::pages::workspace::live_center::{
     AgentLiveCenter, ContextUsageUpdate, LiveDetail, LiveDetailText, TokenUsageTotals,
 };
 use crate::store::directory::use_directory;
+use crate::utils::agent_runtime::{
+    agent_status_line, lane_label, runtime_state_code, runtime_state_label, scene_label,
+    side_lanes_of,
+};
 use crate::utils::{
     avatar_initials,
     number::format_compact_count,
     status::{
-        agent_runtime_badge, priority_badge, progress_tone, project_status_badge,
-        project_status_text, tag_chip, task_status_badge, task_status_text,
+        priority_badge, progress_tone, project_status_badge, project_status_text, tag_chip,
+        task_status_badge, task_status_text,
     },
     time::{format_datetime, now_ms},
 };
 
-use super::helpers::{
-    EntryScene, WORKSPACE_CHAT_INPUT_ID, WORKSPACE_CHAT_SCROLL_ID, agent_runtime_label,
-};
+use super::helpers::{EntryScene, WORKSPACE_CHAT_INPUT_ID, WORKSPACE_CHAT_SCROLL_ID};
 
 /// 专注态左侧主区当前展示的详情页
 #[derive(Clone, PartialEq)]
@@ -137,18 +140,8 @@ pub(crate) fn resolve_scene_for_buttons(
     }
 }
 
-/// 置底状态气泡文案：与 Agent 运行时状态匹配；None 表示不显示气泡。
-///
-/// 优先级：Busy（思考中）> Resting（休息中）> 刚发送等待回复 > 不显示。
-/// 与对话页 `agent_status_line` 同口径，保证两处状态气泡文案一致。
-fn agent_status_line(awaiting_reply: bool, state: i32) -> Option<&'static str> {
-    match state {
-        2 => Some("正在思考中…"),
-        1 => Some("正在休息，恢复精力…"),
-        _ if awaiting_reply => Some("正在等待回复…"),
-        _ => None,
-    }
-}
+// 置底状态气泡文案由 `utils::agent_runtime::agent_status_line` 统一提供，
+// 与对话页 `ChatAgentStatusBubble` 同口径。
 
 /// 场景快捷图标：与个人名片同一组语义（⚡ 专注 / 听筒 通话）
 fn scene_mode_icon(mode: SceneModeKind) -> Element {
@@ -166,18 +159,6 @@ fn scene_mode_icon(mode: SceneModeKind) -> Element {
             fill: "none", stroke: "currentColor", stroke_width: 1.9,
             path { d: "{d}" }
         }
-    }
-}
-
-/// 思考场景中文标签（后端 `scene` 为英文标识）
-fn think_scene_label(scene: &str) -> &str {
-    match scene {
-        "awaken" => "唤醒",
-        "settle" => "沉淀",
-        "summary" => "总结",
-        "compact" => "记忆压缩",
-        "intent-analyze" => "意图分析",
-        other => other,
     }
 }
 
@@ -378,11 +359,8 @@ fn WorkspaceAgentStatusBubble(
 ) -> Element {
     let rt = runtime.read();
     let typing = *chat_is_typing.read();
-    let state = match rt.as_ref().map(|r| r.state.as_str()) {
-        Some("busy") => 2,
-        Some("resting") => 1,
-        _ => 0,
-    };
+    let state_key = rt.as_ref().map(|r| r.state.as_str()).unwrap_or("idle");
+    let state = runtime_state_code(state_key);
     let Some(status) = agent_status_line(typing, state) else {
         return rsx! {};
     };
@@ -392,6 +370,11 @@ fn WorkspaceAgentStatusBubble(
         if let Some(rt) = runtime_on_cancel.write().as_mut() {
             rt.state = "idle".to_string();
             rt.think_runtime = None;
+            // 主路快照同步回显（lanes 里的 primary 条目），旁路保持不动
+            for lane in rt.lanes.iter_mut().filter(|l| l.primary) {
+                lane.state = "idle".to_string();
+                lane.think_runtime = None;
+            }
         }
         chat_typing_on_cancel.set(false);
     });
@@ -399,7 +382,7 @@ fn WorkspaceAgentStatusBubble(
         div { class: "message-item agent",
             div { class: "message-avatar", "A" }
             div { class: "flex items-center gap-2 px-1 py-1",
-                if state == 1 {
+                if state_key == "resting" {
                     span { "🌙" }
                 } else {
                     div { class: "typing-indicator",
@@ -409,8 +392,8 @@ fn WorkspaceAgentStatusBubble(
                     }
                 }
                 span { class: "text-sm opacity-70", "{status}" }
-                // Busy(2) 才给就地停止入口；Resting(1) 取消思考无意义。
-                if state == 2 {
+                // 仅思考中给就地停止入口；休息中取消思考无意义。
+                if state_key == "busy" {
                     if let Some(aid) = target_agent_id {
                         CancelThinkingButton { agent_id: aid, on_cancelled }
                     }
@@ -1020,11 +1003,12 @@ fn FocusScenePanel(
     let task = focus_task.read().clone();
     let project_detail = focus_project.read().clone();
     let profile = focus_profile.read();
-    let runtime_state_label = match runtime.as_ref().map(|r| r.state.as_str()) {
-        Some("busy") => "忙碌",
-        Some("resting") => "休息",
-        Some("idle") => "空闲",
-        _ => "离线",
+    // 焦点 Agent 的状态徽章：现场运行时快照优先（含焦点通路真实状态），
+    // 未拉到快照才回落列表项里的 i32 快照。文案/配色统一走 runtime_badge。
+    let focus_badge = match (&runtime, &selected_agent) {
+        (Some(rt), _) => runtime_badge_str(&rt.state),
+        (None, Some(a)) => runtime_badge_i32(a.runtime_state),
+        (None, None) => rsx! {},
     };
     let focus_project_name = project_detail.as_ref().map(|p| p.name.clone());
     let project_loaded = project_detail.is_some();
@@ -1072,12 +1056,7 @@ fn FocusScenePanel(
                 div { class: "flex items-center gap-2 min-w-0",
                     if let Some(a) = &selected_agent {
                         span { class: "min-w-0 truncate text-sm font-semibold", "{a.name}" }
-                        span { class: "flex-shrink-0 {agent_runtime_badge(a.runtime_state)}",
-                            {runtime
-                                .as_ref()
-                                .map(|_| runtime_state_label.to_string())
-                                .unwrap_or_else(|| agent_runtime_label(a.runtime_state).to_string())}
-                        }
+                        div { class: "flex-shrink-0", { focus_badge } }
                         for role in a.roles.iter().take(4) {
                             span { class: "flex-shrink-0 {tag_chip()}", "{role}" }
                         }
@@ -1268,7 +1247,13 @@ fn FocusScenePanel(
                     }
                     if let Some(think) = runtime.as_ref().and_then(|rt| rt.think_runtime.as_ref()) {
                         span {
-                            "· {think_scene_label(&think.scene)} · 第 {think.round}/{think.max_rounds} 轮 · 工具 {think.tool_call_count} 次"
+                            "· {scene_label(&think.scene)} · 第 {think.round}/{think.max_rounds} 轮 · 工具 {think.tool_call_count} 次"
+                        }
+                    }
+                    // 旁路视角：注意力之外还有通路在并行运行/收尾时，给一个不抢主位的提示
+                    for lane in runtime.as_ref().map(side_lanes_of).unwrap_or_default() {
+                        span { class: "text-base-content/50",
+                            "· 旁路 {lane_label(&lane.lane)} · {runtime_state_label(&lane.state)}"
                         }
                     }
                 }
@@ -1375,8 +1360,8 @@ pub fn bottom_dock(
                             "{avatar_initials(&a.name)}"
                         }
                         span { class: "text-sm font-medium truncate", "{a.name}" }
-                        span { class: "ml-auto flex-shrink-0 {agent_runtime_badge(a.runtime_state)}",
-                            "{agent_runtime_label(a.runtime_state)}"
+                        div { class: "ml-auto flex-shrink-0",
+                            { runtime_badge_i32(a.runtime_state) }
                         }
                     }
                     if !a.roles.is_empty() {
@@ -1870,7 +1855,7 @@ mod scene_mode_button_tests {
             .expect("WorkspaceAgentStatusBubble must exist");
         let bubble = &src[bubble_start..msg_start];
         assert!(
-            bubble.contains("CancelThinkingButton") && bubble.contains("state == 2"),
+            bubble.contains("CancelThinkingButton") && bubble.contains("state_key == \"busy\""),
             "状态气泡仅在 Busy(2) 时给出停止思考按钮"
         );
     }

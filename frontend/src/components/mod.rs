@@ -42,6 +42,7 @@ pub mod process_detail;
 pub mod reflex_launch_modal;
 pub mod relation_graph;
 pub mod ring_progress;
+pub mod runtime_badge;
 pub mod runtime_panel;
 pub mod searchable_select;
 pub mod skill_content_input_editor;

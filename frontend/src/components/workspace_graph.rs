@@ -9,6 +9,7 @@
 
 use crate::components::canvas_scene::{CanvasEdge, CanvasNode, CanvasScene, card_size};
 use crate::components::node_card;
+use crate::utils::agent_runtime::runtime_state_color_i32;
 use crate::utils::dagre_layout::{DagreEdge, DagreNode, dagre_layout};
 use common::api::{AgentListItem, ProjectListItem, TaskListItem};
 use dioxus::prelude::*;
@@ -111,16 +112,6 @@ fn project_status_color(status: i32) -> String {
     }
 }
 
-/// Agent 运行时状态颜色（基于 runtime_state）
-fn agent_runtime_color(runtime_state: i32) -> String {
-    match runtime_state {
-        0 => "#10b981".to_string(), // Idle 绿
-        1 => "#f59e0b".to_string(), // Resting 橙
-        2 => "#ef4444".to_string(), // Busy 红
-        _ => "#9ca3af".to_string(),
-    }
-}
-
 /// Task 状态颜色
 fn task_status_color(status: i32) -> String {
     match status {
@@ -182,7 +173,7 @@ fn build_global_view(
         nodes.push(workspace_node(
             format!("agent:{}", a.id),
             a.name.clone(),
-            agent_runtime_color(a.runtime_state),
+            runtime_state_color_i32(a.runtime_state).to_string(),
             "agent",
             25.0,
             a.description.as_deref(),
@@ -300,7 +291,7 @@ fn build_project_detail_view(
             nodes.push(workspace_node(
                 format!("agent:{}", a.id),
                 a.name.clone(),
-                agent_runtime_color(a.runtime_state),
+                runtime_state_color_i32(a.runtime_state).to_string(),
                 "agent",
                 25.0,
                 a.description.as_deref(),
@@ -387,7 +378,7 @@ fn build_agent_detail_view(
     nodes.push(workspace_node(
         format!("agent:{}", agent.id),
         agent.name.clone(),
-        agent_runtime_color(agent.runtime_state),
+        runtime_state_color_i32(agent.runtime_state).to_string(),
         "agent",
         35.0,
         agent.description.as_deref(),
@@ -518,7 +509,7 @@ fn build_task_detail_view(
             let mut n = workspace_node(
                 format!("agent:{}", a.id),
                 a.name.clone(),
-                agent_runtime_color(a.runtime_state),
+                runtime_state_color_i32(a.runtime_state).to_string(),
                 "agent",
                 25.0,
                 a.description.as_deref(),

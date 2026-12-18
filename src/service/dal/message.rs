@@ -17,9 +17,7 @@ use crate::service::dao::message::{
 use crate::service::dao::model_provider::ModelProviderDao;
 use crate::service::dao::organization::OrganizationDao;
 use common::enums::VectorRebuildMode;
-use common::enums::{
-    AgentRuntimeMode, AgentRuntimeState, EventTopic, MessageRole, MessageStatus, MessageType,
-};
+use common::enums::{EventTopic, MessageRole, MessageStatus, MessageType};
 use common::error::Result;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
@@ -1110,36 +1108,33 @@ async fn publish_message_created(ctx: &RequestContext, message: &Message) {
 /// | # | 门 | 说明 |
 /// |---|---|---|
 /// | 1 | `to_role == Agent` | 由调用方保证（本函数只判 agent 维度，见参数说明） |
-/// | 2 | `get_mode(agent_id) == Reflex` | 这个 Agent 现在是不是反射模式 |
-/// | 3 | `get_state(agent_id) != Resting` | 沉淀是一次完整 LLM 会话，旁路不与它并发 |
+/// | 2 | `get_focus(agent_id) == Reflex` | 这个 Agent 的注意力焦点是不是在反射通路（主路） |
+/// | 3 | `get_state(agent_id) != Resting` | 沉淀（全局静默）期间任何通路都不接快通道 |
 /// | 4 | `ReflexHost::global().context(agent_id).is_some()` | 必须有绑定上下文 |
-/// | 5 | `binding.accepts(project_id, task_id)` | 消息须落在会话上下文内 |
+/// | 5 | `binding.accepts(project_id, task_id)` | 消息须落在会话上下文内（否则走常规通路） |
 ///
-/// 第 1 门（收件人角色）不在本函数里：它由调用方在拿到 `Message` / 明确收件人
-/// 时就已确定，重复判只会制造「同一个条件两处实现」。
+/// 门 2/3/5 的实际判定由 [`crate::pkg::reflex::routes_to_reflex`] 统一提供
+/// （与强队列出队门禁 `MessageConsumer::can_dequeue_for`、消费端改道
+/// `handle_agent_message` 共用同一份判据），本函数只负责补齐门 4「有绑定」与门 1 的
+/// 调用约定。第 1 门（收件人角色）不在本函数里：它由调用方在拿到 `Message` / 明确
+/// 收件人时就已确定，重复判只会制造「同一个条件两处实现」。
 pub(crate) fn reflex_shortcut_eligible(
     agent_id: &str,
     project_id: Option<&str>,
     task_id: Option<&str>,
 ) -> bool {
-    // 门 2：模式
-    if AgentRuntimeStateManager::global().get_mode(agent_id) != AgentRuntimeMode::Reflex {
-        return false;
-    }
-    // 门 3：沉淀（Resting）是一次完整 LLM 会话，旁路不与它并发：回退强队列，由
-    // `MessageConsumer::can_dequeue_for` 暂缓到沉淀结束（与强链路同一道门禁）。
-    if AgentRuntimeStateManager::global().get_state(agent_id) == AgentRuntimeState::Resting {
-        return false;
-    }
-    // 门 4：只有**落在反射会话上下文内**的消息才算该 Agent 的实时消息，走 best-effort
-    // 快通道；其它上下文（别的项目/任务、IM 等异步消息）仍走普通强链路，
-    // 由出队门禁暂缓到会话结束再处理。判据与 `MessageConsumer::can_dequeue_for`
-    // 完全一致，避免两条路径口径漂移。
+    // 门 4：必须有绑定上下文（会话绑定不存在时不算实时快通道消息）
     let Some(binding) = crate::pkg::reflex::ReflexHost::global().context(agent_id) else {
         return false;
     };
-    // 门 5：上下文归属
-    binding.accepts(project_id, task_id)
+    // 门 2~5（焦点在反射 + 非全局静默 + 命中绑定上下文）与出队门禁 / 改道共用同一判据
+    crate::pkg::reflex::routes_to_reflex(
+        &AgentRuntimeStateManager::global(),
+        agent_id,
+        project_id,
+        task_id,
+        Some(&binding),
+    )
 }
 
 /// 反射快通道直投：Agent 处于反射模式时，把消息作为上行指导信号直接投进会话队列。

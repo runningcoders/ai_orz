@@ -47,7 +47,7 @@ fn test_find_busy_agent_by_message() {
 
     assert_eq!(
         mgr.find_busy_agent_by_message("msg-2"),
-        Some("agent-2".to_string())
+        Some(("agent-2".to_string(), AgentRuntimeMode::Standard))
     );
     // 无人处理的消息 → None（撤回会走「排队中」分支）
     assert_eq!(mgr.find_busy_agent_by_message("msg-404"), None);
@@ -524,37 +524,66 @@ fn exit_reflex_does_not_cancel_ongoing_thinking() {
 }
 
 #[test]
-fn reflex_locks_business_context_through_idle_and_busy() {
+fn reflex_locks_business_context_in_its_own_lane_only() {
     let mgr = AgentRuntimeStateManager::new();
 
-    // 进入时随模式锁定 task/project
+    // 进入时把 task/project 锁进反射通路自己的槽，常规通路字段纹丝不动
     assert!(mgr.enter_reflex("a", Some("t-locked"), Some("p-locked")));
-    assert_eq!(mgr.get("a").unwrap().task_id.as_deref(), Some("t-locked"));
-    assert_eq!(
-        mgr.get("a").unwrap().project_id.as_deref(),
-        Some("p-locked")
-    );
+    let reflex = mgr
+        .get("a")
+        .unwrap()
+        .lane_snapshot(AgentRuntimeMode::Reflex);
+    assert_eq!(reflex.task_id.as_deref(), Some("t-locked"));
+    assert_eq!(reflex.project_id.as_deref(), Some("p-locked"));
+    let standard = mgr
+        .get("a")
+        .unwrap()
+        .lane_snapshot(AgentRuntimeMode::Standard);
+    assert_eq!(standard.task_id, None);
+    assert_eq!(standard.project_id, None);
 
-    // set_idle / set_resting 不清锁定上下文（复盘收尾、BusyGuard drop 都走这里）
-    mgr.set_busy("a", "msg-1", None, None);
-    mgr.set_idle("a");
-    let info = mgr.get("a").unwrap();
-    assert_eq!(info.task_id.as_deref(), Some("t-locked"));
-    assert_eq!(info.project_id.as_deref(), Some("p-locked"));
+    // 反射通路 Busy → Idle：锁定上下文在空闲时保留（复盘收尾 / BusyGuard drop 都走这里）
+    assert!(mgr.try_set_busy_in("a", AgentRuntimeMode::Reflex, "msg-1", None, None));
+    mgr.set_idle_in("a", AgentRuntimeMode::Reflex);
+    let reflex = mgr
+        .get("a")
+        .unwrap()
+        .lane_snapshot(AgentRuntimeMode::Reflex);
+    assert_eq!(reflex.state, AgentRuntimeState::Idle);
+    assert_eq!(reflex.task_id.as_deref(), Some("t-locked"));
+    assert_eq!(reflex.project_id.as_deref(), Some("p-locked"));
 
-    // 游离消息带空上下文进 Busy，不得抹掉锁定值
-    assert!(mgr.try_set_busy("a", "msg-2", None, None));
-    let info = mgr.get("a").unwrap();
-    assert_eq!(info.state, AgentRuntimeState::Busy);
-    assert_eq!(info.current_message_id.as_deref(), Some("msg-2"));
-    assert_eq!(info.task_id.as_deref(), Some("t-locked"));
-    assert_eq!(info.project_id.as_deref(), Some("p-locked"));
+    // 游离消息带空上下文进反射通路 Busy，不得抹掉锁定值
+    assert!(mgr.try_set_busy_in("a", AgentRuntimeMode::Reflex, "msg-2", None, None));
+    let reflex = mgr
+        .get("a")
+        .unwrap()
+        .lane_snapshot(AgentRuntimeMode::Reflex);
+    assert_eq!(reflex.state, AgentRuntimeState::Busy);
+    assert_eq!(reflex.current_message_id.as_deref(), Some("msg-2"));
+    assert_eq!(reflex.task_id.as_deref(), Some("t-locked"));
+    assert_eq!(reflex.project_id.as_deref(), Some("p-locked"));
 
-    // 复盘带同上下文进 Busy，保持锁定值
-    mgr.set_busy("a", "review", Some("t-locked"), Some("p-locked"));
-    let info = mgr.get("a").unwrap();
-    assert_eq!(info.task_id.as_deref(), Some("t-locked"));
-    assert_eq!(info.project_id.as_deref(), Some("p-locked"));
+    // 常规通路消息上下文照常跟消息走，与反射锁定互不覆盖
+    assert!(mgr.try_set_busy_in(
+        "a",
+        AgentRuntimeMode::Standard,
+        "msg-3",
+        Some("t-std"),
+        Some("p-std")
+    ));
+    let standard = mgr
+        .get("a")
+        .unwrap()
+        .lane_snapshot(AgentRuntimeMode::Standard);
+    assert_eq!(standard.task_id.as_deref(), Some("t-std"));
+    assert_eq!(standard.project_id.as_deref(), Some("p-std"));
+    let reflex = mgr
+        .get("a")
+        .unwrap()
+        .lane_snapshot(AgentRuntimeMode::Reflex);
+    assert_eq!(reflex.task_id.as_deref(), Some("t-locked"));
+    assert_eq!(reflex.project_id.as_deref(), Some("p-locked"));
 }
 
 #[test]
@@ -563,9 +592,12 @@ fn reflex_reenter_does_not_overwrite_locked_context() {
     assert!(mgr.enter_reflex("a", Some("t1"), Some("p1")));
     // 已在 Reflex 时重复进入（同任务幂等 / 换任务已被上层拦下）：不覆盖锁定值
     assert!(!mgr.enter_reflex("a", Some("t2"), Some("p2")));
-    let info = mgr.get("a").unwrap();
-    assert_eq!(info.task_id.as_deref(), Some("t1"));
-    assert_eq!(info.project_id.as_deref(), Some("p1"));
+    let snap = mgr
+        .get("a")
+        .unwrap()
+        .lane_snapshot(AgentRuntimeMode::Reflex);
+    assert_eq!(snap.task_id.as_deref(), Some("t1"));
+    assert_eq!(snap.project_id.as_deref(), Some("p1"));
 }
 
 #[test]
@@ -590,7 +622,249 @@ fn exit_reflex_unlocks_business_context() {
     mgr.enter_reflex("a", Some("t1"), Some("p1"));
     assert!(mgr.exit_reflex("a"));
     let info = mgr.get("a").unwrap();
-    assert_eq!(info.mode, AgentRuntimeMode::Standard);
-    assert_eq!(info.task_id, None, "退出反射即解锁，上下文重新跟消息走");
-    assert_eq!(info.project_id, None);
+    assert_eq!(info.focus, AgentRuntimeMode::Standard);
+    let snap = info.lane_snapshot(AgentRuntimeMode::Reflex);
+    assert_eq!(snap.task_id, None, "退出反射即解锁反射通路的锁定上下文");
+    assert_eq!(snap.project_id, None);
+}
+
+#[test]
+fn enter_reflex_never_touches_standard_lane() {
+    let mgr = AgentRuntimeStateManager::new();
+    assert!(mgr.try_set_busy("a", "msg-std", Some("t-std"), Some("p-std")));
+    let rt = Arc::new(AgentThinkRuntime::new(
+        "a".to_string(),
+        "trace-std".to_string(),
+    ));
+    mgr.set_think_runtime("a", rt);
+
+    // 自主进入反射：焦点切走，但常规通路的 state / 上下文 / think_runtime 原样保留
+    assert!(mgr.enter_reflex("a", Some("t-reflex"), Some("p-reflex")));
+    let info = mgr.get("a").unwrap();
+    let std = info.lane_snapshot(AgentRuntimeMode::Standard);
+    assert_eq!(std.state, AgentRuntimeState::Busy);
+    assert_eq!(std.current_message_id.as_deref(), Some("msg-std"));
+    assert_eq!(std.task_id.as_deref(), Some("t-std"));
+    assert_eq!(std.project_id.as_deref(), Some("p-std"));
+    assert!(std.think_runtime.is_some());
+
+    // 焦点视图 = 反射通路（展示以 focus 为准）
+    assert_eq!(info.focus_snapshot().lane, AgentRuntimeMode::Reflex);
+}
+
+#[test]
+fn lanes_run_in_parallel_and_guard_only_its_own_slot() {
+    let mgr = AgentRuntimeStateManager::new();
+    assert!(mgr.enter_reflex("a", Some("t-r"), Some("p-r")));
+
+    // 常规通路与反射通路可以同时 Busy（道间并行）
+    assert!(mgr.try_set_busy("a", "msg-std", Some("t-s"), Some("p-s")));
+    assert!(mgr.try_set_busy_in("a", AgentRuntimeMode::Reflex, "msg-reflex", None, None));
+    assert_eq!(mgr.get_state("a"), AgentRuntimeState::Busy);
+    assert_eq!(mgr.reflex_state("a"), AgentRuntimeState::Busy);
+
+    // 常规通路的 guard 收尾只清常规槽，不碰并行的反射 run
+    let reflex_rt = Arc::new(AgentThinkRuntime::new(
+        "a".to_string(),
+        "trace-reflex".to_string(),
+    ));
+    mgr.set_think_runtime_in("a", AgentRuntimeMode::Reflex, reflex_rt);
+    mgr.set_idle_in("a", AgentRuntimeMode::Standard);
+    assert_eq!(mgr.get_state("a"), AgentRuntimeState::Idle);
+    assert_eq!(mgr.reflex_state("a"), AgentRuntimeState::Busy);
+    assert!(mgr.cancel_thinking_in("a", AgentRuntimeMode::Reflex));
+
+    // 道内串行：同一通路已有 Busy 时再次抢占失败
+    assert!(mgr.try_set_busy("a", "msg-s2", None, None));
+    assert!(!mgr.try_set_busy("a", "msg-s3", None, None));
+}
+
+#[test]
+fn resting_is_global_quiet_across_lanes() {
+    let mgr = AgentRuntimeStateManager::new();
+    assert!(mgr.enter_reflex("a", Some("t"), Some("p")));
+    // 反射通路在跑时不能进入沉淀（全局静默）
+    assert!(mgr.try_set_busy_in("a", AgentRuntimeMode::Reflex, "msg-r", None, None));
+    assert!(!mgr.try_set_resting("a"));
+    mgr.set_idle_in("a", AgentRuntimeMode::Reflex);
+    assert!(mgr.try_set_resting("a"));
+
+    // 沉淀中任何通路都起不来新 run
+    assert!(!mgr.try_set_busy_in("a", AgentRuntimeMode::Reflex, "msg-r2", None, None));
+    assert!(!mgr.try_set_busy("a", "msg-s", None, None));
+}
+
+#[test]
+fn cancel_thinking_targets_focus_lane_and_remove_cancels_both() {
+    let mgr = AgentRuntimeStateManager::new();
+    let std_rt = Arc::new(AgentThinkRuntime::new("a".to_string(), "t-std".to_string()));
+    let reflex_rt = Arc::new(AgentThinkRuntime::new(
+        "a".to_string(),
+        "t-reflex".to_string(),
+    ));
+    mgr.set_think_runtime("a", std_rt.clone());
+    mgr.set_think_runtime_in("a", AgentRuntimeMode::Reflex, reflex_rt.clone());
+
+    // 焦点在反射：cancel_thinking 只取消反射通路的思考，常规通路照跑
+    mgr.enter_reflex("a", None, None);
+    assert!(mgr.cancel_thinking("a"));
+    assert!(reflex_rt.is_cancelled());
+    assert!(!std_rt.is_cancelled());
+
+    // remove 取消两条通路
+    let std_rt2 = Arc::new(AgentThinkRuntime::new(
+        "a".to_string(),
+        "t-std2".to_string(),
+    ));
+    let reflex_rt2 = Arc::new(AgentThinkRuntime::new("a".to_string(), "t-r2".to_string()));
+    mgr.set_think_runtime("a", std_rt2.clone());
+    mgr.set_think_runtime_in("a", AgentRuntimeMode::Reflex, reflex_rt2.clone());
+    assert!(mgr.remove("a"));
+    assert!(std_rt2.is_cancelled());
+    assert!(reflex_rt2.is_cancelled());
+}
+
+#[test]
+fn focus_snapshot_switches_with_attention_and_recall_locates_lane() {
+    let mgr = AgentRuntimeStateManager::new();
+    mgr.set_busy("a", "msg-std", Some("t-std"), Some("p-std"));
+    mgr.enter_reflex("a", Some("t-r"), Some("p-r"));
+    mgr.set_busy_in("a", AgentRuntimeMode::Reflex, "msg-r", None, None);
+
+    // focus = Reflex → 焦点快照展示反射通路
+    let info = mgr.get("a").unwrap();
+    assert_eq!(info.focus_snapshot().lane, AgentRuntimeMode::Reflex);
+    assert_eq!(
+        info.focus_snapshot().current_message_id.as_deref(),
+        Some("msg-r")
+    );
+
+    // 撤回定位按消息反查通路，不误判
+    assert_eq!(
+        mgr.find_busy_agent_by_message("msg-std"),
+        Some(("a".to_string(), AgentRuntimeMode::Standard))
+    );
+    assert_eq!(
+        mgr.find_busy_agent_by_message("msg-r"),
+        Some(("a".to_string(), AgentRuntimeMode::Reflex))
+    );
+
+    // exit 后焦点回到常规通路
+    mgr.exit_reflex("a");
+    let info = mgr.get("a").unwrap();
+    assert_eq!(info.focus_snapshot().lane, AgentRuntimeMode::Standard);
+    assert_eq!(
+        info.focus_snapshot().current_message_id.as_deref(),
+        Some("msg-std")
+    );
+}
+
+#[test]
+fn exit_reflex_defers_unlock_while_reflex_run_in_flight() {
+    let mgr = AgentRuntimeStateManager::new();
+    mgr.enter_reflex("a", Some("t1"), Some("p1"));
+    assert!(mgr.try_set_busy_in("a", AgentRuntimeMode::Reflex, "msg-r", None, None));
+
+    // 反射 run 还在跑：退出只切焦点，不提前清锁定上下文
+    assert!(mgr.exit_reflex("a"));
+    let snap = mgr
+        .get("a")
+        .unwrap()
+        .lane_snapshot(AgentRuntimeMode::Reflex);
+    assert_eq!(snap.task_id.as_deref(), Some("t1"));
+    assert_eq!(snap.project_id.as_deref(), Some("p1"));
+
+    // 收尾（反射槽回到 Idle，且焦点已回常规）才真正解锁
+    mgr.set_idle_in("a", AgentRuntimeMode::Reflex);
+    let snap = mgr
+        .get("a")
+        .unwrap()
+        .lane_snapshot(AgentRuntimeMode::Reflex);
+    assert_eq!(snap.task_id, None);
+    assert_eq!(snap.project_id, None);
+}
+
+#[test]
+fn reflex_context_normalizes_empty_and_prefers_locked_value() {
+    let mgr = AgentRuntimeStateManager::new();
+    // 空串进入 → 不写入幽灵上下文
+    assert!(mgr.enter_reflex("a", Some(""), Some("   ")));
+    let snap = mgr
+        .get("a")
+        .unwrap()
+        .lane_snapshot(AgentRuntimeMode::Reflex);
+    assert_eq!(snap.task_id, None);
+    assert_eq!(snap.project_id, None);
+
+    // 空闲时带空串起 run → 仍为空
+    assert!(mgr.try_set_busy_in("a", AgentRuntimeMode::Reflex, "msg-1", Some(""), Some("")));
+    let info = mgr.get("a").unwrap();
+    assert_eq!(info.reflex.task_id, None);
+    assert_eq!(info.reflex.project_id, None);
+    mgr.set_idle_in("a", AgentRuntimeMode::Reflex);
+
+    // 锁定值优先于传入值
+    mgr.enter_reflex("b", Some("t-locked"), Some("p-locked"));
+    assert!(mgr.try_set_busy_in(
+        "b",
+        AgentRuntimeMode::Reflex,
+        "msg-2",
+        Some("t-other"),
+        Some("p-other")
+    ));
+    let snap = mgr
+        .get("b")
+        .unwrap()
+        .lane_snapshot(AgentRuntimeMode::Reflex);
+    assert_eq!(snap.task_id.as_deref(), Some("t-locked"));
+    assert_eq!(snap.project_id.as_deref(), Some("p-locked"));
+}
+
+#[test]
+fn aggregate_state_any_lane_busy_and_active_snapshot_follows_busy_lane() {
+    let mgr = AgentRuntimeStateManager::new();
+    mgr.enter_reflex("a", Some("t-r"), Some("p-r"));
+    // 主路（反射）空闲，旁路（常规）Busy：聚合态为 Busy，活跃快照取常规通路
+    assert!(mgr.try_set_busy("a", "msg-std", Some("t-std"), Some("p-std")));
+    let info = mgr.get("a").unwrap();
+    assert_eq!(info.aggregate_state(), AgentRuntimeState::Busy);
+    let active = info.active_snapshot();
+    assert_eq!(active.lane, AgentRuntimeMode::Standard);
+    assert_eq!(active.current_message_id.as_deref(), Some("msg-std"));
+    assert_eq!(mgr.aggregate_state_of("a"), AgentRuntimeState::Busy);
+
+    // 两路都空闲后回到 Idle，活跃快照回退焦点通路
+    mgr.set_idle("a");
+    let info = mgr.get("a").unwrap();
+    assert_eq!(info.aggregate_state(), AgentRuntimeState::Idle);
+    assert_eq!(info.active_snapshot().lane, AgentRuntimeMode::Reflex);
+
+    // 沉淀（Resting）全局静默，聚合态为 Resting
+    mgr.exit_reflex("a");
+    assert!(mgr.try_set_resting("a"));
+    assert_eq!(mgr.aggregate_state_of("a"), AgentRuntimeState::Resting);
+    assert_eq!(mgr.aggregate_state_of("missing"), AgentRuntimeState::Idle);
+}
+
+#[test]
+fn list_runtime_agents_filters_by_aggregate_state_and_any_lane_context() {
+    let mgr = AgentRuntimeStateManager::new();
+    // 主路（反射）空闲，常规旁路 Busy 在 task-1 / proj-1
+    mgr.enter_reflex("a", Some("t-r"), Some("p-r"));
+    mgr.set_busy("a", "msg-std", Some("task-1"), Some("proj-1"));
+
+    let busy = mgr.list_runtime_agents(Some("busy"), None, None);
+    assert_eq!(busy.len(), 1);
+    assert_eq!(busy[0].0, "a");
+    assert!(mgr.list_runtime_agents(Some("idle"), None, None).is_empty());
+    assert_eq!(
+        mgr.list_runtime_agents(None, Some("task-1"), None).len(),
+        1,
+        "旁路在跑的任务也应命中过滤"
+    );
+    assert_eq!(
+        mgr.list_runtime_agents(None, None, Some("p-r")).len(),
+        1,
+        "焦点通路的锁定项目仍应命中过滤"
+    );
 }

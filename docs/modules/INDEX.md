@@ -7,7 +7,7 @@
 > 覆盖三个层：`A-设计`（为什么）· `B-落地方案`（要去哪）· `C-知识`（是什么）。
 > 机器可读版见 `INDEX.json`；Agent 实现需求请从 `docs/AGENT_GUIDE.md` 进入。
 
-**合计 687 篇 / 14,557,857 B**，分布于 15 个模块。
+**合计 687 篇 / 14,570,732 B**，分布于 15 个模块。
 
 ## 模块概览
 
@@ -15,16 +15,16 @@
 |---|---:|---:|---:|---:|---:|
 | [00-总览与架构](#00-总览与架构) | 0 | 2 | 35 | 37 | 652,418 |
 | [01-组织与权限](#01-组织与权限) | 4 | 7 | 36 | 47 | 906,320 |
-| [02-Agent运行时](#02-agent运行时) | 12 | 18 | 19 | 49 | 1,347,468 |
+| [02-Agent运行时](#02-agent运行时) | 12 | 18 | 19 | 49 | 1,350,342 |
 | [03-记忆系统](#03-记忆系统) | 1 | 4 | 13 | 18 | 385,379 |
 | [04-对话与消息](#04-对话与消息) | 8 | 9 | 21 | 38 | 916,405 |
-| [05-任务与项目](#05-任务与项目) | 7 | 11 | 53 | 71 | 1,290,096 |
+| [05-任务与项目](#05-任务与项目) | 7 | 11 | 53 | 71 | 1,299,803 |
 | [06-工具与技能](#06-工具与技能) | 12 | 14 | 52 | 78 | 1,845,013 |
 | [07-外部Agent(A2A)](#07-外部agenta2a) | 3 | 3 | 20 | 26 | 515,641 |
 | [08-搜索](#08-搜索) | 5 | 10 | 21 | 36 | 854,510 |
 | [09-统计与监控](#09-统计与监控) | 3 | 6 | 8 | 17 | 299,745 |
 | [10-异步基建(AOP)](#10-异步基建aop) | 3 | 3 | 32 | 38 | 798,792 |
-| [11-前端应用](#11-前端应用) | 4 | 31 | 49 | 84 | 1,970,531 |
+| [11-前端应用](#11-前端应用) | 4 | 31 | 49 | 84 | 1,970,825 |
 | [12-基础设施与部署](#12-基础设施与部署) | 5 | 5 | 79 | 89 | 1,674,853 |
 | [13-数据模型](#13-数据模型) | 5 | 4 | 39 | 48 | 887,476 |
 | [14-测试](#14-测试) | 2 | 5 | 4 | 11 | 213,210 |
@@ -192,7 +192,7 @@
 |---:|---|---:|
 | 1 | [A2A Client + 外部 Agent Runtime（出站调用 + 内部桥接）](<02-Agent运行时/C-知识/A2A Client + 外部 Agent Runtime：A2aRuntimeDao HTTP 调用 + ExternalCortexDao 桥接 + A2aCallbackDao Push 推送/A2A Client + 外部 Agent Runtime：A2aRuntimeDao HTTP 调用 + ExternalCortexDao 桥接 + A2aCallbackDao Push 推送.md>) | 16,334 |
 | 2 | [AI Agent 管理](<02-Agent运行时/C-知识/AI Agent 管理.md>) | 18,362 |
-| 3 | [Agent 思考运行时 AgentThinkRuntime：挂载清理取消与每轮快照上报](<02-Agent运行时/C-知识/Agent 思考运行时 AgentThinkRuntime：挂载清理取消与每轮快照上报/Agent 思考运行时 AgentThinkRuntime：挂载清理取消与每轮快照上报.md>) | 8,818 |
+| 3 | [Agent 思考运行时 AgentThinkRuntime：挂载清理取消与每轮快照上报](<02-Agent运行时/C-知识/Agent 思考运行时 AgentThinkRuntime：挂载清理取消与每轮快照上报/Agent 思考运行时 AgentThinkRuntime：挂载清理取消与每轮快照上报.md>) | 9,567 |
 | 4 | [Agent 搜索与推荐](<02-Agent运行时/C-知识/Agent 搜索与推荐.md>) | 13,286 |
 | 5 | [Agent 生命周期管理](<02-Agent运行时/C-知识/Agent 生命周期管理.md>) | 28,090 |
 | 6 | [Agent处理器](<02-Agent运行时/C-知识/Agent处理器.md>) | 24,451 |
@@ -202,13 +202,13 @@
 | 10 | [小脑快判断（System One）](<02-Agent运行时/C-知识/小脑快判断（System One）.md>) | 61,214 |
 | 11 | [工具绑定管理](<02-Agent运行时/C-知识/工具绑定管理.md>) | 15,638 |
 | 12 | [思考循环异常退出兜底总结与错误上报结构化](<02-Agent运行时/C-知识/思考循环异常退出兜底总结与错误上报结构化/思考循环异常退出兜底总结与错误上报结构化.md>) | 4,735 |
-| 13 | [思考运行时前端观测：runtime-status cancel-thinking runtime-list 接口与 runtime_panel 组件](<02-Agent运行时/C-知识/思考运行时前端观测：runtime-status cancel-thinking runtime-list 接口与 runtime_panel 组件/思考运行时前端观测：runtime-status cancel-thinking runtime-list 接口与 runtime_panel 组件.md>) | 13,082 |
+| 13 | [思考运行时前端观测：runtime-status cancel-thinking runtime-list 接口与 runtime_panel 组件](<02-Agent运行时/C-知识/思考运行时前端观测：runtime-status cancel-thinking runtime-list 接口与 runtime_panel 组件/思考运行时前端观测：runtime-status cancel-thinking runtime-list 接口与 runtime_panel 组件.md>) | 12,473 |
 | 14 | [技能包管理](<02-Agent运行时/C-知识/技能包管理.md>) | 30,369 |
 | 15 | [策略引擎与 Shell 拦截层](<02-Agent运行时/C-知识/策略引擎与 Shell 拦截层.md>) | 42,103 |
 | 16 | [策略引擎：Policy trait + PolicyGroup 嵌套组合 + policy_set! 宏声明式写法 + PolicyAction 动作上浮 + Shell 拦截层 + PolicyAction 动作上浮 + Shell 拦截层](<02-Agent运行时/C-知识/策略引擎：Policy trait + PolicyGroup 嵌套组合 + policy_set! 宏声明式写法 + PolicyAction 动作上浮 + Shell 拦截层/策略引擎：Policy trait + PolicyGroup 嵌套组合 + policy_set! 宏声明式写法 + PolicyAction 动作上浮 + Shell 拦截层.md>) | 17,139 |
 | 17 | [记忆系统管理](<02-Agent运行时/C-知识/记忆系统管理.md>) | 36,203 |
 | 18 | [运行时诊断工具注册为 Agent 可调用工具：runtime-status cancel-thinking runtime-list 三接口工具化](<02-Agent运行时/C-知识/运行时诊断工具注册为 Agent 可调用工具：runtime-status cancel-thinking runtime-list 三接口工具化/运行时诊断工具注册为 Agent 可调用工具：runtime-status cancel-thinking runtime-list 三接口工具化.md>) | 13,011 |
-| 19 | [运行时领域](<02-Agent运行时/C-知识/运行时领域.md>) | 59,511 |
+| 19 | [运行时领域](<02-Agent运行时/C-知识/运行时领域.md>) | 62,245 |
 
 ### 03-记忆系统
 
@@ -340,7 +340,7 @@
 | 4 | [Agent 搜索与查询](<05-任务与项目/C-知识/Agent 搜索与查询.md>) | 13,604 |
 | 5 | [Agent 状态管理](<05-任务与项目/C-知识/Agent 状态管理.md>) | 18,494 |
 | 6 | [Agent 维度统计](<05-任务与项目/C-知识/Agent 维度统计.md>) | 16,573 |
-| 7 | [AgentRuntimeInfo 状态机 + BusyGuard RAII：Idle/Busy/Resting 三态转换 + task_id/project_id 业务上下文 + 前端 runtime-list 过滤](<05-任务与项目/C-知识/AgentRuntimeInfo 三态状态机 + BusyGuard RAII：Idle Busy Resting 转换 + task_id project_id 业务上下文透视/AgentRuntimeInfo 三态状态机 + BusyGuard RAII：Idle Busy Resting 转换 + task_id project_id 业务上下文透视.md>) | 17,679 |
+| 7 | [AgentRuntimeInfo 三态状态机 + BusyGuard RAII：Idle Busy Resting 转换 + task_id project_id 业务上下文透视](<05-任务与项目/C-知识/AgentRuntimeInfo 三态状态机 + BusyGuard RAII：Idle Busy Resting 转换 + task_id project_id 业务上下文透视/AgentRuntimeInfo 三态状态机 + BusyGuard RAII：Idle Busy Resting 转换 + task_id project_id 业务上下文透视.md>) | 27,386 |
 | 8 | [HTTP 请求工具 (http_fetch)](<05-任务与项目/C-知识/HTTP 请求工具 (http_fetch).md>) | 19,283 |
 | 9 | [ModelProvider 维度统计](<05-任务与项目/C-知识/ModelProvider 维度统计.md>) | 14,508 |
 | 10 | [Project 维度统计](<05-任务与项目/C-知识/Project 维度统计.md>) | 16,029 |
@@ -676,8 +676,8 @@
 |---:|---|---|---:|
 | 1 | [Canvas 渲染基础设施复用指南](<11-前端应用/A-设计/canvas_rendering_playbook.md>) | 已废弃 | 14,117 |
 | 2 | [前端架构设计](<11-前端应用/A-设计/frontend_architecture.md>) | 现行 | 31,198 |
-| 3 | [AI Orz HUD 设计系统](<11-前端应用/A-设计/ui_design_system.md>) | 现行 | 15,355 |
-| 4 | [工作台现场化设计](<11-前端应用/A-设计/workspace_scene_design.md>) | 草案 | 14,254 |
+| 3 | [AI Orz HUD 设计系统](<11-前端应用/A-设计/ui_design_system.md>) | 现行 | 15,570 |
+| 4 | [工作台现场化设计](<11-前端应用/A-设计/workspace_scene_design.md>) | 草案 | 14,333 |
 
 #### B 落地方案（plan，31 篇）
 

@@ -153,12 +153,15 @@ impl RuntimeDomainImpl {
                 explicit.expect("needs_mode_switch 已校验显式上下文");
             let (runtime_state, current_message_id, runtime_task_id, runtime_project_id) =
                 match mgr.get(agent_id) {
-                    Some(info) => (
-                        runtime_state_label(&info.state).to_string(),
-                        info.current_message_id,
-                        info.task_id,
-                        info.project_id,
-                    ),
+                    Some(info) => {
+                        let snap = info.focus_snapshot();
+                        (
+                            runtime_state_label(&snap.state).to_string(),
+                            snap.current_message_id,
+                            snap.task_id,
+                            snap.project_id,
+                        )
+                    }
                     None => ("idle".to_string(), None, None, None),
                 };
             return Ok(RuntimeModeOutcome::SwitchRequired(ReflexSwitchConflict {

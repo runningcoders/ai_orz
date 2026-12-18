@@ -27,9 +27,7 @@
 //! 反射」的竞态消息。见 `service::dal::message::try_deliver_to_reflex`。
 
 use async_trait::async_trait;
-use common::enums::{
-    AgentRuntimeMode, AgentRuntimeState, CallerType, MessageRole, MessageStatus, MessageType,
-};
+use common::enums::{CallerType, MessageRole, MessageStatus, MessageType};
 use common::error::{Error, ErrorCode, Result};
 use serde_json::Value;
 use std::collections::HashSet;
@@ -142,24 +140,14 @@ impl MessageConsumer {
         if agent_id.is_empty() {
             return true;
         }
-        let in_reflex = states.get_mode(agent_id) == AgentRuntimeMode::Reflex;
-        // Reflex 会话不占 Busy：即使进入前主链还在跑，旁路也照常收消息。
-        // （正常路径下反射消息已在写路径直投快通道；能走到这里是竞态消息。）
-        if !in_reflex && states.is_unavailable(agent_id) {
-            return false;
-        }
-        if !in_reflex {
+        // 路由唯一判据（见 `pkg::reflex::routes_to_reflex`）：全局静默（Resting）不出队；
+        // 焦点在反射且消息落在反射上下文内（无绑定归焦点接管）→ 交反射通路（道内单飞，
+        // 这里不再按 Busy 拦）；其余走常规通路，按常规通路自己的槽门禁（道内串行）。
+        if crate::pkg::reflex::routes_to_reflex(states, agent_id, project_id, task_id, binding) {
             return true;
         }
-        // 沉淀是一次完整 LLM 会话（Resting），旁路不与它并发：等沉淀结束自然继续。
-        // Busy 不拦 —— 那是设计允许的「边打边想」。
-        if states.get_state(agent_id) == AgentRuntimeState::Resting {
-            return false;
-        }
-        let Some(binding) = binding else {
-            return true;
-        };
-        binding.accepts(project_id, task_id)
+        // 反射通路是否在跑与常规通路门禁无关——道间并行。
+        !states.is_unavailable(agent_id)
     }
 }
 
@@ -620,14 +608,25 @@ impl MessageConsumer {
 
         let agent_id = &message.po.to_id;
 
-        // ⚠️ 反射模式改道必须早于 try_set_busy：
-        // reflex 消息不进唤醒链，没有 BusyGuard 会清理；若先占 Busy 就永久卡住。
+        // ⚠️ 反射改道必须早于 try_set_busy：reflex 消息不进唤醒链，没有 BusyGuard 会清理；
+        // 若先占 Busy 就永久卡住。
+        // 路由按「来源 + 上下文」：焦点在反射，且消息落在反射上下文内（或未绑定上下文的
+        // 游离消息归焦点接管）→ 反射通路快通道；其余上下文的消息 → 常规通路并行处理。
         // 改道只送达触发信号、不翻终态：消息保持 Pending，等旁路真正消费时由
         // `handle_guidance` 置 `Processed`。
-        if AgentRuntimeStateManager::global().get_mode(agent_id) == AgentRuntimeMode::Reflex {
-            // 上下文隔离已在 `can_dequeue` 出队门禁完成：能到这里的消息要么
-            // 与会话绑定同上下文，要么是未声明 project/task 的游离消息。
-            return self.relay_to_reflex(ctx, message).await;
+        {
+            let states = AgentRuntimeStateManager::global();
+            let binding = crate::pkg::reflex::ReflexHost::global().context(agent_id);
+            let to_reflex = crate::pkg::reflex::routes_to_reflex(
+                &states,
+                agent_id,
+                message.po.project_id.as_deref(),
+                message.po.task_id.as_deref(),
+                binding.as_ref(),
+            );
+            if to_reflex {
+                return self.relay_to_reflex(ctx, message).await;
+            }
         }
 
         // 原子地占用 Agent（修复 TOCTOU 竞态）

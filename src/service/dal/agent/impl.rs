@@ -50,7 +50,7 @@ impl AgentDalImpl {
                 let state = agent
                     .runtime_info
                     .as_ref()
-                    .map(|info| info.state)
+                    .map(|info| info.aggregate_state())
                     .unwrap_or(common::enums::AgentRuntimeState::Idle);
                 state == target_state
             })

@@ -81,10 +81,10 @@ pub async fn get_workspace_metrics(
         .await
         .unwrap_or(0);
 
-    // 运行态三色计数（内存实时）
+    // 运行态三色计数（内存实时，聚合口径：任一通路在忙即算忙碌）
     let mut runtime = AgentRuntimeCounts::default();
     for (_, info) in runtime_domain().list_runtime_agents(None, None, None) {
-        match info.state {
+        match info.aggregate_state() {
             AgentRuntimeState::Idle => runtime.idle += 1,
             AgentRuntimeState::Busy => runtime.busy += 1,
             AgentRuntimeState::Resting => runtime.resting += 1,

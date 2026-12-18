@@ -27,7 +27,7 @@ pub fn agent_lifecycle_text(status: i32) -> &'static str {
 }
 
 /// Agent 生命周期状态徽章 class（单一事实源）。
-/// 与 `agent_runtime_badge` 对齐：统一走 `badge hud-badge badge-sm`，尺寸一致。
+/// 与 `utils::agent_runtime` 的运行时状态徽章对齐：统一走 `badge hud-badge badge-sm`，尺寸一致。
 pub fn agent_lifecycle_badge(status: i32) -> &'static str {
     match status {
         0 => "badge hud-badge badge-sm badge-error",
@@ -188,47 +188,6 @@ pub fn priority_badge(priority: i32) -> &'static str {
         p if p > 5 => "badge hud-badge badge-sm badge-error",
         p if p > 0 => "badge hud-badge badge-sm badge-warning",
         _ => "badge hud-badge badge-sm badge-neutral",
-    }
-}
-
-/// Agent 运行时状态徽章（单一事实源，i32 版）。
-///
-/// 语义（对齐后端 `AgentRuntimeState`）：
-/// 空闲(0)=success(绿) / 休息中(1)=neutral(灰) / 忙碌(2)=warning(琥珀，≠异常) / 未知=ghost。
-/// 取代原先分散在 workspace / chat 中彼此冲突的三套映射。
-pub fn agent_runtime_badge(state: i32) -> &'static str {
-    match state {
-        0 => "badge hud-badge badge-sm badge-success",
-        1 => "badge hud-badge badge-sm badge-neutral",
-        2 => "badge hud-badge badge-sm badge-warning",
-        _ => "badge hud-badge badge-sm badge-ghost",
-    }
-}
-
-/// Agent 运行时状态中文文案（0=空闲, 1=休息中, 2=忙碌）。
-///
-/// 单一事实源：原先散落在聊天侧栏的私有映射，随头像气泡组件一起上收。
-pub fn agent_runtime_text(state: i32) -> &'static str {
-    match state {
-        0 => "空闲",
-        1 => "休息中",
-        2 => "忙碌",
-        _ => "未知",
-    }
-}
-
-/// Agent 运行时状态徽章（单一事实源，字符串版，用于运行时 Agent 列表）。
-///
-/// 与 [`agent_runtime_badge`]（i32 版）互为镜像，统一的字符串态映射来源。
-/// 当前调用方（HUD 顶部状态条走计数聚合）尚未直接消费，保留为统一事实源以待
-/// 运行时 Agent 列表面板接入，故显式 allow。
-#[allow(dead_code)]
-pub fn agent_runtime_badge_str(state: &str) -> &'static str {
-    match state {
-        "idle" => "badge hud-badge badge-sm badge-success",
-        "resting" => "badge hud-badge badge-sm badge-neutral",
-        "busy" => "badge hud-badge badge-sm badge-warning",
-        _ => "badge hud-badge badge-sm badge-ghost",
     }
 }
 

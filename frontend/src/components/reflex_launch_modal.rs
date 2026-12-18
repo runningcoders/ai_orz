@@ -209,11 +209,7 @@ pub fn ReflexLaunchModal() -> Element {
         .map(|(_, name)| name.clone())
         .unwrap_or_else(|| format!("{}（首次进入自动创建）", reflex_project_name(&agent_id)));
     let in_reflex = rt.mode == "reflex" || conflict().is_some();
-    let state_label = match rt.state.as_str() {
-        "busy" => "忙碌",
-        "resting" => "休息",
-        _ => "空闲",
-    };
+    let state_label = crate::utils::agent_runtime::runtime_state_label(&rt.state);
     let runtime_task_id = rt.task_id.clone().unwrap_or_default();
     let runtime_project_id = rt.project_id.clone().unwrap_or_default();
     let task_list = tasks();

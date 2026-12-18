@@ -47,8 +47,29 @@ pub async fn run_legacy_settle(deps: Arc<SettleDeps>) -> Result<LegacySettleOutc
         deps.trace_ids.len()
     );
 
-    // Resting 状态 + RAII 恢复 Idle（与老 `sleep_and_settle` 一致）
-    AgentRuntimeStateManager::global().set_resting(&agent_id);
+    // Resting 状态 + RAII 恢复 Idle（与老 `sleep_and_settle` 一致）。
+    // 原子抢占「两路都空闲」：调用方 `settle_agent_exclusive` 可能已抢先置好 Resting
+    // （幂等放行）；否则若抢不到（预检到此处之间反射/常规通路新起 run），跳过本次
+    // 沉淀，绝不把在飞 run 的状态硬改写成 Resting（否则沉淀会与在飞 run 并发跑 LLM）。
+    let mgr = AgentRuntimeStateManager::global();
+    let already_resting = mgr.get_state(&agent_id) == common::enums::AgentRuntimeState::Resting;
+    if !already_resting && !mgr.try_set_resting(&agent_id) {
+        crate::log_info!(
+            &deps.ctx,
+            "legacy_settle",
+            "skip: agent not idle on all lanes, agent_id={}",
+            agent_id
+        );
+        return Ok(LegacySettleOutcome {
+            agent_id,
+            settled_count: 0,
+            batches: 0,
+            attempts: 0,
+            blocked: Some("agent busy or resting".to_string()),
+            fingerprint: String::new(),
+            steps: 0,
+        });
+    }
     let _rest_guard = BusyGuard::new(agent_id.clone());
 
     let blueprint = legacy_settle_blueprint()?;

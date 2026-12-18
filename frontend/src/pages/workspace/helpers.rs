@@ -40,11 +40,6 @@ pub fn runtime_metric(label: &str, value: String, accent: Option<&str>) -> Eleme
     }
 }
 
-/// Agent 运行时状态标签：转发公共映射，避免与 status.rs 各维护一份文案。
-pub fn agent_runtime_label(runtime_state: i32) -> &'static str {
-    crate::utils::status::agent_runtime_text(runtime_state)
-}
-
 /// 运行中 Agent 过滤按钮的 active class
 ///
 /// 当前过滤值与按钮值匹配时返回 "btn-active"，否则返回空字符串。

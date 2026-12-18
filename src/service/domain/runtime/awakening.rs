@@ -54,14 +54,33 @@ pub use super::types::{IntentAnalysis, ThinkLoopResult, ThinkingOptions};
 ///
 /// 退出裁决脚本不在这里构造：`run_think_loop` 会按名从策略配置中心装载。
 pub(super) fn init_think_runtime(agent: &Agent, trace_id: &str) -> Arc<AgentThinkRuntime> {
+    init_think_runtime_in(agent, trace_id, common::enums::AgentRuntimeMode::Standard)
+}
+
+/// 创建思考运行时并按通路归属注册到 StateManager（常规 run / 反射 run 各自挂自己的槽）。
+///
+/// 2. 注册到 `AgentRuntimeStateManager` 对应通路的槽（供 cancel-thinking / 前端按通路查询）；
+/// 3. 把上下文压缩阈值同步进**该通路**的运行态内存，供前端渲染进度。
+pub(super) fn init_think_runtime_in(
+    agent: &Agent,
+    trace_id: &str,
+    lane: common::enums::AgentRuntimeMode,
+) -> Arc<AgentThinkRuntime> {
     let think_runtime = Arc::new(AgentThinkRuntime::new(
         agent.po.id.clone(),
         trace_id.to_string(),
     ));
-    AgentRuntimeStateManager::global().set_think_runtime(&agent.po.id, think_runtime.clone());
+    AgentRuntimeStateManager::global().set_think_runtime_in(
+        &agent.po.id,
+        lane,
+        think_runtime.clone(),
+    );
     let overflow_threshold = context_overflow_threshold(agent).unwrap_or(0);
-    AgentRuntimeStateManager::global()
-        .record_context_length_threshold(&agent.po.id, overflow_threshold);
+    AgentRuntimeStateManager::global().record_context_length_threshold_in(
+        &agent.po.id,
+        lane,
+        overflow_threshold,
+    );
     think_runtime
 }
 

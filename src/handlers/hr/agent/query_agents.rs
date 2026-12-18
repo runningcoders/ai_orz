@@ -45,7 +45,7 @@ pub async fn query_agents(
 
     Ok(page.map(|agent| {
         let runtime_state = match &agent.runtime_info {
-            Some(info) => info.state as i32,
+            Some(info) => info.aggregate_state() as i32,
             None => AgentRuntimeState::Idle as i32,
         };
 

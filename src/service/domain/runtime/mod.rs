@@ -31,7 +31,6 @@ use crate::service::dal::ontology::OntologyDal;
 use crate::service::dal::tool::ToolDal;
 use crate::service::dal::user::UserDal;
 use crate::service::dao::memory::{MemoryQuery, MemorySearch};
-use common::enums::AgentRuntimeMode;
 use common::enums::AgentRuntimeState;
 use common::enums::ontology::PropertyTargetType;
 use common::error::Result;
@@ -39,19 +38,8 @@ use common::ontology_property::{PropertyEntry, PropertyFilter, PropertySaveRepor
 
 // ==================== traits 定义 ===================
 
-/// 单个 Agent 运行时状态快照
-///
-/// 解构顺序：(state, mode, current_message_id, task_id, project_id, state_started_at, think_snapshot)
-/// 抽成别名仅为满足 clippy type_complexity，字段语义见 `AgentRuntimeInfo`。
-pub type RuntimeStatusSnapshot = (
-    AgentRuntimeState,
-    AgentRuntimeMode,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    i64,
-    Option<crate::pkg::agent_runtime_state::ThinkRuntimeSnapshot>,
-);
+/// 单个 Agent 运行时状态总览（注意力焦点 + 两条通路的快照）
+pub type RuntimeStatusSnapshot = crate::pkg::agent_runtime_state::RuntimeStatusView;
 
 /// Runtime Domain 总 trait
 ///
@@ -131,9 +119,9 @@ pub trait RuntimeDomain: Send + Sync + Debug {
         task_id: &str,
     );
 
-    /// 查询 Agent 运行时状态 + 思考运行时快照
+    /// 查询 Agent 运行时状态总览（注意力焦点 + 各通路运行态快照）
     ///
-    /// 返回 (state, current_message_id, task_id, project_id, state_started_at, think_runtime_snapshot)
+    /// 顶层"以谁为准"由 `focus`（主路）决定；两条通路各自的快照在 `lanes` 里。
     fn get_runtime_status(&self, agent_id: &str) -> RuntimeStatusSnapshot;
 
     /// 查询运行中 Agent 列表（带过滤参数）
@@ -979,28 +967,8 @@ impl RuntimeDomain for RuntimeDomainImpl {
     }
 
     fn get_runtime_status(&self, agent_id: &str) -> RuntimeStatusSnapshot {
-        let mgr = crate::pkg::agent_runtime_state::AgentRuntimeStateManager::global();
-        let info = mgr.get(agent_id);
-        match info {
-            Some(info) => (
-                info.state,
-                info.mode,
-                info.current_message_id,
-                info.task_id,
-                info.project_id,
-                info.state_started_at,
-                info.think_runtime.as_ref().map(|tr| tr.snapshot()),
-            ),
-            None => (
-                AgentRuntimeState::Idle,
-                AgentRuntimeMode::Standard,
-                None,
-                None,
-                None,
-                0,
-                None,
-            ),
-        }
+        crate::pkg::agent_runtime_state::AgentRuntimeStateManager::global()
+            .runtime_status_view(agent_id)
     }
 
     fn list_runtime_agents(

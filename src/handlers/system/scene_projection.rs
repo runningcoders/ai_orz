@@ -70,10 +70,12 @@ pub async fn get_scene_projection(
         .into_iter()
         .map(|(agent_id, info)| {
             let fact = waiting.get(&agent_id);
+            // 聚合口径：任一通路在忙就算在工作；起始时间取对应活跃通路
+            let active = info.active_snapshot();
             PresenceFacts {
                 agent_id,
-                runtime_state: info.state,
-                state_started_at: info.state_started_at,
+                runtime_state: info.aggregate_state(),
+                state_started_at: active.state_started_at,
                 last_agent_message_at: fact.and_then(|f| f.last_agent_message_at),
                 last_user_message_at: fact.and_then(|f| f.last_user_message_at),
                 is_task_context: fact.is_some_and(|f| f.is_task_context),

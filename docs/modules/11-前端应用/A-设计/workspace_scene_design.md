@@ -114,7 +114,7 @@ v1 全景不做「分区」：现有数据里没有可靠的空间/区域概念�
 | 已有 | 位置 | 缺口 |
 |------|------|------|
 | 全屏 Canvas 关系图层 | [workspace/scene/canvas.rs](frontend/src/pages/workspace/scene/canvas.rs) | 数据为 6 个模拟节点，力导向决定位置 |
-| 运行时三态徽标 | [workspace/hud.rs](frontend/src/pages/workspace/hud.rs)、[status.rs](frontend/src/utils/status.rs#L192-L226) | 只表达「在忙/在睡」，不表达「等你」 |
+| 运行时三态徽标 | [workspace/hud.rs](frontend/src/pages/workspace/hud.rs)、[agent_runtime.rs](frontend/src/utils/agent_runtime.rs) | 只表达「在忙/在睡」，不表达「等你」；Agent 卡片/列表/面板统一复用同一套 `runtime_state_*` 口径 |
 | 运行时状态枚举 | [agent.rs](common/src/enums/agent.rs#L102-L130) | 无 Waiting / Stalled，也无维度 |
 | 聚合指标端点 | [workspace_topbar_metrics_design.md](docs/modules/09-统计与监控/A-设计/workspace_topbar_metrics_design.md) | 无「需要我」维度 |
 | 对话页面 | [chat.rs](frontend/src/pages/message/chat.rs) | 独立路由，非景深层 |

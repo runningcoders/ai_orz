@@ -59,15 +59,14 @@ pub(crate) async fn load_and_settle(
     // 定时触发路径不要在这里「忙就跳过」——跳过即静默丢失（触发器已把 next_run_at 推到
     // 下一个 cron 点，日触发 = 次日），那条链路走 [`settle_agent_exclusive`]，
     // 由调用方（AOP 队列消费者）在抢占失败时排期重试。
-    let state =
-        crate::pkg::agent_runtime_state::AgentRuntimeStateManager::global().get_state(agent_id);
-    if state.is_unavailable() {
+    // 沉淀 = 全局静默（睡眠）：任一条通路在跑（常规或反射）都不能进入
+    let states = crate::pkg::agent_runtime_state::AgentRuntimeStateManager::global();
+    if states.is_any_lane_unavailable(agent_id) {
         log_info!(
             &ctx,
             "settle_memory",
-            "Agent {} 当前 {:?}，跳过睡眠",
-            agent_id,
-            state
+            "Agent {} 当前有通路在运行，跳过睡眠",
+            agent_id
         );
         return Ok(0);
     }
