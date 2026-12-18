@@ -423,8 +423,35 @@ impl ReflexDecisionImpl {
         trace: &ReflexTraceContext,
         output: &ScriptOutput,
     ) -> Option<Value> {
-        let capacity = crate::service::dal::brain::cerebellum_context_capacity(ctx).await;
         let options = script_cerebellum_options(artifact, output);
+
+        let mut agent = self
+            .domain
+            .agent_dal
+            .get_agent(
+                ctx.clone(),
+                agent_id,
+                crate::service::dal::agent::AgentFetchOptions {
+                    with_tools: Some(false),
+                    with_skills: Some(false),
+                    ..Default::default()
+                },
+            )
+            .await
+            .ok()
+            .flatten()?;
+        let brain_ctx = self
+            .domain
+            .wake_agent_brain(ctx.clone(), &mut agent)
+            .await
+            .ok()?;
+        let brain = agent.brain.as_ref().cloned()?;
+        // 战术大脑走 Agent 自己的大脑模型：容量必须取**该模型**的配置，
+        // 不是默认小脑模型的。两者上下文窗口可能差数倍，按小脑裁会静默丢判据。
+        // Cli/Remote 没有 model_provider ⇒ None = 不裁（未配置不猜不裁）。
+        let capacity = brain
+            .model_provider()
+            .and_then(|provider| provider.context_capacity_tokens());
 
         // 上下文 = 小脑同款（脚本 ask + 局面 + 倾向动作 + 战术手册）再加玩法手册与
         // 协议投影状态——这正是战术大脑比小脑「多懂一层」的地方。
@@ -473,7 +500,16 @@ impl ReflexDecisionImpl {
              若确需交给大脑做流程操作才回 brain_intervene。"
         );
 
-        let mut messages = vec![ChatMessage::system(TACTIC_SYSTEM_PROMPT)];
+        // Cli/Remote Agent 的 think 只取最后一条 user 消息，system 约束会被丢掉；
+        // 把同一份约束前置进 user_text，保证「只回候选 key / 不改策略」不被弱化。
+        // Local 仍走标准 system + user 双消息，避免重复提示。
+        let mut messages: Vec<ChatMessage> = Vec::new();
+        let user_text = if brain.is_external() {
+            format!("{TACTIC_SYSTEM_PROMPT}\n\n{user_text}")
+        } else {
+            messages.push(ChatMessage::system(TACTIC_SYSTEM_PROMPT));
+            user_text
+        };
         if signal.images().is_empty() {
             messages.push(ChatMessage::user(user_text));
         } else {
@@ -483,27 +519,6 @@ impl ReflexDecisionImpl {
             });
         }
 
-        let mut agent = self
-            .domain
-            .agent_dal
-            .get_agent(
-                ctx.clone(),
-                agent_id,
-                crate::service::dal::agent::AgentFetchOptions {
-                    with_tools: Some(false),
-                    with_skills: Some(false),
-                    ..Default::default()
-                },
-            )
-            .await
-            .ok()
-            .flatten()?;
-        let brain_ctx = self
-            .domain
-            .wake_agent_brain(ctx.clone(), &mut agent)
-            .await
-            .ok()?;
-        let brain = agent.brain.as_ref().cloned()?;
         // 零工具：单次问答，不进 think loop、不写产物、不产生外部副作用。
         // ⚠️ 大脑调用不设调用级短超时：大脑推理本就耗时几十秒（长上下文 / 工具循环），
         // 用脚本为实时小脑设计的 `timeout_ms`（钳到 800ms~5s）去砍它会腰斩回合制决策。
@@ -632,7 +647,7 @@ impl ReflexDecisionImpl {
                 QUESTION_ID.to_string(),
                 QuestionSpec::Pick {
                     instructions,
-                    options,
+                    options: options.clone(),
                 },
             )]),
             // 实时性优先：等多久由脚本声明（已在解析时钳到 [800ms, 5s]）。
@@ -671,6 +686,12 @@ impl ReflexDecisionImpl {
         else {
             return None;
         };
+        // 协议层只保证答案类型合法，不保证 chosen 属于本次请求的 options。
+        // 候选外的 key 回灌给脚本可能被当成真实动作做语义映射，这里按
+        // 「这轮没拿到结论」降级：普通脚本走兜底动作，forced 走最后一环。
+        if !options.contains_key(chosen) {
+            return None;
+        }
         Some(serde_json::json!({ "pick": chosen, "confidence": confidence }))
     }
 
@@ -1233,13 +1254,35 @@ fn parse_tactic_pick(content: &str, options: &BTreeMap<String, String>) -> Optio
         return Some(exact.clone());
     }
     // 退而求其次：回复里只出现了一个候选 key 才算命中；多个 = 模型没决断。
+    // 用「key 边界」而非裸 contains：候选常有前缀关系（move.up / move.up_long），
+    // 裸 contains 会把只提到长 key 的回复同时算成两个候选命中，误判成模型没决断。
     let lower = content.to_ascii_lowercase();
     let mut matched = options
         .keys()
-        .filter(|key| lower.contains(&key.to_ascii_lowercase()))
+        .filter(|key| contains_key_with_boundary(&lower, &key.to_ascii_lowercase()))
         .cloned();
     let first = matched.next()?;
     matched.next().is_none().then_some(first)
+}
+
+/// `haystack` 中是否出现完整的 `key`：前后都不能是 key 组成字符。
+///
+/// 动作键常见分隔符 `_` `-` `.` 都算 key 字符，所以 `move.up` 不会在
+/// `move.up_long` 里命中。用 `match_indices` 而非手写切片，UTF-8 文本也安全
+/// （匹配位置一定是字符边界）。
+fn contains_key_with_boundary(haystack: &str, key: &str) -> bool {
+    if key.is_empty() {
+        return false;
+    }
+    haystack.match_indices(key).any(|(idx, _)| {
+        let before = haystack[..idx].chars().next_back();
+        let after = haystack[idx + key.len()..].chars().next();
+        !before.is_some_and(is_key_char) && !after.is_some_and(is_key_char)
+    })
+}
+
+fn is_key_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')
 }
 
 /// 小脑 `state` 装配：无图保持单键对象；有图切 OpenAI vision content parts。

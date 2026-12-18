@@ -70,9 +70,13 @@ const MAX_CALL_LEVELS: usize = 32;
 const MAX_EXPR_DEPTH: usize = 64;
 const MAX_FUNCTION_EXPR_DEPTH: usize = 32;
 /// 字符串 / 数组 / map 上限：脚本处理的是游戏状态，不是通用计算。
+///
+/// `MAX_MAP_SIZE` 从 512 提到 2048：部分游戏用 map 记录态势数据（格子 / 实体表），
+/// 512 键容易撞线导致策略静默降级。CPU 硬顶仍由 `MAX_OPERATIONS` 把持，这里放大
+/// 只影响内存与 `check_data_size` 的递归遍历量，量级仍在 KB / 微秒级。
 const MAX_STRING_SIZE: usize = 256 * 1024;
 const MAX_ARRAY_SIZE: usize = 4_096;
-const MAX_MAP_SIZE: usize = 512;
+const MAX_MAP_SIZE: usize = 2_048;
 /// `note()` 的保留键与条数上限。
 const NOTES_KEY: &str = "__notes";
 const MAX_NOTES: usize = 32;

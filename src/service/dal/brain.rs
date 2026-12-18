@@ -163,9 +163,10 @@ pub async fn judge_noul(
     };
 
     let call_started = std::time::Instant::now();
+    let request_timeout_ms = request.timeout_ms;
     let result = match tokio::time::timeout(
         timeout,
-        cerebellum_dao.decide(ctx.clone(), &provider, request),
+        cerebellum_dao.decide(ctx.clone(), &provider, request, request_timeout_ms),
     )
     .await
     {
@@ -573,6 +574,7 @@ impl BrainDal for BrainDalImpl {
                     )]),
                     timeout_ms: None,
                 };
+                let request_timeout_ms = request.timeout_ms;
                 let result = crate::service::dao::cerebellum::try_dao()
                     .ok_or_else(|| {
                         err!(
@@ -580,7 +582,7 @@ impl BrainDal for BrainDalImpl {
                             "cerebellum dao not initialized; cannot test decision provider"
                         )
                     })?
-                    .decide(ctx, &provider.po, request)
+                    .decide(ctx, &provider.po, request, request_timeout_ms)
                     .await?;
                 let noul = result
                     .answers
@@ -905,7 +907,12 @@ impl BrainDal for BrainDalImpl {
                 // `last_user_message` 裸键，而 7 个接入场景已全部改为 `context` 单键
                 // ⇒ 该路径永久空转、从未生效，已删除（生产行为零变化）。
                 let call_started = std::time::Instant::now();
-                let result = dao.decide(ctx.clone(), provider, req).await?;
+                // 每条请求带上自己的场景覆盖：整批共享的外层预算取 max，而 HTTP 层
+                // 必须按本条声明等——否则 provider 的短 timeout 会抢先断掉场景覆盖。
+                let request_timeout_ms = req.timeout_ms;
+                let result = dao
+                    .decide(ctx.clone(), provider, req, request_timeout_ms)
+                    .await?;
                 // 端到端耗时：从发起到拿到应答（含建连、TLS、等待与 JSON 解析）。
                 // 只有成功路径有值——`?` 之上失败/超时早已传播出 batch，
                 // 不会留下半截耗时，对应「调用失败不产生脏计数」。

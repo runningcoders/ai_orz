@@ -679,3 +679,35 @@ fn parse_tactic_pick_rejects_ambiguous_unknown_and_empty() {
     assert_eq!(parse_tactic_pick("game_action_fly", &options), None);
     assert_eq!(parse_tactic_pick("   ", &options), None);
 }
+
+#[test]
+fn parse_tactic_pick_uses_key_boundary_for_prefix_candidates() {
+    let options = BTreeMap::from([
+        ("game_action_move.up".to_string(), "向上".to_string()),
+        (
+            "game_action_move.up_long".to_string(),
+            "长按向上".to_string(),
+        ),
+        ("game_action_wait".to_string(), "等待".to_string()),
+    ]);
+    // 只提到长 key：短 key 是它的前缀，裸 contains 会误判成「两个候选都出现」。
+    assert_eq!(
+        parse_tactic_pick("我选 game_action_move.up_long。", &options),
+        Some("game_action_move.up_long".to_string())
+    );
+    // 只提到短 key：后接标点，边界成立。
+    assert_eq!(
+        parse_tactic_pick("我选 game_action_move.up。", &options),
+        Some("game_action_move.up".to_string())
+    );
+    // 前缀后仍是 key 字符 → 不是完整 key，不能算命中。
+    assert_eq!(
+        parse_tactic_pick("game_action_move.upgrade", &options),
+        None
+    );
+    // UTF-8 文本不能把匹配位置切在字符中间。
+    assert_eq!(
+        parse_tactic_pick("中文前缀 game_action_wait 中文后缀", &options),
+        Some("game_action_wait".to_string())
+    );
+}

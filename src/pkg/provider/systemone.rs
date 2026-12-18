@@ -76,6 +76,7 @@ pub(super) async fn think_fast(
     provider: &ModelProviderPo,
     state: Value,
     questions: BTreeMap<String, CerebellumQuestion>,
+    timeout_ms: Option<u64>,
 ) -> Result<ThinkFastResult> {
     if questions.is_empty() {
         return Err(err!(
@@ -95,7 +96,9 @@ pub(super) async fn think_fast(
     }
 
     let url = resolve_endpoint(provider)?;
-    let timeout_ms = resolve_timeout_ms(ctx, provider);
+    // 场景级覆盖 > provider 配置 > 全局缺省（与 DAL 的取值梯子同口径）。
+    // 只在场景没声明时才读 provider，避免「外层等 5s、内层 1.2s 先断」的假覆盖。
+    let timeout_ms = timeout_ms.unwrap_or_else(|| resolve_timeout_ms(ctx, provider));
     let body = CerebellumRequest {
         model: provider.model_name.clone(),
         state,
