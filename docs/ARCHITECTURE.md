@@ -410,7 +410,7 @@ Project + Task + Artifact 聚合
 | **Domain 层** | 100% ✅ | 完成 | 7 个领域全部完整实现（organization/hr/finance/message/runtime/project/system）；用户偏好双源沉淀（users.preferences + 图谱 user_preference tag） + 安全守卫 |
 | **适配层（Adapter）** | ~99% ✅ | 接近完成 | 8 大业务域 API 全部上线（organization/hr/finance/project/user/health/system/a2a 公开回调），含 AOP Producer（外部 WS 事件接入 + 轮询）；HTTP Handler / 公开回调 Handler / AOP Producer 同属适配层 |
 | **Consumer 层** | 100% ✅ | 完成 | 通用消费者框架 + Message Topic 三层分发；含调度器、Agent 循环、任务、消息、工具执行/日志/统计、思考轮次等 8 类消费者 |
-| **Frontend 层** | ~97% ✅ | 接近完成 | Dioxus Router + 41 条路由 + Tailwind CSS v4 + DaisyUI v5（30+ 主题），知识图谱 Canvas HUD 驾驶舱风格 + SVG 兜底，Workspace 对话机制 + HUD 流光提示，文档中心动态加载 design/plan/archive/wiki
+| **Frontend 层** | ~97% ✅ | 接近完成 | Dioxus Router + 41 条路由 + Tailwind CSS v4 + DaisyUI v5（30+ 主题），知识图谱 Canvas HUD 驾驶舱风格 + SVG 兜底，Workspace 对话机制 + HUD 流光提示，文档中心动态加载 docs/articles 文章 + docs/diagrams 架构图
 
 ---
 
