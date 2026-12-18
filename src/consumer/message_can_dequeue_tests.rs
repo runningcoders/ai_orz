@@ -61,12 +61,30 @@ fn reflex_ignores_busy_state() {
 }
 
 #[test]
-fn reflex_rejects_explicit_foreign_context() {
+fn reflex_routes_foreign_context_to_standard_lane() {
     let id = agent("reflex_foreign");
     cleanup(&id);
-    AgentRuntimeStateManager::global().enter_reflex(&id, None, None);
     let binding = ReflexContext::new("p1", "t1", "u1");
+    AgentRuntimeStateManager::global().enter_reflex(&id, None, None);
 
+    // 别的上下文的消息不进反射通路，走常规通路；常规通路空闲 → 放行（道间并行）
+    assert!(MessageConsumer::can_dequeue_for(
+        &id,
+        Some("p2"),
+        Some("t1"),
+        &AgentRuntimeStateManager::global(),
+        Some(&binding),
+    ));
+    assert!(MessageConsumer::can_dequeue_for(
+        &id,
+        Some("p1"),
+        Some("t2"),
+        &AgentRuntimeStateManager::global(),
+        Some(&binding),
+    ));
+
+    // 常规通路自己在忙时，常规通路的消息按常规槽门禁暂缓；反射上下文内的仍放行
+    AgentRuntimeStateManager::global().set_busy(&id, "m-std", None, None);
     assert!(!MessageConsumer::can_dequeue_for(
         &id,
         Some("p2"),
@@ -74,10 +92,10 @@ fn reflex_rejects_explicit_foreign_context() {
         &AgentRuntimeStateManager::global(),
         Some(&binding),
     ));
-    assert!(!MessageConsumer::can_dequeue_for(
+    assert!(MessageConsumer::can_dequeue_for(
         &id,
         Some("p1"),
-        Some("t2"),
+        Some("t1"),
         &AgentRuntimeStateManager::global(),
         Some(&binding),
     ));

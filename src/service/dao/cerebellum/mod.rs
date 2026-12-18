@@ -56,11 +56,15 @@ pub trait CerebellumDao: Send + Sync {
     ///
     /// 请求 model 取 `provider.model_name`（默认小脑模型标识不内建，
     /// 由 model_providers 记录本身承载）。`request.scene` 只用于观测与日志。
+    ///
+    /// `timeout_ms` 由调用方在 `request` 被消费前从 `DecisionRequest.timeout_ms` 取出，
+    /// 单列传入协议层，保证 HTTP 超时与 DAL 的外层整批超时用同一场景口径。
     async fn decide(
         &self,
         ctx: RequestContext,
         provider: &ModelProviderPo,
         request: DecisionRequest,
+        timeout_ms: Option<u64>,
     ) -> Result<DecisionCallResult>;
 }
 
@@ -89,6 +93,7 @@ impl CerebellumDao for SystemOneCerebellumDao {
         ctx: RequestContext,
         provider: &ModelProviderPo,
         request: DecisionRequest,
+        timeout_ms: Option<u64>,
     ) -> Result<DecisionCallResult> {
         let scene = request.scene;
         let (state, questions) = to_wire_request(request);
@@ -124,7 +129,7 @@ impl CerebellumDao for SystemOneCerebellumDao {
                 )
             })?;
         let result = protocol
-            .decide(ctx, &self.client, provider, state, questions)
+            .decide(ctx, &self.client, provider, state, questions, timeout_ms)
             .await?;
 
         let mut answers = DecisionAnswers::new();

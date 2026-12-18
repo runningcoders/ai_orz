@@ -5,6 +5,7 @@
 //! 写完，宿主只透传给输出事件与前端。
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -14,6 +15,7 @@ use super::brain_report::BrainReportState;
 use super::change_detector::{ReflexChange, ReflexChangeDetector};
 use super::decision_history::ReflexDecisionHistory;
 use super::hit_stats::ReflexHitStats;
+use super::script::ScriptAction;
 
 /// 一次反射决策的 trace 定位：会话 ID + 策略轮次 + 会话内决策轮次。
 ///
@@ -154,6 +156,12 @@ pub struct ReflexDecision {
     /// `#[serde(default)]` 兼容旧轨迹。
     #[serde(default)]
     pub action_keys: Vec<String>,
+    /// 脚本给各动作显式附带的参数覆盖（动作键 → JSON 对象）。
+    ///
+    /// 仅执行期用于与协议 binding 的基础 args 合并；不序列化进 trace / SSE，
+    /// 避免参数中的对局敏感值随决策帧外泄。
+    #[serde(skip)]
+    pub action_args: BTreeMap<String, Value>,
     /// 产生该动作的路径
     pub source: ReflexDecisionSource,
     /// 候选/置信度明细：脚本路径恒为空，仅兼容旧 trace 与 SSE 展示字段。
@@ -189,13 +197,34 @@ impl ReflexDecision {
     ///
     /// 候选/优先级恒为空；判据由脚本写进 `reason`，这里只搬运结果。
     pub fn from_script(action_keys: Vec<String>, needs_reflection: bool) -> Self {
-        let action_key = action_keys
+        let actions = action_keys
+            .into_iter()
+            .map(|action_key| ScriptAction {
+                action_key,
+                args: None,
+            })
+            .collect();
+        Self::from_script_actions(actions, needs_reflection)
+    }
+
+    /// 脚本直返动作组（含可选动作参数）。
+    pub fn from_script_actions(actions: Vec<ScriptAction>, needs_reflection: bool) -> Self {
+        let action_key = actions
             .first()
-            .cloned()
+            .map(|action| action.action_key.clone())
             .unwrap_or_else(|| TERM_ASK_BRAIN.to_string());
+        let action_keys = actions
+            .iter()
+            .map(|action| action.action_key.clone())
+            .collect();
+        let action_args = actions
+            .into_iter()
+            .filter_map(|action| action.args.map(|args| (action.action_key, args)))
+            .collect();
         Self {
             action_key,
             action_keys,
+            action_args,
             source: ReflexDecisionSource::Script,
             candidates: Vec::new(),
             ranked_candidates: Vec::new(),
@@ -234,6 +263,7 @@ impl ReflexDecision {
         Self {
             action_key: action_key.clone(),
             action_keys: vec![action_key],
+            action_args: BTreeMap::new(),
             source: ReflexDecisionSource::Cerebellum,
             candidates: ranked.iter().map(|(key, _)| key.clone()).collect(),
             ranked_candidates: ranked,
@@ -263,6 +293,7 @@ impl ReflexDecision {
         Self {
             action_key: action_key.clone(),
             action_keys: vec![action_key],
+            action_args: BTreeMap::new(),
             source: ReflexDecisionSource::Cerebellum,
             candidates: ranked.iter().map(|(key, _)| key.clone()).collect(),
             ranked_candidates: ranked,

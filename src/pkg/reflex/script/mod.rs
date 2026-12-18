@@ -13,8 +13,9 @@ pub mod engine;
 pub mod memory;
 
 pub use engine::{
-    DEFAULT_ASK_TIMEOUT_MS, MAX_ASK_TIMEOUT_MS, MIN_ASK_TIMEOUT_MS, ScriptError, ScriptOutput,
-    ScriptProgram, ScriptRoute, SharedModule, compile_module, memory_snapshot, restore_memory,
+    DEFAULT_ASK_TIMEOUT_MS, MAX_ASK_TIMEOUT_MS, MIN_ASK_TIMEOUT_MS, ScriptAction, ScriptError,
+    ScriptOutput, ScriptProgram, ScriptRoute, SharedModule, compile_module, memory_snapshot,
+    restore_memory,
 };
 pub use memory::{ScriptMemory, clear_session, memory_handle};
 
@@ -67,6 +68,7 @@ pub fn build_input(
             "poll_interval_ms": artifact.poll.as_ref().map(|poll| poll.interval_ms),
             "batch_size": signals.len(),
             "protocol": protocol_contract(artifact),
+            "match": &artifact.match_vars,
         },
         "actions": artifact.protocol_actions,
         "brain": brain.cloned().unwrap_or(Value::Null),

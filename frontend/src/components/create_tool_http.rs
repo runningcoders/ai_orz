@@ -9,6 +9,7 @@
 //! `validate_no_sensitive_template_keys` 同判（只能经凭据需求注入，D15）。
 
 use dioxus::prelude::*;
+use std::collections::BTreeMap;
 
 use crate::components::create_tool::{ToolBasicsState, validate_basics};
 use crate::components::credential_form::{
@@ -68,6 +69,8 @@ pub struct HttpToolFormState {
     pub blocked_domains: String,
     pub allow_local_network: bool,
     pub credential_requirements: Vec<CredentialRequirement>,
+    /// 对局变量请求头注入（JSON：header 名 → `{{match.<key>}}` 模板）
+    pub header_injections: String,
 }
 
 impl Default for HttpToolFormState {
@@ -83,8 +86,37 @@ impl Default for HttpToolFormState {
             blocked_domains: String::new(),
             allow_local_network: false,
             credential_requirements: Vec::new(),
+            header_injections: String::new(),
         }
     }
+}
+
+/// 解析对局变量注入 JSON 文本域（header_injections / env_injections 共用）
+///
+/// 空白 → 空 map；必须为「目标名 → 模板字符串」的 JSON 对象，并通过 common 单点校验。
+pub fn parse_match_injections(text: &str, field: &str) -> Result<BTreeMap<String, String>, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let value: serde_json::Value =
+        serde_json::from_str(trimmed).map_err(|e| format!("{} 不是合法 JSON: {}", field, e))?;
+    let map: BTreeMap<String, String> = serde_json::from_value(value).map_err(|_| {
+        format!(
+            "{} 必须是「目标名 → 模板字符串」的 JSON 对象（如 {{\"X-Token\": \"{{{{match.token}}}}\"}} 或 {{\"Authorization\": \"Bearer {{{{args.token}}}}\"}}）",
+            field
+        )
+    })?;
+    common::config::validate_injection_templates(field, &map)?;
+    Ok(map)
+}
+
+/// 把注入 map 反填为 JSON 文本域（空 map → 空串）
+pub fn match_injections_to_text(value: Option<&serde_json::Value>) -> String {
+    value
+        .filter(|value| !value.is_null())
+        .map(|value| serde_json::to_string(value).unwrap_or_default())
+        .unwrap_or_default()
 }
 
 /// 解析可选 JSON 文本域：空白返回 None，非法 JSON 返回错误信息
@@ -149,7 +181,7 @@ pub fn parse_status_codes(text: &str) -> Result<Option<Vec<u16>>, String> {
     Ok(Some(codes))
 }
 
-/// headers/query 模板文本中「敏感名且值不是纯动态」的 key 列表
+/// query 模板文本中「敏感名且值不是纯动态」的 key 列表
 /// （None = 无法判定：空白/非法 JSON/非对象）
 ///
 /// 与后端 `validate_no_sensitive_template_keys` 同源：名字可以敏感，值必须全部
@@ -172,7 +204,7 @@ pub fn find_static_secret_keys(text: &str) -> Option<Vec<String>> {
     )
 }
 
-/// headers/query 模板文本域的敏感名即时提示文案（None = 不提示）
+/// query 模板文本域的敏感名即时提示文案（None = 不提示）
 pub fn sensitive_keys_hint(text: &str) -> Option<String> {
     let keys = find_static_secret_keys(text)?;
     if keys.is_empty() {
@@ -184,7 +216,49 @@ pub fn sensitive_keys_hint(text: &str) -> Option<String> {
     ))
 }
 
-/// 提交期敏感名拦截（对齐后端 `validate_no_sensitive_template_keys`）
+/// headers 静态模板即时提示：敏感名写死 / 出现占位符（已改为纯静态，动态值走 Header 注入）
+pub fn header_template_hint(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(trimmed).ok()?;
+    let serde_json::Value::Object(object) = value else {
+        return None;
+    };
+    let mut sensitive = Vec::new();
+    let mut placeholders = Vec::new();
+    for (key, value) in &object {
+        if common::models::is_sensitive_credential_name(key) {
+            sensitive.push(key.clone());
+        }
+        if let serde_json::Value::String(text) = value
+            && (text.contains("{{") || text.contains("}}"))
+        {
+            placeholders.push(key.clone());
+        }
+    }
+    let mut parts = Vec::new();
+    if !sensitive.is_empty() {
+        parts.push(format!(
+            "敏感名 {} 禁止写死字面量，请改用 Header 注入或凭据需求",
+            sensitive.join("、")
+        ));
+    }
+    if !placeholders.is_empty() {
+        parts.push(format!(
+            "{} 使用了模板占位符；Headers 已不支持占位符，动态值请改用 Header 注入",
+            placeholders.join("、")
+        ));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(format!("⚠ {}", parts.join("；")))
+    }
+}
+
+/// 提交期敏感名拦截（对齐后端 `validate_no_sensitive_template_keys`，仅 query 模板）
 fn validate_no_sensitive_keys(
     field_name: &str,
     template: &Option<serde_json::Value>,
@@ -232,8 +306,11 @@ pub fn http_config_from_form(
 
         let headers = parse_optional_json(&action.headers, "headers")?;
         let query = parse_optional_json(&action.query, "query")?;
-        // 敏感名二次拦截（输入期已有即时提示，此处兜底）
-        validate_no_sensitive_keys("headers", &headers)?;
+        // headers 改为纯静态模板（禁止占位符 / 敏感名写死），与后端同源单点
+        if let Some(headers) = headers.as_ref() {
+            common::config::validate_static_header_templates(headers)?;
+        }
+        // query 敏感名二次拦截（输入期已有即时提示，此处兜底）
         validate_no_sensitive_keys("query", &query)?;
         let body = parse_optional_json(&action.body, "body")?;
         let parameters_schema = parse_parameters_schema(&action.parameters_schema)?;
@@ -269,6 +346,7 @@ pub fn http_config_from_form(
     // 凭据需求预校验（规范化后执行；HTTP 工具恒 HttpTool scope：仅 Header/Query）
     let requirements = normalize_requirements(form.credential_requirements.clone());
     validate_requirements_scoped(&requirements, CredentialRequirementScope::HttpTool)?;
+    let header_injections = parse_match_injections(&form.header_injections, "header_injections")?;
 
     let allowed_domains = parse_comma_list(&form.allowed_domains);
     let blocked_domains = parse_comma_list(&form.blocked_domains);
@@ -281,7 +359,7 @@ pub fn http_config_from_form(
         }
     };
 
-    Ok(common::config::HttpToolConfig {
+    let config = common::config::HttpToolConfig {
         actions,
         hints,
         timeout_ms,
@@ -299,7 +377,10 @@ pub fn http_config_from_form(
         },
         allow_local_network: Some(form.allow_local_network),
         credential_requirements: requirements,
-    })
+        header_injections,
+    };
+    common::config::validate_http_header_collisions(&config)?;
+    Ok(config)
 }
 
 /// 由已有 config 反填 HTTP 表单（详情页编辑入口；缺失字段 → 空串，由占位符提示缺省值）
@@ -367,6 +448,9 @@ pub fn http_form_from_config(config: Option<&serde_json::Value>) -> HttpToolForm
             .and_then(|object| object.get("credential_requirements"))
             .and_then(|value| serde_json::from_value(value.clone()).ok())
             .unwrap_or_default(),
+        header_injections: match_injections_to_text(
+            object.and_then(|object| object.get("header_injections")),
+        ),
     }
 }
 
@@ -492,7 +576,7 @@ pub fn HttpToolSubForm(mut form: Signal<HttpToolFormState>) -> Element {
             div { class: "mt-2 space-y-3",
                 for (idx, action) in actions_snapshot.iter().enumerate() {
                     {
-                        let headers_hint = sensitive_keys_hint(&action.headers);
+                        let headers_hint = header_template_hint(&action.headers);
                         let query_hint = sensitive_keys_hint(&action.query);
                         let action_label = if action.action.trim().is_empty() {
                             format!("子命令 #{}", idx + 1)
@@ -578,7 +662,7 @@ pub fn HttpToolSubForm(mut form: Signal<HttpToolFormState>) -> Element {
                                     }
                                 }
                                 div { class: "form-control",
-                                    label { class: "form-label", "Headers 模板（JSON，可选）" }
+                                    label { class: "form-label", "Headers（JSON，可选，纯静态字面量）" }
                                     textarea {
                                         class: "textarea textarea-bordered hud-input w-full font-mono text-xs",
                                         rows: 2,
@@ -722,6 +806,18 @@ pub fn HttpToolSubForm(mut form: Signal<HttpToolFormState>) -> Element {
                 value: "{form.read().hints}",
                 oninput: move |e| form.write().hints = e.value(),
             }
+        }
+        div { class: "form-control",
+            label { class: "form-label", "动态请求头注入（JSON，可选）" }
+            textarea {
+                class: "textarea textarea-bordered hud-input w-full font-mono text-xs",
+                rows: 2,
+                placeholder: r#"{{"X-Match-Token": "{{match.token}}"}}"#,
+                value: "{form.read().header_injections}",
+                oninput: move |e| form.write().header_injections = e.value(),
+            }
+            div { class: "text-xs opacity-60 mt-1",
+                "值模板支持 {{{{match.<key>}}}}（对局变量 artifact.match）与 {{{{args.<key>}}}}（本次工具调用入参，大脑直接调用时传动态值）；变量缺失或为空时忽略该请求头继续调用（不遮蔽真实报错）。敏感头只能在此注入或走凭据需求。" }
         }
 
         // ===== 凭据需求动态列表（HttpTool scope：Header/Query binding） =====
@@ -1123,22 +1219,68 @@ mod tests {
         assert!(err.contains("Authorization"), "unexpected: {err}");
     }
 
-    /// 敏感名 + 纯动态值必须放行（每局/每次可变的 cookie、csrf、临时 token）
+    /// Headers 已改为纯静态：不再支持 `{{args.x}}` 占位符
     #[test]
-    fn build_request_allows_dynamic_sensitive_headers() {
+    fn build_request_rejects_args_placeholder_in_headers() {
         let mut form = base_http();
-        form.actions[0].headers = r#"{"Cookie": "sid={{args.sid}}; X-CSRF-TOKEN={{args.csrf}}", "X-Suda-CSRF-Token": "{{args.csrf}}", "Authorization": "Bearer {{args.token}}"}"#.to_string();
-        build_http_create_request(&base_basics(), &form).expect("纯动态的敏感头必须放行");
+        form.actions[0].headers = r#"{"X-Api": "{{args.k}}"}"#.to_string();
+        let err = build_http_create_request(&base_basics(), &form).unwrap_err();
+        assert!(err.contains("header_injections"), "unexpected: {err}");
     }
 
-    /// 敏感名 + 字面量值仍然拒绝（长期密钥只能走凭据需求）
+    /// 动态敏感头改走 header_injections（`{{match.<key>}}` / `{{args.<key>}}` 注入）
+    #[test]
+    fn build_request_accepts_match_header_injections() {
+        let mut form = base_http();
+        form.actions[0].headers = r#"{"Content-Type": "application/json"}"#.to_string();
+        form.header_injections = r#"{"Authorization": "Bearer {{match.token}}", "Cookie": "sid={{match.sid}}; csrf={{match.csrf}}"}"#.to_string();
+        let req = build_http_create_request(&base_basics(), &form).expect("对局变量注入应放行");
+        let config = req.config.unwrap();
+        assert_eq!(
+            config["header_injections"]["Authorization"],
+            "Bearer {{match.token}}"
+        );
+
+        // 大脑直接调用：动态值经工具入参传入，header_injections 用 {{args.<key>}}
+        let mut args_form = base_http();
+        args_form.header_injections =
+            r#"{"Authorization": "Bearer {{args.token}}", "X-Trace": "{{match.match_id}}-{{args.trace}}"}"#.to_string();
+        let req = build_http_create_request(&base_basics(), &args_form).expect("入参动态头应放行");
+        assert_eq!(
+            req.config.unwrap()["header_injections"]["Authorization"],
+            "Bearer {{args.token}}"
+        );
+
+        // 敏感注入值混入字面量密钥仍拒绝
+        let mut bad = base_http();
+        bad.header_injections = r#"{"Cookie": "sid=abc123; csrf={{match.csrf}}"}"#.to_string();
+        assert!(build_http_create_request(&base_basics(), &bad).is_err());
+        // 其它命名空间占位符拒绝
+        let mut wrong_ns = base_http();
+        wrong_ns.header_injections = r#"{"X-Token": "{{env.token}}"}"#.to_string();
+        assert!(build_http_create_request(&base_basics(), &wrong_ns).is_err());
+
+        // 与静态 headers / 凭据 Header 重名（大小写不敏感）拒绝
+        let mut static_collision = base_http();
+        static_collision.actions[0].headers = r#"{"X-Test":"1"}"#.to_string();
+        static_collision.header_injections = r#"{"x-test":"{{match.id}}"}"#.to_string();
+        assert!(build_http_create_request(&base_basics(), &static_collision).is_err());
+
+        let mut credential_collision = base_http();
+        credential_collision.credential_requirements = vec![header_req()];
+        credential_collision.header_injections =
+            r#"{"Authorization":"Bearer {{match.token}}"}"#.to_string();
+        assert!(build_http_create_request(&base_basics(), &credential_collision).is_err());
+    }
+
+    /// 敏感名 + 字面量值仍然拒绝（长期密钥只能走凭据需求 / Header 注入）
     #[test]
     fn build_request_rejects_cookie_with_literal_value() {
         let mut form = base_http();
         form.actions[0].headers = r#"{"Cookie": "sid=abc123"}"#.to_string();
         let err = build_http_create_request(&base_basics(), &form).unwrap_err();
         assert!(err.contains("Cookie"), "unexpected: {err}");
-        assert!(err.contains("调用参数"), "unexpected: {err}");
+        assert!(err.contains("禁止写死字面量"), "unexpected: {err}");
     }
 
     #[test]
@@ -1162,6 +1304,21 @@ mod tests {
         .is_none());
         // 合法 JSON 无敏感 key → 不提示
         assert!(sensitive_keys_hint(r#"{"Content-Type": "application/json"}"#).is_none());
+        // headers 静态模板提示：敏感名写死 / 出现占位符都会提示
+        assert!(
+            header_template_hint(r#"{"X-Token": "v"}"#)
+                .unwrap()
+                .contains("X-Token")
+        );
+        assert!(
+            header_template_hint(r#"{"X-Test": "{{args.x}}"}"#)
+                .unwrap()
+                .contains("header_injections")
+                || header_template_hint(r#"{"X-Test": "{{args.x}}"}"#)
+                    .unwrap()
+                    .contains("Header 注入")
+        );
+        assert!(header_template_hint(r#"{"Content-Type": "application/json"}"#).is_none());
         // 空白 / 非法 JSON / 非对象 → 不提示（合法性由既有 JSON 校验负责）
         assert!(sensitive_keys_hint("   ").is_none());
         assert!(sensitive_keys_hint("{invalid").is_none());
@@ -1282,7 +1439,8 @@ mod tests {
             "allow_local_network": true,
             "credential_requirements": [
                 { "kind": "github_token", "binding": { "type": "header", "name": "authorization" } }
-            ]
+            ],
+            "header_injections": { "X-Match-Token": "{{match.token}}" }
         });
         let form = http_form_from_config(Some(&config));
         assert_eq!(form.actions.len(), 1);
@@ -1309,6 +1467,12 @@ mod tests {
         assert_eq!(form.blocked_domains, "internal.example.com");
         assert!(form.allow_local_network);
         assert_eq!(form.credential_requirements, vec![header_req()]);
+        assert!(
+            form.header_injections.contains("X-Match-Token")
+                && form.header_injections.contains("{{match.token}}"),
+            "{}",
+            form.header_injections
+        );
     }
 
     #[test]
@@ -1329,6 +1493,7 @@ mod tests {
         .unwrap();
         form.allow_local_network = true;
         form.credential_requirements = vec![header_req()];
+        form.header_injections = r#"{"X-Match-Token":"{{match.token}}"}"#.to_string();
 
         let json = serde_json::to_value(http_config_from_form(&form).unwrap()).unwrap();
         let back = http_form_from_config(Some(&json));

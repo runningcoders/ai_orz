@@ -69,10 +69,9 @@ impl MessageDomainImpl {
         //    `try_set_busy`，且后者可能被拒（占线）→ 消息退回 `Pending` 等待重试。
         //    因此库里的 `Processing` 只能说明「被领走过」，真正的在飞真相在
         //    `AgentRuntimeStateManager`（它持有 current_message_id）。
-        let busy_agent_id =
-            AgentRuntimeStateManager::global().find_busy_agent_by_message(message_id);
+        let busy_run = AgentRuntimeStateManager::global().find_busy_agent_by_message(message_id);
 
-        if let Some(agent_id) = busy_agent_id {
+        if let Some((agent_id, lane)) = busy_run {
             // 红线：撤回者不得是「正在处理这条消息的那个 Agent 自己」——
             // 那是「中断自己的思考」，语义属于 `cancel_thinking`；用撤回工具自断会
             // 把自己变成半截状态（消息已撤回、本轮仍在跑）。
@@ -85,7 +84,8 @@ impl MessageDomainImpl {
                 );
             }
 
-            let cancelled = AgentRuntimeStateManager::global().cancel_thinking(&agent_id);
+            // 按 run 归属的通路精确取消（不误伤另一条通路并行的 run）
+            let cancelled = AgentRuntimeStateManager::global().cancel_thinking_in(&agent_id, lane);
             self.message_dal
                 .update_status(ctx.clone(), message_id, MessageStatus::Recalled)
                 .await?;

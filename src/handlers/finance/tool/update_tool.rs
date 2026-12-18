@@ -14,7 +14,7 @@ use common::error::{Result, bail_err, err};
 #[register_handler_tool(
     id = "update_tool",
     name = "Update Tool",
-    description = "Update a custom tool's name, description, config, parameters schema, tags, or enabled state; only provided fields change. Built-in tools accept config edits only. Returns the updated tool detail; fails if the tool does not exist. config and parameters_schema MUST be JSON objects, never JSON-encoded strings (strings are repaired on write but do not rely on it).",
+    description = "Update a custom tool's name, description, config, parameters schema, tags, or enabled state; only provided fields change. Built-in tools accept config edits only. Returns the updated tool detail; fails if the tool does not exist. config and parameters_schema MUST be JSON objects, never JSON-encoded strings (strings are repaired on write but do not rely on it). config follows the create_tool contract, including HTTP header_injections / Shell env_injections dynamic templates and credential_requirements.",
     params = "common::api::UpdateToolRequest",
     tags = "admin"
 )]

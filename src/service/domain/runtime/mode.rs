@@ -153,12 +153,15 @@ impl RuntimeDomainImpl {
                 explicit.expect("needs_mode_switch 已校验显式上下文");
             let (runtime_state, current_message_id, runtime_task_id, runtime_project_id) =
                 match mgr.get(agent_id) {
-                    Some(info) => (
-                        runtime_state_label(&info.state).to_string(),
-                        info.current_message_id,
-                        info.task_id,
-                        info.project_id,
-                    ),
+                    Some(info) => {
+                        let snap = info.focus_snapshot();
+                        (
+                            runtime_state_label(&snap.state).to_string(),
+                            snap.current_message_id,
+                            snap.task_id,
+                            snap.project_id,
+                        )
+                    }
                     None => ("idle".to_string(), None, None, None),
                 };
             return Ok(RuntimeModeOutcome::SwitchRequired(ReflexSwitchConflict {
@@ -178,7 +181,11 @@ impl RuntimeDomainImpl {
                 .user_id()
                 .cloned()
                 .unwrap_or_else(|| "system".to_string());
-            Some(ReflexContext::new(project_id, task_id, user_id))
+            let organization_id = ctx.organization_id().cloned().unwrap_or_default();
+            Some(
+                ReflexContext::new(project_id, task_id, user_id)
+                    .with_organization_id(organization_id),
+            )
         } else if already {
             None
         } else {
@@ -197,20 +204,20 @@ impl RuntimeDomainImpl {
         );
         // 首次/重新进入时先载入现有产物：快照刷新已改为事件驱动，进程重启后
         // 不会再有「轮询发现文件存在」这次机会，这里补一次初始加载（幂等，内容没变不替换）。
-        // 放在 enter_reflex 之后：加载失败的通知只发给「当前处于反射模式」的 Agent。
-        // 有任务上下文时按任务产物加载（权威源），否则回退工作区暂存。
-        match (&project_id, &task_id) {
+        // ⚠️ 入口加载走静默失败：首次尚无产物是正常初始态，不自动拉起大脑思考；
+        // 运行期产物更新失败仍由事件消费者路径通知大脑修正。
+        let scope = match (&project_id, &task_id) {
             (Some(project_id), Some(task_id)) => {
-                let scope = crate::models::reflex_artifact::ReflexArtifactScope {
+                Some(crate::models::reflex_artifact::ReflexArtifactScope {
                     project_id: project_id.clone(),
                     task_id: task_id.clone(),
-                };
-                ReflexHost::global()
-                    .refresh_artifact_scoped(&ctx, agent_id, &scope)
-                    .await;
+                })
             }
-            _ => ReflexHost::global().refresh_artifact(&ctx, agent_id).await,
-        }
+            _ => None,
+        };
+        ReflexHost::global()
+            .refresh_artifact_on_entry(&ctx, agent_id, scope.as_ref())
+            .await;
         log_info!(
             &ctx,
             "enter_reflex",
@@ -249,6 +256,16 @@ impl RuntimeDomainImpl {
         // 会把这条追加进下一轮，没在跑就起一个 worker；退出状态不打断已启动思考。
         if changed {
             let review_ctx = review_ctx_for_agent(agent_id, binding.as_ref());
+            // 会话绑定可能缺失/来自无组织信息的恢复会话：用退出请求 ctx 兜底，
+            // 否则复盘回复落库 organization_id 仍为空，刷新后不可见。
+            let review_ctx = if review_ctx.organization_id().is_none() {
+                review_ctx
+                    .to_builder()
+                    .try_organization_id(ctx.organization_id().cloned())
+                    .build()
+            } else {
+                review_ctx
+            };
             ReflexHost::global().enqueue_guidance(
                 &review_ctx,
                 agent_id,
@@ -321,6 +338,9 @@ fn review_ctx_for_agent(
             .user_id(binding.user_id.clone())
             .project_id(binding.project_id.clone())
             .task_id(binding.task_id.clone());
+        if !binding.organization_id.is_empty() {
+            builder = builder.organization_id(binding.organization_id.clone());
+        }
     }
     builder.build()
 }

@@ -1,18 +1,17 @@
 //! Handler: GET /api/v1/hr/agents/runtime-list - 查询运行中 Agent 列表
 
+use crate::handlers::hr::agent::runtime_dto;
 use crate::pkg::RequestContext;
 use crate::service::domain::runtime::domain;
 use ai_orz_macros::{generate_http_handler, register_handler_tool};
-use common::api::{
-    RuntimeListRequest, RuntimeListResponse, RuntimeStatusResponse, ThinkRuntimeInfo,
-};
+use common::api::{RuntimeListRequest, RuntimeListResponse, RuntimeStatusResponse};
 use common::error::Result;
 
 /// 查询运行中 Agent 列表（支持按 state/task_id/project_id 过滤）
 #[register_handler_tool(
     id = "list_runtime_agents",
     name = "List Running Agents",
-    description = "List all agents' runtime states (idle/busy/resting) with the same thinking snapshot detail as get_runtime_status, filterable by state, task_id, or project_id. Use it to see which agents are busy or working on a specific task; for a single agent query it by id with get_runtime_status.",
+    description = "List all agents' runtime overviews (same fields as get_runtime_status, including per-lane states). Filterable by aggregate runtime state (busy when either lane is running), or by task_id/project_id matched on any lane. Each item's top-level state follows its attention-focus lane; check `lanes` for the full per-lane breakdown (a background lane may be busy while the focus lane is idle). Use it to see which agents are busy or working on a specific task; for a single agent query it by id with get_runtime_status.",
     params = "common::api::RuntimeListRequest",
     tags = "collaboration,query"
 )]
@@ -31,42 +30,8 @@ pub async fn runtime_list(
     let items: Vec<RuntimeStatusResponse> = agents
         .into_iter()
         .map(|(agent_id, info)| {
-            let state_str = match info.state {
-                common::enums::AgentRuntimeState::Idle => "idle",
-                common::enums::AgentRuntimeState::Busy => "busy",
-                common::enums::AgentRuntimeState::Resting => "resting",
-            };
-            let think_runtime = info.think_runtime.as_ref().map(|tr| {
-                let snap = tr.snapshot();
-                ThinkRuntimeInfo {
-                    trace_id: snap.trace_id,
-                    scene: snap.scene.as_str().to_string(),
-                    round: snap.round,
-                    max_rounds: snap.max_rounds,
-                    tokens_input: snap.tokens_input,
-                    tokens_output: snap.tokens_output,
-                    total_tokens: snap.total_tokens,
-                    tool_call_count: snap.tool_call_count,
-                    status: match snap.status {
-                        crate::pkg::agent_runtime_state::ThinkStatus::Thinking => "thinking",
-                        crate::pkg::agent_runtime_state::ThinkStatus::Cancelled => "cancelled",
-                        crate::pkg::agent_runtime_state::ThinkStatus::Finished => "finished",
-                    }
-                    .to_string(),
-                    started_at: snap.started_at,
-                    last_updated_at: snap.last_updated_at,
-                }
-            });
-            RuntimeStatusResponse {
-                agent_id,
-                state: state_str.to_string(),
-                mode: info.mode.as_str().to_string(),
-                current_message_id: info.current_message_id,
-                task_id: info.task_id,
-                project_id: info.project_id,
-                state_started_at: info.state_started_at,
-                think_runtime,
-            }
+            let view = info.status_view();
+            runtime_dto::status_response(&agent_id, &view)
         })
         .collect();
 

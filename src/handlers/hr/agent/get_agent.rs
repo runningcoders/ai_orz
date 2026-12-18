@@ -123,29 +123,31 @@ pub async fn get_agent(ctx: RequestContext, params: GetAgentRequest) -> Result<G
         })
     };
 
-    // 从 runtime_info 读取运行时状态
+    // 从 runtime_info 读取运行时状态（聚合口径：状态取任一通路忙碌，上下文取活跃通路）
+    let active_snap = agent
+        .runtime_info
+        .as_ref()
+        .map(|info| info.active_snapshot());
     let (runtime_state, current_message_id, current_task_id, current_project_id) =
-        match &agent.runtime_info {
-            Some(info) => (
-                info.state as i32,
-                info.current_message_id.clone(),
-                info.task_id.clone(),
-                info.project_id.clone(),
+        match &active_snap {
+            Some(snap) => (
+                snap.state as i32,
+                snap.current_message_id.clone(),
+                snap.task_id.clone(),
+                snap.project_id.clone(),
             ),
             None => (AgentRuntimeState::Idle as i32, None, None, None),
         };
 
     // 上下文长度：最近一次 LLM 调用的 prompt token 数（纯内存，未思考过为 None）
-    let context_length = agent
-        .runtime_info
+    let context_length = active_snap
         .as_ref()
-        .map(|info| info.context_length)
+        .map(|snap| snap.context_length)
         .filter(|v| *v > 0);
     // 压缩阈值：与 ContextOverflowPolicy 同源，原始值直出（百分比由前端算）
-    let context_length_threshold = agent
-        .runtime_info
+    let context_length_threshold = active_snap
         .as_ref()
-        .map(|info| info.context_length_threshold)
+        .map(|snap| snap.context_length_threshold)
         .filter(|v| *v > 0);
 
     // 装配 Agent 工具/技能扁平列表（后端只保证「去重后的实体全集」，

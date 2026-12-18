@@ -11,13 +11,15 @@ use common::api::{
     AgentListItem, ProjectListItem, SceneProjectionResponse, WorkspaceMetricsResponse,
 };
 
+use crate::components::runtime_badge::runtime_badge_i32;
 use crate::components::workspace_graph::WorkspaceView;
-use crate::utils::number::{format_compact_count, format_decimal};
-use crate::utils::status::{agent_runtime_badge, project_status_badge, tag_chip};
-
-use super::helpers::{
-    agent_runtime_label, filter_active_class, project_status_label, runtime_metric,
+use crate::utils::agent_runtime::{
+    runtime_state_dot_class, runtime_state_matches, runtime_state_text_class,
 };
+use crate::utils::number::{format_compact_count, format_decimal};
+use crate::utils::status::{project_status_badge, tag_chip};
+
+use super::helpers::{filter_active_class, project_status_label, runtime_metric};
 
 /// 顶部状态栏（玻璃，悬浮顶部）
 ///
@@ -59,6 +61,9 @@ pub fn top_bar(
     };
     let queue_backlog = m.queue_backlog;
     let queue_backlog_label = format_compact_count(queue_backlog);
+    let busy_dot = runtime_state_dot_class("busy");
+    let resting_dot = runtime_state_dot_class("resting");
+    let busy_text = runtime_state_text_class("busy");
 
     rsx! {
         div { class: "absolute top-3 left-3 right-3 z-10 hud-glass rounded-xl px-4 py-2 flex items-center gap-4 flex-wrap",
@@ -77,8 +82,8 @@ pub fn top_bar(
                     div { class: "text-lg font-semibold text-secondary", "{active_project_count}" }
                 }
                 div { class: "text-center",
-                    div { class: "text-xs text-base-content/60", "忙碌" }
-                    div { class: "text-lg font-semibold text-error", "{busy_agent_count}" }
+                    div { class: "text-xs text-base-content/60", "思考中" }
+                    div { class: "text-lg font-semibold {busy_text}", "{busy_agent_count}" }
                 }
                 if let Some(total) = attention_total {
                     div { class: "text-center",
@@ -94,10 +99,10 @@ pub fn top_bar(
             // 运行中 Agent 实时状态
             div { class: "flex items-center gap-3 text-xs",
                 span { class: "flex items-center gap-1",
-                    span { class: "w-2 h-2 rounded-full bg-warning" } "思考 {busy_n}"
+                    span { class: "w-2 h-2 rounded-full {busy_dot}" } "思考 {busy_n}"
                 }
                 span { class: "flex items-center gap-1",
-                    span { class: "w-2 h-2 rounded-full bg-error" } "休息 {rest_n}"
+                    span { class: "w-2 h-2 rounded-full {resting_dot}" } "休息 {rest_n}"
                 }
                 // 投影断流：显式提示数据停在上一拍，不假装还在更新
                 if stale {
@@ -270,8 +275,8 @@ pub fn agent_panel(
         .iter()
         .filter(|a| match ra_filter.as_deref() {
             None => true,
-            Some("busy") => a.runtime_state == 2,
-            Some("resting") => a.runtime_state == 1,
+            Some("busy") => runtime_state_matches(a.runtime_state, "busy"),
+            Some("resting") => runtime_state_matches(a.runtime_state, "resting"),
             _ => true,
         })
         .count();
@@ -329,8 +334,8 @@ pub fn agent_panel(
                 div { class: "flex-1 overflow-y-auto divide-y divide-base-200",
                     for a in agents.iter().filter(|a| match ra_filter.as_deref() {
                         None => true,
-                        Some("busy") => a.runtime_state == 2,
-                        Some("resting") => a.runtime_state == 1,
+                        Some("busy") => runtime_state_matches(a.runtime_state, "busy"),
+                        Some("resting") => runtime_state_matches(a.runtime_state, "resting"),
                         _ => true,
                     }) {
                         {
@@ -356,8 +361,8 @@ pub fn agent_panel(
                                         div { class: "flex items-center gap-1 min-w-0",
                                             span { class: "text-sm font-medium truncate", "{a.name}" }
                                         }
-                                        span { class: "ml-2 flex-shrink-0 {agent_runtime_badge(a.runtime_state)}",
-                                            "{agent_runtime_label(a.runtime_state)}"
+                                        div { class: "ml-2 flex-shrink-0",
+                                            { runtime_badge_i32(a.runtime_state) }
                                         }
                                     }
                                     div { class: "text-xs text-base-content/60 mt-1",

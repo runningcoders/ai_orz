@@ -33,6 +33,7 @@
 | **决策逻辑** | **动态脚本 `script.rhai`** | 脚本自己解析游戏输出、返回结构化决策；**所有判断都显式写在脚本里**，框架不提供隐式兜底 |
 | 动作 → 输入 | `game.protocol.json` | 产出 IDL |
 | 状态拉取 | `artifact.json.poll` | 声明工具 / 初始间隔 / 信号形状 |
+| 对局变量 | `artifact.json.match` | 扁平字符串 map（对局标识 / 校验 token 等），随产物刷新；脚本用 `input.context["match"]` 读（Rhai 里 `match` 是保留字），工具按 `header_injections` / `env_injections` 注入 |
 | 外部工具 | 平台工具 `tool:<name>` | 只按全局唯一 name 引用 |
 
 一句话：**「怎么玩」在外部，「怎么解析、怎么想、怎么翻译」在脚本；框架只定输入输出协议。**
@@ -46,7 +47,7 @@
 | `reflex.script.rhai`（**脚本长期源**） | `script.rhai`（**决策主路径**） | Agent 写 | 写技能时联动落库；写运行态后重注册索引生效 |
 | `reflex.script`（声明：**一行**脚本资产 id） | —— | 写 `reflex.script.rhai` 时框架同步 | 建技能时必带 |
 | `game.protocol.json`（IDL） | `protocol.json`（只读快照） | **框架自动编译** | 协议变更事件 / 重新发布 |
-| `artifact.json`（索引） | 任务产物 `reflex-artifact` | Agent 写 + 注册 | 注册即触发编译发布 |
+| `artifact.json`（索引 + 当前对局变量） | 任务产物 `reflex-artifact` | Agent 写 + 注册 | 注册即触发编译发布 / 快照刷新 |
 
 > 旧版 `reflex.ruleset` / `reflex.ruleset.json` / `ruleset.json` **已完全移除**，运行时不再读取；存量技能必须把逻辑迁移进 `reflex.script.rhai` 并删除旧声明。
 
@@ -145,6 +146,10 @@ input = #{
       version: 1,
       state: #{ root_pointer: "/stdout", fields: [ /* name/path/label/semantic/volatile */ ] },
       batch: #{ tool: "...", op_template: "act:batch:{actions}", separator: ",", max_actions: 8 }
+    },
+    match: #{                 // artifact.json 的 match 扁平字符串 map；未填为 #{}
+      match_id: "m-42",
+      token: "per-match-token"
     }
   },
   actions: [ "..." ],         // 协议允许的动作键，等价于 context.protocol_actions
@@ -154,12 +159,14 @@ input = #{
 
 ⚠️ **framework ↔ script 是批量接口**：`signals` 是完整输入，`signal` 只是最新帧别名；小脑介入时回滚 `mem_*` 后重放的是**同一批帧**，不是只重放最新一帧。输出 `actions` 是**列表**，由协议 `batch` 决定一次提交还是按 `bindings` 逐条单发。`context.protocol.state` 里的字段路径相对 `payload`（或 `root_pointer` 指向的位置），脚本按声明取字段，不靠猜信封结构；`volatile` 字段仍可进 `mem_*`，但不要拿来做场景键。
 
+⚠️ **对局变量（`context["match"]`）**：来自 `artifact.json.match`（扁平字符串 map，随产物快照刷新）。新一局 / 新一轮由大脑更新 artifact.json 后，脚本自己按 `context["match"]` 里的对局标识（如 `match_id`）判断是否清理 `mem_*` 记忆——框架不代清（上下局可能有关联）。工具调用时的 header / env 注入也取同一份 `match`，按工具配置的 `{{match.<key>}}` 模板渲染；脚本与工具调用看到的永远同一份 `match`。**业务参数**由脚本从 `context["match"]` / 信号里构造后放进动作 `args`（工具配置保持静态，不再往 url/query/body 里写 `{{match.*}}`）；鉴权 token 等传输层凭据仍走 header/env 注入，不要塞进 `args`。⚠️ Rhai 里 `match` 是保留字，不能用点号访问，脚本必须写 `input.context["match"]["match_id"]`（或先 `let m = input.context["match"]; m["match_id"]`）。
+
 输出（字段均可选，除 `route` 与 `act` 的 `actions`）：
 
 | 字段 | 含义 |
 |---|---|
 | `route` | `act`（缺省）/ `cerebellum` / `tactic` / `brain` / `wait` |
-| `actions` / `action` | 动作组（协议 action_key）。`route=act` 必填；`cerebellum` / `tactic` / `brain` 时是**兜底动作**（超时 / 不可用 / 超上限就执行它） |
+| `actions` / `action` | 动作组（协议 action_key）。`actions` 项可以是字符串，也可以是 `#{ action: "key", args: #{ ... } }`；`action` 是单值简写（不带 args）。`route=act` 必填；`cerebellum` / `tactic` / `brain` 时是**兜底动作**（超时 / 不可用 / 超上限就执行它） |
 | `reason` | 本次判据，写入 trace |
 | `ask` | 你要问模型的问题 + 回答它所需的**关键上下文**。`cerebellum` / `tactic` / `brain` 时使用，长度由你自己控（框架只拼玩法手册和 game_id） |
 | `timeout_ms` | **只约束小脑**（`route=cerebellum`）：等它多久（毫秒），缺省 3000，钳在 800~5000。实时游戏调低；战术脑 / 大脑是大模型，不受此值限制 |
@@ -177,8 +184,10 @@ input = #{
 | `input.signals[]` / `input.signal` | 一拍积压的全部帧（旧→新）/ 最新帧别名 | 一次 `decide` 看完整批；小脑重放也是同一批；不要假设逐帧调用 |
 | `context.game_id` | 技能 name / `game.protocol.json.game_id` | 大小写不敏感相等；不一致协议会被跳过 |
 | `context.protocol.state` / `batch` | `game.protocol.json` 的 `state` / `batch` 段 | 字段路径与批量提交约定由协议声明，框架不替脚本解析 payload |
+| `context["match"]` | `artifact.json.match` | 扁平字符串 map；脚本按其中的对局标识自行决定是否清 `mem_*`，框架不自动重置记忆 |
 | `context.protocol_actions` / 顶层 `actions` | `game.protocol.json.bindings` 的 key | 动作白名单的唯一来源，脚本不要自己造 key |
 | `output.actions` / `output.action` | 同上动作键 | 每批校验；协议外 key、元动作哨兵一律拒绝并上报大脑 |
+| 动作项的 `args` | 协议 binding 对应工具步骤的入参 | 必须是 map；与 binding 基础 args 合并（脚本同名键优先），要求该动作 binding **恰好一个工具步骤**（多步骤无法确定合并目标，会被拒绝并降级大脑）；含带参动作时整组逐条单发、不走 `batch`；类型原样传 JSON（数字不转字符串） |
 | `output.ask` / `options` / `confidence` | 小脑 / 战术脑（`route=cerebellum` / `tactic`） | `ask` 写清要判什么 + 你已解析出的关键上下文，不要再让框架猜 payload 字段 |
 | `output.scene` / `brain_reason` | 大脑去重（`route=brain`） | `flow`=开局/匹配/结算，`strategy`=策略失效 |
 | `output.poll_interval_ms` | `artifact.json.poll.interval_ms`（初始基线） | 运行期覆盖基线；`0`=暂停；下限 100ms |
@@ -391,19 +400,84 @@ if frame_lib::seen_before("last_frame") {
     "tool_name": "<取数工具全局名>",
     "args": { "<平台参数名>": "<平台定义的值>" },
     "interval_ms": 1000,
-    "signal": { "source": "game", "kind": "state" },
+    "signal": { "source": "game", "kind": "state", "payload_pointer": "/body/state" },
     "enabled": true
+  },
+  "match": {
+    "match_id": "<本局/本轮对局标识>",
+    "token": "<对局校验 token>"
   }
 }
 ```
 
 - `skills` 是技能 **name** 列表；为空时回退用 `game_id` 当技能名。`game_id` 与 `skills` 至少一个非空。
-- `poll.args` 是**直接传给外部取数工具的参数**，内容由平台决定。
+- `poll.args` 是**直接传给外部取数工具的参数**，内容由平台决定；`poll.signal.payload_pointer` 用 JSON Pointer 从工具结果抠 `payload`（缺省取整个结果）。
+- **poll 属于任务产物**：由专注模式绑定的 `reflex-artifact` 驱动会话节拍；完整控制流（写产物 → 绑定任务重新注册 → 热更新 / 暂停 / 恢复）见 §3.4.2。
+- `match` 是**本轮对局变量**（扁平字符串 map）：开局 / 每轮由旁路大脑写入 `artifact.json` 并重新注册；不参与 `build` 计算（变更不会重置脚本 `mem_*` 记忆），脚本通过 `input.context["match"]` 自主判断是否切局清状态；工具侧通过 `header_injections` / `env_injections` 的 `{{match.<key>}}` 模板取值注入。含 token 等敏感值时不要写进 `manual.md` / 脚本日志。
 - ⚠️ `payload_pointer` 只做**粗取数**：挑出状态根那一坨；字段级解析交给脚本。
 - `reflection` / `manual_draft` 只供复盘参考，**不参与快判**。
 - `build` 与三份正文是宿主内存字段，不写进 JSON。
-- **不再需要 `poll_tune`**：拉取节奏由脚本 `poll_interval_ms` 直接控制；`poll.interval_ms` 只是初始基线。
-- `poll` 可选：低频场景（私信 / 游戏内消息）不填，靠消息投递驱动。
+- **不再需要 `poll_tune`**：拉取节奏由脚本 `poll_interval_ms` 直接控制会话内存节拍；`poll.interval_ms` 只是初始基线（不持久化脚本覆盖，见 §3.4.2）。
+- `poll` 可选：低频场景（私信 / 游戏内消息）不填或 `enabled: false`，靠消息 / 外部信号驱动。
+
+### 3.4.1 工具侧动态注入（对局变量 / 调用入参）
+
+HTTP / Shell 自建工具在配置里声明动态注入（目标名 → 模板，同一工具级别生效）：
+
+```json
+// HTTP 工具：注入请求头（敏感头只能走这里或 credential_requirements）
+"header_injections": {
+  "X-Match-Token": "{{match.token}}",
+  "Authorization": "Bearer {{match.token}}",
+  "X-Call-Token": "{{args.token}}"
+}
+
+// Shell 工具：注入子进程环境变量
+"env_injections": {
+  "GAME_MATCH_TOKEN": "{{match.token}}",
+  "GAME_MATCH_ID": "{{match.match_id}}",
+  "CALL_TOKEN": "{{args.token}}"
+}
+```
+
+- 模板支持两种命名空间（可混用、可带字面量 scheme / 前缀）：
+  - `{{match.<key>}}`：运行时从对局变量 `artifact.match`（`RequestContext::match_vars`）取值，脚本动作与大脑调用都生效；
+  - `{{args.<key>}}`：运行时从本次工具调用入参取值（仅标量），**大脑直接调用工具时**用它传动态值（如刚拿到的临时 token / 房间号），无需先写回 `artifact.match`。
+- `headers` 静态模板已**不支持** `{{args.x}}` 占位符，`url` / `query` / `body` / `args_template` 仍用 `{{args.x}}`。
+- HTTP `body` 模板里字符串值若**正好是单个 `{{args.<key>}}`**，会原样保留该参数的 JSON 类型（数字 / 布尔 / 对象 / 数组 / null）；混排文本（如 `"room-{{args.id}}"`）、`url`、`query`、Shell `args_template` 始终渲染为字符串。
+- HTTP `header_injections`：同一工具的不同子命令不一定都需要完整的头集合，变量缺失 / 为空时**忽略该注入头**继续请求，让下游真实报错暴露出来（如 401 / 参数错误）；Shell `env_injections` 仍缺失即调用失败。若请求因缺少该头被下游拒绝，再检查 `artifact.json.match` 是否已写入该键或本次调用入参是否带该字段。
+- 敏感目标名（authorization / cookie / token / secret / password）的值必须全部由 `{{match.*}}` / `{{args.*}}` 占位符组成，不得混入字面量密钥；长期密钥仍走 `credential_requirements`。
+
+### 3.4.2 节拍器 poll：通过专注模式绑定的任务产物控制
+
+专注模式（Reflex）进入时已经绑定一个任务（`project_id` + `task_id`），**本会话的产物作用域就是这个任务**；大脑提示词里的【当前任务上下文】给的就是这两个 id。poll 不是独立配置，它和脚本 / 手册 / `match` 一样，都是**任务产物 `reflex-artifact` 的一部分**。
+
+#### 控制流（写产物 → 绑定任务重新注册 → 宿主刷新 → poll 生效）
+
+1. `fs_write` 写 `reflex/artifact.json`（顶层 `game_id` / `skills` / `poll` / `match`）以及 `manual.md` / `game_manual.md` / `script.rhai`。工作区 `reflex/` 只是暂存，**不会自己驱动会话**。
+2. 调 `register_artifact_from_path(source_path="work/reflex/artifact.json", name="reflex-artifact", project_id=<绑定任务 project_id>, task_id=<绑定任务 task_id>)`——两个 id 直接抄【当前任务上下文】，不要另查、换成别的项目/任务，也不要省略 `task_id`。
+3. 框架把工作区正文 + 编译出的 `protocol.json` 发布为该任务下的任务产物（`reflex-manual` / `reflex-game-manual` / `reflex-script` / `reflex-protocol`，索引为 `reflex-artifact`），再从任务产物重载、编译脚本、刷新宿主的 `poll` 配置与策略就绪状态。
+4. 会话 poll 循环只有在**策略脚本编译就绪且 `poll` 可执行**时才拉取：
+   - `script.rhai` 非空且编译通过（`strategy_ready=true`）；新任务产物为空或脚本编译失败时 `strategy_ready=false`，poll 不启动——先修产物再重新注册。
+   - `poll.enabled == true`、`poll.tool_name` 非空、`poll.interval_ms > 0`；有效间隔钳在 100~60000ms。
+5. 之后**任何 poll 变化**（换 `tool_name`、改 `args`、改 `signal.source/kind/payload_pointer`、开关 `enabled`、基线 `interval_ms`、同批写 `match`）都走同一条路：改 `reflex/artifact.json` → 用同一绑定任务重新注册 `reflex-artifact`。发布成功**立即热更新**会话节拍（无需重启会话）；发布失败 / 脚本编译失败会保留上一版可用快照与旧节拍。
+   - 暂停：`enabled: false` 或 `interval_ms: 0` 后重新注册；恢复：改回 `enabled: true` 且 `interval_ms > 0` 再重新注册。
+   - 低频场景（私信 / 游戏内消息）不需要 poll：不写 `poll` 或 `enabled: false`，靠消息 / 外部信号驱动。
+   - `poll.tool_name` 写工具**全局唯一 name**（不是运行时 id），工具须提前在常规模式建好、挂 `reflex` tag 并绑定给本 Agent；`poll.args` 原样传给该工具。
+   - `poll.signal.source` / `kind` 是脚本侧事实键；`poll.signal.payload_pointer` 是 JSON Pointer（如 `/body/state`），从工具结果里抠出 `payload`，缺省取整个工具结果。工具失败 / pointer 未命中 → 本拍跳过、不产信号（不影响会话，外部信号仍可入队）。
+
+#### 运行期脚本调速（不持久化）
+
+- 脚本 `decide` 每拍可返回 `poll_interval_ms`（`0` = 暂停，下限 100ms）：它只**直接改当前会话内存里的节拍**，保留工具 / 入参 / 开关 / pointer 不变，**不回写 `artifact.json`、不持久化**，也不需要旧的 `poll_tune`。
+- 阶段节奏（登录 → 匹配 → 加载 → 对局 → 结算）由脚本用 `mem_*` 记住阶段并返回不同 `poll_interval_ms`；需要把某个节奏作为长期基线 / 新会话初始值时，写进 `artifact.json.poll.interval_ms` 并重新注册（重新发布会用新基线覆盖会话内存节奏）。
+- 退出 / 重进专注模式后，会话按**任务产物里的 `poll`** 重新初始化基线；`match` 也随同一次注册刷新，供脚本 `input.context["match"]` 与工具 `{{match.*}}` 注入使用。
+
+#### 误用自检
+
+- 只 `fs_write` 了 `artifact.json` 没重新注册 → 会话仍按旧任务产物跑，poll 不会变。
+- 注册到了别的 project / task，或省略了 `task_id` → 产物事件找不到绑定任务，刷新不会命中所属会话。
+- `script.rhai` 为空 / 编译失败 → 发布被拒或策略未就绪，poll 不会启动（先看返回原因与诊断矩阵）。
+- 把 `poll_interval_ms` 当成持久化配置 → 重启 / 重新发布后回到 `artifact.json.poll.interval_ms`。
 
 ### 3.5 视觉输入
 
@@ -424,9 +498,9 @@ if frame_lib::seen_before("last_frame") {
    2. `update_skill(category=reflex_manual)`（纯类目切换，允许暂不带脚本声明）。
    3. `update_skill_file_content("reflex.script.rhai", <源码>)` —— 框架编译后落脚本资产 `<game_id>.script`，并自动回写 `reflex.script` 声明；编译失败会拒绝落库。
    4. `update_skill_file_content("game.protocol.json", ...)`；最后 `install_skill_to_agent` 装给目标 Agent。
-7. **写运行态产物**：`manual.md`、`game_manual.md`、`script.rhai`、`artifact.json` 写到 `work/reflex/`；`artifact.skills` 指向具体游戏技能 name。脚本可直接从技能 `reflex.script.rhai` 复制一份改。
-8. **注册发布**：`register_artifact_from_path(source_path="work/reflex/artifact.json", name="reflex-artifact", project_id, task_id)`。这一步才会编译 `protocol.json`、发布其余任务产物并重载快照；脚本编译失败会拒绝替换并返回原因。
-9. **验证闭环**：`protocol_actions` 非空 → poll 有信号 → 脚本 `route=act` 出动作 → 动作执行 → 状态变化；再看 trace 里的 route / reason / memory。需要换策略就改 `script.rhai` 再注册。
+7. **写运行态产物**：`manual.md`、`game_manual.md`、`script.rhai`、`artifact.json` 写到 `work/reflex/`；`artifact.skills` 指向具体游戏技能 name；开局 / 每轮把对局标识、校验 token 等写进 `artifact.match`，并在工具配置里用 `header_injections` / `env_injections` 声明注入。脚本可直接从技能 `reflex.script.rhai` 复制一份改。
+8. **注册发布**：`register_artifact_from_path(source_path="work/reflex/artifact.json", name="reflex-artifact", project_id=<绑定任务 project_id>, task_id=<绑定任务 task_id>)`（id 抄【当前任务上下文】）。这一步才会编译 `protocol.json`、发布其余任务产物、重载快照并**热更新会话 poll 配置**（见 §3.4.2）；脚本编译失败会拒绝替换并返回原因。
+9. **验证闭环**：`protocol_actions` 非空 → poll 有信号 → 脚本 `route=act` 出动作 → 动作执行 → 状态变化；再看 trace 里的 route / reason / memory。需要换策略或改 poll（工具 / 间隔 / 参数 / 开关）就改对应文件后再注册到**同一绑定任务**。
 10. **退出 Reflex / 用户要求总结时收口（三件事，一件不能少）**：
     1. **回写脚本**：把验证过的定稿脚本用 `update_skill_file_content("reflex.script.rhai", <源码>)` 写回技能长期源；调试期只改运行态、不写 DB。
     2. **更新游戏技能**：把这一局摸出来的打法写进技能 `skill.md`（战术理念），`manual.md` / `game_manual.md` 同步定稿；协议有变就重写 `game.protocol.json` 并重新注册发布。**别只回写脚本、让打法留在对话里。**
@@ -487,6 +561,7 @@ Reflex 场景不暴露 `tool_management`：**工具必须在进入 Reflex 前由
 
 ## 6. 运行期主循环
 
+- 节拍器来源：专注会话绑定的任务产物 `reflex-artifact` 的 `poll` 段决定工具 / 入参 / 初始间隔 / 开关 / 信号形状；变更必须改 `artifact.json` 后重新注册到绑定任务，运行期脚本 `poll_interval_ms` 只改会话内存（完整控制流见 §3.4.2）。
 - 每拍：积压的游戏帧整批进 `input.signals[]` → 脚本 `decide(input)` 调一次 → 动作列表。
 - `route=act`：校验动作 binding 后按协议 `batch` 一次提交或逐条单发；脚本可同时返回 `poll_interval_ms` 调节奏。
 - `route=cerebellum`：脚本问小脑一个问题（`ask` + `options` + 兜底 `actions`），答案回填
@@ -513,7 +588,10 @@ Reflex 场景不暴露 `tool_management`：**工具必须在进入 Reflex 前由
 | 动作不执行 | trace 的 `route` / `actions`；`protocol_actions`；binding | 脚本返回了协议外 key / 元动作；binding 缺失；工具未挂 `reflex` |
 | 脚本拿不到状态 | `input.signal.payload` 的形状；poll 是否在跑 | 取数 pointer 错；工具失败；脚本解析路径与真实输出不一致 |
 | `protocol.json` bindings 空 | 技能 category / name / 可见性；artifact.game_id；快照 version | category 不是 `reflex_manual`；name≠game_id；技能未安装；**协议文件已改但快照仍 `version:0`——在有对局上下文处重写一次 `game.protocol.json` 补触发** |
-| poll 无信号 | `poll.enabled` / interval / tool_name / pointer | disabled；interval 0；工具失败；pointer 未命中（跳过本拍） |
+| poll 无信号 | 是否已用绑定任务注册 `reflex-artifact` 且 `script.rhai` 编译通过（`strategy_ready`）；`poll.enabled` / interval / tool_name / payload_pointer | 新任务产物未发布或脚本编译失败；任务产物里 poll 不可执行（disabled / interval 0 / tool_name 空）；工具失败；pointer 未命中（跳过本拍） |
+| 改了 poll 不生效 / 新任务 poll 不启动 | 是否改 `artifact.json.poll` 后重新注册到绑定任务的 `reflex-artifact`；任务产物 `reflex-artifact` 是否已更新 | 只 `fs_write` 没注册；`project_id`/`task_id` 不是【当前任务上下文】的绑定任务或漏了 `task_id`；发布失败保留旧快照；脚本为空未编译 |
+| HTTP 头缺失导致下游 401 / 校验失败（或 Shell 报「缺少对局变量 match.xxx」/「缺少调用参数 args.xxx」） | `artifact.json.match` 是否含该键 / 本次调用入参是否带该字段；工具 `header_injections` / `env_injections` 键名 | 大脑还没写入 / 调用没传参 / 拼写不一致 / 改了工具配置未保存（HTTP 空头被自动忽略） |
+| 脚本没感知到新对局 | `input.context["match"]` 的取值 | `artifact.json.match` 未更新或未重新注册索引 |
 | 脚本记忆没保留 | 会话是否重建；`build` 是否变化 | 新会话 / 新 build 会清空记忆；要跨会话沉淀写回产物 / 技能 |
 | 工具缺失 / 不可见 | 工具是否存在、绑定、`reflex` tag | **立即停并发引导消息**；不要重试或用 shell/browser 绕过 |
 | 工具结果与在外层直接调用不一致 | 环境变量 / 工作目录 / HOME、凭据、实例或配置选择 | 本系统侧先确认工具是否在隔离 HOME 下执行；CLI 类还要区分调研期 `shell_exec` 与注册后标准 Shell 工具的 HOME 策略差异（§4） |
@@ -532,7 +610,9 @@ Reflex 场景不暴露 `tool_management`：**工具必须在进入 Reflex 前由
 - ❌ 脚本里返回协议外动作 / 元动作 → 会被拒绝并降级；元动作交给 `route` 表达。
 - ❌ 技能只挂 `game` tag、不设 `reflex_manual` → 协议与脚本都不生效。
 - ❌ 技能 name 与 game_id 不一致 → 协议被静默跳过。
-- ❌ 改完 `work/reflex/` 不重新注册索引 → 下一帧仍用旧产物。
+- ❌ 改完 `work/reflex/` 不重新注册索引 → 下一帧仍用旧产物；改 `artifact.json.poll` 后同样不会更新会话节拍。
+- ❌ 注册 `reflex-artifact` 时换成别的 project / task 或省略 `task_id` → 产物事件命中不了专注绑定任务，poll 与快照都不刷新。
+- ❌ 把脚本 `poll_interval_ms` 当持久化配置 → 它只改当前会话内存节拍；长期基线要写进 `artifact.json.poll.interval_ms` 再重新注册。
 - ❌ 依赖 `hist_*` 写脚本 → 脚本主路径不再注入；用 `mem_*` 自己维护。
 - ❌ 把帧解析 / 缓存去重 / 网格判定抄进每个游戏脚本 → 先查共享库，通用函数提取成片段，再 `ns::fn()` 引用。
 - ❌ 片段 `description` 只写「工具函数」这类空话 → 它是唯一的检索面（`keyword` 只匹配 name / description），要写清用途、导出签名与中英文关键词。
@@ -543,6 +623,8 @@ Reflex 场景不暴露 `tool_management`：**工具必须在进入 Reflex 前由
 - ❌ 把大数组 / 全量日志塞进 `ask` → 小脑/大脑上下文会被撑爆；只给决策真正需要的字段。
 - ❌ 工具缺失还继续写产物 / 用 `shell` 绕过 → 应立即停，按第 5 节一次性发清引导。
 - ❌ 把某平台的命令 / 环境变量 / 目录写进本指南或跨游戏产物 → 平台细节只进该平台自己的操作手册。
+- ❌ 在 HTTP `headers` 里写 `{{args.x}}` 或硬编码对局 token → `headers` 只收静态字面量；动态头用 `header_injections` + `{{match.<key>}}` / `{{args.<key>}}`（大脑直接调用传动态值用后者），长期密钥用 `credential_requirements`。
+- ❌ 期望框架在换局时自动清脚本 `mem_*` → 不会清；脚本自己根据 `input.context["match"]` 的对局标识决定是否重置缓存。
 
 ## 9. 契约锚点（改代码时同步本指南）
 

@@ -10,10 +10,8 @@ use common::api::GetAgentResponse;
 use dioxus::prelude::*;
 use dioxus_router::Link;
 
-use crate::utils::{
-    agent_lifecycle_badge, agent_lifecycle_text, agent_runtime_badge, agent_runtime_text,
-    avatar_initials, tag_chip,
-};
+use crate::components::runtime_badge::runtime_badge_i32;
+use crate::utils::{agent_lifecycle_badge, agent_lifecycle_text, avatar_initials, tag_chip};
 
 /// Agent 身份行：头像 + 名称 + 类型。
 ///
@@ -44,9 +42,7 @@ pub fn agent_badge_row(agent: &GetAgentResponse) -> Element {
             span { class: "{agent_lifecycle_badge(agent.status)}",
                 "{agent_lifecycle_text(agent.status)}"
             }
-            span { class: "{agent_runtime_badge(agent.runtime_state)}",
-                "{agent_runtime_text(agent.runtime_state)}"
-            }
+            { runtime_badge_i32(agent.runtime_state) }
             for role in agent.roles.iter() {
                 span { key: "{role}", class: "{tag_chip()}", "{role}" }
             }

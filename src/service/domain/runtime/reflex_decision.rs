@@ -32,8 +32,8 @@ use crate::pkg::reflex::bridge::{ReflexDecisionHook, ReflexPollHook, ReflexSessi
 use crate::pkg::reflex::decision::{ReflexDecision, ReflexTraceContext};
 use crate::pkg::reflex::decision_history::STRATEGY_STUCK_CEREBELLUM_N;
 use crate::pkg::reflex::script::{
-    DEFAULT_ASK_TIMEOUT_MS, ScriptOutput, ScriptProgram, ScriptRoute, build_input, memory_handle,
-    memory_snapshot, restore_memory,
+    DEFAULT_ASK_TIMEOUT_MS, ScriptAction, ScriptOutput, ScriptProgram, ScriptRoute, build_input,
+    memory_handle, memory_snapshot, restore_memory,
 };
 use crate::pkg::reflex::signal::SensorSignal;
 use crate::pkg::reflex::state_view::project_state;
@@ -164,10 +164,25 @@ impl ReflexDecisionImpl {
         artifact: &ReflexArtifact,
         decision: &ReflexDecision,
     ) {
-        for (tool_name, args) in resolve_group_tool_calls(&artifact.game_id, decision) {
+        let calls = match resolve_group_tool_calls(&artifact.game_id, decision) {
+            Ok(calls) => calls,
+            Err(reason) => {
+                crate::sys_warn!(
+                    ctx,
+                    "reflex_action_resolve_failed",
+                    game_id = %artifact.game_id,
+                    action_key = %decision.action_key,
+                    reason = %reason,
+                    "反射动作参数合并失败，未下发工具调用"
+                );
+                return;
+            }
+        };
+        for (tool_name, args) in calls {
             let tool_ctx = ctx
                 .to_builder()
                 .call_profile(crate::pkg::request_context::CallProfile::Lightweight)
+                .match_vars(artifact.match_vars.clone())
                 .build();
             if let Err(e) = self
                 .domain
@@ -355,7 +370,9 @@ impl ReflexDecisionImpl {
 
         let decision = match output.route {
             ScriptRoute::Act => match validate_script_actions(artifact, &output.actions) {
-                Ok(actions) => ReflexDecision::from_script(actions, output.needs_reflection),
+                Ok(actions) => {
+                    ReflexDecision::from_script_actions(actions, output.needs_reflection)
+                }
                 Err(reason) => script_brain_fallback(Some(&output), &reason),
             },
             ScriptRoute::Wait => ReflexDecision::from_script(
@@ -364,7 +381,7 @@ impl ReflexDecisionImpl {
             ),
             ScriptRoute::Brain => script_brain_decision(signal, &output),
             // 重放没能替换掉请求（脚本没消费 `input.brain`）：兜底动作收尾，不再问一次模型。
-            ScriptRoute::Cerebellum | ScriptRoute::Tactic => ReflexDecision::from_script(
+            ScriptRoute::Cerebellum | ScriptRoute::Tactic => ReflexDecision::from_script_actions(
                 fallback_actions(&output.actions),
                 output.needs_reflection,
             ),
@@ -406,8 +423,35 @@ impl ReflexDecisionImpl {
         trace: &ReflexTraceContext,
         output: &ScriptOutput,
     ) -> Option<Value> {
-        let capacity = crate::service::dal::brain::cerebellum_context_capacity(ctx).await;
         let options = script_cerebellum_options(artifact, output);
+
+        let mut agent = self
+            .domain
+            .agent_dal
+            .get_agent(
+                ctx.clone(),
+                agent_id,
+                crate::service::dal::agent::AgentFetchOptions {
+                    with_tools: Some(false),
+                    with_skills: Some(false),
+                    ..Default::default()
+                },
+            )
+            .await
+            .ok()
+            .flatten()?;
+        let brain_ctx = self
+            .domain
+            .wake_agent_brain(ctx.clone(), &mut agent)
+            .await
+            .ok()?;
+        let brain = agent.brain.as_ref().cloned()?;
+        // 战术大脑走 Agent 自己的大脑模型：容量必须取**该模型**的配置，
+        // 不是默认小脑模型的。两者上下文窗口可能差数倍，按小脑裁会静默丢判据。
+        // Cli/Remote 没有 model_provider ⇒ None = 不裁（未配置不猜不裁）。
+        let capacity = brain
+            .model_provider()
+            .and_then(|provider| provider.context_capacity_tokens());
 
         // 上下文 = 小脑同款（脚本 ask + 局面 + 倾向动作 + 战术手册）再加玩法手册与
         // 协议投影状态——这正是战术大脑比小脑「多懂一层」的地方。
@@ -456,7 +500,16 @@ impl ReflexDecisionImpl {
              若确需交给大脑做流程操作才回 brain_intervene。"
         );
 
-        let mut messages = vec![ChatMessage::system(TACTIC_SYSTEM_PROMPT)];
+        // Cli/Remote Agent 的 think 只取最后一条 user 消息，system 约束会被丢掉；
+        // 把同一份约束前置进 user_text，保证「只回候选 key / 不改策略」不被弱化。
+        // Local 仍走标准 system + user 双消息，避免重复提示。
+        let mut messages: Vec<ChatMessage> = Vec::new();
+        let user_text = if brain.is_external() {
+            format!("{TACTIC_SYSTEM_PROMPT}\n\n{user_text}")
+        } else {
+            messages.push(ChatMessage::system(TACTIC_SYSTEM_PROMPT));
+            user_text
+        };
         if signal.images().is_empty() {
             messages.push(ChatMessage::user(user_text));
         } else {
@@ -466,27 +519,6 @@ impl ReflexDecisionImpl {
             });
         }
 
-        let mut agent = self
-            .domain
-            .agent_dal
-            .get_agent(
-                ctx.clone(),
-                agent_id,
-                crate::service::dal::agent::AgentFetchOptions {
-                    with_tools: Some(false),
-                    with_skills: Some(false),
-                    ..Default::default()
-                },
-            )
-            .await
-            .ok()
-            .flatten()?;
-        let brain_ctx = self
-            .domain
-            .wake_agent_brain(ctx.clone(), &mut agent)
-            .await
-            .ok()?;
-        let brain = agent.brain.as_ref().cloned()?;
         // 零工具：单次问答，不进 think loop、不写产物、不产生外部副作用。
         // ⚠️ 大脑调用不设调用级短超时：大脑推理本就耗时几十秒（长上下文 / 工具循环），
         // 用脚本为实时小脑设计的 `timeout_ms`（钳到 800ms~5s）去砍它会腰斩回合制决策。
@@ -615,7 +647,7 @@ impl ReflexDecisionImpl {
                 QUESTION_ID.to_string(),
                 QuestionSpec::Pick {
                     instructions,
-                    options,
+                    options: options.clone(),
                 },
             )]),
             // 实时性优先：等多久由脚本声明（已在解析时钳到 [800ms, 5s]）。
@@ -654,6 +686,12 @@ impl ReflexDecisionImpl {
         else {
             return None;
         };
+        // 协议层只保证答案类型合法，不保证 chosen 属于本次请求的 options。
+        // 候选外的 key 回灌给脚本可能被当成真实动作做语义映射，这里按
+        // 「这轮没拿到结论」降级：普通脚本走兜底动作，forced 走最后一环。
+        if !options.contains_key(chosen) {
+            return None;
+        }
         Some(serde_json::json!({ "pick": chosen, "confidence": confidence }))
     }
 
@@ -813,9 +851,15 @@ impl ReflexPollHook for ReflexDecisionImpl {
         let tool_name = spec.tool_name.clone();
 
         // 轻量档：高频 poll 不打 AOP，避免几秒写满日志；凭据编排仍复用同一入口。
+        // 对局变量来自宿主最新产物快照（poll 只拿到 spec，不经 decide 传入 artifact）。
+        let match_vars = crate::pkg::reflex::ReflexHost::global()
+            .artifact(agent_id)
+            .map(|artifact| artifact.match_vars)
+            .unwrap_or_default();
         let poll_ctx = ctx
             .to_builder()
             .call_profile(crate::pkg::request_context::CallProfile::Lightweight)
+            .match_vars(match_vars)
             .build();
         let result = self
             .domain
@@ -869,54 +913,105 @@ fn is_meta_action_key(key: &str) -> bool {
 ///
 /// `tool:` 步骤才产出调用；按键/手柄等 opaque target 留给后续直连后端。
 /// 未注册游戏 / 未声明动作返回空，不猜工具——IDL 是白名单。
-fn resolve_action_tool_calls(game_id: &str, action_key: &str) -> Vec<(String, serde_json::Value)> {
-    crate::pkg::adapter::game::translate(game_id, action_key)
+///
+/// 脚本给该动作带了 args 时：要求 binding 恰好一个工具步骤，按「脚本值覆盖
+/// binding 基础值」合并；多步骤无法确定合并目标，返回错误由调用方记录。
+fn resolve_action_tool_calls(
+    game_id: &str,
+    action_key: &str,
+    extra_args: Option<&serde_json::Value>,
+) -> Result<Vec<(String, serde_json::Value)>, String> {
+    let tool_steps: Vec<_> = crate::pkg::adapter::game::translate(game_id, action_key)
         .unwrap_or_default()
         .into_iter()
         .filter_map(|step| {
-            step.tool_name().map(|name| {
-                (
-                    name.to_string(),
-                    step.args.clone().unwrap_or(serde_json::Value::Null),
-                )
-            })
+            step.tool_name()
+                .map(|name| (name.to_string(), step.args.clone()))
+        })
+        .collect();
+    if extra_args.is_some() && tool_steps.len() != 1 {
+        return Err(format!(
+            "动作 `{action_key}` 携带 args 需要协议 binding 恰好一个工具步骤（当前 {} 个）",
+            tool_steps.len()
+        ));
+    }
+    tool_steps
+        .into_iter()
+        .map(|(name, base_args)| {
+            let args = match extra_args {
+                Some(extra) => {
+                    merge_tool_args(base_args.unwrap_or(serde_json::Value::Null), extra)?
+                }
+                None => base_args.unwrap_or(serde_json::Value::Null),
+            };
+            Ok((name, args))
         })
         .collect()
 }
 
+/// 合并动作参数：脚本 args 必须是 JSON 对象，同名键覆盖 binding 基础值。
+fn merge_tool_args(
+    base: serde_json::Value,
+    extra: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let Some(extra_object) = extra.as_object() else {
+        return Err("动作 args 必须是 JSON 对象".to_string());
+    };
+    match base {
+        serde_json::Value::Null => Ok(serde_json::Value::Object(extra_object.clone())),
+        serde_json::Value::Object(mut object) => {
+            for (key, value) in extra_object {
+                object.insert(key.clone(), value.clone());
+            }
+            Ok(serde_json::Value::Object(object))
+        }
+        _ => Err("协议 binding 的基础 args 不是 JSON 对象，无法合并动作参数".to_string()),
+    }
+}
+
 /// 动作组 → 工具调用序列（纯查表，零 I/O）。
 ///
-/// 优先按协议 `batch` 声明合成**一次**批量调用；未声明批量 / 动作无法展开时，
-/// 逐条按 bindings 翻译单发（调用方无需知道工具是否支持批量）。
+/// 优先按协议 `batch` 声明合成**一次**批量调用；未声明批量 / 动作无法展开 /
+/// 任一动作携带脚本 args 时，逐条按 bindings 翻译单发（批量模板不承载每动作参数）。
 fn resolve_group_tool_calls(
     game_id: &str,
     decision: &ReflexDecision,
-) -> Vec<(String, serde_json::Value)> {
+) -> Result<Vec<(String, serde_json::Value)>, String> {
     let keys: Vec<&str> = decision
         .execution_keys()
         .into_iter()
         .filter(|key| !is_meta_action_key(key))
         .collect();
     if keys.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    if let Some(call) = crate::pkg::adapter::game::batch_call(game_id, &keys) {
-        return vec![call];
+    let has_action_args = keys
+        .iter()
+        .any(|key| decision.action_args.contains_key(*key));
+    if !has_action_args && let Some(call) = crate::pkg::adapter::game::batch_call(game_id, &keys) {
+        return Ok(vec![call]);
     }
-    keys.iter()
-        .flat_map(|key| resolve_action_tool_calls(game_id, key))
-        .collect()
+    let mut calls = Vec::new();
+    for key in keys {
+        calls.extend(resolve_action_tool_calls(
+            game_id,
+            key,
+            decision.action_args.get(key),
+        )?);
+    }
+    Ok(calls)
 }
 
 /// 校验脚本给出的动作组：非空、非元动作、且都在当前游戏协议 bindings 内。
 /// 协议为空（未编译 / 旧产物）时不做白名单过滤，但仍拒绝元动作哨兵。
+/// 动作带 args 时要求 args 是对象，且协议 binding 恰好一个工具步骤。
 fn validate_script_actions(
     artifact: &ReflexArtifact,
-    actions: &[String],
-) -> Result<Vec<String>, String> {
+    actions: &[ScriptAction],
+) -> Result<Vec<ScriptAction>, String> {
     let mut validated = Vec::with_capacity(actions.len());
-    for raw in actions {
-        let key = raw.trim();
+    for action in actions {
+        let key = action.action_key.trim();
         if key.is_empty() {
             continue;
         }
@@ -934,7 +1029,32 @@ fn validate_script_actions(
         {
             return Err(format!("动作 `{key}` 不在当前游戏协议 bindings 内"));
         }
-        validated.push(key.to_string());
+        if let Some(args) = action.args.as_ref() {
+            if !args.is_object() {
+                return Err(format!("动作 `{key}` 的 args 必须是 JSON 对象"));
+            }
+            if let Some(protocol) = artifact.protocol.as_ref() {
+                let tool_step_count = protocol
+                    .bindings
+                    .get(key)
+                    .map(|steps| {
+                        steps
+                            .iter()
+                            .filter(|step| step.tool_name().is_some())
+                            .count()
+                    })
+                    .unwrap_or(0);
+                if tool_step_count != 1 {
+                    return Err(format!(
+                        "动作 `{key}` 携带 args 需要协议 binding 恰好一个工具步骤（当前 {tool_step_count} 个）"
+                    ));
+                }
+            }
+        }
+        validated.push(ScriptAction {
+            action_key: key.to_string(),
+            args: action.args.clone(),
+        });
     }
     if validated.is_empty() {
         return Err("脚本没有给出任何有效动作".to_string());
@@ -993,14 +1113,28 @@ fn script_brain_decision(signal: &SensorSignal, output: &ScriptOutput) -> Reflex
     decision.brain_scene = Some(scene);
     // 脚本给了兜底动作就一起带上：`needs_brain` 只负责转大脑，动作仍照常下发。
     if !output.actions.is_empty() {
-        decision.action_key = output.actions[0].clone();
-        decision.action_keys = output.actions.clone();
+        decision.action_key = output.actions[0].action_key.clone();
+        decision.action_keys = output
+            .actions
+            .iter()
+            .map(|action| action.action_key.clone())
+            .collect();
+        decision.action_args = output
+            .actions
+            .iter()
+            .filter_map(|action| {
+                action
+                    .args
+                    .clone()
+                    .map(|args| (action.action_key.clone(), args))
+            })
+            .collect();
     }
     decision.with_brain_hint(output.ask.clone())
 }
 
 /// 没拿到小脑结论时的去向：脚本给了兜底动作就执行它，否则等待。
-fn fallback_route(actions: &[String]) -> ScriptRoute {
+fn fallback_route(actions: &[ScriptAction]) -> ScriptRoute {
     if actions.is_empty() {
         ScriptRoute::Wait
     } else {
@@ -1009,19 +1143,22 @@ fn fallback_route(actions: &[String]) -> ScriptRoute {
 }
 
 /// 兜底动作组：空则退回 `wait`，不留空帧。
-fn fallback_actions(actions: &[String]) -> Vec<String> {
+fn fallback_actions(actions: &[ScriptAction]) -> Vec<ScriptAction> {
     if actions.is_empty() {
-        vec![GameAction::Wait.action_key().to_string()]
+        vec![ScriptAction {
+            action_key: GameAction::Wait.action_key().to_string(),
+            args: None,
+        }]
     } else {
         actions.to_vec()
     }
 }
 
 /// 把小脑要审的「脚本倾向」写进请求：它据此判断「确认」还是「换更保守的」。
-fn cerebellum_hold_hint(actions: &[String]) -> Option<String> {
+fn cerebellum_hold_hint(actions: &[ScriptAction]) -> Option<String> {
     let keys = actions
         .iter()
-        .map(|action| action.trim())
+        .map(|action| action.action_key.trim())
         .filter(|action| !action.is_empty())
         .collect::<Vec<_>>();
     if keys.is_empty() {
@@ -1117,13 +1254,35 @@ fn parse_tactic_pick(content: &str, options: &BTreeMap<String, String>) -> Optio
         return Some(exact.clone());
     }
     // 退而求其次：回复里只出现了一个候选 key 才算命中；多个 = 模型没决断。
+    // 用「key 边界」而非裸 contains：候选常有前缀关系（move.up / move.up_long），
+    // 裸 contains 会把只提到长 key 的回复同时算成两个候选命中，误判成模型没决断。
     let lower = content.to_ascii_lowercase();
     let mut matched = options
         .keys()
-        .filter(|key| lower.contains(&key.to_ascii_lowercase()))
+        .filter(|key| contains_key_with_boundary(&lower, &key.to_ascii_lowercase()))
         .cloned();
     let first = matched.next()?;
     matched.next().is_none().then_some(first)
+}
+
+/// `haystack` 中是否出现完整的 `key`：前后都不能是 key 组成字符。
+///
+/// 动作键常见分隔符 `_` `-` `.` 都算 key 字符，所以 `move.up` 不会在
+/// `move.up_long` 里命中。用 `match_indices` 而非手写切片，UTF-8 文本也安全
+/// （匹配位置一定是字符边界）。
+fn contains_key_with_boundary(haystack: &str, key: &str) -> bool {
+    if key.is_empty() {
+        return false;
+    }
+    haystack.match_indices(key).any(|(idx, _)| {
+        let before = haystack[..idx].chars().next_back();
+        let after = haystack[idx + key.len()..].chars().next();
+        !before.is_some_and(is_key_char) && !after.is_some_and(is_key_char)
+    })
+}
+
+fn is_key_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')
 }
 
 /// 小脑 `state` 装配：无图保持单键对象；有图切 OpenAI vision content parts。

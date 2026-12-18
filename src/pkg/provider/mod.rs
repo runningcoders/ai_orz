@@ -100,6 +100,10 @@ pub trait EmbeddingProvider: Send + Sync {
 ///
 /// 默认实现走 System One `/systemone` 协议（Jev）。未来 OpenAI 兼容决策模型可加新
 /// provider struct 实现本 trait 并 override，DAO 分发无需改 match。
+///
+/// `timeout_ms` 是场景级覆盖（`DecisionRequest.timeout_ms`），优先于 provider 配置：
+/// DAL 的外层超时管整批预算，协议层的 HTTP timeout 管单次往返，两层必须同口径，
+/// 否则「场景声明 5000ms、provider 配 1200ms」时后者抢先断，覆盖形同虚设。
 #[async_trait]
 pub trait DecisionProvider: Send + Sync {
     async fn decide(
@@ -109,6 +113,7 @@ pub trait DecisionProvider: Send + Sync {
         provider: &ModelProviderPo,
         state: Value,
         questions: BTreeMap<String, CerebellumQuestion>,
+        timeout_ms: Option<u64>,
     ) -> Result<ThinkFastResult>;
 
     fn protocol_tag(&self) -> &'static str {
@@ -267,8 +272,9 @@ impl DecisionProvider for SystemOneProvider {
         provider: &ModelProviderPo,
         state: Value,
         questions: BTreeMap<String, CerebellumQuestion>,
+        timeout_ms: Option<u64>,
     ) -> Result<ThinkFastResult> {
-        systemone::think_fast(&ctx, client, provider, state, questions).await
+        systemone::think_fast(&ctx, client, provider, state, questions, timeout_ms).await
     }
 }
 

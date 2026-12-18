@@ -10,7 +10,9 @@
 use dioxus::prelude::*;
 
 use crate::components::create_tool::{ToolBasicsState, validate_basics};
-use crate::components::create_tool_http::parse_optional_u64;
+use crate::components::create_tool_http::{
+    match_injections_to_text, parse_match_injections, parse_optional_u64,
+};
 use crate::components::credential_form::{
     all_credential_kinds, binding_name, injection_value_preview, kind_from_value,
     normalize_requirements, validate_requirements_scoped,
@@ -34,6 +36,8 @@ pub struct ShellToolFormState {
     pub timeout_ms: String,
     /// 凭据需求声明（Shell scope：仅 Env binding）
     pub credential_requirements: Vec<CredentialRequirement>,
+    /// 对局变量环境注入（JSON：env 名 → `{{match.<key>}}` 模板）
+    pub env_injections: String,
 }
 
 /// 拆分 argv 模板文本：每行一项，忽略空行与纯空白行
@@ -77,14 +81,18 @@ pub fn shell_config_from_form(
     // 凭据需求预校验（Shell 工具恒 Shell scope：仅 Env），规则本体与后端同源
     let requirements = normalize_requirements(form.credential_requirements.clone());
     validate_requirements_scoped(&requirements, CredentialRequirementScope::Shell)?;
+    let env_injections = parse_match_injections(&form.env_injections, "env_injections")?;
 
-    Ok(common::config::ShellToolConfig {
+    let config = common::config::ShellToolConfig {
         program,
         args_template,
         working_dir,
         timeout_ms,
         credential_requirements: requirements,
-    })
+        env_injections,
+    };
+    common::config::validate_shell_env_injections(&config)?;
+    Ok(config)
 }
 
 /// 由已有 config 反填 Shell 表单（详情页编辑入口；缺失字段 → 空串，由占位符提示缺省值）
@@ -126,6 +134,7 @@ pub fn shell_form_from_config(config: Option<&serde_json::Value>) -> ShellToolFo
             .get("credential_requirements")
             .and_then(|v| serde_json::from_value(v.clone()).ok())
             .unwrap_or_default(),
+        env_injections: match_injections_to_text(object.get("env_injections")),
     }
 }
 
@@ -208,6 +217,18 @@ pub fn ShellToolSubForm(mut form: Signal<ShellToolFormState>) -> Element {
                 value: "{form.read().timeout_ms}",
                 oninput: move |e| form.write().timeout_ms = e.value(),
             }
+        }
+        div { class: "form-control",
+            label { class: "form-label", "动态环境变量注入（JSON，可选）" }
+            textarea {
+                class: "textarea textarea-bordered hud-input w-full font-mono text-xs",
+                rows: 2,
+                placeholder: r#"{{"GAME_MATCH_TOKEN": "{{match.token}}"}}"#,
+                value: "{form.read().env_injections}",
+                oninput: move |e| form.write().env_injections = e.value(),
+            }
+            div { class: "text-xs opacity-60 mt-1",
+                "值模板支持 {{{{match.<key>}}}}（对局变量 artifact.match）与 {{{{args.<key>}}}}（本次工具调用入参，大脑直接调用时传动态值）；缺失变量直接调用失败。" }
         }
         div { class: "border border-base-300 rounded-box p-3 space-y-2",
             div { class: "flex justify-between items-center",
@@ -344,6 +365,7 @@ mod tests {
             working_dir: String::new(),
             timeout_ms: String::new(),
             credential_requirements: Vec::new(),
+            env_injections: String::new(),
         }
     }
 
@@ -471,6 +493,7 @@ mod tests {
         assert_eq!(form.args_template, "-i\n{{args.input}}\n{{args.output}}");
         assert_eq!(form.working_dir, "/tmp/work");
         assert_eq!(form.timeout_ms, "60000");
+        assert_eq!(form.env_injections, "");
 
         // 缺失 / null → 空串（由占位符提示缺省值）
         let sparse = shell_form_from_config(Some(&serde_json::json!({
@@ -487,6 +510,7 @@ mod tests {
         let mut f = form();
         f.working_dir = "/tmp/work".into();
         f.timeout_ms = "120000".into();
+        f.env_injections = r#"{"GAME_TOKEN":"{{match.token}}"}"#.into();
 
         let json = serde_json::to_value(shell_config_from_form(&f).unwrap()).unwrap();
         let back = shell_form_from_config(Some(&json));

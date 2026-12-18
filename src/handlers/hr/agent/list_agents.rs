@@ -32,7 +32,7 @@ pub async fn list_agents(
     let runtime: HashMap<String, i32> = runtime_domain()
         .list_runtime_agents(None, None, None)
         .into_iter()
-        .map(|(id, info)| (id, info.state as i32))
+        .map(|(id, info)| (id, info.aggregate_state() as i32))
         .collect();
 
     let total = profiles.len();

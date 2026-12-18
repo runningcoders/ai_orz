@@ -19,6 +19,7 @@ use crate::components::identity_chip::IdentityChip;
 use crate::components::modal::Modal;
 use crate::components::state::Loading;
 use crate::store::toast::use_toast;
+use crate::utils::agent_runtime::scene_label;
 use crate::utils::format_timestamp_opt;
 use crate::utils::status::think_trace_running_badge;
 use common::api::{
@@ -35,20 +36,6 @@ const PAGE_SIZE: usize = 20;
 
 /// 防抖刷新等待时长（毫秒），与其他侧栏 Tab 保持一致
 const REFRESH_DEBOUNCE_MS: u64 = 2000;
-
-/// 思考场景 → 中文文案
-pub fn scene_label(scene: &str) -> &str {
-    match scene {
-        "awaken" => "唤醒",
-        "settle" => "沉淀",
-        "summary" => "总结",
-        "compact" => "压缩",
-        "intent-analyze" => "意图",
-        "reflex" => "专注",
-        // 没有更友好的译名时原样透出：吞成「其他」会让新场景在界面上彻底消失
-        other => other,
-    }
-}
 
 /// 选路来源 → 中文文案
 pub fn via_label(via: &str) -> &str {
@@ -567,7 +554,8 @@ mod tests {
         assert_eq!(scene_label("settle"), "沉淀");
         assert_eq!(scene_label("summary"), "总结");
         assert_eq!(scene_label("compact"), "压缩");
-        assert_eq!(scene_label("intent-analyze"), "意图");
+        assert_eq!(scene_label("intent-analyze"), "意图分析");
+        assert_eq!(scene_label("reflex"), "专注");
         assert_eq!(scene_label("unknown"), "unknown", "未知场景原样透出");
     }
 

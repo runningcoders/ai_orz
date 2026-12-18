@@ -14,6 +14,10 @@ pub struct ReflexContext {
     pub task_id: String,
     /// 归属用户：产物工具要求 `ctx.uid()` 非空，System 身份的旁路 ctx 从这里补。
     pub user_id: String,
+    /// 组织归属：旁路 ctx 发消息 / 落库必须带 organization_id，否则消息
+    /// 落成 NULL，刷新后会被按组织隔离的列表查询过滤掉（仅实时推送可见）。
+    /// 测试或旧调用方可为空串，系统 ctx 构造时按「非空才写入」处理。
+    pub organization_id: String,
 }
 
 impl ReflexContext {
@@ -26,7 +30,14 @@ impl ReflexContext {
             project_id: project_id.into(),
             task_id: task_id.into(),
             user_id: user_id.into(),
+            organization_id: String::new(),
         }
+    }
+
+    /// 补上组织归属（来自进入 reflex 时的请求上下文）。
+    pub fn with_organization_id(mut self, organization_id: impl Into<String>) -> Self {
+        self.organization_id = organization_id.into();
+        self
     }
 
     /// 消息是否属于本会话上下文（隔离判据，消费端与增量收件箱共用）。

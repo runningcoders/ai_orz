@@ -3,7 +3,7 @@
 //! 这里只测不依赖 DAL / ReflexHost 的纯函数；涉及绑定重绑的端到端行为由
 //! 生产逻辑的幂等语义保证（见 `enter_reflex_impl` 注释）。
 
-use super::{explicit_reflex_context, needs_mode_switch};
+use super::{explicit_reflex_context, needs_mode_switch, review_ctx_for_agent};
 use crate::pkg::reflex::context::ReflexContext;
 
 #[test]
@@ -25,6 +25,20 @@ fn explicit_context_rejects_empty_strings() {
     assert_eq!(explicit_reflex_context(Some(""), Some("t1")), None);
     assert_eq!(explicit_reflex_context(Some("p1"), Some("")), None);
     assert_eq!(explicit_reflex_context(Some(""), Some("")), None);
+}
+
+/// 退出复盘 ctx 同样必须带绑定里的 organization_id，保证复盘回复落库后刷新可见。
+#[tokio::test]
+async fn review_ctx_carries_binding_organization_id() {
+    crate::pkg::storage::test_support::init_for_test().await;
+    let binding = ReflexContext::new("p1", "t1", "u1").with_organization_id("org-1");
+    let ctx = review_ctx_for_agent("agent-1", Some(&binding));
+    assert_eq!(ctx.organization_id(), Some(&"org-1".to_string()));
+    assert_eq!(ctx.user_id(), Some(&"u1".to_string()));
+
+    let legacy = ReflexContext::new("p1", "t1", "u1");
+    let ctx = review_ctx_for_agent("agent-1", Some(&legacy));
+    assert_eq!(ctx.organization_id(), None);
 }
 
 #[test]

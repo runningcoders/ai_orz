@@ -1009,6 +1009,18 @@ pub struct HttpToolConfig {
     /// 仅工具维度：注入值对所有子命令一致生效；action 级注入属后续扩展。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub credential_requirements: Vec<crate::models::CredentialRequirement>,
+
+    /// 动态请求头注入（工具壳级）：header 名 → 值模板。
+    ///
+    /// 值模板支持 `{{match.<key>}}`（从 `RequestContext::match_vars`，即 Reflex 产物
+    /// `artifact.match` 取值）与 `{{args.<key>}}`（从本次工具调用入参取值，大脑直接
+    /// 调用时用它传临时 token 等动态值）。工具内不同子命令不一定都需要完整头集合，
+    /// 因此变量缺失 / 为空时**忽略该注入头**继续请求（让下游真实报错暴露出来）；
+    /// 仅非标量参数等形态错误才本地失败。
+    /// 敏感头（token / cookie / authorization …）只能经本字段或 `credential_requirements`
+    /// 注入，禁止写进 `headers` 静态模板。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub header_injections: BTreeMap<String, String>,
 }
 
 impl HttpToolConfig {
@@ -1028,6 +1040,317 @@ impl HttpToolConfig {
     pub fn derived_parameters_schema(&self) -> serde_json::Value {
         crate::models::compose_shell_schema(&self.action_specs())
     }
+}
+
+/// 对局变量模板占位符前缀：`{{match.<key>}}`（配置期校验与运行时渲染共用单点）。
+pub const MATCH_PLACEHOLDER_PREFIX: &str = "match.";
+
+/// 工具调用参数模板占位符前缀：`{{args.<key>}}`（大脑 / 脚本调用工具时的动态入参，
+/// 如大脑调用前刚拿到的临时 token / 房间号；与对局变量共用注入模板语法）。
+pub const ARGS_PLACEHOLDER_PREFIX: &str = "args.";
+
+/// 解析注入模板占位符，返回完整占位符名列表（`match.<key>` / `args.<key>`）。
+pub fn parse_injection_template_keys(template: &str) -> Result<Vec<String>, String> {
+    let mut keys = Vec::new();
+    let mut rest = template;
+    while let Some(start) = rest.find("{{") {
+        let after_start = &rest[start + 2..];
+        let Some(end) = after_start.find("}}") else {
+            return Err("占位符未闭合（缺少 }}）".to_string());
+        };
+        let placeholder = &after_start[..end];
+        injection_placeholder_key(placeholder)?;
+        keys.push(placeholder.to_string());
+        rest = &after_start[end + 2..];
+    }
+    if rest.contains("}}") {
+        return Err("存在多余的 }}".to_string());
+    }
+    Ok(keys)
+}
+
+/// 渲染注入模板（HTTP `header_injections` / Shell `env_injections`）：
+/// - `{{match.<key>}}` 从对局变量表取值（Reflex 产物 `artifact.match`）
+/// - `{{args.<key>}}` 从本次工具调用入参取值（仅标量；大脑直接调用时传动态值）
+///
+/// 缺失变量 / 非标量参数直接报错（不注入空串，避免把错值发给下游）。
+pub fn render_injection_template(
+    template: &str,
+    match_vars: &BTreeMap<String, String>,
+    args: &serde_json::Value,
+) -> Result<String, String> {
+    let mut rendered = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(start) = rest.find("{{") {
+        rendered.push_str(&rest[..start]);
+        let after_start = &rest[start + 2..];
+        let Some(end) = after_start.find("}}") else {
+            return Err("占位符未闭合（缺少 }}）".to_string());
+        };
+        let placeholder = &after_start[..end];
+        injection_placeholder_key(placeholder)?;
+        let value = if let Some(key) = placeholder.strip_prefix(MATCH_PLACEHOLDER_PREFIX) {
+            match_vars
+                .get(key)
+                .ok_or_else(|| format!("缺少对局变量 match.{key}"))?
+                .clone()
+        } else if let Some(key) = placeholder.strip_prefix(ARGS_PLACEHOLDER_PREFIX) {
+            let raw = args
+                .as_object()
+                .and_then(|object| object.get(key))
+                .ok_or_else(|| format!("缺少调用参数 args.{key}"))?;
+            match raw {
+                serde_json::Value::String(text) => text.clone(),
+                serde_json::Value::Number(number) => number.to_string(),
+                serde_json::Value::Bool(flag) => flag.to_string(),
+                _ => return Err(format!("调用参数 args.{key} 必须是字符串/数字/布尔值")),
+            }
+        } else {
+            unreachable!("injection_placeholder_key 已校验命名空间");
+        };
+        rendered.push_str(&value);
+        rest = &after_start[end + 2..];
+    }
+    if rest.contains("}}") {
+        return Err("存在多余的 }}".to_string());
+    }
+    rendered.push_str(rest);
+    Ok(rendered)
+}
+
+/// 宽松渲染动态注入模板（HTTP `header_injections` 用）：工具内不同子命令不一定都需要
+/// 完整的注入头集合，因此缺失/为空时忽略该头而不是本地失败，让下游真实报错暴露出来。
+///
+/// - 模板引用的任一占位符缺失、为 `null` 或值为空串 → 返回 `Ok(None)`（调用方跳过注入）
+/// - 渲染结果本身为空串 → 返回 `Ok(None)`
+/// - 模板语法错误 / 入参非标量 → 仍返回 `Err`
+pub fn render_optional_injection_template(
+    template: &str,
+    match_vars: &BTreeMap<String, String>,
+    args: &serde_json::Value,
+) -> Result<Option<String>, String> {
+    let mut rendered = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(start) = rest.find("{{") {
+        rendered.push_str(&rest[..start]);
+        let after_start = &rest[start + 2..];
+        let Some(end) = after_start.find("}}") else {
+            return Err("占位符未闭合（缺少 }}）".to_string());
+        };
+        let placeholder = &after_start[..end];
+        injection_placeholder_key(placeholder)?;
+        let value = if let Some(key) = placeholder.strip_prefix(MATCH_PLACEHOLDER_PREFIX) {
+            match_vars
+                .get(key)
+                .filter(|value| !value.is_empty())
+                .cloned()
+        } else if let Some(key) = placeholder.strip_prefix(ARGS_PLACEHOLDER_PREFIX) {
+            match args.as_object().and_then(|object| object.get(key)) {
+                None | Some(serde_json::Value::Null) => None,
+                Some(serde_json::Value::String(text)) => (!text.is_empty()).then(|| text.clone()),
+                Some(serde_json::Value::Number(number)) => Some(number.to_string()),
+                Some(serde_json::Value::Bool(flag)) => Some(flag.to_string()),
+                Some(_) => return Err(format!("调用参数 args.{key} 必须是字符串/数字/布尔值")),
+            }
+        } else {
+            unreachable!("injection_placeholder_key 已校验命名空间");
+        };
+        let Some(value) = value else {
+            return Ok(None);
+        };
+        rendered.push_str(&value);
+        rest = &after_start[end + 2..];
+    }
+    if rest.contains("}}") {
+        return Err("存在多余的 }}".to_string());
+    }
+    rendered.push_str(rest);
+    if rendered.trim().is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(rendered))
+    }
+}
+
+/// 校验单个占位符形态（仅接受 `match.<key>` / `args.<key>`，拒绝空白/裸 key/未闭合形态）。
+fn injection_placeholder_key(placeholder: &str) -> Result<(), String> {
+    if placeholder.trim() != placeholder {
+        return Err("占位符不允许含空白".to_string());
+    }
+    let key = placeholder
+        .strip_prefix(MATCH_PLACEHOLDER_PREFIX)
+        .or_else(|| placeholder.strip_prefix(ARGS_PLACEHOLDER_PREFIX))
+        .ok_or_else(|| {
+            format!(
+                "不支持的占位符 {{{{{placeholder}}}}}（仅支持 {{{{match.<key>}}}} / {{{{args.<key>}}}}）"
+            )
+        })?;
+    if key.is_empty()
+        || key
+            .chars()
+            .any(|c| c.is_whitespace() || c == '{' || c == '}')
+    {
+        return Err(format!("非法占位符 {{{{{placeholder}}}}}"));
+    }
+    Ok(())
+}
+
+/// 校验注入模板表（HTTP `header_injections` / Shell `env_injections`，前后端共用单点）。
+///
+/// - 目标名非空且无首尾空白（header / env 名格式由各自配置校验再判）
+/// - 值模板必须至少含一个 `{{match.<key>}}` 或 `{{args.<key>}}`，且不允许其它命名空间或未闭合占位符
+/// - 敏感目标名（authorization / cookie / token …）的值必须全部由占位符拼成
+///   （允许 `Bearer {{match.token}}` / `sid={{args.sid}}` 等 scheme / 键名包装），
+///   不得混入字面量密钥
+pub fn validate_injection_templates(
+    field: &str,
+    injections: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    for (name, template) in injections {
+        if name.trim().is_empty() {
+            return Err(format!("{field} 的注入目标名不能为空"));
+        }
+        if name.trim() != name {
+            return Err(format!("{field} 的注入目标名不能含首尾空白: {name:?}"));
+        }
+        let keys = parse_injection_template_keys(template)
+            .map_err(|msg| format!("{field}.{name}: {msg}"))?;
+        if keys.is_empty() {
+            return Err(format!(
+                "{field}.{name}: 值必须至少包含一个 {{{{match.<key>}}}} 或 {{{{args.<key>}}}} 占位符"
+            ));
+        }
+        crate::models::validate_sensitive_injection_template_key(
+            name,
+            &serde_json::Value::String(template.clone()),
+        )
+        .map_err(|msg| format!("{field}: {msg}"))?;
+    }
+    Ok(())
+}
+
+/// 校验 HTTP 子命令的静态 `headers` 模板（前后端共用单点）：
+///
+/// - 仅允许静态字面量，**不再支持 `{{args.x}}` 等占位符**（动态值改走 `header_injections`）
+/// - 敏感头名禁止写死字面量（只能经 `header_injections` 或 `credential_requirements` 注入）
+/// - 值必须是标量
+///
+/// ⚠️ header 名与字面量值的 HTTP 合法性由运行时用 `HeaderName` / `HeaderValue` 再校验。
+pub fn validate_static_header_templates(template: &serde_json::Value) -> Result<(), String> {
+    let serde_json::Value::Object(object) = template else {
+        if template.is_null() {
+            return Ok(());
+        }
+        return Err("http headers template must be an object".to_string());
+    };
+    for (key, value) in object {
+        if key.contains("{{") || key.contains('}') {
+            return Err(format!("http headers: 键名不允许占位符: {key}"));
+        }
+        if crate::models::is_sensitive_credential_name(key) {
+            return Err(format!(
+                "{key} 是敏感注入名，headers 中禁止写死字面量；\
+                 请改用 header_injections（对局变量 {{{{match.<key>}}}}）或 credential_requirements 注入"
+            ));
+        }
+        match value {
+            serde_json::Value::String(text) => {
+                if text.contains("{{") || text.contains("}}") {
+                    return Err(format!(
+                        "http headers.{key}: 不支持模板占位符；动态值请改用 header_injections"
+                    ));
+                }
+            }
+            serde_json::Value::Number(_) | serde_json::Value::Bool(_) | serde_json::Value::Null => {
+            }
+            _ => return Err(format!("http headers.{key}: 模板值必须是标量")),
+        }
+    }
+    Ok(())
+}
+
+/// 校验 HTTP 工具各请求头来源不得重名（头名大小写不敏感，前后端共用单点）：
+/// - `header_injections` 内部不得出现仅大小写不同的重复键
+/// - `header_injections` 与 `credential_requirements` 的 Header 绑定不得重名
+/// - 每个 action 的静态 `headers` 内部不得重名，也不得与全局注入来源重名
+///
+/// 不同 action 之间允许使用相同静态头（如都带 Content-Type）。
+pub fn validate_http_header_collisions(config: &HttpToolConfig) -> Result<(), String> {
+    use std::collections::HashMap;
+
+    let mut global: HashMap<String, &'static str> = HashMap::new();
+    for name in config.header_injections.keys() {
+        let key = name.to_ascii_lowercase();
+        if global.insert(key, "header_injections").is_some() {
+            return Err(format!(
+                "http header_injections 存在重复请求头（大小写不敏感）: {name}"
+            ));
+        }
+    }
+    for requirement in &config.credential_requirements {
+        if let crate::models::CredentialBinding::Header { name } = &requirement.binding {
+            let key = name.trim().to_ascii_lowercase();
+            if let Some(previous) = global.get(&key) {
+                return Err(format!(
+                    "HTTP 请求头 {name} 同时由 credential_requirements 与 {previous} 声明，不能重名"
+                ));
+            }
+            global.insert(key, "credential_requirements");
+        }
+    }
+    for action in &config.actions {
+        let Some(serde_json::Value::Object(headers)) = action.headers.as_ref() else {
+            continue;
+        };
+        let mut static_names: HashMap<String, &str> = HashMap::new();
+        for name in headers.keys() {
+            let key = name.to_ascii_lowercase();
+            if static_names.insert(key.clone(), name.as_str()).is_some() {
+                return Err(format!(
+                    "HTTP action {} 的 headers 存在重复请求头（大小写不敏感）: {name}",
+                    action.action
+                ));
+            }
+            if let Some(source) = global.get(&key) {
+                return Err(format!(
+                    "HTTP action {} 的静态 headers 与 {source} 重复声明请求头: {name}",
+                    action.action
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 校验 Shell 工具对局变量环境注入（前后端共用单点）：
+/// 模板语法/敏感名 + 环境变量名合法性 + 不得占用 `AI_ORZ_*` 平台保留前缀 +
+/// 不得与 `credential_requirements` 的 Env 绑定重名。
+pub fn validate_shell_env_injections(config: &ShellToolConfig) -> Result<(), String> {
+    validate_injection_templates("env_injections", &config.env_injections)?;
+    for name in config.env_injections.keys() {
+        if name.is_empty()
+            || name
+                .chars()
+                .any(|c| c.is_whitespace() || c == '=' || c == '\0')
+        {
+            return Err(format!("invalid env variable name: {name}"));
+        }
+        if name.starts_with("AI_ORZ_") {
+            return Err(format!(
+                "env injection name '{name}' conflicts with reserved AI_ORZ_* platform env"
+            ));
+        }
+    }
+    for requirement in &config.credential_requirements {
+        if let crate::models::CredentialBinding::Env { name } = &requirement.binding
+            && config.env_injections.contains_key(name)
+        {
+            return Err(format!(
+                "env variable '{name}' is declared by both env_injections and credential_requirements"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// 声明式 Shell 工具配置（存于 `ToolPo.config`）。
@@ -1051,6 +1374,15 @@ pub struct ShellToolConfig {
     /// 声明本身非敏感（不含 credential_id / 凭据原文，D1）。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub credential_requirements: Vec<crate::models::CredentialRequirement>,
+
+    /// 动态环境变量注入（工具级）：环境变量名 → 值模板。
+    ///
+    /// 值模板支持 `{{match.<key>}}`（从 `RequestContext::match_vars`，即 Reflex 产物
+    /// `artifact.match` 取值）与 `{{args.<key>}}`（从本次工具调用入参取值）；渲染后注入
+    /// 子进程 env。缺变量 / 非标量参数直接调用失败（不注入空串）。`AI_ORZ_*` 平台身份变量
+    /// 仍由 `shell_env::resolve` 末位覆盖，不可被本字段改写。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env_injections: BTreeMap<String, String>,
 }
 
 /// MCP 壳的一个子命令：远端 server `tools/list` 返回的一个 tool 的快照。

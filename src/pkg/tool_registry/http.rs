@@ -77,7 +77,7 @@ impl HttpCoreTool {
 
 #[async_trait]
 impl CoreTool for HttpCoreTool {
-    async fn call(&self, _ctx: RequestContext, args: Value) -> Result<Value> {
+    async fn call(&self, ctx: RequestContext, args: Value) -> Result<Value> {
         // 壳内分派：模型只传 {action, arguments}，参数校验按被选中子命令自己的 schema
         let (action_name, arguments) = common::models::parse_shell_args(&args)
             .map_err(|msg| err!(InvalidRequest, "{}", msg))?;
@@ -111,6 +111,7 @@ impl CoreTool for HttpCoreTool {
             })?;
 
         execute_http_call(
+            &ctx,
             &self.config,
             action,
             &arguments,
@@ -171,6 +172,7 @@ pub fn validate_tool_po_config(po: &ToolPo) -> Result<()> {
 }
 
 async fn execute_http_call(
+    ctx: &RequestContext,
     config: &HttpToolConfig,
     action: &HttpAction,
     args: &Value,
@@ -213,13 +215,39 @@ async fn execute_http_call(
         request = request.query(query_injections);
     }
 
-    if let Some(headers) = render_object_template(action.headers.as_ref(), args)? {
+    // headers 是纯静态字面量（配置期已禁止占位符）；动态头只走 header_injections。
+    if let Some(headers) = action.headers.as_ref().and_then(Value::as_object) {
         for (name, value) in headers {
+            let value = match value {
+                Value::String(text) => text.clone(),
+                Value::Number(number) => number.to_string(),
+                Value::Bool(value) => value.to_string(),
+                Value::Null => String::new(),
+                _ => return Err(anyhow!("http header template must render to scalar").into()),
+            };
             request = request.header(
-                HeaderName::from_str(&name).map_err(|_| anyhow!("invalid http header name"))?,
+                HeaderName::from_str(name).map_err(|_| anyhow!("invalid http header name"))?,
                 HeaderValue::from_str(&value).map_err(|_| anyhow!("invalid http header value"))?,
             );
         }
+    }
+
+    // 动态头注入：{{match.<key>}} 取 RequestContext::match_vars（对局变量），
+    // {{args.<key>}} 取本次调用入参（大脑直接调用时传动态值）。
+    // 工具内不同子命令不一定都需要完整头集合：变量缺失 / 为空时忽略该头继续请求，
+    // 让下游真实报错暴露出来，而不是被本地注入失败遮蔽。
+    // 值不落日志 / trace；渲染错误只报变量键名，不泄露取值。
+    for (name, template) in &config.header_injections {
+        let Some(value) =
+            common::config::render_optional_injection_template(template, ctx.match_vars(), args)
+                .map_err(|msg| anyhow!("header injection {name}: {msg}"))?
+        else {
+            continue;
+        };
+        request = request.header(
+            HeaderName::from_str(name).map_err(|_| anyhow!("invalid http header name"))?,
+            HeaderValue::from_str(&value).map_err(|_| anyhow!("invalid http header value"))?,
+        );
     }
 
     for (name, value) in header_injections {
@@ -378,9 +406,28 @@ fn render_object_template(
     Ok(Some(rendered))
 }
 
+/// 递归渲染 HTTP body 的 JSON 模板。
+///
+/// ⚠️ JSON body 是有类型的，不能在渲染阶段一律转成字符串：
+/// - 字符串值若**正好是一个完整 `{{args.<key>}}` 占位符**，直接返回 args 的原始
+///   JSON 值（数字 / 布尔 / 对象 / 数组 / null 均保型）；
+/// - 混排文本（如 `"room-{{args.id}}"`）才按字符串模板拼接。
+///
+/// URL / query / Shell `args_template` 仍走 `render_string_template`（它们本身就是
+/// 字符串通道）。
 fn render_value_template(value: &Value, args: &Value) -> Result<Value> {
     match value {
-        Value::String(s) => Ok(Value::String(render_string_template(s, args)?)),
+        Value::String(s) => {
+            if let Some(key) = s
+                .strip_prefix("{{args.")
+                .and_then(|rest| rest.strip_suffix("}}"))
+                && !key.is_empty()
+                && let Some(value) = args.as_object().and_then(|object| object.get(key))
+            {
+                return Ok(value.clone());
+            }
+            Ok(Value::String(render_string_template(s, args)?))
+        }
         Value::Array(items) => items
             .iter()
             .map(|item| render_value_template(item, args))
@@ -444,6 +491,12 @@ fn validate_config(config: &HttpToolConfig) -> Result<()> {
         &config.credential_requirements,
         common::models::CredentialRequirementScope::HttpTool,
     )?;
+    common::config::validate_injection_templates("header_injections", &config.header_injections)
+        .map_err(|msg| anyhow!("{msg}"))?;
+    for name in config.header_injections.keys() {
+        HeaderName::from_str(name).map_err(|_| anyhow!("invalid http header name"))?;
+    }
+    common::config::validate_http_header_collisions(config).map_err(|msg| anyhow!("{msg}"))?;
 
     Ok(())
 }
@@ -463,9 +516,8 @@ fn validate_action(config: &HttpToolConfig, action: &HttpAction) -> Result<()> {
     validate_url_template_boundary(&action.url)?;
     validate_supported_placeholders(&action.url)?;
     validate_fixed_target_policy(config, &action.url)?;
-    validate_scalar_template_object("headers", action.headers.as_ref())?;
+    validate_header_template_object(action.headers.as_ref())?;
     validate_scalar_template_object("query", action.query.as_ref())?;
-    validate_no_sensitive_template_keys("headers", action.headers.as_ref())?;
     validate_no_sensitive_template_keys("query", action.query.as_ref())?;
     validate_body_template(action.body.as_ref())?;
     validate_response_json_pointer(action.response_json_pointer.as_deref())?;
@@ -608,19 +660,9 @@ fn validate_scalar_template_object(field_name: &str, template: Option<&Value>) -
             )
             .into());
         }
-        if field_name == "headers" {
-            HeaderName::from_str(key).map_err(|_| -> common::error::Error {
-                anyhow!("invalid http header name").into()
-            })?;
-        }
         match value {
             Value::String(template) => {
                 validate_supported_placeholders(template)?;
-                if field_name == "headers" && !template.contains("{{") {
-                    HeaderValue::from_str(template).map_err(|_| -> common::error::Error {
-                        anyhow!("invalid http header value").into()
-                    })?;
-                }
             }
             Value::Number(_) | Value::Bool(_) | Value::Null => {}
             _ => {
@@ -629,6 +671,27 @@ fn validate_scalar_template_object(field_name: &str, template: Option<&Value>) -
         }
     }
 
+    Ok(())
+}
+
+/// HTTP headers 改为纯静态模板：不再支持 `{{args.*}}` 占位符（动态头走 header_injections）。
+fn validate_header_template_object(template: Option<&Value>) -> Result<()> {
+    let Some(template) = template else {
+        return Ok(());
+    };
+    if template.is_null() {
+        return Ok(());
+    }
+    common::config::validate_static_header_templates(template).map_err(|msg| anyhow!("{msg}"))?;
+    let Value::Object(object) = template else {
+        return Err(anyhow!("http headers template must be an object").into());
+    };
+    for (key, value) in object {
+        HeaderName::from_str(key).map_err(|_| anyhow!("invalid http header name"))?;
+        if let Value::String(text) = value {
+            HeaderValue::from_str(text).map_err(|_| anyhow!("invalid http header value"))?;
+        }
+    }
     Ok(())
 }
 

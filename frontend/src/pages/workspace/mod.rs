@@ -83,7 +83,7 @@ mod scene;
 mod source;
 
 use helpers::{
-    RUNTIME_METRICS_WINDOW_MINUTES, context_agent_filter, entry_scene_agent,
+    EntryScene, RUNTIME_METRICS_WINDOW_MINUTES, context_agent_filter, entry_scene_agent,
     entry_scene_from_query, filter_in_context, private_chat_participants, reflex_target_from_query,
     resolve_chat_context, view_from_query, view_to_query, voice_panel_visible,
 };
@@ -869,9 +869,15 @@ pub fn Workspace(view: Option<String>) -> Element {
         };
         match action {
             dock::SceneModeAction::EnterFocus => {
-                navigator.push(Route::Workspace {
-                    view: Some(format!("reflex:{aid}")),
-                });
+                if matches!(entry_scene, EntryScene::Focus) {
+                    // URL 还停在 reflex: 深链但运行时已退出专注（面板按钮已回落为
+                    // 「进入专注」）：同值 push 不触发 view 变化，直接打开统一启动窗。
+                    reflex_launch.set(Some(ReflexLaunchRequest::new(aid.clone())));
+                } else {
+                    navigator.push(Route::Workspace {
+                        view: Some(format!("reflex:{aid}")),
+                    });
+                }
             }
             dock::SceneModeAction::EnterCall => {
                 navigator.push(Route::Workspace {

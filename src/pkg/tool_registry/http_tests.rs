@@ -10,7 +10,7 @@ use std::net::TcpListener;
 use std::thread;
 
 /// 壳级共享字段（不进子命令，且不可被子命令覆盖）
-const SHELL_LEVEL_KEYS: [&str; 8] = [
+const SHELL_LEVEL_KEYS: [&str; 9] = [
     "hints",
     "timeout_ms",
     "response_max_bytes",
@@ -19,6 +19,7 @@ const SHELL_LEVEL_KEYS: [&str; 8] = [
     "blocked_domains",
     "allow_local_network",
     "credential_requirements",
+    "header_injections",
 ];
 
 /// 子命令参数 schema：原单 endpoint 形态的 ToolPo 入参约束，现为 `run` 子命令自己的 schema
@@ -808,6 +809,49 @@ async fn http_core_tool_rejects_unresolved_template_placeholder() {
 }
 
 #[test]
+fn render_value_template_preserves_arg_types_for_single_placeholders() {
+    let args = json!({
+        "room_id": 12345,
+        "ratio": 1.5,
+        "flag": true,
+        "name": "abc",
+        "nested": {"x": 1},
+        "nil": null
+    });
+    let rendered = super::render_value_template(
+        &json!({
+            "room_id": "{{args.room_id}}",
+            "ratio": "{{args.ratio}}",
+            "flag": "{{args.flag}}",
+            "name": "{{args.name}}",
+            "nested": "{{args.nested}}",
+            "nil": "{{args.nil}}",
+            "label": "room-{{args.room_id}}",
+            "multi": "{{args.room_id}}:{{args.flag}}",
+            "literal": 7
+        }),
+        &args,
+    )
+    .expect("value template should render");
+
+    assert_eq!(
+        rendered,
+        json!({
+            "room_id": 12345,
+            "ratio": 1.5,
+            "flag": true,
+            "name": "abc",
+            "nested": {"x": 1},
+            "nil": null,
+            "label": "room-12345",
+            "multi": "12345:true",
+            "literal": 7
+        }),
+        "完整单占位符保留 args 的 JSON 类型；混排文本与字面量保持原语义"
+    );
+}
+
+#[test]
 fn registry_rejects_unsupported_template_placeholder_at_config_time() {
     let po = http_tool_po(json!({
         "method": "GET",
@@ -1080,14 +1124,13 @@ async fn http_core_tool_redacts_rendered_url_from_request_errors() {
 }
 
 #[tokio::test]
-async fn http_core_tool_redacts_template_derived_header_value_from_errors() {
-    let sensitive_value = "placeholder-value";
+async fn http_core_tool_redacts_injected_header_value_from_errors() {
+    let sensitive_value = "placeholder-value\n";
     let po = http_tool_po(json!({
         "method": "GET",
         "url": "http://127.0.0.1:1/search",
-        "allow_local_network": true,
-        "headers": {
-            "X-Test": "{{args.query}}"
+        "header_injections": {
+            "X-Test": "{{match.token}}"
         },
         "timeout_ms": 1_000,
         "response_max_bytes": 4_096,
@@ -1104,14 +1147,16 @@ async fn http_core_tool_redacts_template_derived_header_value_from_errors() {
         .connect("sqlite::memory:")
         .await
         .expect("test sqlite pool should be created");
-    let ctx = crate::pkg::request_context_test_support::new_test_ctx("test-user", pool);
+    let ctx = crate::pkg::request_context_test_support::new_test_ctx("test-user", pool)
+        .to_builder()
+        .match_vars(std::collections::BTreeMap::from([(
+            "token".to_string(),
+            sensitive_value.to_string(),
+        )]))
+        .build();
 
     let error = tool
-        .call(
-            ctx,
-            shell_args(json!({ "query": format!("{sensitive_value}
-") })),
-        )
+        .call(ctx, shell_args(json!({ "query": "x" })))
         .await
         .expect_err("invalid rendered header value should fail before network request");
 
@@ -1121,7 +1166,7 @@ async fn http_core_tool_redacts_template_derived_header_value_from_errors() {
         "unexpected error message: {message}"
     );
     assert!(
-        !message.contains(sensitive_value),
+        !message.contains("placeholder-value"),
         "header error leaked rendered secret: {message}"
     );
 }
@@ -1201,35 +1246,150 @@ fn validate_rejects_sensitive_static_header() {
 }
 
 #[test]
-fn validate_accepts_dynamic_sensitive_header() {
-    // 2026-12-15 口径：名字可以敏感，值必须全部来自调用参数。
-    // cookie 拼接 / csrf / bearer 三种形态都在允许范围内。
+fn validate_accepts_match_header_injections() {
+    // Headers 静态模板不再支持 {{args.*}}；动态敏感头改走 header_injections，
+    // 支持 {{match.<key>}}（对局变量）与 {{args.<key>}}（本次调用入参，大脑直接调用用）。
     let po = http_tool_po(json!({
         "method": "GET",
         "url": "https://api.example.com/search",
-        "headers": {
-            "x-api-key": "{{args.k}}",
-            "Cookie": "sid={{args.sid}}; X-CSRF-TOKEN={{args.csrf}}",
-            "X-Suda-CSRF-Token": "{{args.csrf}}",
-            "Authorization": "Bearer {{args.token}}"
+        "header_injections": {
+            "x-api-key": "{{match.k}}",
+            "Cookie": "sid={{match.sid}}; X-CSRF-TOKEN={{match.csrf}}",
+            "X-Suda-CSRF-Token": "{{match.csrf}}",
+            "Authorization": "Bearer {{match.token}}",
+            "X-Dynamic": "{{args.trace_id}}"
         }
     }));
 
     let registry = ToolRegistry::default();
     assert!(
         registry.create_tool(po).is_some(),
-        "sensitive header names with purely dynamic values must be accepted"
+        "match/args-variable header injections with purely dynamic values must be accepted"
+    );
+
+    let po_args = http_tool_po(json!({
+        "method": "GET",
+        "url": "https://api.example.com/search",
+        "header_injections": {
+            "Authorization": "Bearer {{args.token}}",
+            "X-Mixed": "{{match.match_id}}-{{args.trace_id}}"
+        }
+    }));
+    assert!(
+        registry.create_tool(po_args).is_some(),
+        "args-based dynamic headers must be accepted"
+    );
+
+    // 不支持的命名空间仍拒绝
+    let po_unknown = http_tool_po(json!({
+        "method": "GET",
+        "url": "https://api.example.com/search",
+        "header_injections": { "X-Token": "{{env.token}}" }
+    }));
+    assert!(
+        registry.create_tool(po_unknown).is_none(),
+        "unknown placeholder namespace must be rejected"
     );
 }
 
 #[test]
-fn validate_rejects_sensitive_header_with_partial_literal() {
-    // 只要残留字面量（这里是 `abc123`），就仍按静态密钥拒绝
+fn validate_rejects_http_header_name_collisions_between_sources() {
+    let registry = ToolRegistry::default();
+
+    // header_injections 与 credential_requirements 的 Header 绑定重名（大小写不同也拦截）
+    let po = http_tool_po(json!({
+        "method": "GET",
+        "url": "https://api.example.com/search",
+        "credential_requirements": [
+            {
+                "kind": "github_token",
+                "binding": { "type": "header", "name": "authorization" }
+            }
+        ],
+        "header_injections": {
+            "Authorization": "Bearer {{match.token}}"
+        }
+    }));
+    assert!(
+        registry.create_tool(po).is_none(),
+        "credential header and match injection must not target the same header"
+    );
+
+    // 静态 headers 与 header_injections 重名（大小写不同）
+    let po = http_tool_po(json!({
+        "method": "GET",
+        "url": "https://api.example.com/search",
+        "headers": { "X-Test": "1" },
+        "header_injections": { "x-test": "{{match.id}}" }
+    }));
+    assert!(
+        registry.create_tool(po).is_none(),
+        "static header and match injection must not target the same header"
+    );
+
+    // header_injections 内部仅大小写不同的重复键
+    let po = http_tool_po(json!({
+        "method": "GET",
+        "url": "https://api.example.com/search",
+        "header_injections": {
+            "X-Test": "{{match.id}}",
+            "x-test": "{{match.id}}"
+        }
+    }));
+    assert!(
+        registry.create_tool(po).is_none(),
+        "case variants of the same injected header must be rejected"
+    );
+
+    // 不同 action 复用同名静态头是合法的，不应被误伤
+    let config: common::config::HttpToolConfig = serde_json::from_value(json!({
+        "actions": [
+            {
+                "action": "a",
+                "method": "GET",
+                "url": "https://api.example.com/a",
+                "headers": { "Content-Type": "application/json" }
+            },
+            {
+                "action": "b",
+                "method": "GET",
+                "url": "https://api.example.com/b",
+                "headers": { "Content-Type": "application/json" }
+            }
+        ]
+    }))
+    .expect("valid multi-action config");
+    assert!(
+        common::config::validate_http_header_collisions(&config).is_ok(),
+        "same static header across different actions must stay allowed"
+    );
+}
+
+#[test]
+fn validate_rejects_args_placeholder_in_headers() {
     let po = http_tool_po(json!({
         "method": "GET",
         "url": "https://api.example.com/search",
         "headers": {
-            "Cookie": "sid=abc123; csrf={{args.csrf}}"
+            "X-Test": "{{args.query}}"
+        }
+    }));
+
+    let registry = ToolRegistry::default();
+    assert!(
+        registry.create_tool(po).is_none(),
+        "headers template no longer supports args placeholders"
+    );
+}
+
+#[test]
+fn validate_rejects_sensitive_injection_with_partial_literal() {
+    // 只要残留字面量（这里是 `abc123`），就仍按静态密钥拒绝
+    let po = http_tool_po(json!({
+        "method": "GET",
+        "url": "https://api.example.com/search",
+        "header_injections": {
+            "Cookie": "sid=abc123; csrf={{match.csrf}}"
         }
     }));
 
@@ -1449,6 +1609,167 @@ async fn http_tool_missing_credential_returns_guidance() {
     assert!(
         !request.to_ascii_lowercase().contains("x-api-key"),
         "no credential header should be injected on the empty-resolved soft path: {request:?}"
+    );
+}
+
+#[tokio::test]
+async fn http_tool_injects_match_header() {
+    let (base_url, server_handle) = start_json_server(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"ok\":true}",
+    );
+
+    let po = http_tool_po(json!({
+        "method": "GET",
+        "url": format!("{}/search", base_url),
+        "query": { "q": "{{args.query}}" },
+        "header_injections": {
+            "Authorization": "Bearer {{match.token}}",
+            "X-Match-Id": "{{match.match_id}}"
+        },
+        "timeout_ms": 5_000,
+        "response_max_bytes": 4_096,
+        "allowed_status_codes": [200],
+        "allow_local_network": true
+    }));
+
+    let registry = ToolRegistry::default();
+    let tool = registry
+        .create_tool(po)
+        .expect("Http tool with header injections should create");
+
+    let ctx = test_ctx()
+        .await
+        .to_builder()
+        .match_vars(std::collections::BTreeMap::from([
+            ("token".to_string(), "t-123".to_string()),
+            ("match_id".to_string(), "m-9".to_string()),
+        ]))
+        .build();
+    let result = tool
+        .call(ctx, shell_args(json!({ "query": "rust" })))
+        .await
+        .expect("match vars should render into headers");
+    assert_eq!(result["status"], 200);
+
+    let request = server_handle
+        .join()
+        .expect("test HTTP server thread should finish");
+    let lower = request.to_ascii_lowercase();
+    assert!(lower.contains("authorization: bearer t-123"), "{request:?}");
+    assert!(lower.contains("x-match-id: m-9"), "{request:?}");
+}
+
+#[tokio::test]
+async fn http_tool_injects_args_header_from_call_arguments() {
+    let (base_url, server_handle) = start_json_server(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"ok\":true}",
+    );
+
+    let po = http_tool_po(json!({
+        "method": "GET",
+        "url": format!("{}/search", base_url),
+        "query": { "q": "{{args.query}}" },
+        "header_injections": {
+            "Authorization": "Bearer {{args.token}}",
+            "X-Match-Id": "{{match.match_id}}"
+        },
+        "timeout_ms": 5_000,
+        "response_max_bytes": 4_096,
+        "allowed_status_codes": [200],
+        "allow_local_network": true
+    }));
+
+    let registry = ToolRegistry::default();
+    let tool = registry
+        .create_tool(po)
+        .expect("Http tool with args header injections should create");
+
+    let ctx = test_ctx()
+        .await
+        .to_builder()
+        .match_vars(std::collections::BTreeMap::from([(
+            "match_id".to_string(),
+            "m-9".to_string(),
+        )]))
+        .build();
+    let result = tool
+        .call(
+            ctx,
+            shell_args(json!({ "query": "rust", "token": "a-456" })),
+        )
+        .await
+        .expect("args + match vars should render into headers");
+    assert_eq!(result["status"], 200);
+
+    let request = server_handle
+        .join()
+        .expect("test HTTP server thread should finish");
+    let lower = request.to_ascii_lowercase();
+    assert!(lower.contains("authorization: bearer a-456"), "{request:?}");
+    assert!(lower.contains("x-match-id: m-9"), "{request:?}");
+}
+
+#[tokio::test]
+async fn http_tool_skips_empty_injected_headers_and_surfaces_real_error() {
+    // 同一工具内不同子命令不一定都需要完整的 header 集合：缺失 / 为空的注入变量
+    // 应忽略该头继续发请求，让下游真实报错暴露出来，而不是被本地注入失败遮蔽。
+    let (base_url, server_handle) = start_json_server(
+        "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: 25\r\n\r\n{\"error\":\"invalid_token\"}",
+    );
+
+    let po = http_tool_po(json!({
+        "method": "GET",
+        "url": format!("{}/search", base_url),
+        "query": { "q": "{{args.query}}" },
+        "header_injections": {
+            "Authorization": "Bearer {{match.token}}",
+            "X-Match-Id": "{{match.match_id}}",
+            "X-Call-Token": "{{args.token}}"
+        },
+        "timeout_ms": 5_000,
+        "response_max_bytes": 4_096,
+        "allow_local_network": true
+    }));
+
+    let registry = ToolRegistry::default();
+    let tool = registry
+        .create_tool(po)
+        .expect("Http tool with header injections should create");
+
+    let ctx = test_ctx()
+        .await
+        .to_builder()
+        .match_vars(std::collections::BTreeMap::from([(
+            "match_id".to_string(),
+            "m-9".to_string(),
+        )]))
+        .build();
+    let error = tool
+        .call(ctx, shell_args(json!({ "query": "rust", "token": "" })))
+        .await
+        .expect_err("downstream 401 must surface as the real error");
+    let message = error.to_string();
+    assert!(
+        message.contains("401"),
+        "real downstream error should surface: {message}"
+    );
+    assert!(
+        !message.contains("match.token") && !message.contains("args.token"),
+        "missing/empty injections must not mask the real error: {message}"
+    );
+
+    let request = server_handle
+        .join()
+        .expect("test HTTP server thread should finish");
+    let lower = request.to_ascii_lowercase();
+    assert!(lower.contains("x-match-id: m-9"), "{request:?}");
+    assert!(
+        !lower.contains("authorization"),
+        "missing match variable header must be skipped, not sent as empty/Bearer-only: {request:?}"
+    );
+    assert!(
+        !lower.contains("x-call-token"),
+        "empty args header must be skipped: {request:?}"
     );
 }
 

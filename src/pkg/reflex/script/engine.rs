@@ -19,8 +19,11 @@
 //! }
 //! output = {
 //!   route: "act" | "cerebellum" | "tactic" | "brain" | "wait",  // 缺省 act
-//!   actions: ["game_action_move.up", "game_action_move.right"], // 动作**列表**
-//!   action:  "game_action_wait",       // actions 的单值简写
+//!   actions: [                         // 动作**列表**：字符串或 { action, args }
+//!     "game_action_move.up",
+//!     #{ action: "game_action_interact", args: #{ x: 12, y: 7 } },
+//!   ],
+//!   action:  "game_action_wait",       // actions 的单值简写（不带 args）
 //!   reason:  "...",                    // 进 trace
 //!   ask:     "...",                    // 问模型的问题 + 关键上下文
 //!   options: ["..."],                  // route=cerebellum/tactic 的候选；缺省用协议动作全集
@@ -67,9 +70,13 @@ const MAX_CALL_LEVELS: usize = 32;
 const MAX_EXPR_DEPTH: usize = 64;
 const MAX_FUNCTION_EXPR_DEPTH: usize = 32;
 /// 字符串 / 数组 / map 上限：脚本处理的是游戏状态，不是通用计算。
+///
+/// `MAX_MAP_SIZE` 从 512 提到 2048：部分游戏用 map 记录态势数据（格子 / 实体表），
+/// 512 键容易撞线导致策略静默降级。CPU 硬顶仍由 `MAX_OPERATIONS` 把持，这里放大
+/// 只影响内存与 `check_data_size` 的递归遍历量，量级仍在 KB / 微秒级。
 const MAX_STRING_SIZE: usize = 256 * 1024;
 const MAX_ARRAY_SIZE: usize = 4_096;
-const MAX_MAP_SIZE: usize = 512;
+const MAX_MAP_SIZE: usize = 2_048;
 /// `note()` 的保留键与条数上限。
 const NOTES_KEY: &str = "__notes";
 const MAX_NOTES: usize = 32;
@@ -145,6 +152,17 @@ impl ScriptRoute {
     }
 }
 
+/// 脚本输出的单个动作：协议动作键 + 可选工具参数。
+///
+/// 参数由策略在运行时根据 `input.context`（含 `context.match`）构造，类型保持
+/// Rhai → JSON 原样（数字 / 布尔 / 对象 / 数组），执行时覆盖协议 binding 的基础 args。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScriptAction {
+    pub action_key: String,
+    /// 显式传给工具的 args（必须是 JSON 对象）；`None` = 完全使用协议 binding 的 args
+    pub args: Option<Value>,
+}
+
 /// 脚本输出的结构化决策。
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScriptOutput {
@@ -154,7 +172,7 @@ pub struct ScriptOutput {
     /// - `route=act`：必填，直接下发；
     /// - `route=cerebellum` / `tactic` / `brain`：可选，作为等待期的**兜底动作**——
     ///   超时 / 模型不可用 / 超场景上限时照常下发，不留空帧，也不因此升级大脑。
-    pub actions: Vec<String>,
+    pub actions: Vec<ScriptAction>,
     pub reason: String,
     /// 脚本提出的请求：要模型回答的问题 + 回答它所需的**关键上下文**。
     ///
@@ -182,6 +200,14 @@ pub struct ScriptOutput {
 }
 
 impl ScriptOutput {
+    /// 动作键列表（不含参数），供校验 / 摘要 / 展示复用。
+    pub fn action_keys(&self) -> Vec<String> {
+        self.actions
+            .iter()
+            .map(|action| action.action_key.clone())
+            .collect()
+    }
+
     fn from_value(value: Value) -> Result<Self, ScriptError> {
         let Value::Object(map) = value else {
             return Err(ScriptError::Contract(
@@ -189,13 +215,7 @@ impl ScriptOutput {
             ));
         };
         let route = ScriptRoute::parse(string_field(&map, "route").unwrap_or_default().as_str())?;
-        let mut actions = string_array(&map, "actions");
-        if actions.is_empty()
-            && let Some(action) = string_field(&map, "action")
-        {
-            actions.push(action);
-        }
-        actions.retain(|action| !action.trim().is_empty());
+        let actions = parse_script_actions(&map)?;
         if route == ScriptRoute::Act && actions.is_empty() {
             return Err(ScriptError::Contract(
                 "route=act 时必须返回非空 actions".into(),
@@ -503,6 +523,77 @@ fn string_field(map: &serde_json::Map<String, Value>, key: &str) -> Option<Strin
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(ToString::to_string)
+}
+
+/// 解析动作组：`actions` 项支持动作键字符串或 `{ action, args }` 对象。
+///
+/// - 空字符串 / 空 action 跳过（保持原口径）；
+/// - `args` 缺省 / null 等价于无参数；出现则必须是 JSON 对象；
+/// - `actions` 为空时回退单值简写 `action: "key"`（不带 args）。
+fn parse_script_actions(
+    map: &serde_json::Map<String, Value>,
+) -> Result<Vec<ScriptAction>, ScriptError> {
+    let mut actions = Vec::new();
+    match map.get("actions") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(items)) => {
+            for item in items {
+                match item {
+                    Value::String(text) => {
+                        let key = text.trim();
+                        if key.is_empty() {
+                            continue;
+                        }
+                        actions.push(ScriptAction {
+                            action_key: key.to_string(),
+                            args: None,
+                        });
+                    }
+                    Value::Object(entry) => {
+                        let Some(Value::String(action)) = entry.get("action") else {
+                            return Err(ScriptError::Contract(
+                                "actions 对象项必须包含字符串字段 action".into(),
+                            ));
+                        };
+                        let action = action.trim();
+                        if action.is_empty() {
+                            continue;
+                        }
+                        let args = match entry.get("args") {
+                            None | Some(Value::Null) => None,
+                            Some(Value::Object(args)) => Some(Value::Object(args.clone())),
+                            Some(_) => {
+                                return Err(ScriptError::Contract(format!(
+                                    "动作 `{action}` 的 args 必须是 map 对象"
+                                )));
+                            }
+                        };
+                        actions.push(ScriptAction {
+                            action_key: action.to_string(),
+                            args,
+                        });
+                    }
+                    _ => {
+                        return Err(ScriptError::Contract(
+                            "actions 项必须是动作键字符串或 { action, args } 对象".into(),
+                        ));
+                    }
+                }
+            }
+        }
+        Some(_) => {
+            return Err(ScriptError::Contract("actions 必须是数组".into()));
+        }
+    }
+    if actions.is_empty()
+        && let Some(action) = string_field(map, "action")
+    {
+        actions.push(ScriptAction {
+            action_key: action,
+            args: None,
+        });
+    }
+    Ok(actions)
 }
 
 fn string_array(map: &serde_json::Map<String, Value>, key: &str) -> Vec<String> {

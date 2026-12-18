@@ -27,6 +27,7 @@ use crate::components::chat::AgentTracePanel;
 use crate::components::collapsible_content::CollapsibleContent;
 use crate::components::markdown::MarkdownRenderer;
 use crate::hooks::{EventSourceOptions, use_event_source};
+use crate::utils::agent_runtime::scene_label;
 use crate::utils::time::{format_duration, now_ms};
 use common::api::focus::{
     CerebellumDecidedEvent, ThinkGraphAction, ThinkGraphEvent, ThinkOutputEvent, ToolStartedEvent,
@@ -1954,15 +1955,6 @@ fn path_names(traversed: &[(String, String)]) -> Vec<(String, bool)> {
         .enumerate()
         .map(|(i, name)| (name, i == last))
         .collect()
-}
-
-fn scene_label(scene: &str) -> &str {
-    match scene {
-        "awaken" => "唤醒",
-        "settle" => "沉淀",
-        "" => "待命",
-        other => other,
-    }
 }
 
 /// 场景输出是否为结构化 JSON（当前只有意图识别：intent-analyze）

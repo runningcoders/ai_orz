@@ -22,7 +22,8 @@ use common::api::{
 use super::ThinkPathGraphView;
 use super::memory_trace_detail::MemoryTraceDetail;
 use super::think_rounds_timeline::ThinkRoundsTimeline;
-use super::think_traces_tab::{page_bounds, scene_label};
+use super::think_traces_tab::page_bounds;
+use crate::utils::agent_runtime::scene_label;
 
 /// 每页条数（JSONL 扫描开销控制）
 const PAGE_SIZE: usize = 20;

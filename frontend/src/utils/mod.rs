@@ -3,7 +3,8 @@
 //! - `time`: 时间格式化
 //! - `file`: 文件大小格式化
 //! - `message`: 消息类型常量、角色映射、乐观消息辅助
-//! - `status`: 任务/项目状态映射
+//! - `status`: 任务/项目/Agent 生命周期状态映射
+//! - `agent_runtime`: Agent 运行时展示口径（状态/通路/场景/主路旁路判定的单一事实源）
 //! - `doc_link`: Markdown 渲染期站内链接后处理（data-repo-href 预拼）
 //! - `mention`: 消息 @ 提及文本协议（`[@名](agent:id)`）解析与 chip 渲染
 //! - `number`: 数值紧凑格式化（大数进位 k/M、定点小数去尾零）
@@ -11,6 +12,7 @@
 //! - `think_path_graph`: 思考路径图映射（occurrences/routes → 去重节点 + 聚合转移边，纯函数）
 //! - `dagre_layout`: dagre 分层布局适配（任务依赖图 / 思考轨迹图共用：Sugiyama 布局 + 画布映射）
 
+pub mod agent_runtime;
 pub mod avatar;
 pub mod dagre_layout;
 pub mod doc_link;

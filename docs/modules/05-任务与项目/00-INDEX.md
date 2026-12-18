@@ -40,7 +40,7 @@
 - [Agent 搜索与查询](<C-知识/Agent 搜索与查询.md>)
 - [Agent 状态管理](<C-知识/Agent 状态管理.md>)
 - [Agent 维度统计](<C-知识/Agent 维度统计.md>)
-- [AgentRuntimeInfo 状态机 + BusyGuard RAII：Idle/Busy/Resting 三态转换 + task_id/project_id 业务上下文 + 前端 runtime-list 过滤](<C-知识/AgentRuntimeInfo 三态状态机 + BusyGuard RAII：Idle Busy Resting 转换 + task_id project_id 业务上下文透视/AgentRuntimeInfo 三态状态机 + BusyGuard RAII：Idle Busy Resting 转换 + task_id project_id 业务上下文透视.md>)
+- [AgentRuntimeInfo 三态状态机 + BusyGuard RAII：Idle Busy Resting 转换 + task_id project_id 业务上下文透视](<C-知识/AgentRuntimeInfo 三态状态机 + BusyGuard RAII：Idle Busy Resting 转换 + task_id project_id 业务上下文透视/AgentRuntimeInfo 三态状态机 + BusyGuard RAII：Idle Busy Resting 转换 + task_id project_id 业务上下文透视.md>)
 - [HTTP 请求工具 (http_fetch)](<C-知识/HTTP 请求工具 (http_fetch).md>)
 - [ModelProvider 维度统计](<C-知识/ModelProvider 维度统计.md>)
 - [Project 维度统计](<C-知识/Project 维度统计.md>)

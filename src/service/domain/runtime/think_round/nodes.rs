@@ -12,6 +12,7 @@ use super::state::{OutputKind, RoundState, pending_tool_trace, tool_result_previ
 use crate::models::cortex_types::{ChatMessage, ThinkResult};
 use crate::models::events::ThinkRoundEvent;
 use crate::pkg::agent_runtime_state::AgentRuntimeStateManager;
+use crate::pkg::request_context::RequestContext;
 use crate::pkg::think_path::{
     ActivationBudget, NodeId, NodeOutcome, NodeSignal, PhaseId, ThinkBus, ThinkNode,
 };
@@ -35,15 +36,22 @@ fn lock(state: &Mutex<RoundState>) -> Result<MutexGuard<'_, RoundState>> {
         .map_err(|_| err!(Internal, "think round state lock poisoned"))
 }
 
-/// 本 Agent 的上下文压缩阈值，随轮次事件带给专注浮层当「水位分母」
+/// 思考场景 → 所属通路（每条通路有独立运行态槽，进度/阈值按通路读）
+fn lane_of_scene(scene: ThinkingScene) -> common::enums::AgentRuntimeMode {
+    match scene {
+        ThinkingScene::Reflex => common::enums::AgentRuntimeMode::Reflex,
+        _ => common::enums::AgentRuntimeMode::Standard,
+    }
+}
+
+/// 本 run 所属通路（由场景决定）的上下文压缩阈值，随轮次事件带给专注浮层当「水位分母」
 ///
-/// 与 `think_loop` 写入 `AgentRuntimeInfo` 的是同一份值（`init_think_runtime`
-/// 在循环开始前已写入），未配置时为 0。读不到运行时条目（测试 / 外部 Agent）
-/// 同样按 0 处理，前端退化为纯读数。
-fn context_threshold_for(agent_id: &str) -> u64 {
+/// 与 `init_think_runtime_in` 写入对应通路槽的是同一份值（在循环开始前已写入），
+/// 未配置时为 0。读不到运行时条目（测试 / 外部 Agent）同样按 0 处理，前端退化为纯读数。
+fn context_threshold_for(agent_id: &str, scene: ThinkingScene) -> u64 {
     AgentRuntimeStateManager::global()
-        .get(agent_id)
-        .map(|info| info.context_length_threshold)
+        .lane_snapshot(agent_id, lane_of_scene(scene))
+        .map(|snap| snap.context_length_threshold)
         .unwrap_or(0)
 }
 
@@ -527,9 +535,12 @@ async fn run_think(deps: &Arc<RoundDeps>) -> Result<NodeOutcome> {
             total_input_tokens = total_input_tokens.saturating_add(usage.input_tokens);
             total_output_tokens = total_output_tokens.saturating_add(usage.output_tokens);
             // 上下文长度：本轮实际送进模型的 prompt token 数。
-            // 纯内存指标（不入统计表），每轮覆盖，用于观察上下文思考强度。
-            AgentRuntimeStateManager::global()
-                .record_context_length(&d.agent.po.id, usage.input_tokens);
+            // 纯内存指标（不入统计表），每轮覆盖，按 run 所属通路写入各自槽。
+            AgentRuntimeStateManager::global().record_context_length_in(
+                &d.agent.po.id,
+                lane_of_scene(d.scene),
+                usage.input_tokens,
+            );
             // 上报最终轮运行时快照
             if let Some(tr) = d.think_runtime.as_ref() {
                 tr.report_round(
@@ -557,7 +568,7 @@ async fn run_think(deps: &Arc<RoundDeps>) -> Result<NodeOutcome> {
                     0,
                 )
                 .with_model_usage(d.model_provider_id.clone(), d.model_name.clone(), &usage)
-                .with_context_threshold(context_threshold_for(&d.agent.po.id))
+                .with_context_threshold(context_threshold_for(&d.agent.po.id, d.scene))
                 .with_context(
                     ctx.organization_id().cloned(),
                     ctx.user_id().cloned(),
@@ -606,9 +617,12 @@ async fn run_think(deps: &Arc<RoundDeps>) -> Result<NodeOutcome> {
             total_tool_calls = total_tool_calls.saturating_add(tc_count);
             total_input_tokens = total_input_tokens.saturating_add(usage.input_tokens);
             total_output_tokens = total_output_tokens.saturating_add(usage.output_tokens);
-            // 上下文长度：本轮实际送进模型的 prompt token 数（同上，每轮覆盖）
-            AgentRuntimeStateManager::global()
-                .record_context_length(&d.agent.po.id, usage.input_tokens);
+            // 上下文长度：本轮实际送进模型的 prompt token 数（同上，每轮覆盖，按通路写）
+            AgentRuntimeStateManager::global().record_context_length_in(
+                &d.agent.po.id,
+                lane_of_scene(d.scene),
+                usage.input_tokens,
+            );
             // 按工具名累计调用次数（无进展检测数据源）
             for tc in &tool_calls {
                 *tool_call_counts.entry(tc.name.clone()).or_insert(0) += 1;
@@ -683,6 +697,28 @@ async fn run_think(deps: &Arc<RoundDeps>) -> Result<NodeOutcome> {
 }
 
 // ==================== dispatch ====================
+
+/// 反射场景的工具调用取宿主持有的最新产物对局变量。
+///
+/// 大脑可能在同一次思考里先写 `artifact.json` 并注册刷新，再立刻调用带
+/// `header_injections` / `env_injections` 的工具；若只用生命周期开始时的
+/// `turn.ctx`，拿到的 match_vars 会落后于刚写入的产物。非反射场景或无快照时
+/// 原样返回 ctx。
+fn reflex_tool_ctx(ctx: &RequestContext, scene: ThinkingScene) -> RequestContext {
+    if scene != ThinkingScene::Reflex {
+        return ctx.clone();
+    }
+    let Some(agent_id) = ctx.agent_id.as_deref() else {
+        return ctx.clone();
+    };
+    let Some(artifact) = crate::pkg::reflex::ReflexHost::global().artifact(agent_id) else {
+        return ctx.clone();
+    };
+    if artifact.match_vars == *ctx.match_vars() {
+        return ctx.clone();
+    }
+    ctx.to_builder().match_vars(artifact.match_vars).build()
+}
 
 /// 执行本轮工具调用，并完成进度快照 / 事件 / 疲劳提示 / 运行时快照
 async fn run_dispatch(deps: &Arc<RoundDeps>) -> Result<NodeOutcome> {
@@ -825,13 +861,14 @@ async fn run_dispatch(deps: &Arc<RoundDeps>) -> Result<NodeOutcome> {
                     );
                     continue;
                 }
+                let tool_ctx = reflex_tool_ctx(&ctx, d.scene);
                 let call_result = match tool.po.control_mode {
                     common::enums::tool::ControlMode::Auto => {
-                        d.domain.call_tool(ctx.clone(), tool, tc.arguments).await
+                        d.domain.call_tool(tool_ctx, tool, tc.arguments).await
                     }
                     common::enums::tool::ControlMode::Manual => {
                         d.domain
-                            .dispatch_manual_tool(ctx.clone(), tool, tc.arguments)
+                            .dispatch_manual_tool(tool_ctx, tool, tc.arguments)
                             .await
                     }
                 };
@@ -927,7 +964,7 @@ async fn run_dispatch(deps: &Arc<RoundDeps>) -> Result<NodeOutcome> {
             d.model_name.clone(),
             &usage.unwrap_or_default(),
         )
-        .with_context_threshold(context_threshold_for(&d.agent.po.id))
+        .with_context_threshold(context_threshold_for(&d.agent.po.id, d.scene))
         .with_context(
             ctx.organization_id().cloned(),
             ctx.user_id().cloned(),
@@ -1188,6 +1225,19 @@ async fn run_evaluate(deps: &Arc<RoundDeps>) -> Result<NodeOutcome> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 非反射场景不读反射产物快照，原样保留调用方 ctx（含 match_vars）
+    #[tokio::test]
+    async fn reflex_tool_ctx_keeps_other_scenes_untouched() {
+        crate::pkg::storage::test_support::init_for_test().await;
+        let vars = std::collections::BTreeMap::from([("token".to_string(), "k".to_string())]);
+        let ctx = RequestContext::builder()
+            .agent_id("agent-1")
+            .match_vars(vars.clone())
+            .build();
+        let refreshed = reflex_tool_ctx(&ctx, ThinkingScene::IntentAnalyze);
+        assert_eq!(refreshed.match_vars(), &vars);
+    }
 
     /// 达到阈值且未自省过的工具才进自省名单；自省过的工具不重复提示
     #[test]

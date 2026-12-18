@@ -29,6 +29,7 @@ impl RuntimeDomainImpl {
             .user_id()
             .cloned()
             .unwrap_or_else(|| "system".to_string());
+        let organization_id = ctx.organization_id().cloned().unwrap_or_default();
         let owner_user_id = user_id.clone();
         let project = self.ensure_reflex_project(ctx, &user_id, agent_id).await?;
         let project_id = project.po.id;
@@ -57,7 +58,8 @@ impl RuntimeDomainImpl {
             .create(ctx.clone(), &task)
             .await?;
 
-        Ok(ReflexContext::new(project_id, task_id, owner_user_id))
+        Ok(ReflexContext::new(project_id, task_id, owner_user_id)
+            .with_organization_id(organization_id))
     }
 
     /// 为一次**语音通话**在 Reflex 项目下开一个**新任务**（通话会话宿主），返回其上下文。
@@ -87,6 +89,7 @@ impl RuntimeDomainImpl {
             .user_id()
             .cloned()
             .unwrap_or_else(|| "system".to_string());
+        let organization_id = ctx.organization_id().cloned().unwrap_or_default();
         let project = self.ensure_reflex_project(ctx, &user_id, agent_id).await?;
         let project_id = project.po.id;
 
@@ -113,7 +116,7 @@ impl RuntimeDomainImpl {
             .create(ctx.clone(), &task)
             .await?;
 
-        Ok(ReflexContext::new(project_id, task_id, user_id))
+        Ok(ReflexContext::new(project_id, task_id, user_id).with_organization_id(organization_id))
     }
 
     /// 按 (root_user_id, agent_id) 复用一个 Reflex 项目，避免每次进出都堆新项目。

@@ -30,7 +30,8 @@ use wasm_bindgen::JsCast;
 
 use crate::api::hr::{list_agents, query_agents};
 use crate::components::chat::chat_side_panel::{AgentInfoTab, loading_placeholder};
-use crate::utils::status::{agent_runtime_badge, agent_runtime_text, short_id};
+use crate::components::runtime_badge::runtime_badge_i32;
+use crate::utils::status::short_id;
 use crate::utils::{avatar_initials, avatar_status_ring};
 use common::api::{
     AgentListItem, AgentQueryRequest, GetAgentResponse, ListAgentsRequest, PaginationParams,
@@ -320,9 +321,7 @@ fn ProjectAgentRow(
         .filter(|d| !d.trim().is_empty())
         .unwrap_or_else(|| "暂无介绍".to_string());
     let task_total = task_titles.len();
-    // 运行时状态徽标（utils/status.rs 单一事实源）：空闲/休息中/忙碌，并入行尾 Tag 区
-    let runtime_badge = agent_runtime_badge(agent.runtime_state);
-    let runtime_text = agent_runtime_text(agent.runtime_state);
+    // 运行时状态徽标统一走 runtime_badge（utils::agent_runtime 单一事实源）
     rsx! {
         div {
             class: if selected { "project-agent-item is-selected" } else { "project-agent-item" },
@@ -345,7 +344,7 @@ fn ProjectAgentRow(
                     div { class: "text-xs text-base-content/60 truncate", title: "{agent.kind}", "类型：{agent.kind}" }
                 }
                 div { class: "project-agent-item-badges",
-                    span { class: "{runtime_badge}", "{runtime_text}" }
+                    { runtime_badge_i32(agent.runtime_state) }
                 }
             }
             // 下半部分（AMan 拍板 2026-09-24）：左侧 = 介绍两行截断（hover 看全文），

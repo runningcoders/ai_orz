@@ -2022,12 +2022,7 @@ fn agent_status_line(
     if !owner_matches {
         return None;
     }
-    match state {
-        2 => Some("正在思考中…"),
-        1 => Some("正在休息，恢复精力…"),
-        _ if awaiting_reply => Some("正在等待回复…"),
-        _ => None,
-    }
+    crate::utils::agent_runtime::agent_status_line(awaiting_reply, state)
 }
 
 /// 思考状态归属校验（任务 01a11b5b，方案 B）：状态快照属于哪个 Agent、

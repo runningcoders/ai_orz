@@ -113,16 +113,44 @@ pub enum AgentRuntimeState {
 impl AgentRuntimeState {
     /// Convert from i32
     pub fn from_i32(v: i32) -> Self {
+        Self::from_i32_opt(v).unwrap_or_default()
+    }
+
+    /// Convert from i32，未知编码返回 None（展示层据此回退 "unknown"）
+    pub fn from_i32_opt(v: i32) -> Option<Self> {
         match v {
-            1 => Self::Resting,
-            2 => Self::Busy,
-            _ => Self::Idle,
+            0 => Some(Self::Idle),
+            1 => Some(Self::Resting),
+            2 => Some(Self::Busy),
+            _ => None,
         }
     }
 
     /// Convert to i32
     pub fn to_i32(&self) -> i32 {
         *self as i32
+    }
+
+    /// API 字符串："idle" / "resting" / "busy"
+    ///
+    /// 前后端共用：handler 的 DTO 组装与前端展示映射都从这里取，
+    /// 避免「同一个 busy 在三处各写一份 match」导致口径漂移。
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Resting => "resting",
+            Self::Busy => "busy",
+        }
+    }
+
+    /// API 字符串 → 状态；未知字符串返回 None（调用方决定兜底口径）
+    pub fn from_str_opt(s: &str) -> Option<Self> {
+        match s {
+            "idle" => Some(Self::Idle),
+            "resting" => Some(Self::Resting),
+            "busy" => Some(Self::Busy),
+            _ => None,
+        }
     }
 
     /// 是否处于忙碌或休息状态（不可接受新消息）
@@ -179,6 +207,15 @@ impl AgentRuntimeMode {
         match self {
             Self::Standard => "standard",
             Self::Reflex => "reflex",
+        }
+    }
+
+    /// API 字符串 → 模式；未知字符串返回 None
+    pub fn from_str_opt(s: &str) -> Option<Self> {
+        match s {
+            "standard" => Some(Self::Standard),
+            "reflex" => Some(Self::Reflex),
+            _ => None,
         }
     }
 }

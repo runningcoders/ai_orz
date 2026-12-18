@@ -6,14 +6,16 @@
 
 use common::api::{SceneAttention, SceneCategory};
 
+use crate::utils::agent_runtime::runtime_state_key;
+
 /// 运行时状态 → 场景类别（前端补齐「选中但不在投影里」的 Agent 时使用）
 ///
 /// 与后端投影的判定口径保持同色系；这里只做近似映射，不参与 attention 判定。
 pub fn category_for_runtime(runtime_state: i32) -> SceneCategory {
-    match runtime_state {
-        2 => SceneCategory::Working,
-        1 => SceneCategory::Resting,
-        0 => SceneCategory::Idle,
+    match runtime_state_key(runtime_state) {
+        "busy" => SceneCategory::Working,
+        "resting" => SceneCategory::Resting,
+        "idle" => SceneCategory::Idle,
         _ => SceneCategory::Offline,
     }
 }

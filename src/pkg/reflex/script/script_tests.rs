@@ -28,10 +28,59 @@ fn act_route_returns_action_group() {
     .expect("脚本应可执行");
     assert_eq!(output.route, ScriptRoute::Act);
     assert_eq!(
-        output.actions,
+        output.action_keys(),
         vec!["game_action_move.up", "game_action_interact"]
     );
     assert_eq!(output.reason, "冲");
+}
+
+#[test]
+fn actions_accept_objects_with_typed_args() {
+    let output = run(
+        r#"
+        fn decide(input) {
+            #{ route: "act", actions: [
+                "game_action_move.up",
+                #{ action: "game_action_interact", args: #{
+                    room_id: 12345,
+                    token: input.context["match"]["mid"],
+                    flag: true,
+                    nested: #{ x: 1.5, list: [1, 2] }
+                } }
+            ] }
+        }
+        "#,
+        json!({"context": {"match": {"mid": "m-42"}}}),
+    )
+    .expect("动作对象项应可解析");
+    assert_eq!(output.actions.len(), 2);
+    assert_eq!(output.actions[0].action_key, "game_action_move.up");
+    assert!(output.actions[0].args.is_none());
+    assert_eq!(
+        output.actions[1],
+        super::engine::ScriptAction {
+            action_key: "game_action_interact".to_string(),
+            args: Some(json!({
+                "room_id": 12345,
+                "token": "m-42",
+                "flag": true,
+                "nested": {"x": 1.5, "list": [1, 2]}
+            })),
+        }
+    );
+}
+
+#[test]
+fn malformed_actions_and_args_are_rejected() {
+    for source in [
+        r#"fn decide(input) { #{ route: "act", actions: [ #{ action: "x", args: [1, 2] } ] } }"#,
+        r#"fn decide(input) { #{ route: "act", actions: [ #{ args: #{} } ] } }"#,
+        r#"fn decide(input) { #{ route: "act", actions: [ 42 ] } }"#,
+        r#"fn decide(input) { #{ route: "act", actions: "x" } }"#,
+    ] {
+        let err = run(source, json!({})).expect_err("非法动作项必须报契约错误");
+        assert!(matches!(err, ScriptError::Contract(_)), "{source} => {err}");
+    }
 }
 
 #[test]
@@ -67,6 +116,10 @@ fn build_input_exposes_batch_and_protocol_declaration() {
 
     let artifact = ReflexArtifact {
         game_id: "g".into(),
+        match_vars: std::collections::BTreeMap::from([
+            ("match_id".to_string(), "m-42".to_string()),
+            ("token".to_string(), "tk-1".to_string()),
+        ]),
         protocol: Some(GameProtocol {
             game_id: "g".into(),
             version: 3,
@@ -122,6 +175,8 @@ fn build_input_exposes_batch_and_protocol_declaration() {
         "hp"
     );
     assert_eq!(input["context"]["protocol"]["batch"]["tool"], "batch_tool");
+    assert_eq!(input["context"]["match"]["match_id"], "m-42");
+    assert_eq!(input["context"]["match"]["token"], "tk-1");
     assert!(input["brain"].is_null(), "首轮 brain 为 null");
 }
 
@@ -181,7 +236,11 @@ fn replay_input_carries_brain_answer_and_unit_on_first_pass() {
         .expect("首轮");
     assert_eq!(first.route, ScriptRoute::Cerebellum);
     assert_eq!(first.ask, "q");
-    assert_eq!(first.actions, vec!["act".to_string()], "兜底动作随请求带出");
+    assert_eq!(
+        first.action_keys(),
+        vec!["act".to_string()],
+        "兜底动作随请求带出"
+    );
 
     let second = program
         .run(
