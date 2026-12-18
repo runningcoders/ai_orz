@@ -1,6 +1,6 @@
 # AI Orz - Agent 开发规范总览
 
-> 🎯 **本文档供 AI 助手快速理解项目**：3 分钟了解项目是什么、代码怎么组织、去哪找规范。
+> 🎯 **本文档的读者是 AI 协作者**（不是项目介绍页）：3 分钟了解项目是什么、代码怎么组织、去哪找规范、改动怎么提。**面向人类读者的项目全景 / 上手说明看 [README.md](./README.md)**；两份文档不重复叙述，各自只对自己那一侧负责。
 >
 > 功能现状以 [docs/modules/](./docs/modules/) 为准；**实现功能需求前先读 [docs/AGENT_GUIDE.md](./docs/AGENT_GUIDE.md)**（流程 / 模块路由表 / 设计 status 语义 / 反模式）；编码规范全文见 [docs/CODE_STANDARDS.md](./docs/CODE_STANDARDS.md)；文档维护细则见 [docs/DOCUMENTATION.md](./docs/DOCUMENTATION.md)。
 
