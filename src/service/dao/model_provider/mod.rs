@@ -78,11 +78,11 @@ pub trait ModelProviderDao: Send + Sync {
     // 既有四个方法（embedding / cerebellum 各一 default + 各一 enabled）
     // 保持原样不动：它们已被 8 处 mock 实现，动它们就要删 8 处同名方法。
 
-    /// 按能力取默认 provider：第一个 `status=Normal` 且 `api_key` 非空的记录
+    /// 按能力取默认 provider：第一个 `status=Normal`、`api_key` 非空且协议已有实现的记录
     ///
     /// 与 `get_default_embedding_provider` / `get_default_cerebellum_provider`
-    /// 完全同口径：取候选列表后过滤掉 api_key 为空的记录（空 key 无法调用模型
-    /// API，不应被选为「默认可用」），limit 100 足以覆盖绝大多数组织规模。
+    /// 同口径（后两者逐步并入本口径），过滤规则统一见
+    /// [`crate::pkg::provider::provider_record_usable`]：状态 / 能力 / api_key / 协议实现。
     /// 无可用记录返回 `None`（合法，由调用方决定降级策略）。
     async fn get_default_provider_by_capability(
         &self,
@@ -106,7 +106,7 @@ pub trait ModelProviderDao: Send + Sync {
         Ok(page
             .items
             .into_iter()
-            .find(|p| !p.api_key.trim().is_empty()))
+            .find(|p| crate::pkg::provider::provider_record_usable(p, capability)))
     }
 
     /// 按能力取当前启用的 provider（单启用守卫用）：第一个 `status=Normal` 记录

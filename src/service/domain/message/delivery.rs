@@ -16,7 +16,7 @@ use crate::service::domain::message::{
 use std::collections::HashSet;
 
 use common::constants::message::is_system_sender;
-use common::enums::{MessageRole, MessageType};
+use common::enums::{FileType, MessageRole, MessageType};
 use common::error::{Result, bail_err, err};
 use serde_json::json;
 
@@ -294,6 +294,22 @@ impl MessageDelivery for MessageDomainImpl {
         //    不必各判一次；AgentNotify 等语义类型保持不升级）。
         let mut content = cmd.content.to_string();
         let mut message_type = cmd.message_type;
+        // 语音消息特化（Audio）：与微信同口径 —— 一条语音消息只能有一个语音附件。
+        // handler 按 voice_message 置类型，这里守最终契约，防止工具调用 / 老客户端 /
+        // 伪造请求绕过 UI 携带多个附件或非音频附件。
+        let is_audio_message = message_type == MessageType::Audio;
+        if is_audio_message {
+            let Some(att_ids) = cmd.attachment_ids.filter(|ids| !ids.is_empty()) else {
+                bail_err!(InvalidRequest, "语音消息必须且只能包含一个语音附件");
+            };
+            if att_ids.len() != 1 {
+                bail_err!(
+                    InvalidRequest,
+                    "语音消息只能包含一个语音附件（收到 {} 个）",
+                    att_ids.len()
+                );
+            }
+        }
         if let Some(att_ids) = cmd.attachment_ids.filter(|ids| !ids.is_empty()) {
             // 请求侧已经写进正文的引用不重复拼装，展示名也以请求侧为准（用户可能
             // 主动改名 / 在光标位置插入引用，投递域无权重排）。
@@ -310,6 +326,10 @@ impl MessageDelivery for MessageDomainImpl {
                     .get_by_id(ctx.clone(), att_id)
                     .await?
                     .ok_or_else(|| err!(ResourceNotFound, "Attachment {} not found", att_id))?;
+
+                if is_audio_message && attachment.po.file_type != FileType::Audio {
+                    bail_err!(InvalidRequest, "语音消息的附件必须是音频文件");
+                }
 
                 // 校验归属：声明的附件必须属于当前用户
                 if !cmd.from_id.is_empty()
@@ -335,9 +355,25 @@ impl MessageDelivery for MessageDomainImpl {
             }
             content = common::markdown_protocol::append_refs(&content, &missing);
         }
+        // 语音消息正文必须且只能包含一个音频附件引用（缺引用时上面已兜底补 1 个；
+        // 正文自带其它/重复附件引用仍按多附件拒绝，避免「声明 1 个、正文嵌 2 个」）
+        if is_audio_message {
+            let attachment_ref_count = common::markdown_protocol::extract_refs(&content)
+                .into_iter()
+                .filter(|(r, _)| r.scheme == "attachment")
+                .count();
+            if attachment_ref_count != 1 {
+                bail_err!(
+                    InvalidRequest,
+                    "语音消息正文只能包含一个音频附件引用（收到 {} 个）",
+                    attachment_ref_count
+                );
+            }
+        }
         // Mixed 归一：正文含 attachment / artifact 引用即混排（mention 族不算）。
         // 只升级 Text —— 知会语义（AgentNotify，防协作乒乓）与结构化通知类型由
-        // 调用方决定，不能被这里覆盖。
+        // 调用方决定，不能被这里覆盖；语音消息（Audio）更不升级：它是带转写文字与
+        // 音频引用的独立消息类型，播放交互与混排正文不同（`Mixed` 只留给真正混排）。
         if message_type == MessageType::Text
             && resource_resolver::content_has_resource_refs(&content)
         {

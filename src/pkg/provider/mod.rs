@@ -37,7 +37,7 @@ use crate::pkg::provider::audio::AudioChunkStream;
 use crate::pkg::provider::audio_transport::AudioTransport;
 use async_trait::async_trait;
 use common::api::cerebellum::{CerebellumQuestion, ThinkFastResult};
-use common::enums::{ChatApiFlavor, ModelCapability, ProviderType};
+use common::enums::{ChatApiFlavor, ModelCapability, ProviderType, VoiceStyle};
 use common::error::Result;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -148,13 +148,16 @@ pub trait AsrProvider: Send + Sync {
 /// 协议级编解码语义都在这里（属协议结果归一化，不是业务决策）。
 #[async_trait]
 pub trait TtsProvider: Send + Sync {
+    /// `voice_style` 是业务层标准音色档位（模型无关）；协议实现负责翻译成下游
+    /// `input.voice`，无对应档位时回落模型默认音色。
     async fn synthesize(
         &self,
         transport: &dyn AudioTransport,
         provider: &ModelProviderPo,
         text: &str,
+        voice_style: Option<VoiceStyle>,
     ) -> Result<Vec<AudioChunk>> {
-        audio::synthesize(transport, provider, text).await
+        audio::synthesize(transport, provider, text, voice_style).await
     }
 
     /// 流式合成：一段文本 → **音频块流**（首块到达即可开播，不必等整条语音合成完）
@@ -170,8 +173,9 @@ pub trait TtsProvider: Send + Sync {
         transport: &dyn AudioTransport,
         provider: &ModelProviderPo,
         text: &str,
+        voice_style: Option<VoiceStyle>,
     ) -> Result<AudioChunkStream> {
-        audio::synthesize_stream(transport, provider, text).await
+        audio::synthesize_stream(transport, provider, text, voice_style).await
     }
 
     fn protocol_tag(&self) -> &'static str {
@@ -462,6 +466,22 @@ pub fn supports_capability(provider_type: ProviderType, capability: ModelCapabil
         ModelCapability::Asr => asr_provider(provider_type).is_some(),
         ModelCapability::Tts => tts_provider(provider_type).is_some(),
     }
+}
+
+/// 一条 provider 记录能否作为指定能力的**可调用目标**（绑定校验 / 默认选路的统一口径）
+///
+/// 四条件缺一不可：
+/// 1. `status == Normal`（停用 / 已删记录不可用）；
+/// 2. 声明能力与目标能力一致（错配记录能落库，但不可被选为该器官）；
+/// 3. `api_key` 非空（空 key 无法调用下游 API）；
+/// 4. 协议分发表对该厂商确实有该能力的实现（`supports_capability`）。
+///
+/// 绑定解析、默认兜底、写入侧校验共用本函数，避免三处口径漂移。
+pub fn provider_record_usable(provider: &ModelProviderPo, capability: ModelCapability) -> bool {
+    provider.status == common::enums::ModelProviderStatus::Normal
+        && provider.capability == capability
+        && !provider.api_key.trim().is_empty()
+        && supports_capability(provider.provider_type, capability)
 }
 
 /// 该厂商支持的全部能力（供前端「先选提供商 → 再选能力」过滤可选值）

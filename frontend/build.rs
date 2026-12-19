@@ -119,36 +119,28 @@ fn md_title(path: &Path) -> Option<String> {
     })
 }
 
-/// 层级目录树节点
-enum DocNode {
-    File {
-        /// 展示标题（frontmatter title / H1 / 文件名）
-        title: String,
-        /// 文件 stem，仅用于识别「同名目录包同名文件」
-        name: String,
-        /// 站内副本路径（`modules/{hash}.md`）
-        short_path: String,
-        /// 原始仓库相对路径（`docs/modules/<模块>/.../<文件>.md`），渲染期归一化 `./` 链接用
-        repo_path: String,
-        /// 空串表示 Markdown；`html` 表示自包含 HTML（前端右侧 iframe 内嵌）
-        kind: String,
-    },
-    Dir {
-        name: String,
-        children: Vec<DocNode>,
-    },
+/// 一篇文档在 index.json 里的条目
+struct DocEntry {
+    /// 展示标题（frontmatter title / H1 / 文件名）
+    title: String,
+    /// 站内副本路径（如 `articles/{hash}.md`）
+    short_path: String,
+    /// 原始仓库相对路径（`docs/articles/<file>.md`），渲染期归一化 `./` 链接用
+    repo_path: String,
+    /// 空串表示 Markdown；`html` 表示自包含 HTML（前端右侧 iframe 内嵌）
+    kind: String,
 }
 
 /// 复制单个文档文件（`.md` / `.html`）为 `{dest_prefix}/{hash}.{ext}`（哈希短路径）
-/// 并生成目录节点。
+/// 并生成目录条目。
 ///
 /// 其他扩展名返回 `None`；`base` 为仓库内相对路径的基准（通常是 `docs/`）。
-fn copy_doc_node(
+fn copy_doc_entry(
     path: &Path,
     base: &Path,
     dest_root: &Path,
     dest_prefix: &str,
-) -> std::io::Result<Option<DocNode>> {
+) -> std::io::Result<Option<DocEntry>> {
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
         return Ok(None);
     };
@@ -178,9 +170,8 @@ fn copy_doc_node(
     } else {
         md_title(path).unwrap_or_else(|| name.clone())
     };
-    Ok(Some(DocNode::File {
+    Ok(Some(DocEntry {
         title,
-        name,
         short_path,
         repo_path,
         kind: if ext == "html" {
@@ -191,82 +182,25 @@ fn copy_doc_node(
     }))
 }
 
-/// 递归遍历目录 → 目录树；文档文件一律复制为 `{dest_prefix}/{hash}.{ext}`（哈希短路径）。
-///
-/// 只扁平化「同名目录包同名文件」（`卡名/卡名.md`），其余目录保留为分组——
-/// 目录名是位置信息（如 `架构设计/领域层.md`），丢了读者就分不清文档归属。
-/// 同时收录 `.md` 与自包含 `.html`（如设计原型），两者都走前端统一文档加载。
-fn walk_dir_hierarchical(
-    dir: &Path,
-    base: &Path,
-    dest_root: &Path,
-    dest_prefix: &str,
-) -> std::io::Result<Vec<DocNode>> {
-    let mut nodes = Vec::new();
-    let mut paths: Vec<std::path::PathBuf> = fs::read_dir(dir)?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .collect();
-    paths.sort();
-    for path in paths {
-        if path.is_dir() {
-            let dir_name = path
-                .file_name()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_default();
-            let children = walk_dir_hierarchical(&path, base, dest_root, dest_prefix)?;
-            if children.is_empty() {
-                continue;
-            }
-            let is_same_name_package = children.len() == 1
-                && matches!(&children[0], DocNode::File { name, .. } if *name == dir_name);
-            if is_same_name_package {
-                nodes.extend(children);
-            } else {
-                nodes.push(DocNode::Dir {
-                    name: dir_name,
-                    children,
-                });
-            }
-        } else if path
-            .extension()
-            .is_some_and(|ext| ext == "md" || ext == "html")
-            && let Some(node) = copy_doc_node(&path, base, dest_root, dest_prefix)?
-        {
-            nodes.push(node);
-        }
-    }
-    Ok(nodes)
-}
-
-fn node_to_json(node: &DocNode) -> serde_json::Value {
-    match node {
-        DocNode::File {
-            title,
-            short_path,
-            repo_path,
-            kind,
-            ..
-        } => {
-            if kind.is_empty() {
-                serde_json::json!({ "title": title, "path": short_path, "repo_path": repo_path })
-            } else {
-                serde_json::json!({
-                    "title": title,
-                    "path": short_path,
-                    "repo_path": repo_path,
-                    "type": kind
-                })
-            }
-        }
-        DocNode::Dir { name, children } => {
-            let children_json: Vec<serde_json::Value> = children.iter().map(node_to_json).collect();
-            serde_json::json!({ "label": name, "children": children_json })
-        }
+fn entry_to_json(entry: &DocEntry) -> serde_json::Value {
+    if entry.kind.is_empty() {
+        serde_json::json!({
+            "title": &entry.title,
+            "path": &entry.short_path,
+            "repo_path": &entry.repo_path,
+        })
+    } else {
+        serde_json::json!({
+            "title": &entry.title,
+            "path": &entry.short_path,
+            "repo_path": &entry.repo_path,
+            "type": &entry.kind,
+        })
     }
 }
 
-/// 文档中心静态资源：将仓库 docs/ 中的核心文档复制到 public/docs/，
-/// 并生成目录清单 index.json 供前端文档中心页面运行时 fetch。
+/// 文档中心静态资源：将仓库 docs/ 中的对外文章、纲要文档与架构图复制到
+/// `public/docs/`，并生成目录清单 index.json 供前端文档中心页面运行时 fetch。
 ///
 /// 所有文档文件统一使用 [`short_id`] 生成的哈希短路径存储，
 /// 避免深嵌套目录名导致的路径超长问题。
@@ -275,10 +209,9 @@ fn node_to_json(node: &DocNode) -> serde_json::Value {
 /// 复制时**不改文档内容**：每条文档在 index.json 里带上原始 `repo_path`，
 /// 渲染期据此归一化 `./` `../` 链接并决定站内打开还是跳 GitHub。
 ///
-/// 收录范围（docs/ 下**全部**文档，保证站内互链不退化到 GitHub）：
-/// - docs/ 根目录的纲要文档（路径短，保留原名）
-/// - docs/modules/<模块>/{A-设计,B-落地方案,C-知识}/（能力域知识库，三层结构保留）
-/// - docs/modules/INDEX.md 与各模块 `00-INDEX.md`（自动生成索引，单独分区）
+/// 收录范围（文档中心给人看；面向 Agent 的 docs/modules 知识库不再收录）：
+/// - docs/articles/（对外系列文章，系列总纲 README.md 排第一）
+/// - docs/ 根目录的架构与规范文档（路径短，保留原名）
 /// - docs/diagrams/（图表 HTML 直出 + README 说明）
 fn copy_docs() -> Result<(), Box<dyn std::error::Error>> {
     let manifest_dir = std::env::var("CARGO_MANIFEST_DIR")?;
@@ -296,26 +229,47 @@ fn copy_docs() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut sections: Vec<serde_json::Value> = Vec::new();
 
-    // ---- 分区 1：总览（根目录纲要文档，路径短无需哈希）----
+    // ---- 分区 1：文章（docs/articles/ 对外系列）----
+    // 系列总纲 README.md 排第一：文档中心首屏默认开「第一个分区的第一条」，
+    // 放最前才能保证一进来看到的是总纲，不是 01 号专项。
+    {
+        let articles_src = docs_src.join("articles");
+        if articles_src.is_dir() {
+            // 监听目录本身：新增/删除文章时也要重新构建
+            println!("cargo:rerun-if-changed={}", articles_src.display());
+            let mut md_files: Vec<std::path::PathBuf> = fs::read_dir(&articles_src)?
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|path| path.extension().is_some_and(|ext| ext == "md"))
+                .collect();
+            md_files.sort();
+            let readme = articles_src.join("README.md");
+            let mut ordered: Vec<std::path::PathBuf> = Vec::new();
+            if readme.exists() {
+                ordered.push(readme.clone());
+            }
+            ordered.extend(md_files.into_iter().filter(|path| *path != readme));
+
+            let mut article_docs: Vec<serde_json::Value> = Vec::new();
+            for path in ordered {
+                if let Some(entry) = copy_doc_entry(&path, &docs_src, &dest_root, "articles")? {
+                    article_docs.push(entry_to_json(&entry));
+                }
+            }
+            if !article_docs.is_empty() {
+                sections.push(serde_json::json!({ "label": "文章", "docs": article_docs }));
+            }
+        }
+    }
+
+    // ---- 分区 2：核心文档（根目录里给人看的架构与规范，路径短无需哈希）----
+    // 面向 Agent 的 AGENT_GUIDE / wiki 维护说明 / 历史快照不再进文档中心，
+    // 留在仓库里（站内未收录的 md 链接自动退化 GitHub blob）。
     {
         let root_docs: &[(&str, &str)] = &[
-            ("README.md", "知识库使用指南"),
             ("ARCHITECTURE.md", "架构总纲"),
             ("CODE_STANDARDS.md", "编码规范"),
             ("LAYERED_ARCHITECTURE_PRACTICE.md", "分层架构实践"),
-            ("AGENT_GUIDE.md", "Agent 实现指引"),
-            ("DOCUMENTATION.md", "文档维护规范"),
-            ("memory_design.md", "记忆系统设计"),
-            (
-                "ARCHITECTURE_STATUS_20260725.md",
-                "分层架构现状（2026-07-25）",
-            ),
-            (
-                "DOCUMENTATION_REORG_PLAN.md",
-                "文档规范与仓库精简（2026-08-15）",
-            ),
-            ("CODE_WIKI.md", "Code Wiki 入口"),
-            ("wiki-maintenance.md", "Wiki 维护说明"),
+            ("MEMORY_DESIGN.md", "记忆系统设计"),
         ];
         let mut overview_docs: Vec<serde_json::Value> = Vec::new();
         for (file, title) in root_docs {
@@ -332,64 +286,14 @@ fn copy_docs() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         if !overview_docs.is_empty() {
-            sections.push(serde_json::json!({ "label": "总览", "docs": overview_docs }));
+            sections.push(serde_json::json!({ "label": "核心文档", "docs": overview_docs }));
         }
     }
 
-    // ---- 分区 2：能力域知识库（docs/modules/<模块>/{A-设计,B-落地方案,C-知识}/）----
-    // 三层结构固定保留（模块 → 层 → 文档），层内的「同名目录包同名文件」由 walk 扁平化。
-    {
-        let modules_src = docs_src.join("modules");
-        if modules_src.is_dir() {
-            // 监听目录本身：新增/删除模块时也要重新构建
-            println!("cargo:rerun-if-changed={}", modules_src.display());
-            let mut module_dirs: Vec<std::path::PathBuf> = fs::read_dir(&modules_src)?
-                .filter_map(|e| e.ok().map(|e| e.path()))
-                .filter(|path| path.is_dir())
-                .collect();
-            module_dirs.sort();
-
-            let mut module_groups: Vec<serde_json::Value> = Vec::new();
-            for module_dir in module_dirs {
-                let Some(module_name) = module_dir
-                    .file_name()
-                    .map(|name| name.to_string_lossy().to_string())
-                else {
-                    continue;
-                };
-
-                let mut tiers: Vec<serde_json::Value> = Vec::new();
-                for tier in ["A-设计", "B-落地方案", "C-知识"] {
-                    let tier_dir = module_dir.join(tier);
-                    if !tier_dir.is_dir() {
-                        continue;
-                    }
-                    let tree = walk_dir_hierarchical(&tier_dir, &docs_src, &dest_root, "modules")?;
-                    if tree.is_empty() {
-                        continue;
-                    }
-                    let children: Vec<serde_json::Value> = tree.iter().map(node_to_json).collect();
-                    tiers.push(serde_json::json!({ "label": tier, "children": children }));
-                }
-
-                if !tiers.is_empty() {
-                    module_groups
-                        .push(serde_json::json!({ "label": module_name, "children": tiers }));
-                }
-            }
-
-            if !module_groups.is_empty() {
-                sections
-                    .push(serde_json::json!({ "label": "能力域知识库", "groups": module_groups }));
-            }
-        }
-    }
-
-    // ---- 分区 4：图表资源（docs/diagrams/ 下的 .html，保留原相对路径直出）----
+    // ---- 分区 3：架构图（docs/diagrams/ 下的 .html，保留原相对路径直出）----
     // 图表是自包含 HTML，前端无法按 Markdown 渲染：保留 diagrams/xxx.html 原路径，
     // 由文档中心右侧 iframe 内嵌加载（也可 /docs/diagrams/xxx.html 新标签直开，
     // 见 pages/system/docs.rs）。
-    let mut diagrams_section: Option<serde_json::Value> = None;
     {
         let diagrams_src = docs_src.join("diagrams");
         if diagrams_src.is_dir() {
@@ -437,52 +341,12 @@ fn copy_docs() -> Result<(), Box<dyn std::error::Error>> {
             // 目录说明 README（Markdown）与图表一起收录，避免文档内引用退化为 GitHub
             let readme_src = diagrams_src.join("README.md");
             if readme_src.exists()
-                && let Some(node) = copy_doc_node(&readme_src, &docs_src, &dest_root, "diagrams")?
+                && let Some(entry) = copy_doc_entry(&readme_src, &docs_src, &dest_root, "diagrams")?
             {
-                diagrams.insert(0, node_to_json(&node));
+                diagrams.insert(0, entry_to_json(&entry));
             }
             if !diagrams.is_empty() {
-                diagrams_section = Some(serde_json::json!({ "label": "架构图", "docs": diagrams }));
-            }
-        }
-    }
-
-    // 「架构图」分区固定在总览之后展示（无总览时置顶），保证文档中心首屏可见
-    if let Some(section) = diagrams_section {
-        let pos = sections.len().min(1);
-        sections.insert(pos, section);
-    }
-
-    // ---- 分区 3：模块索引（modules/INDEX.md + 各模块 00-INDEX.md）----
-    // 总览类文档（docs/README.md 等）大量引用这些自动生成索引；
-    // 收录后站内点击不再退化到 GitHub。
-    {
-        let modules_src = docs_src.join("modules");
-        if modules_src.is_dir() {
-            let mut index_docs: Vec<serde_json::Value> = Vec::new();
-            let top_index = modules_src.join("INDEX.md");
-            if top_index.exists()
-                && let Some(node) =
-                    copy_doc_node(&top_index, &docs_src, &dest_root, "modules-index")?
-            {
-                index_docs.push(node_to_json(&node));
-            }
-            let mut module_dirs: Vec<std::path::PathBuf> = fs::read_dir(&modules_src)?
-                .filter_map(|e| e.ok().map(|e| e.path()))
-                .filter(|path| path.is_dir())
-                .collect();
-            module_dirs.sort();
-            for module_dir in module_dirs {
-                let index_src = module_dir.join("00-INDEX.md");
-                if index_src.exists()
-                    && let Some(node) =
-                        copy_doc_node(&index_src, &docs_src, &dest_root, "modules-index")?
-                {
-                    index_docs.push(node_to_json(&node));
-                }
-            }
-            if !index_docs.is_empty() {
-                sections.push(serde_json::json!({ "label": "模块索引", "docs": index_docs }));
+                sections.push(serde_json::json!({ "label": "架构图", "docs": diagrams }));
             }
         }
     }

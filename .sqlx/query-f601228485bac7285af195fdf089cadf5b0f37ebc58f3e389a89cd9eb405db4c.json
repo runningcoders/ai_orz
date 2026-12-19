@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "\nSELECT id, name, role, description, soul, capabilities, runtime_config,\n       model_provider_id, status as 'status: AgentStatus', kind as 'kind: AgentKind',\n       created_by, modified_by, created_at, updated_at\nFROM agents WHERE id = ? AND status <> 0\n            ",
+  "query": "\nSELECT id, name, role, description, soul, capabilities, runtime_config,\n       model_provider_id, cerebellum_provider_id, ear_provider_id, mouth_provider_id,\n       status as 'status: AgentStatus', kind as 'kind: AgentKind',\n       created_by, modified_by, created_at, updated_at\nFROM agents WHERE id = ? AND status <> 0\n            ",
   "describe": {
     "columns": [
       {
@@ -44,33 +44,48 @@
         "type_info": "Text"
       },
       {
-        "name": "status: AgentStatus",
+        "name": "cerebellum_provider_id",
         "ordinal": 8,
-        "type_info": "Integer"
+        "type_info": "Text"
       },
       {
-        "name": "kind: AgentKind",
+        "name": "ear_provider_id",
         "ordinal": 9,
-        "type_info": "Integer"
+        "type_info": "Text"
       },
       {
-        "name": "created_by",
+        "name": "mouth_provider_id",
         "ordinal": 10,
         "type_info": "Text"
       },
       {
-        "name": "modified_by",
+        "name": "status: AgentStatus",
         "ordinal": 11,
-        "type_info": "Text"
+        "type_info": "Integer"
       },
       {
-        "name": "created_at",
+        "name": "kind: AgentKind",
         "ordinal": 12,
         "type_info": "Integer"
       },
       {
-        "name": "updated_at",
+        "name": "created_by",
         "ordinal": 13,
+        "type_info": "Text"
+      },
+      {
+        "name": "modified_by",
+        "ordinal": 14,
+        "type_info": "Text"
+      },
+      {
+        "name": "created_at",
+        "ordinal": 15,
+        "type_info": "Integer"
+      },
+      {
+        "name": "updated_at",
+        "ordinal": 16,
         "type_info": "Integer"
       }
     ],
@@ -86,6 +101,9 @@
       false,
       false,
       false,
+      true,
+      true,
+      true,
       false,
       false,
       false,
@@ -94,5 +112,5 @@
       false
     ]
   },
-  "hash": "32e1b90772f6030aed389d5cc0a63fa9c849838c87d62bd6edac7bbcc9a779de"
+  "hash": "f601228485bac7285af195fdf089cadf5b0f37ebc58f3e389a89cd9eb405db4c"
 }

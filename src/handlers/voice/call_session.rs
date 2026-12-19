@@ -1058,7 +1058,7 @@ pub async fn call_ws_handler(
     ws.on_upgrade(move |socket| async move {
         // 两个装配点都在 upgrade 闭包内 await 一次（不是每帧）：
         // ASR DAO 按 capability=Asr 选路（查库），桥按 capability=Tts 选路（查库）。
-        let (dao, _meta) = match super::asr::build_dao(&ctx).await {
+        let (dao, _meta) = match super::asr::build_dao(&ctx, &agent_id).await {
             Ok(pair) => pair,
             Err(error) => {
                 log_warn!(
@@ -1073,7 +1073,7 @@ pub async fn call_ws_handler(
         };
         // 桥装配失败不阻断通话（与 `asr_handler` 同一降级口径）：转写仍有价值，
         // 丢了文本比丢一次落库更糟。
-        let bridge = match super::bridge(&ctx).await {
+        let bridge = match super::bridge(&ctx, &agent_id).await {
             Ok(bridge) => Some(bridge),
             Err(error) => {
                 log_warn!(

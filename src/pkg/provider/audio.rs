@@ -70,6 +70,7 @@ use crate::pkg::provider::audio_transport::{
     AudioByteStream, AudioHttpBody, AudioHttpRequest, AudioHttpResponse, AudioHttpStream,
     AudioTransport,
 };
+use common::enums::VoiceStyle;
 use common::error::{Error, ErrorCode, ErrorField, Result};
 use futures_util::{Stream, StreamExt};
 use serde_json::Value;
@@ -560,6 +561,7 @@ pub(crate) async fn synthesize_stream(
     transport: &dyn AudioTransport,
     provider: &ModelProviderPo,
     text: &str,
+    voice_style: Option<VoiceStyle>,
 ) -> Result<AudioChunkStream> {
     // O8：空文本不调下游（返回空流，不是 Err）
     if text.trim().is_empty() {
@@ -569,8 +571,8 @@ pub(crate) async fn synthesize_stream(
     // 步 0：红线 3 —— base_url 必填，transport 一次都不会被调用
     let base_url = resolve_base_url(provider, "TTS")?;
 
-    // 步 1：codec 组报文（voice 缺失在这里就 ConfigInvalid，判据 O7）
-    let body = encode_tts_request(provider, text)?;
+    // 步 1：codec 组报文（协议层把标准音色档位翻译为下游 voice，缺失报 ConfigInvalid，判据 O7）
+    let body = encode_tts_request(provider, text, voice_style)?;
 
     let request = AudioHttpRequest {
         method: "POST",
@@ -640,8 +642,9 @@ pub(crate) async fn synthesize(
     transport: &dyn AudioTransport,
     provider: &ModelProviderPo,
     text: &str,
+    voice_style: Option<VoiceStyle>,
 ) -> Result<Vec<AudioChunk>> {
-    let mut stream = synthesize_stream(transport, provider, text).await?;
+    let mut stream = synthesize_stream(transport, provider, text, voice_style).await?;
     let mut chunks: Vec<AudioChunk> = Vec::new();
     while let Some(item) = stream.next().await {
         chunks.push(item?);

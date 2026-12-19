@@ -353,3 +353,42 @@ fn test_parse_post_only_for_post_type() {
     assert!(broken.is_post());
     assert_eq!(broken.parse_post(), None);
 }
+
+/// 语音消息：message_type=audio → is_audio()，file_key 从 content 解析
+#[test]
+fn test_parse_audio_key() {
+    let raw = r#"{
+        "schema": "2.0",
+        "header": {
+            "event_id": "evt_audio",
+            "event_type": "im.message.receive_v1",
+            "create_time": "1700000000000",
+            "app_id": "cli_xxx"
+        },
+        "event": {
+            "sender": {"sender_id": {"open_id": "ou_xxx"}, "sender_type": "open_id"},
+            "message": {
+                "message_id": "msg_audio",
+                "create_time": "1700000000000",
+                "chat_id": "oc_xxx",
+                "chat_type": "p2p",
+                "message_type": "audio",
+                "content": "{\"file_key\":\"file_v3_audio_1\",\"duration\":3000}"
+            }
+        }
+    }"#;
+    let event: LarkMessageEvent = serde_json::from_str(raw).unwrap();
+    assert!(event.is_audio());
+    assert!(!event.is_image());
+    assert_eq!(event.parse_audio_key().as_deref(), Some("file_v3_audio_1"));
+
+    // 非语音消息不解析语音键
+    let text_event: LarkMessageEvent = serde_json::from_str(P2P_TEXT_EVENT).unwrap();
+    assert!(!text_event.is_audio());
+    assert_eq!(text_event.parse_audio_key(), None);
+
+    // file_key 空白 → None（由适配层降级跳过）
+    let blank = raw.replace("file_v3_audio_1", "   ");
+    let blank_event: LarkMessageEvent = serde_json::from_str(&blank).unwrap();
+    assert_eq!(blank_event.parse_audio_key(), None);
+}

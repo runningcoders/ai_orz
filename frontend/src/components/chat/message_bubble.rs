@@ -9,6 +9,7 @@ use common::api::MessageListItem;
 use dioxus::prelude::*;
 
 use crate::components::avatar_bubble::{AvatarBubble, AvatarTone};
+use crate::components::chat::VoiceMessageBody;
 use crate::components::collapsible_content::CollapsibleContent;
 use crate::components::markdown::MarkdownRenderer;
 use crate::store::auth::use_auth_state;
@@ -16,8 +17,8 @@ use crate::store::directory::use_directory;
 use crate::utils::avatar::avatar_initials;
 use crate::utils::file::format_file_size;
 use crate::utils::message::{
-    MSG_MIXED, MSG_TEXT, bubble_tone, is_attachment_message, normalize_markdown_type, role_avatar,
-    role_class, role_label,
+    MSG_AUDIO, MSG_MIXED, MSG_TEXT, bubble_tone, is_attachment_message, normalize_markdown_type,
+    role_avatar, role_class, role_label, voice_message_view,
 };
 use crate::utils::time::format_message_time;
 
@@ -170,18 +171,36 @@ pub fn MessageBubble(
     }
 }
 
-/// 渲染消息内容（文本/图片/文件）
+/// 渲染消息内容（文本 / 语音 / 图片 / 文件）
 ///
-/// `is_attachment_message` 分支只服务**历史存量**：早年附件是独立消息
-/// （`content` = 附件 id、`file_type` 标记类型）。现在站内发送与渠道入站都把
-/// 附件以 `[文件名](attachment:id)` 并进正文（`Mixed`），走下面 Markdown 渲染
-/// 分支出图，不再产生新的独立附件消息。
+/// - `MSG_AUDIO` 为一等语音消息类型：先走专用语音气泡（音频播放 + 转写文字），
+///   不落入旧式纯附件占位分支；
+/// - `is_attachment_message` 分支只服务**历史存量**：早年附件是独立消息
+///   （`content` = 附件 id、`file_type` 标记类型）。现在站内发送与渠道入站都把
+///   附件以 `[文件名](attachment:id)` 并进正文（`Mixed`），走下面 Markdown 渲染
+///   分支出图，不再产生新的独立附件消息。
 fn render_content(msg: &MessageListItem, collapse_height: u32) -> Element {
     // 通知/伴生类消息（14/15 回执 + 10/11/12 系统通知与 Agent 知会 + 7/8 确认）
     // 正文都是 Markdown，统一归一到 MSG_TEXT 走 MarkdownRenderer。
     // ⚠️ 只归一化**类型局部变量**，不 clone 整条 `MessageListItem`：这个函数在
     // 每条气泡每次重渲染时都会跑，整结构体克隆会拖慢长列表。
     let message_type = normalize_markdown_type(msg.message_type);
+
+    // 语音消息是一等类型：专用气泡（音频播放 + 附件摘要图注），先于旧式纯附件分支
+    if message_type == MSG_AUDIO {
+        let view = voice_message_view(&msg.content, msg.file_meta.as_ref());
+        return rsx! {
+            div { class: "message-voice space-y-2 min-w-[220px]",
+                VoiceMessageBody {
+                    audio_id: view.audio_id.clone(),
+                    audio_name: view.audio_name.clone(),
+                    size: view.size,
+                    fallback_transcript: view.transcript.clone(),
+                    collapse_height,
+                }
+            }
+        };
+    }
 
     if is_attachment_message(message_type) {
         if let Some(fm) = &msg.file_meta {

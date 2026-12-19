@@ -256,12 +256,15 @@ pub struct MessagePo {
     /// 消息处理状态（事件总线跟踪用）
     pub status: MessageStatus,
     /// 消息内容
-    /// - Text: 存储完整文本
-    /// - 附件: 存储文件相对路径（相对于附件存储根目录）
+    /// - Text / Mixed: 存储完整正文（资源引用以 `[名称](attachment:id)` 混排）
+    /// - Audio（语音消息）: 新形态存音频附件引用（+ 可选附言；渠道自带转写时前置
+    ///   `[语音转写]`，转写同步写入音频附件 `description`；其余由 `listen_audio` 按需写回）；
+    ///   历史存量存附件 id
+    /// - 其他附件: 存储文件相对路径（相对于附件存储根目录）
     pub content: String,
     /// 文件元数据 JSON
-    /// - Text: 默认空结构
-    /// - 附件: 存储文件路径、大小、MIME 类型等元信息
+    /// - Text / Mixed / 新形态 Audio: 默认空结构（附件由正文引用定位）
+    /// - 历史存量附件（含旧 Audio）: 存储文件路径、大小、MIME 类型等元信息
     pub file_meta: Json<FileMeta>,
     /// 引用/回复的父消息 ID（支持消息链）
     /// - 用户回复某条消息时使用

@@ -23,7 +23,7 @@ use tokio::sync::RwLock;
 use common::error::{Result, err};
 use common::models::inbound_state::InboundState;
 
-use crate::models::events::wechat::{IlinkCdnMedia, IlinkImageItem};
+use crate::models::events::wechat::{IlinkCdnMedia, IlinkImageItem, IlinkVoiceItem};
 use crate::models::events::{IlinkMessage, WechatInboundEvent};
 use crate::models::message_channel::MessageChannel;
 use crate::pkg::RequestContext;
@@ -1150,79 +1150,14 @@ pub async fn download_image(image: &IlinkImageItem) -> Result<IlinkDownloadedIma
         .as_ref()
         .ok_or_else(|| err!(InvalidRequest, "ilink 图片消息缺少 media 字段"))?;
 
-    let url = match media
-        .full_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-    {
-        Some(full) => match trusted_full_url(full) {
-            Some(url) => url,
-            None => {
-                log_warn!(
-                    "ilink 图片 full_url 不可信（仅允许 https + *.weixin.qq.com），回退 CDN: {}",
-                    short_token(full)
-                );
-                cdn_download_url(media)?
-            }
-        },
-        None => cdn_download_url(media)?,
-    };
-
-    let resp = client()
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| http_err("cdn download_image", e))?;
-    let status = resp.status();
-    if !status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
-        let snippet: String = body.chars().take(200).collect();
-        return Err(err!(
-            ThirdPartyError,
-            "ilink CDN 图片下载失败: status={} body={}",
-            status.as_u16(),
-            snippet
-        ));
-    }
-    let limit = crate::pkg::adapter::MAX_INBOUND_ATTACHMENT_BYTES;
-    if let Some(len) = resp.content_length()
-        && len as usize > limit
-    {
-        return Err(err!(
-            InvalidRequest,
-            "ilink 图片过大（密文）: bytes={} limit={}",
-            len,
-            limit
-        ));
-    }
-    // 流式读取：content_length 缺失（chunked）时也能在超限处立刻中止，
-    // 避免先全量缓冲再校验导致无界内存占用。
-    let mut ciphertext: Vec<u8> = Vec::new();
-    let mut resp = resp;
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| http_err("cdn download_image", e))?
-    {
-        if ciphertext.len() + chunk.len() > limit {
-            return Err(err!(
-                InvalidRequest,
-                "ilink 图片过大（密文）: limit={}",
-                limit
-            ));
-        }
-        ciphertext.extend_from_slice(&chunk);
-    }
-    if ciphertext.is_empty() {
-        return Err(err!(ThirdPartyError, "ilink CDN 图片响应为空"));
-    }
+    let ciphertext = fetch_cdn_media(media, "图片").await?;
 
     // 无密钥时与官方一致：按 CDN 明文处理（部分图片不加密）
-    let plaintext = match resolve_image_aes_key(image)? {
+    let plaintext = match resolve_aes_key(image.aeskey.as_deref(), media)? {
         Some(key) => decrypt_aes_128_ecb(&ciphertext, &key)?,
         None => ciphertext,
     };
+    let limit = crate::pkg::adapter::MAX_INBOUND_ATTACHMENT_BYTES;
     if plaintext.len() > limit {
         return Err(err!(
             InvalidRequest,
@@ -1250,26 +1185,177 @@ pub async fn download_image(image: &IlinkImageItem) -> Result<IlinkDownloadedIma
     })
 }
 
-/// 解析图片 AES 密钥（16 字节）：`image_item.aeskey`（hex）优先，其次 `media.aes_key`
+/// 下载并解密入站语音（iLink `voice_item`；与图片共用 CDN + AES-128-ECB）
+///
+/// 微信语音通常为 SILK；容器嗅探无法识别时按协议声明的 `encode_type` 兜底 MIME，
+/// 原始字节原样返回（由上层决定是否转写/落附件）。
+pub async fn download_voice(voice: &IlinkVoiceItem) -> Result<IlinkDownloadedImage> {
+    let media = voice
+        .media
+        .as_ref()
+        .ok_or_else(|| err!(InvalidRequest, "ilink 语音消息缺少 media 字段"))?;
+
+    let ciphertext = fetch_cdn_media(media, "语音").await?;
+
+    let plaintext = match resolve_aes_key(voice.aeskey.as_deref(), media)? {
+        Some(key) => decrypt_aes_128_ecb(&ciphertext, &key)?,
+        None => ciphertext,
+    };
+    let limit = crate::pkg::adapter::MAX_INBOUND_ATTACHMENT_BYTES;
+    if plaintext.len() > limit {
+        return Err(err!(
+            InvalidRequest,
+            "ilink 语音过大（明文）: bytes={} limit={}",
+            plaintext.len(),
+            limit
+        ));
+    }
+
+    // 容器嗅探优先（耳朵可识别的 webm/mp3/wav/ogg）；SILK 等未知格式按协议声明兜底
+    let (_, sniffed_mime) = crate::pkg::adapter::audio::sniff_audio_container(&plaintext);
+    let mime_type = if sniffed_mime == "application/octet-stream" {
+        voice_mime_from_encode_type(voice.encode_type.as_ref()).to_string()
+    } else {
+        sniffed_mime.to_string()
+    };
+
+    log_info!(
+        "ilink 入站语音下载成功 mime={} bytes={}",
+        mime_type,
+        plaintext.len()
+    );
+    Ok(IlinkDownloadedImage {
+        bytes: plaintext,
+        mime_type,
+    })
+}
+
+/// 语音 `encode_type` → 兜底 MIME（嗅探失败时使用；未知回落 audio/silk）
+fn voice_mime_from_encode_type(encode_type: Option<&Value>) -> &'static str {
+    let raw = match encode_type {
+        Some(Value::Number(n)) => n.as_i64().map(|v| v.to_string()),
+        Some(Value::String(s)) => Some(s.clone()),
+        _ => None,
+    };
+    match raw.as_deref().map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("silk") || v == "1" => "audio/silk",
+        Some(v) if v.eq_ignore_ascii_case("amr") || v == "2" => "audio/amr",
+        Some(v) if v.eq_ignore_ascii_case("mp3") || v == "3" => "audio/mpeg",
+        Some(v) if v.eq_ignore_ascii_case("opus") || v == "4" => "audio/ogg",
+        _ => "audio/silk",
+    }
+}
+
+/// 拉取 CDN 密文字节：`full_url`（可信域名）优先，否则按 `encrypt_query_param` 拼地址；
+/// 流式读取并在超限处立刻中止。
+async fn fetch_cdn_media(media: &IlinkCdnMedia, kind: &str) -> Result<Vec<u8>> {
+    let url = match media
+        .full_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        Some(full) => match trusted_full_url(full) {
+            Some(url) => url,
+            None => {
+                log_warn!(
+                    "ilink {} full_url 不可信（仅允许 https + *.weixin.qq.com），回退 CDN: {}",
+                    kind,
+                    short_token(full)
+                );
+                cdn_download_url(media)?
+            }
+        },
+        None => cdn_download_url(media)?,
+    };
+
+    let resp = client()
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| http_err("cdn download_image", e))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        let snippet: String = body.chars().take(200).collect();
+        return Err(err!(
+            ThirdPartyError,
+            "ilink CDN {}下载失败: status={} body={}",
+            kind,
+            status.as_u16(),
+            snippet
+        ));
+    }
+    let limit = crate::pkg::adapter::MAX_INBOUND_ATTACHMENT_BYTES;
+    if let Some(len) = resp.content_length()
+        && len as usize > limit
+    {
+        return Err(err!(
+            InvalidRequest,
+            "ilink {}过大（密文）: bytes={} limit={}",
+            kind,
+            len,
+            limit
+        ));
+    }
+    // 流式读取：content_length 缺失（chunked）时也能在超限处立刻中止，
+    // 避免先全量缓冲再校验导致无界内存占用。
+    let mut ciphertext: Vec<u8> = Vec::new();
+    let mut resp = resp;
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| http_err("cdn download_image", e))?
+    {
+        if ciphertext.len() + chunk.len() > limit {
+            return Err(err!(
+                InvalidRequest,
+                "ilink {}过大（密文）: limit={}",
+                kind,
+                limit
+            ));
+        }
+        ciphertext.extend_from_slice(&chunk);
+    }
+    if ciphertext.is_empty() {
+        return Err(err!(ThirdPartyError, "ilink CDN {}响应为空", kind));
+    }
+    Ok(ciphertext)
+}
+
+/// 图片条目密钥解析（兼容测试/旧调用点的包装）
+#[cfg(test)]
+fn resolve_image_aes_key(image: &IlinkImageItem) -> Result<Option<Vec<u8>>> {
+    match image.media.as_ref() {
+        Some(media) => resolve_aes_key(image.aeskey.as_deref(), media),
+        None => {
+            if let Some(hex) = image
+                .aeskey
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            {
+                return decode_hex_key(hex).map(Some);
+            }
+            Ok(None)
+        }
+    }
+}
+
+/// 解析媒体 AES 密钥（16 字节）：条目顶层 `aeskey`（hex）优先，其次 `media.aes_key`
 ///
 /// `media.aes_key` 按官方两种形态兼容：
 /// - base64(16 字节原始密钥) —— 图片常见形态
 /// - base64(32 个 hex 字符) —— 语音/文件/视频常见形态，需再按 hex 解一次
 ///
 /// 返回 `Ok(None)` 表示消息未携带密钥（官方按 CDN 明文下载）。
-fn resolve_image_aes_key(image: &IlinkImageItem) -> Result<Option<Vec<u8>>> {
-    if let Some(hex) = image
-        .aeskey
-        .as_deref()
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-    {
+fn resolve_aes_key(hex_key: Option<&str>, media: &IlinkCdnMedia) -> Result<Option<Vec<u8>>> {
+    if let Some(hex) = hex_key.map(str::trim).filter(|v| !v.is_empty()) {
         return decode_hex_key(hex).map(Some);
     }
-    let Some(encoded) = image
-        .media
-        .as_ref()
-        .and_then(|m| m.aes_key.as_deref())
+    let Some(encoded) = media
+        .aes_key
+        .as_deref()
         .map(str::trim)
         .filter(|v| !v.is_empty())
     else {

@@ -53,6 +53,19 @@ pub fn image_extension_for_mime(mime_type: &str) -> &'static str {
     }
 }
 
+/// 音频 MIME → 文件扩展名（语音附件命名用）
+pub fn audio_extension_for_mime(mime_type: &str) -> &'static str {
+    match mime_type.split(';').next().unwrap_or_default().trim() {
+        "audio/ogg" => "ogg",
+        "audio/webm" => "webm",
+        "audio/mpeg" | "audio/mp3" => "mp3",
+        "audio/wav" | "audio/x-wav" => "wav",
+        "audio/amr" => "amr",
+        "audio/silk" => "silk",
+        _ => "bin",
+    }
+}
+
 /// 渠道入站附件（图片等二进制资源）
 ///
 /// 渠道 DAL 完成协议侧下载后填入 [`AdaptedMessage::attachments`]；producer 负责
@@ -67,6 +80,26 @@ pub struct AdaptedAttachment {
     pub mime_type: String,
     /// 文件字节
     pub bytes: Vec<u8>,
+}
+
+/// 渠道入站音频载荷（语音消息：需要耳朵听写，而非直接给大模型看的附件）
+///
+/// 与 [`AdaptedAttachment`] 的区别是语义而非字节：图片附件落库后由大模型直接
+/// 识别；音频字节大模型看不懂，必须先经 `AsrDao::transcribe` 听写成文字。
+/// 因此单列一个字段，让 producer 明确「这段要先听写」，并且保留原始字节落库
+/// （回放 / 换耳朵重新听写 / 保留语音本质）。
+#[derive(Debug, Clone)]
+pub struct AdaptedAudio {
+    /// 原始文件名（适配层按 MIME + 资源键生成，落库为附件名）
+    pub file_name: String,
+    /// MIME 类型（如 `audio/opus` / `audio/amr`，决定扩展名与耳朵容器判定）
+    pub mime_type: String,
+    /// 音频明文字节（渠道侧已解密）
+    pub bytes: Vec<u8>,
+    /// 平台侧自带转写（如微信 `voice_item.text`）
+    ///
+    /// 有值时优先使用（零成本、质量高），为空才走 Agent 耳朵听写。
+    pub platform_transcript: Option<String>,
 }
 
 /// 适配后的内部消息（owned）
@@ -116,6 +149,11 @@ pub struct AdaptedMessage {
     ///
     /// 无附件时为**空 Vec**（不设 `Option`：消费侧遍历即可，无额外分支）。
     pub attachments: Vec<AdaptedAttachment>,
+    /// 渠道入站音频（语音消息，需耳朵听写后拼进正文）
+    ///
+    /// 与 `attachments` 分开：音频字节不直接喂大模型，producer 先转写。
+    /// 一条消息最多一段语音（渠道协议语义）：无语音为 `None`。
+    pub audio: Option<AdaptedAudio>,
 }
 
 // ==================== 注册中心 ====================

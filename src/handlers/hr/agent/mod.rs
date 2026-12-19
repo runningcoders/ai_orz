@@ -97,12 +97,53 @@ use crate::service::domain::runtime::domain as runtime_domain;
 use common::api::{
     AgentCliConfig, AgentExternalConfigInfo, AgentRemoteConfig, AgentRuntimeConfigInfo,
     KnowledgePropertyParam, KnowledgeRelationParam, PropertyIssueEntry, RelationWriteResult,
-    RelationWriteStatus, UpdateAgentStatusResponse,
+    RelationWriteStatus, UpdateAgentStatusResponse, VoiceRuntimeConfigInfo,
 };
 use common::enums::ontology::PropertyTargetType;
 use common::enums::{AgentKind, AgentRuntimeState, KnowledgeRelationStatus, MemoryStatus};
 use common::error::{ErrorCode, Result};
 use common::ontology_property::{PropertyEntry, PropertySaveReport, PropertyWriteIssue};
+
+/// 把持久化 `AgentRuntimeConfig` 转为前后端共用的展示/编辑 DTO
+pub fn runtime_config_info(
+    rc: &crate::models::agent::AgentRuntimeConfig,
+) -> AgentRuntimeConfigInfo {
+    AgentRuntimeConfigInfo {
+        max_thinking_depth: rc.max_thinking_depth,
+        max_thinking_rounds: rc.max_thinking_rounds,
+        intent_analyze_max_rounds: rc.intent_analyze_max_rounds,
+        summary_max_rounds: rc.summary_max_rounds,
+        think_timeout_secs: rc.think_timeout_secs,
+        compaction_threshold_tokens: rc.compaction_threshold_tokens,
+        prior_messages_limit: rc.prior_messages_limit,
+        memory_recall_top_k: rc.memory_recall_top_k,
+        thinking_intensity: rc.thinking_intensity,
+        voice: rc
+            .voice
+            .as_ref()
+            .map(|v| VoiceRuntimeConfigInfo { style: v.style }),
+    }
+}
+
+/// 把 API DTO 的 runtime_config 写回持久化结构（字段级覆盖）
+pub fn apply_runtime_config_info(
+    rc: &mut crate::models::agent::AgentRuntimeConfig,
+    info: &AgentRuntimeConfigInfo,
+) {
+    rc.max_thinking_depth = info.max_thinking_depth;
+    rc.max_thinking_rounds = info.max_thinking_rounds;
+    rc.intent_analyze_max_rounds = info.intent_analyze_max_rounds;
+    rc.summary_max_rounds = info.summary_max_rounds;
+    rc.think_timeout_secs = info.think_timeout_secs;
+    rc.compaction_threshold_tokens = info.compaction_threshold_tokens;
+    rc.prior_messages_limit = info.prior_messages_limit;
+    rc.memory_recall_top_k = info.memory_recall_top_k;
+    rc.thinking_intensity = info.thinking_intensity;
+    rc.voice = info
+        .voice
+        .as_ref()
+        .map(|v| crate::models::agent::VoiceRuntimeConfig { style: v.style });
+}
 
 /// 把 Agent 实体序列化为「状态流转类」接口的统一响应
 ///
@@ -180,20 +221,7 @@ pub fn build_status_response(agent: &Agent) -> UpdateAgentStatusResponse {
         .filter(|v| *v > 0);
 
     // 构造运行时配置信息（思考轮次 / 超时等用户可调参数）
-    let runtime_config = {
-        let rc = agent.po.get_runtime_config();
-        Some(AgentRuntimeConfigInfo {
-            max_thinking_depth: rc.max_thinking_depth,
-            max_thinking_rounds: rc.max_thinking_rounds,
-            intent_analyze_max_rounds: rc.intent_analyze_max_rounds,
-            summary_max_rounds: rc.summary_max_rounds,
-            think_timeout_secs: rc.think_timeout_secs,
-            compaction_threshold_tokens: rc.compaction_threshold_tokens,
-            prior_messages_limit: rc.prior_messages_limit,
-            memory_recall_top_k: rc.memory_recall_top_k,
-            thinking_intensity: rc.thinking_intensity,
-        })
-    };
+    let runtime_config = Some(runtime_config_info(&agent.po.get_runtime_config()));
 
     UpdateAgentStatusResponse {
         id: agent.id().to_string(),
@@ -216,6 +244,9 @@ pub fn build_status_response(agent: &Agent) -> UpdateAgentStatusResponse {
         },
         kind: kind.to_string(),
         model_provider_id: agent.po.model_provider_id.clone(),
+        cerebellum_provider_id: agent.po.cerebellum_provider_id.clone(),
+        ear_provider_id: agent.po.ear_provider_id.clone(),
+        mouth_provider_id: agent.po.mouth_provider_id.clone(),
         external_config,
         runtime_config,
         status: agent.po.status as i32,

@@ -340,13 +340,16 @@ pub trait ControlUplink {
 struct HttpControlUplink {
     /// 与 TTS/ASR 失败共用的提示通道
     notice: Signal<Option<String>>,
+    /// 控制帧目标 Agent（query 寻址，后端按 Agent 隔离语音会话 / 打断状态）
+    agent_id: String,
 }
 
 impl ControlUplink for HttpControlUplink {
     fn dispatch(&mut self, kind: ControlKind) {
         let mut notice = self.notice;
+        let agent_id = self.agent_id.clone();
         wasm_bindgen_futures::spawn_local(async move {
-            match crate::api::voice::post_control_frame(kind).await {
+            match crate::api::voice::post_control_frame(kind, &agent_id).await {
                 // 分叉只按 `is_normal()` 判：`ignored_not_enabled` 是配置异常
                 // （后端语音会话根本没开，打断与 VAD 计数全都不生效），其余三态
                 // 都是正常。不提示的话，界面看起来一切正常，只是什么都不做——
@@ -503,9 +506,11 @@ async fn speak_text(
     mut bus: Signal<VoiceBus>,
     mut notice: Signal<Option<String>>,
     stop: std::rc::Rc<std::cell::Cell<bool>>,
+    agent_id: String,
 ) -> call::SpeakOutcome {
     let endpoint = crate::api::voice::VoiceStreamEndpoint::new(crate::api::voice::TTS_STREAM_PATH);
     let fetch_text = text.clone();
+    let fetch_agent = agent_id;
     let play_player = std::rc::Rc::clone(&player);
     let play_bus = bus;
     let stop_for_fetch = std::rc::Rc::clone(&stop);
@@ -514,7 +519,7 @@ async fn speak_text(
         text,
         &move || stop_for_fetch.get(),
         async move {
-            match crate::api::voice::fetch_tts_stream(&endpoint, &fetch_text).await {
+            match crate::api::voice::fetch_tts_stream(&endpoint, &fetch_text, &fetch_agent).await {
                 Ok(chunks) => Ok(chunks),
                 Err(e) => Err(format!("{e}")),
             }
@@ -561,6 +566,7 @@ async fn consume_transcripts(
     bus: Signal<VoiceBus>,
     notice: Signal<Option<String>>,
     stop: std::rc::Rc<std::cell::Cell<bool>>,
+    agent_id: String,
 ) {
     // 计数**不由闭包自己数**（闭包里的 `move` 会复制出去，数出来恒 0 —— 上一版
     // 就在这里有一个假计数器）。权威口径是编排层返回的 `stats.spoken`：
@@ -568,8 +574,9 @@ async fn consume_transcripts(
     let stats = call::pump_transcripts(receiver, call::SpeakGate::new(), move |text| {
         let player = std::rc::Rc::clone(&player);
         let stop = std::rc::Rc::clone(&stop);
+        let agent_id = agent_id.clone();
         async move {
-            let _ = speak_text(text, player, bus, notice, stop).await;
+            let _ = speak_text(text, player, bus, notice, stop, agent_id).await;
         }
     })
     .await;
@@ -904,6 +911,7 @@ async fn run_start_chain(
                     bus,
                     notice,
                     std::rc::Rc::clone(&stream_ticker_stop),
+                    upstream_agent.clone(),
                 ));
             }
             None => {
@@ -1024,7 +1032,10 @@ async fn run_start_chain(
             // 不会出现「总线加了新动作、组件忘了处理」的静默漏接。
             let mut sink = PanelSink {
                 player: player.read().clone(),
-                uplink: HttpControlUplink { notice },
+                uplink: HttpControlUplink {
+                    notice,
+                    agent_id: upstream_agent.clone(),
+                },
                 // 通话中控制帧走 WS（与上行音频同一条会话）；非 wasm 档没有该字段
                 #[cfg(target_arch = "wasm32")]
                 ws: ws_router.read().clone(),

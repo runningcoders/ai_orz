@@ -190,6 +190,15 @@ pub trait LarkDao: Send + Sync {
         file_key: &str,
     ) -> Result<LarkImageResource>;
 
+    /// 下载入站语音资源（`type=file`；飞书语音为 Ogg Opus）
+    async fn download_audio_resource(
+        &self,
+        ctx: RequestContext,
+        credentials: &LarkAppCredentials,
+        message_id: &str,
+        file_key: &str,
+    ) -> Result<LarkImageResource>;
+
     /// 测试飞书渠道凭证是否可用（获取 tenant_access_token）
     ///
     /// `credentials` 由 DAL 层解析传入，DAO 不做凭证解析。

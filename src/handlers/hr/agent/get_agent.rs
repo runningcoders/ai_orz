@@ -7,8 +7,7 @@ use crate::service::dal::agent::AgentFetchOptions;
 use crate::service::domain::hr::domain;
 use ai_orz_macros::{generate_http_handler, register_handler_tool};
 use common::api::{
-    AgentCliConfig, AgentExternalConfigInfo, AgentRemoteConfig, AgentRuntimeConfigInfo,
-    GetAgentRequest, GetAgentResponse,
+    AgentCliConfig, AgentExternalConfigInfo, AgentRemoteConfig, GetAgentRequest, GetAgentResponse,
 };
 use common::enums::{AgentKind, AgentRuntimeState};
 use common::error::Result;
@@ -108,20 +107,7 @@ pub async fn get_agent(ctx: RequestContext, params: GetAgentRequest) -> Result<G
     };
 
     // 构造运行时配置信息（思考轮次 / 超时等用户可调参数）
-    let runtime_config = {
-        let rc = agent.po.get_runtime_config();
-        Some(AgentRuntimeConfigInfo {
-            max_thinking_depth: rc.max_thinking_depth,
-            max_thinking_rounds: rc.max_thinking_rounds,
-            intent_analyze_max_rounds: rc.intent_analyze_max_rounds,
-            summary_max_rounds: rc.summary_max_rounds,
-            think_timeout_secs: rc.think_timeout_secs,
-            compaction_threshold_tokens: rc.compaction_threshold_tokens,
-            prior_messages_limit: rc.prior_messages_limit,
-            memory_recall_top_k: rc.memory_recall_top_k,
-            thinking_intensity: rc.thinking_intensity,
-        })
-    };
+    let runtime_config = Some(super::runtime_config_info(&agent.po.get_runtime_config()));
 
     // 从 runtime_info 读取运行时状态（聚合口径：状态取任一通路忙碌，上下文取活跃通路）
     let active_snap = agent
@@ -190,6 +176,9 @@ pub async fn get_agent(ctx: RequestContext, params: GetAgentRequest) -> Result<G
         },
         kind: kind.to_string(),
         model_provider_id: agent.po.model_provider_id.clone(),
+        cerebellum_provider_id: agent.po.cerebellum_provider_id.clone(),
+        ear_provider_id: agent.po.ear_provider_id.clone(),
+        mouth_provider_id: agent.po.mouth_provider_id.clone(),
         external_config,
         runtime_config,
         status: agent.po.status as i32,

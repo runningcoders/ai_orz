@@ -41,6 +41,7 @@
 
 use crate::models::model_provider::ModelProviderPo;
 use base64::Engine as _;
+use common::enums::{ProviderType, VoiceStyle};
 use common::error::{Error, ErrorCode, ErrorField, Result};
 use serde_json::{Value, json};
 
@@ -76,6 +77,8 @@ pub const TTS_PATH: &str = "/api/v1/services/audio/tts/SpeechSynthesizer";
 /// ⚠️ **联调待补**：采样率/声道与前端解码器的匹配由联调阶段实测确认（设计 §9.5
 /// [联调待补-2]）。本值不是「已校准」结论。
 pub const TTS_AUDIO_FORMAT: &str = "mp3";
+/// TTS 下行音频 MIME（与 [`TTS_AUDIO_FORMAT`] 同源的 mp3 媒体类型；落附件时使用）
+pub const TTS_AUDIO_MIME: &str = "audio/mpeg";
 /// TTS 下行采样率（Hz）
 pub const TTS_SAMPLE_RATE: u32 = 24_000;
 
@@ -306,27 +309,74 @@ pub fn decode_asr_response(bytes: &[u8]) -> Result<AsrTranscript> {
     })
 }
 
+/// 标准音色风格 → DashScope 原生族 `input.voice` 音色参数
+///
+/// 业务层只认语义档位（`VoiceStyle`），具体音色标识只出现在协议层的这张翻译表里。
+/// 当前仅覆盖 DashScope（Qwen）TTS 的常见音色；未列出的厂商返回 `None`，
+/// 由 [`resolve_tts_voice`] 回落模型默认音色。
+///
+/// ⚠️ **新增 TTS 厂商时必须同步扩展本表与 `resolve_tts_voice` 的 `match`**
+/// （`pkg::provider::tts_provider` 分发表新增实现的同时补音色映射），否则上层
+/// 标准档位对新产品静默回落模型默认。单测
+/// `every_tts_provider_maps_standard_voice_style` 会逐个核对支持 TTS 的厂商防漏配。
+fn dashscope_voice_for(style: VoiceStyle) -> &'static str {
+    match style {
+        VoiceStyle::GentleFemale => "Serena",
+        VoiceStyle::LivelyFemale => "Cherry",
+        VoiceStyle::SweetFemale => "Chelsie",
+        VoiceStyle::WarmMale => "Ethan",
+    }
+}
+
+/// 把业务层标准音色档位翻译为下游 `input.voice`
+///
+/// 优先级：
+/// 1. 有标准档位且当前厂商有映射 → 映射音色（切模型/兜底默认模型时业务配置仍可翻译）；
+/// 2. 否则回落 provider 配置的模型默认音色 `config.voice`（模型版本系必填参数）；
+/// 3. 两者皆空 → `None`（由 [`encode_tts_request`] 报 `ConfigInvalid`，判据 O7）。
+///
+/// 按厂商分发：当前只有 `Qwen`（DashScope 原生族）有映射表；新增 TTS 厂商时
+/// 在此 `match` 增加分支并配对应音色翻译表（与 `tts_provider` 同步扩展）。
+pub fn resolve_tts_voice(
+    provider: &ModelProviderPo,
+    voice_style: Option<VoiceStyle>,
+) -> Option<String> {
+    let mapped = match (provider.provider_type, voice_style) {
+        (ProviderType::Qwen, Some(style)) => Some(dashscope_voice_for(style)),
+        _ => None,
+    };
+    mapped.map(str::to_string).or_else(|| {
+        provider
+            .config()
+            .voice
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+    })
+}
+
 /// 构造 TTS 请求报文（`voice` 缺失在此处就报 `ConfigInvalid`，判据 O7）
 ///
-/// `voice` 必填的**唯一来源**是 `provider.config().voice`：平台不复制音色清单
-/// （清单在服务端，复制=漂移），只做非空透传；与模型版本系的匹配性由联调阶段验证。
+/// `voice_style` 是业务层标准音色档位：由 [`resolve_tts_voice`] 按厂商翻译成下游
+/// 音色参数；未配置档位或当前厂商无映射时回落 `provider.config().voice`（模型默认
+/// 音色，平台不复制音色清单，只做非空透传）。两者皆空才报 `missing_voice`。
 ///
 /// 返回 `Err` 时调用方尚未触达 transport ⇒ 判据 O7 的 `calls() == 0` 自然成立。
-pub fn encode_tts_request(provider: &ModelProviderPo, text: &str) -> Result<Value> {
-    let config = provider.config();
-    let voice = config
-        .voice
-        .as_deref()
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .ok_or_else(|| {
-            kind_error(
-                "missing_voice",
-                ErrorCode::ConfigInvalid,
-                "TTS 模型未配置音色：config.voice 必填（音色清单在服务端，须与模型版本系匹配）"
-                    .to_string(),
-            )
-        })?;
+pub fn encode_tts_request(
+    provider: &ModelProviderPo,
+    text: &str,
+    voice_style: Option<VoiceStyle>,
+) -> Result<Value> {
+    let voice = resolve_tts_voice(provider, voice_style).ok_or_else(|| {
+        kind_error(
+            "missing_voice",
+            ErrorCode::ConfigInvalid,
+            "TTS 模型未配置可用音色：Agent 未指定标准音色风格，且 config.voice 为空\
+             （音色清单在服务端，须与模型版本系匹配）"
+                .to_string(),
+        )
+    })?;
 
     Ok(json!({
         "model": provider.model_name,

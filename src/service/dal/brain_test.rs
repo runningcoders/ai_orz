@@ -422,3 +422,62 @@ fn decision_request_with_timeout(timeout_ms: u64) -> crate::pkg::policy::Decisio
     req.timeout_ms = Some(timeout_ms);
     req
 }
+
+// ==================== Agent 级小脑绑定（cerebellum_provider_id） ====================
+
+/// 绑定的小脑 provider（capability=Decision）优先于全局默认
+#[sqlx::test]
+async fn test_wake_brain_bound_cerebellum_overrides_default(pool: SqlitePool) {
+    let (brain_dal, ctx) = init_test_env(pool).await;
+
+    let chat = create_test_provider();
+    let dao = crate::service::dao::model_provider::dao();
+    dao.insert(ctx.clone(), &chat.po).await.unwrap();
+    let default_cerebellum = create_test_decision_provider();
+    dao.insert(ctx.clone(), &default_cerebellum.po)
+        .await
+        .unwrap();
+
+    // 绑定目标：capability=Decision 且厂商协议支持（Qwen 走同一套决策协议）
+    let bound_po = ModelProviderPo::new(
+        "Bound Cerebellum".to_string(),
+        ProviderType::Qwen,
+        ModelCapability::Decision,
+        "bound-model".to_string(),
+        "test-key".to_string(),
+        None,
+        None,
+        "test".to_string(),
+    );
+    let bound = ModelProvider::from_po(bound_po);
+    dao.insert(ctx.clone(), &bound.po).await.unwrap();
+
+    let mut agent = create_test_local_agent(&chat.po.id);
+    agent.cerebellum_provider_id = Some(bound.po.id.clone());
+
+    let brain = brain_dal.wake_brain(ctx, &agent, Vec::new()).await.unwrap();
+    let injected = brain.cerebellum.expect("绑定了小脑 provider 时应注入");
+    assert_eq!(injected.id, bound.po.id, "Agent 绑定的小脑应优先于全局默认");
+}
+
+/// 绑定了能力不匹配的 provider（capability=Agent）→ 回落全局默认，不误当小脑
+#[sqlx::test]
+async fn test_wake_brain_bound_cerebellum_wrong_capability_falls_back(pool: SqlitePool) {
+    let (brain_dal, ctx) = init_test_env(pool).await;
+
+    let chat = create_test_provider();
+    let dao = crate::service::dao::model_provider::dao();
+    dao.insert(ctx.clone(), &chat.po).await.unwrap();
+    let default_cerebellum = create_test_decision_provider();
+    dao.insert(ctx.clone(), &default_cerebellum.po)
+        .await
+        .unwrap();
+
+    let mut agent = create_test_local_agent(&chat.po.id);
+    // 错绑到对话模型（capability=Agent）
+    agent.cerebellum_provider_id = Some(chat.po.id.clone());
+
+    let brain = brain_dal.wake_brain(ctx, &agent, Vec::new()).await.unwrap();
+    let injected = brain.cerebellum.expect("应回落注入全局默认小脑");
+    assert_eq!(injected.id, default_cerebellum.po.id);
+}

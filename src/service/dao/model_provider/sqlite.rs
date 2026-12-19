@@ -242,34 +242,11 @@ UPDATE model_providers SET status = 0, modified_by = ?, updated_at = ? WHERE id 
         &self,
         ctx: RequestContext,
     ) -> Result<Option<ModelProviderPo>> {
-        // 取候选列表后过滤：api_key 为空的 provider 无法调用模型 API，
-        // 不应被选为"默认可用"的小脑 provider（避免二期接入选路时才因空 key
-        // 报错）。与 get_default_embedding_provider 同口径，limit 100 足以
-        // 覆盖绝大多数组织规模。
-        let page = self
-            .query(
-                ctx,
-                ModelProviderQuery {
-                    capability: Some(ModelCapability::Decision),
-                    status: Some(ModelProviderStatus::Normal),
-                    pagination: common::api::PaginationParams {
-                        limit: Some(100),
-                        offset: None,
-                    },
-                    ..Default::default()
-                },
-            )
-            .await?;
-        Ok(page
-            .items
-            .into_iter()
-            // 协议层自检：capability=Decision 只表达「用途」，不保证该厂商有决策协议
-            // 实现（如把 OpenAI 类型标成 Decision）。这类错配能落库，但选为默认小脑
-            // 会在调用时 Unsupported。此处提前过滤，避免选出一个「不可用」的默认。
-            .find(|p| {
-                !p.api_key.trim().is_empty()
-                    && crate::pkg::provider::decision_provider(p.provider_type).is_some()
-            }))
+        // 与能力参数化默认取法同源：过滤规则统一在 `provider_record_usable`
+        // （status=Normal / capability 匹配 / api_key 非空 / 协议已实现），
+        // 避免小脑与耳朵/嘴巴的默认选路口径漂移。
+        self.get_default_provider_by_capability(ctx, ModelCapability::Decision)
+            .await
     }
 
     async fn find_enabled_decision_provider(

@@ -457,6 +457,12 @@ pub fn HrAgentDetail(id: String) -> Element {
     let mut edit_capabilities_input = use_signal(String::new);
     let mut edit_soul = use_signal(String::new);
     let mut edit_model_provider_id = use_signal(String::new);
+    // 身体部位绑定的 provider（空串 = 跟随全局默认）
+    let mut edit_cerebellum_provider_id = use_signal(String::new);
+    let mut edit_ear_provider_id = use_signal(String::new);
+    let mut edit_mouth_provider_id = use_signal(String::new);
+    // 嘴巴音色风格（标准业务档位；空串 = 跟随模型默认音色）
+    let mut edit_voice_style = use_signal(String::new);
     // 运行时配置编辑字段（number input 用 String 承载，提交时 parse）
     let mut edit_max_thinking_depth = use_signal(String::new);
     let mut edit_max_thinking_rounds = use_signal(String::new);
@@ -1024,6 +1030,23 @@ pub fn HrAgentDetail(id: String) -> Element {
                                     edit_capabilities_input.set(String::new());
                                     edit_soul.set(a.soul.clone().unwrap_or_default());
                                     edit_model_provider_id.set(a.model_provider_id.clone());
+                                    edit_cerebellum_provider_id.set(
+                                        a.cerebellum_provider_id.clone().unwrap_or_default(),
+                                    );
+                                    edit_ear_provider_id.set(
+                                        a.ear_provider_id.clone().unwrap_or_default(),
+                                    );
+                                    edit_mouth_provider_id.set(
+                                        a.mouth_provider_id.clone().unwrap_or_default(),
+                                    );
+                                    edit_voice_style.set(
+                                        a.runtime_config
+                                            .as_ref()
+                                            .and_then(|r| r.voice.as_ref())
+                                            .and_then(|v| v.style)
+                                            .map(|s| s.code().to_string())
+                                            .unwrap_or_default(),
+                                    );
                                     // 加载运行时配置现有值（缺失时回退 0）
                                     let rc = a.runtime_config.as_ref();
                                     edit_max_thinking_depth.set(
@@ -1141,19 +1164,50 @@ pub fn HrAgentDetail(id: String) -> Element {
                                                 "{agent_lifecycle_text(a.status)}"
                                             }
                                         }
-                                        if a.kind == "local" {
-                                            div {
-                                                span { class: "block text-sm text-base-content/70 mb-1", "模型提供商" }
-                                                // 点击弹信息卡（基础信息 + 最近统计），卡片内跳详情页
-                                                ModelProviderBubble {
-                                                    provider_id: a.model_provider_id.clone(),
-                                                    provider_label: a.model_provider_id.clone(),
-                                                }
-                                            }
-                                        }
                                         div {
                                             span { class: "block text-sm text-base-content/70 mb-1", "创建时间" }
                                             span { class: "text-sm", "{format_time(a.created_at)}" }
+                                        }
+                                    }
+                                }
+
+                                if a.kind == "local" {
+                                    div { class: "mb-6",
+                                        h3 { class: "text-lg font-semibold mb-3", "身体配置" }
+                                        div { class: "grid grid-cols-1 md:grid-cols-2 gap-4",
+                                            OrganProviderCard {
+                                                icon: "🧠".to_string(),
+                                                name: "大脑".to_string(),
+                                                hint: "对话与思考主模型".to_string(),
+                                                provider_id: (!a.model_provider_id.is_empty())
+                                                    .then(|| a.model_provider_id.clone()),
+                                                extra: None,
+                                            }
+                                            OrganProviderCard {
+                                                icon: "🏃".to_string(),
+                                                name: "小脑".to_string(),
+                                                hint: "快判断与决策模型".to_string(),
+                                                provider_id: a.cerebellum_provider_id.clone(),
+                                                extra: None,
+                                            }
+                                            OrganProviderCard {
+                                                icon: "👂".to_string(),
+                                                name: "耳朵".to_string(),
+                                                hint: "语音识别（ASR）".to_string(),
+                                                provider_id: a.ear_provider_id.clone(),
+                                                extra: None,
+                                            }
+                                            OrganProviderCard {
+                                                icon: "👄".to_string(),
+                                                name: "嘴巴".to_string(),
+                                                hint: "语音合成（TTS）".to_string(),
+                                                provider_id: a.mouth_provider_id.clone(),
+                                                extra: a.runtime_config
+                                                    .as_ref()
+                                                    .and_then(|rc| rc.voice.as_ref())
+                                                    .and_then(|v| v.style)
+                                                    .map(|s| format!("音色：{}", s.label())),
+                                            }
                                         }
                                     }
                                 }
@@ -2186,6 +2240,17 @@ pub fn HrAgentDetail(id: String) -> Element {
                                                 .collect();
                                             let soul = if edit_soul().trim().is_empty() { None } else { Some(edit_soul()) };
                                             let mp_id = if edit_model_provider_id().is_empty() { None } else { Some(edit_model_provider_id()) };
+                                            // 空串交给后端归一化为 None（清除绑定，回落全局默认）
+                                            let cerebellum_provider_id = Some(edit_cerebellum_provider_id());
+                                            let ear_provider_id = Some(edit_ear_provider_id());
+                                            let mouth_provider_id = Some(edit_mouth_provider_id());
+                                            // 标准音色风格：空串/未知值 = 不配置（跟随模型默认音色）
+                                            let voice = common::enums::VoiceStyle::from_code(
+                                                edit_voice_style().trim(),
+                                            )
+                                            .map(|style| common::api::VoiceRuntimeConfigInfo {
+                                                style: Some(style),
+                                            });
                                             // 运行时配置：解析输入框，空字符串/非法值视为 0
                                             // max_thinking_depth 例外：0 会让 Agent 永不被唤醒，非法值回退默认值
                                             let max_thinking_depth = edit_max_thinking_depth()
@@ -2230,6 +2295,9 @@ pub fn HrAgentDetail(id: String) -> Element {
                                                 capabilities: Some(capabilities),
                                                 soul,
                                                 model_provider_id: mp_id,
+                                                cerebellum_provider_id,
+                                                ear_provider_id,
+                                                mouth_provider_id,
                                                 runtime_config: Some(AgentRuntimeConfigInfo {
                                                     max_thinking_depth,
                                                     max_thinking_rounds,
@@ -2242,6 +2310,7 @@ pub fn HrAgentDetail(id: String) -> Element {
                                                     // 思考强度整体替换：开关关闭显式回传 None（清空覆盖）
                                                     thinking_intensity: edit_thinking_intensity_enabled()
                                                         .then(|| ThinkingIntensity::new(edit_thinking_intensity())),
+                                                    voice,
                                                 }),
                                             };
                                             saving_meta.set(true);
@@ -2422,21 +2491,117 @@ pub fn HrAgentDetail(id: String) -> Element {
                                     textarea { class: "textarea textarea-bordered w-full", value: "{edit_soul}",
                                         oninput: move |e| edit_soul.set(e.value()), rows: "4" }
                                 }
-                                div { class: "form-control w-full",
-                                    label { class: "label", span { class: "label-text font-medium", "模型提供商" } }
+                                // 身体配置：按身体部位（大脑/小脑/耳朵/嘴巴）拆分模型绑定与专属配置，
+                                // 各部位只列对应 capability 的模型提供商；留空 = 跟随全局默认。
+                                div { class: "rounded-lg border border-base-300 bg-base-200/40 p-3 space-y-3",
+                                    div { class: "flex items-baseline gap-2",
+                                        span { class: "text-sm font-semibold", "🧠 大脑" }
+                                        span { class: "text-xs text-base-content/60", "对话与思考主模型" }
+                                    }
+                                    div { class: "form-control w-full",
+                                        label { class: "label py-1", span { class: "label-text text-xs", "模型提供商" } }
+                                        select {
+                                            class: "select select-bordered select-sm w-full",
+                                            value: "{edit_model_provider_id}",
+                                            onchange: move |e| edit_model_provider_id.set(e.value()),
+                                            // mount 时属性先于子节点应用，select.value 匹配不到尚未挂载的
+                                            // option 会回落第一项；选中态必须用 option 的原生 selected 表达
+                                            option { value: "", selected: edit_model_provider_id().is_empty(), "（不绑定）" }
+                                            for p in model_providers.read().iter().filter(|p| p.capability.is_agent()) {
+                                                option {
+                                                    key: "{p.id}",
+                                                    value: "{p.id}",
+                                                    selected: edit_model_provider_id() == p.id,
+                                                    "{p.name} ({p.model_name})"
+                                                }
+                                            }
+                                        }
+                                    }
+                                    ThinkingIntensityField {
+                                        enabled: edit_thinking_intensity_enabled(),
+                                        score: edit_thinking_intensity(),
+                                        label: "思考强度覆盖".to_string(),
+                                        testid: "agent-edit-thinking-intensity".to_string(),
+                                        on_toggle: move |v| edit_thinking_intensity_enabled.set(v),
+                                        on_score: move |v| edit_thinking_intensity.set(v),
+                                    }
+                                }
+                                div { class: "rounded-lg border border-base-300 bg-base-200/40 p-3 space-y-3",
+                                    div { class: "flex items-baseline gap-2",
+                                        span { class: "text-sm font-semibold", "🏃 小脑" }
+                                        span { class: "text-xs text-base-content/60", "快判断与决策模型，留空跟随全局默认" }
+                                    }
                                     select {
-                                        class: "select select-bordered w-full",
-                                        value: "{edit_model_provider_id}",
-                                        onchange: move |e| edit_model_provider_id.set(e.value()),
-                                        // mount 时属性先于子节点应用，select.value 匹配不到尚未挂载的
-                                        // option 会回落第一项；选中态必须用 option 的原生 selected 表达
-                                        option { value: "", selected: edit_model_provider_id().is_empty(), "（不绑定）" }
-                                        for p in model_providers.read().iter() {
+                                        class: "select select-bordered select-sm w-full",
+                                        value: "{edit_cerebellum_provider_id}",
+                                        onchange: move |e| edit_cerebellum_provider_id.set(e.value()),
+                                        option { value: "", selected: edit_cerebellum_provider_id().is_empty(), "（跟随全局默认）" }
+                                        for p in model_providers.read().iter().filter(|p| p.capability.is_decision()) {
                                             option {
                                                 key: "{p.id}",
                                                 value: "{p.id}",
-                                                selected: edit_model_provider_id() == p.id,
-                                                "{p.name}"
+                                                selected: edit_cerebellum_provider_id() == p.id,
+                                                "{p.name} ({p.model_name})"
+                                            }
+                                        }
+                                    }
+                                }
+                                div { class: "rounded-lg border border-base-300 bg-base-200/40 p-3 space-y-3",
+                                    div { class: "flex items-baseline gap-2",
+                                        span { class: "text-sm font-semibold", "👂 耳朵" }
+                                        span { class: "text-xs text-base-content/60", "语音识别（ASR）模型，留空跟随全局默认" }
+                                    }
+                                    select {
+                                        class: "select select-bordered select-sm w-full",
+                                        value: "{edit_ear_provider_id}",
+                                        onchange: move |e| edit_ear_provider_id.set(e.value()),
+                                        option { value: "", selected: edit_ear_provider_id().is_empty(), "（跟随全局默认）" }
+                                        for p in model_providers.read().iter().filter(|p| p.capability.is_asr()) {
+                                            option {
+                                                key: "{p.id}",
+                                                value: "{p.id}",
+                                                selected: edit_ear_provider_id() == p.id,
+                                                "{p.name} ({p.model_name})"
+                                            }
+                                        }
+                                    }
+                                }
+                                div { class: "rounded-lg border border-base-300 bg-base-200/40 p-3 space-y-3",
+                                    div { class: "flex items-baseline gap-2",
+                                        span { class: "text-sm font-semibold", "👄 嘴巴" }
+                                        span { class: "text-xs text-base-content/60", "语音合成（TTS）模型，留空跟随全局默认" }
+                                    }
+                                    select {
+                                        class: "select select-bordered select-sm w-full",
+                                        value: "{edit_mouth_provider_id}",
+                                        onchange: move |e| edit_mouth_provider_id.set(e.value()),
+                                        option { value: "", selected: edit_mouth_provider_id().is_empty(), "（跟随全局默认）" }
+                                        for p in model_providers.read().iter().filter(|p| p.capability.is_tts()) {
+                                            option {
+                                                key: "{p.id}",
+                                                value: "{p.id}",
+                                                selected: edit_mouth_provider_id() == p.id,
+                                                "{p.name} ({p.model_name})"
+                                            }
+                                        }
+                                    }
+                                    div { class: "form-control w-full",
+                                        label { class: "label py-1",
+                                            span { class: "label-text text-xs", "音色风格" }
+                                            span { class: "label-text-alt text-base-content/50", "标准档位 · 切换模型仍有效" }
+                                        }
+                                        select {
+                                            class: "select select-bordered select-sm w-full",
+                                            value: "{edit_voice_style}",
+                                            onchange: move |e| edit_voice_style.set(e.value()),
+                                            option { value: "", selected: edit_voice_style().is_empty(), "（跟随模型默认音色）" }
+                                            for s in common::enums::VoiceStyle::ALL.iter() {
+                                                option {
+                                                    key: "{s.code()}",
+                                                    value: "{s.code()}",
+                                                    selected: edit_voice_style() == s.code(),
+                                                    "{s.label()}"
+                                                }
                                             }
                                         }
                                     }
@@ -2530,14 +2695,6 @@ pub fn HrAgentDetail(id: String) -> Element {
                                                 value: "{edit_memory_recall_top_k}",
                                                 oninput: move |e| edit_memory_recall_top_k.set(e.value()),
                                                 placeholder: "0 = 跟随系统（默认 3）" }
-                                        }
-                                        ThinkingIntensityField {
-                                            enabled: edit_thinking_intensity_enabled(),
-                                            score: edit_thinking_intensity(),
-                                            label: "思考强度覆盖".to_string(),
-                                            testid: "agent-edit-thinking-intensity".to_string(),
-                                            on_toggle: move |v| edit_thinking_intensity_enabled.set(v),
-                                            on_score: move |v| edit_thinking_intensity.set(v),
                                         }
                                     }
                                 }
@@ -2797,6 +2954,37 @@ pub fn HrAgentDetail(id: String) -> Element {
     }
 }
 
+/// 概览页「身体配置」单卡：展示某身体部位绑定的模型提供商（未绑定显示跟随全局默认）。
+#[component]
+fn OrganProviderCard(
+    icon: String,
+    name: String,
+    hint: String,
+    provider_id: Option<String>,
+    extra: Option<String>,
+) -> Element {
+    rsx! {
+        div { class: "rounded-lg border border-base-300 bg-base-200/40 p-3",
+            div { class: "flex items-baseline gap-2 mb-1",
+                span { class: "text-sm font-medium", "{icon} {name}" }
+                span { class: "text-xs text-base-content/50", "{hint}" }
+            }
+            if let Some(pid) = provider_id {
+                // 点击弹信息卡（基础信息 + 最近统计），卡片内跳详情页
+                ModelProviderBubble {
+                    provider_id: pid.clone(),
+                    provider_label: pid,
+                }
+            } else {
+                span { class: "text-sm text-base-content/60", "跟随全局默认" }
+            }
+            if let Some(extra) = extra {
+                div { class: "text-xs text-base-content/60 mt-1", "{extra}" }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod no_chat_input_tests {
     /// Agent 详情页不是聊天入口：发消息统一走对话页 / 工作台，
@@ -2945,5 +3133,38 @@ mod no_chat_input_tests {
         // 边界：负数 / 非数字解析失败 ⇒ 0（= 跟随系统），与后端 usize 口径一致，前端不另造钳制
         assert_eq!("-1".trim().parse::<usize>().unwrap_or(0), 0);
         assert_eq!("abc".trim().parse::<usize>().unwrap_or(0), 0);
+    }
+
+    /// 身体部位配置拆分：编辑弹窗按 大脑/小脑/耳朵/嘴巴 分组，各分组只列对应
+    /// capability 的模型提供商；概览页以「身体配置」分组展示；提交包含器官绑定与音色。
+    #[test]
+    fn organ_config_sections_are_split_by_body_part() {
+        let src = include_str!("agent_detail.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or_default();
+
+        for needle in [
+            "\"🧠 大脑\"",
+            "\"🏃 小脑\"",
+            "\"👂 耳朵\"",
+            "\"👄 嘴巴\"",
+            "\"身体配置\"",
+            "p.capability.is_agent()",
+            "p.capability.is_decision()",
+            "p.capability.is_asr()",
+            "p.capability.is_tts()",
+            "edit_cerebellum_provider_id",
+            "edit_ear_provider_id",
+            "edit_mouth_provider_id",
+            "edit_voice_style",
+            "VoiceStyle::ALL",
+            "VoiceRuntimeConfigInfo",
+        ] {
+            assert!(
+                src.contains(needle),
+                "身体部位配置缺少 {needle}（分组/能力过滤/音色绑定不得退化）"
+            );
+        }
     }
 }

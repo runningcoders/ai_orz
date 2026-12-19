@@ -21,6 +21,7 @@ use crate::pkg::provider::audio_transport::{
     AudioHttpBody, AudioHttpRequest, AudioHttpResponse, AudioTransport, is_timeout_error,
 };
 use async_trait::async_trait;
+use common::enums::VoiceStyle;
 use common::enums::agent::ModelProviderStatus;
 use common::enums::provider::{ModelCapability, ProviderType};
 use common::error::{ErrorCode, Result};
@@ -406,6 +407,37 @@ async fn tts_non_200_returns_error_with_status() {
             .and_then(|f| f.get("status"))
             .and_then(Value::as_u64),
         Some(503)
+    );
+}
+
+/// 标准音色风格经 DAO 透传到协议层：请求体 `input.voice` 为翻译后的下游音色
+///
+/// 证明「业务层标准配置 → 协议层翻译」链路在 DAO 处没有断：DAO 不解析音色标识，
+/// 只把 `VoiceStyle` 下传，由协议层翻译成具体参数。
+#[tokio::test]
+async fn tts_dao_translates_standard_voice_style_into_request() {
+    let fake = FakeTransport::new(vec![FakeOutcome::Respond(AudioHttpResponse {
+        status: 200,
+        body: tts_ok_body(),
+    })]);
+    let gateway = TtsDaoImpl::new(tts_provider(), fake.clone())
+        .with_voice_style(Some(VoiceStyle::GentleFemale));
+    gateway
+        .synthesize(test_ctx(), "你好")
+        .await
+        .expect("带标准音色档位应成功");
+    assert_eq!(gateway.voice_style(), Some(VoiceStyle::GentleFemale));
+
+    let requests = fake.requests();
+    let request = requests.first().expect("必须记录到请求");
+    let body = match &request.body {
+        AudioHttpBody::Json(value) => value.clone(),
+        other => panic!("TTS 必须用 JSON 请求体，实际 {other:?}"),
+    };
+    assert_eq!(
+        body.pointer("/input/voice").and_then(Value::as_str),
+        Some("Serena"),
+        "GentleFemale 应翻译为 Serena，实际 {body}"
     );
 }
 

@@ -45,10 +45,28 @@
 <body>
 <main>
   <h1>AI Orz 文档站</h1>
-  <p class="lead">建议顺序：<b>先看架构图</b>（3 分钟建立全局认知）→ <b>再按目的进文档</b>（跑起来 / 改代码 / 查现状 / 写文档）。</p>
+  <p class="lead">建议顺序：<b>先读文章</b>（十一篇，这个项目为什么这么设计）→ <b>先看架构图</b>（3 分钟建立全局认知）→ <b>再按目的进文档</b>（跑起来 / 改代码 / 查现状 / 写文档）。</p>
   <p class="lead">本站直接渲染架构图（可交互）；Markdown 文档在 GitHub 上渲染，下方链接均已指向对应页面。</p>
 
-  <h2>① 先看架构图 · 图比文字快</h2>
+  <h2>① 先读文章 · 这个项目为什么这么设计</h2>
+  <div class="card">
+    <p class="q">十一篇讲同一个出发点：把 Agent 当人来做。标题即论点，正文在 GitHub 上渲染。</p>
+    <ul>
+      <li><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/articles/README.md">总纲 · 把 Agent 当人来做</a><span class="desc">出发点：四条参照轴（人怎么想 / 怎么工作 / 怎么和人交流 / 怎么处理项目），以及每条轴各落成了哪些机制 · <b>先读这篇</b></span></li>
+      <li><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/articles/01-memory-four-layers.md">四层记忆：分层不是存得多，是各层知道自己该丢什么</a><span class="desc">人怎么想 · 核心 / 工作 / 短期 / 长图各层存什么、丢什么，知识能回指原文</span></li>
+      <li><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/articles/02-sleep-settle.md">休息时才整理：睡眠沉淀为什么不放在对话中间</a><span class="desc">人怎么想 · 白天经历夜里整理：沉淀发生在休息时，不在对话里</span></li>
+      <li><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/articles/03-reflex-decision-ladder.md">想过的事，第二次不该再想：专注模式里的四档决策阶梯</a><span class="desc">人怎么想 · act / cerebellum / tactic / brain：每一档什么时候轮到谁</span></li>
+      <li><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/articles/04-ontology-lexicon.md">先有词，再有知识：本体词表怎么管「怎么想」</a><span class="desc">人怎么想 · 词表与图谱分开：词表管怎么想，图谱存想了什么，同义说法自动归并</span></li>
+      <li><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/articles/05-agent-onboarding-state-machine.md">入职是一个状态机：能力长在状态流转的边上</a><span class="desc">人怎么工作 · 生命周期状态机：状态只是结果，能力在流转的边上获得</span></li>
+      <li><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/articles/06-focus-mode-tick.md">专注模式的那一拍：看、判断、动、留痕</a><span class="desc">人怎么工作 · 一拍一拍地看和决定，收到批量帧，不被消息搅扰</span></li>
+      <li><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/articles/07-inbox.md">边干活边听人说话：收件箱的两层判据</a><span class="desc">人与人怎么交流 · 干活时怎么听消息：相关性多选 + 意图偏移二选一</span></li>
+      <li><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/articles/08-task-acceptance.md">验收不是形式：「做完了」和「完成了」之间站着一个验收人</a><span class="desc">人怎么处理项目 · 交付与验收是两个状态，中间站着一个验收人</span></li>
+      <li><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/articles/09-task-dependency-dag.md">任务是一张图：依赖没到就不派发，依赖失效要吵出来</a><span class="desc">人怎么处理项目 · 依赖 DAG 贯穿三处：创建时派不派、唤醒时放不放、完成后补不补</span></li>
+      <li><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/articles/10-voice-organs.md">耳朵和嘴巴：语音不是输入框的附属品</a><span class="desc">人与人怎么交流 · 器官是绑定、音色是档位、听说是工具、语音是一等消息类型 Audio</span></li>
+    </ul>
+  </div>
+
+  <h2>② 先看架构图 · 图比文字快</h2>
   <div class="grid">
     <section class="card hero">
       <h3>架构总览 · 容器级 <span class="chip">从这里开始</span></h3>
@@ -133,14 +151,14 @@
       <h3>对话与消息 · 组件级</h3>
       <p class="q">消息怎么进来、怎么出去：渠道入站归一化 → 路由策略 → 入站过滤（规则门 + 小脑相关性门，渠道无关）→ MessageDomain（builder / delivery）→ 附件字节流与正文引用 → DAL/DAO → SSE 推送与 Agent 唤醒</p>
       <ul>
-        <li><a href="./diagrams/ai-orz-messaging.html">打开专题子图</a><span class="desc">入站与路由（写侧三身份归属 · 正文 @ 绑定会话上下文）· 编排与投递（出站媒体分类）· 存储与唤醒（读侧按归属用户 / 双向参与者收窄，过滤与分页一律下推 SQL，前端内存筛会让分页与总数失真）· 无需回复哨兵下沉 common 单一协议</span></li>
+        <li><a href="./diagrams/ai-orz-messaging.html">打开专题子图</a><span class="desc">入站与路由（写侧三身份归属 · 正文 @ 绑定会话上下文）· 编排与投递（出站媒体分类）· 存储与唤醒（读侧按归属用户 / 双向参与者收窄，过滤与分页一律下推 SQL，前端内存筛会让分页与总数失真）· 无需回复哨兵下沉 common 单一协议 · 语音消息一等类型 Audio（仅 1 个音频附件 + 正文 1 条引用，不归一为 Mixed，入站不自动 ASR）</span></li>
       </ul>
     </section>
     <section class="card ">
       <h3>语音通话 · 耳朵与嘴巴</h3>
       <p class="q">语音怎么进来、怎么出去：上行 ASR（字节嗅探 + 段级调上游）→ 轮次与打断 → 下行 TTS（SSE 分块 + 播放队列）；通话即「专注项目下的新任务」，一次点击完成整链</p>
       <ul>
-        <li><a href="./diagrams/ai-orz-voice-call.html">打开专题子图</a><span class="desc">语音五官：耳朵听（ASR 字节嗅探 + 段级调上游）· 嘴巴说（TTS SSE 分块 + 播放队列）· 通话链路（一次点击完成整链 / 上行只发二进制 / 声音开关走 GainNode）· 资源生命周期托管（WS + 周期器 + SSE 三类「创建即需配对销毁」统一走 hooks 基建）· 语音面板仅 call: 场景可见</span></li>
+        <li><a href="./diagrams/ai-orz-voice-call.html">打开专题子图</a><span class="desc">语音五官：耳朵听（ASR 字节嗅探 + 段级调上游）· 嘴巴说（TTS SSE 分块 + 播放队列）· 通话链路（一次点击完成整链 / 上行只发二进制 / 声音开关走 GainNode）· 资源生命周期托管（WS + 周期器 + SSE 三类「创建即需配对销毁」统一走 hooks 基建）· 语音面板仅 call: 场景可见 · 器官即工具（listen_audio / speak_text）+ 器官绑定 ear/mouth provider + 标准音色档位（协议层翻译）· 语音消息一等类型 Audio（60 秒 / 仅一个音频附件）</span></li>
       </ul>
     </section>
     <section class="card ">
@@ -189,7 +207,7 @@
       <h3>数据模型 · 核心表 ER 图</h3>
       <p class="q">数据长什么样：身份（users / organizations / agents）· 工作（projects / tasks / messages）· 知识图谱（节点 / 关系 / 属性），字段取自现网 SQLite 实际 schema</p>
       <ul>
-        <li><a href="./diagrams/ai-orz-data-model.html">打开数据模型 ER 图</a><span class="desc">身份与组织 · 任务与消息 · 知识图谱三件套（`projects` 含 `kind` 项目类型列：normal / reflex）</span></li>
+        <li><a href="./diagrams/ai-orz-data-model.html">打开数据模型 ER 图</a><span class="desc">身份与组织 · 任务与消息 · 知识图谱三件套（`projects` 含 `kind` 项目类型列：normal / reflex；`agents` 增 cerebellum_provider_id / ear_provider_id / mouth_provider_id 三列：器官 provider 绑定，NULL 跟随全局默认）</span></li>
       </ul>
     </section>
     <section class="card ">
@@ -206,7 +224,7 @@
     克隆仓库后本地打开效果一致；图的清单与选型理由见 <a href="https://github.com/runningcoders/ai_orz/blob/main/docs/diagrams/README.md">docs/diagrams/README.md</a>。
   </div>
 
-  <h2>② 按目的进入文档</h2>
+  <h2>③ 按目的进入文档</h2>
   <div class="grid">
     <section class="card">
       <h3>想把项目跑起来</h3>
@@ -232,7 +250,7 @@
       <h3>要查某个功能的现状</h3>
       <p class="q">「这个功能现在是怎么实现的」——答案在 C-知识，不在设计文档</p>
       <ul>
-        <li><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/modules/INDEX.md">INDEX.md · 全部文档索引</a><span class="desc">524 篇，带 status 列（是否生效）</span></li>
+        <li><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/modules/INDEX.md">INDEX.md · 全部文档索引</a><span class="desc">688 篇，带 status 列（是否生效）</span></li>
         <li><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/modules/INDEX.json">INDEX.json · 机器可读</a><span class="desc">含 scope，可反查「改这个文件该读哪篇设计」</span></li>
         <li><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/ARCHITECTURE.md">ARCHITECTURE.md</a><span class="desc">权威架构总纲：实体关系与核心概念</span></li>
       </ul>
@@ -249,7 +267,7 @@
     </section>
   </div>
 
-  <h2>③ 知识库怎么组织</h2>
+  <h2>④ 知识库怎么组织</h2>
   <div class="card">
     <ul>
       <li><b>A-设计 · 为什么这么设计</b><span class="desc">决策快照，写定后冻结；是「意图权威」</span></li>
@@ -262,31 +280,31 @@
     <b>冲突时以 C-知识 为准</b>（代码即事实），并回头修 A-设计。三层都放在同一个模块目录下，按 <b>15 个能力域</b>划分。
   </div>
 
-  <h2>④ 15 个能力域模块</h2>
+  <h2>⑤ 15 个能力域模块</h2>
   <div class="card">
     <table>
       <thead><tr><th>模块</th><th>篇数</th><th>入口</th><th>架构图</th></tr></thead>
       <tbody>
-        <tr><td>00-总览与架构</td><td class="n">36</td><td><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/modules/00-总览与架构/00-INDEX.md">00-INDEX</a></td><td><a href="./diagrams/ai-orz-architecture.html">总览</a> · <a href="./diagrams/ai-orz-ontology.html">本体</a></td></tr>
-        <tr><td>01-组织与权限</td><td class="n">42</td><td><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/modules/01-组织与权限/00-INDEX.md">00-INDEX</a></td><td><a href="./diagrams/ai-orz-org-federation.html">组织 · 联邦</a></td></tr>
-        <tr><td>02-Agent运行时</td><td class="n">25</td><td><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/modules/02-Agent运行时/00-INDEX.md">00-INDEX</a></td><td><a href="./diagrams/ai-orz-think-path.html">思维轨迹</a></td></tr>
-        <tr><td>03-记忆系统</td><td class="n">14</td><td><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/modules/03-记忆系统/00-INDEX.md">00-INDEX</a></td><td><a href="./diagrams/ai-orz-memory.html">记忆</a></td></tr>
-        <tr><td>04-对话与消息</td><td class="n">29</td><td><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/modules/04-对话与消息/00-INDEX.md">00-INDEX</a></td><td><a href="./diagrams/ai-orz-messaging.html">对话 · 消息</a></td></tr>
-        <tr><td>05-任务与项目</td><td class="n">55</td><td><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/modules/05-任务与项目/00-INDEX.md">00-INDEX</a></td><td><a href="./diagrams/ai-orz-task-project.html">任务 · DAG · 验收</a></td></tr>
-        <tr><td>06-工具与技能</td><td class="n">62</td><td><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/modules/06-工具与技能/00-INDEX.md">00-INDEX</a></td><td><a href="./diagrams/ai-orz-tools.html">工具 · 技能</a> · <a href="./diagrams/ai-orz-tool-context.html">上下文注入</a></td></tr>
-        <tr><td>07-外部Agent(A2A)</td><td class="n">21</td><td><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/modules/07-外部Agent%28A2A%29/00-INDEX.md">00-INDEX</a></td><td><a href="./diagrams/ai-orz-a2a.html">A2A · 联邦</a></td></tr>
-        <tr><td>08-搜索</td><td class="n">25</td><td><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/modules/08-搜索/00-INDEX.md">00-INDEX</a></td><td><a href="./diagrams/ai-orz-search.html">搜索</a></td></tr>
-        <tr><td>09-统计与监控</td><td class="n">11</td><td><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/modules/09-统计与监控/00-INDEX.md">00-INDEX</a></td><td><a href="./diagrams/ai-orz-stats.html">统计 · 监控</a></td></tr>
-        <tr><td>10-异步基建(AOP)</td><td class="n">34</td><td><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/modules/10-异步基建%28AOP%29/00-INDEX.md">00-INDEX</a></td><td><a href="./diagrams/ai-orz-aop.html">事件中心 · 22 个消费者注册</a></td></tr>
-        <tr><td>11-前端应用</td><td class="n">52</td><td><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/modules/11-前端应用/00-INDEX.md">00-INDEX</a></td><td><a href="./diagrams/ai-orz-frontend.html">前端</a></td></tr>
-        <tr><td>12-基础设施与部署</td><td class="n">85</td><td><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/modules/12-基础设施与部署/00-INDEX.md">00-INDEX</a></td><td><a href="./diagrams/ai-orz-infra.html">基础设施</a></td></tr>
-        <tr><td>13-数据模型</td><td class="n">43</td><td><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/modules/13-数据模型/00-INDEX.md">00-INDEX</a></td><td><a href="./diagrams/ai-orz-data-model.html">数据模型 ER</a></td></tr>
-        <tr><td>14-测试</td><td class="n">5</td><td><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/modules/14-测试/00-INDEX.md">00-INDEX</a></td><td><a href="./diagrams/ai-orz-testing.html">测试 · 门禁</a></td></tr>
+        <tr><td>00-总览与架构</td><td class="n">37</td><td><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/modules/00-总览与架构/00-INDEX.md">00-INDEX</a></td><td><a href="./diagrams/ai-orz-architecture.html">总览</a> · <a href="./diagrams/ai-orz-ontology.html">本体</a></td></tr>
+        <tr><td>01-组织与权限</td><td class="n">47</td><td><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/modules/01-组织与权限/00-INDEX.md">00-INDEX</a></td><td><a href="./diagrams/ai-orz-org-federation.html">组织 · 联邦</a></td></tr>
+        <tr><td>02-Agent运行时</td><td class="n">50</td><td><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/modules/02-Agent运行时/00-INDEX.md">00-INDEX</a></td><td><a href="./diagrams/ai-orz-think-path.html">思维轨迹</a></td></tr>
+        <tr><td>03-记忆系统</td><td class="n">18</td><td><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/modules/03-记忆系统/00-INDEX.md">00-INDEX</a></td><td><a href="./diagrams/ai-orz-memory.html">记忆</a></td></tr>
+        <tr><td>04-对话与消息</td><td class="n">38</td><td><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/modules/04-对话与消息/00-INDEX.md">00-INDEX</a></td><td><a href="./diagrams/ai-orz-messaging.html">对话 · 消息</a></td></tr>
+        <tr><td>05-任务与项目</td><td class="n">71</td><td><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/modules/05-任务与项目/00-INDEX.md">00-INDEX</a></td><td><a href="./diagrams/ai-orz-task-project.html">任务 · DAG · 验收</a></td></tr>
+        <tr><td>06-工具与技能</td><td class="n">78</td><td><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/modules/06-工具与技能/00-INDEX.md">00-INDEX</a></td><td><a href="./diagrams/ai-orz-tools.html">工具 · 技能</a> · <a href="./diagrams/ai-orz-tool-context.html">上下文注入</a></td></tr>
+        <tr><td>07-外部Agent(A2A)</td><td class="n">26</td><td><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/modules/07-外部Agent%28A2A%29/00-INDEX.md">00-INDEX</a></td><td><a href="./diagrams/ai-orz-a2a.html">A2A · 联邦</a></td></tr>
+        <tr><td>08-搜索</td><td class="n">36</td><td><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/modules/08-搜索/00-INDEX.md">00-INDEX</a></td><td><a href="./diagrams/ai-orz-search.html">搜索</a></td></tr>
+        <tr><td>09-统计与监控</td><td class="n">17</td><td><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/modules/09-统计与监控/00-INDEX.md">00-INDEX</a></td><td><a href="./diagrams/ai-orz-stats.html">统计 · 监控</a></td></tr>
+        <tr><td>10-异步基建(AOP)</td><td class="n">38</td><td><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/modules/10-异步基建%28AOP%29/00-INDEX.md">00-INDEX</a></td><td><a href="./diagrams/ai-orz-aop.html">事件中心 · 22 个消费者注册</a></td></tr>
+        <tr><td>11-前端应用</td><td class="n">84</td><td><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/modules/11-前端应用/00-INDEX.md">00-INDEX</a></td><td><a href="./diagrams/ai-orz-frontend.html">前端</a></td></tr>
+        <tr><td>12-基础设施与部署</td><td class="n">89</td><td><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/modules/12-基础设施与部署/00-INDEX.md">00-INDEX</a></td><td><a href="./diagrams/ai-orz-infra.html">基础设施</a></td></tr>
+        <tr><td>13-数据模型</td><td class="n">48</td><td><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/modules/13-数据模型/00-INDEX.md">00-INDEX</a></td><td><a href="./diagrams/ai-orz-data-model.html">数据模型 ER</a></td></tr>
+        <tr><td>14-测试</td><td class="n">11</td><td><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/modules/14-测试/00-INDEX.md">00-INDEX</a></td><td><a href="./diagrams/ai-orz-testing.html">测试 · 门禁</a></td></tr>
       </tbody>
     </table>
   </div>
 
-  <h2>⑤ 索引与仓库</h2>
+  <h2>⑥ 索引与仓库</h2>
   <div class="card">
     <ul>
       <li><a href="https://github.com/runningcoders/ai_orz">GitHub 仓库</a><span class="desc">源码、Issue 与提交历史</span></li>

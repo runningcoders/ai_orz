@@ -39,6 +39,7 @@ use crate::service::domain::runtime::reflex_audio_bridge::ControlDisposition;
 use crate::service::domain::runtime::reflex_audio_bridge::ReflexAudioBridge;
 use axum::Extension;
 use axum::Json;
+use axum::extract::Query;
 use common::error::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -64,7 +65,7 @@ impl ControlResponse {
 /// 判据 B1-4 的全部三层证据都打在这个函数上：
 /// ① 单元层（独立实例 + enable + 挂住的替身造在飞句柄 ⇒ `cancels()==1`）
 /// ② 持久层（同一实例第二次调用仍读到 1）
-/// ③ 单例层（`bridge_in` 的 `Arc::ptr_eq`，与本函数解耦）
+/// ③ 会话层（同一 Agent 的会话状态随载体跨重建实例共享，与本函数解耦）
 ///
 /// # 四态派生规则（snapshot 在调用**之前**，零竞态）
 ///
@@ -113,12 +114,22 @@ pub fn parse_frame(body: &Value) -> Result<AudioControlFrame> {
 /// 错误码，与 `decode_control_frame` 的 `unexpected_control_frame_field` 不同——
 /// 于是同一个违规有两种响应，前端得认两套。收 `Value` 让所有判定都落在
 /// 那一个 enforcement point 上。
+/// 控制帧的桥定位参数（走 query，不碰 body 的 `{kind}` 单字段白名单）
+#[derive(Debug, Default, Deserialize)]
+pub struct ControlQuery {
+    /// 目标 Agent（缺省回落全局默认桥）
+    #[serde(default)]
+    pub agent_id: Option<String>,
+}
+
 pub async fn control_handler(
     Extension(ctx): Extension<RequestContext>,
+    Query(query): Query<ControlQuery>,
     Json(body): Json<Value>,
 ) -> common::error::Result<Json<common::api::ApiResponse<ControlResponse>>> {
     let frame = parse_frame(&body)?;
-    let bridge = super::bridge(&ctx).await?;
+    let agent_id = query.agent_id.as_deref().unwrap_or("").trim();
+    let bridge = super::bridge(&ctx, agent_id).await?;
     let response = handle_control_with(bridge.as_ref(), frame)?;
     Ok(Json(common::api::ApiResponse::success(response)))
 }

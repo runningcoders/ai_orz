@@ -427,18 +427,28 @@ fn preview(v: &Value) -> String {
     }
 }
 
-/// 拼 TTS 流的完整 URL：`<endpoint>?text=<urlencoded>`。
+/// 拼 TTS 流的完整 URL：`<endpoint>?text=<urlencoded>&agent_id=<urlencoded>`。
 ///
 /// 端点已经带查询串时用 `&` 接（`VoiceStreamEndpoint` 允许上游注入含参地址）。
+/// `agent_id` 非空时必带：后端按它寻址该 Agent 的语音会话（嘴巴绑定的模型与
+/// 打断状态按 Agent 隔离），缺省会落到无 Agent 上下文的共享键。
 ///
 /// 为什么自带 `percent_encode_component` 而不是复用 `api::auth` 那个：那是**私有**
 /// 函数（`fn`，不是 `pub fn`），跨模块用不了；把它提成 `pub` 会让「认证模块的内部
 /// 工具」变成公共 API，改它就要顾虑语音侧——耦合方向反了。这里只有 12 行，
 /// 复制比提权便宜，且判据更硬：行为由本文件的单测钉住。
-pub fn tts_stream_url(endpoint_url: &str, text: &str) -> String {
-    let encoded = percent_encode_component(text);
+pub fn tts_stream_url(endpoint_url: &str, text: &str, agent_id: &str) -> String {
+    let encoded_text = percent_encode_component(text);
     let sep = if endpoint_url.contains('?') { '&' } else { '?' };
-    format!("{endpoint_url}{sep}text={encoded}")
+    let agent_id = agent_id.trim();
+    if agent_id.is_empty() {
+        format!("{endpoint_url}{sep}text={encoded_text}")
+    } else {
+        format!(
+            "{endpoint_url}{sep}text={encoded_text}&agent_id={}",
+            percent_encode_component(agent_id)
+        )
+    }
 }
 
 /// RFC 3986 component 编码：unreserved 之外全部百分号转义。
@@ -658,11 +668,12 @@ pub async fn upload_asr(
 pub async fn fetch_tts_stream(
     endpoint: &VoiceStreamEndpoint,
     text: &str,
+    agent_id: &str,
 ) -> Result<Vec<AudioChunk>, VoiceNetError> {
     if !endpoint.is_enabled() || text.trim().is_empty() {
         return Ok(Vec::new());
     }
-    let url = crate::api::voice::tts_stream_url(&endpoint.url, text);
+    let url = crate::api::voice::tts_stream_url(&endpoint.url, text, agent_id);
     let body = crate::api::api_get_text(&url)
         .await
         .map_err(|e| VoiceNetError::FrameNotJson(format!("拉取 TTS 流失败：{e}")))?;
@@ -786,6 +797,22 @@ pub fn parse_control_response(raw: &Value) -> Result<ControlDisposition, VoiceNe
     })
 }
 
+/// 控制帧地址：`/control?agent_id=<urlencoded>`（`agent_id` 走 query，不碰 body）
+///
+/// body 的键集必须恒等于 `{kind}`，所以寻址信息只能放查询串。后端
+/// `ControlQuery { agent_id }` 按它定位该 Agent 的语音会话（打断目标按 Agent 隔离）。
+pub fn control_url(agent_id: &str) -> String {
+    let agent_id = agent_id.trim();
+    if agent_id.is_empty() {
+        CONTROL_PATH.to_string()
+    } else {
+        format!(
+            "{CONTROL_PATH}?agent_id={}",
+            percent_encode_component(agent_id)
+        )
+    }
+}
+
 /// 上行一条控制帧，返回后端处置结果。
 ///
 /// # 谁可以调它 / 必须怎么调
@@ -795,9 +822,13 @@ pub fn parse_control_response(raw: &Value) -> Result<ControlDisposition, VoiceNe
 ///
 /// 本函数自己不知道调用者等不等它，所以「不阻塞」这条不能靠它保证，只能靠调用侧
 /// 签名：那侧是 `fn dispatch(&mut self, kind) -> ()`，连等的机会都没有。
-pub async fn post_control_frame(kind: ControlKind) -> Result<ControlDisposition, VoiceNetError> {
+pub async fn post_control_frame(
+    kind: ControlKind,
+    agent_id: &str,
+) -> Result<ControlDisposition, VoiceNetError> {
     let body = build_control_request(kind);
-    let raw = crate::api::api_post_json_raw(CONTROL_PATH, &body)
+    let url = control_url(agent_id);
+    let raw = crate::api::api_post_json_raw(&url, &body)
         .await
         .map_err(|e| {
             VoiceNetError::ControlRequestFailed(format!("{}（kind={}）", e, kind.as_str()))
@@ -1102,31 +1133,52 @@ mod tests {
         }
     }
 
-    /// TTS 流 URL：`text` 必须被 URL 编码，且端点自带查询串时用 `&` 接。
+    /// TTS 流 URL：`text` / `agent_id` 必须被 URL 编码，且端点自带查询串时用 `&` 接。
     ///
     /// 中文与标点不编码的后果是「只合成前半句」——这类缺陷在音频里极难定位，
-    /// 所以这条断言必须钉在字符串层。
+    /// 所以这条断言必须钉在字符串层。`agent_id` 带上后后端按 Agent 寻址语音会话。
     #[test]
     fn tts_stream_url_percent_encodes_text_and_respects_existing_query() {
         assert_eq!(
-            tts_stream_url("/api/v1/voice/tts/stream", "你好，世界"),
-            "/api/v1/voice/tts/stream?text=%E4%BD%A0%E5%A5%BD%EF%BC%8C%E4%B8%96%E7%95%8C"
+            tts_stream_url("/api/v1/voice/tts/stream", "你好，世界", TEST_AGENT),
+            format!(
+                "/api/v1/voice/tts/stream?text=%E4%BD%A0%E5%A5%BD%EF%BC%8C%E4%B8%96%E7%95%8C&agent_id={TEST_AGENT}"
+            )
         );
         // 会截断查询串的字符必须转义
         assert_eq!(
-            tts_stream_url("/api/v1/voice/tts/stream", "a&b#c"),
-            "/api/v1/voice/tts/stream?text=a%26b%23c"
+            tts_stream_url("/api/v1/voice/tts/stream", "a&b#c", "agent&x"),
+            "/api/v1/voice/tts/stream?text=a%26b%23c&agent_id=agent%26x"
         );
         // 端点已带查询串 → 用 & 接，不重复 ?
         assert_eq!(
-            tts_stream_url("/api/v1/voice/tts/stream?voice=v1", "hi"),
+            tts_stream_url("/api/v1/voice/tts/stream?voice=v1", "hi", ""),
             "/api/v1/voice/tts/stream?voice=v1&text=hi"
         );
         // unreserved 字符保持原样（不做多余转义）
         assert_eq!(
-            tts_stream_url("/x", "abcXYZ019-_.~"),
+            tts_stream_url("/x", "abcXYZ019-_.~", ""),
             "/x?text=abcXYZ019-_.~"
         );
+    }
+
+    /// 控制帧寻址：`agent_id` 只走 query，body 仍是严格的 `{kind}`
+    #[test]
+    fn control_url_puts_agent_id_in_query_and_keeps_body_single_key() {
+        assert_eq!(control_url(""), CONTROL_PATH);
+        assert_eq!(
+            control_url(TEST_AGENT),
+            format!("{CONTROL_PATH}?agent_id={TEST_AGENT}")
+        );
+        assert_eq!(control_url("a b"), format!("{CONTROL_PATH}?agent_id=a%20b"));
+        let body = build_control_request(ControlKind::BargeIn);
+        let keys: Vec<&str> = body
+            .as_object()
+            .expect("body 必须是对象")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(keys, vec!["kind"], "控制帧 body 键集必须恒等于 {{kind}}");
     }
 
     /// F3 反证：**容器不匹配时根本构造不出请求**，所以不存在「带着错配发出去」的路径。

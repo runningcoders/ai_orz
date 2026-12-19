@@ -19,6 +19,16 @@ pub struct PendingAttachment {
     pub id: String,
     /// 文件名（仅展示）
     pub name: String,
+    /// 是否输入框录制的语音消息附件（语音特化：一条语音消息只能有这一个语音附件）
+    pub voice: bool,
+}
+
+/// 是否为「语音消息」特化发送：待发送恰好只有一个语音附件。
+///
+/// 与微信同口径：语音消息就是「一条只带单个语音附件的消息」，不与普通附件/其它
+/// 文件共存；满足时请求带 `voice_message=true`，后端按 `MessageType::Audio` 落库。
+pub fn is_voice_message_attachments(attachments: &[PendingAttachment]) -> bool {
+    matches!(attachments, [only] if only.voice)
 }
 
 /// 把已上传附件按协议写进请求正文（与渠道入站共用 common 拼装口）
@@ -124,6 +134,7 @@ pub fn use_attachment_composer(toast: ToastState) -> AttachmentComposer {
                             pending.write().push(PendingAttachment {
                                 id: detail.id,
                                 name: detail.original_name,
+                                voice: false,
                             });
                         }
                         Err(e) => {
@@ -175,4 +186,33 @@ pub fn clipboard_files_from_paste(
         }
     }
     files
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn att(id: &str, voice: bool) -> PendingAttachment {
+        PendingAttachment {
+            id: id.to_string(),
+            name: format!("{id}.webm"),
+            voice,
+        }
+    }
+
+    #[test]
+    fn voice_message_requires_exactly_one_voice_attachment() {
+        assert!(!is_voice_message_attachments(&[]));
+        assert!(!is_voice_message_attachments(&[att("a", false)]));
+        assert!(is_voice_message_attachments(&[att("v", true)]));
+        // 语音附件不允许与任何其它附件并存（多附件不是语音消息）
+        assert!(!is_voice_message_attachments(&[
+            att("v", true),
+            att("f", false)
+        ]));
+        assert!(!is_voice_message_attachments(&[
+            att("v1", true),
+            att("v2", true)
+        ]));
+    }
 }

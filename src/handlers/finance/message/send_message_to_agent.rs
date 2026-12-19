@@ -24,7 +24,29 @@ use crate::service::domain::project::domain as project_domain;
 use ai_orz_macros::{generate_http_handler, register_handler_tool};
 use common::api::{AgentMatchCriteria, SendMessageToAgentParams, SendMessageToAgentResponse};
 use common::constants::agent_roles::ROLE_RECEPTION;
-use common::error::Result;
+use common::enums::MessageType;
+use common::error::{Result, bail_err};
+
+/// 站内发送的消息类型决策：语音特化 / 知会 / 普通文本。
+///
+/// - `notify_only` 与 `voice_message` 互斥（语义冲突：语音消息要带回执，知会不要）；
+/// - `voice_message` → `Audio`（投递域再验证「只能有一个音频附件」的契约）；
+/// - 其余走 `Text`，正文含资源引用时由投递域归一为 `Mixed`。
+fn resolve_send_message_type(notify_only: bool, voice_message: bool) -> Result<MessageType> {
+    if notify_only && voice_message {
+        bail_err!(
+            InvalidRequest,
+            "语音消息不支持 notify_only（语音消息需要回执，知会模式无需回复）"
+        );
+    }
+    Ok(if notify_only {
+        MessageType::AgentNotify
+    } else if voice_message {
+        MessageType::Audio
+    } else {
+        MessageType::Text
+    })
+}
 
 /// Send a message to another AI agent (for collaboration)
 ///
@@ -155,6 +177,11 @@ pub async fn send_message_to_agent(
     // 知会模式：发送方声明「无需回复来源方」，落 AgentNotify 类型，
     // 接收方 Framework 侧据此跳过 Final 自动回发（防 Agent 间协作乒乓）
     let notify_only = params.notify_only.unwrap_or(false);
+    let voice_message = params.voice_message.unwrap_or(false);
+    let message_type = resolve_send_message_type(notify_only, voice_message)?;
+    // 语音消息不在发送时预先转写：音频以附件引用进正文，Agent 需要听内容时自行调用
+    // `listen_audio` 工具（耳朵）按需转写并回写附件 description
+    // （见 handlers/voice/listen_audio.rs）。
     let cmd = SendToAgentCommand {
         from_id: &from_id,
         from_role,
@@ -165,16 +192,9 @@ pub async fn send_message_to_agent(
         reply_to_id: reply_to_id.as_deref(),
         external: Default::default(),
         attachment_ids: params.attachment_ids.as_deref(),
-        message_type: if notify_only {
-            // 知会语义优先：含资源引用的知会仍标 AgentNotify，防协作乒乓机制
-            // 不受 Mixed 影响。
-            common::enums::MessageType::AgentNotify
-        } else {
-            // Mixed 归一收敛在投递域：请求侧已把附件以协议引用写进 content，
-            // `send_to_agent` 按正文含资源引用统一升级，handler 不再重复判定
-            // （mention 族不算混排，见 `resource_resolver::content_has_resource_refs`）。
-            common::enums::MessageType::Text
-        },
+        // 语音消息（Audio）由投递域校验「恰好一个音频附件」并保留 Audio 类型；
+        // 普通文本正文含资源引用时由投递域统一归一为 Mixed（见 delivery.rs）
+        message_type,
     };
 
     let message = message::domain().delivery().send_to_agent(ctx, cmd).await?;
@@ -218,7 +238,29 @@ mod tests {
             reply_to_id: None,
             attachment_ids: None,
             notify_only: None,
+            voice_message: None,
         }
+    }
+
+    #[test]
+    fn resolve_send_message_type_prefers_voice_specialization() {
+        assert_eq!(
+            resolve_send_message_type(false, false).unwrap(),
+            MessageType::Text
+        );
+        assert_eq!(
+            resolve_send_message_type(false, true).unwrap(),
+            MessageType::Audio,
+            "语音消息必须按 Audio 提交，不能被普通正文/引用路径归一成 Mixed"
+        );
+        assert_eq!(
+            resolve_send_message_type(true, false).unwrap(),
+            MessageType::AgentNotify
+        );
+        assert!(
+            resolve_send_message_type(true, true).is_err(),
+            "语音消息与 notify_only 语义冲突，必须明确报错而不是静默降级"
+        );
     }
 
     async fn message_count(ctx: RequestContext) -> usize {

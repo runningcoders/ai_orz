@@ -337,6 +337,7 @@ async fn fixture_stream_yields_one_block_per_real_audio_frame() {
         fake.as_ref(),
         &provider,
         "我先去把那份文档翻出来，稍等一下。",
+        None,
     )
     .await
     .expect("流式入口必须成功（status=200）");
@@ -412,7 +413,7 @@ async fn fixture_line_split_matches_single_shot() {
 
     let whole = FakeStreamTransport::new(200, fixture_segments_one_shot());
     let expected = collect_ok(
-        synthesize_stream(whole.as_ref(), &provider, text)
+        synthesize_stream(whole.as_ref(), &provider, text, None)
             .await
             .expect("整段喂入入口"),
         "整段喂入",
@@ -421,7 +422,7 @@ async fn fixture_line_split_matches_single_shot() {
 
     let sliced = FakeStreamTransport::new(200, fixture_segments_by_line());
     let actual = collect_ok(
-        synthesize_stream(sliced.as_ref(), &provider, text)
+        synthesize_stream(sliced.as_ref(), &provider, text, None)
             .await
             .expect("逐行喂入入口"),
         "逐行喂入",
@@ -460,7 +461,7 @@ async fn fixture_arbitrary_splits_match_single_shot() {
     // 基准：整段一次喂
     let whole = FakeStreamTransport::new(200, fixture_segments_one_shot());
     let expected = collect_ok(
-        synthesize_stream(whole.as_ref(), &provider, text)
+        synthesize_stream(whole.as_ref(), &provider, text, None)
             .await
             .expect("整段喂入入口"),
         "整段喂入基准",
@@ -480,7 +481,7 @@ async fn fixture_arbitrary_splits_match_single_shot() {
     );
     let sliced = FakeStreamTransport::new(200, byte_segments);
     let actual = collect_ok(
-        synthesize_stream(sliced.as_ref(), &provider, text)
+        synthesize_stream(sliced.as_ref(), &provider, text, None)
             .await
             .expect("逐字节喂入入口"),
         "逐字节喂入",
@@ -504,7 +505,7 @@ async fn fixture_arbitrary_splits_match_single_shot() {
         }
         let sliced = FakeStreamTransport::new(200, segments);
         let actual = collect_ok(
-            synthesize_stream(sliced.as_ref(), &provider, text)
+            synthesize_stream(sliced.as_ref(), &provider, text, None)
                 .await
                 .expect("随机切分喂入入口"),
             "随机切分喂入",
@@ -582,7 +583,7 @@ async fn synthetic_13_block_sse_proves_assertion_is_not_bound_to_8() {
 
     let fake = FakeStreamTransport::new(200, segments);
     let provider = tts_provider(2_000);
-    let stream = synthesize_stream(fake.as_ref(), &provider, "合成用例")
+    let stream = synthesize_stream(fake.as_ref(), &provider, "合成用例", None)
         .await
         .expect("流式入口必须成功");
     let chunks = collect_ok(stream, "13 块合成报文").await;
@@ -621,7 +622,7 @@ async fn idle_stream_returns_timeout_error_item() {
     ];
     let fake = FakeStreamTransport::new(200, segments);
     let provider = tts_provider(80);
-    let mut stream = synthesize_stream(fake.as_ref(), &provider, "你好")
+    let mut stream = synthesize_stream(fake.as_ref(), &provider, "你好", None)
         .await
         .expect("首块已到达，入口必须成功");
 
@@ -681,7 +682,7 @@ async fn slow_but_steady_stream_is_not_idle_timeout() {
     let provider = tts_provider(IDLE_MS);
 
     let started = std::time::Instant::now();
-    let mut stream = synthesize_stream(fake.as_ref(), &provider, "一段较长的语音")
+    let mut stream = synthesize_stream(fake.as_ref(), &provider, "一段较长的语音", None)
         .await
         .expect("入口必须成功");
 
@@ -711,7 +712,7 @@ async fn awaiting_response_headers_is_bounded_by_idle_budget() {
 
     let result = tokio::time::timeout(
         Duration::from_secs(3),
-        synthesize_stream(fake.as_ref(), &provider, "你好"),
+        synthesize_stream(fake.as_ref(), &provider, "你好", None),
     )
     .await
     .expect("等响应头必须有预算守卫，不能永远挂着");
@@ -748,7 +749,7 @@ async fn truncated_tail_becomes_error_item_not_silent_drop() {
     );
     let provider = tts_provider(2_000);
 
-    let mut stream = synthesize_stream(fake.as_ref(), &provider, "你好")
+    let mut stream = synthesize_stream(fake.as_ref(), &provider, "你好", None)
         .await
         .expect("入口必须成功");
     let mut items: Vec<Result<AudioChunk>> = Vec::new();
@@ -774,7 +775,7 @@ async fn transport_error_item_propagates_and_terminates() {
     let fake = Arc::new(BrokenStreamTransport);
     let provider = tts_provider(2_000);
 
-    let mut stream = synthesize_stream(fake.as_ref(), &provider, "你好")
+    let mut stream = synthesize_stream(fake.as_ref(), &provider, "你好", None)
         .await
         .expect("状态码已确认 2xx，入口成功");
     let error = stream
@@ -817,7 +818,7 @@ async fn non_success_status_fails_before_any_block() {
     let fake = FakeStreamTransport::new(411, vec![Segment::Bytes(Duration::ZERO, body)]);
     let provider = tts_provider(2_000);
 
-    let result = synthesize_stream(fake.as_ref(), &provider, "你好").await;
+    let result = synthesize_stream(fake.as_ref(), &provider, "你好", None).await;
     #[allow(clippy::err_expect)]
     let error = result.err().expect("411 必须在交出块之前失败");
     assert_eq!(
@@ -855,6 +856,7 @@ async fn aggregate_synthesize_collects_the_same_stream() {
         fake.as_ref(),
         &provider,
         "我先去把那份文档翻出来，稍等一下。",
+        None,
     )
     .await
     .expect("聚合入口必须成功");
@@ -887,7 +889,7 @@ async fn aggregate_synthesize_fails_on_stream_error() {
     );
     let provider = tts_provider(2_000);
 
-    let result = synthesize(fake.as_ref(), &provider, "你好").await;
+    let result = synthesize(fake.as_ref(), &provider, "你好", None).await;
     #[allow(clippy::err_expect)]
     let error = result.err().expect("残帧必须让聚合入口整体失败");
     assert_eq!(error_kind(&error), Some("truncated_stream"));
@@ -899,7 +901,7 @@ async fn empty_text_yields_empty_stream_and_sends_nothing() {
     let fake = FakeStreamTransport::new(200, vec![]);
     let provider = tts_provider(2_000);
 
-    let mut stream = synthesize_stream(fake.as_ref(), &provider, "  \n\t ")
+    let mut stream = synthesize_stream(fake.as_ref(), &provider, "  \n\t ", None)
         .await
         .expect("空文本不是错误");
     assert!(stream.next().await.is_none(), "空文本必须返回空流");
@@ -913,7 +915,7 @@ async fn missing_voice_fails_before_transport() {
     let mut provider = tts_provider(2_000);
     provider.config = r#"{"timeout_ms":2000}"#.to_string();
 
-    let result = synthesize_stream(fake.as_ref(), &provider, "你好").await;
+    let result = synthesize_stream(fake.as_ref(), &provider, "你好", None).await;
     #[allow(clippy::err_expect)]
     let error = result.err().expect("voice 缺失必须失败");
     assert_eq!(error.code, ErrorCode::ConfigInvalid);
@@ -936,7 +938,7 @@ async fn default_send_stream_wraps_aggregate_response_as_one_block() {
     let fake = AggregationOnlyTransport::new(200, body.into_bytes());
     let provider = tts_provider(2_000);
 
-    let mut stream = synthesize_stream(fake.as_ref(), &provider, "你好")
+    let mut stream = synthesize_stream(fake.as_ref(), &provider, "你好", None)
         .await
         .expect("默认实现必须可用");
     let mut chunks = Vec::new();
@@ -966,7 +968,7 @@ async fn byte_by_byte_stream_matches_single_shot() {
 
     // 整段一次喂入
     let whole = FakeStreamTransport::new(200, vec![Segment::Bytes(Duration::ZERO, bytes.clone())]);
-    let mut whole_stream = synthesize_stream(whole.as_ref(), &provider, "你好")
+    let mut whole_stream = synthesize_stream(whole.as_ref(), &provider, "你好", None)
         .await
         .expect("整段喂入");
     let mut expected: Vec<AudioChunk> = Vec::new();
@@ -980,7 +982,7 @@ async fn byte_by_byte_stream_matches_single_shot() {
         .map(|byte| Segment::Bytes(Duration::ZERO, vec![*byte]))
         .collect();
     let sliced = FakeStreamTransport::new(200, segments);
-    let mut sliced_stream = synthesize_stream(sliced.as_ref(), &provider, "你好")
+    let mut sliced_stream = synthesize_stream(sliced.as_ref(), &provider, "你好", None)
         .await
         .expect("逐字节喂入");
     let mut actual: Vec<AudioChunk> = Vec::new();
@@ -1017,7 +1019,7 @@ async fn random_length_splits_match_single_shot() {
     let provider = tts_provider(2_000);
 
     let whole = FakeStreamTransport::new(200, vec![Segment::Bytes(Duration::ZERO, bytes.clone())]);
-    let mut whole_stream = synthesize_stream(whole.as_ref(), &provider, "你好")
+    let mut whole_stream = synthesize_stream(whole.as_ref(), &provider, "你好", None)
         .await
         .expect("整段喂入");
     let mut expected: Vec<AudioChunk> = Vec::new();
@@ -1041,7 +1043,7 @@ async fn random_length_splits_match_single_shot() {
         }
 
         let sliced = FakeStreamTransport::new(200, segments);
-        let mut sliced_stream = synthesize_stream(sliced.as_ref(), &provider, "你好")
+        let mut sliced_stream = synthesize_stream(sliced.as_ref(), &provider, "你好", None)
             .await
             .expect("随机切分喂入");
         let mut actual: Vec<AudioChunk> = Vec::new();

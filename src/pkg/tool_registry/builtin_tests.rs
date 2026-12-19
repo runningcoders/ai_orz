@@ -381,6 +381,29 @@ fn attachment_read_and_describe_tools_are_agent_reachable() {
     }
 }
 
+/// 护栏：语音器官（耳朵 `listen_audio` / 嘴巴 `speak_text`）是对每个 Agent 可达的神经工具。
+///
+/// 器官不是隐藏管道：Agent 看到音频附件/需要朗读时必须能自行调用；摘掉 `neural`
+/// 会让引导里的「调 listen_audio」静默落空。同时归入 `voice` 主题包便于安装检索。
+#[test]
+fn voice_organ_tools_are_neural_reachable() {
+    let registry = crate::pkg::tool_registry::get_registry();
+    for id in ["listen_audio", "speak_text"] {
+        let factory = registry
+            .get_builtin_factory(id)
+            .unwrap_or_else(|| panic!("builtin tool {} not registered", id));
+        let tags = factory.create_po().get_tags();
+        assert!(
+            tags.iter().any(|t| t == "neural"),
+            "{id} 是 Agent 天生器官工具，必须带 neural tag（否则不在任何 Agent 的工具面里）。实际 tags={tags:?}"
+        );
+        assert!(
+            tags.iter().any(|t| t == "voice"),
+            "{id} 必须归入 voice 主题包。实际 tags={tags:?}"
+        );
+    }
+}
+
 /// 护栏：所有内置工具的参数 schema 必须是「LLM 友好」形状（无 `$ref`/`anyOf`/`oneOf`）。
 ///
 /// 背景：模型在属性层看不到 `type`/`enum` 时，会把枚举值写成**未加引号的裸标识符**

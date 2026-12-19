@@ -57,6 +57,9 @@ pub struct TtsStreamQuery {
     /// 待合成文本（URL 编码）
     #[serde(default)]
     pub text: String,
+    /// 嘴巴所属 Agent（可选；缺省回落全局默认嘴巴）
+    #[serde(default)]
+    pub agent_id: Option<String>,
 }
 
 /// SSE 帧载荷 —— **字段名是契约，与 `frontend/src/api/voice.rs::parse_tts_frame` 对齐**
@@ -169,7 +172,8 @@ pub async fn tts_stream_handler(
     Extension(ctx): Extension<RequestContext>,
     Query(params): Query<TtsStreamQuery>,
 ) -> common::error::Result<SseStream> {
-    let dao = super::build_tts_dao(&ctx).await?;
+    let agent_id = params.agent_id.as_deref().unwrap_or("").trim();
+    let dao = super::build_tts_dao(&ctx, agent_id).await?;
     let frames = build_stream(dao.as_ref(), ctx.clone(), &params.text).await?;
     Ok(into_sse(Box::pin(frames.map(frame_to_event))))
 }

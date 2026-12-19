@@ -501,6 +501,77 @@ async fn test_content_refs_without_declaration_become_mixed(pool: SqlitePool) {
     assert_eq!(sent.po.message_type, MessageType::Mixed);
 }
 
+/// 语音消息类型回归：`Audio` 提交后原样落库，不因正文带音频引用被升级成 `Mixed`
+///
+/// 语音消息是一等类型（播放交互与普通混排正文不同），正文里的（平台自带）转写文案与音频
+/// 附件引用只是它的存储形态（转写全文写入音频附件 description，与图片摘要同字段）；反过来，
+/// 普通文本 + 资源引用仍按既有口径归一为 `Mixed`。
+#[sqlx::test]
+async fn test_voice_audio_stays_audio_while_text_with_refs_becomes_mixed(pool: SqlitePool) {
+    let (domain, ctx) = init_test_env(pool);
+    let att = upload_voice_attachment(ctx.clone(), "voice.webm").await;
+    let voice_att_ids = vec![att.po.id.clone()];
+    let voice_content = format!(
+        "[语音转写] 你好，世界\n\n[voice.webm](attachment:{})",
+        att.po.id
+    );
+    let voice = domain
+        .delivery()
+        .send_to_agent(
+            ctx.clone(),
+            SendToAgentCommand {
+                from_id: "admin",
+                from_role: MessageRole::User,
+                to_agent_id: "agent-1",
+                content: &voice_content,
+                project_id: None,
+                task_id: None,
+                reply_to_id: None,
+                external: Default::default(),
+                attachment_ids: Some(&voice_att_ids),
+                message_type: MessageType::Audio,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        voice.po.message_type,
+        MessageType::Audio,
+        "语音消息必须保持 Audio，不得被归一为 Mixed"
+    );
+    assert_eq!(
+        voice.po.content, voice_content,
+        "转写文案副本与音频附件引用都原样存进正文"
+    );
+
+    let mixed_content =
+        "看这两张图\n\n[a.png](attachment:att_img_1)\n\n[b.png](attachment:att_img_2)";
+    let mixed = domain
+        .delivery()
+        .send_to_agent(
+            ctx.clone(),
+            SendToAgentCommand {
+                from_id: "admin",
+                from_role: MessageRole::User,
+                to_agent_id: "agent-1",
+                content: mixed_content,
+                project_id: None,
+                task_id: None,
+                reply_to_id: None,
+                external: Default::default(),
+                attachment_ids: None,
+                message_type: MessageType::Text,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        mixed.po.message_type,
+        MessageType::Mixed,
+        "普通文本 + 资源引用仍归一为 Mixed（真混排）"
+    );
+}
+
 /// 兼容路径：只传数组的 LLM 工具调用 / 老客户端，漏写的引用要按原文件名补进正文，
 /// 且已在正文里的不能重复补。
 #[sqlx::test]
@@ -1755,4 +1826,158 @@ async fn audience_push_skips_user_recipient_and_unowned_messages() {
 
     assert!(rx.try_recv().is_err(), "以上三条都不应产生 SSE 事件");
     sse.unregister(ctx, &conn).await;
+}
+
+/// 语音消息上传音频附件（显式 audio MIME → `FileType::Audio`）
+async fn upload_voice_attachment(
+    ctx: RequestContext,
+    name: &str,
+) -> crate::models::attachment::Attachment {
+    crate::service::dal::attachment::dal()
+        .create_from_upload(
+            ctx,
+            crate::models::attachment::AttachmentUpload {
+                original_name: name.to_string(),
+                mime_type: "audio/webm;codecs=opus".to_string(),
+                purpose: "message".to_string(),
+                bytes: b"fake-webm-opus-bytes".to_vec(),
+            },
+        )
+        .await
+        .unwrap()
+}
+
+/// 语音消息特化（Audio）：单个音频附件按 Audio 落库，不被归一为 Mixed。
+/// 正文可以是纯音频引用，也可以带文案（无引用时由投递域兜底补唯一引用）。
+#[sqlx::test]
+async fn test_audio_message_with_single_audio_attachment_stays_audio(pool: SqlitePool) {
+    let (domain, ctx) = init_test_env(pool);
+    let att = upload_voice_attachment(ctx.clone(), "voice-1.webm").await;
+    let att_ids = vec![att.po.id.clone()];
+
+    // 请求侧已写引用（前端输入框语音的形态）
+    let content = format!("[voice-1.webm](attachment:{})", att.po.id);
+    let sent = domain
+        .delivery()
+        .send_to_agent(
+            ctx.clone(),
+            SendToAgentCommand {
+                from_id: "admin",
+                from_role: MessageRole::User,
+                to_agent_id: "agent-1",
+                content: &content,
+                project_id: None,
+                task_id: None,
+                reply_to_id: None,
+                external: Default::default(),
+                attachment_ids: Some(&att_ids),
+                message_type: MessageType::Audio,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(sent.po.message_type, MessageType::Audio);
+    assert_eq!(sent.po.content, content, "语音正文引用不得被重排或改写");
+    assert_eq!(sent.attachment_ref_ids(), att_ids);
+
+    // 只声明、没写进正文：兜底补出唯一音频引用，仍是 Audio
+    let sent_fallback = domain
+        .delivery()
+        .send_to_agent(
+            ctx.clone(),
+            SendToAgentCommand {
+                from_id: "admin",
+                from_role: MessageRole::User,
+                to_agent_id: "agent-1",
+                content: "",
+                project_id: None,
+                task_id: None,
+                reply_to_id: None,
+                external: Default::default(),
+                attachment_ids: Some(&att_ids),
+                message_type: MessageType::Audio,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(sent_fallback.po.message_type, MessageType::Audio);
+    assert_eq!(
+        sent_fallback.po.content,
+        format!("[voice-1.webm](attachment:{})", att.po.id)
+    );
+}
+
+/// 语音消息只能有一个语音附件：多附件 / 零附件 / 非音频附件 / 正文多引用一律拒绝。
+#[sqlx::test]
+async fn test_audio_message_enforces_single_audio_attachment(pool: SqlitePool) {
+    let (domain, ctx) = init_test_env(pool);
+    let audio_a = upload_voice_attachment(ctx.clone(), "voice-a.webm").await;
+    let audio_b = upload_voice_attachment(ctx.clone(), "voice-b.webm").await;
+    let image = crate::service::dal::attachment::dal()
+        .create_from_upload(
+            ctx.clone(),
+            crate::models::attachment::AttachmentUpload {
+                original_name: "pic.png".to_string(),
+                mime_type: "image/png".to_string(),
+                purpose: "message".to_string(),
+                bytes: b"fake-image".to_vec(),
+            },
+        )
+        .await
+        .unwrap();
+
+    let send = |content: &str, ids: Option<Vec<String>>| {
+        let domain = domain.clone();
+        let ctx = ctx.clone();
+        let content = content.to_string();
+        async move {
+            domain
+                .delivery()
+                .send_to_agent(
+                    ctx,
+                    SendToAgentCommand {
+                        from_id: "admin",
+                        from_role: MessageRole::User,
+                        to_agent_id: "agent-1",
+                        content: &content,
+                        project_id: None,
+                        task_id: None,
+                        reply_to_id: None,
+                        external: Default::default(),
+                        attachment_ids: ids.as_deref(),
+                        message_type: MessageType::Audio,
+                    },
+                )
+                .await
+        }
+    };
+
+    let two = vec![audio_a.po.id.clone(), audio_b.po.id.clone()];
+    let err = send("", Some(two)).await.expect_err("多附件必须被拒");
+    assert!(err.to_string().contains("只能包含一个语音附件"), "{err}");
+
+    let none: Option<Vec<String>> = None;
+    let err = send("", none).await.expect_err("零附件必须被拒");
+    assert!(
+        err.to_string().contains("必须且只能包含一个语音附件"),
+        "{err}"
+    );
+
+    let non_audio = vec![image.po.id.clone()];
+    let err = send("", Some(non_audio))
+        .await
+        .expect_err("非音频附件必须被拒");
+    assert!(err.to_string().contains("必须是音频文件"), "{err}");
+
+    let extra_ref = format!(
+        "[voice](attachment:{})\n[txt](attachment:att_other)",
+        audio_a.po.id
+    );
+    let err = send(&extra_ref, Some(vec![audio_a.po.id.clone()]))
+        .await
+        .expect_err("正文夹带其它附件引用必须被拒");
+    assert!(
+        err.to_string().contains("正文只能包含一个音频附件引用"),
+        "{err}"
+    );
 }

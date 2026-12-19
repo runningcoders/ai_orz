@@ -6,6 +6,7 @@ pub mod use_attachments;
 pub mod use_event_source;
 pub mod use_resource;
 pub mod use_ticker;
+pub mod use_voice_message;
 pub mod use_web_socket;
 pub mod use_workspace_data;
 

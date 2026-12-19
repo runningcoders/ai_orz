@@ -7,7 +7,7 @@ use common::error::{Result, err};
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use crate::models::attachment::AttachmentUpload;
+use crate::models::attachment::{AttachmentDescriptionUpdate, AttachmentUpload};
 use crate::pkg::RequestContext;
 use crate::pkg::adapter::AdaptedMessage;
 use crate::pkg::adapter::message::MessageAdapterCallback;
@@ -634,6 +634,69 @@ impl MessageAdapterCallback for MessageChannelProducer {
         // 与微信 / 飞书「先解析转换，然后才入库」的口径一致：投递域拿到的 content
         // 已经是混排文本，不再负责拼装。
         let mut inbound_attachments: Vec<(String, String)> = Vec::new();
+
+        // 语音消息：入站不自动调 Agent 耳朵转写——音频原件照图片口径落附件保「语音
+        // 本质」，需要内容时由 Agent 自行调用 `listen_audio` 工具按需转写并回写附件
+        // description（见 handlers/voice/listen_audio.rs）。平台自带转写（如微信
+        // voice_item.text）属于免费元数据，仍写入 description 并保留在正文。
+        // 语音音频附件落库成功时记下 id：只有「唯一附件就是这段语音」才按 Audio 提交
+        // （投递域语音消息特化契约：Audio 必须且只能带一个音频附件）
+        let mut platform_transcript: Option<String> = None;
+        let mut audio_attachment_id: Option<String> = None;
+        if let Some(audio) = msg.audio.as_ref() {
+            platform_transcript = audio
+                .platform_transcript
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_string);
+            // 原始音频落附件（与图片共用附件系统）
+            let upload = AttachmentUpload {
+                original_name: audio.file_name.clone(),
+                mime_type: audio.mime_type.clone(),
+                purpose: "message".to_string(),
+                bytes: audio.bytes.clone(),
+            };
+            match self
+                .finance_domain
+                .attachment_manage()
+                .create_attachment(ctx.clone(), upload)
+                .await
+            {
+                Ok(created) => {
+                    let attachment_id = created.po.id.clone();
+                    audio_attachment_id = Some(attachment_id.clone());
+                    // 平台自带转写写入附件摘要（与图片 description 同字段）；Agent 耳朵
+                    // 转写由 `listen_audio` 工具按需写入。写入失败只降级，不阻断入站。
+                    if let Some(transcript) = platform_transcript.as_deref() {
+                        let update = AttachmentDescriptionUpdate::from_voice_transcript(transcript);
+                        if let Err(e) = self
+                            .finance_domain
+                            .attachment_manage()
+                            .describe_attachment(ctx.clone(), &attachment_id, update)
+                            .await
+                        {
+                            log_warn!(
+                                &ctx,
+                                "message_channel_producer",
+                                "write platform voice transcript to attachment description failed: attachment_id={} err={}",
+                                attachment_id,
+                                e
+                            );
+                        }
+                    }
+                    inbound_attachments.push((attachment_id, audio.file_name.clone()));
+                }
+                Err(e) => log_warn!(
+                    &ctx,
+                    "message_channel_producer",
+                    "create inbound audio attachment failed (dropped): from={} err={}",
+                    msg.from_id,
+                    e
+                ),
+            }
+        }
+
         for attachment in &msg.attachments {
             let upload = AttachmentUpload {
                 original_name: attachment.file_name.clone(),
@@ -661,7 +724,25 @@ impl MessageAdapterCallback for MessageChannelProducer {
                 ),
             }
         }
-        let content = compose_inbound_content(&msg.content, &inbound_attachments);
+        // 正文文案：语音消息正文只保留附言（若有）+ 音频附件引用；没有附言时把
+        // `[语音]` 占位归一为空串，让 `compose_inbound_content` 输出纯
+        // `[音频名](attachment:id)`。平台自带转写保留 `[语音转写] …` 前缀；其余转写
+        // 由 Agent 调用 `listen_audio` 工具按需获取并写入附件 description。
+        let caption = msg.content.trim();
+        let caption = if caption.is_empty()
+            || caption == common::constants::message::AUDIO_ONLY_PLACEHOLDER
+        {
+            ""
+        } else {
+            caption
+        };
+        let text_base = match platform_transcript.as_deref() {
+            Some(text) if caption.is_empty() => format!("[语音转写] {text}"),
+            Some(text) => format!("[语音转写] {text}\n\n{caption}"),
+            None if msg.audio.is_some() => caption.to_string(),
+            None => msg.content.clone(),
+        };
+        let content = compose_inbound_content(&text_base, &inbound_attachments);
         // 声明清单随请求传给投递域做归属校验（正文引用客户端可伪造），同时兼容
         // 「只声明、没写进正文」的老调用方兜底补引用。
         let attachment_ids: Vec<String> = inbound_attachments
@@ -682,8 +763,20 @@ impl MessageAdapterCallback for MessageChannelProducer {
             } else {
                 Some(attachment_ids.as_slice())
             },
-            // Mixed 归一收敛在投递域（正文含资源引用即升级），这里不必重复判定
-            message_type: MessageType::Text,
+            // 语音消息保持 `Audio` 一等类型：音频附件 + 音频附件引用（可带附言 / 平台
+            // 自带转写），投递域只把 `Text` 归一为 `Mixed`，`Audio` 原样落库——前端据此
+            // 走专用语音气泡（原生音频播放 + 附件摘要图注）。绝不可标成 `Text`/`Mixed`：
+            // 播放交互与普通混排完全不同，且 `Mixed` 只留给真正的图文/多资源混排。
+            // 非语音入站（含图片 / 文件附件）维持 `Text`，由投递域按资源引用归一。
+            //
+            // 语音消息特化（投递域契约）：Audio 必须且只能带一个音频附件。音频附件上传
+            // 失败或该入站还夹带其它附件时降级为 `Text`（有资源引用时由投递域归一
+            // `Mixed`），不能让整条消息因契约不符被拒收。
+            message_type: if audio_attachment_id.is_some() && inbound_attachments.len() == 1 {
+                MessageType::Audio
+            } else {
+                MessageType::Text
+            },
         };
 
         let message = match self
@@ -784,6 +877,7 @@ pub async fn shutdown() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::compose_inbound_content;
+    use crate::models::attachment::{AttachmentDescriptionUpdate, DESCRIPTION_SOURCE_ASR};
 
     fn one_image() -> Vec<(String, String)> {
         vec![("att_1".to_string(), "wx-image.png".to_string())]
@@ -837,5 +931,15 @@ mod tests {
         assert_eq!(refs.len(), 1);
         assert_eq!(refs[0].0.scheme, "attachment");
         assert_eq!(refs[0].0.id, "att_1");
+    }
+
+    /// 语音转写写入附件摘要：与图片 description 同字段，来源标记为 ASR，正文空白先 trim。
+    #[test]
+    fn voice_transcript_description_update_marks_source_and_trims() {
+        let update = AttachmentDescriptionUpdate::from_voice_transcript("  你好，世界  ");
+        assert_eq!(update.description, "你好，世界");
+        assert_eq!(update.source, DESCRIPTION_SOURCE_ASR);
+        assert!(update.usage.is_empty(), "用途留给 Agent 后续按上下文补全");
+        assert!(update.described_at > 0, "写入时间戳必须落正数");
     }
 }

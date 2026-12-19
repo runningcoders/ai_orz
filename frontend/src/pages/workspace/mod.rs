@@ -57,7 +57,9 @@ use crate::api::system::get_workspace_metrics;
 use crate::components::mention_picker::{MentionCandidate, MentionState};
 use crate::components::voice::VoicePanel;
 use crate::components::workspace_graph::WorkspaceView;
-use crate::hooks::use_attachments::{compose_outbound_content, use_attachment_composer};
+use crate::hooks::use_attachments::{
+    compose_outbound_content, is_voice_message_attachments, use_attachment_composer,
+};
 use crate::hooks::use_workspace_data::use_workspace_data;
 use crate::layouts::app_layout::AppLayout;
 use crate::store::auth::use_auth_state;
@@ -65,7 +67,8 @@ use crate::store::reflex_launch::{ReflexLaunchRequest, use_reflex_launch};
 use crate::store::toast::use_toast;
 use crate::utils::mention::MentionKind;
 use crate::utils::{
-    HISTORY_PAGE_SIZE, HISTORY_SCAN_MAX_PAGES, build_optimistic_user_msg, request_scope,
+    HISTORY_PAGE_SIZE, HISTORY_SCAN_MAX_PAGES, build_optimistic_user_msg,
+    build_optimistic_voice_msg, request_scope,
 };
 use common::api::{
     AgentListItem, MessageListItem, PaginationParams, SendMessageToAgentParams, TaskQueryRequest,
@@ -189,6 +192,8 @@ pub fn Workspace(view: Option<String>) -> Element {
     // 对话框状态
     let chat_messages = use_signal(Vec::<MessageListItem>::new);
     let chat_input = use_signal(String::new);
+    // 正在回复的目标消息（1V1 / 对话页共用口径）：驱动输入区引用条 + 发送时携带 reply_to_id
+    let reply_target = use_signal(|| Option::<MessageListItem>::None);
     let chat_focused = use_signal(|| false);
     let chat_is_typing = use_signal(|| false);
     let chat_project_id = use_signal(|| Option::<String>::None);
@@ -340,6 +345,7 @@ pub fn Workspace(view: Option<String>) -> Element {
         let mut chat_project_id = chat_project_id;
         let mut chat_task_id = chat_task_id;
         let mut chat_to_agent_id = chat_to_agent_id;
+        let mut reply_target = reply_target;
         // 侧栏数据每 30s 被轮询整包重写（use_workspace_data），本 effect 为解析
         // 项目 owner 订阅了它 ⇒ 每次轮询都会重跑。但对话上下文通常没变：若照旧
         // `chat_messages.set(visible)`，会丢掉用户上拉加载的历史，专注态还会跟着
@@ -374,6 +380,8 @@ pub fn Workspace(view: Option<String>) -> Element {
                 return;
             }
             last_chat_ctx.set(Some(ctx));
+            // 换会话 ⇒ 清掉上一条会话的回复引用（避免引用条跨会话残留）
+            reply_target.set(None);
 
             // 任务视图的 project_id 依赖异步锚点：未就绪时先不拉消息，
             // 否则会先闪一次「全组织最近 20 条」再被项目会话覆盖。
@@ -618,6 +626,7 @@ pub fn Workspace(view: Option<String>) -> Element {
         let mut chat_is_typing = chat_is_typing;
         let mut send_trigger = send_trigger;
         let mut auto_mention = auto_mention;
+        let mut reply_target = reply_target;
         let mut attachments = attachments;
 
         use_effect(move || {
@@ -631,12 +640,16 @@ pub fn Workspace(view: Option<String>) -> Element {
             if text.is_empty() && pending.is_empty() {
                 return;
             }
+            // 语音消息特化：待发送恰好只有一个语音附件时按 Audio 类型发送
+            let is_voice_message = is_voice_message_attachments(&pending);
 
             let pid = chat_project_id.read().clone();
             let tid = chat_task_id.read().clone();
             let aid = chat_to_agent_id.read().clone();
             let text_snapshot = text.clone();
             let pending_snapshot = pending.clone();
+            // 回复目标：本次发送携带 reply_to_id（引用条已清空则不带）
+            let reply_to_id = reply_target.peek().as_ref().map(|m| m.message_id.clone());
             // 附件引用在请求侧写进正文，attachment_ids 同时带给后端做归属校验
             let composed = compose_outbound_content(&text, &pending);
             let attachment_ids: Vec<String> = pending.iter().map(|a| a.id.clone()).collect();
@@ -644,6 +657,7 @@ pub fn Workspace(view: Option<String>) -> Element {
 
             chat_input.set(String::new());
             attachments.pending.set(Vec::new());
+            reply_target.set(None);
             // 提及已随正文一起发出，「已提及」记录只服务于本次输入；
             // 锚定记录一并清空，否则下次会自动复用上一次的判定基准
             mention.reset_picked();
@@ -660,15 +674,18 @@ pub fn Workspace(view: Option<String>) -> Element {
                 .forget();
             }
 
+            // 乐观消息的回复指向快照（reply_to_id 本体已 move 进请求）
+            let reply_to_id_snapshot = reply_to_id.clone();
             spawn(async move {
                 let req = SendMessageToAgentParams {
                     to_agent_id: aid.clone(),
                     content: composed.clone(),
                     project_id: pid.clone(),
                     task_id: tid.clone(),
-                    reply_to_id: None,
+                    reply_to_id,
                     attachment_ids: attachment_ids_opt,
                     notify_only: None,
+                    voice_message: is_voice_message.then_some(true),
                 };
 
                 match send_message_to_agent(req).await {
@@ -676,8 +693,13 @@ pub fn Workspace(view: Option<String>) -> Element {
                         // 用响应里的真实 message_id 覆盖 tmp_ ID（与 chat / agent_detail
                         // 同口径）：否则 Agent 回复的 reply_to_id 在本地查不到目标，
                         // 引用块不渲染；SSE 去重也只能退化成按 content 比对。
-                        let mut user_msg = build_optimistic_user_msg(composed, pid, tid, aid);
+                        let mut user_msg = if is_voice_message {
+                            build_optimistic_voice_msg(composed, pid, tid, aid)
+                        } else {
+                            build_optimistic_user_msg(composed, pid, tid, aid)
+                        };
                         user_msg.message_id = resp.message_id;
+                        user_msg.reply_to_id = reply_to_id_snapshot;
                         chat_messages.write().push(user_msg);
                         // 自己发的消息：展开态或专注态无条件回到底部
                         if *chat_focused.peek()
@@ -1149,6 +1171,7 @@ pub fn Workspace(view: Option<String>) -> Element {
                     mention,
                     auto_mention,
                     send_trigger,
+                    reply_target,
                     on_load_older,
                     focus_agent_id,
                     call_composer,

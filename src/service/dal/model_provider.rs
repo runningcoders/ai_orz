@@ -157,6 +157,77 @@ pub trait ModelProviderDal: Send + Sync {
     ) -> Result<ModelCallStats>;
 }
 
+/// 解析 Agent 绑定器官/小脑的 provider：绑定优先，失效回落全局默认
+///
+/// 大脑小脑（`wake_brain`）与感官器官（`wake_senses`）共用这一份「绑定 →
+/// 校验 → 默认回落」逻辑，校验口径统一走
+/// [`crate::pkg::provider::provider_record_usable`]（状态 / 能力 / api_key /
+/// 协议实现），不在调用点各写一份过滤条件。
+///
+/// - 绑定 id 可空/空白 ⇒ 直接取默认；
+/// - 绑定记录存在但不可用（停用 / 能力错配 / 空 key / 协议不支持）⇒ 留痕后
+///   回落默认；
+/// - 默认查询失败 ⇒ 降级 `None`（装配失败不阻断唤醒）。
+pub(crate) async fn resolve_bound_or_default_provider<D: ModelProviderDao + ?Sized>(
+    dao: &D,
+    ctx: &RequestContext,
+    bound_id: Option<&str>,
+    capability: ModelCapability,
+    log_scope: &'static str,
+) -> Option<crate::models::model_provider::ModelProviderPo> {
+    if let Some(id) = bound_id.map(str::trim).filter(|v| !v.is_empty()) {
+        match dao.find_by_id(ctx.clone(), id).await {
+            Ok(Some(po)) if crate::pkg::provider::provider_record_usable(&po, capability) => {
+                return Some(po);
+            }
+            Ok(Some(po)) => log_warn!(
+                ctx,
+                "provider_resolve",
+                "scope={} bound provider unusable, fallback to default: provider_id={} expected={:?} actual={:?} status={:?} provider_type={:?}",
+                log_scope,
+                id,
+                capability,
+                po.capability,
+                po.status,
+                po.provider_type
+            ),
+            Ok(None) => log_warn!(
+                ctx,
+                "provider_resolve",
+                "scope={} bound provider not found, fallback to default: provider_id={} capability={:?}",
+                log_scope,
+                id,
+                capability
+            ),
+            Err(e) => log_warn!(
+                ctx,
+                "provider_resolve",
+                "scope={} load bound provider failed, fallback to default: provider_id={} err={}",
+                log_scope,
+                id,
+                e
+            ),
+        }
+    }
+    match dao
+        .get_default_provider_by_capability(ctx.clone(), capability)
+        .await
+    {
+        Ok(po) => po,
+        Err(e) => {
+            log_warn!(
+                ctx,
+                "provider_resolve",
+                "scope={} load default provider failed, degrade to none: capability={:?} err={}",
+                log_scope,
+                capability,
+                e
+            );
+            None
+        }
+    }
+}
+
 /// Model Provider DAL 实现
 struct ModelProviderDalImpl {
     model_provider_dao: Arc<dyn ModelProviderDao>,
