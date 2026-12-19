@@ -14,6 +14,7 @@
 //!    [`SpeechViolation::DuplicatedMessage`]。
 //! 3. **不携带音频字节**：本层只有文本与时间戳；音频字节走 adapter 出站层。
 
+use ai_orz_macros::Params;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -335,6 +336,62 @@ fn collect_speakable(message: &str) -> Vec<String> {
         break;
     }
     texts
+}
+
+/// 耳朵工具请求：用 Agent 的耳朵转写一段音频附件或音频产物。
+///
+/// `attachment_id` / `artifact_id` 二选一（资源引用里的 id）；`agent_id` 供前端等
+/// 非 Agent 调用方显式指定使用哪个 Agent 的耳朵，Agent 工具调用省略即用调用者自身。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Params)]
+pub struct ListenAudioRequest {
+    /// 音频附件 ID（`attachment:<id>` 引用中的 id）；与 `artifact_id` 二选一。
+    #[serde(default)]
+    pub attachment_id: Option<String>,
+    /// 音频产物 ID（`artifact:<id>` 引用中的 id）；与 `attachment_id` 二选一。
+    #[serde(default)]
+    pub artifact_id: Option<String>,
+    /// 指定使用哪个 Agent 的耳朵（可选；Agent 工具调用省略，默认用调用者自身）。
+    #[serde(default)]
+    pub agent_id: Option<String>,
+}
+
+/// 耳朵工具响应：转写文本与摘要回写结果。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ListenAudioResponse {
+    /// 完整转写文本。
+    pub text: String,
+    /// 上游分句。
+    pub sentences: Vec<String>,
+    /// 转写是否已同步写入附件/产物的 `description`（附件来源标为 `asr`）。
+    pub description_updated: bool,
+}
+
+/// 嘴巴工具请求：把一段文本合成为音频附件。
+///
+/// `agent_id` 供前端等非 Agent 调用方显式指定使用哪个 Agent 的嘴巴（含其音色档位），
+/// Agent 工具调用省略即用调用者自身。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Params)]
+pub struct SpeakTextRequest {
+    /// 要朗读的文本。
+    pub text: String,
+    /// 指定使用哪个 Agent 的嘴巴（可选；Agent 工具调用省略，默认用调用者自身）。
+    #[serde(default)]
+    pub agent_id: Option<String>,
+}
+
+/// 嘴巴工具响应：生成的音频附件信息。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SpeakTextResponse {
+    /// 生成的音频附件 ID。
+    pub attachment_id: String,
+    /// 附件文件名。
+    pub name: String,
+    /// MIME 类型（当前 TTS 输出固定 `audio/mpeg`）。
+    pub mime_type: String,
+    /// 音频字节数。
+    pub size: u64,
+    /// 可直接写进消息/产物正文的 Markdown 附件引用 `[name](attachment:id)`。
+    pub reference: String,
 }
 
 #[cfg(test)]

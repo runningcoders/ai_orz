@@ -300,6 +300,9 @@ pub(crate) fn voice_routes() -> Router {
     Router::new()
         .route("/asr", post(voice::asr::asr_handler))
         .route("/tts/stream", get(voice::tts_stream::tts_stream_handler))
+        // 器官即工具：耳朵 / 嘴巴的 HTTP 入口（同名内置工具给 Agent 用，前端也可直接调）
+        .route("/listen", post(voice::listen_audio::listen_audio_handler))
+        .route("/speak", post(voice::speak_text::speak_text_handler))
         .route("/control", post(voice::control::control_handler))
         // 语音通话：拨号 / 挂断（通话模式 = reflex 项目下的一个新任务，不新建概念）
         .route("/call/start", post(voice::call::call_start_handler))

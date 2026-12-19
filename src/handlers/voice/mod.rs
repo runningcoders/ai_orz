@@ -5,12 +5,14 @@
 //! 整条语音链路此前只缺一格：前端 HTTP 契约已写完、DAO / adapter / provider 三层
 //! 已就位，中间没有 handler 把它们暴露出去。本模块就是那一格。
 //!
-//! # 六条路由
+//! # 八条路由
 //!
 //! | 方法 | 路径 | 干什么 |
 //! |---|---|---|
 //! | `POST` | `/api/v1/voice/asr` | 一段音频字节 → 一段文本（耳朵） |
 //! | `GET`  | `/api/v1/voice/tts/stream?text=&agent_id=` | 一段文本 → SSE 音频块流（嘴巴） |
+//! | `POST` | `/api/v1/voice/listen` | **耳朵工具**：音频附件/产物 ID → 转写文本 + 回写 description |
+//! | `POST` | `/api/v1/voice/speak` | **嘴巴工具**：文本 → 音频附件（含 Markdown 引用） |
 //! | `POST` | `/api/v1/voice/control?agent_id=` | 一条控制帧（`barge_in` / `vad_start` / `vad_end`） |
 //! | `POST` | `/api/v1/voice/call/start` | 拨号：在 Reflex 项目下开一个通话任务并绑进反射会话 |
 //! | `POST` | `/api/v1/voice/call/end`   | 挂断：退出反射模式（**不改任务状态**） |
@@ -37,6 +39,8 @@ pub mod asr;
 pub mod call;
 pub mod call_session;
 pub mod control;
+pub mod listen_audio;
+pub mod speak_text;
 pub mod tts_stream;
 
 use crate::pkg::RequestContext;
@@ -75,6 +79,16 @@ pub async fn bridge(ctx: &RequestContext, agent_id: &str) -> Result<Arc<ReflexAu
 /// `agent_id` 为空（无上下文的控制面调用）时回落全局默认嘴巴。
 pub(crate) async fn build_tts_dao(ctx: &RequestContext, agent_id: &str) -> Result<Arc<dyn TtsDao>> {
     crate::service::domain::senses::mouth_for(ctx.clone(), agent_id).await
+}
+
+/// 器官工具选路用的 Agent ID：显式参数优先（前端等直接调用），其次调用者自身（Agent
+/// 工具调用），皆空时返回空串让 `senses` 门面走 `wake_default_senses`（全局默认器官）。
+pub(crate) fn organ_agent_id<'a>(explicit: Option<&'a str>, ctx_agent: Option<&'a str>) -> &'a str {
+    explicit
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .or_else(|| ctx_agent.map(str::trim).filter(|v| !v.is_empty()))
+        .unwrap_or("")
 }
 
 #[cfg(test)]
