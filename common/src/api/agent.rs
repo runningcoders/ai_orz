@@ -1,7 +1,7 @@
 //! Agent (AI智能体) related API request/response DTOs - shared between backend and frontend
 
 use crate::api::{PagedResult, PaginationParams, skill::SkillListItem, tool::ToolListItem};
-use crate::enums::{AgentRuntimeState, AgentStatus, ThinkingIntensity};
+use crate::enums::{AgentRuntimeState, AgentStatus, ThinkingIntensity, VoiceStyle};
 use crate::models::{AgentStats, ModelCallStats};
 use ai_orz_macros::Params;
 use schemars::JsonSchema;
@@ -211,6 +211,19 @@ pub struct AgentRuntimeConfigInfo {
     /// 能力开关关闭，整条链路不下发该字段）；生效后叠加场景偏移。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_intensity: Option<ThinkingIntensity>,
+    /// 语音（嘴巴）子配置；None = 使用 Provider 默认
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice: Option<VoiceRuntimeConfigInfo>,
+}
+
+/// Agent 语音（嘴巴）标准配置信息
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq)]
+pub struct VoiceRuntimeConfigInfo {
+    /// 音色风格（标准业务档位，与具体模型无关）；None = 跟随嘴巴模型的默认音色
+    ///
+    /// 协议层会把档位翻译成下游 `input.voice` 参数；模型无对应档位时回落模型默认。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<VoiceStyle>,
 }
 
 /// serde 默认值函数，供 `#[serde(default = ...)]` 引用。
@@ -237,6 +250,15 @@ pub struct GetAgentResponse {
     pub kind: String,
     /// 关联的模型提供商 ID（仅 local 类型有值）
     pub model_provider_id: String,
+    /// 小脑（Decision）provider ID；None = 跟随全局默认
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cerebellum_provider_id: Option<String>,
+    /// 耳朵（ASR）provider ID；None = 跟随全局默认
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ear_provider_id: Option<String>,
+    /// 嘴巴（TTS）provider ID；None = 跟随全局默认
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mouth_provider_id: Option<String>,
     /// 外部 Agent 配置（仅 cli/remote 类型有值）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub external_config: Option<AgentExternalConfigInfo>,
@@ -303,6 +325,12 @@ pub struct UpdateAgentRequest {
     pub soul: Option<String>,
     /// 关联的模型提供商 ID
     pub model_provider_id: Option<String>,
+    /// 小脑（Decision）provider ID；空串表示清除绑定（回落全局默认）
+    pub cerebellum_provider_id: Option<String>,
+    /// 耳朵（ASR）provider ID；空串表示清除绑定（回落全局默认）
+    pub ear_provider_id: Option<String>,
+    /// 嘴巴（TTS）provider ID；空串表示清除绑定（回落全局默认）
+    pub mouth_provider_id: Option<String>,
     /// 运行时配置（思考轮次 / 超时等可调参数），整体替换
     pub runtime_config: Option<AgentRuntimeConfigInfo>,
 }
@@ -448,6 +476,15 @@ pub struct UpdateAgentResponse {
     pub kind: String,
     /// 关联的模型提供商 ID（仅 local 类型有值）
     pub model_provider_id: String,
+    /// 小脑（Decision）provider ID；None = 跟随全局默认
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cerebellum_provider_id: Option<String>,
+    /// 耳朵（ASR）provider ID；None = 跟随全局默认
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ear_provider_id: Option<String>,
+    /// 嘴巴（TTS）provider ID；None = 跟随全局默认
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mouth_provider_id: Option<String>,
     /// 运行时配置（思考轮次 / 超时等可调参数）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub runtime_config: Option<AgentRuntimeConfigInfo>,

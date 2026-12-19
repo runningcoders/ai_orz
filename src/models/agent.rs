@@ -6,7 +6,7 @@ use crate::models::tool::Tool;
 use crate::models::vector::{SearchMatchInfo, VectorPayload, Vectorizable};
 use crate::pkg::agent_runtime_state::AgentRuntimeInfo;
 use crate::pkg::request_context::{EnrichContext, RequestContextBuilder};
-use common::enums::{AgentStatus, ThinkingIntensity};
+use common::enums::{AgentStatus, ThinkingIntensity, VoiceStyle};
 use common::models::{AgentStats, ModelCallStats};
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
@@ -114,6 +114,24 @@ pub struct AgentRuntimeConfig {
     /// 能力开关关闭，整条链路不下发该字段）。生效后作为基准分数，再叠加场景偏移。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_intensity: Option<ThinkingIntensity>,
+
+    /// 语音（嘴巴）子配置；None = 使用 Provider 默认
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice: Option<VoiceRuntimeConfig>,
+}
+
+/// Agent 语音（嘴巴）运行时配置
+///
+/// 只存**标准业务档位**（与具体 TTS 模型无关），不存厂商音色标识；
+/// 切换模型或回落全局默认模型时配置仍然有效，由协议层翻译成具体音色参数。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct VoiceRuntimeConfig {
+    /// 音色风格（标准档位）；None = 跟随 Provider 配置的模型默认音色（`config.voice`）
+    ///
+    /// 与 Provider `config.voice` 职责不同：后者是该模型版本系必填的协议参数，
+    /// 这里表达 Agent 的业务偏好，由协议层按厂商翻译成实际 `input.voice`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<VoiceStyle>,
 }
 
 /// 外部 Agent 执行配置
@@ -168,6 +186,7 @@ impl Default for AgentRuntimeConfig {
             enable_round_reflect: false,
             external_config: None,
             thinking_intensity: None,
+            voice: None,
         }
     }
 }
@@ -389,6 +408,15 @@ pub struct AgentPo {
     pub soul: String,
     /// 关联模型提供商 ID
     pub model_provider_id: String,
+    /// 小脑（Decision）provider ID；None = 跟随全局默认
+    #[sqlx(default)]
+    pub cerebellum_provider_id: Option<String>,
+    /// 耳朵（ASR）provider ID；None = 跟随全局默认
+    #[sqlx(default)]
+    pub ear_provider_id: Option<String>,
+    /// 嘴巴（TTS）provider ID；None = 跟随全局默认
+    #[sqlx(default)]
+    pub mouth_provider_id: Option<String>,
     /// 运行时配置（JSON string，AgentRuntimeConfig）
     pub runtime_config: String,
     /// 生命周期状态
@@ -439,6 +467,9 @@ impl AgentPo {
             capabilities: serde_json::to_string(&capabilities).unwrap_or_else(|_| "[]".to_string()),
             soul,
             model_provider_id,
+            cerebellum_provider_id: None,
+            ear_provider_id: None,
+            mouth_provider_id: None,
             runtime_config: runtime_config.to_json(),
             // 创建即「初创」：只持有出生自带的神经能力，职业选择发生在
             // Incubating → Interviewing 这条边上（见 AgentStatus 文档）。

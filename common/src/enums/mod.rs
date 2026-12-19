@@ -24,6 +24,8 @@ pub mod thinking_scene;
 pub mod tool;
 pub mod user;
 pub mod vector;
+/// 嘴巴（TTS）标准业务配置：音色风格（协议层按厂商翻译为下游参数）
+pub mod voice_style;
 
 pub use agent::{AgentRuntimeMode, AgentRuntimeState, AgentStatus, ModelProviderStatus};
 pub use agent_kind::AgentKind;
@@ -56,3 +58,4 @@ pub use thinking_scene::ThinkingScene;
 pub use tool::{ControlMode, ToolProtocol, ToolStatus};
 pub use user::{UserRole, UserStatus};
 pub use vector::VectorRebuildMode;
+pub use voice_style::VoiceStyle;

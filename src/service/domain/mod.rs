@@ -15,6 +15,7 @@ pub mod message;
 pub mod organization;
 pub mod project;
 pub mod runtime;
+pub mod senses;
 pub mod system;
 
 // Tests are located in subdirectories

@@ -24,6 +24,7 @@ pub mod produced_resource;
 pub mod project;
 pub mod prompt_builder;
 pub mod reflex_artifact;
+pub mod senses;
 pub mod skill;
 pub mod task;
 pub mod tool;

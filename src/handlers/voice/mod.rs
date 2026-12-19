@@ -10,11 +10,11 @@
 //! | 方法 | 路径 | 干什么 |
 //! |---|---|---|
 //! | `POST` | `/api/v1/voice/asr` | 一段音频字节 → 一段文本（耳朵） |
-//! | `GET`  | `/api/v1/voice/tts/stream?text=` | 一段文本 → SSE 音频块流（嘴巴） |
-//! | `POST` | `/api/v1/voice/control` | 一条控制帧（`barge_in` / `vad_start` / `vad_end`） |
+//! | `GET`  | `/api/v1/voice/tts/stream?text=&agent_id=` | 一段文本 → SSE 音频块流（嘴巴） |
+//! | `POST` | `/api/v1/voice/control?agent_id=` | 一条控制帧（`barge_in` / `vad_start` / `vad_end`） |
 //! | `POST` | `/api/v1/voice/call/start` | 拨号：在 Reflex 项目下开一个通话任务并绑进反射会话 |
 //! | `POST` | `/api/v1/voice/call/end`   | 挂断：退出反射模式（**不改任务状态**） |
-//! | `GET`  | `/api/v1/voice/call/ws`    | 通话 WS 会话：音频二进制帧上行 + 控制帧 + 转写下行（C5） |
+//! | `GET`  | `/api/v1/voice/call/ws?agent_id=` | 通话 WS 会话：音频二进制帧上行 + 控制帧 + 转写下行（C5） |
 //!
 //! # 契约由本层定稿，前端来对齐
 //!
@@ -40,87 +40,41 @@ pub mod control;
 pub mod tts_stream;
 
 use crate::pkg::RequestContext;
-use crate::pkg::provider::audio::resolve_timeout;
-use crate::pkg::provider::audio_transport::ReqwestAudioTransport;
+use crate::pkg::agent_runtime_state::AgentRuntimeStateManager;
 use crate::service::dao::audio::TtsDao;
-use crate::service::dao::audio::TtsDaoImpl;
 use crate::service::domain::runtime::reflex_audio_bridge::ReflexAudioBridge;
-use common::enums::ModelCapability;
-use common::error::{Error, ErrorCode, Result};
-use std::future::Future;
-use std::sync::{Arc, OnceLock};
+use common::error::Result;
+use std::sync::Arc;
 
-/// 进程级单实例槽位（生产用；测试用自己 leak 的 slot，互不污染）
-static BRIDGE: OnceLock<Arc<ReflexAudioBridge>> = OnceLock::new();
-
-/// 参数化的单例装配（**生产传 `&BRIDGE`，测试传自己 leak 的 slot**）
+/// 生产取桥：按 agent_id 绑定到 Agent 运行时载体上的语音会话状态
 ///
-/// # 为什么槽位要作参数，而不是写死 `static`
+/// # 生命周期（对齐 `runtime_data_bus_design`：不新增进程级 `HashMap<agent_id, _>`）
 ///
-/// 写死 static 的版本在这两处物理上跑不起来：
-///
-/// 1. 建桥要先查一次 DAL（`get_default_provider_by_capability` 是 `async`），而
-///    `OnceLock::get_or_init` 不能 await；
-/// 2. 更重要的是**测试**：`dal::model_provider::dal()` 未 `init` 即 panic，而 `init`
-///    要拉起整个 DAO 栈；就算拉起来，`BRIDGE` 是进程级 static，用例之间互相污染
-///    （执行顺序不定）。`Arc::ptr_eq(&bridge(), &bridge())` 在这样的测试环境里
-///    要么 panic、要么被迫 `#[ignore]`，两条都不可接受。
-///
-/// 做成参数后，单例性判据（B1-4 ③）可以在**零 DB、零下游**的条件下机器断言。
-///
-/// # 三条性质
-///
-/// 1. **失败不缓存**：`build` 返 `Err` 时 slot 仍为空，下次请求重试（provider 修好
-///    就恢复，而不是永久 500）；
-/// 2. **并发安全**：`get_or_init` 兜竞态，输的那份被丢弃；
-/// 3. **必开语音会话**：`set_enabled(true)` 在 `fresh` 构造后**立刻**打。顺序不能反——
-///    `handle_control_frame` 首行 `if !is_enabled()` 直接返回 `Ignored` 且**不计数**，
-///    反了就是「生产控制面等于没接」且 B1-4 ① 恒 0。
-async fn bridge_in<F, Fut>(
-    slot: &OnceLock<Arc<ReflexAudioBridge>>,
-    build: F,
-) -> Result<Arc<ReflexAudioBridge>>
-where
-    F: FnOnce() -> Fut,
-    Fut: Future<Output = Result<Arc<dyn TtsDao>>>,
-{
-    if let Some(existing) = slot.get() {
-        return Ok(existing.clone());
-    }
-    let gateway = build().await?;
-    let fresh = Arc::new(ReflexAudioBridge::new(gateway));
+/// - **配置面不缓存**：每次请求现场经 domain 感官门面 `mouth_for` 装配嘴巴 DAO，
+///   Agent 器官绑定 / provider 配置变更下一次请求即生效（旧 `BRIDGES` static 的
+///   槽位在 `update_agent` 后永远指向旧 `TtsDao` 的问题从结构上消失）；
+/// - **会话运行态**（启停 / 在飞合成句柄 / 控制计数）挂在
+///   `AgentRuntimeInfo.voice`（[`AgentRuntimeStateManager::voice_state`]）：
+///   每 Agent 一份、跨请求持久，随 Agent 运行时条目回收（`remove` 时中止在飞
+///   合成并由 `Drop` 兜底），不再有进程级静态登记表；
+/// - 空 `agent_id`（未带 query 的直连调用）归一化到空串键，只服务无 Agent 上下文
+///   的历史路径；前端正常请求都带 `agent_id`，各 Agent 打断状态互相隔离。
+pub async fn bridge(ctx: &RequestContext, agent_id: &str) -> Result<Arc<ReflexAudioBridge>> {
+    let key = agent_id.trim();
+    let gateway = build_tts_dao(ctx, key).await?;
+    let session = AgentRuntimeStateManager::global().voice_state(key);
+    let fresh = Arc::new(ReflexAudioBridge::with_session(gateway, session));
+    // 生产口径：装配即开启语音会话，否则控制帧首行 `is_enabled()` 为假直接 Ignored（B1-4）
     fresh.set_enabled(true);
-    Ok(slot.get_or_init(|| fresh).clone())
+    Ok(fresh)
 }
 
-/// 生产取桥：惰性装配 + 进程级单例
-pub async fn bridge(ctx: &RequestContext) -> Result<Arc<ReflexAudioBridge>> {
-    bridge_in(&BRIDGE, || async { build_tts_dao(ctx).await }).await
-}
-
-/// 按 `capability=Tts` 选路 → 造 `TtsDaoImpl`
+/// 经 domain 感官统一入口取嘴巴（对称 build_dao 的 ear_for）
 ///
-/// # 为什么是 `get_default_provider_by_capability` 而不是 `find_enabled_...`
-///
-/// 两者在仓内是**成对的两个语义**：前者回答「启用位有没有人占」（limit 1，不过滤
-/// api_key），后者回答「该调哪一个」（过滤 api_key 非空）。运行时选路用后者——
-/// 用前者会选中一条 `api_key` 为空的 Normal 记录并真的发出请求。
-pub(crate) async fn build_tts_dao(ctx: &RequestContext) -> Result<Arc<dyn TtsDao>> {
-    // TODO(B3): handler 直连 DAL 是跳过 Domain 的越位（语音域 B3 落地时必须收回
-    // Domain）。B1 从零建入口层只能先这样——本单不新建 Domain，也不假装已经有。
-    let provider = crate::service::dal::model_provider::dal()
-        .get_default_provider_by_capability(ctx.clone(), ModelCapability::Tts)
-        .await?
-        .ok_or_else(|| {
-            Error::new(
-                ErrorCode::InvalidRequest,
-                "未配置可用的语音合成（TTS）provider：需要一个 capability=Tts、\
-                 status=Normal 且 api_key 非空的记录"
-                    .to_string(),
-            )
-        })?;
-    let transport = ReqwestAudioTransport::new(resolve_timeout(&provider.po))?;
-    Ok(Arc::new(TtsDaoImpl::new(provider.po, Arc::new(transport))))
+/// 选路 / 现场造 DAO 全部收敛在 `senses` domain 门面 → `SensesDal`。
+/// `agent_id` 为空（无上下文的控制面调用）时回落全局默认嘴巴。
+pub(crate) async fn build_tts_dao(ctx: &RequestContext, agent_id: &str) -> Result<Arc<dyn TtsDao>> {
+    crate::service::domain::senses::mouth_for(ctx.clone(), agent_id).await
 }
 
 #[cfg(test)]

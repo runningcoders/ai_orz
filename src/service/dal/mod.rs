@@ -57,6 +57,7 @@ pub mod ontology;
 pub mod organization;
 pub mod policy;
 pub mod project;
+pub mod senses;
 pub mod skill;
 pub mod task;
 pub mod tool;
@@ -79,6 +80,7 @@ pub fn init_all() {
     model_provider::init();
     organization::init();
     project::init();
+    senses::init();
     skill::init();
     task::init();
     tool::init();
@@ -119,6 +121,8 @@ pub(crate) mod organization_test;
 pub(crate) mod project_test;
 #[cfg(test)]
 pub(crate) mod property_effectiveness_test;
+#[cfg(test)]
+pub(crate) mod senses_test;
 #[cfg(test)]
 pub(crate) mod task_test;
 #[cfg(test)]
