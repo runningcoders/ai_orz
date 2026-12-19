@@ -209,7 +209,10 @@ impl LarkDalImpl {
         // 群内其他成员的发言不会触发接待。
         let is_image = event.is_image();
         let is_post = event.is_post();
-        if !(event.is_p2p() || event.is_group()) || !(event.is_text() || is_image || is_post) {
+        let is_audio = event.is_audio();
+        if !(event.is_p2p() || event.is_group())
+            || !(event.is_text() || is_image || is_post || is_audio)
+        {
             // info 而非 debug：默认级别下「群里 @ 机器人 / 发文件」必须留痕，
             // 否则症状（没反应）与「上游没数据」完全同形（微信侧同规）
             log_info!(
@@ -223,7 +226,8 @@ impl LarkDalImpl {
             return Ok(None);
         }
 
-        // 2. 解析消息内容：纯图片 / 富文本可能无文本，用占位符维持气泡与消息链
+        // 2. 解析消息内容：纯图片 / 语音可能无文本，用占位符维持气泡与消息链
+        let mut audio_key: Option<String> = None;
         let (mut content, mut image_keys): (String, Vec<String>) = if is_post {
             match event.parse_post() {
                 Some(post) => {
@@ -249,6 +253,25 @@ impl LarkDalImpl {
                         &ctx,
                         "lark_adapt",
                         "skip post event with unparseable content: event_id={}",
+                        event.header.event_id
+                    );
+                    return Ok(None);
+                }
+            }
+        } else if is_audio {
+            match event.parse_audio_key() {
+                Some(key) => {
+                    audio_key = Some(key);
+                    (
+                        common::constants::message::AUDIO_ONLY_PLACEHOLDER.to_string(),
+                        Vec::new(),
+                    )
+                }
+                None => {
+                    log_info!(
+                        &ctx,
+                        "lark_adapt",
+                        "skip audio event with missing file_key: event_id={}",
                         event.header.event_id
                     );
                     return Ok(None);
@@ -507,6 +530,50 @@ impl LarkDalImpl {
             }
         }
 
+        // 3.6 语音资源下载（Ogg Opus；失败只丢语音，不阻断入站）
+        let mut audio: Option<crate::pkg::adapter::AdaptedAudio> = None;
+        if let Some(audio_key) = audio_key.as_deref() {
+            let message_id = event.event.message.message_id.as_str();
+            match self
+                .resolve_channel_credentials(ctx.clone(), &channel)
+                .await
+            {
+                Some(credentials) => match self
+                    .lark_dao
+                    .download_audio_resource(ctx.clone(), &credentials, message_id, audio_key)
+                    .await
+                {
+                    Ok(resource) => {
+                        let extension =
+                            crate::pkg::adapter::audio_extension_for_mime(&resource.mime_type);
+                        audio = Some(crate::pkg::adapter::AdaptedAudio {
+                            file_name: format!("lark_voice_{message_id}.{extension}"),
+                            mime_type: resource.mime_type,
+                            bytes: resource.bytes,
+                            // 飞书语音无平台转写，始终走耳朵听写
+                            platform_transcript: None,
+                        });
+                    }
+                    Err(e) => log_warn!(
+                        &ctx,
+                        "lark_adapt",
+                        "audio download failed (degrade to no-audio): event_id={} message_id={} file_key={} err={}",
+                        event.header.event_id,
+                        message_id,
+                        audio_key,
+                        e
+                    ),
+                },
+                None => log_warn!(
+                    &ctx,
+                    "lark_adapt",
+                    "audio download skipped: channel credential unresolved channel_id={} event_id={}",
+                    channel.po.id,
+                    event.header.event_id
+                ),
+            }
+        }
+
         // 4. 渠道绑定的 agent_id（可选，未绑定时 consumer 层做路由）
         let to_agent_id = channel.agent_id().map(|s| s.to_string());
 
@@ -598,6 +665,7 @@ impl LarkDalImpl {
                 external_mentions,
             },
             attachments,
+            audio,
         }))
     }
 

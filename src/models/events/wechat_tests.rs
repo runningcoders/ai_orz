@@ -262,3 +262,70 @@ fn test_wechat_inbound_event_semantics() {
     let legacy: WechatInboundEvent = serde_json::from_value(legacy).unwrap();
     assert_eq!(legacy.cursor, None);
 }
+
+/// 语音条目：数字/字符串类型识别、平台转写抽取与多语音收集
+#[test]
+fn test_voice_item_parsing() {
+    let msg: IlinkMessage = serde_json::from_str(
+        r#"{
+            "message_type": 1,
+            "message_state": 2,
+            "item_list": [
+                {
+                    "type": 3,
+                    "voice_item": {
+                        "text": "  你好呀  ",
+                        "encode_type": 1,
+                        "sample_rate": 24000,
+                        "playtime": 1500,
+                        "media": {"full_url": "https://cdn.weixin.qq.com/a", "encrypt_query_param": "q"},
+                        "aeskey": "00112233445566778899aabbccddeeff"
+                    }
+                },
+                {"type": 3, "voice_item": {"text": "   "}},
+                {"type": "VOICE", "voice_item": {"text": ""}}
+            ]
+        }"#,
+    )
+    .unwrap();
+
+    assert_eq!(msg.item_list[0].item_type(), 3);
+    assert_eq!(
+        msg.item_list[2].item_type(),
+        3,
+        "字符串形态 VOICE 也应识别为语音条目"
+    );
+    assert_eq!(
+        msg.voices().len(),
+        3,
+        "voices() 收集所有带 voice_item 的语音条目"
+    );
+
+    let voice = msg.voice().expect("voice() 应取到首条语音");
+    assert_eq!(
+        voice.transcript(),
+        Some("你好呀"),
+        "平台转写应 trim；空白文本视为无转写"
+    );
+    assert!(voice.media.is_some());
+    assert_eq!(
+        voice.aeskey.as_deref(),
+        Some("00112233445566778899aabbccddeeff")
+    );
+    assert_eq!(
+        msg.item_list[1].voice_item.as_ref().unwrap().transcript(),
+        None
+    );
+    assert_eq!(
+        msg.item_list[2].voice_item.as_ref().unwrap().transcript(),
+        None
+    );
+}
+
+/// 无语音条目的消息：voice() 为 None，voices() 为空
+#[test]
+fn test_text_message_has_no_voice() {
+    let msg: IlinkMessage = serde_json::from_str(&sample_message_json()).unwrap();
+    assert_eq!(msg.voice(), None);
+    assert!(msg.voices().is_empty());
+}

@@ -290,6 +290,11 @@ impl LarkMessageEvent {
         self.event.message.message_type == "post"
     }
 
+    /// 是否为语音消息
+    pub fn is_audio(&self) -> bool {
+        self.event.message.message_type == "audio"
+    }
+
     /// 解析文本消息内容
     pub fn parse_text(&self) -> Option<String> {
         if !self.is_text() {
@@ -306,6 +311,21 @@ impl LarkMessageEvent {
         }
         let parsed: LarkImageContent = serde_json::from_str(&self.event.message.content).ok()?;
         let key = parsed.image_key.trim();
+        (!key.is_empty()).then(|| key.to_string())
+    }
+
+    /// 解析语音消息的 `file_key`（`{"file_key":"...","duration":...}`；非语音或缺失返回 `None`）
+    pub fn parse_audio_key(&self) -> Option<String> {
+        if !self.is_audio() {
+            return None;
+        }
+        #[derive(Deserialize)]
+        struct AudioContent {
+            #[serde(default)]
+            file_key: String,
+        }
+        let parsed: AudioContent = serde_json::from_str(&self.event.message.content).ok()?;
+        let key = parsed.file_key.trim();
         (!key.is_empty()).then(|| key.to_string())
     }
 

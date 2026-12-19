@@ -80,6 +80,12 @@ pub fn normalize_project_id(project_id: Option<&str>) -> Option<&str> {
 /// 不带附件时必须原样保留。
 pub const IMAGE_ONLY_PLACEHOLDER: &str = "[图片]";
 
+/// 飞书 / 微信入站把没有文字说明的纯语音消息落成的占位（与图片占位同口径）
+///
+/// 生产方是适配层、消费方是入站 producer；转写文字写入后由 producer 替换成
+/// 「[语音转写] ...」正文，不保留占位。
+pub const AUDIO_ONLY_PLACEHOLDER: &str = "[语音]";
+
 /// 系统发送者的保留 ID。
 ///
 /// `users` / `agents` 两张表里都不存在这个 ID（用户与 Agent 的 ID 都是 UUIDv7），

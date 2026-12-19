@@ -274,6 +274,8 @@ impl EmailDalImpl {
             },
             // 邮件附件暂不转内部附件（本次仅支持 IM 渠道图片）
             attachments: Vec::new(),
+            // 邮件暂不解析语音入站
+            audio: None,
         }))
     }
 }

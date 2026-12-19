@@ -73,6 +73,13 @@ pub trait WechatDao: Send + Sync {
         image: &crate::models::events::wechat::IlinkImageItem,
     ) -> std::result::Result<IlinkDownloadedImage, common::error::Error>;
 
+    /// 下载入站语音（CDN 拉取 + AES-128-ECB 解密；SILK 等容器按协议声明兜底 MIME）
+    async fn download_voice(
+        &self,
+        ctx: RequestContext,
+        voice: &crate::models::events::wechat::IlinkVoiceItem,
+    ) -> std::result::Result<IlinkDownloadedImage, common::error::Error>;
+
     /// 测试微信渠道凭证可用性（凭证完整性校验；真实连通性待联调补协议探测）
     async fn test_connection(
         &self,

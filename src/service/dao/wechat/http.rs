@@ -14,8 +14,8 @@ use super::IlinkDownloadedImage;
 use super::WechatDao;
 use super::ilink::{
     CursorStore, IlinkChannelCredentials, MessageChannelStateWriter, PollLoopRegistry,
-    SessionGuard, download_image, get_typing_ticket, send_outbound_attachment, send_text,
-    send_typing as ilink_send_typing, short_token,
+    SessionGuard, download_image, download_voice, get_typing_ticket, send_outbound_attachment,
+    send_text, send_typing as ilink_send_typing, short_token,
 };
 use crate::models::message::Message;
 use crate::models::message_channel::MessageChannel;
@@ -225,6 +225,22 @@ impl WechatDao for WechatDaoHttpImpl {
             &ctx,
             "wechat_image_download",
             "入站图片下载完成 mime={} bytes={}",
+            downloaded.mime_type,
+            downloaded.bytes.len()
+        );
+        Ok(downloaded)
+    }
+
+    async fn download_voice(
+        &self,
+        ctx: RequestContext,
+        voice: &crate::models::events::wechat::IlinkVoiceItem,
+    ) -> Result<IlinkDownloadedImage> {
+        let downloaded = download_voice(voice).await?;
+        log_info!(
+            &ctx,
+            "wechat_voice_download",
+            "入站语音下载完成 mime={} bytes={}",
             downloaded.mime_type,
             downloaded.bytes.len()
         );
