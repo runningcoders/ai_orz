@@ -35,6 +35,7 @@ pub mod think_rounds_timeline;
 pub mod think_traces_tab;
 pub mod thread_chain;
 pub mod tool_calls_tab;
+pub mod voice_message;
 
 pub use agent_trace_panel::AgentTracePanel;
 pub use cancel_thinking_button::CancelThinkingButton;
@@ -47,3 +48,4 @@ pub use think_path_graph_view::ThinkPathGraphView;
 pub use think_traces_tab::ThinkTracesTab;
 pub use thread_chain::ThreadChain;
 pub use tool_calls_tab::ToolCallsTab;
+pub use voice_message::VoiceMessageBody;

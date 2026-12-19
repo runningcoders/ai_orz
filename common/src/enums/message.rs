@@ -67,7 +67,24 @@ pub enum MessageType {
     Image = 1,
     /// File (文件)
     File = 2,
-    /// Audio (音频)
+    /// Audio (音频 / 语音消息)
+    ///
+    /// **语音消息是一等类型，不归一为 `Mixed`**：播放交互与普通混排正文完全不同，
+    /// 前端按本类型走专用语音气泡（原生音频播放器 + 附件摘要图注），不能落进附件占位/混排
+    /// Markdown 渲染。
+    ///
+    /// 存储契约（`content` + 音频附件 `description`）：
+    /// - 新形态（入站 / 站内语音）：音频上传为附件，消息 `content` 为音频附件引用
+    ///   `[文件名](attachment:id)`（**第一个 `attachment` 引用即语音音频文件**）+ 可选附言；
+    ///   发送/入站**不自动 ASR**。仅渠道自带转写时 `content` 前置 `[语音转写] …` 且转写写入
+    ///   附件 `description`（与图片摘要同字段，`description_source=asr`）；其余由 Agent 需要时
+    ///   调用 `listen_audio` 工具按需转写并回写附件 `description`。
+    /// - 历史存量：`content` = 附件 id，`file_type = Audio` 且 `file_meta` 带名称 / MIME /
+    ///   大小（无转写文字）。
+    /// - 站内输入框录音发送（`SendMessageToAgentParams.voice_message=true`）同样按本类型
+    ///   落库：一条语音消息**只能有一个语音附件**（投递域校验 `attachment_ids` 恰好 1 项且
+    ///   该附件为 `FileType::Audio`、正文恰好 1 个音频引用），不归一为 `Mixed`；前端录制最长
+    ///   60 秒。
     Audio = 3,
     /// Video (视频)
     Video = 4,
@@ -93,6 +110,9 @@ pub enum MessageType {
     /// 微信图片）——附件统一以 `[文件名](attachment:id)` 引用并入**请求正文**，
     /// 投递域按正文含资源引用把 `Text` 归一升级为本值（知会语义不升级）。
     /// 读取侧从正文解析引用即可，没有独立附件消息，也没有专用的附件字段。
+    ///
+    /// ⚠️ 仅用于「真正的混排」：文本 + 资源引用（图文、文本里夹一段 mp3 附件 + 提示词等）。
+    /// 纯语音消息（哪怕正文里存了转写文字）仍用 [`MessageType::Audio`]，不升级为本值。
     Mixed = 13,
     /// 任务完成回执（动作伴生消息：任务状态置 Completed 后由 AOP 派发）
     ///

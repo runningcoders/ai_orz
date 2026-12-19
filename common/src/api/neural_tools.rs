@@ -628,6 +628,15 @@ pub struct SendMessageToAgentParams {
     /// 适用于「接下来的工作与来源 Agent 无关」的单向告知场景，避免 Agent 间乒乓。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notify_only: Option<bool>,
+    /// 语音消息特化（站内输入框录制语音发送时置 true）。
+    ///
+    /// 置 true 时消息类型为 `MessageType::Audio`，且**必须且只能**
+    /// 携带一个音频附件（`attachment_ids` 恰好 1 项且附件类型为 Audio），正文只保留
+    /// 该音频引用（可带文字）；多于一个 / 零个 / 非音频附件一律拒绝（与微信同口径：
+    /// 一条语音消息只有一个语音附件）。与 `notify_only` 互斥。发送时不预转写：
+    /// 音频原件作为附件落库，Agent 需要听内容时自行调用 `listen_audio` 工具按需转写。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_message: Option<bool>,
 }
 
 /// 发送消息给 Agent 响应。

@@ -192,6 +192,18 @@ impl AttachmentMeta {
                 | "image/heif"
         )
     }
+
+    /// 音频附件内联出原生播放器（`audio/*`，与服务端 `FileType::Audio` 判定同口径）。
+    pub fn is_inline_audio(&self) -> bool {
+        let base = self
+            .mime_type
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        base.starts_with("audio/")
+    }
 }
 
 /// 渲染 attachment 内联引用为内联图片（批2 扩展）
@@ -223,11 +235,34 @@ pub fn render_attachment_image(id: &str, description: &str) -> String {
     }
 }
 
-/// 非图片附件引用 → 可点击下载的文件 chip（复用 `.mention-chip` HUD 样式）。
+/// 渲染 attachment 内联引用为原生音频播放器（语音消息 / 混排中的音频附件）
 ///
-/// PDF / 文档 / 音视频的字节塞进 `<img>` 必然裂图，因此按 MIME 分派到链接。
-/// `download` 用 `original_name`（与服务端 `Content-Disposition` 同名、带扩展名），
-/// 不会下到打不开的无后缀文件。id 与展示名都经 `escape_html`，属性注入安全。
+/// `[语音.webm](attachment:att_1)` → `<audio controls preload="metadata" src=.../file>`；
+/// 非空 `description`（语音转写 / 音频摘要，与图片摘要同字段）在播放器下方追加
+/// `<figcaption>`，与图片 `<figure><img><figcaption>` 保持同一图注口径。
+/// `id` 与描述文本都经 `escape_html`，属性 / 文本注入安全。
+pub fn render_attachment_audio(id: &str, description: &str) -> String {
+    let id = escape_html(id);
+    let audio = format!(
+        r#"<audio class="markdown-attachment-audio" src="/api/v1/finance/attachments/{id}/file" controls preload="metadata"></audio>"#
+    );
+    let desc = description.trim();
+    if desc.is_empty() {
+        audio
+    } else {
+        let desc = escape_html(desc);
+        format!(
+            r#"<figure class="attachment-figure">{audio}<figcaption>{desc}</figcaption></figure>"#
+        )
+    }
+}
+
+/// 非图片/非音频附件引用 → 可点击下载的文件 chip（复用 `.mention-chip` HUD 样式）。
+///
+/// PDF / 文档 / 视频的字节塞进 `<img>` 必然裂图，因此按 MIME 分派到链接；
+/// 音频已由 [`render_attachment_audio`] 出原生播放器。`download` 用 `original_name`
+/// （与服务端 `Content-Disposition` 同名、带扩展名），不会下到打不开的无后缀文件。
+/// id 与展示名都经 `escape_html`，属性注入安全。
 pub fn render_attachment_file(id: &str, name: &str) -> String {
     let id = escape_html(id);
     let name = escape_html(name);
@@ -306,18 +341,24 @@ where
             return Some(Event::InlineHtml(render_mention_chip(&m, &name).into()));
         }
         // attachment 内联引用（`[文件名](attachment:id)`）：按 MIME 分派。
-        // 位图 → <img>（/file 原始字节流）+ 识别摘要 figcaption；
-        // PDF / 文档 / 音视频 / SVG → 可下载文件 chip（塞进 <img> 只会裂图）。
+        // 位图 → <img>（/file 原始字节流）+ 摘要 figcaption；
+        // 音频 → <audio controls> + 摘要 figcaption（语音转写与图片摘要同字段同图注口径）；
+        // PDF / 文档 / 视频 / SVG → 可下载文件 chip（塞进 <img> 只会裂图）。
         // 元信息整体缺失（页面未开启拉取）时维持既有 <img> 形态。
         if r.scheme == "attachment" {
-            let meta = attachments.and_then(|m| m.get(&r.id));
-            if meta.is_none_or(|m| m.is_inline_image()) {
-                let desc = meta.map(|m| m.description.as_str()).unwrap_or("");
+            let Some(meta) = attachments.and_then(|m| m.get(&r.id)) else {
+                return Some(Event::InlineHtml(render_attachment_image(&r.id, "").into()));
+            };
+            if meta.is_inline_image() {
                 return Some(Event::InlineHtml(
-                    render_attachment_image(&r.id, desc).into(),
+                    render_attachment_image(&r.id, &meta.description).into(),
                 ));
             }
-            let meta = meta.expect("已确认是 Some 且非位图");
+            if meta.is_inline_audio() {
+                return Some(Event::InlineHtml(
+                    render_attachment_audio(&r.id, &meta.description).into(),
+                ));
+            }
             let stored_name = meta.original_name.trim();
             let name = if stored_name.is_empty() {
                 snapshot
@@ -663,7 +704,71 @@ mod tests {
         assert!(!h2.contains("attachment-figure"));
     }
 
-    /// 真实意图回归守卫：附件不只图片。PDF / 文档 / 音视频引用绝不能渲染成 <img>
+    /// 音频附件引用（语音消息 / 混排中的音频）：按 MIME 渲染原生播放器 + 摘要图注，
+    /// 与图片 figcaption 同口径（摘要 = 语音转写 / 音频摘要）；摘要必须转义，空摘要不插图注。
+    #[test]
+    fn attachment_audio_renders_player_and_figcaption() {
+        let mut map = HashMap::new();
+        map.insert(
+            "att_voice".to_string(),
+            AttachmentMeta {
+                description: "今天天气不错".to_string(),
+                mime_type: "audio/webm".to_string(),
+                original_name: "voice.webm".to_string(),
+            },
+        );
+        let options = pulldown_cmark::Options::empty();
+        let parser = pulldown_cmark::Parser::new_ext("[voice.webm](attachment:att_voice)", options);
+        let events = transform_mentions(parser, None, Some(&map));
+        let mut html = String::new();
+        pulldown_cmark::html::push_html(&mut html, events.into_iter());
+        assert!(html.contains("<audio"), "音频应渲染原生播放器: {html}");
+        assert!(html.contains("class=\"markdown-attachment-audio\""));
+        assert!(html.contains("/api/v1/finance/attachments/att_voice/file"));
+        assert!(html.contains("attachment-figure"));
+        assert!(html.contains("<figcaption>今天天气不错</figcaption>"));
+        assert!(!html.contains("<img"), "音频不得渲染成图片: {html}");
+        assert!(
+            !html.contains("mention-attachment-file"),
+            "音频不走文件下载 chip: {html}"
+        );
+
+        // 空摘要只出播放器，不插空 figure/figcaption
+        let mut empty_desc = HashMap::new();
+        empty_desc.insert(
+            "att_v2".to_string(),
+            AttachmentMeta {
+                description: "  ".to_string(),
+                mime_type: "audio/ogg".to_string(),
+                original_name: "v2.ogg".to_string(),
+            },
+        );
+        let p2 = pulldown_cmark::Parser::new_ext("[v2.ogg](attachment:att_v2)", options);
+        let e2 = transform_mentions(p2, None, Some(&empty_desc));
+        let mut h2 = String::new();
+        pulldown_cmark::html::push_html(&mut h2, e2.into_iter());
+        assert!(h2.contains("<audio"));
+        assert!(!h2.contains("figcaption"));
+
+        // 摘要文本必须转义，不能原样注入
+        let mut evil = HashMap::new();
+        evil.insert(
+            "att_v3".to_string(),
+            AttachmentMeta {
+                description: "<script>alert(1)</script>".to_string(),
+                mime_type: "audio/mpeg".to_string(),
+                original_name: "v3.mp3".to_string(),
+            },
+        );
+        let p3 = pulldown_cmark::Parser::new_ext("[v3.mp3](attachment:att_v3)", options);
+        let e3 = transform_mentions(p3, None, Some(&evil));
+        let mut h3 = String::new();
+        pulldown_cmark::html::push_html(&mut h3, e3.into_iter());
+        assert!(h3.contains("&lt;script&gt;"));
+        assert!(!h3.contains("<script>alert"));
+    }
+
+    /// 真实意图回归守卫：附件不只图片。PDF / 文档 / 视频引用绝不能渲染成 <img>
     /// （浏览器拿到非图片字节只会裂图），必须出可点击下载的文件 chip。
     #[test]
     fn non_image_attachment_renders_download_chip() {

@@ -1,7 +1,7 @@
 //! 富消息项（对话页 / 工作台专注态共用）
 //!
 //! 单条消息的完整展示：头像 + 发送者 + 接收方 + 引用块 + 正文
-//! （文本 / 附件 / 工具调用卡 / 任务分配卡）+ hover 复制 / 回复。
+//! （文本 / 混排 / 语音 / 附件 / 工具调用卡 / 任务分配卡）+ hover 复制 / 回复。
 //!
 //! 两个宿主只在参数上不同，其余渲染逻辑完全一致：
 //! - **尺寸**：宽度由外层容器决定；长消息折叠高度由 `collapse_height` 传入
@@ -16,6 +16,7 @@ use common::api::MessageListItem;
 use dioxus::prelude::*;
 
 use crate::components::avatar_bubble::{AvatarBubble, AvatarTone, BubbleAlign};
+use crate::components::chat::VoiceMessageBody;
 use crate::components::collapsible_content::CollapsibleContent;
 use crate::components::markdown::MarkdownRenderer;
 use crate::store::auth::use_auth_state;
@@ -25,6 +26,7 @@ use crate::utils::{
     MSG_AUDIO, MSG_IMAGE, MSG_MIXED, MSG_TASK_ASSIGNMENT, MSG_TEXT, MSG_TOOL_CALL_REQUEST,
     MSG_TOOL_CALL_RESULT, MSG_VIDEO, avatar_initials, bubble_tone, format_file_size,
     format_message_time as format_time, is_attachment_message, normalize_markdown_type,
+    voice_message_view,
 };
 
 /// 被引用消息的预览信息（气泡引用块展示用）
@@ -46,6 +48,13 @@ pub const REPLY_PREVIEW_CHARS: usize = 80;
 ///
 /// 对话页与专注态共用，保证两处引用块「显示什么」同口径。
 pub fn message_preview_text(m: &MessageListItem) -> String {
+    if m.message_type == MSG_AUDIO {
+        let view = voice_message_view(&m.content, m.file_meta.as_ref());
+        if !view.transcript.is_empty() {
+            return view.transcript;
+        }
+        return format!("🎵 {}", view.audio_name);
+    }
     if m.content.trim().is_empty() {
         m.file_meta
             .as_ref()
@@ -248,6 +257,40 @@ fn copy_to_clipboard(content: &str, toast: &ToastState) {
     }
 }
 
+/// hover 操作排：复制 + 回复（后者仅宿主具备回复能力时显示）。
+///
+/// `edge` / `side` 由调用方按消息视角拼出（上/下、左/右镜像）：同一条消息的
+/// 上下两组传相同 `side`，实现「左侧消息角标靠右、右侧消息角标靠左」的对称。
+fn hover_actions(
+    content: String,
+    toast: ToastState,
+    on_reply: Option<EventHandler<()>>,
+    edge: &str,
+    side: &str,
+) -> Element {
+    let pos = format!(
+        "absolute {edge} {side} z-10 flex gap-1 opacity-0 transition-opacity group-hover:opacity-100"
+    );
+    rsx! {
+        div { class: "{pos}",
+            button {
+                class: "btn hud-btn btn-ghost btn-xs btn-square bg-base-100 shadow",
+                title: "复制",
+                onclick: move |_| copy_to_clipboard(&content, &toast),
+                "⧉"
+            }
+            if let Some(reply) = on_reply {
+                button {
+                    class: "btn hud-btn btn-ghost btn-xs btn-square bg-base-100 shadow",
+                    title: "回复",
+                    onclick: move |_| reply.call(()),
+                    "↩"
+                }
+            }
+        }
+    }
+}
+
 /// 单条气泡的静态渲染参数（避免渲染函数参数列表膨胀）
 struct BubbleView {
     /// 视觉档位：决定气泡配色（我=亮橙红 primary / 目标 Agent=暗色 / 系统=蓝 / 其余=暗灰弱化）
@@ -288,8 +331,18 @@ fn render_message_content(
         BubbleTone::System => "chat-bubble chat-bubble-system text-xs",
         BubbleTone::Other => "chat-bubble chat-bubble-neutral",
     };
+    // 角标左右镜像：我发的在右(chat-end)→靠左，其余在左→靠右，避免贴屏幕边缘。
+    let actions_side = if tone == BubbleTone::Mine {
+        "-left-2"
+    } else {
+        "-right-2"
+    };
     let time_class = "chat-footer text-xs opacity-50 mt-1";
 
+    // 语音消息是一等类型：先于旧式纯附件分支分派专用气泡（音频播放 + 转写文字）
+    if msg.message_type == MSG_AUDIO {
+        return render_voice_message(msg, bubble_class, time_class, collapse_height);
+    }
     if is_attachment_message(msg.message_type) {
         return render_attachment_message(msg, bubble_class, time_class);
     }
@@ -320,7 +373,6 @@ fn render_message_content(
         // 协议资源引用经批1 markdown_protocol+批2 render_resource_chip 自动 chip 化。
         MSG_TEXT | MSG_MIXED => {
             let content = msg.content.clone();
-            let toast_copy = toast;
             // 引用块：quote_label 驱动展示，quote_target 供点击回调取链根
             let quote_label = quoted.clone();
             let quote_target = quoted;
@@ -357,23 +409,10 @@ fn render_message_content(
                             MarkdownRenderer { content: msg.content.clone(), compact: true, resolve_attachment_descriptions: true }
                         }
                     }
-                    // hover 操作图标排：复制（+ 回复，宿主具备回复能力时）
-                    div { class: "absolute -top-2 -right-2 flex gap-1 opacity-0 group-hover:opacity-100 transition-opacity",
-                        button {
-                            class: "btn hud-btn btn-ghost btn-xs btn-square bg-base-100 shadow",
-                            title: "复制",
-                            onclick: move |_| copy_to_clipboard(&content, &toast_copy),
-                            "⧉"
-                        }
-                        if let Some(reply) = on_reply {
-                            button {
-                                class: "btn hud-btn btn-ghost btn-xs btn-square bg-base-100 shadow",
-                                title: "回复",
-                                onclick: move |_| reply.call(()),
-                                "↩"
-                            }
-                        }
-                    }
+                    // hover 操作图标排：上 / 下各一组「复制 + 回复」，左右按消息视角镜像
+                    // （我发的在右→角标靠左；其余在左→角标靠右），两组同侧、彼此对称。
+                    {hover_actions(content.clone(), toast, on_reply, "-top-2", actions_side)}
+                    {hover_actions(content, toast, on_reply, "-bottom-2", actions_side)}
                 }
                 div { class: "{time_class}", "{format_time(msg.created_at)}" }
             }
@@ -391,6 +430,33 @@ fn render_message_content(
             }
             div { class: "{time_class}", "{format_time(msg.created_at)}" }
         },
+    }
+}
+
+/// 渲染语音消息（`Audio=3`）：原生音频播放器 + 附件摘要图注
+///
+/// 与旧式附件/Mixed 的本质区别是「播放」是主交互：音频走 `<audio controls>` 内联播放，
+/// 转写文字（附件 `description`，与图片摘要同字段）在播放器下方（折叠保护同文本消息）。
+/// 两种存储形态的拆解见 [`voice_message_view`]：新形态取正文第一个 `attachment` 引用，
+/// 历史存量取 `file_meta`；正文转写只作拉取前 / 失败时的兜底文案。
+fn render_voice_message(
+    msg: &MessageListItem,
+    bubble_class: &str,
+    time_class: &str,
+    collapse_height: u32,
+) -> Element {
+    let view = voice_message_view(&msg.content, msg.file_meta.as_ref());
+    rsx! {
+        div { class: "{bubble_class} p-2 space-y-2 min-w-[220px]",
+            VoiceMessageBody {
+                audio_id: view.audio_id.clone(),
+                audio_name: view.audio_name.clone(),
+                size: view.size,
+                fallback_transcript: view.transcript.clone(),
+                collapse_height,
+            }
+        }
+        div { class: "{time_class}", "{format_time(msg.created_at)}" }
     }
 }
 
@@ -440,22 +506,6 @@ fn render_attachment_message(
                     span { "{file_meta.name}" }
                     span { class: "opacity-60", "{format_file_size(file_meta.size)}" }
                 }
-            }
-            div { class: "{time_class}", "{format_time(msg.created_at)}" }
-        },
-        MSG_AUDIO => rsx! {
-            div { class: "{bubble_class} p-2 space-y-2 min-w-[200px]",
-                div { class: "flex items-center gap-2 text-sm",
-                    span { "🎵" }
-                    span { "{file_meta.name}" }
-                }
-                audio {
-                    src: "{file_url}",
-                    controls: "true",
-                    class: "w-full",
-                    preload: "metadata",
-                }
-                div { class: "text-xs opacity-60", "{format_file_size(file_meta.size)}" }
             }
             div { class: "{time_class}", "{format_time(msg.created_at)}" }
         },
