@@ -20,7 +20,7 @@
 > - [docs/diagrams/ai-orz-memory.html](docs/diagrams/ai-orz-memory.html) — 记忆子系统专题图
 > - [docs/diagrams/ai-orz-tools.html](docs/diagrams/ai-orz-tools.html) — 工具与技能专题图（三层调用 / 工具壳与子命令 / 动态注入模板 / 策略判定与授权 / 技能装配）
 > - [docs/diagrams/ai-orz-tool-context.html](docs/diagrams/ai-orz-tool-context.html) — 工具调用上下文（身份）数据流转专题图（声明 / 解析 / 注入 / 使用四层 + 对局变量注入）
-> - [docs/diagrams/ai-orz-aop.html](docs/diagrams/ai-orz-aop.html) — 异步基建专题图（AOP 生产消费事件中心 · 20 处消费者注册）
+> - [docs/diagrams/ai-orz-aop.html](docs/diagrams/ai-orz-aop.html) — 异步基建专题图（AOP 生产消费事件中心 · 22 个消费者注册）
 > - [docs/diagrams/ai-orz-reflex.html](docs/diagrams/ai-orz-reflex.html) — 专注模式专题图（五段主链路 / 脚本主路径与四档决策阶梯 act·cerebellum·tactic·brain / 批量帧协议 / 三型关键帧 / 载体分工 / 主动拉取 / 动作组与元动作 / 对局变量注入）
 > - [docs/diagrams/ai-orz-org-federation.html](docs/diagrams/ai-orz-org-federation.html) — 组织与权限专题图（含联邦组网）
 > - [docs/diagrams/ai-orz-task-project.html](docs/diagrams/ai-orz-task-project.html) — 任务与项目专题图（六态状态机 / 验收闭环 / DAG 依赖就绪判定 / 入口存在性校验 / 制品 / `projects.kind` 项目类型）
@@ -336,7 +336,7 @@ data/
 
 ## 🗺️ 专题子图导航（2026-10-31 建立，2026-11-01 扩充至 16 张，2026-11-09 增至 17 张）
 
-总图只到**容器级**（有哪些模块、怎么连）；单个子系统的设计下沉到专题图，图内均有 3 个视图可切换：
+总图只到**容器级**（有哪些模块、怎么连）；单个子系统的设计下沉到专题图，图内 3~4 个视图可切换：
 
 | 专题图 | 讲什么 | 视图 |
 |--------|--------|------|
@@ -346,7 +346,8 @@ data/
 | [docs/diagrams/ai-orz-memory.html](docs/diagrams/ai-orz-memory.html) | 记忆子系统：四层记忆 + 两条 JSONL + 融合分排序 + 三层沉淀（图谱 / 技能 / Soul）；唤醒注入面＝前序消息（链头+N-1 / 同会话最近 N）+ 语义召回记忆摘要（top_k），旧四档索引阶梯已退场 | 四层 / 存储面 / 检索与沉淀 |
 | [docs/diagrams/ai-orz-tools.html](docs/diagrams/ai-orz-tools.html) | 工具与技能：三层调用 + **工具壳与子命令**（HTTP / MCP 收敛为「一个壳 + 一组 action」：模型只见 `{action, arguments}`；`help` 本地渲染不落库不依赖远端；壳级共享项不可被 action 覆盖；schema 为派生字段，create / update 双入口必重算；MCP 壳 id = `mcp.{server_id}`，sync 命名冲突整批不写、带别名重放）+ 凭据编排 + **动态注入模板**（HTTP `header_injections` / Shell `env_injections`，`{{match.<key>}}` / `{{args.<key>}}`，静态 headers 收窄为纯字面量）+ 策略判定（脚本注册表）与六态授权 + 技能包 | 三层调用 / 策略与授权 / 注册与装配 |
 | [docs/diagrams/ai-orz-tool-context.html](docs/diagrams/ai-orz-tool-context.html) | 工具调用上下文（身份）数据流转：声明（CredentialKind 的 UserInfo / AgentInfo + field 白名单 + binding）→ 解析（is_identity 二元分派 + 失败语义按来源分叉）→ 注入（check + base_env 九键末位 insert）→ 使用（git 子进程 / commit-msg hook）；另有**对局变量注入** `{{match.<key>}}` / `{{args.<key>}}`（`RequestContext.match_vars`，不进 base_env / 上下文载体） | 四层主链路 / 失败语义分叉 / 注入与优先级 |
-| [docs/diagrams/ai-orz-aop.html](docs/diagrams/ai-orz-aop.html) | 异步基建：pkg/aop 六 Trait + Registry + 14 类消费者（20 处注册 / 10 Sync + 10 Async）+ 3 生产者 | 一次事件流转 / 启动顺序 / 生产者与兜底 |
+| [docs/diagrams/ai-orz-reflex.html](docs/diagrams/ai-orz-reflex.html) | 专注模式：五段主链路（上行刺激 → 来源分流 → 常驻 tick 会话 → 动态脚本 `decide` 每批唯一决策 → 断言式协议查表）→ 四档决策阶梯（act · cerebellum · tactic · brain）→ Reflex 生命周期（与标准唤醒共用同一套规格与上下文）→ 对局变量 `artifact.match` → `RequestContext.match_vars` → 工具注入（`{{match.<key>}}`），动作项可带 `args` | 五段主链路 / 四档决策阶梯 / 三型关键帧 / 载体分工 |
+| [docs/diagrams/ai-orz-aop.html](docs/diagrams/ai-orz-aop.html) | 异步基建：pkg/aop 六 Trait + Registry + 22 个消费者注册（10 Sync + 10 Async + 2 个走 trait 默认 Sync）+ 3 类 tick 生产者 | 一次事件流转 / 启动顺序 / 生产者与兜底 |
 | [docs/diagrams/ai-orz-org-federation.html](docs/diagrams/ai-orz-org-federation.html) | 组织与权限：多级组织 + 角色继承 + 双模式认证 + 联邦组网 | 组织与角色 / 认证与凭证 / 联邦组网 |
 | [docs/diagrams/ai-orz-task-project.html](docs/diagrams/ai-orz-task-project.html) | 任务与项目：六态状态机（含 PendingReview）+ 验收闭环 + DAG 唤醒（依赖就绪判定下沉 project domain，创建/门闩/补发共用同一口径；门闩判定外置成策略脚本，脚本缺失即放行并告警）+ 入口承接 Agent 存在性校验（拒绝即零落库）+ 制品聚合 + `projects.kind` 项目类型字段（创建时定、更新接口不改）；看板/工作台落 `pages/workspace/`（三栏 + 固定席位场） | 任务状态机 / DAG 与唤醒 / 项目聚合 |
 | [docs/diagrams/ai-orz-messaging.html](docs/diagrams/ai-orz-messaging.html) | 对话与消息：渠道入站归一化 + 路由策略 + 入站过滤（规则门 + 小脑相关性门）+ MessageDomain（builder / 出站媒体分类 + delivery）+ 附件字节流与正文引用 + SSE；读侧两条收窄下推 SQL——默认会话按归属用户（同组织他人的无项目消息不再混入）、1v1 私聊按「收发双方都在参与者集合内」；正文 `@任务`/`@项目` 仅在 project/task 皆空时绑定会话上下文（已有上下文绝不覆盖、空串折叠 None、查不到静默降级）；「无需回复」哨兵词表与判定下沉 `common::constants::reply`，常规路由与 Reflex 旁路共用同一份协议 | 入站与路由 / 编排与投递 / 存储与唤醒 |
@@ -409,8 +410,8 @@ Project + Task + Artifact 聚合
 | **DAL 层** | 100% ✅ | 完成 | 23 个 DAL 全部接入业务，零闲置（含 lark、agent_a2a、agent_codex、backup、log_query、message_push、mcp_tool、cron_trigger 等专属 DAL）；MemoryDal 支持种子节点推荐与图谱遍历、tags 语义过滤 |
 | **Domain 层** | 100% ✅ | 完成 | 7 个领域全部完整实现（organization/hr/finance/message/runtime/project/system）；用户偏好双源沉淀（users.preferences + 图谱 user_preference tag） + 安全守卫 |
 | **适配层（Adapter）** | ~99% ✅ | 接近完成 | 8 大业务域 API 全部上线（organization/hr/finance/project/user/health/system/a2a 公开回调），含 AOP Producer（外部 WS 事件接入 + 轮询）；HTTP Handler / 公开回调 Handler / AOP Producer 同属适配层 |
-| **Consumer 层** | 100% ✅ | 完成 | 通用消费者框架 + Message Topic 三层分发；含调度器、Agent 循环、任务、消息、工具执行/日志/统计、思考轮次等 8 类消费者 |
-| **Frontend 层** | ~97% ✅ | 接近完成 | Dioxus Router + 41 条路由 + Tailwind CSS v4 + DaisyUI v5（30+ 主题），知识图谱 Canvas HUD 驾驶舱风格 + SVG 兜底，Workspace 对话机制 + HUD 流光提示，文档中心动态加载 docs/articles 文章 + docs/diagrams 架构图
+| **Consumer 层** | 100% ✅ | 完成 | 通用消费者框架 + Message Topic 三层分发；22 个消费者注册（调度器、Agent 循环、任务、消息、工具执行/日志/统计、思考轮次、技能/制品事件、本体认证、联邦四条等） |
+| **Frontend 层** | ~97% ✅ | 接近完成 | Dioxus Router + 46 条路由 + Tailwind CSS v4 + DaisyUI v5（30+ 主题），知识图谱 Canvas HUD 驾驶舱风格 + SVG 兜底，Workspace 对话机制 + HUD 流光提示，文档中心动态加载 docs/articles 文章 + docs/diagrams 架构图 |
 
 ---
 

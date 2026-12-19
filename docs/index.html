@@ -218,7 +218,7 @@
     </section>
   </div>
   <div class="note">
-    共 <b>20 张自包含交互图</b>（1 张容器级总图 + 18 张子系统组件图 + 1 张数据模型 ER 图），每张图内 3 个视图可切换。
+    共 <b>20 张自包含交互图</b>（1 张容器级总图 + 18 张子系统组件图 + 1 张数据模型 ER 图），每张图内 3~4 个视图可切换（3 张为 4 视图：思维轨迹 / 工具调用上下文 / 反射模式）。
     工具栏支持 <b>缩放</b>、<b>查找节点</b>、<b>追踪有向路径</b>（沿箭头看一条调用链是怎么走的）；也可以按 <code>0</code> 重置、<code>+/-</code> 缩放。
     克隆仓库后本地打开效果一致；图的清单与选型理由见 <a href="https://github.com/runningcoders/ai_orz/blob/main/docs/diagrams/README.md">docs/diagrams/README.md</a>。
   </div>
@@ -249,7 +249,7 @@
       <h3>要查某个功能的现状</h3>
       <p class="q">「这个功能现在是怎么实现的」——答案在 C-知识，不在设计文档</p>
       <ul>
-        <li><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/modules/INDEX.md">INDEX.md · 全部文档索引</a><span class="desc">687 篇，带 status 列（是否生效）</span></li>
+        <li><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/modules/INDEX.md">INDEX.md · 全部文档索引</a><span class="desc">688 篇，带 status 列（是否生效）</span></li>
         <li><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/modules/INDEX.json">INDEX.json · 机器可读</a><span class="desc">含 scope，可反查「改这个文件该读哪篇设计」</span></li>
         <li><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/ARCHITECTURE.md">ARCHITECTURE.md</a><span class="desc">权威架构总纲：实体关系与核心概念</span></li>
       </ul>
@@ -286,7 +286,7 @@
       <tbody>
         <tr><td>00-总览与架构</td><td class="n">37</td><td><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/modules/00-总览与架构/00-INDEX.md">00-INDEX</a></td><td><a href="./diagrams/ai-orz-architecture.html">总览</a> · <a href="./diagrams/ai-orz-ontology.html">本体</a></td></tr>
         <tr><td>01-组织与权限</td><td class="n">47</td><td><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/modules/01-组织与权限/00-INDEX.md">00-INDEX</a></td><td><a href="./diagrams/ai-orz-org-federation.html">组织 · 联邦</a></td></tr>
-        <tr><td>02-Agent运行时</td><td class="n">49</td><td><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/modules/02-Agent运行时/00-INDEX.md">00-INDEX</a></td><td><a href="./diagrams/ai-orz-think-path.html">思维轨迹</a></td></tr>
+        <tr><td>02-Agent运行时</td><td class="n">50</td><td><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/modules/02-Agent运行时/00-INDEX.md">00-INDEX</a></td><td><a href="./diagrams/ai-orz-think-path.html">思维轨迹</a></td></tr>
         <tr><td>03-记忆系统</td><td class="n">18</td><td><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/modules/03-记忆系统/00-INDEX.md">00-INDEX</a></td><td><a href="./diagrams/ai-orz-memory.html">记忆</a></td></tr>
         <tr><td>04-对话与消息</td><td class="n">38</td><td><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/modules/04-对话与消息/00-INDEX.md">00-INDEX</a></td><td><a href="./diagrams/ai-orz-messaging.html">对话 · 消息</a></td></tr>
         <tr><td>05-任务与项目</td><td class="n">71</td><td><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/modules/05-任务与项目/00-INDEX.md">00-INDEX</a></td><td><a href="./diagrams/ai-orz-task-project.html">任务 · DAG · 验收</a></td></tr>
@@ -294,7 +294,7 @@
         <tr><td>07-外部Agent(A2A)</td><td class="n">26</td><td><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/modules/07-外部Agent%28A2A%29/00-INDEX.md">00-INDEX</a></td><td><a href="./diagrams/ai-orz-a2a.html">A2A · 联邦</a></td></tr>
         <tr><td>08-搜索</td><td class="n">36</td><td><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/modules/08-搜索/00-INDEX.md">00-INDEX</a></td><td><a href="./diagrams/ai-orz-search.html">搜索</a></td></tr>
         <tr><td>09-统计与监控</td><td class="n">17</td><td><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/modules/09-统计与监控/00-INDEX.md">00-INDEX</a></td><td><a href="./diagrams/ai-orz-stats.html">统计 · 监控</a></td></tr>
-        <tr><td>10-异步基建(AOP)</td><td class="n">38</td><td><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/modules/10-异步基建%28AOP%29/00-INDEX.md">00-INDEX</a></td><td><a href="./diagrams/ai-orz-aop.html">事件中心 · 14 类消费者</a></td></tr>
+        <tr><td>10-异步基建(AOP)</td><td class="n">38</td><td><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/modules/10-异步基建%28AOP%29/00-INDEX.md">00-INDEX</a></td><td><a href="./diagrams/ai-orz-aop.html">事件中心 · 22 个消费者注册</a></td></tr>
         <tr><td>11-前端应用</td><td class="n">84</td><td><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/modules/11-前端应用/00-INDEX.md">00-INDEX</a></td><td><a href="./diagrams/ai-orz-frontend.html">前端</a></td></tr>
         <tr><td>12-基础设施与部署</td><td class="n">89</td><td><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/modules/12-基础设施与部署/00-INDEX.md">00-INDEX</a></td><td><a href="./diagrams/ai-orz-infra.html">基础设施</a></td></tr>
         <tr><td>13-数据模型</td><td class="n">48</td><td><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/modules/13-数据模型/00-INDEX.md">00-INDEX</a></td><td><a href="./diagrams/ai-orz-data-model.html">数据模型 ER</a></td></tr>
