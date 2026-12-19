@@ -71,7 +71,7 @@
 
 - 🤖 **Agent 全生命周期**：创建、入职（自动补装基础技能/工具包）、绑定工具、唤醒执行；多回合循环控制与任务完成检测
 - 🧠 **思考轨迹（ThinkTrace，架构图中称「思维轨迹」）**：轮级 append-only JSONL 落盘（`agents/{agent_id}/think_trace/{YYYYMMDD}.jsonl`），含推理摘要、工具调用及 `internal_intent` 意图附注、小脑留痕；`GET /api/v1/hr/agents/think-traces` 与对话页侧栏「思考」Tab 可查，run 未结束也能看到已完成轮次
-- ⚡ **小脑快判断（System One）**：进入主循环前的亚秒级预判，覆盖入口门直回、意图分析价值门、对话链深收敛判定；依赖可选配置的决策模型 Provider（`Jev` / `Decision`），未配置或调用失败静默降级、不影响基础对话，留痕进思考轨迹。⚠️ System One 协议口径依据公开文档交叉实证，尚未经真实端点实测
+- ⚡ **小脑快判断（System One）**：进入主循环前的亚秒级预判，覆盖来件相关性排序、意图偏移判定、对话链收敛判定、总结门、记忆相关性、思考强度、反射决策七个场景（意图前置门、唤醒浅答门已于 2026-12-12 删除）；依赖可选配置的决策模型 Provider（`Jev` / `Decision`），未配置或调用失败静默降级、不影响基础对话，留痕进思考轨迹。⚠️ System One 协议口径依据公开文档交叉实证，尚未经真实端点实测
 - 🔌 **A2A 协议完整支持**：作为 Client 注册外部 Agent（CLI/Remote）委派任务；作为 Server 对外暴露协议端点；异步结果回传（Push 回调 + 30 秒轮询兜底）
 - 🧠 **四层记忆**：Core / Working / Short-term / Long-term（含知识图谱），FTS5 + 向量混合搜索；定时沉淀（agent_rest）自动将短期记忆整理入长期图谱
 - 🎙️ **语音五官（输入 / 输出 / 通话）**：三条通道——ASR 一次性与 SSE 流式转写、TTS 流式下行、**WebSocket 通话会话**（段边界由服务端从字节流自带魔数判定，interim / final 两段式，只认 final 落库；超时可注入，不硬编码）
@@ -216,11 +216,11 @@ make wiki-stale    # 诊断：文档里引用的失效代码路径
 |---|---|
 | [docs/AGENT_GUIDE.md](./docs/AGENT_GUIDE.md) | **实现需求入口**：五步流程 + 15 模块路由表 + 在途改造清单 + 反模式 |
 | [docs/README.md](./docs/README.md) | 知识库地图与运维手册（命令 / 查询配方 / 维护场景 / 元数据规范）|
-| [AGENTS.md](./AGENTS.md) | AI 开发规范总览 + 完整文档索引 + **贡献流程（分支与 PR，禁直推 main）** |
+| [AGENTS.md](./AGENTS.md) | **面向 AI 协作者**（本文档面向人类读者）：AI 开发规范总览 + 完整文档索引 + **贡献流程（分支与 PR，禁直推 main）** |
 | [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) | 权威架构总纲（实体关系 / 设计哲学 / 核心概念）|
 | [docs/LAYERED_ARCHITECTURE_PRACTICE.md](./docs/LAYERED_ARCHITECTURE_PRACTICE.md) | **开发必读**：分层架构实践 + 反模式避坑 |
 | [docs/CODE_STANDARDS.md](./docs/CODE_STANDARDS.md) | 编码规范 SSOT（命名 / 分层 / 宏 / 错误 / 日志 / 分页）|
-| [docs/memory_design.md](./docs/memory_design.md) | 四层记忆系统设计（模块 03 的"为什么"）|
+| [docs/MEMORY_DESIGN.md](./docs/MEMORY_DESIGN.md) | 四层记忆系统设计（模块 03 的"为什么"）|
 | [ai-orz-doc-maintainer.md](./docs/modules/12-基础设施与部署/C-知识/ai-orz-doc-maintainer.md) | **写文档 Skill**：A-设计 / B-落地方案 全生命周期 + superpowers 蓝图精简（注册版在 `.trae/skills/`）|
 | [ai-orz-wiki-maintainer.md](./docs/modules/12-基础设施与部署/C-知识/ai-orz-wiki-maintainer.md) | **同步代码到知识库 Skill**：C-知识 长文 + RAG 卡 维护规范（注册版在 `.trae/skills/`）|
 | [scripts/README.md](./scripts/README.md) | 运维脚本地图与「一处实现」规则 |

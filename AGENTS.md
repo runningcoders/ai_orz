@@ -1,6 +1,6 @@
 # AI Orz - Agent 开发规范总览
 
-> 🎯 **本文档供 AI 助手快速理解项目**：3 分钟了解项目是什么、代码怎么组织、去哪找规范。
+> 🎯 **本文档的读者是 AI 协作者**（不是项目介绍页）：3 分钟了解项目是什么、代码怎么组织、去哪找规范、改动怎么提。**面向人类读者的项目全景 / 上手说明看 [README.md](./README.md)**；两份文档不重复叙述，各自只对自己那一侧负责。
 >
 > 功能现状以 [docs/modules/](./docs/modules/) 为准；**实现功能需求前先读 [docs/AGENT_GUIDE.md](./docs/AGENT_GUIDE.md)**（流程 / 模块路由表 / 设计 status 语义 / 反模式）；编码规范全文见 [docs/CODE_STANDARDS.md](./docs/CODE_STANDARDS.md)；文档维护细则见 [docs/DOCUMENTATION.md](./docs/DOCUMENTATION.md)。
 
@@ -23,12 +23,14 @@
 | 🧠 记忆 | 四层记忆 + 休息沉淀 + 知识图谱 + 种子推荐 |
 | 💬 对话消息 | SSE 实时推送 + 多渠道入站（飞书 WS / 微信 iLink / 邮件 IMAP）+ 5 类出站骨架 |
 | 📋 任务项目 | 任务状态机 + 进度追踪 + TaskGraph DAG + 项目聚合上下文 |
-| 🛠️ 工具技能 | 三层调用架构 + 12 份预置技能（7 个神经技能常驻）+ 技能副本自我进化 + MCP 集成 |
+| 🛠️ 工具技能 | 三层调用架构 + 工具壳与子命令（HTTP/MCP）+ 凭据契约与动态注入模板 + 14 份预置技能（8 个神经技能常驻）+ 技能副本自我进化 |
 | 🔌 外部 Agent | A2A 协议 Client/Server + 异步回调 |
 | 🔎 搜索 | FTS5 + 向量 + 图谱三位一体混合搜索 |
 | 📊 统计监控 | DuckDB 五维统计 + 运行时观测 + 系统健康仪表盘 |
-| 🚀 异步基建 | AOP 事件中心 + 15 类消费者 + cron 定时触发器 |
-| 🎨 前端 | Dioxus 44 路由 + HUD Canvas + Markdown/Mermaid 全链路 |
+| 🚀 异步基建 | AOP 事件中心 + 22 个消费者注册（10 Async / 12 Sync）+ cron 定时触发器 |
+| 🎨 前端 | Dioxus 46 路由 + HUD Canvas + Markdown/Mermaid 全链路 |
+| 🎙️ 语音五官 | ASR（一次性 / SSE 流式）+ TTS 流式下行 + WebSocket 通话会话 |
+| 🧩 反射模式 | 策略脚本化（Rhai）+ 四档决策阶梯 + 批量帧协议 + 对局变量注入 |
 
 ---
 
@@ -112,9 +114,9 @@ Organization ──┬── User
 | **日志规范** | [logging_design.md](./docs/modules/12-基础设施与部署/A-设计/logging_design.md) | 统一宏 + tracing 语法 |
 | **Runtime** | [runtime_design.md](./docs/modules/02-Agent运行时/A-设计/runtime_design.md) | Agent 唤醒 + 工具二分 |
 | **策略引擎** | [thinking_task_policy_engine_design.md](./docs/modules/02-Agent运行时/A-设计/thinking_task_policy_engine_design.md) | Policy trait + policy_set! 宏 |
-| **前端架构** | [frontend_architecture.md](./docs/modules/11-前端应用/A-设计/frontend_architecture.md) | Dioxus + 44 路由 |
+| **前端架构** | [frontend_architecture.md](./docs/modules/11-前端应用/A-设计/frontend_architecture.md) | Dioxus + 46 路由 |
 | **查询规范** | [pagination_and_count_convention.md](./docs/modules/13-数据模型/A-设计/pagination_and_count_convention.md) | 分页 + 通用 count |
-| **记忆设计** | [memory_design.md](./docs/memory_design.md) | 四层记忆系统 |
+| **记忆设计** | [MEMORY_DESIGN.md](./docs/MEMORY_DESIGN.md) | 四层记忆系统 |
 | **脚本地图** | [scripts/README.md](./scripts/README.md) | 运维脚本入口、职责划分与「一处实现」规则 |
 | **模块知识** | [docs/modules/](./docs/modules/) | 15 个能力域模块，每模块 A-设计/B-落地方案/C-知识；全量索引 [docs/modules/INDEX.md](./docs/modules/INDEX.md)（自动生成）|
 | **RAG 知识卡** | [docs/modules/](./docs/modules/) | 原子卡现位于各模块 C-知识/（第一召回层）|

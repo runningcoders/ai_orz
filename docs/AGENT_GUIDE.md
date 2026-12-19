@@ -66,7 +66,7 @@
 | **00-总览与架构** | 无 A 层（本模块即跨模块规范本家） | `C-知识/分层架构设计.md`、`AOP 事件系统架构.md`、`安全架构设计.md` |
 | **01-组织与权限** | [user_credentials_design](./modules/01-组织与权限/A-设计/user_credentials_design.md) | — |
 | **02-Agent运行时** | [runtime_design](./modules/02-Agent运行时/A-设计/runtime_design.md)、[thinking_task_policy_engine_design](./modules/02-Agent运行时/A-设计/thinking_task_policy_engine_design.md)、[think_lifecycle_design](./modules/02-Agent运行时/A-设计/think_lifecycle_design.md) | ⚠️ `thinking_graph_engine_design`（落地中，配 [实施计划](./modules/02-Agent运行时/B-落地方案/思考图引擎改造.md)） |
-| **03-记忆系统** | 无 A 层 | `C-知识`（四层记忆/沉淀/休息）+ 根目录 [memory_design.md](./memory_design.md) |
+| **03-记忆系统** | 无现行 A 层（唯一一篇 `memory_system_enhancement_design` 已废弃） | `C-知识`（四层记忆/沉淀/休息）+ 根目录 [MEMORY_DESIGN.md](./MEMORY_DESIGN.md) |
 | **04-对话与消息** | [lark_channel_integration_design](./modules/04-对话与消息/A-设计/lark_channel_integration_design.md)、[message_recall_design](./modules/04-对话与消息/A-设计/message_recall_design.md) | ⚠️ `wechat_channel_integration_design`（草案） |
 | **05-任务与项目** | [chat_project_agents_and_tool_call_identity_design](./modules/05-任务与项目/A-设计/chat_project_agents_and_tool_call_identity_design.md)（聊天侧栏 Agent 列表 + 工具调用身份） | `C-知识/任务状态机与项目聚合.md` 等 53 篇现状长文 |
 | **06-工具与技能** | [tool_credential_requirement_design](./modules/06-工具与技能/A-设计/tool_credential_requirement_design.md)、[tool_output_boundary_design](./modules/06-工具与技能/A-设计/tool_output_boundary_design.md)、[web_search_and_browser_tools_design](./modules/06-工具与技能/A-设计/web_search_and_browser_tools_design.md) | ⚠️ `skill_import_methods_design`（草案） |
@@ -189,6 +189,6 @@ make wiki-index && make wiki-lint && make wiki-meta
 
 ## 九、已知缺口（诚实声明，不要假装完整）
 
-- **4 个模块没有 A 层设计文档**：00-总览与架构、03-记忆系统、07-外部Agent(A2A)、14-测试。这些模块的"为什么"散在 `00-总览` 的 C-知识、根目录 `memory_design.md` 与各模块现状长文里。后续补设计时按 §八模板补齐即可。
+- **4 个模块没有 A 层设计文档**：00-总览与架构、03-记忆系统、07-外部Agent(A2A)、14-测试。这些模块的"为什么"散在 `00-总览` 的 C-知识、根目录 `MEMORY_DESIGN.md` 与各模块现状长文里。后续补设计时按 §八模板补齐即可。
 - **`status` 完整性已达标（43/43，0 未标注）**，但它是**人工维护项**：新增设计/计划文档必须写明，否则 `make wiki-meta` 直接失败。若哪天出现 `未标注`，按 §三 表处理——不要默认当现行。
 - **`make wiki-stale` 有 43 条失效代码路径引用**，分布在 33 篇带横幅的文档中，均为"确已删除/重构"的历史引用（横幅里已写明原因），属可接受残留，修一次即减少一批。
