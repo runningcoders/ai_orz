@@ -63,6 +63,7 @@ AI Orz 是一个 Agent 组织。多数 Agent 框架默认一件事：Agent 是�
 | 回消息会引用，说话会 @ 人 | 消息链（thread）、引用回复、@ 提及绑定上下文 · 同一张 messaging 图 |
 | 边干活边听人说话 | inbox 统一收集器：思考中收到的新输入会先进来，同一发送者的合并，小脑判断相不相关，不相关的不打扰当前这一轮 · [docs/diagrams/ai-orz-think-path.html](../diagrams/ai-orz-think-path.html) |
 | 找别的组织的 Agent 办事 | A2A 外部 Agent 接入：JSON-RPC 与轮询兜底 · [docs/diagrams/ai-orz-a2a.html](../diagrams/ai-orz-a2a.html) |
+| 有耳朵有嘴巴：能听见、能开口 | 语音器官：耳朵（ASR）与嘴巴（TTS）绑定在 Agent 上（`ear_provider_id` / `mouth_provider_id`，未绑跟随全局默认）；音色只存标准档位（`VoiceStyle`），厂商参数由协议层翻译；听和说是 Agent 自己的神经工具（`listen_audio` / `speak_text`）；语音是一等消息类型 `Audio`（仅一个音频附件、入站不自动转写）· [docs/diagrams/ai-orz-voice-call.html](../diagrams/ai-orz-voice-call.html) |
 
 ### 参照「人如何处理项目」
 
@@ -107,5 +108,6 @@ AI Orz 是一个 Agent 组织。多数 Agent 框架默认一件事：Agent 是�
 | [边干活边听人说话：收件箱](./07-inbox.md) | 思考中收到消息怎么办：先看是不是同一件事，再看是不是换了主意 | 怎么交流 |
 | [验收不是形式：任务验收层](./08-task-acceptance.md) | 「做完了」和「完成了」之间，站着一个验收人 | 怎么处理项目 |
 | [任务是一张图：依赖 DAG 与就绪判定](./09-task-dependency-dag.md) | 前置没完成就不派发，前置失效要吵出来 | 怎么处理项目 |
+| [耳朵和嘴巴：语音不是输入框的附属品](./10-voice-organs.md) | 器官是绑定、音色是档位、听说是工具、语音是消息一等类型 | 怎么交流 |
 
 想读图的话，`docs/diagrams/` 下有 20 张自包含的交互式专题图（[目录](../diagrams/README.md)）；每篇文章会指向它对应的那张。

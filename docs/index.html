@@ -45,12 +45,12 @@
 <body>
 <main>
   <h1>AI Orz 文档站</h1>
-  <p class="lead">建议顺序：<b>先读文章</b>（十篇，这个项目为什么这么设计）→ <b>先看架构图</b>（3 分钟建立全局认知）→ <b>再按目的进文档</b>（跑起来 / 改代码 / 查现状 / 写文档）。</p>
+  <p class="lead">建议顺序：<b>先读文章</b>（十一篇，这个项目为什么这么设计）→ <b>先看架构图</b>（3 分钟建立全局认知）→ <b>再按目的进文档</b>（跑起来 / 改代码 / 查现状 / 写文档）。</p>
   <p class="lead">本站直接渲染架构图（可交互）；Markdown 文档在 GitHub 上渲染，下方链接均已指向对应页面。</p>
 
   <h2>① 先读文章 · 这个项目为什么这么设计</h2>
   <div class="card">
-    <p class="q">十篇讲同一个出发点：把 Agent 当人来做。标题即论点，正文在 GitHub 上渲染。</p>
+    <p class="q">十一篇讲同一个出发点：把 Agent 当人来做。标题即论点，正文在 GitHub 上渲染。</p>
     <ul>
       <li><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/articles/README.md">总纲 · 把 Agent 当人来做</a><span class="desc">出发点：四条参照轴（人怎么想 / 怎么工作 / 怎么和人交流 / 怎么处理项目），以及每条轴各落成了哪些机制 · <b>先读这篇</b></span></li>
       <li><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/articles/01-memory-four-layers.md">四层记忆：分层不是存得多，是各层知道自己该丢什么</a><span class="desc">人怎么想 · 核心 / 工作 / 短期 / 长图各层存什么、丢什么，知识能回指原文</span></li>
@@ -62,6 +62,7 @@
       <li><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/articles/07-inbox.md">边干活边听人说话：收件箱的两层判据</a><span class="desc">人与人怎么交流 · 干活时怎么听消息：相关性多选 + 意图偏移二选一</span></li>
       <li><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/articles/08-task-acceptance.md">验收不是形式：「做完了」和「完成了」之间站着一个验收人</a><span class="desc">人怎么处理项目 · 交付与验收是两个状态，中间站着一个验收人</span></li>
       <li><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/articles/09-task-dependency-dag.md">任务是一张图：依赖没到就不派发，依赖失效要吵出来</a><span class="desc">人怎么处理项目 · 依赖 DAG 贯穿三处：创建时派不派、唤醒时放不放、完成后补不补</span></li>
+      <li><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/articles/10-voice-organs.md">耳朵和嘴巴：语音不是输入框的附属品</a><span class="desc">人与人怎么交流 · 器官是绑定、音色是档位、听说是工具、语音是一等消息类型 Audio</span></li>
     </ul>
   </div>
 
@@ -150,14 +151,14 @@
       <h3>对话与消息 · 组件级</h3>
       <p class="q">消息怎么进来、怎么出去：渠道入站归一化 → 路由策略 → 入站过滤（规则门 + 小脑相关性门，渠道无关）→ MessageDomain（builder / delivery）→ 附件字节流与正文引用 → DAL/DAO → SSE 推送与 Agent 唤醒</p>
       <ul>
-        <li><a href="./diagrams/ai-orz-messaging.html">打开专题子图</a><span class="desc">入站与路由（写侧三身份归属 · 正文 @ 绑定会话上下文）· 编排与投递（出站媒体分类）· 存储与唤醒（读侧按归属用户 / 双向参与者收窄，过滤与分页一律下推 SQL，前端内存筛会让分页与总数失真）· 无需回复哨兵下沉 common 单一协议</span></li>
+        <li><a href="./diagrams/ai-orz-messaging.html">打开专题子图</a><span class="desc">入站与路由（写侧三身份归属 · 正文 @ 绑定会话上下文）· 编排与投递（出站媒体分类）· 存储与唤醒（读侧按归属用户 / 双向参与者收窄，过滤与分页一律下推 SQL，前端内存筛会让分页与总数失真）· 无需回复哨兵下沉 common 单一协议 · 语音消息一等类型 Audio（仅 1 个音频附件 + 正文 1 条引用，不归一为 Mixed，入站不自动 ASR）</span></li>
       </ul>
     </section>
     <section class="card ">
       <h3>语音通话 · 耳朵与嘴巴</h3>
       <p class="q">语音怎么进来、怎么出去：上行 ASR（字节嗅探 + 段级调上游）→ 轮次与打断 → 下行 TTS（SSE 分块 + 播放队列）；通话即「专注项目下的新任务」，一次点击完成整链</p>
       <ul>
-        <li><a href="./diagrams/ai-orz-voice-call.html">打开专题子图</a><span class="desc">语音五官：耳朵听（ASR 字节嗅探 + 段级调上游）· 嘴巴说（TTS SSE 分块 + 播放队列）· 通话链路（一次点击完成整链 / 上行只发二进制 / 声音开关走 GainNode）· 资源生命周期托管（WS + 周期器 + SSE 三类「创建即需配对销毁」统一走 hooks 基建）· 语音面板仅 call: 场景可见</span></li>
+        <li><a href="./diagrams/ai-orz-voice-call.html">打开专题子图</a><span class="desc">语音五官：耳朵听（ASR 字节嗅探 + 段级调上游）· 嘴巴说（TTS SSE 分块 + 播放队列）· 通话链路（一次点击完成整链 / 上行只发二进制 / 声音开关走 GainNode）· 资源生命周期托管（WS + 周期器 + SSE 三类「创建即需配对销毁」统一走 hooks 基建）· 语音面板仅 call: 场景可见 · 器官即工具（listen_audio / speak_text）+ 器官绑定 ear/mouth provider + 标准音色档位（协议层翻译）· 语音消息一等类型 Audio（60 秒 / 仅一个音频附件）</span></li>
       </ul>
     </section>
     <section class="card ">
@@ -206,7 +207,7 @@
       <h3>数据模型 · 核心表 ER 图</h3>
       <p class="q">数据长什么样：身份（users / organizations / agents）· 工作（projects / tasks / messages）· 知识图谱（节点 / 关系 / 属性），字段取自现网 SQLite 实际 schema</p>
       <ul>
-        <li><a href="./diagrams/ai-orz-data-model.html">打开数据模型 ER 图</a><span class="desc">身份与组织 · 任务与消息 · 知识图谱三件套（`projects` 含 `kind` 项目类型列：normal / reflex）</span></li>
+        <li><a href="./diagrams/ai-orz-data-model.html">打开数据模型 ER 图</a><span class="desc">身份与组织 · 任务与消息 · 知识图谱三件套（`projects` 含 `kind` 项目类型列：normal / reflex；`agents` 增 cerebellum_provider_id / ear_provider_id / mouth_provider_id 三列：器官 provider 绑定，NULL 跟随全局默认）</span></li>
       </ul>
     </section>
     <section class="card ">
