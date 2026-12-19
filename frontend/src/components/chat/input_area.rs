@@ -276,49 +276,52 @@ pub fn ChatInputArea(
                     id: file_input_id,
                     onchange: move |e| guarded_on_files.call(e.files()),
                 }
-                button {
-                    class: if (voice.recording)() {
-                        "btn hud-btn btn-error btn-square animate-pulse"
-                    } else {
-                        "btn hud-btn btn-ghost btn-square"
-                    },
-                    r#type: "button",
-                    title: if (voice.recording)() {
-                        "录音中：点击停止并上传"
-                    } else if (voice.starting)() {
-                        "正在请求麦克风权限…"
-                    } else {
-                        "录制语音消息（最长 60 秒，录完自动上传，点发送送出）"
-                    },
-                    disabled: (voice.uploading)() || (voice.starting)(),
-                    onclick: move |_| voice.on_toggle.call(()),
-                    if (voice.uploading)() || (voice.starting)() {
-                        Loading { size: "sm" }
-                    } else if (voice.recording)() {
-                        "⏹"
-                    } else {
-                        "🎙️"
-                    }
-                }
-                button {
-                    class: "btn hud-btn btn-ghost btn-square",
-                    r#type: "button",
-                    // 语音附件独占待发送列表 / 录音与上传期间，普通附件入口一并禁用
-                    // （guarded_on_files 仍是最终兜底，键盘粘贴与拖放同样拦得住）
-                    disabled: uploading()
-                        || (voice.recording)()
-                        || (voice.starting)()
-                        || (voice.uploading)()
-                        || pending_attachments().iter().any(|a| a.voice),
-                    onclick: move |_| {
-                        if let Some(window) = web_sys::window()
-                            && let Some(doc) = window.document()
-                            && let Some(el) = doc.get_element_by_id(file_input_id)
-                        {
-                            let _ = el.dyn_into::<web_sys::HtmlElement>().map(|h| h.click());
+                // 麦克风 + 回形针竖排成一组，避免与右侧输入框/发送按钮横排时左右不对称
+                div { class: "flex flex-col gap-1",
+                    button {
+                        class: if (voice.recording)() {
+                            "btn hud-btn btn-error btn-square animate-pulse"
+                        } else {
+                            "btn hud-btn btn-ghost btn-square"
+                        },
+                        r#type: "button",
+                        title: if (voice.recording)() {
+                            "录音中：点击停止并上传"
+                        } else if (voice.starting)() {
+                            "正在请求麦克风权限…"
+                        } else {
+                            "录制语音消息（最长 60 秒，录完自动上传，点发送送出）"
+                        },
+                        disabled: (voice.uploading)() || (voice.starting)(),
+                        onclick: move |_| voice.on_toggle.call(()),
+                        if (voice.uploading)() || (voice.starting)() {
+                            Loading { size: "sm" }
+                        } else if (voice.recording)() {
+                            "⏹"
+                        } else {
+                            "🎙️"
                         }
-                    },
-                    if uploading() { Loading { size: "sm" } } else { "📎" }
+                    }
+                    button {
+                        class: "btn hud-btn btn-ghost btn-square",
+                        r#type: "button",
+                        // 语音附件独占待发送列表 / 录音与上传期间，普通附件入口一并禁用
+                        // （guarded_on_files 仍是最终兜底，键盘粘贴与拖放同样拦得住）
+                        disabled: uploading()
+                            || (voice.recording)()
+                            || (voice.starting)()
+                            || (voice.uploading)()
+                            || pending_attachments().iter().any(|a| a.voice),
+                        onclick: move |_| {
+                            if let Some(window) = web_sys::window()
+                                && let Some(doc) = window.document()
+                                && let Some(el) = doc.get_element_by_id(file_input_id)
+                            {
+                                let _ = el.dyn_into::<web_sys::HtmlElement>().map(|h| h.click());
+                            }
+                        },
+                        if uploading() { Loading { size: "sm" } } else { "📎" }
+                    }
                 }
                 textarea {
                     class: {
