@@ -36,6 +36,14 @@ pub const MESSAGE_POLL_LIMIT: usize = 50;
 /// 去重不是可选项：SSE 与轮询会同时送同一条消息（SSE 的 nack 重投也会），
 /// 不去重就会出现「同一句话两遍」。
 ///
+/// ⚠️ 同 ID 命中本地**乐观壳**时不是「重复」而是「回填」：发送成功后乐观气泡的
+/// `message_id` 已被写成服务端返回的真实 ID（为了让 Agent 回复的引用块按 ID 找到
+/// 目标），只剩 `from_id=OPTIMISTIC_USER_ID` / `tmp_` 前缀标记它是本地壳。用户发给
+/// Agent 的消息后端不回推 SSE，`replace_tmp_with_real` 那条路永远等不到它；轮询拉回
+/// 库里的真实消息若还按同 ID 跳过，乐观壳就会**永久滞留**（缺 `file_meta` / 真实
+/// 发送者 / 落库状态，语音气泡的附件摘要也迟迟不刷新）。因此这里必须用真实消息
+/// 就地替换，替换不计入 `added`（不触发回滚到底部，避免上翻阅读被打断）。
+///
 /// 排序同样不是可选项：轮询在**没有游标**时（会话刚切换 / 空会话）取的是「最新
 /// 一页」而不是「游标之后的增量」，这一页可能含有列表里还没有的**更早**消息 ——
 /// 直接 push 到尾部会让时间线错乱。`sort_by_key` 是稳定排序，同一毫秒内的多条
@@ -48,6 +56,13 @@ pub fn append_new_messages(
 ) -> usize {
     let mut added = 0;
     for msg in incoming {
+        if let Some(pos) = current.iter().position(|m| {
+            m.message_id == msg.message_id
+                && (m.from_id == OPTIMISTIC_USER_ID || m.message_id.starts_with("tmp_"))
+        }) {
+            current[pos] = msg;
+            continue;
+        }
         if current.iter().any(|m| m.message_id == msg.message_id) {
             continue;
         }
@@ -779,6 +794,51 @@ mod tests {
         assert_eq!(append_new_messages(&mut current, vec![item("m1", 100)]), 0);
         let ids: Vec<&str> = current.iter().map(|m| m.message_id.as_str()).collect();
         assert_eq!(ids, vec!["m1", "m2"], "全为重复时不得重排（避免界面抖动）");
+    }
+
+    #[test]
+    fn append_replaces_optimistic_shell_with_real_message() {
+        // 乐观气泡发送成功后已被回填真实 ID（引用块要按 ID 解析），只剩占位 from_id
+        // 可辨；用户发给 Agent 的消息后端不回推 SSE，轮询是唯一回填通道 —— 同 ID
+        // 必须是"替换"而非"跳过"，否则乐观壳永久滞留（缺 file_meta / 真实发送者）。
+        let mut shell = item("real-1", 100);
+        shell.from_id = OPTIMISTIC_USER_ID.to_string();
+        shell.from_role = 0;
+        let mut current = vec![shell];
+
+        let mut real = item("real-1", 100);
+        real.from_id = "u1".to_string();
+        real.content = "完整正文".to_string();
+        assert_eq!(append_new_messages(&mut current, vec![real]), 0); // 替换不计新增
+        assert_eq!(current.len(), 1);
+        assert_eq!(current[0].from_id, "u1", "乐观壳必须被真实消息替换");
+        assert_eq!(current[0].content, "完整正文");
+
+        // 再拉一次同一条（此刻已是真身）不得重复推送、不得被当成新消息
+        assert_eq!(
+            append_new_messages(&mut current, vec![item("real-1", 100)]),
+            0
+        );
+        assert_eq!(current.len(), 1);
+        assert_eq!(current[0].from_id, "u1", "真实消息不得被后续轮询覆盖");
+    }
+
+    #[test]
+    fn voice_bubble_refreshes_attachment_meta_on_message_backfill() {
+        let body = include_str!("../components/chat/voice_message.rs");
+        assert!(
+            body.contains("&(audio_id.clone(), refresh_key)"),
+            "语音气泡须把消息身份签名纳入附件详情拉取依赖（audio_id 回填前后不变）"
+        );
+        for src in [
+            include_str!("../components/chat/rich_message.rs"),
+            include_str!("../components/chat/message_bubble.rs"),
+        ] {
+            assert!(
+                src.contains("refresh_key: msg.from_id.clone()"),
+                "两处 VoiceMessageBody 调用点都须传 refresh_key（乐观壳回填后触发重拉）"
+            );
+        }
     }
 
     #[test]

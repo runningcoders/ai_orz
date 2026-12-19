@@ -197,6 +197,8 @@ fn render_content(msg: &MessageListItem, collapse_height: u32) -> Element {
                     size: view.size,
                     fallback_transcript: view.transcript.clone(),
                     collapse_height,
+                    // 乐观壳 from_id=占位符 → 轮询回填真实消息后变化 → 重拉附件详情
+                    refresh_key: msg.from_id.clone(),
                 }
             }
         };

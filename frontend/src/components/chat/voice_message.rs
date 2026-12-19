@@ -40,24 +40,31 @@ pub fn VoiceMessageBody(
     fallback_transcript: String,
     /// 长转写折叠高度
     collapse_height: u32,
+    /// 消息身份签名：乐观气泡被库里的真实消息替换后变化，触发重拉附件详情。
+    /// `audio_id` 取自正文，乐观消息与真实消息相同，单靠它感知不到回填。
+    #[props(default)]
+    refresh_key: String,
 ) -> Element {
     let meta = use_signal(|| None::<VoiceAttachmentMeta>);
-    use_effect(use_reactive(&audio_id, move |audio_id: Option<String>| {
-        let mut meta = meta;
-        meta.set(None);
-        let Some(id) = audio_id.filter(|id| !id.trim().is_empty()) else {
-            return;
-        };
-        spawn(async move {
-            let Ok(detail) = get_attachment(&id).await else {
+    use_effect(use_reactive(
+        &(audio_id.clone(), refresh_key),
+        move |(audio_id, _): (Option<String>, String)| {
+            let mut meta = meta;
+            meta.set(None);
+            let Some(id) = audio_id.filter(|id| !id.trim().is_empty()) else {
                 return;
             };
-            meta.set(Some(VoiceAttachmentMeta {
-                description: detail.description.trim().to_string(),
-                size: detail.size,
-            }));
-        });
-    }));
+            spawn(async move {
+                let Ok(detail) = get_attachment(&id).await else {
+                    return;
+                };
+                meta.set(Some(VoiceAttachmentMeta {
+                    description: detail.description.trim().to_string(),
+                    size: detail.size,
+                }));
+            });
+        },
+    ));
     // 一次性克隆，避免 read guard 跨 rsx 持有
     let fetched = meta.read().clone();
     let transcript = fetched
