@@ -56,12 +56,12 @@
 | [ai-orz-ontology.html](./ai-orz-ontology.html) | 组件级 | 受控词表 TBox + 属性定义与门闩 + 骨架三元组 + 漂移与有效性治理（口径与现网 `get_ontology_drift_dashboard` / `get_property_effectiveness` 同源） | 读侧链路 / 写入门闩 / 治理面 | 00-总览与架构 |
 | [ai-orz-org-federation.html](./ai-orz-org-federation.html) | 组件级 | 多级组织 + UserRole 并查集继承 + JWT 双模式 + 身份凭证 + 配对码建联与跨组织签名 | 组织与角色 / 认证与凭证 / 联邦组网 | 01-组织与权限 |
 | [ai-orz-task-project.html](./ai-orz-task-project.html) | 组件级 | TaskStatus 六态（含 PendingReview=5）+ 验收闭环 + dependencies DAG（`DependencyReadiness` 单一口径：pending/stale 分箱，创建时未就绪不派发、就绪后按任务去重补发）+ execution_plan / result 增量 + Project 五字段注入 + `projects.kind` 项目类型字段（创建时定、更新接口不改，停滞巡检与专注工作区判据一律按 kind，不再靠名字前缀 / tag 猜）；入口先做承接 Agent 存在性校验（拒绝即零落库）；唤醒门闩判定外置成策略脚本（缺失或出错一律放行并告警）；看板/工作台落 `frontend/src/pages/workspace/`（三栏布局 + 固定席位场，`WorkspaceView` 四变体）| 任务状态机 / DAG 与唤醒 / 项目聚合 | 05-任务与项目 |
-| [ai-orz-messaging.html](./ai-orz-messaging.html) | 组件级 | 渠道入站归一化 → 路由策略（含回复仲裁与协作压力）→ 入站过滤（规则门 + 小脑相关性门，渠道无关）→ MessageDomain（builder / delivery）→ 出站媒体分类（MIME 单点判定 / 超限跳过）→ 附件字节流与正文引用 → DAL/DAO → SSE 与唤醒；读侧收窄一律下推 SQL（对话页左栏项目列表同口径：类型 + 状态过滤与分页全部下推，前端筛会让分页与总数失真）· 语音消息一等类型 Audio（必须且只能带 1 个音频附件 + 正文 1 条音频引用，不归一为 Mixed；入站不自动 ASR，平台自带转写是免费元数据；仅唯一附件是语音才按 Audio 提交）| 入站与路由 / 编排与投递 / 存储与唤醒 | 04-对话与消息 |
+| [ai-orz-messaging.html](./ai-orz-messaging.html) | 组件级 | 渠道入站归一化 → 路由策略（含回复仲裁与协作压力）→ 入站过滤（规则门 + 小脑相关性门，渠道无关）→ MessageDomain（builder / delivery）→ 出站媒体分类（MIME 单点判定 / 超限跳过）→ 附件字节流与正文引用 → DAL/DAO → SSE 与唤醒；读侧收窄一律下推 SQL（对话页左栏项目列表同口径：类型 + 状态过滤与分页全部下推，前端筛会让分页与总数失真）· 语音消息一等类型 Audio（必须且只能带 1 个音频附件 + 正文 1 条音频引用，不归一为 Mixed；入站不自动 ASR，平台自带转写是免费元数据；仅唯一附件是语音才按 Audio 提交）· **消息 SSE 增量更新**（`message_update` 判别位分流 → 按 `target_id` 递增 revision → 气泡重拉附件详情，写入即上屏；best-effort，轮询兜底）| 入站与路由 / 编排与投递 / 存储与唤醒 | 04-对话与消息 |
 | [ai-orz-a2a.html](./ai-orz-a2a.html) | 组件级 | Agent Card + JSON-RPC 四方法 + 协议映射与回调 + 30s 轮询兜底 + 联邦签名 | 协议入口 / 结果与兜底 / 联邦与长连接 | 07-外部Agent(A2A) |
 | [ai-orz-search.html](./ai-orz-search.html) | 组件级 | FTS5 全文 + 向量检索 + 图谱遍历三路召回 + 属性精确过滤 + `ids` 直取与 `include_retired` / `include_history` 受控出口 + 融合排序唯一入口与种子推荐双路径 | 工具入口 / 三路召回 / 存储面 | 08-搜索 |
 | [ai-orz-stats.html](./ai-orz-stats.html) | 组件级 | 业务事件 → AOP 同步消费 → 四类指标落库（含按时序桶的耗时统计）→ 采集器落 pkg/stats/runtime（全局单例，handler 直读）→ 监控 API 与看板 | 采集 / 聚合 / 读取与看板 | 09-统计与监控 |
 | [ai-orz-schedule.html](./ai-orz-schedule.html) | 组件级 | `cron_triggers` 四组顶层参数（When 时间规则三选一 / Who 三字段分工 / What action 列优先回落 payload / How behavior 三值静态决定消费语义） → `common/schedule/` 纯计算（`cron` > `interval` > `run_at` 优先级 · occurrence 展开 · `MAX_SCAN_STEPS=100_000`） → `CronDispatchQueue` 事件驱动派发（`schedule.changed` 即时入队 · 1s tick · 60s 兜底扫 DB · 版本两道防线）→ Scheduler Consumer 租约领取后三分派（SyncMaintenance / AsyncNotify / AsyncAgentWakeup）→ 时刻型按 `fired_at` / Interval 按 `finished_at` 推进 → `TriggerExecEvent` 按「一次 attempt」落 DuckDB `trigger_exec_events`（success / skipped / failed 都记，与 `cron_triggers.total_runs` 配额游标是两张账） → 管理端列表（状态过滤与分页下沉数据端、筛选变更自动重查）与详情页（编辑区按需展开） | 配置写入 / 触发与留痕 / 管理端回读 | 05-任务与项目 |
-| [ai-orz-frontend.html](./ai-orz-frontend.html) | 组件级 | Dioxus WASM 入口 / 路由（46 条）/ 页面模块（75 个 .rs）/ 聊天输入区单一实现（ChatInputArea，页面壳只建信号不读）/ 对话页左栏项目列表真分页（类型 + 状态过滤与 limit/offset 全部下推后端，前端只持当前页下标与后端 total；专注项目按 `projects.kind` 单独成 tab）/ HUD / API 客户端 + 产物预览（HtmlPreview 唯一渲染出口）+ 工作台现场化（workspace/ 十一模块，固定席位场 + 5s 场景投影轮询）+ 缓存管理页 + 专注浮层（轮次+强度+上下文水位，水位改事件驱动、轮询兜底；累计用量走事件账本、逐轮相加无 TTL）+ build.rs 产物 | 应用骨架 / 页面与组件 / 数据与产物 | 11-前端应用 |
+| [ai-orz-frontend.html](./ai-orz-frontend.html) | 组件级 | Dioxus WASM 入口 / 路由（46 条）/ 页面模块（75 个 .rs）/ 聊天输入区单一实现（ChatInputArea，页面壳只建信号不读）/ 对话页左栏项目列表真分页（类型 + 状态过滤与 limit/offset 全部下推后端，前端只持当前页下标与后端 total；专注项目按 `projects.kind` 单独成 tab）/ HUD / API 客户端 + 产物预览（HtmlPreview 唯一渲染出口）+ 工作台现场化（workspace/ 十一模块，固定席位场 + 5s 场景投影轮询）+ 缓存管理页 + 专注浮层（轮次+强度+上下文水位，水位改事件驱动、轮询兜底；累计用量走事件账本、逐轮相加无 TTL）+ build.rs 产物 + **消息 SSE 两类 payload 按 `sse_kind` 分流**（`message_update` → 全局 revision 总线 → 气泡重拉）+ 乐观消息同 ID 命中就地回填（不计新增、不打断上翻） | 应用骨架 / 页面与组件 / 数据与产物 | 11-前端应用 |
 | [ai-orz-infra.html](./ai-orz-infra.html) | 组件级 | 配置 → 连接池与迁移 → 路径与 JSONL（pkg/jsonl：writer + sidecar）→ 向量重建三档 → 后台任务 → 打包发布 | 启动与配置 / 运行期资源 / 构建与发布 | 12-基础设施与部署 |
 | [ai-orz-data-model.html](./ai-orz-data-model.html) | ER 图（表级） | 三族九表：身份 / 工作 / 知识图谱，字段取自现网 SQLite schema（`projects` 含 `kind` 项目类型列：`normal` / `reflex`；`agents` 增 cerebellum_provider_id / ear_provider_id / mouth_provider_id 三列：器官 provider 绑定，NULL 跟随全局默认）| 身份与组织 / 任务与消息 / 知识图谱三件套 | 13-数据模型 |
 | [ai-orz-testing.html](./ai-orz-testing.html) | 组件级 | fmt / clippy / test / docs_lint / inline-test-lint 五道门禁 + 护栏用例 | 门禁组合 / 测试分层 / 文档与索引 | 14-测试 |
@@ -1921,3 +1921,67 @@ frontend 几何：`properCrossings=0 / resolvedCrossovers=1 / maxBends=3 / route
 **既有腐坏登记（本轮核对与更新）**
 - ⚠️ **仍在**：20 张中 17 张 evidence `revision` 不在 `origin/main` 祖先链上（既有问题，非本批引入；`ontology` / `search` 在 main，本轮刷的 3 张 revision 指到 `a4a3e46a`，也不在 main 但已是 PR 分支已推送 HEAD）。
 - **本轮新 `revision` = `a4a3e46aaf9f12f52c44ec65984e0ef3bee98131`**（PR #33 分支已推送 HEAD；`a4a3e46a` 是 merge commit，validate 的 `repository-evidence` 已核）。
+### 2026-12-20 增量同步（第 2 批：messaging / frontend 2 张重渲染，revision → `a6a9bd0b`）
+
+**判图基数**：`git diff --no-renames --name-only d42832b5..HEAD` = **20 条**（本批 = AMan 两笔：`dac383d1` 轮询回填乐观消息 + 重拉语音附件详情、`a6a9bd0b` SSE 消息增量更新事件）；PR 全量 `origin/main...HEAD` = **128 条**（`--no-renames`；rename-aware 127）。20 张全量重判（**不继承上一轮结论**），求交取每张图内嵌 `archify-source-evidence-data` 的 `nodes{}` 展开路径集 ∩ 上述 20 条。
+
+**逐图判定（touched>0 全列；touched=0 的 17 张见下表，均给领域理由）**
+
+| 图 | touched | 档位 | 一句话理由 |
+|---|---:|---|---|
+| ai-orz-messaging.html | 3 | **真需刷** | 命中 `src/service/domain/message/delivery.rs`（`push_message_update`）、`src/service/domain/message/mod.rs`（trait 加 `push_message_update`）、`frontend/src/pages/message/chat.rs`（SSE 消费点先分流）。本批在消息域**新增一条机制**：SSE 通道承载第二类 payload（`MessageUpdateEvent`，`sse_kind=message_update`），`listen_audio` 转写回写后按 `target_id` 通知前端重拉，写入即上屏 |
+| ai-orz-frontend.html | 2 | **真需刷** | 命中 `frontend/src/main.rs`（`use_provide_message_updates` 挂根）、`frontend/src/pages/message/chat.rs`（消费点分流）。本批在**全局状态 / SSE 消费**这条骨架线上新增一个 store（`store/message_updates.rs` 全局 revision 总线）与一条分流约定（两类 payload 靠 `sse_kind` 判别），并改动语音气泡的附件详情依赖（`(audio_id, refresh_key, revision)` 三元） |
+| ai-orz-architecture.html | 1 | 抽象层不符 | 命中 `frontend/src/main.rs`（`spa` 节点）—— 容器级总图；本批只在 App 根加一行 `use_provide_message_updates()`，分层与依赖方向零变更 |
+| ai-orz-aop.html | 0 | 不刷 | full=2（`message_channel.rs` / `domain/mod.rs`，上一批）本批 0 命中；本批未改 AOP 框架与消费者注册（仍 22） |
+| ai-orz-voice-call.html | 0 | 不刷 | 本批两笔**没碰 voice 相关证据路径**（`listen_audio.rs` 不在本图 `nodes{}` 里）；改动是语音链路的**后续通知**（一条 SSE 更新事件），语音通话面板 / 音频数据面 / 资源生命周期零变更。evidence revision `35d825c` 距 HEAD 6 笔 |
+| ai-orz-data-model.html | 0 | 不刷 | 本批无 DDL / 表结构改动——`MessageUpdateEvent` 是 DTO 不是表（revision `a4a3e46` 是上一批刷的，距 HEAD 4 笔） |
+| ai-orz-memory.html | 0 | 不刷 | 本批未改记忆分层 / JSONL / 沉淀（full=2 的 `agent/mod.rs` / `models/agent.rs` 属上一批） |
+| ai-orz-task-project.html | 0 | 不刷 | 任务状态机 / DAG / 制品聚合零变更 |
+| ai-orz-ontology.html | 0 | 不刷 | TBox / 词表 / 漂移治理零变更（词表本身本轮未变） |
+| ai-orz-search.html | 0 | 不刷 | 三路召回 / 属性过滤零变更 |
+| ai-orz-org-federation.html | 0 | 不刷 | 组织 / 角色继承 / 双模式认证 / 联邦签名零变更 |
+| ai-orz-testing.html | 0 | 不刷 | 五道门禁判据与 Makefile 零变更（新增的是单测断言本身，不是门禁） |
+| ai-orz-think-path.html | 0 | 不刷 | 一轮思考两阶段唤醒 / 注入 / 落盘链零变更 |
+| ai-orz-tool-context.html | 0 | 不刷 | 身份注入链零变更 |
+| ai-orz-tools.html | 0 | 不刷 | 工具壳三协议 / 凭据契约 / 动态注入零变更 |
+| 其余 5 张 | 0 | 不刷 | 两问体检（承载域是否被本批形态级重写 / evidence revision 距 HEAD）：① 均**否**——本批改动域只有消息增量更新事件（SSE 通道 / 前端 revision 总线）与乐观消息回填判据；② revision 距 HEAD 18~34 笔，无一是 0 或 1 笔。逐张：`a2a`（A2A 协议面零改动，dist=34）/ `infra`（配置 / 迁移 / 打包零变更，dist=23）/ `reflex`（四档阶梯 / 对局变量零变更，dist=18）/ `schedule`（cron / 触发 / 留痕零变更，dist=19）/ `stats`（指标采集零变更，dist=23） |
+
+**改动明细（语义增量，不是纯文案）**
+- **messaging**：`meta.subtitle` 追加「；消息 SSE 增量更新（message_update：转写回写后按 target_id 通知前端重拉，写入即上屏）」；**新增第 13 张卡**「写入即上屏：消息增量更新事件（本批新增）」6 条（SSE 两类 payload 先分流 / envelope `{sse_kind, target_id, kind, message_id?, patch?}` 与 `kind` 开放枚举 / `listen_audio` 回写成功后 `push_message_update`（`MessageDelivery → MessagePushDal.push_json_to_sse`，best-effort 只 warn）/ 消费侧全局 revision 总线与「store 只当失效信号」/ SSE 尽力而为，5s 轮询与重挂载兜底 / 乐观壳同 ID 命中是回填不是重复）；组件 19 / 连线 21 / 视图 3 零变更
+- **frontend**：`meta.subtitle` 追加「；消息 SSE 增两类 payload 靠 sse_kind 分流（message_update → 全局 revision 总线 → 气泡重拉，写入即上屏）；乐观消息同 ID 命中改判回填」；组件 `store` 的 sublabel `auth · toast` → `auth · toast · 消息更新`；卡片「前端只有两种数据来源」+1 条（SSE 两类 payload 靠 sse_kind 分流）；卡片「聊天输入区统一 + 消息身份视角」+2 条（乐观消息同 ID 命中是回填不是重复 / 已上屏附件的后续变更靠 revision 触发重拉——写入即上屏，store 只当失效信号）；组件 17 / 连线 17 / 卡片 9 / 视图 3 零变更
+
+**几何指标与基线逐项对照（新产物对旧产物）**
+| 指标 | messaging 旧 → 新 | frontend 旧 → 新 |
+|---|---|---|
+| properCrossings | 0 → 0 | 0 → 0 |
+| maxBends | 2 → 2 | 3 → 3 |
+| routesOverSuggestedBends | 0 → 0 | 1 → 1 |
+| maxStretch | 1 → 1 | 1.128 → 1.128 |
+| minSegmentPx | 55 → 55 | 16 → 16 |
+| minInteriorSegmentPx | 157 → 157 | 124 → 124 |
+| ambiguousCorridors | 0 → 0 | 0 → 0 |
+| desktopReadabilityIssues | 0 → 0 | 0 → 0 |
+
+两张全部逐项相等 ⇒ 语义变更零几何代价。体积：messaging 877,716 → **879,322** B（sha256 `d13608fd887119e3`，前 16 位）；frontend 870,226 → **871,252** B（`1b4c60b8d17e3fdc`）。
+
+**母本对齐（本轮关键，逐张实测）**
+- **messaging**：r57 母本（`diagrams-sync-r57/messaging/candidate.json`）原样重编译与 `HEAD:docs/diagrams/ai-orz-messaging.html` `cmp` **逐字节一致** ⇒ 母本没落后，可直接改字段。
+- **frontend**：r47 母本落后于已交付产物 **3 处**（「反射模式统一入口弹窗」→ 已交付写「专注模式统一入口弹窗」；revision 4e0313eb → 87eb2c94；cards[6] 缺「对话页左栏项目列表改真分页…」一条 li）⇒ 先按已交付 HTML **回填**这 3 处到 `diagrams-sync-r58/frontend/candidate.json`，重编译后与已交付 `cmp` 逐字节一致，再改本轮字段。
+- 新母本存 `diagrams-sync-r58/{messaging,frontend}/candidate.json`。
+
+**门禁（本地实测 exit code）**
+- 两张 `archify validate --repo-root` → 0（各 9 artifact checks、composition showcase 0 errors / 0 warnings）
+- 两张 `archify finalize --browser-check --out-dir diagrams-sync-r58/<图>/fin1` → 0（validate / deliver / check / browser-check 四道 pass，diagnostics = []）
+- 装产物后 `archify check docs/diagrams/ai-orz-*.html --json` → 0（ok=true，两张）
+- `docs/diagrams/*.json` 收据实测 **0**
+- `make docs-lint` → 731 files, 0 violations；`python3 tools/wiki_index.py --check` → OK（688 篇，15 模块）
+
+**入口三处已同步**：`docs/diagrams/README.md`（2 条清单行 + 本节）、`docs/ARCHITECTURE.md`（2 行导航 + 2 行图清单）、`docs/index.html`（2 张卡片 desc + articles 十二篇链接）。
+
+**文章同步**：新增 `docs/articles/11-write-is-onscreen.md`（《写入即上屏：转写回来之前，消息已经在屏上了》，轴＝怎么交流）；`docs/articles/README.md` 总纲「人如何交流」轴表 +1 行、篇目表 +1 行；`docs/index.html` 文章节 11 → 12 条、两句「十一篇」→「十二篇」。
+
+**未做人眼视觉复核**：以上结论全部来自自动几何度量与门禁 exit code。
+
+**既有腐坏登记（本轮逐张实测更正）**
+- ⚠️ **仍在**：20 张中 **18 张** evidence `revision` 不在 `origin/main` 祖先链上（逐张 `git merge-base --is-ancestor` 实测：只有 `ontology` / `search` 两张在 main 上；非本批引入。上一节记的「17 张」按同一判据复核应为 18，此行为更正）。本轮刷的两张 `revision` 指到 `a6a9bd0b`（PR #33 分支已推送 HEAD）。
+- **本轮新 `revision` = `a6a9bd0babc2e5c205441054ff58a2696497e3a2`**。
