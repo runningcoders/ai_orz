@@ -2339,3 +2339,320 @@ async fn test_deliver_message_without_binding_uses_all_channels(pool: SqlitePool
         .unwrap();
     assert_eq!(result.total, 2, "未绑群维持全渠道投放");
 }
+
+/// 回归：绑定群所属渠道绑定了 Agent X（前台接待），但消息由另一个 Agent Y
+/// （项目负责人/项目经理）产出 ⇒ 不投影。不能顶着前台接待 bot 的身份在群里发言。
+#[sqlx::test]
+async fn test_deliver_projection_skips_when_sender_is_not_bound_agent(pool: SqlitePool) {
+    let (domain, ctx) = init_test_env(pool);
+    use crate::models::file::FileMeta;
+    use crate::models::message::Message;
+    use crate::models::message_channel::{ChannelConfig, MessageChannel, MessageChannelPo};
+    use crate::models::message_channel_conversation::MessageChannelConversationPo;
+    use common::enums::message_channel::ChannelType;
+
+    // 绑定群所属渠道 = 前台接待 bot（绑定 reception-agent）
+    let po = MessageChannelPo::new(
+        "reception-channel".to_string(),
+        "org-projection".to_string(),
+        "owner-user".to_string(),
+        Some("reception-agent".to_string()),
+        ChannelType::Webhook,
+        "reception-channel".to_string(),
+        Some("https://example.com/webhook".to_string()),
+        None,
+        None,
+        ChannelConfig::default(),
+        "owner-user".to_string(),
+    );
+    crate::service::dal::message_channel::dal()
+        .create_channel(ctx.clone(), &MessageChannel::from_po(po))
+        .await
+        .unwrap();
+
+    let binding = MessageChannelConversationPo {
+        id: "conv-proj-mismatch".to_string(),
+        channel_type: ChannelType::Lark,
+        external_app_id: "cli_test".to_string(),
+        external_tenant_key: "tenant_test".to_string(),
+        external_chat_id: "oc_group_proj".to_string(),
+        channel_id: "reception-channel".to_string(),
+        project_id: Some("proj-mismatch".to_string()),
+        chat_type: "group".to_string(),
+        display_name: None,
+        created_at: 1,
+        updated_at: 1,
+    };
+    crate::service::dao::message_channel_conversation::dao()
+        .upsert(ctx.clone(), &binding)
+        .await
+        .unwrap();
+
+    // 消息由项目经理 pm-agent 产出，不是渠道绑定的 reception-agent
+    let message = Message::new_with_context(
+        "proj-msg-pm".to_string(),
+        Some("proj-mismatch".to_string()),
+        None,
+        "pm-agent".to_string(),
+        "reception-agent".to_string(),
+        MessageRole::Agent,
+        MessageRole::Agent,
+        MessageType::Text,
+        "PM 的回复".to_string(),
+        None,
+        FileMeta::default(),
+        None,
+        None,
+        None,
+        "system".to_string(),
+    );
+
+    let result = domain
+        .delivery()
+        .deliver_projection(ctx.clone(), &message, "pm-agent", "proj-mismatch")
+        .await
+        .unwrap();
+    assert_eq!(result.total, 0, "产出方不是渠道绑定 Agent 时不应投影");
+}
+
+/// 回归：主链路同受渠道 Agent 归属门闩约束——项目经理的回复不能借前台接待
+/// bot 渠道群直发。门闩拦下后降级私聊，DAL 的 agent 过滤会挡掉该专属渠道 ⇒ total=0。
+#[sqlx::test]
+async fn test_deliver_message_skips_group_when_sender_is_not_bound_agent(pool: SqlitePool) {
+    let (domain, ctx) = init_test_env(pool);
+    use crate::models::file::FileMeta;
+    use crate::models::message::Message;
+    use crate::models::message_channel::{ChannelConfig, MessageChannel, MessageChannelPo};
+    use crate::models::message_channel_conversation::MessageChannelConversationPo;
+    use common::enums::message_channel::ChannelType;
+
+    let user_id = "mismatch-user";
+    let po = MessageChannelPo::new(
+        "reception-channel".to_string(),
+        "org-mismatch".to_string(),
+        user_id.to_string(),
+        Some("reception-agent".to_string()),
+        ChannelType::Webhook,
+        "reception-channel".to_string(),
+        Some("https://example.com/webhook".to_string()),
+        None,
+        None,
+        ChannelConfig::default(),
+        user_id.to_string(),
+    );
+    crate::service::dal::message_channel::dal()
+        .create_channel(ctx.clone(), &MessageChannel::from_po(po))
+        .await
+        .unwrap();
+
+    let binding = MessageChannelConversationPo {
+        id: "conv-msg-mismatch".to_string(),
+        channel_type: ChannelType::Lark,
+        external_app_id: "cli_test".to_string(),
+        external_tenant_key: "tenant_test".to_string(),
+        external_chat_id: "oc_group_msg".to_string(),
+        channel_id: "reception-channel".to_string(),
+        project_id: Some("proj-msg-mismatch".to_string()),
+        chat_type: "group".to_string(),
+        display_name: None,
+        created_at: 1,
+        updated_at: 1,
+    };
+    crate::service::dao::message_channel_conversation::dao()
+        .upsert(ctx.clone(), &binding)
+        .await
+        .unwrap();
+
+    // Agent→User 回复：from=pm-agent（项目经理），to=user，无来源（reply_to_id=None）
+    let message = Message::new_with_context(
+        "msg-pm-reply".to_string(),
+        Some("proj-msg-mismatch".to_string()),
+        None,
+        "pm-agent".to_string(),
+        user_id.to_string(),
+        MessageRole::Agent,
+        MessageRole::User,
+        MessageType::Text,
+        "PM 给用户的回复".to_string(),
+        None,
+        FileMeta::default(),
+        None,
+        None,
+        None,
+        user_id.to_string(),
+    );
+
+    let result = domain
+        .delivery()
+        .deliver_message(
+            ctx.clone(),
+            DeliverMessageCommand {
+                message: &message,
+                user_id,
+                options: DeliveryOptions::default(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        result.total, 0,
+        "产出方不是渠道绑定 Agent 时不应走绑定群渠道"
+    );
+}
+
+/// 正向锁：绑定群渠道的 Agent 与产出方一致时必须正常投影。防止门闩比较写反
+/// （`!=` 误写成 `==`）后现有负向测试仍全绿、却把合法投影全部拦掉。
+#[sqlx::test]
+async fn test_deliver_projection_allows_when_sender_is_bound_agent(pool: SqlitePool) {
+    let (domain, ctx) = init_test_env(pool);
+    use crate::models::file::FileMeta;
+    use crate::models::message::Message;
+    use crate::models::message_channel::{ChannelConfig, MessageChannel, MessageChannelPo};
+    use crate::models::message_channel_conversation::MessageChannelConversationPo;
+    use common::enums::message_channel::ChannelType;
+
+    let po = MessageChannelPo::new(
+        "reception-channel".to_string(),
+        "org-projection".to_string(),
+        "owner-user".to_string(),
+        Some("reception-agent".to_string()),
+        ChannelType::Webhook,
+        "reception-channel".to_string(),
+        Some("https://example.com/webhook".to_string()),
+        None,
+        None,
+        ChannelConfig::default(),
+        "owner-user".to_string(),
+    );
+    crate::service::dal::message_channel::dal()
+        .create_channel(ctx.clone(), &MessageChannel::from_po(po))
+        .await
+        .unwrap();
+
+    let binding = MessageChannelConversationPo {
+        id: "conv-proj-match".to_string(),
+        channel_type: ChannelType::Lark,
+        external_app_id: "cli_test".to_string(),
+        external_tenant_key: "tenant_test".to_string(),
+        external_chat_id: "oc_group_proj_match".to_string(),
+        channel_id: "reception-channel".to_string(),
+        project_id: Some("proj-match".to_string()),
+        chat_type: "group".to_string(),
+        display_name: None,
+        created_at: 1,
+        updated_at: 1,
+    };
+    crate::service::dao::message_channel_conversation::dao()
+        .upsert(ctx.clone(), &binding)
+        .await
+        .unwrap();
+
+    let message = Message::new_with_context(
+        "proj-msg-reception".to_string(),
+        Some("proj-match".to_string()),
+        None,
+        "reception-agent".to_string(),
+        "other-agent".to_string(),
+        MessageRole::Agent,
+        MessageRole::Agent,
+        MessageType::Text,
+        "前台接待的回复".to_string(),
+        None,
+        FileMeta::default(),
+        None,
+        None,
+        None,
+        "system".to_string(),
+    );
+
+    let result = domain
+        .delivery()
+        .deliver_projection(ctx.clone(), &message, "reception-agent", "proj-match")
+        .await
+        .unwrap();
+    assert_eq!(result.total, 1, "产出方就是渠道绑定 Agent 时应正常投影");
+    assert_eq!(result.details.len(), 1);
+    assert_eq!(result.details[0].channel_id, "reception-channel");
+}
+
+/// 正向锁（主链路）：产出方是渠道绑定 Agent 时必须走绑定群渠道群直发，
+/// 与投影共用同一道门闩——确保门闩没有把合法出站一起拦掉。
+#[sqlx::test]
+async fn test_deliver_message_routes_group_when_sender_is_bound_agent(pool: SqlitePool) {
+    let (domain, ctx) = init_test_env(pool);
+    use crate::models::file::FileMeta;
+    use crate::models::message::Message;
+    use crate::models::message_channel::{ChannelConfig, MessageChannel, MessageChannelPo};
+    use crate::models::message_channel_conversation::MessageChannelConversationPo;
+    use common::enums::message_channel::ChannelType;
+
+    let user_id = "match-user";
+    let po = MessageChannelPo::new(
+        "reception-channel".to_string(),
+        "org-match".to_string(),
+        user_id.to_string(),
+        Some("reception-agent".to_string()),
+        ChannelType::Webhook,
+        "reception-channel".to_string(),
+        Some("https://example.com/webhook".to_string()),
+        None,
+        None,
+        ChannelConfig::default(),
+        user_id.to_string(),
+    );
+    crate::service::dal::message_channel::dal()
+        .create_channel(ctx.clone(), &MessageChannel::from_po(po))
+        .await
+        .unwrap();
+
+    let binding = MessageChannelConversationPo {
+        id: "conv-msg-match".to_string(),
+        channel_type: ChannelType::Lark,
+        external_app_id: "cli_test".to_string(),
+        external_tenant_key: "tenant_test".to_string(),
+        external_chat_id: "oc_group_msg_match".to_string(),
+        channel_id: "reception-channel".to_string(),
+        project_id: Some("proj-msg-match".to_string()),
+        chat_type: "group".to_string(),
+        display_name: None,
+        created_at: 1,
+        updated_at: 1,
+    };
+    crate::service::dao::message_channel_conversation::dao()
+        .upsert(ctx.clone(), &binding)
+        .await
+        .unwrap();
+
+    let message = Message::new_with_context(
+        "msg-reception-reply".to_string(),
+        Some("proj-msg-match".to_string()),
+        None,
+        "reception-agent".to_string(),
+        user_id.to_string(),
+        MessageRole::Agent,
+        MessageRole::User,
+        MessageType::Text,
+        "前台接待给用户的回复".to_string(),
+        None,
+        FileMeta::default(),
+        None,
+        None,
+        None,
+        user_id.to_string(),
+    );
+
+    let result = domain
+        .delivery()
+        .deliver_message(
+            ctx.clone(),
+            DeliverMessageCommand {
+                message: &message,
+                user_id,
+                options: DeliveryOptions::default(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.total, 1, "产出方就是渠道绑定 Agent 时应走绑定群渠道");
+    assert_eq!(result.details[0].channel_id, "reception-channel");
+}

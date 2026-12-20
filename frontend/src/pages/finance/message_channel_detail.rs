@@ -966,9 +966,22 @@ pub fn FinanceMessageChannelDetail(id: String) -> Element {
                                                                                                 class: "select select-xs select-bordered",
                                                                                                 value: "{edit_conv_project()}",
                                                                                                 onchange: move |e| edit_conv_project.set(e.value()),
-                                                                                                option { value: "", "不绑定（私聊）" }
-                                                                                                for p in projects().iter() {
-                                                                                                    option { value: "{p.id}", "{p.name}" }
+                                                                                                // 条件渲染的行内 select：value 早于 options 挂载会丢选中，
+                                                                                                // 浏览器回退到首项「不绑定」，导致显示与 signal 里的真实绑定不一致，
+                                                                                                // 保存时又按 signal 提交旧值 —— 必须给每个 option 显式 selected。
+                                                                                                {
+                                                                                                    let cur = edit_conv_project();
+                                                                                                    rsx! {
+                                                                                                        option { value: "", selected: cur.is_empty(), "不绑定（私聊）" }
+                                                                                                        for p in projects().iter() {
+                                                                                                            {
+                                                                                                                let pid = p.id.clone();
+                                                                                                                let pname = p.name.clone();
+                                                                                                                let is_cur = cur.as_str() == pid.as_str();
+                                                                                                                rsx! { option { key: "{pid}", value: "{pid}", selected: is_cur, "{pname}" } }
+                                                                                                            }
+                                                                                                        }
+                                                                                                    }
                                                                                                 }
                                                                                             }
                                                                                             input {

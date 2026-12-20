@@ -699,10 +699,12 @@ pub trait MessageDelivery: Send + Sync {
 
     /// 把一条站内 Agent↔Agent 消息投影到项目群渠道（只读展示镜像）
     ///
-    /// 仅当 `project_id` 对应的项目配置了「绑定该发送方 Agent」的项目群渠道
-    /// （`scope_project=project_id && agent_id=发送方`）才投递；发送方没配渠道 /
-    /// 没 bot => 不投影（我们不知道该用什么身份发）。业务消息本身不改动，投影
-    /// 出去的消息回灌时由入站去重识别为重复。返回投影投递结果，空列表表示未投影。
+    /// 仅当 `project_id` 绑定的群所属渠道绑定了「发送方 Agent」时才投递
+    /// （群会话 `project_id=project_id` && 渠道 `agent_id=from_agent_id`）：
+    /// 项目没绑群 / 绑定渠道的 Agent 不是发送方 / 渠道没绑 Agent => 不投影
+    /// （不能顶着别的 bot 的身份发言，也不知道该用什么身份发）。业务消息本身
+    /// 不改动，投影出去的消息回灌时由入站去重识别为重复。返回投影投递结果，
+    /// 空列表表示未投影。
     async fn deliver_projection(
         &self,
         ctx: RequestContext,
