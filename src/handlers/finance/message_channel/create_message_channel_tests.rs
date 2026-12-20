@@ -61,6 +61,7 @@ fn extract_config_handles_none() {
     let req = CreateMessageChannelRequest {
         user_id: None,
         agent_id: None,
+        scope_project: None,
         channel_type: ChannelType::Lark,
         channel_name: "test".to_string(),
         webhook_url: None,
@@ -79,6 +80,7 @@ fn extract_config_extracts_lark_fields() {
     let req = CreateMessageChannelRequest {
         user_id: None,
         agent_id: None,
+        scope_project: None,
         channel_type: ChannelType::Lark,
         channel_name: "test".to_string(),
         webhook_url: None,
@@ -167,6 +169,7 @@ fn extract_config_extracts_wechat_fields() {
     let req = CreateMessageChannelRequest {
         user_id: None,
         agent_id: None,
+        scope_project: None,
         channel_type: ChannelType::Wechat,
         channel_name: "test".to_string(),
         webhook_url: None,
@@ -251,6 +254,7 @@ fn extract_config_extracts_email_fields() {
     let req = CreateMessageChannelRequest {
         user_id: None,
         agent_id: None,
+        scope_project: None,
         channel_type: ChannelType::Email,
         channel_name: "test".to_string(),
         webhook_url: None,

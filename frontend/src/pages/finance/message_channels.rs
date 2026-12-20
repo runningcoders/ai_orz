@@ -26,6 +26,7 @@ use crate::api::finance::{
 };
 use crate::api::hr::list_agents;
 use crate::api::lark_integration::get_lark_integration_status;
+use crate::api::project::list_projects;
 use crate::api::wechat_integration::get_wechat_integration_status;
 use crate::components::confirm_dialog::ConfirmDialog;
 use crate::components::modal::Modal;
@@ -36,8 +37,8 @@ use common::api::{
     AgentListItem, CreateEmailChannelConfig, CreateLarkChannelConfig, CreateMessageChannelConfig,
     CreateMessageChannelRequest, CreateSlackChannelConfig, CreateWebhookChannelConfig,
     CreateWechatChannelConfig, EmailBotCredentialSnapshot, LarkCredentialSnapshot,
-    ListAgentsRequest, MessageChannelConfig, MessageChannelListItem,
-    UpdateMessageChannelStatusRequest, WechatCredentialSnapshot,
+    ListAgentsRequest, ListProjectsRequest, MessageChannelConfig, MessageChannelListItem,
+    ProjectListItem, UpdateMessageChannelStatusRequest, WechatCredentialSnapshot,
 };
 use common::enums::{ChannelStatus, ChannelType};
 
@@ -126,6 +127,8 @@ pub fn FinanceMessageChannels() -> Element {
     let mut new_lark_open_id = use_signal(String::new);
     let mut new_lark_user_name = use_signal(String::new);
     let mut new_agent_id = use_signal(String::new);
+    // 项目绑定（项目群渠道）：留空 = 通用渠道，选择后该渠道专属此项目
+    let mut new_scope_project = use_signal(String::new);
     let mut new_listen_inbound = use_signal(|| true);
     // 飞书群消息触发策略：mention（默认）/ all（全量，经小脑判断）/ prefix
     let mut new_lark_group_trigger = use_signal(|| "mention".to_string());
@@ -151,6 +154,8 @@ pub fn FinanceMessageChannels() -> Element {
 
     // Agent 下拉数据
     let mut agents = use_signal(Vec::<AgentListItem>::new);
+    // 项目下拉数据（项目绑定用）
+    let mut projects = use_signal(Vec::<ProjectListItem>::new);
     // 飞书凭证下拉数据（聚合端点）
     let mut lark_credentials = use_signal(Vec::<LarkCredentialSnapshot>::new);
     // 微信 iLink 凭证下拉数据（聚合端点）
@@ -175,6 +180,12 @@ pub fn FinanceMessageChannels() -> Element {
         spawn(async move {
             if let Ok(page) = list_agents(ListAgentsRequest::default()).await {
                 agents.set(page.items);
+            }
+        });
+        // 项目下拉列表（项目绑定用）
+        spawn(async move {
+            if let Ok(page) = list_projects(ListProjectsRequest::default()).await {
+                projects.set(page.items);
             }
         });
         // 飞书凭证下拉（飞书渠道创建必选）
@@ -219,6 +230,7 @@ pub fn FinanceMessageChannels() -> Element {
             let req = CreateMessageChannelRequest {
                 user_id: None,
                 agent_id: none_if_empty(new_agent_id()),
+                scope_project: none_if_empty(new_scope_project()),
                 channel_type,
                 channel_name: new_name(),
                 webhook_url: none_if_empty(new_webhook_url()),
@@ -313,6 +325,7 @@ pub fn FinanceMessageChannels() -> Element {
                     new_lark_open_id.set(String::new());
                     new_lark_user_name.set(String::new());
                     new_agent_id.set(String::new());
+                    new_scope_project.set(String::new());
                     new_listen_inbound.set(true);
                     new_lark_group_trigger.set("mention".to_string());
                     new_lark_group_trigger_prefix.set(String::new());
@@ -342,6 +355,7 @@ pub fn FinanceMessageChannels() -> Element {
 
     let channels_list = channels.read().clone();
     let agents_list = agents.read().clone();
+    let projects_list = projects.read().clone();
     let credentials_list = lark_credentials.read().clone();
 
     let new_type_value = new_type();
@@ -367,6 +381,7 @@ pub fn FinanceMessageChannels() -> Element {
     let lark_receipt_mode_value = new_lark_receipt_mode();
     let wechat_typing_value = new_wechat_typing();
     let agent_value = new_agent_id();
+    let scope_project_value = new_scope_project();
 
     rsx! {
         AppLayout {
@@ -552,6 +567,25 @@ pub fn FinanceMessageChannels() -> Element {
                                     let aid = agent.id.clone();
                                     let aname = agent.name.clone();
                                     rsx! { option { key: "{aid}", value: "{aid}", "{aname}" } }
+                                }
+                            }
+                        }
+                    }
+
+                    // ===== 通用：所属项目（项目群渠道；留空 = 通用渠道） =====
+                    div { class: "form-control w-full",
+                        label { class: "label",
+                            span { class: "label-text", "所属项目" }
+                            span { class: "label-text-alt text-base-content/60", "绑定后该渠道专属于此项目（项目群）" }
+                        }
+                        select { class: "select select-bordered hud-input w-full", value: "{scope_project_value}",
+                            onchange: move |e| new_scope_project.set(e.value()),
+                            option { value: "", "不绑定（通用渠道，所有项目）" }
+                            for project in projects_list.iter() {
+                                {
+                                    let pid = project.id.clone();
+                                    let pname = project.name.clone();
+                                    rsx! { option { key: "{pid}", value: "{pid}", "{pname}" } }
                                 }
                             }
                         }

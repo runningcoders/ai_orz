@@ -131,3 +131,83 @@ async fn update_channel_sets_new_agent_binding(pool: SqlitePool) {
         Some("agent-2".to_string())
     );
 }
+
+/// scope_project 部分更新语义：None=不改，__clear__=解除项目绑定，Some(id)=绑定项目。
+#[sqlx::test(migrations = "./migrations")]
+async fn update_channel_scope_project_partial_update(pool: SqlitePool) {
+    init_test_singletons();
+    let ctx = test_ctx(pool);
+
+    // 插入一条已绑定项目 proj-a 的渠道
+    let mut po = MessageChannelPo::new(
+        "ch-scope".to_string(),
+        "org-1".to_string(),
+        "editor".to_string(),
+        None,
+        ChannelType::Webhook,
+        "项目渠道".to_string(),
+        Some("https://example.com/hook".to_string()),
+        None,
+        None,
+        ChannelConfig::default(),
+        "editor".to_string(),
+    );
+    po.scope_project = Some("proj-a".to_string());
+    message_channel::new()
+        .insert(ctx.clone(), &po)
+        .await
+        .expect("channel should be inserted");
+
+    // None → 不修改
+    update_message_channel(
+        ctx.clone(),
+        UpdateMessageChannelRequest {
+            id: "ch-scope".to_string(),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("noop update should succeed");
+    let found = message_channel::new()
+        .find_by_id(ctx.clone(), "ch-scope")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(found.scope_project.as_deref(), Some("proj-a"));
+
+    // Some(__clear__) → 解除绑定
+    update_message_channel(
+        ctx.clone(),
+        UpdateMessageChannelRequest {
+            id: "ch-scope".to_string(),
+            scope_project: Some(CLEAR_FIELD_SENTINEL.to_string()),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("clear update should succeed");
+    let found2 = message_channel::new()
+        .find_by_id(ctx.clone(), "ch-scope")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(found2.scope_project, None, "__clear__ 应解除项目绑定");
+
+    // Some(id) → 设置新绑定
+    update_message_channel(
+        ctx.clone(),
+        UpdateMessageChannelRequest {
+            id: "ch-scope".to_string(),
+            scope_project: Some("proj-b".to_string()),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("set update should succeed");
+    let found3 = message_channel::new()
+        .find_by_id(ctx.clone(), "ch-scope")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(found3.scope_project.as_deref(), Some("proj-b"));
+}

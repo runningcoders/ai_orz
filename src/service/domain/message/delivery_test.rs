@@ -2017,3 +2017,99 @@ async fn message_update_event_reaches_sse_and_carries_discriminator() {
 
     dal.unsubscribe_sse(ctx, &conn).await;
 }
+
+// ========== 项目群投影：无渠道 Agent 跳过（边界） ==========
+
+/// 边界：发送方 Agent 没配置任何项目群渠道时，投影应静默跳过（返回空、不抛错）。
+#[sqlx::test]
+async fn test_deliver_projection_skips_agent_without_project_channel(pool: SqlitePool) {
+    let (domain, ctx) = init_test_env(pool);
+    use crate::models::file::FileMeta;
+    use crate::models::message::Message;
+
+    let message = Message::new_with_context(
+        "proj-msg-no-channel".to_string(),
+        Some("proj-a".to_string()),
+        None,
+        "agent-A".to_string(),
+        "agent-B".to_string(),
+        MessageRole::Agent,
+        MessageRole::Agent,
+        MessageType::Text,
+        "A 给 B 的回复".to_string(),
+        None,
+        FileMeta::default(),
+        None,
+        None,
+        None,
+        "system".to_string(),
+    );
+
+    // 没建任何渠道 → 查不到 agent-A 的项目渠道 → 空结果、不报错
+    let result = domain
+        .delivery()
+        .deliver_projection(ctx.clone(), &message, "agent-A", "proj-a")
+        .await
+        .unwrap();
+    assert_eq!(result.total, 0, "没配渠道的 Agent 不应投影");
+    assert_eq!(result.success, 0);
+}
+
+/// 边界：项目里只配了 agent-B 的渠道，agent-A 发消息 ⇒ 不匹配，仍跳过。
+#[sqlx::test]
+async fn test_deliver_projection_skips_when_only_other_agent_has_channel(pool: SqlitePool) {
+    let (domain, ctx) = init_test_env(pool);
+    use crate::models::file::FileMeta;
+    use crate::models::message::Message;
+    use crate::models::message_channel::{ChannelConfig, MessageChannel, MessageChannelPo};
+    use common::enums::message_channel::ChannelType;
+
+    // 只给 agent-B 建项目渠道（agent_id=agent-B, scope_project=proj-a）
+    let mut po = MessageChannelPo::new(
+        "proj-channel-agent-b".to_string(),
+        "org-projection".to_string(),
+        "owner-user".to_string(),
+        Some("agent-B".to_string()),
+        ChannelType::Lark,
+        "项目A-agentB群".to_string(),
+        None,
+        None,
+        None,
+        ChannelConfig::default(),
+        "owner-user".to_string(),
+    );
+    po.scope_project = Some("proj-a".to_string());
+    crate::service::dal::message_channel::dal()
+        .create_channel(ctx.clone(), &MessageChannel::from_po(po))
+        .await
+        .unwrap();
+
+    let message = Message::new_with_context(
+        "proj-msg-agent-a".to_string(),
+        Some("proj-a".to_string()),
+        None,
+        "agent-A".to_string(),
+        "agent-B".to_string(),
+        MessageRole::Agent,
+        MessageRole::Agent,
+        MessageType::Text,
+        "A 给 B 的回复".to_string(),
+        None,
+        FileMeta::default(),
+        None,
+        None,
+        None,
+        "system".to_string(),
+    );
+
+    // agent-A 发消息 → 查 agent-A 的项目渠道为空 → 跳过
+    let result = domain
+        .delivery()
+        .deliver_projection(ctx.clone(), &message, "agent-A", "proj-a")
+        .await
+        .unwrap();
+    assert_eq!(
+        result.total, 0,
+        "只有 agent-B 配渠道时，agent-A 的消息不投影"
+    );
+}

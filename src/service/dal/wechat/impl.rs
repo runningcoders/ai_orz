@@ -371,7 +371,8 @@ impl WechatDalImpl {
             is_group: false,
             addressed_to_agent: true,
             content,
-            project_id: None,
+            // 与飞书一致：项目归属取命中渠道的 scope_project（通用渠道仍为 None）
+            project_id: channel.po.scope_project.clone(),
             task_id: None,
             reply_to_id: None,
             external: common::models::ExternalMessageContext {

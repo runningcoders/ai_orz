@@ -23,6 +23,8 @@ pub struct MessageChannelQuery {
     pub user_id: Option<String>,
     /// 按 Agent ID 查询（用于 Agent 专属渠道）
     pub agent_id: Option<String>,
+    /// 按项目绑定查询（scope_project 反查：项目 → 渠道）
+    pub scope_project: Option<String>,
     /// 按渠道类型查询
     pub channel_type: Option<ChannelType>,
     /// 只查询启用的渠道

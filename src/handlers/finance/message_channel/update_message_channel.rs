@@ -17,7 +17,7 @@ use common::error::{Result, bail_err, err};
 #[register_handler_tool(
     id = "update_message_channel",
     name = "Update Channel Config",
-    description = "Partially update a message channel: name, bindings (user_id, agent_id), type, webhook_url, tokens, or type-specific config; omitted fields are preserved. To unbind the agent, pass agent_id = __clear__ (the clear-field sentinel; None means no change). Returns the updated channel detail. Fails if a Lark channel is left without a valid LarkApp credential.",
+    description = "Partially update a message channel: name, bindings (user_id, agent_id, scope_project), type, webhook_url, tokens, or type-specific config; omitted fields are preserved. scope_project binds the channel to a project (project group channel); pass __clear__ to unbind. To unbind the agent, pass agent_id = __clear__ (the clear-field sentinel; None means no change). Returns the updated channel detail. Fails if a Lark channel is left without a valid LarkApp credential.",
     params = "common::api::UpdateMessageChannelRequest",
     tags = "admin"
 )]
@@ -51,6 +51,11 @@ pub async fn update_message_channel(
     // agent_id 支持清除哨兵：None=保持原值，Some(__clear__)=解除绑定，Some(id)=设置
     channel.po.agent_id =
         merge_clearable_string(channel.po.agent_id.take(), params.agent_id.clone());
+    // scope_project 同款部分更新语义：None=不改，__clear__=解除项目绑定，Some(id)=绑定项目
+    channel.po.scope_project = merge_clearable_string(
+        channel.po.scope_project.take(),
+        params.scope_project.clone(),
+    );
     if let Some(channel_type) = params.channel_type {
         channel.po.channel_type = channel_type;
     }

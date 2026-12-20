@@ -6,6 +6,7 @@ use crate::models::message::MessagePo;
 use crate::models::message::TaskAssignmentMessage;
 use crate::models::message::ToolCallMessage;
 use crate::pkg::RequestContext;
+use crate::service::dao::message_channel::MessageChannelQuery;
 use crate::service::domain::message::MessageDomainImpl;
 use crate::service::domain::message::resource_resolver;
 use crate::service::domain::message::{
@@ -854,6 +855,116 @@ impl MessageDelivery for MessageDomainImpl {
             details: channel_result.details,
             sse_delivered,
         })
+    }
+
+    async fn deliver_projection(
+        &self,
+        ctx: RequestContext,
+        message: &Message,
+        from_agent_id: &str,
+        project_id: &str,
+    ) -> Result<crate::service::dal::message_channel::DeliveryResult> {
+        // 1. 查该项目的项目群渠道，且必须是「绑定发送方 Agent」的专属渠道。
+        //    发送方没配渠道 / 没 bot => 不投影（不知道该用什么身份发）。
+        let page = self
+            .message_channel_dal
+            .query_channels(
+                ctx.clone(),
+                MessageChannelQuery {
+                    org_id: ctx.organization_id().cloned(),
+                    scope_project: Some(project_id.to_string()),
+                    agent_id: Some(from_agent_id.to_string()),
+                    only_enabled: true,
+                    ..Default::default()
+                },
+            )
+            .await?;
+        if page.items.is_empty() {
+            return Ok(crate::service::dal::message_channel::DeliveryResult::empty());
+        }
+        // 投影只走「支持群展示」的 IM 渠道；判定收敛到 ChannelType::supports_group_projection，
+        // 新增 IM 渠道只改那一处，业务代码不写死类型列表。
+        let channel_ids: Vec<String> = page
+            .items
+            .into_iter()
+            .filter(|c| c.channel_type().supports_group_projection())
+            .map(|c| c.id().to_string())
+            .collect();
+        if channel_ids.is_empty() {
+            return Ok(crate::service::dal::message_channel::DeliveryResult::empty());
+        }
+
+        // 2. 回复目标：与 deliver_message 同口径，按 reply_to_id 反查父消息外部键，
+        //    让投影精确落回原飞书群 / 话题（而非渠道默认会话）。
+        let reply_target = match message.po.reply_to_id.as_deref() {
+            Some(parent_id) => match self.message_dal.find_by_id(ctx.clone(), parent_id).await? {
+                Some(parent) => {
+                    parent
+                        .po
+                        .external_key
+                        .filter(|k| !k.is_empty())
+                        .map(|external_key| ReplyTarget {
+                            external_key,
+                            thread_id: parent.po.thread_id,
+                            chat_id: parent.po.chat_id,
+                        })
+                }
+                None => None,
+            },
+            None => None,
+        };
+
+        // 3. 正文降级（协议引用 → 纯文本占位）与出站附件提取（与 deliver_message 同口径）。
+        let (attachments, artifacts) = resource_resolver::resolve_message_resources(
+            &ctx,
+            &self.attachment_dal,
+            &self.artifact_dal,
+            message.content(),
+        )
+        .await;
+        let registry = resource_resolver::build_resolved_registry(attachments, artifacts);
+        let mut degraded = match message.file_meta() {
+            Some(meta) => {
+                let name = std::path::Path::new(&meta.file_path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("附件");
+                format!("[附件：{name}]")
+            }
+            None => resource_resolver::degrade_content_for_external(message.content(), &registry),
+        };
+        let direct_attachment_id = message.file_meta().map(|_| message.content());
+        let outbound_batch = resource_resolver::extract_outbound_attachments(
+            &ctx,
+            &self.attachment_dal,
+            message.content(),
+            direct_attachment_id,
+        )
+        .await;
+        if !outbound_batch.skipped.is_empty() {
+            let trimmed = degraded.trim_end_matches('\n').len();
+            degraded.truncate(trimmed);
+            degraded.push_str(&resource_resolver::skipped_attachment_notice(
+                &outbound_batch.skipped,
+            ));
+        }
+        let projection_message = if degraded == message.content() {
+            message.clone()
+        } else {
+            let mut po = message.po.clone();
+            po.content = degraded;
+            Message::from_po(po)
+        };
+
+        self.message_channel_dal
+            .deliver_to_channels(
+                ctx,
+                &projection_message,
+                &channel_ids,
+                reply_target,
+                &outbound_batch.attachments,
+            )
+            .await
     }
 
     async fn send_receipt(

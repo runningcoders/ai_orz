@@ -16,7 +16,7 @@ use super::response::to_list_item;
 #[register_handler_tool(
     id = "query_message_channels",
     name = "Query Channels",
-    description = "Filter message channels by exact fields: id, user_id, agent_id, channel_type, status_in, or only_enabled, with custom ordering and pagination. Use list_message_channels for simple browsing.",
+    description = "Filter message channels by exact fields: id, user_id, agent_id, scope_project (project → channels reverse lookup), channel_type, status_in, or only_enabled, with custom ordering and pagination. Use list_message_channels for simple browsing.",
     params = "common::api::MessageChannelQueryRequest",
     tags = "admin"
 )]
@@ -43,6 +43,7 @@ pub async fn query_message_channels(
                 org_id: Some(org_id),
                 user_id: Some(user_id.clone()),
                 agent_id: params.agent_id,
+                scope_project: params.scope_project,
                 channel_type: params.channel_type,
                 only_enabled: params.only_enabled.unwrap_or(false),
                 status_in: params.status_in,

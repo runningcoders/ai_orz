@@ -620,6 +620,30 @@ impl LarkDalImpl {
             None => None,
         };
 
+        // 5.5 task_id 继承：命中消息链时，取直接父消息的 task_id 作为本条消息的
+        //     任务归属（同一消息链大概率属同一任务）。reply_to_id 已是反查到的父
+        //     消息内部 ID，直接 find_by_id 取任务字段；查不到 / 查询失败均降级
+        //     为「不继承」，不阻断入站（与消息链反查的降级口径一致）。
+        let inherited_task_id = match reply_to_id.as_deref() {
+            Some(parent_id) => match self.message_dao.find_by_id(ctx.clone(), parent_id).await {
+                Ok(parent) => resolve_inherited_task_id(
+                    parent.is_some(),
+                    parent.and_then(|p| p.task_id).as_deref(),
+                ),
+                Err(e) => {
+                    log_warn!(
+                        &ctx,
+                        "lark_adapt",
+                        "parent task_id lookup failed (degrade to no-inherit): parent={} err={}",
+                        parent_id,
+                        e
+                    );
+                    None
+                }
+            },
+            None => None,
+        };
+
         log_info!(
             &ctx,
             "lark_adapt",
@@ -643,8 +667,12 @@ impl LarkDalImpl {
             is_group: event.is_group(),
             addressed_to_agent: matches_bot_mention(event, &channel.config().lark_bot_open_id),
             content,
-            project_id: None,
-            task_id: None,
+            // 项目归属来自命中渠道的 scope_project（会话绑定优先，回退发送者渠道）：
+            // 群 → 渠道 → 项目，让入站消息带上项目上下文供出站投影与展示复用。
+            // 通用渠道（scope_project=NULL）仍为 None，行为与改造前一致。
+            project_id: channel.po.scope_project.clone(),
+            // 命中消息链时继承直接父消息的 task_id；无链 / 查不到则 None。
+            task_id: inherited_task_id,
             reply_to_id,
             external: common::models::ExternalMessageContext {
                 // 本消息的平台侧 ID 也落库留痕，供后续回复反查
@@ -1325,6 +1353,20 @@ impl crate::pkg::aop::Producer for LarkDalImpl {
         Ok(())
     }
 }
+/// 消息链 task_id 继承判定（纯函数，便于单测）：
+/// 仅当本条消息命中飞书消息链（`parent_id` / `root_id` 反查到内部父消息）时，
+/// 才沿用父消息的 task_id；无链 / 父消息无 task_id ⇒ 不猜，返回 None。
+///
+/// 语义：同一消息链（回复 / 话题）里的消息大概率属于同一任务，把 task 上下文
+/// 沿链传播，避免用户在群里追问时丢失 task 归属。只取**直接父消息**，不递归
+/// 向上（父消息若已归 task，其自身 task_id 即继承自更早祖先，一层足够）。
+fn resolve_inherited_task_id(has_parent: bool, parent_task_id: Option<&str>) -> Option<String> {
+    if !has_parent {
+        return None;
+    }
+    parent_task_id.filter(|s| !s.is_empty()).map(str::to_string)
+}
+
 #[cfg(test)]
 #[path = "impl_tests.rs"]
 mod tests;

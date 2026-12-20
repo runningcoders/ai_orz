@@ -208,6 +208,10 @@ pub struct CreateMessageChannelRequest {
     pub user_id: Option<String>,
     /// Associated Agent ID; None means user global default channel
     pub agent_id: Option<String>,
+    /// 项目绑定：非空表示该渠道专属于某项目（项目群渠道），NULL 表示所有项目通用。
+    /// 与 agent_id 正交：可只绑项目、只绑 Agent，或两者都绑。
+    #[serde(default)]
+    pub scope_project: Option<String>,
     /// Channel type
     pub channel_type: ChannelType,
     /// User custom channel name
@@ -276,6 +280,9 @@ pub struct MessageChannelQueryRequest {
     /// 按 Agent ID 查询（用于 Agent 专属渠道）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_id: Option<String>,
+    /// 按项目绑定查询（scope_project 反查：项目 → 渠道）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope_project: Option<String>,
     /// 按渠道类型查询
     #[serde(skip_serializing_if = "Option::is_none")]
     pub channel_type: Option<ChannelType>,
@@ -304,6 +311,9 @@ pub struct UpdateMessageChannelRequest {
     pub user_id: Option<String>,
     /// Associated Agent ID; None means no change
     pub agent_id: Option<String>,
+    /// 项目绑定；None=不修改，Some(__clear__)=解除项目绑定，Some(id)=绑定项目
+    #[serde(default)]
+    pub scope_project: Option<String>,
     /// Channel type
     pub channel_type: Option<ChannelType>,
     /// User custom channel name
@@ -369,6 +379,8 @@ pub struct MessageChannelListItem {
     pub user_id: String,
     /// Associated Agent ID
     pub agent_id: Option<String>,
+    /// 项目绑定（非空=专属项目，NULL=通用）
+    pub scope_project: Option<String>,
     /// Channel type
     pub channel_type: ChannelType,
     /// User custom channel name
@@ -407,6 +419,8 @@ pub struct MessageChannelDetail {
     pub user_id: String,
     /// Associated Agent ID
     pub agent_id: Option<String>,
+    /// 项目绑定（非空=专属项目，NULL=通用）
+    pub scope_project: Option<String>,
     /// Channel type
     pub channel_type: ChannelType,
     /// User custom channel name

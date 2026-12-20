@@ -17,6 +17,7 @@ use crate::api::finance::{
 };
 use crate::api::hr::list_agents;
 use crate::api::lark_integration::get_lark_integration_status;
+use crate::api::project::list_projects;
 use crate::api::wechat_integration::get_wechat_integration_status;
 use crate::components::confirm_dialog::ConfirmDialog;
 use crate::components::modal::Modal;
@@ -27,7 +28,8 @@ use common::api::{
     AgentListItem, CreateEmailChannelConfig, CreateLarkChannelConfig, CreateMessageChannelConfig,
     CreateSlackChannelConfig, CreateWebhookChannelConfig, CreateWechatChannelConfig,
     EmailBotCredentialSnapshot, LarkCredentialSnapshot, LarkUserAuthSnapshot, ListAgentsRequest,
-    UpdateMessageChannelRequest, UpdateMessageChannelStatusRequest, WechatCredentialSnapshot,
+    ListProjectsRequest, ProjectListItem, UpdateMessageChannelRequest,
+    UpdateMessageChannelStatusRequest, WechatCredentialSnapshot,
 };
 use common::enums::{ChannelStatus, ChannelType};
 
@@ -84,6 +86,7 @@ pub fn FinanceMessageChannelDetail(id: String) -> Element {
     let mut show_edit_modal = use_signal(|| false);
     let mut edit_channel_name = use_signal(String::new);
     let mut edit_agent_id = use_signal(String::new);
+    let mut edit_scope_project = use_signal(String::new);
     let mut edit_credential_id = use_signal(String::new);
     let mut edit_identity_mode = use_signal(String::new);
     let mut edit_open_id = use_signal(String::new);
@@ -147,6 +150,16 @@ pub fn FinanceMessageChannelDetail(id: String) -> Element {
         spawn(async move {
             if let Ok(page) = list_agents(ListAgentsRequest::default()).await {
                 agents.set(page.items);
+            }
+        });
+    });
+
+    // ===== 项目下拉（编辑弹窗「所属项目」用） =====
+    let mut projects = use_signal(Vec::<ProjectListItem>::new);
+    use_effect(move || {
+        spawn(async move {
+            if let Ok(page) = list_projects(ListProjectsRequest::default()).await {
+                projects.set(page.items);
             }
         });
     });
@@ -230,6 +243,7 @@ pub fn FinanceMessageChannelDetail(id: String) -> Element {
             if let Some(c) = &current {
                 edit_channel_name.set(c.channel_name.clone());
                 edit_agent_id.set(c.agent_id.clone().unwrap_or_default());
+                edit_scope_project.set(c.scope_project.clone().unwrap_or_default());
                 // 从嵌套 config 读取
                 let cfg = c.config.as_ref();
                 edit_credential_id.set(
@@ -346,6 +360,7 @@ pub fn FinanceMessageChannelDetail(id: String) -> Element {
             spawn(async move {
                 let channel_name = edit_channel_name();
                 let agent_id = edit_agent_id();
+                let scope_project = edit_scope_project();
                 if channel_name.trim().is_empty() {
                     toast.error("渠道名称不能为空");
                     saving.set(false);
@@ -390,6 +405,12 @@ pub fn FinanceMessageChannelDetail(id: String) -> Element {
                         Some(common::constants::sentinel::CLEAR_FIELD_SENTINEL.to_string())
                     } else {
                         Some(agent_id)
+                    },
+                    // 留空 = 解除项目绑定：提交清除哨兵（None 的协议语义是「不修改」）
+                    scope_project: if scope_project.trim().is_empty() {
+                        Some(common::constants::sentinel::CLEAR_FIELD_SENTINEL.to_string())
+                    } else {
+                        Some(scope_project)
                     },
                     channel_type: None,
                     channel_name: Some(channel_name),
@@ -549,6 +570,7 @@ pub fn FinanceMessageChannelDetail(id: String) -> Element {
         .and_then(|r| r.as_ref().err())
         .map(|e| format!("加载失败: {}", e));
     let agents_list = agents.read().clone();
+    let projects_list = projects.read().clone();
     let credentials_list = lark_credentials.read().clone();
     let wechat_credentials_list = wechat_credentials.read().clone();
     let email_credentials_list = email_credentials.read().clone();
@@ -976,6 +998,26 @@ pub fn FinanceMessageChannelDetail(id: String) -> Element {
                                 }
                                 label { class: "label",
                                     span { class: "label-text-alt text-base-content/60", "留空保存即解除与 Agent 的绑定关系" }
+                                }
+                            }
+                            div { class: "form-control w-full",
+                                label { class: "label",
+                                    span { class: "label-text font-medium", "所属项目（项目群渠道）" }
+                                }
+                                select { class: "select select-bordered hud-input w-full", value: "{edit_scope_project}",
+                                    onchange: move |e| edit_scope_project.set(e.value()),
+                                    option { value: "", "不绑定（通用渠道，所有项目）" }
+                                    for project in projects_list.iter() {
+                                        option {
+                                            key: "{project.id}",
+                                            value: "{project.id}",
+                                            selected: edit_scope_project() == project.id.clone(),
+                                            "{project.name}"
+                                        }
+                                    }
+                                }
+                                label { class: "label",
+                                    span { class: "label-text-alt text-base-content/60", "留空保存即解除项目绑定（回到通用渠道）" }
                                 }
                             }
                             if ct == ChannelType::Lark {
