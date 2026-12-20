@@ -56,7 +56,7 @@
 | [ai-orz-ontology.html](./ai-orz-ontology.html) | 组件级 | 受控词表 TBox + 属性定义与门闩 + 骨架三元组 + 漂移与有效性治理（口径与现网 `get_ontology_drift_dashboard` / `get_property_effectiveness` 同源） | 读侧链路 / 写入门闩 / 治理面 | 00-总览与架构 |
 | [ai-orz-org-federation.html](./ai-orz-org-federation.html) | 组件级 | 多级组织 + UserRole 并查集继承 + JWT 双模式 + 身份凭证 + 配对码建联与跨组织签名 | 组织与角色 / 认证与凭证 / 联邦组网 | 01-组织与权限 |
 | [ai-orz-task-project.html](./ai-orz-task-project.html) | 组件级 | TaskStatus 六态（含 PendingReview=5）+ 验收闭环 + dependencies DAG（`DependencyReadiness` 单一口径：pending/stale 分箱，创建时未就绪不派发、就绪后按任务去重补发）+ execution_plan / result 增量 + Project 五字段注入 + `projects.kind` 项目类型字段（创建时定、更新接口不改，停滞巡检与专注工作区判据一律按 kind，不再靠名字前缀 / tag 猜）；入口先做承接 Agent 存在性校验（拒绝即零落库）；唤醒门闩判定外置成策略脚本（缺失或出错一律放行并告警）；看板/工作台落 `frontend/src/pages/workspace/`（三栏布局 + 固定席位场，`WorkspaceView` 四变体）| 任务状态机 / DAG 与唤醒 / 项目聚合 | 05-任务与项目 |
-| [ai-orz-messaging.html](./ai-orz-messaging.html) | 组件级 | 渠道入站归一化 → 路由策略（含回复仲裁与协作压力）→ 入站过滤（规则门 + 小脑相关性门，渠道无关）→ MessageDomain（builder / delivery）→ 出站媒体分类（MIME 单点判定 / 超限跳过）→ 附件字节流与正文引用 → DAL/DAO → SSE 与唤醒；读侧收窄一律下推 SQL（对话页左栏项目列表同口径：类型 + 状态过滤与分页全部下推，前端筛会让分页与总数失真）· 语音消息一等类型 Audio（必须且只能带 1 个音频附件 + 正文 1 条音频引用，不归一为 Mixed；入站不自动 ASR，平台自带转写是免费元数据；仅唯一附件是语音才按 Audio 提交）· **消息 SSE 增量更新**（`message_update` 判别位分流 → 按 `target_id` 递增 revision → 气泡重拉附件详情，写入即上屏；best-effort，轮询兜底）| 入站与路由 / 编排与投递 / 存储与唤醒 | 04-对话与消息 |
+| [ai-orz-messaging.html](./ai-orz-messaging.html) | 组件级 | 渠道入站归一化 → 路由策略（含回复仲裁与协作压力）→ 入站过滤（规则门 + 小脑相关性门，渠道无关）→ MessageDomain（builder / delivery）→ 出站媒体分类（MIME 单点判定 / 超限跳过）→ 附件字节流与正文引用 → DAL/DAO → SSE 与唤醒；读侧收窄一律下推 SQL（对话页左栏项目列表同口径：类型 + 状态过滤与分页全部下推，前端筛会让分页与总数失真）· 语音消息一等类型 Audio（必须且只能带 1 个音频附件 + 正文 1 条音频引用，不归一为 Mixed；入站不自动 ASR，平台自带转写是免费元数据；仅唯一附件是语音才按 Audio 提交）· **消息 SSE 增量更新**（`message_update` 判别位分流 → 按 `target_id` 递增 revision → 气泡重拉附件详情，写入即上屏；best-effort，轮询兜底）· 语音转写 `description` 划区（人工说明 + `[语音转写]` 段）+ `listen_audio` 缓存复用（`force` 才重听）+ 资源行注入转写全文（正文已含则只指路）| 入站与路由 / 编排与投递 / 存储与唤醒 | 04-对话与消息 |
 | [ai-orz-a2a.html](./ai-orz-a2a.html) | 组件级 | Agent Card + JSON-RPC 四方法 + 协议映射与回调 + 30s 轮询兜底 + 联邦签名 | 协议入口 / 结果与兜底 / 联邦与长连接 | 07-外部Agent(A2A) |
 | [ai-orz-search.html](./ai-orz-search.html) | 组件级 | FTS5 全文 + 向量检索 + 图谱遍历三路召回 + 属性精确过滤 + `ids` 直取与 `include_retired` / `include_history` 受控出口 + 融合排序唯一入口与种子推荐双路径 | 工具入口 / 三路召回 / 存储面 | 08-搜索 |
 | [ai-orz-stats.html](./ai-orz-stats.html) | 组件级 | 业务事件 → AOP 同步消费 → 四类指标落库（含按时序桶的耗时统计）→ 采集器落 pkg/stats/runtime（全局单例，handler 直读）→ 监控 API 与看板 | 采集 / 聚合 / 读取与看板 | 09-统计与监控 |
@@ -65,7 +65,7 @@
 | [ai-orz-infra.html](./ai-orz-infra.html) | 组件级 | 配置 → 连接池与迁移 → 路径与 JSONL（pkg/jsonl：writer + sidecar）→ 向量重建三档 → 后台任务 → 打包发布 | 启动与配置 / 运行期资源 / 构建与发布 | 12-基础设施与部署 |
 | [ai-orz-data-model.html](./ai-orz-data-model.html) | ER 图（表级） | 三族九表：身份 / 工作 / 知识图谱，字段取自现网 SQLite schema（`projects` 含 `kind` 项目类型列：`normal` / `reflex`；`agents` 增 cerebellum_provider_id / ear_provider_id / mouth_provider_id 三列：器官 provider 绑定，NULL 跟随全局默认）| 身份与组织 / 任务与消息 / 知识图谱三件套 | 13-数据模型 |
 | [ai-orz-testing.html](./ai-orz-testing.html) | 组件级 | fmt / clippy / test / docs_lint / inline-test-lint 五道门禁 + 护栏用例 | 门禁组合 / 测试分层 / 文档与索引 | 14-测试 |
-| [ai-orz-voice-call.html](./ai-orz-voice-call.html) | 组件级 | 语音五官：耳朵听（ASR 字节嗅探）· 嘴巴说（TTS SSE 分块）· 通话=专注项目下的新任务（一次点击整链 / 上行只发二进制 / 声音开关走 GainNode）· 资源生命周期托管（WS + 周期器 + SSE 统一走 hooks 基建）· **语音面板只对 `call:` 场景可见**（专注 `reflex:` 保留文字输入区），场景快捷按钮态按运行时 mode 校正 · **器官即工具**：耳朵 `listen_audio`（转写回写附件 description，来源 asr）· 嘴巴 `speak_text`（落 mp3 附件，朗读文本写 description，来源 tts）· 器官绑定 ear·mouth provider + 标准音色档位 `VoiceStyle`（协议层 `resolve_tts_voice` 翻译）· 语音消息一等类型 `Audio`（60 秒 / 仅一个音频附件）| 通话主链路 / 音频数据面 / 资源生命周期 | 11-前端应用 |
+| [ai-orz-voice-call.html](./ai-orz-voice-call.html) | 组件级 | 语音五官：耳朵听（ASR 字节嗅探）· 嘴巴说（TTS SSE 分块）· 通话=专注项目下的新任务（一次点击整链 / 上行只发二进制 / 声音开关走 GainNode）· 资源生命周期托管（WS + 周期器 + SSE 统一走 hooks 基建）· **语音面板只对 `call:` 场景可见**（专注 `reflex:` 保留文字输入区），场景快捷按钮态按运行时 mode 校正 · **器官即工具**：耳朵 `listen_audio`（转写回写附件 description，来源 asr）· 嘴巴 `speak_text`（落 mp3 附件，朗读文本写 description，来源 tts）· 器官绑定 ear·mouth provider + 标准音色档位 `VoiceStyle`（协议层 `resolve_tts_voice` 翻译）· 语音消息一等类型 `Audio`（60 秒 / 仅一个音频附件）· 转写划区（`description` = 人工说明 + `[语音转写]` 段）+ `listen_audio` 缓存复用（`force=true` 才重听）+ 资源行注入转写全文（正文已含则只指路）| 通话主链路 / 音频数据面 / 资源生命周期 | 11-前端应用 |
 
 ## 三、阅读顺序
 
@@ -1985,3 +1985,71 @@ frontend 几何：`properCrossings=0 / resolvedCrossovers=1 / maxBends=3 / route
 **既有腐坏登记（本轮逐张实测更正）**
 - ⚠️ **仍在**：20 张中 **18 张** evidence `revision` 不在 `origin/main` 祖先链上（逐张 `git merge-base --is-ancestor` 实测：只有 `ontology` / `search` 两张在 main 上；非本批引入。上一节记的「17 张」按同一判据复核应为 18，此行为更正）。本轮刷的两张 `revision` 指到 `a6a9bd0b`（PR #33 分支已推送 HEAD）。
 - **本轮新 `revision` = `a6a9bd0babc2e5c205441054ff58a2696497e3a2`**。
+
+### 2026-12-20 增量同步（第 3 批：voice-call / messaging 2 张重渲染，revision → `94462602`）
+
+**判图基数**：`git diff --no-renames --name-only a7637dba..HEAD` = **17 条**（本批 = AMan 未提交的本地改动，已由我方代提交为 `94462602`：语音转写缓存复用 + description 划区 + 资源行注入全文）；PR 全量 `origin/main...HEAD` = **135 条**（`--no-renames`）。20 张全量重判（**不继承上一轮结论**），求交取每张图内嵌 `archify-source-evidence-data` 的 `nodes{}` 展开路径集 ∩ 上述 17 条。
+
+**逐图判定（touched>0 全列；touched=0 的 16 张见下表，均给领域理由）**
+
+| 图 | touched | 档位 | 一句话理由 |
+|---|---:|---|---|
+| ai-orz-messaging.html | 2 | **真需刷** | 命中 `src/producer/message_channel.rs`（平台自带转写改走 `from_voice_transcript_merged` 写 `[语音转写]` 段）、`src/service/domain/runtime/awakening.rs`（资源行注入转写全文 / 正文已含则只指路）。本批在消息域**新增一条完整机制**：description 划区 + listen_audio 缓存复用 + 资源行注入全文，加了第 14 张卡 |
+| ai-orz-voice-call.html | 0 | **真需刷**（touched=0 两问命中） | 两问：① 本批重写的正是该图第 8 张卡「耳朵 / 嘴巴是器官，也是工具」所讲的那条线 —— `listen_audio` 的缓存复用与回写口径（`voice_transcript()` / `from_voice_transcript_merged`）、`description` 划区；② evidence revision `35d825c4` 距 HEAD 9 笔。该图 `nodes{}` 里没有 `listen_audio.rs`（它在 `handlers/voice/` 未入该图 nodes），求交必然为 0 ⇒ 靠两问命中。刷：第 8 张卡 +2 条、subtitle +1 句 |
+| ai-orz-aop.html | 1 | 抽象层不符 | 命中 `message_channel.rs` 的 `channel` 节点（AOP 的 5s tick 生产者）—— 该图讲框架层（六 Trait + Registry + 消费者注册数 22），本批改的是 producer 内部的转写写入格式，框架与注册数未变 |
+| ai-orz-architecture.html | 1 | 抽象层不符 | 命中 `awakening.rs`（`runtime` 节点）—— 容器级总图；本批只在 `resolve_message_resources` 里改资源行文案与注入内容，分层 / 依赖方向 / 容器清单零变更 |
+| ai-orz-think-path.html | 1 | 抽象层不符 | 同上，命中 `awakening.rs` —— 两阶段唤醒 / 七相位 / 三层预算 / 落盘链零变更；`think-path` 的卡片从不讲附件资源行（grep 0 命中「附件」「资源行」） |
+| ai-orz-frontend.html | 0 | 不刷 | 本批改的前端文件 `components/chat/voice_message.rs`、`components/markdown.rs`、`utils/transcript.rs` 不在该图 `nodes{}` 里（该图 19 个节点是页面级骨架：`chat.rs` / `agent_detail.rs` / `workspace/mod.rs`…）；语音气泡图注只取转写段属组件内部展示细节。revision `a6a9bd0b` 距 HEAD 3 笔 |
+| ai-orz-data-model.html | 0 | 不刷 | 本批无 DDL —— `description` 是既有 TEXT 列，划区只是内容约定，不是表结构变更（revision `a4a3e46a` 距 HEAD 7 笔，上一批刷的） |
+| ai-orz-memory.html | 0 | 不刷 | 记忆分层 / JSONL / 沉淀零变更 |
+| ai-orz-task-project.html | 0 | 不刷 | 任务状态机 / DAG / 制品聚合零变更（产物转写只改 `description` 文本） |
+| ai-orz-ontology.html | 0 | 不刷 | TBox / 词表 / 漂移治理零变更（词表本轮未变） |
+| ai-orz-search.html | 0 | 不刷 | 三路召回 / 属性过滤零变更 |
+| ai-orz-org-federation.html | 0 | 不刷 | 组织 / 角色继承 / 双模式认证 / 联邦签名零变更 |
+| ai-orz-testing.html | 0 | 不刷 | 五道门禁判据与 Makefile 零变更（新增的是单测断言本身） |
+| ai-orz-tools.html | 0 | 不刷 | 工具壳三协议 / 凭据契约 / 动态注入零变更（`ListenAudioRequest.force` 入参在 `common::api`，不进该图 nodes） |
+| ai-orz-tool-context.html | 0 | 不刷 | 身份注入链零变更 |
+| ai-orz-a2a.html | 0 | 不刷 | A2A 协议面零改动（dist=37） |
+| ai-orz-infra.html | 0 | 不刷 | 配置 / 迁移 / 打包零变更（dist=26） |
+| ai-orz-reflex.html | 0 | 不刷 | 四档阶梯 / 对局变量零变更（dist=21） |
+| ai-orz-schedule.html | 0 | 不刷 | cron / 触发 / 留痕零变更（dist=22） |
+| ai-orz-stats.html | 0 | 不刷 | 指标采集零变更（dist=26） |
+
+**改动明细（语义增量，不是纯文案）**
+- **messaging**：`meta.subtitle` 追加「；语音转写：description 划区（人工说明 + `[语音转写]` 段）+ listen_audio 缓存复用（force 才重听）+ 资源行注入转写全文（正文已含则只指路）」；**新增第 14 张卡**「语音转写：description 划区 + 缓存复用 + 资源行注入全文（本批新增）」5 条（`models/transcript.rs` 单一判据 / `force` 默认 false 缓存复用 / 平台转写统一写段 / 资源行注入全文与去重 / 前端 `voice_transcript_text` 只取转写段）；组件 19 / 连线 21 / 视图 3 零变更
+- **voice-call**：`meta.subtitle` 追加「；转写划区（description = 人工说明 + `[语音转写]` 段）· listen_audio 缓存复用（force 才重听）· 资源行注入转写全文（正文已含则只指路）」；第 8 张卡「耳朵 / 嘴巴是器官，也是工具」**+2 条**（转写划区 + 缓存复用）；组件 19 / 连线 22 / 卡片 8 / 视图 3 零变更
+
+**几何指标与基线逐项对照（新产物对旧产物）**
+| 指标 | voice-call 旧 → 新 | messaging 旧 → 新 |
+|---|---|---|
+| properCrossings | 0 → 0 | 0 → 0 |
+| maxBends | 2 → 2 | 2 → 2 |
+| routesOverSuggestedBends | 0 → 0 | 0 → 0 |
+| maxStretch | 1.195 → 1.195 | 1 → 1 |
+| minSegmentPx | 24 → 24 | 55 → 55 |
+| minInteriorSegmentPx | 123 → 123 | 157 → 157 |
+| ambiguousCorridors | 0 → 0 | 0 → 0 |
+| desktopReadabilityIssues | 0 → 0 | 0 → 0 |
+
+两张全部逐项相等 ⇒ 语义变更零几何代价。体积：voice-call 879,348 → **880,316** B（sha256 `b140fbc5b16c3e06`，前 16 位）；messaging 879,322 → **881,339** B（`9d5c04a1c81224b2`）。
+
+**母本对齐（本轮关键，逐张实测）**
+- **messaging**：`diagrams-sync-r58/messaging/candidate.json` 原样重编译与 `HEAD:docs/diagrams/ai-orz-messaging.html` `cmp` **逐字节一致** ⇒ 母本没落后，可直接改字段。
+- **voice-call**：`diagrams-sync-r57/voice-call/candidate.json` 原样重编译与 `HEAD:docs/diagrams/ai-orz-voice-call.html` `cmp` **逐字节一致** ⇒ 母本没落后，可直接改字段。
+- 新母本存 `diagrams-sync-r59/{voice-call,messaging}/candidate.json`。
+
+**门禁（本地实测 exit code）**
+- 两张 `archify validate --repo-root` → 0（各 9 artifact checks、composition showcase 0 errors / 0 warnings）
+- 两张 `archify finalize --browser-check --out-dir diagrams-sync-r59/<图>/fin1` → 0（validate / deliver / check / browser-check 四道 pass，diagnostics = 0）
+- 装产物后 `archify check docs/diagrams/ai-orz-*.html --json` → 0（ok=true，两张）
+- `docs/diagrams/*.json` 收据实测 **0**
+- 代码笔门禁：fmt-check ✓ / clippy -D warnings ✓ / clippy-fe (wasm32) ✓ / dx check ✓（pre-push 四项全绿）；`make docs-lint` → 732 files, 0 violations；`python3 tools/wiki_index.py --check` → OK（688 篇，15 模块）
+
+**入口三处已同步**：`docs/diagrams/README.md`（2 条清单行 + 本节）、`docs/ARCHITECTURE.md`（2 行导航 + 2 行图清单）、`docs/index.html`（2 张卡片 desc + articles 十三篇链接）。
+
+**文章同步**：新增 `docs/articles/12-listen-once.md`（《听过的话不必再听：转写是缓存，description 要划区》，轴＝怎么交流）；`docs/articles/README.md` 总纲「人如何交流」轴表 +1 行、篇目表 +1 行；`docs/index.html` 文章节 12 → 13 条、两句「十二篇」→「十三篇」。
+
+**未做人眼视觉复核**：以上结论全部来自自动几何度量与门禁 exit code。
+
+**既有腐坏登记**：20 张中 18 张 evidence `revision` 不在 `origin/main` 祖先链上（既有，非本批引入；只有 `ontology` / `search` 在 main）。本轮刷的两张 `revision` 指到 `94462602`（PR #33 分支已推送 HEAD）。
+- **本轮新 `revision` = `9446260263d1b90c538393d79dbd61748047f079`**。
