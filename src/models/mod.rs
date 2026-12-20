@@ -28,6 +28,7 @@ pub mod senses;
 pub mod skill;
 pub mod task;
 pub mod tool;
+pub mod transcript;
 pub mod user;
 pub mod user_credential;
 pub mod vector;

@@ -25,6 +25,7 @@ pub mod sse_events;
 pub mod status;
 pub mod think_path_graph;
 pub mod time;
+pub mod transcript;
 
 // 重新导出所有公共 API，保持向后兼容（use crate::utils::xxx 不变）
 pub use avatar::*;

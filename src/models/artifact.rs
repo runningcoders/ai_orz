@@ -209,6 +209,13 @@ impl Artifact {
     }
 }
 
+// 语音转写段的拆分/合并已下沉到 `models::transcript`，附件与产物共用同一判据。
+// 保留旧 API 名，产物侧调用方与测试无需改动。
+pub use crate::models::transcript::{
+    TRANSCRIPT_MARKER as ARTIFACT_TRANSCRIPT_MARKER, merge_transcript as merge_artifact_transcript,
+    transcript_from_description,
+};
+
 impl ArtifactPo {
     /// Create a new project-level artifact (not associated with any task).
     pub fn new_project(
@@ -576,5 +583,54 @@ mod tests {
     fn resolve_file_abs_path_rejects_remote_url() {
         let po = sample(ArtifactSourceType::RemoteUrl, "a.md");
         assert!(po.resolve_file_abs_path(&base()).is_err());
+    }
+
+    /// 无 `[语音转写]` 标记的描述不是转写，不得被当作缓存复用。
+    #[test]
+    fn transcript_from_description_rejects_plain_description() {
+        assert_eq!(transcript_from_description("演示音频，点击播放"), None);
+        assert_eq!(transcript_from_description(""), None);
+    }
+
+    /// 纯转写段 / 人工说明后追加的转写段都要完整提取（不截断）。
+    #[test]
+    fn transcript_from_description_extracts_full_text() {
+        let full = "你好，这是第一段很长很长的转写内容，没有任何截断。".repeat(20);
+        assert_eq!(
+            transcript_from_description(&format!("[语音转写] {full}")),
+            Some(full.as_str())
+        );
+        assert_eq!(
+            transcript_from_description(&format!("演示音频\n\n[语音转写] {full}")),
+            Some(full.as_str())
+        );
+    }
+
+    /// 写入永远带标记（空说明也有），重复写入同一段返回 `None`。
+    #[test]
+    fn merge_artifact_transcript_always_marks_and_dedups() {
+        assert_eq!(
+            merge_artifact_transcript("", "你好"),
+            Some("[语音转写] 你好".to_string())
+        );
+        assert_eq!(
+            merge_artifact_transcript("演示音频", "你好"),
+            Some("演示音频\n\n[语音转写] 你好".to_string())
+        );
+        assert_eq!(
+            merge_artifact_transcript("演示音频\n\n[语音转写] 你好", "你好"),
+            None
+        );
+        assert_eq!(merge_artifact_transcript("演示音频", "   "), None);
+    }
+
+    /// force 重听更新转写：替换旧段而非叠加两段，否则缓存会读出脏拼接文本。
+    #[test]
+    fn merge_artifact_transcript_replaces_old_segment_on_force_relisten() {
+        let first = merge_artifact_transcript("演示音频", "旧转写").unwrap();
+        let second = merge_artifact_transcript(&first, "新转写").unwrap();
+        assert_eq!(second, "演示音频\n\n[语音转写] 新转写");
+        assert_eq!(transcript_from_description(&second), Some("新转写"));
+        assert!(!second.contains("旧转写"));
     }
 }

@@ -3,8 +3,10 @@
 //! 展示口径与图片附件对齐：
 //! - 音频附件 → 原生 `<audio controls>`（`/file` 原始字节流）
 //! - 转写文本以附件 `description` 为事实源（与图片摘要同字段、同图注位置），
-//!   挂载时经 `get_attachment` 拉取；发送/入站不自动转写，Agent 调 `listen_audio`
-//!   按需回写摘要前摘要为空，仅展示播放器；正文自带转写（渠道平台转写）时为兜底副本。
+//!   挂载时经 `get_attachment` 拉取；description 划区为「人工说明 + `[语音转写]` 段」，
+//!   气泡只取转写段，不展示人工说明与标记（历史无标记数据整段兼容）。
+//!   发送/入站不自动转写，Agent 调 `listen_audio` 按需回写；回写前仅展示播放器，
+//!   正文自带转写（渠道平台转写）时为兜底副本。
 //!
 //! 附件摘要更新后气泡自动生效，同时不因首屏请求失败而丢文字。
 
@@ -15,6 +17,7 @@ use crate::components::collapsible_content::CollapsibleContent;
 use crate::components::markdown::MarkdownRenderer;
 use crate::store::message_updates::{message_update_revision, use_message_updates};
 use crate::utils::file::format_file_size;
+use crate::utils::transcript::voice_transcript_text;
 
 /// 拉取到的语音附件元信息快照
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -67,7 +70,7 @@ pub fn VoiceMessageBody(
                     return;
                 };
                 meta.set(Some(VoiceAttachmentMeta {
-                    description: detail.description.trim().to_string(),
+                    description: voice_transcript_text(&detail.description).to_string(),
                     size: detail.size,
                 }));
             });

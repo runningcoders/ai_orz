@@ -35,6 +35,7 @@ use crate::store::directory::Directory;
 use crate::utils::doc_link::DocRenderContext;
 use crate::utils::mention::{AttachmentMeta, transform_mentions};
 use crate::utils::message::NameMap;
+use crate::utils::transcript::voice_transcript_text;
 use common::markdown_protocol::extract_refs;
 
 /// 容器 ID 自增序号（同页多实例互不干扰）
@@ -172,7 +173,13 @@ pub fn MarkdownRenderer(
                     // 「已尝试」防重试风暴，又让渲染侧落到文件 chip 而不是裂图。
                     let meta = match get_attachment(&id).await {
                         Ok(detail) => AttachmentMeta {
-                            description: detail.description.trim().to_string(),
+                            // 音频附件的 description 已划区：只取转写段，别把人工说明
+                            // 与标记显示到 figcaption / chip 上；其他类型保持原样。
+                            description: if detail.mime_type.starts_with("audio/") {
+                                voice_transcript_text(&detail.description).to_string()
+                            } else {
+                                detail.description.trim().to_string()
+                            },
                             mime_type: detail.mime_type,
                             original_name: detail.original_name,
                         },

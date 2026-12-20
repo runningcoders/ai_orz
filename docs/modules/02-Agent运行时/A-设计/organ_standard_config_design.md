@@ -8,7 +8,10 @@ scope:
 - common/src/enums/voice_style.rs
 - common/src/api/agent.rs
 - common/src/api/voice.rs
+- common/src/constants/message.rs
 - src/models/agent.rs
+- src/models/artifact.rs
+- src/models/transcript.rs
 - src/models/senses.rs
 - src/service/domain/senses.rs
 - src/service/dal/senses.rs
@@ -21,6 +24,7 @@ scope:
 - src/pkg/provider/mod.rs
 - src/pkg/voice_session.rs
 - src/pkg/agent_runtime_state.rs
+- src/service/domain/runtime/awakening.rs
 - src/handlers/voice/
 - src/handlers/hr/agent/update_agent.rs
 - src/producer/message_channel.rs
@@ -37,6 +41,8 @@ scope:
 - frontend/src/components/chat/message_bubble.rs
 - frontend/src/utils/message.rs
 - frontend/src/utils/sse_events.rs
+- frontend/src/utils/transcript.rs
+- frontend/src/components/markdown.rs
 - frontend/src/store/message_updates.rs
 - frontend/src/pages/message/chat.rs
 - frontend/src/pages/workspace/feed.rs
@@ -123,17 +129,19 @@ Agent 的器官（大脑/小脑/耳朵/嘴巴）通过 provider 绑定选模型�
 - **入站语音消息形态**：producer 以 `MessageType::Audio` 提交（**不归一为 `Mixed`**）——
   语音是一等消息类型，播放交互与普通混排正文不同。音频上传为附件，`content` 仅为
   音频附件引用 `[音频名](attachment:id)`（**第一个 attachment 引用即语音音频**）与可选附言；
-  producer **不自动调用 ASR**。仅当渠道自带转写（`platform_transcript`）非空时才把转写写入
-  附件 `description`（与图片摘要同字段，`description_source=DESCRIPTION_SOURCE_ASR`）并以
-  `[语音转写] …` 前置进正文；没有平台转写时 `description` 留空，由 Agent 需要时调用
+  producer **不自动调用 ASR**。仅当渠道自带转写（`platform_transcript`）非空时才把转写
+  以 `[语音转写]` 段写入附件 `description`（与图片摘要同字段，`description_source=DESCRIPTION_SOURCE_ASR`）
+  并以 `[语音转写] …` 前置进正文；没有平台转写时 `description` 留空，由 Agent 需要时调用
   `listen_audio` 工具按需听取并回写（见下文「器官即工具」）。投递域只把 `Text` 按资源引用
   升级为 `Mixed`，`Audio` 原样落库。前端按 `Audio` 走专用语音气泡（共享组件
-  `VoiceMessageBody`：原生音频播放器 + 拉取附件 `description` 作图注，尚无摘要时仅展示
-  播放器；`voice_message_view` 统一拆解并兼容历史存量 `content=附件 id` + `file_meta` 形态）。
+  `VoiceMessageBody`：原生音频播放器 + 拉取附件 `description` 作图注；划区后经
+  `utils::transcript::voice_transcript_text` 只取 `[语音转写]` 段，不把人工说明和标记显示
+  给用户，历史无标记整段兼容；尚无摘要时仅展示播放器；`voice_message_view` 统一拆解并
+  兼容历史存量 `content=附件 id` + `file_meta` 形态）。
   Markdown 资源层对任意 `attachment:` 引用按 MIME 分派：位图出
-  `<figure><img><figcaption>`、音频出 `<figure><audio><figcaption>`（摘要与图片同字段同图注
-  口径）、其余文件出下载 chip。`Mixed` 只留给真正的图文/多资源混排（如文本里夹一段 mp3
-  附件 + 提示词）。
+  `<figure><img><figcaption>`、音频出 `<figure><audio><figcaption>`（音频附件图注同样只取
+  转写段；其余摘要与图片同字段同图注口径）、其余文件出下载 chip。`Mixed` 只留给真正的
+  图文/多资源混排（如文本里夹一段 mp3 附件 + 提示词）。
 - **输入框语音消息录制**：共享输入区（`ChatInputArea`）麦克风按钮经
   `components/voice/runtime.rs::ClipRecorder`（`web_sys` 音频 API 唯一落点）整段录制，
   停止后由 `hooks/use_voice_message.rs` 以普通附件上传（`purpose=message`）；Blob type 显式
@@ -162,20 +170,46 @@ Agent 的器官（大脑/小脑/耳朵/嘴巴）通过 provider 绑定选模型�
 `agent_id` 指定器官，空则回落全局默认）。工具调用默认取调用上下文里的 `ctx.agent_id()`。
 
 - **耳朵 `listen_audio`**（`src/handlers/voice/listen_audio.rs`，POST `/api/v1/voice/listen`）：
-  接收 `ListenAudioRequest{attachment_id?, artifact_id?, agent_id?}`，`attachment_id` /
-  `artifact_id` **二选一**（多余或缺失直接 `InvalidRequest`）：
-  - 附件形态：`get_attachment(include_file_content=true)`（按 `root_user_id == ctx.uid()` 校
-    归属），要求 `FileType::Audio` 且字节非空；经 `senses::transcribe_for(ctx, agent_id, bytes)`
-    调该 Agent 的耳朵（未绑定/失效回落全局默认）做 ASR；成功后
-    `describe_attachment(AttachmentDescriptionUpdate::from_voice_transcript(text))` 把转写写
-    回附件 `description`（`description_source=asr`），摘要回写失败只 warn 不报错。
-  - 产物形态：`artifact_manage().get(ctx, id)`（内部校验项目访问），要求音频产物；按
-    `artifact.resolve_file_abs_path(base_data_path)` 定位（`GeneratedContent` 在 artifacts
-    目录、`Attachment` 来源在附件目录）读盘后 ASR；成功后 `update_artifact(description)`
-    把转写并入已有说明（空描述直接写、非空追加 `[语音转写]` 段落、已含转写不重写；
-    ArtifactPo 无 `description_source` 字段）。读盘/类型不符均 `InvalidRequest`。
+  接收 `ListenAudioRequest{attachment_id?, artifact_id?, agent_id?, force?}`，`attachment_id` /
+  `artifact_id` **二选一**（多余或缺失直接 `InvalidRequest`）；`force` 默认 false。
+  - **缓存复用（默认）**：目标已有转写且 `force != true` 时直接返回已存转写段、跳过 ASR——
+    附件走 `AttachmentPo::voice_transcript()`（优先取 `[语音转写]` 段；历史无标记且
+    `description_source='asr'` 的整段也算转写），产物走 `models::transcript::transcript_from_description`
+    （`models::artifact` 保留同名 re-export 兼容旧调用）。这样意图识别阶段与正式唤醒阶段
+    对同一段音频的两次调用，只有第一次产生真实 ASR。仅当转写不准或需换模型重听时才传
+    `force=true` 强制重听并替换。命中缓存的响应 `sentences` 为整段唯一句、
+    `description_updated=false`（不再推 SSE）。
+  - 附件形态（未命中缓存）：`get_attachment(include_file_content=true)`（按
+    `root_user_id == ctx.uid()` 校归属），要求 `FileType::Audio` 且字节非空；经
+    `senses::transcribe_for(ctx, agent_id, bytes)` 调该 Agent 的耳朵（未绑定/失效回落全局
+    默认）做 ASR；成功后 `describe_attachment(AttachmentDescriptionUpdate::from_voice_transcript_merged(...))`
+    把转写写回附件 `description` 的 `[语音转写]` 段（`description_source=asr`）：**人工说明保留、
+    只替换转写段**，并继承原有 `usage` / `description_model` / `description_message_id`，
+    `force=true` 重听不会冲掉先前 `save_attachment_description` 写下的内容；回写失败只 warn 不报错。
+  - 产物形态（未命中缓存）：`artifact_manage().get(ctx, id)`（内部校验项目访问），要求音频
+    产物；按 `artifact.resolve_file_abs_path(base_data_path)` 定位（`GeneratedContent` 在
+    artifacts 目录、`Attachment` 来源在附件目录）读盘后 ASR；成功后 `update_artifact(description)`
+    把转写并入已有说明（`models::transcript::merge_transcript`：一律带 `[语音转写]` 标记——
+    空描述直接写、非空保留说明并替换转写段、已含同一段不重写；ArtifactPo 无
+    `description_source` 字段，靠标记判定是否已转写）。读盘/类型不符均 `InvalidRequest`。
   - 响应 `ListenAudioResponse{text, sentences, description_updated}`；`description_updated=false`
-    表示转写成功但摘要回写未成功。
+    在首次转写时表示摘要回写未成功，在缓存命中时表示无需回写。
+- **description 划区（单一判据）**：附件与产物共用 `src/models/transcript.rs`——
+  `TRANSCRIPT_MARKER="[语音转写]"`、`split_description()` 拆「人工说明 + 转写段」、
+  `transcript_from_description()` 提取、`merge_transcript()` 合并（保留人工说明、替换旧段）。
+  平台自带转写入站时也走 `from_voice_transcript_merged("", "", transcript)` 写同一格式。
+- **资源行完整注入**：唤醒的资源行（`runtime::awakening::resolve_message_resources`）对
+  音频附件经 `AttachmentPo::voice_transcript()` 取转写段、对含转写段的音频产物经
+  `transcript_from_description()` 取转写段，注入「语音转写全文：{完整转写}」，**不截断**、
+  **不带人工说明**——转写段本身就是完整事实源，截到 64 字只会让模型误判内容不全而重复听写。
+  其余附件/产物摘要仍按 64 字截断（图片/文档描述冗长）。
+  **去重**：平台自带转写在入站时既写正文 `[语音转写] …`、又写附件 description 转写段，正文已含全文；
+  资源行用「正文是否包含转写段全文」判定，命中则只给「转写见消息正文（无需再听）」轻
+  提示、不重复注入——避免同一段转写正文一遍、资源行一遍白占 token。听写补的转写正文里没有，
+  仍注入全文（去重不误伤这条路径；补充输入附件无 message 上下文，按未命中处理）。
+  引导词明确：资源行已带「语音转写全文」或正文已带 `[语音转写]` 都直接用、无需重复
+  `listen_audio`；仅转写不准才 `force=true` 重听；普通摘要需全文用 `get_attachment`
+  （返回完整 description）。勿依赖截断预览拼全文——它是导航提示，不是内容载体。
 - **嘴巴 `speak_text`**（`src/handlers/voice/speak_text.rs`，POST `/api/v1/voice/speak`）：
   接收 `SpeakTextRequest{text, agent_id?}`；`text` trim 非空、需 `ctx.uid()`；经
   `senses::mouth_for(ctx, agent_id)` 装配 TtsDao 并 `synthesize` 拼接全流；产物音频落为
@@ -217,9 +251,11 @@ Agent 的器官（大脑/小脑/耳朵/嘴巴）通过 provider 绑定选模型�
 - `Senses` 不持有 DAO，DAO 构造点仍在 `SensesDal::mouth_dao`；语音会话运行态复用既有
   `AgentRuntimeStateManager` 载体，不新建进程级静态注册表。
 - 语音转写口径：附件 `description` 是事实源（图注展示 / 检索复用），不新增独立语音字段
-  或附件专用表。转写不再发生在发送/入站链路：正文 `[语音转写]` 只来自渠道自带转写；
-  `listen_audio` 工具按需 ASR 并回写附件 `description`（`from_voice_transcript`，来源
-  `asr`），`speak_text` 产出的音频附件写朗读文本（`from_speech_text`，来源 `tts`）。
+  或附件专用表；description 统一划区为「人工说明 + `[语音转写]` 段」，只有该段可被
+  `force=true` 重听替换，其他信息（含 usage / model / message_id）不覆盖。转写不再发生
+  在发送/入站链路：正文 `[语音转写]` 只来自渠道自带转写；`listen_audio` 工具按需 ASR 并
+  回写附件转写段（`from_voice_transcript_merged`，来源 `asr`），`speak_text` 产出的音频
+  附件写朗读文本（`from_speech_text`，来源 `tts`）。
 - 发送/入站链路不等待 ASR，无额外同步耗时；器官工具是否被调用由 Agent 自主决定。
   工具调用 ctx 未带 `agent_id` 时回落全局默认器官（不会报错）。
 - 新增 TTS 厂商须同步扩展 `resolve_tts_voice` 分发与厂商音色翻译表

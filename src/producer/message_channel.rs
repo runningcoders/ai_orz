@@ -669,7 +669,11 @@ impl MessageAdapterCallback for MessageChannelProducer {
                     // 平台自带转写写入附件摘要（与图片 description 同字段）；Agent 耳朵
                     // 转写由 `listen_audio` 工具按需写入。写入失败只降级，不阻断入站。
                     if let Some(transcript) = platform_transcript.as_deref() {
-                        let update = AttachmentDescriptionUpdate::from_voice_transcript(transcript);
+                        // 统一写成 `[语音转写]` 段，与耳朵听写回写同格式；新附件
+                        // description 为空，后续 force 重听只替换该段。
+                        let update = AttachmentDescriptionUpdate::from_voice_transcript_merged(
+                            "", "", transcript,
+                        );
                         if let Err(e) = self
                             .finance_domain
                             .attachment_manage()

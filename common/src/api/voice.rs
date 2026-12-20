@@ -353,6 +353,14 @@ pub struct ListenAudioRequest {
     /// 指定使用哪个 Agent 的耳朵（可选；Agent 工具调用省略，默认用调用者自身）。
     #[serde(default)]
     pub agent_id: Option<String>,
+    /// 是否强制重新转写（默认 false = 已有转写直接复用，跳过 ASR）。
+    ///
+    /// 目标的 `description` 已带转写（附件 `description_source='asr'` / 产物含
+    /// `[语音转写]` 段）时，工具默认直接返回缓存文本，不再调用耳朵——避免意图
+    /// 阶段与正式唤醒阶段对同一段音频重复 ASR。确实转写不准、想换模型/重听时
+    /// 才传 `true`。
+    #[serde(default)]
+    pub force: Option<bool>,
 }
 
 /// 耳朵工具响应：转写文本与摘要回写结果。

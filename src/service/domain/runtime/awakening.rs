@@ -14,6 +14,7 @@
 
 use crate::enrich_ctx;
 use crate::models::agent::Agent;
+use crate::models::artifact::transcript_from_description;
 use crate::models::cortex_types::{ImagePart, ToolDescriptor};
 use crate::models::message::Message;
 use crate::models::prompt_builder::{PriorMessageScope, PromptBuilder};
@@ -271,8 +272,9 @@ async fn resolve_message_resources(
     }
 
     let artifact_dal = crate::service::dal::artifact::dal();
+    let body = message.content();
     for att_id in &att_ids {
-        append_attachment_resource(ctx, att_id, "附件", &mut images, &mut lines).await;
+        append_attachment_resource(ctx, att_id, "附件", Some(body), &mut images, &mut lines).await;
     }
     let injected_from = images.len();
     // 与锚点引用去重：同一附件既被锚点引用又被补充消息引用时只注入一次。
@@ -281,7 +283,15 @@ async fn resolve_message_resources(
         if !seen.insert(att_id.clone()) {
             continue;
         }
-        append_attachment_resource(ctx, att_id, "补充输入附件", &mut images, &mut lines).await;
+        append_attachment_resource(
+            ctx,
+            att_id,
+            "补充输入附件",
+            Some(body),
+            &mut images,
+            &mut lines,
+        )
+        .await;
     }
     let injected_images = images[injected_from..].to_vec();
 
@@ -289,7 +299,12 @@ async fn resolve_message_resources(
         match artifact_dal.find_by_id(ctx.clone(), art_id).await {
             Ok(Some(art)) => {
                 let po = &art.po;
-                let desc = prompt_excerpt(&po.description, 64);
+                // 音频产物已转写 → 注入完整转写（不截断）：description 本身就是
+                // 完整事实源，截断只会让 Agent 每个阶段重拉、再调一次耳朵。
+                // 其余产物摘要仍走 64 字截断（图片/文档描述通常冗长，全文会挤占上下文）。
+                let desc = transcript_from_description(&po.description)
+                    .map(|t| t.to_string())
+                    .unwrap_or_else(|| prompt_excerpt(&po.description, 64));
                 lines.push(format!(
                     "产物「{}」 · {} · {desc}",
                     po.name, po.file_meta.0.mime_type
@@ -327,7 +342,8 @@ pub(crate) async fn resolve_injected_images(
     let mut seen = std::collections::HashSet::new();
     for att_id in attachment_ids {
         if seen.insert(att_id.clone()) {
-            append_attachment_resource(ctx, att_id, "补充输入附件", &mut images, &mut lines).await;
+            append_attachment_resource(ctx, att_id, "补充输入附件", None, &mut images, &mut lines)
+                .await;
         }
     }
     (images, lines)
@@ -338,6 +354,7 @@ async fn append_attachment_resource(
     ctx: &RequestContext,
     att_id: &str,
     label: &str,
+    body: Option<&str>,
     images: &mut Vec<ImagePart>,
     lines: &mut Vec<String>,
 ) {
@@ -359,7 +376,7 @@ async fn append_attachment_resource(
     // 历史 octet-stream / image/jpg 靠这里自愈，不必重传。
     let mime = po.effective_mime_type();
     let size = po.size;
-    lines.push(attachment_resource_line_with_label(po, att_id, label));
+    lines.push(attachment_resource_line_with_label(po, att_id, label, body));
     let vision_mime = match image_part_admission(&mime, size, images.len()) {
         Ok(canonical) => canonical,
         Err(reason) => {
@@ -383,11 +400,30 @@ async fn append_attachment_resource(
     }
 }
 
-/// 附件资源行：名称 + id + mime + 大小；已写入摘要时附带截断预览，
+/// 附件资源行：名称 + id + mime + 大小；已写入摘要时附带内容预览，
 /// 让模型能直接判断是否需要重新识别/覆盖，无需额外查询。
 #[cfg(test)]
 fn attachment_resource_line(po: &crate::models::attachment::AttachmentPo, att_id: &str) -> String {
-    attachment_resource_line_with_label(po, att_id, "附件")
+    attachment_resource_line_with_label(po, att_id, "附件", None)
+}
+
+#[cfg(test)]
+fn attachment_resource_line_with_body(
+    po: &crate::models::attachment::AttachmentPo,
+    att_id: &str,
+    body: &str,
+) -> String {
+    attachment_resource_line_with_label(po, att_id, "附件", Some(body))
+}
+
+/// 当前消息正文是否已含这段转写全文。
+///
+/// 平台自带转写（微信/飞书 voice 的 text）在入站时既写正文 `[语音转写] …`、又写
+/// 附件 `description`，两处文本相同；此时资源行再注入一遍全文纯属重复。用「正文
+/// 是否包含 description 全文」作判据，比认来源/前缀更鲁棒：听写补的转写正文里没有，
+/// 仍会注入全文；平台转写正文里已有，则只给轻提示。
+fn transcript_already_in_body(body: Option<&str>, description: &str) -> bool {
+    body.is_some_and(|content| content.contains(description))
 }
 
 /// 带来源标签的资源行：锚点附件写「附件」，补充消息附件写「补充输入附件」
@@ -395,6 +431,7 @@ fn attachment_resource_line_with_label(
     po: &crate::models::attachment::AttachmentPo,
     att_id: &str,
     label: &str,
+    body: Option<&str>,
 ) -> String {
     let mut line = format!(
         "{label}「{}」 (id: {att_id}) · {} · {} 字节",
@@ -404,7 +441,22 @@ fn attachment_resource_line_with_label(
     );
     let description = po.description.trim();
     if !description.is_empty() {
-        line.push_str(&format!(" · 摘要：{}", prompt_excerpt(description, 64)));
+        // 音频 + 已有转写 → 只取转写段注入全文（不截断、不带人工说明）。
+        // 这是模型判断「内容已知、无需再调 listen_audio」的直接依据；截断会让
+        // 每个阶段都只看到 64 字、误以为内容不全而重复听写。
+        let transcript = (po.file_type == common::enums::FileType::Audio)
+            .then(|| po.voice_transcript())
+            .flatten();
+        if let Some(transcript) = transcript {
+            if transcript_already_in_body(body, transcript) {
+                // 平台转写：正文已有全文，资源行只指路，不重复注入。
+                line.push_str(" · 转写见消息正文（无需再听）");
+            } else {
+                line.push_str(&format!(" · 语音转写全文：{transcript}"));
+            }
+        } else {
+            line.push_str(&format!(" · 摘要：{}", prompt_excerpt(description, 64)));
+        }
     }
     line
 }
@@ -810,9 +862,9 @@ fn append_attachment_description_guidance(message: &Message, lines: &mut Vec<Str
             "附件描述与用途要求：每一条资源行里的附件都应补全摘要，便于以后按内容搜索和复用。" ,
             "① 已带「摘要」的附件默认直接复用，不必重复识别；但若结合本次用户文字或上下文判断摘要失准（与实际内容不符、或用途已变化），应重新识别并调用工具 `save_attachment_description` 覆盖。" ,
             "② 没有摘要的附件，识别后调用该工具写入——`attachment_id` 取资源行括号内的 id；`content` 写客观内容描述，`usage` 写结合用户文字推断的用途，`message_id` 填当前消息 ID `{}`；再次调用即覆盖旧值。" ,
-            "③ 按文件类型取信息：图片已内联为视觉输入，可直接看图描述；文本类（md/txt/json/csv/代码等）用 `get_attachment_content` 读内容（仅 UTF-8 文本、上限 64KB）后再写；音频附件用 `listen_audio` 工具听取（`attachment_id` 取资源行括号内的 id），工具会返回转写文本并自动写入附件 `description`，无需再手写摘要；视频/PDF/压缩包及其它二进制文件无法读取内容，也要基于文件名、MIME、大小与用户上下文写客观的可见信息，并在描述里如实说明「内容未能读取」——**禁止凭空编造没有依据的内容**。" ,
+            "③ 按文件类型取信息：图片已内联为视觉输入，可直接看图描述；文本类（md/txt/json/csv/代码等）用 `get_attachment_content` 读内容（仅 UTF-8 文本、上限 64KB）后再写；音频附件的转写若已在消息正文 `[语音转写]` 或资源行「语音转写全文」中给出，那已是完整转写，**直接用它、不要重复调用 `listen_audio`**——工具默认也会返回已保存的转写、不会重复听；只有当你判断转写不准或确实需要重听时，才调用 `listen_audio`（`attachment_id` 取资源行括号内的 id）并传 `force=true` 强制重听，工具会返回新转写并覆盖附件 `description`，无需再手写摘要；视频/PDF/压缩包及其它二进制文件无法读取内容，也要基于文件名、MIME、大小与用户上下文写客观的可见信息，并在描述里如实说明「内容未能读取」——**禁止凭空编造没有依据的内容**。" ,
             "④ 无论哪种类型都尽量把 `content`（描述）和 `usage`（用途）都写上，确实无法判断用途时可留空但描述必填。" ,
-            "需要完整摘要或用途时用 `get_attachment` 查询；`get_attachment_content` 只读文本文件。"
+            "需要完整摘要或用途时用 `get_attachment` 查询（返回完整 description）；`get_attachment_content` 只读文本文件。资源行里的普通摘要可能被截断到 64 字，需要全文一律用 `get_attachment`。"
         ),
         message.po.id
     ));

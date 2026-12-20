@@ -919,24 +919,29 @@ mod vision_resource_tests {
 }
 
 mod attachment_resource_tests {
-    use super::super::attachment_resource_line;
+    use super::super::{attachment_resource_line, attachment_resource_line_with_body};
     use crate::models::attachment::AttachmentPo;
     use common::enums::FileType;
 
     fn make_po(description: &str) -> AttachmentPo {
+        make_po_typed(description, FileType::Image, "")
+    }
+
+    fn make_po_typed(description: &str, file_type: FileType, source: &str) -> AttachmentPo {
         let mut po = AttachmentPo::new(
             "att_1".to_string(),
             "截图.png".to_string(),
             "stored_1.png".to_string(),
             "u1/stored_1.png".to_string(),
             "image/png".to_string(),
-            FileType::Image,
+            file_type,
             125_952,
             "user_upload".to_string(),
             "u1".to_string(),
             "u1".to_string(),
         );
         po.description = description.to_string();
+        po.description_source = source.to_string();
         po
     }
 
@@ -978,6 +983,62 @@ mod attachment_resource_tests {
     fn attachment_line_treats_whitespace_description_as_empty() {
         let line = attachment_resource_line(&make_po("   \n "), "att_1");
         assert!(!line.contains("摘要："));
+    }
+
+    /// 音频 + asr 转写：注入完整转写全文（不截断），并明确标注避免重复听写。
+    #[test]
+    fn attachment_line_injects_full_asr_transcript_without_truncation() {
+        let full =
+            "你好，这是一段完整的语音转写，超过六十四字也不应被截断，因为它是事实源。".repeat(8);
+        let line = attachment_resource_line(&make_po_typed(&full, FileType::Audio, "asr"), "att_1");
+        assert!(line.contains("语音转写全文"));
+        assert!(line.contains(&full));
+        assert!(!line.contains("摘要："));
+    }
+
+    /// 音频但非 asr 来源（如 tts 朗读文本）仍走普通 64 字截断，不冒充转写。
+    #[test]
+    fn attachment_line_keeps_truncation_for_non_asr_audio() {
+        let long = "很".repeat(80);
+        let line = attachment_resource_line(&make_po_typed(&long, FileType::Audio, "tts"), "att_1");
+        assert!(line.contains("摘要："));
+        assert!(line.ends_with(&format!("摘要：{}…", "很".repeat(64))));
+    }
+
+    /// 平台转写：正文已含全文 → 资源行只给「见正文」轻提示，不重复注入全文。
+    #[test]
+    fn attachment_line_skips_full_transcript_already_in_body() {
+        let transcript = "你好，这是平台转写的全文，已经出现在消息正文里了。";
+        let po = make_po_typed(transcript, FileType::Audio, "asr");
+        let body = format!("[语音转写] {transcript}");
+        let line = attachment_resource_line_with_body(&po, "att_1", &body);
+        assert!(line.contains("转写见消息正文"));
+        assert!(!line.contains("语音转写全文"));
+        assert!(!line.contains(transcript));
+    }
+
+    /// 听写转写：正文没有全文 → 资源行仍注入全文（去重不能误伤这条路径）。
+    #[test]
+    fn attachment_line_injects_full_transcript_when_body_lacks_it() {
+        let transcript = "你好，这是耳朵听写出来的全文，正文里并没有。";
+        let po = make_po_typed(transcript, FileType::Audio, "asr");
+        let line = attachment_resource_line_with_body(&po, "att_1", "[语音] 音频引用");
+        assert!(line.contains(transcript));
+        assert!(!line.contains("转写见消息正文"));
+    }
+
+    /// description 划区后：只注入转写段，人工说明不外泄到 prompt。
+    #[test]
+    fn attachment_line_injects_only_transcript_section_not_human_text() {
+        let transcript = "你好，这是耳朵听到的转写全文。";
+        let po = make_po_typed(
+            &format!("人工说明不要外泄\n\n[语音转写] {transcript}"),
+            FileType::Audio,
+            "asr",
+        );
+        let line = attachment_resource_line(&po, "att_1");
+        assert!(line.contains(&format!("语音转写全文：{transcript}")));
+        assert!(!line.contains("人工说明不要外泄"));
     }
 }
 
