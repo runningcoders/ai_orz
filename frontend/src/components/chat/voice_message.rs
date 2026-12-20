@@ -13,6 +13,7 @@ use dioxus::prelude::*;
 use crate::api::finance::get_attachment;
 use crate::components::collapsible_content::CollapsibleContent;
 use crate::components::markdown::MarkdownRenderer;
+use crate::store::message_updates::{message_update_revision, use_message_updates};
 use crate::utils::file::format_file_size;
 
 /// 拉取到的语音附件元信息快照
@@ -45,10 +46,17 @@ pub fn VoiceMessageBody(
     #[props(default)]
     refresh_key: String,
 ) -> Element {
+    // 消息增量更新总线：SSE 收到本附件的 description 更新后 revision 递增，
+    // 纳入下方 effect 依赖即触发重拉详情 → 转写文字「写入即上屏」。
+    let updates = use_message_updates();
+    let revision = audio_id
+        .as_deref()
+        .map(|id| message_update_revision(updates, id))
+        .unwrap_or(0);
     let meta = use_signal(|| None::<VoiceAttachmentMeta>);
     use_effect(use_reactive(
-        &(audio_id.clone(), refresh_key),
-        move |(audio_id, _): (Option<String>, String)| {
+        &(audio_id.clone(), refresh_key, revision),
+        move |(audio_id, _, _): (Option<String>, String, u64)| {
             let mut meta = meta;
             meta.set(None);
             let Some(id) = audio_id.filter(|id| !id.trim().is_empty()) else {

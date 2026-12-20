@@ -122,11 +122,29 @@ async fn listen_attachment(
         crate::service::domain::senses::transcribe_for(ctx.clone(), agent_id, bytes).await?;
     let text = transcript.text.trim().to_string();
     let description_updated = persist_attachment_transcript(ctx, id, &text).await;
+    if description_updated {
+        // 写入即上屏：转写已落进附件 description，推一条轻量更新给归属用户，
+        // 前端语音气泡据此重拉附件详情并立即显示图注（无需等轮询 / 重挂载）。
+        push_description_update(ctx, id).await;
+    }
     Ok(ListenAudioResponse {
         text,
         sentences: transcript.sentences,
         description_updated,
     })
+}
+
+/// 推送「附件描述已更新」的 SSE 事件（best-effort，失败不影响工具返回）
+async fn push_description_update(ctx: &RequestContext, attachment_id: &str) {
+    let user_id = ctx.uid().to_string();
+    if user_id.is_empty() {
+        return;
+    }
+    let event = common::api::MessageUpdateEvent::attachment_description(attachment_id);
+    let _ = crate::service::domain::message::domain()
+        .delivery()
+        .push_message_update(ctx.clone(), &user_id, event)
+        .await;
 }
 
 /// 转写回写附件 description（失败只 warn 降级，不阻断把文本返回给调用方）

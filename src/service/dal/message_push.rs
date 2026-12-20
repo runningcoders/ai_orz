@@ -52,6 +52,17 @@ pub trait MessagePushDal: Send + Sync {
         payload: &SsePushPayload,
     ) -> Result<PushResult>;
 
+    /// 推送任意 SSE payload（增量更新事件等非 `MessageListItem` 消息走这里）。
+    ///
+    /// 与 `push_to_sse` 共用同一条 per-user 广播通道，只是不做 payload 结构绑定；
+    /// 调用方负责序列化成合法的 JSON 字符串。
+    async fn push_json_to_sse(
+        &self,
+        ctx: RequestContext,
+        user_id: &str,
+        payload: &str,
+    ) -> Result<PushResult>;
+
     async fn subscribe_sse(
         &self,
         ctx: RequestContext,
@@ -83,7 +94,16 @@ impl MessagePushDal for MessagePushDalImpl {
         payload: &SsePushPayload,
     ) -> Result<PushResult> {
         let json = serde_json::to_string(payload)?;
-        let result = self.sse_push_dao.push(ctx, user_id, &json).await?;
+        self.push_json_to_sse(ctx, user_id, &json).await
+    }
+
+    async fn push_json_to_sse(
+        &self,
+        ctx: RequestContext,
+        user_id: &str,
+        payload: &str,
+    ) -> Result<PushResult> {
+        let result = self.sse_push_dao.push(ctx, user_id, payload).await?;
         Ok(PushResult {
             delivered_count: result.delivered_count,
         })

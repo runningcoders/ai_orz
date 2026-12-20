@@ -36,8 +36,15 @@ scope:
 - frontend/src/components/chat/rich_message.rs
 - frontend/src/components/chat/message_bubble.rs
 - frontend/src/utils/message.rs
+- frontend/src/utils/sse_events.rs
+- frontend/src/store/message_updates.rs
+- frontend/src/pages/message/chat.rs
+- frontend/src/pages/workspace/feed.rs
 - frontend/src/utils/mention.rs
 - frontend/src/pages/hr/agent_detail.rs
+- common/src/api/message.rs
+- src/service/dal/message_push.rs
+- src/service/domain/message/delivery.rs
 related:
 - 02-Agent运行时/B-落地方案/Provider协议层与能力DAO解耦重构.md
 ---
@@ -179,6 +186,29 @@ Agent 的器官（大脑/小脑/耳朵/嘴巴）通过 provider 绑定选模型�
   `reference = [name](attachment:id)` 可直接并入消息正文。
 - 发送/入站链路不再自动预转写：`SendMessageToAgentParams.voice_message=true` 仍由 handler
   映射 `MessageType::Audio`，投递域契约不变（恰好一个音频附件 + 正文恰好一个音频引用）。
+
+### 写入即上屏：消息增量更新事件
+
+器官工具在消息落库**之后**继续改写关联资源（耳朵把转写写进附件 `description`），
+前端若只在消息到达时拉一次详情就成了「只读到空摘要」。为此在消息 SSE 通道上增加一类
+通用增量更新事件（`common::api::MessageUpdateEvent`），承载「已上屏资源的后续变更」：
+
+- envelope：`{sse_kind:"message_update", target_id, kind, message_id?, patch?}`。普通新消息
+  payload 无 `sse_kind`，前端据此把两类事件分流（两个消费点：对话页 `pages/message/chat.rs`
+  / 工作台信息流 `pages/workspace/feed.rs`，均在按 `MessageListItem` 解析前先过
+  `utils::sse_events::try_handle_message_update`）。
+- `kind` 开放枚举（前端按字符串 match）：当前 `attachment_description`（附件描述更新，
+  `target_id=attachment_id`），预留 `content_patch` 支撑未来的卡片式增量更新
+  （先发框架、持续推内容，如飞书卡片）。
+- 写入侧：`listen_audio` 附件形态在 `describe_attachment` 成功后，经
+  `message::domain().delivery().push_message_update(ctx, uid, event)` 推一条事件给归属用户
+  的所有 SSE 连接（best-effort，失败只 warn 不影响工具返回）。
+- 消费侧：全局 `store/message_updates.rs` 按 `target_id` 维护 revision 计数（`bump` 递增），
+  `VoiceMessageBody` 把 `audio_id` 对应的 revision 纳入附件详情拉取的 `use_reactive` 依赖，
+  收到更新即重拉 `get_attachment` 并刷新图注——附件详情仍是展示事实源，store 只当失效信号，
+  不缓存内容，避免两处事实源漂移。
+- 兜底关系：SSE 是尽力而为通道，5s 增量轮询与组件重挂载仍是兜底；本机制消灭的是
+  「写入晚于消息到达」这段窗口内的空摘要，不替代轮询。
 
 ## 边界
 

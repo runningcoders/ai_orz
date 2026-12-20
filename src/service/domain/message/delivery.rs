@@ -890,6 +890,37 @@ impl MessageDelivery for MessageDomainImpl {
             .await;
         Ok(())
     }
+
+    async fn push_message_update(
+        &self,
+        ctx: RequestContext,
+        user_id: &str,
+        event: common::api::MessageUpdateEvent,
+    ) -> Result<()> {
+        let user_id = user_id.trim();
+        if user_id.is_empty() {
+            return Ok(());
+        }
+        let payload = match serde_json::to_string(&event) {
+            Ok(p) => p,
+            Err(e) => {
+                log_warn!(ctx, "message_update", error = ?e, "序列化消息更新事件失败");
+                return Ok(());
+            }
+        };
+        match self
+            .message_push_dal
+            .push_json_to_sse(ctx.clone(), user_id, &payload)
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                // 展示增强，推送失败不影响业务主流程
+                log_warn!(ctx, "message_update", user_id = %user_id, error = ?e, "推送消息更新事件失败");
+                Ok(())
+            }
+        }
+    }
 }
 
 /// 投递侧「所属用户」推导（消息三身份之一，见 `MessagePo::root_user_id`）

@@ -1981,3 +1981,39 @@ async fn test_audio_message_enforces_single_audio_attachment(pool: SqlitePool) {
         "{err}"
     );
 }
+
+/// 消息增量更新事件走同一条 per-user SSE 通道，前端可按 envelope 判别解析
+#[tokio::test]
+async fn message_update_event_reaches_sse_and_carries_discriminator() {
+    use common::api::{MessageUpdateEvent, SSE_KIND_MESSAGE_UPDATE};
+
+    crate::pkg::storage::test_support::init_for_test().await;
+    let ctx = RequestContext::new_system();
+    let dal = crate::service::dal::message_push::dal();
+    let user = format!("update-user-{}", Uuid::now_v7());
+    let conn = format!("update-conn-{}", Uuid::now_v7());
+    let mut rx = dal.subscribe_sse(ctx.clone(), &user, &conn).await;
+
+    let event = MessageUpdateEvent::attachment_description("att-transcript-1");
+    let payload = serde_json::to_string(&event).unwrap();
+    let result = dal
+        .push_json_to_sse(ctx.clone(), &user, &payload)
+        .await
+        .unwrap();
+    assert_eq!(result.delivered_count, 1);
+
+    let raw = rx.try_recv().expect("应收到一条 SSE 更新事件");
+    let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(
+        value.get("sse_kind").and_then(|v| v.as_str()),
+        Some(SSE_KIND_MESSAGE_UPDATE)
+    );
+    let parsed: MessageUpdateEvent = serde_json::from_str(&raw).unwrap();
+    assert_eq!(parsed.target_id, "att-transcript-1");
+    assert!(
+        parsed.message_id.is_none(),
+        "附件更新不带 message_id，payload 保持轻量"
+    );
+
+    dal.unsubscribe_sse(ctx, &conn).await;
+}

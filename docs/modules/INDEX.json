@@ -3,7 +3,7 @@
   "schema": 1,
   "note": "机器可读知识库索引，由 `make wiki-index` 重建，请勿手工编辑。path 相对 docs/modules/；status 只从文档显式信号推导，未标注表示需人工确认。",
   "total": 688,
-  "total_bytes": 14585044,
+  "total_bytes": 14587178,
   "modules": [
     {
       "id": "00-总览与架构",
@@ -771,7 +771,7 @@
           "path": "02-Agent运行时/A-设计/organ_standard_config_design.md",
           "name": "organ_standard_config_design",
           "title": "器官标准配置与协议层翻译设计",
-          "bytes": 13297,
+          "bytes": 15431,
           "status": "现行",
           "scope": [
             "common/src/enums/voice_style.rs",
@@ -805,8 +805,15 @@
             "frontend/src/components/chat/rich_message.rs",
             "frontend/src/components/chat/message_bubble.rs",
             "frontend/src/utils/message.rs",
+            "frontend/src/utils/sse_events.rs",
+            "frontend/src/store/message_updates.rs",
+            "frontend/src/pages/message/chat.rs",
+            "frontend/src/pages/workspace/feed.rs",
             "frontend/src/utils/mention.rs",
-            "frontend/src/pages/hr/agent_detail.rs"
+            "frontend/src/pages/hr/agent_detail.rs",
+            "common/src/api/message.rs",
+            "src/service/dal/message_push.rs",
+            "src/service/domain/message/delivery.rs"
           ],
           "related": [
             "02-Agent运行时/B-落地方案/Provider协议层与能力DAO解耦重构.md"

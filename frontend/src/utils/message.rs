@@ -827,8 +827,8 @@ mod tests {
     fn voice_bubble_refreshes_attachment_meta_on_message_backfill() {
         let body = include_str!("../components/chat/voice_message.rs");
         assert!(
-            body.contains("&(audio_id.clone(), refresh_key)"),
-            "语音气泡须把消息身份签名纳入附件详情拉取依赖（audio_id 回填前后不变）"
+            body.contains("&(audio_id.clone(), refresh_key, revision)"),
+            "语音气泡须把消息身份 + 增量更新 revision 纳入附件详情拉取依赖（写入即上屏）"
         );
         for src in [
             include_str!("../components/chat/rich_message.rs"),

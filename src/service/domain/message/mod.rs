@@ -714,6 +714,17 @@ pub trait MessageDelivery: Send + Sync {
 
     /// 取消订阅 SSE 消息推送
     async fn unsubscribe_sse(&self, ctx: RequestContext, connection_id: &str) -> Result<()>;
+
+    /// 推送一条「消息增量更新」事件给指定用户的所有 SSE 连接。
+    ///
+    /// 用于已落库消息的后续变更（如 `listen_audio` 把转写写入附件 description 后，
+    /// 通知前端按附件 ID 重拉详情、立即上屏）。推送是展示增强，失败只记录、不抛错。
+    async fn push_message_update(
+        &self,
+        ctx: RequestContext,
+        user_id: &str,
+        event: common::api::MessageUpdateEvent,
+    ) -> Result<()>;
 }
 
 /// 消息管理 trait

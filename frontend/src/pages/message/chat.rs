@@ -26,6 +26,7 @@ use crate::hooks::{EventSourceOptions, use_event_source};
 use crate::layouts::navbar::Navbar;
 use crate::store::auth::use_auth_state;
 use crate::store::directory::use_directory;
+use crate::store::message_updates::use_message_updates;
 use crate::store::toast::use_toast;
 use crate::utils::local_store;
 use crate::utils::time::format_date_group_label;
@@ -33,6 +34,7 @@ use crate::utils::{
     HISTORY_PAGE_SIZE, HISTORY_SCAN_MAX_PAGES, MESSAGE_POLL_LIMIT, MESSAGE_POLL_SECS, MSG_TEXT,
     append_new_messages, build_optimistic_user_msg, build_optimistic_voice_msg, in_project_context,
     page_hidden, project_status_text as status_text, replace_tmp_with_real, request_scope,
+    sse_events::try_handle_message_update,
 };
 use common::api::{
     AgentListItem, CreateProjectRequest, GetAgentRequest, GetAgentResponse, GetProjectRequest,
@@ -823,7 +825,13 @@ pub fn MessageChat(project: Option<String>) -> Element {
         });
     };
 
+    // 消息更新总线（Copy）：SSE 增量更新事件在此递增 revision，触发对应气泡重拉
+    let message_updates = use_message_updates();
     let mut handle_sse_message = move |data: String| {
+        // 先分流「增量更新」：命中即消费并返回，不当成新消息上屏
+        if try_handle_message_update(&data, message_updates) {
+            return;
+        }
         let msg: MessageListItem = match serde_json::from_str(&data) {
             Ok(m) => m,
             Err(_) => return,

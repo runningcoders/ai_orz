@@ -21,6 +21,7 @@ pub mod local_store;
 pub mod mention;
 pub mod message;
 pub mod number;
+pub mod sse_events;
 pub mod status;
 pub mod think_path_graph;
 pub mod time;

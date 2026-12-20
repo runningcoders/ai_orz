@@ -16,6 +16,7 @@ use wasm_bindgen::JsCast;
 #[allow(unused_imports)]
 use store::auth::AuthState;
 use store::directory::use_provide_directory;
+use store::message_updates::use_provide_message_updates;
 use store::reflex_launch::use_provide_reflex_launch;
 use store::toast::use_provide_toast;
 
@@ -35,6 +36,8 @@ fn App() -> Element {
     let _theme_ctrl = use_provide_theme();
     // 全局名称目录（Agent 名 / 用户名）：供消息气泡渲染发送者真实名字，一次加载全站共享
     let _directory = use_provide_directory();
+    // 消息增量更新总线：SSE 收到附件描述等更新后递增 revision，气泡局部刷新
+    let _message_updates = use_provide_message_updates();
     // 专注模式启动弹窗：所有入口只投递请求，由全局弹窗统一锁定项目 / 选任务 / 拦截切换
     let _reflex_launch = use_provide_reflex_launch();
 
