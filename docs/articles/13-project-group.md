@@ -4,6 +4,8 @@
 > 系列总纲：[把 Agent 当人来做](./README.md) · 轴：**人与人怎么交流**
 > 配图：[docs/diagrams/ai-orz-messaging.html](../diagrams/ai-orz-messaging.html)
 
+> **口径更新（2026-12-20 第 2 批）**：本文写的「渠道绑项目（`scope_project`）」已被下一批取代——绑定载体迁到会话表 `message_channel_conversations.project_id`（项目绑群，不绑 bot），入站改为「会话绑定优先、渠道 `scope_project` 兜底」，出站改为三层优先级。新口径见 [14-bind-the-group.md](./14-bind-the-group.md)；本文保留为过程记录。
+
 到上一批为止，消息渠道是「你和 Agent 的私聊」：你在飞书里跟一个 Agent 说话，它回你。Agent 和 Agent 之间协作的那一段，只在站内消息里——想看，得回到工作台。
 
 一个项目里有好几个 Agent 在分工，人会想在群里看它们说话：不是一条条查询，而是「它们在一个地方说话，我在旁边看着」。这一批补的就是这件事：**渠道可以绑定到项目（`scope_project`），入站消息把项目与任务带进来，Agent 之间的 Final 回发展示一份到项目群。**
