@@ -24,7 +24,7 @@
 > - [docs/diagrams/ai-orz-reflex.html](docs/diagrams/ai-orz-reflex.html) — 专注模式专题图（五段主链路 / 脚本主路径与四档决策阶梯 act·cerebellum·tactic·brain / 批量帧协议 / 三型关键帧 / 载体分工 / 主动拉取 / 动作组与元动作 / 对局变量注入）
 > - [docs/diagrams/ai-orz-org-federation.html](docs/diagrams/ai-orz-org-federation.html) — 组织与权限专题图（含联邦组网）
 > - [docs/diagrams/ai-orz-task-project.html](docs/diagrams/ai-orz-task-project.html) — 任务与项目专题图（六态状态机 / 验收闭环 / DAG 依赖就绪判定 / 入口存在性校验 / 制品 / `projects.kind` 项目类型）
-> - [docs/diagrams/ai-orz-messaging.html](docs/diagrams/ai-orz-messaging.html) — 对话与消息专题图（渠道入站 / 入站过滤 / 消息编排 / SSE / @ 绑定上下文 / 哨兵单点判定 / 读侧收窄与分页一律下推 SQL / 语音消息一等类型 Audio：仅 1 个音频附件 + 正文 1 条引用，入站不自动 ASR / 消息 SSE 增量更新 message_update：转写回写后按 target_id 通知前端重拉，写入即上屏）
+> - [docs/diagrams/ai-orz-messaging.html](docs/diagrams/ai-orz-messaging.html) — 对话与消息专题图（渠道入站 / 入站过滤 / 消息编排 / SSE / @ 绑定上下文 / 哨兵单点判定 / 读侧收窄与分页一律下推 SQL / 语音消息一等类型 Audio：仅 1 个音频附件 + 正文 1 条引用，入站不自动 ASR / 消息 SSE 增量更新 message_update：转写回写后按 target_id 通知前端重拉，写入即上屏 / 转写划区（description = 人工说明 + [语音转写] 段）+ listen_audio 缓存复用（force 才重听）+ 资源行注入转写全文（正文已含则只指路））
 > - [docs/diagrams/ai-orz-a2a.html](docs/diagrams/ai-orz-a2a.html) — 外部 Agent 接入专题图（A2A JSON-RPC / 轮询兜底 / 联邦签名）
 > - [docs/diagrams/ai-orz-search.html](docs/diagrams/ai-orz-search.html) — 搜索专题图（三路召回 / 属性过滤 / 存储面）
 > - [docs/diagrams/ai-orz-stats.html](docs/diagrams/ai-orz-stats.html) — 统计与监控专题图（事件采集 / 聚合 / 看板）
@@ -33,7 +33,7 @@
 > - [docs/diagrams/ai-orz-infra.html](docs/diagrams/ai-orz-infra.html) — 基础设施与部署专题图（启动装配 / 存储 / 发布）
 > - [docs/diagrams/ai-orz-data-model.html](docs/diagrams/ai-orz-data-model.html) — 数据模型 ER 图（三族九表 / 字段来自现网 schema / `projects.kind` 项目类型列 / `agents` 三列器官 provider 绑定：cerebellum·ear·mouth）
 > - [docs/diagrams/ai-orz-testing.html](docs/diagrams/ai-orz-testing.html) — 测试与门禁专题图（五道关 / 测试分层 / 文档机检）
-> - [docs/diagrams/ai-orz-voice-call.html](docs/diagrams/ai-orz-voice-call.html) — 语音五官专题图（ASR / TTS / 通话 WS 双向流 / 资源生命周期基建 / 面板可见判据 / 器官绑定 ear·mouth provider + 标准音色档位（协议层翻译）/ 器官即工具 listen_audio·speak_text / 语音消息一等类型 Audio）
+> - [docs/diagrams/ai-orz-voice-call.html](docs/diagrams/ai-orz-voice-call.html) — 语音五官专题图（ASR / TTS / 通话 WS 双向流 / 资源生命周期基建 / 面板可见判据 / 器官绑定 ear·mouth provider + 标准音色档位（协议层翻译）/ 器官即工具 listen_audio·speak_text / 语音消息一等类型 Audio / 转写划区（description = 人工说明 + [语音转写] 段）+ listen_audio 缓存复用（force 才重听）+ 资源行注入转写全文（正文已含则只指路））
 >
 //! > 最后更新：2026-10-31
 
@@ -350,7 +350,7 @@ data/
 | [docs/diagrams/ai-orz-aop.html](docs/diagrams/ai-orz-aop.html) | 异步基建：pkg/aop 六 Trait + Registry + 22 个消费者注册（10 Sync + 10 Async + 2 个走 trait 默认 Sync）+ 3 类 tick 生产者 | 一次事件流转 / 启动顺序 / 生产者与兜底 |
 | [docs/diagrams/ai-orz-org-federation.html](docs/diagrams/ai-orz-org-federation.html) | 组织与权限：多级组织 + 角色继承 + 双模式认证 + 联邦组网 | 组织与角色 / 认证与凭证 / 联邦组网 |
 | [docs/diagrams/ai-orz-task-project.html](docs/diagrams/ai-orz-task-project.html) | 任务与项目：六态状态机（含 PendingReview）+ 验收闭环 + DAG 唤醒（依赖就绪判定下沉 project domain，创建/门闩/补发共用同一口径；门闩判定外置成策略脚本，脚本缺失即放行并告警）+ 入口承接 Agent 存在性校验（拒绝即零落库）+ 制品聚合 + `projects.kind` 项目类型字段（创建时定、更新接口不改）；看板/工作台落 `pages/workspace/`（三栏 + 固定席位场） | 任务状态机 / DAG 与唤醒 / 项目聚合 |
-| [docs/diagrams/ai-orz-messaging.html](docs/diagrams/ai-orz-messaging.html) | 对话与消息：渠道入站归一化 + 路由策略 + 入站过滤（规则门 + 小脑相关性门）+ MessageDomain（builder / 出站媒体分类 + delivery）+ 附件字节流与正文引用 + SSE；读侧两条收窄下推 SQL——默认会话按归属用户（同组织他人的无项目消息不再混入）、1v1 私聊按「收发双方都在参与者集合内」；正文 `@任务`/`@项目` 仅在 project/task 皆空时绑定会话上下文（已有上下文绝不覆盖、空串折叠 None、查不到静默降级）；「无需回复」哨兵词表与判定下沉 `common::constants::reply`，常规路由与 Reflex 旁路共用同一份协议；语音消息一等类型 `Audio`（必须且只能带 1 个音频附件 + 正文 1 条音频引用，不归一为 Mixed；入站不自动 ASR，平台自带转写是免费元数据；仅唯一附件是语音才按 Audio 提交）；消息 SSE 增量更新事件 `message_update`（`sse_kind` 判别位分流，`listen_audio` 转写回写后按 `target_id` 通知前端重拉附件详情，写入即上屏；best-effort，5s 轮询与重挂载兜底） | 入站与路由 / 编排与投递 / 存储与唤醒 |
+| [docs/diagrams/ai-orz-messaging.html](docs/diagrams/ai-orz-messaging.html) | 对话与消息：渠道入站归一化 + 路由策略 + 入站过滤（规则门 + 小脑相关性门）+ MessageDomain（builder / 出站媒体分类 + delivery）+ 附件字节流与正文引用 + SSE；读侧两条收窄下推 SQL——默认会话按归属用户（同组织他人的无项目消息不再混入）、1v1 私聊按「收发双方都在参与者集合内」；正文 `@任务`/`@项目` 仅在 project/task 皆空时绑定会话上下文（已有上下文绝不覆盖、空串折叠 None、查不到静默降级）；「无需回复」哨兵词表与判定下沉 `common::constants::reply`，常规路由与 Reflex 旁路共用同一份协议；语音消息一等类型 `Audio`（必须且只能带 1 个音频附件 + 正文 1 条音频引用，不归一为 Mixed；入站不自动 ASR，平台自带转写是免费元数据；仅唯一附件是语音才按 Audio 提交）；消息 SSE 增量更新事件 `message_update`（`sse_kind` 判别位分流，`listen_audio` 转写回写后按 `target_id` 通知前端重拉附件详情，写入即上屏；best-effort，5s 轮询与重挂载兜底）；语音转写 `description` 划区（人工说明 + `[语音转写]` 段，`models/transcript.rs` 单一判据）+ `listen_audio` 缓存复用（默认返回已存转写、`force=true` 才重听）+ 唤醒资源行注入转写全文（不截断；正文已含则只指路） | 入站与路由 / 编排与投递 / 存储与唤醒 |
 | [docs/diagrams/ai-orz-a2a.html](docs/diagrams/ai-orz-a2a.html) | 外部 Agent：Agent Card + JSON-RPC 四方法 + 协议映射与回调 + 30s 轮询兜底 | 协议入口 / 结果与兜底 / 联邦与长连接 |
 | [docs/diagrams/ai-orz-search.html](docs/diagrams/ai-orz-search.html) | 搜索：FTS5 + 向量 + 图谱三路召回 + 属性精确过滤 + 融合排序（fused_score 唯一入口）与种子推荐 | 工具入口 / 三路召回 / 存储面 |
 | [docs/diagrams/ai-orz-stats.html](docs/diagrams/ai-orz-stats.html) | 统计与监控：事件采集（采集器落 pkg/stats/runtime，全局单例）→ AOP 消费 → 四类指标落库 → 监控 API | 采集 / 聚合 / 读取与看板 |
@@ -359,7 +359,7 @@ data/
 | [docs/diagrams/ai-orz-infra.html](docs/diagrams/ai-orz-infra.html) | 基础设施：配置 → 连接池与迁移 → 路径与 JSONL → 后台任务 → 发布；Cron 纯计算住在 common/schedule（前后端共用，含失控扫描护栏） | 启动与配置 / 运行期资源 / 构建与发布 |
 | [docs/diagrams/ai-orz-data-model.html](docs/diagrams/ai-orz-data-model.html) | 数据模型（ER 图）：三族九表，字段取自现网 SQLite schema；`agents` 增 cerebellum_provider_id / ear_provider_id / mouth_provider_id 三列（器官 provider 绑定，NULL = 跟随全局默认） | 身份与组织 / 任务与消息 / 知识图谱三件套 |
 | [docs/diagrams/ai-orz-testing.html](docs/diagrams/ai-orz-testing.html) | 测试与门禁：fmt / clippy / test / docs_lint / inline-lint 五道关 | 门禁组合 / 测试分层 / 文档与索引 |
-| [docs/diagrams/ai-orz-voice-call.html](docs/diagrams/ai-orz-voice-call.html) | 语音五官：耳朵听（ASR 字节嗅探 + 段级调上游）/ 嘴巴说（TTS SSE 分块 + 播放队列 + GainNode 静音）/ 口条第一人称播报（internal_intent）/ 通话=专注项目下的新任务（一次点击完成整链：拿麦→拨号→建 WS→连续采集；上行只发二进制、下行只收文本；转写 final 才落消息触发下游）/ 资源生命周期托管（WS / 周期器 / SSE 三类「创建即需配对销毁」统一走 hooks 基建：单例 + 卸载取消 + 幂等 close + Drop 兜底；两类关闭区分握手失败与连上后掉线）/ **语音面板只对 `call:` 场景可见**（专注 `reflex:` 保留文字输入区），场景快捷按钮态按运行时 mode 校正 / **器官即工具**：耳朵 `listen_audio`（转写回写附件 description，来源 asr）· 嘴巴 `speak_text`（落 mp3 附件，朗读文本写 description，来源 tts）· 器官绑定 ear·mouth provider + 标准音色档位 `VoiceStyle`（协议层 `resolve_tts_voice` 翻译）· 语音消息一等类型 `Audio`（60 秒 / 仅一个音频附件） | 通话主链路 / 音频数据面 / 资源生命周期 |
+| [docs/diagrams/ai-orz-voice-call.html](docs/diagrams/ai-orz-voice-call.html) | 语音五官：耳朵听（ASR 字节嗅探 + 段级调上游）/ 嘴巴说（TTS SSE 分块 + 播放队列 + GainNode 静音）/ 口条第一人称播报（internal_intent）/ 通话=专注项目下的新任务（一次点击完成整链：拿麦→拨号→建 WS→连续采集；上行只发二进制、下行只收文本；转写 final 才落消息触发下游）/ 资源生命周期托管（WS / 周期器 / SSE 三类「创建即需配对销毁」统一走 hooks 基建：单例 + 卸载取消 + 幂等 close + Drop 兜底；两类关闭区分握手失败与连上后掉线）/ **语音面板只对 `call:` 场景可见**（专注 `reflex:` 保留文字输入区），场景快捷按钮态按运行时 mode 校正 / **器官即工具**：耳朵 `listen_audio`（转写回写附件 description，来源 asr）· 嘴巴 `speak_text`（落 mp3 附件，朗读文本写 description，来源 tts）· 器官绑定 ear·mouth provider + 标准音色档位 `VoiceStyle`（协议层 `resolve_tts_voice` 翻译）· 语音消息一等类型 `Audio`（60 秒 / 仅一个音频附件）· 转写划区（`description` = 人工说明 + `[语音转写]` 段）+ `listen_audio` 缓存复用（`force=true` 才重听）+ 资源行注入转写全文（正文已含则只指路） | 通话主链路 / 音频数据面 / 资源生命周期 |
 
 ---
 

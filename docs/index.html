@@ -45,12 +45,12 @@
 <body>
 <main>
   <h1>AI Orz 文档站</h1>
-  <p class="lead">建议顺序：<b>先读文章</b>（十二篇，这个项目为什么这么设计）→ <b>先看架构图</b>（3 分钟建立全局认知）→ <b>再按目的进文档</b>（跑起来 / 改代码 / 查现状 / 写文档）。</p>
+  <p class="lead">建议顺序：<b>先读文章</b>（十三篇，这个项目为什么这么设计）→ <b>先看架构图</b>（3 分钟建立全局认知）→ <b>再按目的进文档</b>（跑起来 / 改代码 / 查现状 / 写文档）。</p>
   <p class="lead">本站直接渲染架构图（可交互）；Markdown 文档在 GitHub 上渲染，下方链接均已指向对应页面。</p>
 
   <h2>① 先读文章 · 这个项目为什么这么设计</h2>
   <div class="card">
-    <p class="q">十二篇讲同一个出发点：把 Agent 当人来做。标题即论点，正文在 GitHub 上渲染。</p>
+    <p class="q">十三篇讲同一个出发点：把 Agent 当人来做。标题即论点，正文在 GitHub 上渲染。</p>
     <ul>
       <li><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/articles/README.md">总纲 · 把 Agent 当人来做</a><span class="desc">出发点：四条参照轴（人怎么想 / 怎么工作 / 怎么和人交流 / 怎么处理项目），以及每条轴各落成了哪些机制 · <b>先读这篇</b></span></li>
       <li><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/articles/01-memory-four-layers.md">四层记忆：分层不是存得多，是各层知道自己该丢什么</a><span class="desc">人怎么想 · 核心 / 工作 / 短期 / 长图各层存什么、丢什么，知识能回指原文</span></li>
@@ -64,6 +64,7 @@
       <li><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/articles/09-task-dependency-dag.md">任务是一张图：依赖没到就不派发，依赖失效要吵出来</a><span class="desc">人怎么处理项目 · 依赖 DAG 贯穿三处：创建时派不派、唤醒时放不放、完成后补不补</span></li>
       <li><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/articles/10-voice-organs.md">耳朵和嘴巴：语音不是输入框的附属品</a><span class="desc">人与人怎么交流 · 器官是绑定、音色是档位、听说是工具、语音是一等消息类型 Audio</span></li>
       <li><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/articles/11-write-is-onscreen.md">写入即上屏：转写回来之前，消息已经在屏上了</a><span class="desc">人与人怎么交流 · SSE 增量更新事件 + 全局 revision 总线 + 乐观消息同 ID 回填；store 只当失效信号，不缓存内容</span></li>
+      <li><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/articles/12-listen-once.md">听过的话不必再听：转写是缓存，description 要划区</a><span class="desc">人与人怎么交流 · description 划区（人工说明 + [语音转写] 段）+ listen_audio 缓存复用（force 才重听）+ 资源行注入转写全文</span></li>
     </ul>
   </div>
 
@@ -152,14 +153,14 @@
       <h3>对话与消息 · 组件级</h3>
       <p class="q">消息怎么进来、怎么出去：渠道入站归一化 → 路由策略 → 入站过滤（规则门 + 小脑相关性门，渠道无关）→ MessageDomain（builder / delivery）→ 附件字节流与正文引用 → DAL/DAO → SSE 推送与 Agent 唤醒</p>
       <ul>
-        <li><a href="./diagrams/ai-orz-messaging.html">打开专题子图</a><span class="desc">入站与路由（写侧三身份归属 · 正文 @ 绑定会话上下文）· 编排与投递（出站媒体分类）· 存储与唤醒（读侧按归属用户 / 双向参与者收窄，过滤与分页一律下推 SQL，前端内存筛会让分页与总数失真）· 无需回复哨兵下沉 common 单一协议 · 语音消息一等类型 Audio（仅 1 个音频附件 + 正文 1 条引用，不归一为 Mixed，入站不自动 ASR） · 消息 SSE 增量更新（message_update 判别位分流 → 按 target_id 递增 revision → 气泡重拉附件详情，写入即上屏；best-effort，轮询兜底）</span></li>
+        <li><a href="./diagrams/ai-orz-messaging.html">打开专题子图</a><span class="desc">入站与路由（写侧三身份归属 · 正文 @ 绑定会话上下文）· 编排与投递（出站媒体分类）· 存储与唤醒（读侧按归属用户 / 双向参与者收窄，过滤与分页一律下推 SQL，前端内存筛会让分页与总数失真）· 无需回复哨兵下沉 common 单一协议 · 语音消息一等类型 Audio（仅 1 个音频附件 + 正文 1 条引用，不归一为 Mixed，入站不自动 ASR） · 消息 SSE 增量更新（message_update 判别位分流 → 按 target_id 递增 revision → 气泡重拉附件详情，写入即上屏；best-effort，轮询兜底）· 转写划区（[语音转写] 段）+ listen_audio 缓存复用 + 资源行注入转写全文</span></li>
       </ul>
     </section>
     <section class="card ">
       <h3>语音通话 · 耳朵与嘴巴</h3>
       <p class="q">语音怎么进来、怎么出去：上行 ASR（字节嗅探 + 段级调上游）→ 轮次与打断 → 下行 TTS（SSE 分块 + 播放队列）；通话即「专注项目下的新任务」，一次点击完成整链</p>
       <ul>
-        <li><a href="./diagrams/ai-orz-voice-call.html">打开专题子图</a><span class="desc">语音五官：耳朵听（ASR 字节嗅探 + 段级调上游）· 嘴巴说（TTS SSE 分块 + 播放队列）· 通话链路（一次点击完成整链 / 上行只发二进制 / 声音开关走 GainNode）· 资源生命周期托管（WS + 周期器 + SSE 三类「创建即需配对销毁」统一走 hooks 基建）· 语音面板仅 call: 场景可见 · 器官即工具（listen_audio / speak_text）+ 器官绑定 ear/mouth provider + 标准音色档位（协议层翻译）· 语音消息一等类型 Audio（60 秒 / 仅一个音频附件）</span></li>
+        <li><a href="./diagrams/ai-orz-voice-call.html">打开专题子图</a><span class="desc">语音五官：耳朵听（ASR 字节嗅探 + 段级调上游）· 嘴巴说（TTS SSE 分块 + 播放队列）· 通话链路（一次点击完成整链 / 上行只发二进制 / 声音开关走 GainNode）· 资源生命周期托管（WS + 周期器 + SSE 三类「创建即需配对销毁」统一走 hooks 基建）· 语音面板仅 call: 场景可见 · 器官即工具（listen_audio / speak_text）+ 器官绑定 ear/mouth provider + 标准音色档位（协议层翻译）· 语音消息一等类型 Audio（60 秒 / 仅一个音频附件）· 转写划区（description = 人工说明 + [语音转写] 段）+ listen_audio 缓存复用（force 才重听）+ 资源行注入转写全文（正文已含只指路）</span></li>
       </ul>
     </section>
     <section class="card ">
