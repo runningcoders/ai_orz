@@ -66,7 +66,7 @@ AI Orz 是一个 Agent 组织。多数 Agent 框架默认一件事：Agent 是�
 | 有耳朵有嘴巴：能听见、能开口 | 语音器官：耳朵（ASR）与嘴巴（TTS）绑定在 Agent 上（`ear_provider_id` / `mouth_provider_id`，未绑跟随全局默认）；音色只存标准档位（`VoiceStyle`），厂商参数由协议层翻译；听和说是 Agent 自己的神经工具（`listen_audio` / `speak_text`）；语音是一等消息类型 `Audio`（仅一个音频附件、入站不自动转写）· [docs/diagrams/ai-orz-voice-call.html](../diagrams/ai-orz-voice-call.html) |
 | 说过的话不用刷新才看得见 | 写入即上屏：消息 SSE 增量更新事件（`message_update`，`sse_kind` 判别位分流），转写回写附件 description 后按 `target_id` 递增全局 revision 总线里的计数、气泡重拉 `get_attachment`；store 只当失效信号不缓存内容；乐观消息同 ID 命中是回填不是重复 · [docs/diagrams/ai-orz-messaging.html](../diagrams/ai-orz-messaging.html) |
 | 听过的话不必再听 | 转写是缓存：`description` 划成「人工说明 + `[语音转写]` 段」，`listen_audio` 默认返回已存转写、`force=true` 才重听；唤醒资源行注入转写全文（不截断），正文已含则只指路 · [docs/diagrams/ai-orz-voice-call.html](../diagrams/ai-orz-voice-call.html) |
-| 群才是项目的场所，bot 只是身份 | 项目 ↔ 群会话绑定：`message_channel_conversations` 加 `project_id` / `chat_type` / `display_name`（入站 upsert 不覆盖用户绑定）；入站「会话绑定优先、渠道 `scope_project` 兜底」（飞书消息链继承父消息 `task_id`）；出站三层优先级（有来源原样回复 → 无来源 + 项目绑群直发绑定群 → 无来源 + 未绑群私聊兜底）；Agent↔Agent 的 Final 投影到项目群（`external_key` 去重防二次唤醒）；`PUT /message-channels/{id}/conversations` 对 Agent 开放 · [docs/diagrams/ai-orz-messaging.html](../diagrams/ai-orz-messaging.html) |
+| 群才是项目的场所，bot 只是身份 | 项目 ↔ 群会话绑定：`message_channel_conversations` 加 `project_id` / `chat_type` / `display_name`（入站 upsert 不覆盖用户绑定）；入站「会话绑定优先、渠道 `scope_project` 兜底」（飞书消息链继承父消息 `task_id`）；出站三层优先级（有来源原样回复 → 无来源 + 项目绑群直发绑定群 → 无来源 + 未绑群私聊兜底；群直发前过渠道 Agent 归属门闩）；Agent↔Agent 的 Final 投影到项目群（`external_key` 去重防二次唤醒）；`PUT /message-channels/{id}/conversations` 对 Agent 开放 · [docs/diagrams/ai-orz-messaging.html](../diagrams/ai-orz-messaging.html) |
 
 ### 参照「人如何处理项目」
 
@@ -114,6 +114,6 @@ AI Orz 是一个 Agent 组织。多数 Agent 框架默认一件事：Agent 是�
 | [耳朵和嘴巴：语音不是输入框的附属品](./10-voice-organs.md) | 器官是绑定、音色是档位、听说是工具、语音是消息一等类型 | 怎么交流 |
 | [写入即上屏：转写回来之前，消息已经在屏上了](./11-write-is-onscreen.md) | 一条 SSE 通道两类 payload 靠判别位分流；revision 只当失效信号，事实源仍是附件详情 | 怎么交流 |
 | [听过的话不必再听：转写是缓存，description 要划区](./12-listen-once.md) | 转写是已经落库的事实：有缓存就不再听，重听只换转写段，资源行把全文摆到模型眼前 | 怎么交流 |
-| [项目有群：绑的是群，不是 bot](./13-project-group.md) | 项目绑的是群会话不是 bot：会话表加 `project_id` / `chat_type` / `display_name`，入站会话绑定优先、渠道兜底；出站三层优先级；Agent↔Agent 的 Final 镜像进群、`external_key` 去重 | 怎么交流 |
+| [项目有群：绑的是群，不是 bot](./13-project-group.md) | 项目绑的是群会话不是 bot：会话表加 `project_id` / `chat_type` / `display_name`，入站会话绑定优先、渠道兜底；出站三层优先级（群直发前过渠道 Agent 归属门闩）；Agent↔Agent 的 Final 镜像进群、`external_key` 去重 | 怎么交流 |
 
 想读图的话，`docs/diagrams/` 下有 20 张自包含的交互式专题图（[目录](../diagrams/README.md)）；每篇文章会指向它对应的那张。

@@ -84,7 +84,7 @@ DO UPDATE SET
 
 ## 出站三层优先级
 
-`resolve_outbound_group_target(ctx, project_id, has_reply_source) -> Option<(channel_id, chat_id)>`，`deliver_message` 与 `deliver_projection` 共用。
+`resolve_outbound_group_target(ctx, project_id, has_reply_source, sender_agent_id) -> Option<(channel_id, chat_id)>`，`deliver_message` 与 `deliver_projection` 共用。
 
 | 情形 | 结果 | 投递 |
 |---|---|---|
@@ -96,6 +96,8 @@ DO UPDATE SET
 - 绑了群的直发只投绑定记录里那个 `channel_id`（当初入站命中的 bot），不经过「用户全部渠道」：同一条消息带的飞书 `chat_id` 不会被微信等渠道拿去用。
 - 只认 `chat_type == "group"` 且 `chat_id` 非空的绑定（出站副本的 `po.chat_id` 指向群，DAO 据此走 `receive_id_type=chat_id`）。
 - 查询失败只告警、降级私聊，出站主流程不因绑定查询挂掉。
+- **渠道 Agent 归属门闩**：绑定群所属的渠道若绑了 Agent X，只有 X 产出的消息才能借这个渠道发出（`sender_agent_id` 与渠道 `agent_id` 必须一致）。典型反例：项目群绑的是前台接待 bot，项目负责人却是项目经理 Agent——用户在项目里 @ 项目经理得到的回复，不能顶着前台接待 bot 的身份发进群。不一致即返回 `None`：主链路降级私聊兜底（DAO 侧的 agent 过滤会挡掉不匹配的专属渠道），投影直接跳过。渠道没绑 Agent 视为通用渠道，维持原行为。
+- 查渠道失败 / 渠道已不存在一律降级，**不放行**：群直发走 `deliver_to_channels` 是按 `channel_id` 定向、不做 agent 过滤，查询异常绝不能成为借别人 bot 发言的越权口子。
 
 `deliver_message` 私有路径上原有的两维过滤不变：渠道 `scope_project` 匹配（`None` 恒放行）与渠道 `agent_id` 绑定（发送方必须是那个 Agent）。
 
@@ -103,7 +105,7 @@ DO UPDATE SET
 
 `consumer/message.rs` 的 `Peer` 路由、`from_role == Agent` 分支里，站内 `send_to_agent` 之后多做一件事：`deliver_projection(ctx, &sent, agent_id, project_id)`。
 
-- 目标由项目绑定的群决定：`resolve_outbound_group_target(project, has_reply_source=false)` 拿到那一个 `channel_id` + 群 `chat_id`。**没绑群就不投影**。
+- 目标由项目绑定的群决定：`resolve_outbound_group_target(project, has_reply_source=false, Some(from_agent_id))` 拿到那一个 `channel_id` + 群 `chat_id`。**没绑群就不投影**；绑定群所属渠道绑的不是产出方这个 Agent 也不投影（同一道归属门闩）。
 - 回复落点与 `deliver_message` 同口径：按 `reply_to_id` 反查父消息的 `external_key`，精确落回原群 / 原话题。
 - 正文降级（协议引用 → 纯文本占位）与出站附件提取同口径；出站副本的 `chat_id` 指向绑定群。
 - 投影是只读镜像：站内那条消息一个字段都不改；投影失败只 `log_warn`，不阻塞已完成的站内投递。知会类（`AgentNotify` / `CloseChainAsNotify`）与思考中调的工具 `send_to_agent` 不投影，避免刷屏。
@@ -141,7 +143,6 @@ DO UPDATE SET
 - **`project_id` 不做外键级联**：项目删除后绑定记录还在，`query_by_project` 查不到它，清理留给后续。
 - 已知局限：
   - 一个项目可以绑**多个**群（`query_by_project` 返回列表，按 `updated_at` 降序），出站 helper 取第一条 `chat_type=group` 的。多群时谁是主目标没有规则，目前属未定义行为。
-  - `deliver_projection` 的 `_from_agent_id` 已不用（目标完全由项目绑定决定），签名保留给既有调用点。
   - 微信 iLink 仍是单聊，`chat_type` 不会出现 `group`；「群」这个形态目前只在飞书成立。
   - 渠道类型白名单 `supports_group_projection()` 留在 common 枚举里但没有调用点：投影只投绑定记录里的那一个渠道，绑了哪个群就发给哪个群。
   - 会话归属校验按 ID 直查后没有复核「会话属于当前组织」，靠渠道归属校验挡住跨组织（会话必属该渠道）。
