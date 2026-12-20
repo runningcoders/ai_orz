@@ -45,12 +45,12 @@
 <body>
 <main>
   <h1>AI Orz 文档站</h1>
-  <p class="lead">建议顺序：<b>先读文章</b>（十一篇，这个项目为什么这么设计）→ <b>先看架构图</b>（3 分钟建立全局认知）→ <b>再按目的进文档</b>（跑起来 / 改代码 / 查现状 / 写文档）。</p>
+  <p class="lead">建议顺序：<b>先读文章</b>（十二篇，这个项目为什么这么设计）→ <b>先看架构图</b>（3 分钟建立全局认知）→ <b>再按目的进文档</b>（跑起来 / 改代码 / 查现状 / 写文档）。</p>
   <p class="lead">本站直接渲染架构图（可交互）；Markdown 文档在 GitHub 上渲染，下方链接均已指向对应页面。</p>
 
   <h2>① 先读文章 · 这个项目为什么这么设计</h2>
   <div class="card">
-    <p class="q">十一篇讲同一个出发点：把 Agent 当人来做。标题即论点，正文在 GitHub 上渲染。</p>
+    <p class="q">十二篇讲同一个出发点：把 Agent 当人来做。标题即论点，正文在 GitHub 上渲染。</p>
     <ul>
       <li><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/articles/README.md">总纲 · 把 Agent 当人来做</a><span class="desc">出发点：四条参照轴（人怎么想 / 怎么工作 / 怎么和人交流 / 怎么处理项目），以及每条轴各落成了哪些机制 · <b>先读这篇</b></span></li>
       <li><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/articles/01-memory-four-layers.md">四层记忆：分层不是存得多，是各层知道自己该丢什么</a><span class="desc">人怎么想 · 核心 / 工作 / 短期 / 长图各层存什么、丢什么，知识能回指原文</span></li>
@@ -63,6 +63,7 @@
       <li><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/articles/08-task-acceptance.md">验收不是形式：「做完了」和「完成了」之间站着一个验收人</a><span class="desc">人怎么处理项目 · 交付与验收是两个状态，中间站着一个验收人</span></li>
       <li><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/articles/09-task-dependency-dag.md">任务是一张图：依赖没到就不派发，依赖失效要吵出来</a><span class="desc">人怎么处理项目 · 依赖 DAG 贯穿三处：创建时派不派、唤醒时放不放、完成后补不补</span></li>
       <li><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/articles/10-voice-organs.md">耳朵和嘴巴：语音不是输入框的附属品</a><span class="desc">人与人怎么交流 · 器官是绑定、音色是档位、听说是工具、语音是一等消息类型 Audio</span></li>
+      <li><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/articles/11-write-is-onscreen.md">写入即上屏：转写回来之前，消息已经在屏上了</a><span class="desc">人与人怎么交流 · SSE 增量更新事件 + 全局 revision 总线 + 乐观消息同 ID 回填；store 只当失效信号，不缓存内容</span></li>
     </ul>
   </div>
 
@@ -151,7 +152,7 @@
       <h3>对话与消息 · 组件级</h3>
       <p class="q">消息怎么进来、怎么出去：渠道入站归一化 → 路由策略 → 入站过滤（规则门 + 小脑相关性门，渠道无关）→ MessageDomain（builder / delivery）→ 附件字节流与正文引用 → DAL/DAO → SSE 推送与 Agent 唤醒</p>
       <ul>
-        <li><a href="./diagrams/ai-orz-messaging.html">打开专题子图</a><span class="desc">入站与路由（写侧三身份归属 · 正文 @ 绑定会话上下文）· 编排与投递（出站媒体分类）· 存储与唤醒（读侧按归属用户 / 双向参与者收窄，过滤与分页一律下推 SQL，前端内存筛会让分页与总数失真）· 无需回复哨兵下沉 common 单一协议 · 语音消息一等类型 Audio（仅 1 个音频附件 + 正文 1 条引用，不归一为 Mixed，入站不自动 ASR）</span></li>
+        <li><a href="./diagrams/ai-orz-messaging.html">打开专题子图</a><span class="desc">入站与路由（写侧三身份归属 · 正文 @ 绑定会话上下文）· 编排与投递（出站媒体分类）· 存储与唤醒（读侧按归属用户 / 双向参与者收窄，过滤与分页一律下推 SQL，前端内存筛会让分页与总数失真）· 无需回复哨兵下沉 common 单一协议 · 语音消息一等类型 Audio（仅 1 个音频附件 + 正文 1 条引用，不归一为 Mixed，入站不自动 ASR） · 消息 SSE 增量更新（message_update 判别位分流 → 按 target_id 递增 revision → 气泡重拉附件详情，写入即上屏；best-effort，轮询兜底）</span></li>
       </ul>
     </section>
     <section class="card ">
@@ -193,7 +194,7 @@
       <h3>前端应用 · Dioxus WASM</h3>
       <p class="q">界面怎么搭：入口 → 路由与布局 → 页面模块 → HUD 组件与 API 客户端；build.rs 把 docs 与静态资源打进 dist</p>
       <ul>
-        <li><a href="./diagrams/ai-orz-frontend.html">打开专题子图</a><span class="desc">应用骨架 · 页面与组件（含聊天输入区单一实现、气泡身份视角四档（视角恒为当前用户，只有「我」用彩色）与 1v1 取数按双向参与者收窄 + 工作台现场化 + 缓存管理页 + 专注浮层实时中心：一轮思考跟真实轮次走、结果不被过程覆盖、标题行带思考强度、上下文水位改事件驱动（事件到即刷新，轮询降为兜底），专注浮层累计用量改事件账本（四项 usage 逐轮相加、无 TTL，只有从未收到事件才回落 60min 窗口；换 Agent 清账并丢弃错代事件），思考正文/意图按 Markdown 渲染、工具详情保持原文）· 专注入口收敛为全局单弹窗 · 对话页左栏项目列表真分页（类型 + 状态过滤与分页下推后端，专注项目按 kind 单独成 tab）· 数据与产物</span></li>
+        <li><a href="./diagrams/ai-orz-frontend.html">打开专题子图</a><span class="desc">应用骨架 · 页面与组件（含聊天输入区单一实现、气泡身份视角四档（视角恒为当前用户，只有「我」用彩色）与 1v1 取数按双向参与者收窄 + 工作台现场化 + 缓存管理页 + 专注浮层实时中心：一轮思考跟真实轮次走、结果不被过程覆盖、标题行带思考强度、上下文水位改事件驱动（事件到即刷新，轮询降为兜底），专注浮层累计用量改事件账本（四项 usage 逐轮相加、无 TTL，只有从未收到事件才回落 60min 窗口；换 Agent 清账并丢弃错代事件），思考正文/意图按 Markdown 渲染、工具详情保持原文）· 专注入口收敛为全局单弹窗 · 对话页左栏项目列表真分页（类型 + 状态过滤与分页下推后端，专注项目按 kind 单独成 tab）· 消息 SSE 两类 payload 按 sse_kind 分流（message_update → 全局 revision 总线 → 气泡重拉）· 乐观消息同 ID 命中就地回填 · 数据与产物</span></li>
       </ul>
     </section>
     <section class="card ">
