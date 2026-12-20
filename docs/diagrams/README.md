@@ -2187,7 +2187,7 @@ frontend 几何：`properCrossings=0 / resolvedCrossovers=1 / maxBends=3 / route
 
 **入口三处已同步**：`docs/diagrams/README.md`（messaging 清单行 + 本节）、`docs/ARCHITECTURE.md`（messaging 导航行 + 图清单表行）、`docs/index.html`（messaging 卡片 desc + articles 十五篇链接）。
 
-**文章同步**：新增 `docs/articles/14-bind-the-group.md`（《绑群，不是绑渠道：项目认得哪个群》，轴＝怎么交流）；`docs/articles/README.md` 总纲「人如何交流」轴表 +1 行、篇目表 +1 行；`docs/index.html` 文章节 14 → 15 条、两句「十四篇」→「十五篇」；**第 13 篇《项目有群》文头加一段「口径更新」**（本文写的 `scope_project` 绑定已被本批取代，指向第 14 篇，保留为过程记录）。
+**文章同步（2026-12-21 修订）**：第 13 篇 `docs/articles/13-project-group.md` 改写为现行口径《项目有群：绑的是群，不是 bot》（并入原第 14 篇《绑群，不是绑渠道》的会话绑定内容，删掉第 14 篇与旧口径正文）；`docs/articles/README.md` 总纲「人如何交流」轴表与篇目表各 1 行、`docs/index.html` 文章节 15 → 14 条、两句「十五篇」→「十四篇」。技术文章只留现行口径，不保留历史版本。
 
 **未做人眼视觉复核**：以上结论全部来自自动几何度量与门禁 exit code。
 
