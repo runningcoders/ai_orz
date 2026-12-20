@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "\nUPDATE agents\nSET name = ?, role = ?, description = ?, soul = ?, capabilities = ?, runtime_config = ?,\n    model_provider_id = ?, cerebellum_provider_id = ?, ear_provider_id = ?, mouth_provider_id = ?,\n    status = ?, kind = ?, created_by = ?, modified_by = ?, created_at = ?, updated_at = ?\nWHERE id = ?\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 17
+    },
+    "nullable": []
+  },
+  "hash": "b6ad1f47b49fddc71bfc7f1ec6390c8813b1e92cb5987d8637710f5040173f2b"
+}

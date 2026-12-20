@@ -46,6 +46,10 @@ pub enum RuntimeError {
     DecodeFailed(String),
     /// MediaRecorder 启动失败
     RecorderStartFailed(String),
+    /// MediaRecorder 停止失败
+    RecorderStopFailed(String),
+    /// 读取录制好的音频数据失败
+    ClipCollectFailed(String),
 }
 
 impl std::fmt::Display for RuntimeError {
@@ -56,6 +60,8 @@ impl std::fmt::Display for RuntimeError {
             Self::GraphBuildFailed(m) => write!(f, "音频图构建失败：{m}"),
             Self::DecodeFailed(m) => write!(f, "音频解码失败：{m}"),
             Self::RecorderStartFailed(m) => write!(f, "采集器启动失败：{m}"),
+            Self::RecorderStopFailed(m) => write!(f, "采集器停止失败：{m}"),
+            Self::ClipCollectFailed(m) => write!(f, "音频数据读取失败：{m}"),
         }
     }
 }
@@ -480,5 +486,142 @@ impl MicCapture {
     /// 底层流（调试 / 后续接 AEC 时用）
     pub fn stream(&self) -> &MediaStream {
         &self.stream
+    }
+}
+
+// ─────────────────────────── 语音消息整段录制 ───────────────────────────
+
+/// 单段语音消息录制器（聊天输入区「语音消息」按钮用）。
+///
+/// 与 [`MicCapture`] 的分片上行不同：这里录的是**一整条语音消息**——不按
+/// timeslice 切分，`stop()` 后把 `ondataavailable` 收到的块拼成完整
+/// WebM/Opus（[`crate::api::voice::ASR_CONTAINER_MIME`]）字节，由调用方经普通
+/// 附件上传接口上传并放进待发送列表（等用户点发送，不直接发消息）。
+///
+/// ⚠️ `start()` 必须在用户手势调用栈里发起（浏览器麦克风授权要求）。
+pub struct ClipRecorder {
+    stream: MediaStream,
+    recorder: MediaRecorder,
+    chunks: std::rc::Rc<std::cell::RefCell<Vec<web_sys::Blob>>>,
+    /// `ondataavailable` 闭包句柄：结构持有（不 `forget`），Drop 时先解绑再回收
+    _ondata: Option<wasm_bindgen::closure::Closure<dyn FnMut(web_sys::BlobEvent)>>,
+    /// `stop` 事件闭包句柄（等尾块齐了才交付字节）
+    _onstop: Option<wasm_bindgen::closure::Closure<dyn FnMut()>>,
+}
+
+impl ClipRecorder {
+    /// 申请麦克风并启动整段录制
+    pub async fn start() -> Result<Self, RuntimeError> {
+        let window = web_sys::window()
+            .ok_or_else(|| RuntimeError::MicrophoneUnavailable("无 window".to_string()))?;
+        let devices = window
+            .navigator()
+            .media_devices()
+            .map_err(|e| RuntimeError::MicrophoneUnavailable(js_err(e)))?;
+        let constraints = web_sys::MediaStreamConstraints::new();
+        constraints.set_audio(&JsValue::from_bool(true));
+        // 语音消息只收音，显式关视频避免顺带申请摄像头权限
+        constraints.set_video(&JsValue::from_bool(false));
+        let stream = wasm_bindgen_futures::JsFuture::from(
+            devices
+                .get_user_media_with_constraints(&constraints)
+                .map_err(|e| RuntimeError::MicrophoneUnavailable(js_err(e)))?,
+        )
+        .await
+        .map_err(|e| RuntimeError::MicrophoneUnavailable(js_err(e)))?
+        .dyn_into::<MediaStream>()
+        .map_err(|e| RuntimeError::MicrophoneUnavailable(js_err(e)))?;
+
+        let options = MediaRecorderOptions::new();
+        // 与分片上行同一事实源（audio/webm;codecs=opus）：不能靠文件名后缀推断，
+        // `.webm` 在 common::mime 里默认是 video/webm，会被后端归成视频附件
+        options.set_mime_type(crate::api::voice::ASR_CONTAINER_MIME);
+        let recorder = match MediaRecorder::new_with_media_stream_and_media_recorder_options(
+            &stream, &options,
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                stop_stream_tracks(&stream);
+                return Err(RuntimeError::RecorderStartFailed(js_err(e)));
+            }
+        };
+
+        let chunks: std::rc::Rc<std::cell::RefCell<Vec<web_sys::Blob>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let chunks_cb = std::rc::Rc::clone(&chunks);
+        let ondata = wasm_bindgen::closure::Closure::<dyn FnMut(web_sys::BlobEvent)>::new(
+            move |ev: web_sys::BlobEvent| {
+                // 空块（stop 时可能补发的空片）直接丢
+                if let Some(blob) = ev.data()
+                    && blob.size() > 0.0
+                {
+                    chunks_cb.borrow_mut().push(blob);
+                }
+            },
+        );
+        recorder.set_ondataavailable(Some(ondata.as_ref().unchecked_ref()));
+        if let Err(e) = recorder.start() {
+            recorder.set_ondataavailable(None);
+            stop_stream_tracks(&stream);
+            return Err(RuntimeError::RecorderStartFailed(js_err(e)));
+        }
+        Ok(Self {
+            stream,
+            recorder,
+            chunks,
+            _ondata: Some(ondata),
+            _onstop: None,
+        })
+    }
+
+    /// 结束录音并取回完整音频字节（WebM/Opus）。
+    ///
+    /// 必须等 `stop` 事件而不是 `stop()` 返回即读：`MediaRecorder` 在停止时才
+    /// 补发最后一块 `dataavailable`，提前读会截断尾段。
+    pub async fn stop_and_collect(mut self) -> Result<Vec<u8>, RuntimeError> {
+        let (tx, rx) = futures_channel::oneshot::channel::<()>();
+        let tx = std::cell::RefCell::new(Some(tx));
+        let onstop = wasm_bindgen::closure::Closure::<dyn FnMut()>::new(move || {
+            if let Some(tx) = tx.borrow_mut().take() {
+                let _ = tx.send(());
+            }
+        });
+        self.recorder
+            .set_onstop(Some(onstop.as_ref().unchecked_ref()));
+        self._onstop = Some(onstop);
+        if let Err(e) = self.recorder.stop() {
+            return Err(RuntimeError::RecorderStopFailed(js_err(e)));
+        }
+        // 等尾块到达；发送端被丢（理论上不会）按无尾块继续，把已收块交出去
+        let _ = rx.await;
+        let chunks: Vec<web_sys::Blob> = self.chunks.borrow().clone();
+        let mut bytes = Vec::new();
+        for blob in chunks {
+            let buf = wasm_bindgen_futures::JsFuture::from(blob.array_buffer())
+                .await
+                .map_err(|e| RuntimeError::ClipCollectFailed(js_err(e)))?;
+            bytes.extend_from_slice(&js_sys::Uint8Array::new(&buf).to_vec());
+        }
+        Ok(bytes)
+    }
+}
+
+impl Drop for ClipRecorder {
+    fn drop(&mut self) {
+        // 先摘回调再停：Drop 路径（卸载 / 取消）不应再往 chunks 写数据
+        self.recorder.set_ondataavailable(None);
+        self.recorder.set_onstop(None);
+        let _ = self.recorder.stop();
+        stop_stream_tracks(&self.stream);
+    }
+}
+
+/// 停掉流里的音频轨（立即释放麦克风占用与浏览器录音指示）
+fn stop_stream_tracks(stream: &MediaStream) {
+    let tracks = stream.get_audio_tracks();
+    for i in 0..tracks.length() {
+        if let Ok(track) = tracks.get(i).dyn_into::<MediaStreamTrack>() {
+            track.stop();
+        }
     }
 }

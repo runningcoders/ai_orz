@@ -42,6 +42,7 @@ pub mod tool_registry;
 pub mod tool_tracing;
 pub mod url_util;
 pub mod utils;
+pub mod voice_session;
 pub mod ws;
 
 use common::config::AppConfig;

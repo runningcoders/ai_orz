@@ -64,6 +64,9 @@ pub fn BindModelModal(props: BindModelModalProps) -> Element {
             capabilities: None,
             soul: None,
             model_provider_id: Some(selected()),
+            cerebellum_provider_id: None,
+            ear_provider_id: None,
+            mouth_provider_id: None,
             runtime_config: None,
         };
         saving.set(true);

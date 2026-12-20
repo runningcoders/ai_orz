@@ -62,7 +62,6 @@ use crate::pkg::RequestContext;
 use crate::pkg::adapter::audio::AsrTranscript;
 use crate::pkg::provider::audio::magic16_hex;
 use crate::service::dao::audio::AsrDao;
-use crate::service::dao::audio::AsrDaoImpl;
 use crate::service::domain::runtime::reflex_audio_bridge::ReflexAudioBridge;
 use crate::service::domain::runtime::reflex_audio_bridge::TranscriptDelivery;
 use axum::Extension;
@@ -70,7 +69,6 @@ use axum::Json;
 use base64::Engine;
 use common::api::ApiResponse;
 use common::enums::MessageRole;
-use common::enums::ModelCapability;
 use common::error::{Error, ErrorCode, ErrorField, Result};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -210,6 +208,35 @@ pub struct ProviderMeta {
     pub model_name: String,
 }
 
+/// 契约层必填的 `agent_id` 提取（缺字段 / 空串 / 纯空白统一 `missing_agent_id`）
+///
+/// `handle_asr_with`（核心逻辑）与 `asr_handler`（装配入口）共用这一份提取规则：
+/// 入口必须先校验，避免缺 `agent_id` 时还去查库装配默认器官。
+fn require_agent_id(params: &AsrRequest) -> Result<String> {
+    params
+        .agent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| {
+            kind_error(
+                "missing_agent_id",
+                "agent_id 必填：它指明这段语音说给哪个 Agent（HTTP 路径上没有第二来源，服务端不猜）"
+                    .to_string(),
+            )
+        })
+}
+
+/// 把领域层「Agent 不存在」映射为 handler 契约的 `kind_error` 形状
+fn map_agent_not_found(error: Error) -> Error {
+    if error.code_enum() == ErrorCode::NotFound {
+        kind_error("agent_not_found", error.msg.clone())
+    } else {
+        error
+    }
+}
+
 /// 核心逻辑：**可测的薄壳**（测试传 DAO 替身 + 任意 meta，不打真下游）
 ///
 /// 判据 B1-2 的证据落点就是这里：用计数替身断言「`transcribe` 真的被调了 1 次」，
@@ -227,19 +254,7 @@ pub async fn handle_asr_with(
 ) -> Result<AsrResponse> {
     // 收件人先判：它是**契约层**的必填项，比音频格式错误更早失败才有诊断价值。
     // 用 kind_error 而不是让 serde 拒（理由见 `AsrRequest::agent_id` 的 doc）。
-    let agent_id = params
-        .agent_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| {
-            kind_error(
-                "missing_agent_id",
-                "agent_id 必填：它指明这段语音说给哪个 Agent（HTTP 路径上没有第二来源，服务端不猜）"
-                    .to_string(),
-            )
-        })?
-        .to_string();
+    let agent_id = require_agent_id(&params)?;
 
     // 空体就地拒绝：base64 `""` 解出来是 0 字节，发到下游只会换回一个无法归因的 400。
     // 与 provider 侧的 `empty_audio` 判据**不重复**：这里拦的是「请求体里没带音频」，
@@ -409,34 +424,20 @@ pub(crate) async fn deliver_transcript_message(
     }
 }
 
-/// 生产装配：按 `capability=Asr` 选路 → `AsrDaoImpl`
-pub async fn build_dao(ctx: &RequestContext) -> Result<(Arc<dyn AsrDao>, ProviderMeta)> {
-    // TODO(B3): handler 直连 DAL 是跳过 Domain 的越位（语音域 B3 落地时必须收回
-    // Domain）。与 mod.rs 里 TTS 那条债同源。
-    let provider = crate::service::dal::model_provider::dal()
-        .get_default_provider_by_capability(ctx.clone(), ModelCapability::Asr)
-        .await?
-        .ok_or_else(|| {
-            Error::new(
-                ErrorCode::InvalidRequest,
-                "未配置可用的语音识别（ASR）provider：需要一个 capability=Asr、\
-                 status=Normal 且 api_key 非空的记录"
-                    .to_string(),
-            )
-        })?;
-    let model_name = provider.po.model_name.clone();
-    let provider_id = provider.po.id.clone();
-    let transport: Arc<dyn crate::pkg::provider::audio_transport::AudioTransport> = Arc::new(
-        crate::pkg::provider::audio_transport::ReqwestAudioTransport::new(
-            crate::pkg::provider::audio::resolve_timeout(&provider.po),
-        )?,
-    );
-    let dao: Arc<dyn AsrDao> = Arc::new(AsrDaoImpl::new(provider.po, transport));
+/// 生产装配：经 domain 感官统一入口按 agent 取耳朵
+///
+/// 选路决策在 `senses` 里收敛（Agent 绑定优先，失效回落全局默认），handler
+/// 只把结果转成自己的诊断 meta，不直连 DAL。
+pub async fn build_dao(
+    ctx: &RequestContext,
+    agent_id: &str,
+) -> Result<(Arc<dyn AsrDao>, ProviderMeta)> {
+    let ear = crate::service::domain::senses::ear_for(ctx.clone(), agent_id).await?;
     Ok((
-        dao,
+        ear.dao,
         ProviderMeta {
-            id: provider_id,
-            model_name,
+            id: ear.provider_id,
+            model_name: ear.model_name,
         },
     ))
 }
@@ -446,10 +447,14 @@ pub async fn asr_handler(
     Extension(ctx): Extension<RequestContext>,
     Json(params): Json<AsrRequest>,
 ) -> Result<Json<ApiResponse<AsrResponse>>> {
-    let (dao, meta) = build_dao(&ctx).await?;
+    // 契约层必填项在装配之前校验：缺 agent_id 直接 kind_error，不查库装配器官
+    let agent_id = require_agent_id(&params)?;
+    let (dao, meta) = build_dao(&ctx, &agent_id)
+        .await
+        .map_err(map_agent_not_found)?;
     // 桥装配失败**不阻断转写**：转写成功本身有价值，丢了文本比丢一次注入更糟。
     // 降级后 `message_id=None` / `injected=false`，调用方一眼看得出「只转了没落」。
-    let bridge = match crate::handlers::voice::bridge(&ctx).await {
+    let bridge = match crate::handlers::voice::bridge(&ctx, &agent_id).await {
         Ok(bridge) => Some(bridge),
         Err(error) => {
             log_warn!(

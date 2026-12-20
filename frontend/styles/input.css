@@ -610,6 +610,17 @@
   max-width: 320px;
   word-break: break-word;
 }
+/* 内联音频附件（语音消息 / 混排中的音频引用）：原生播放器限宽与图片附件对齐；
+   摘要图注复用 .attachment-figure figcaption（与图片同字段同口径）。 */
+.markdown-attachment-audio {
+  display: block;
+  width: 100%;
+  max-width: 320px;
+  margin: 0.25rem 0;
+}
+.attachment-figure .markdown-attachment-audio {
+  margin: 0;
+}
 
 /* 非图片附件引用（PDF / 文档 / 音视频 / SVG）在聊天正文里的下载 chip。
  * 复用 .mention-chip 的 HUD 视觉，只补 <a> 特有的下划线、hover 与图标间距。 */

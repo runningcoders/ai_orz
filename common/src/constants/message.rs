@@ -80,6 +80,19 @@ pub fn normalize_project_id(project_id: Option<&str>) -> Option<&str> {
 /// 不带附件时必须原样保留。
 pub const IMAGE_ONLY_PLACEHOLDER: &str = "[图片]";
 
+/// 飞书 / 微信入站把没有文字说明的纯语音消息落成的占位（与图片占位同口径）
+///
+/// 生产方是适配层、消费方是入站 producer；转写文字写入后由 producer 替换成
+/// 「[语音转写] ...」正文，不保留占位。
+pub const AUDIO_ONLY_PLACEHOLDER: &str = "[语音]";
+
+/// 音频附件/产物 `description` 里语音转写段的起始标记（前后端共用）
+///
+/// description 划区为「人工说明 + `[语音转写]` 段」：只有段内可被 `force=true`
+/// 重听替换，人工说明保留。后端 `models::transcript` 与前端语音气泡都认这一常量，
+/// 任一侧改字面量都会让气泡显示错内容、或模型把人工说明当转写读走。
+pub const VOICE_TRANSCRIPT_MARKER: &str = "[语音转写]";
+
 /// 系统发送者的保留 ID。
 ///
 /// `users` / `agents` 两张表里都不存在这个 ID（用户与 Agent 的 ID 都是 UUIDv7），

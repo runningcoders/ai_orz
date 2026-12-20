@@ -7,6 +7,7 @@
 
 use super::*;
 use crate::models::agent::AgentPo;
+use common::api::AgentRuntimeConfigInfo;
 use common::enums::{AgentKind, AgentStatus};
 
 /// 拉起单例并注入 sqlx 内存连接池。与 settle_memory 等 agent handler 测试一致，
@@ -57,6 +58,7 @@ fn build_rc_info(rounds: usize) -> AgentRuntimeConfigInfo {
         prior_messages_limit: 0,
         memory_recall_top_k: 0,
         thinking_intensity: Some(common::enums::ThinkingIntensity::MAX),
+        voice: None,
     }
 }
 
@@ -76,6 +78,9 @@ async fn test_human_update_all_fields(pool: sqlx::SqlitePool) {
             capabilities: Some(vec!["chat".to_string(), "task".to_string()]),
             soul: Some("新灵魂设定".to_string()),
             model_provider_id: Some("provider-new".to_string()),
+            cerebellum_provider_id: None,
+            ear_provider_id: None,
+            mouth_provider_id: None,
             runtime_config: Some(build_rc_info(8)),
         },
     )
@@ -120,6 +125,9 @@ async fn test_agent_self_update_allows_identity_fields_but_ignores_them(pool: sq
             capabilities: Some(vec!["chat".to_string(), "knowledge".to_string()]),
             soul: Some("自改灵魂设定".to_string()),
             model_provider_id: Some("provider-evil".to_string()),
+            cerebellum_provider_id: None,
+            ear_provider_id: None,
+            mouth_provider_id: None,
             runtime_config: Some(build_rc_info(99)),
         },
     )
@@ -167,6 +175,9 @@ async fn test_agent_cross_update_returns_error(pool: sqlx::SqlitePool) {
             capabilities: None,
             soul: Some("我来改你的灵魂".to_string()),
             model_provider_id: None,
+            cerebellum_provider_id: None,
+            ear_provider_id: None,
+            mouth_provider_id: None,
             runtime_config: None,
         },
     )
@@ -197,6 +208,9 @@ async fn test_agent_self_update_soul_only_success(pool: sqlx::SqlitePool) {
             capabilities: None,
             soul: Some("学完后沉淀的新风格：回复简洁、中文优先".to_string()),
             model_provider_id: None,
+            cerebellum_provider_id: None,
+            ear_provider_id: None,
+            mouth_provider_id: None,
             runtime_config: None,
         },
     )
@@ -207,4 +221,101 @@ async fn test_agent_self_update_soul_only_success(pool: sqlx::SqlitePool) {
         resp.soul.as_deref(),
         Some("学完后沉淀的新风格：回复简洁、中文优先")
     );
+}
+
+/// 器官绑定写入校验：不存在 / 能力不匹配的 provider 直接拒绝，不落假绑定
+#[sqlx::test]
+async fn test_organ_binding_rejects_unknown_or_unusable_provider(pool: sqlx::SqlitePool) {
+    use crate::models::model_provider::{ModelProvider, ModelProviderPo};
+    use common::enums::{ModelCapability, ProviderType};
+
+    let ctx = init_env(pool);
+    let agent_id = insert_agent(&ctx, "organ-validate").await;
+
+    // 1) 不存在的 provider id → 400
+    let err = update_agent(
+        ctx.clone(),
+        UpdateAgentRequest {
+            id: agent_id.clone(),
+            name: None,
+            roles: None,
+            description: None,
+            capabilities: None,
+            soul: None,
+            model_provider_id: None,
+            cerebellum_provider_id: None,
+            ear_provider_id: Some("missing-provider-id".to_string()),
+            mouth_provider_id: None,
+            runtime_config: None,
+        },
+    )
+    .await
+    .expect_err("不存在的耳朵 provider 必须被拒");
+    assert!(
+        err.to_string().contains("不存在"),
+        "错误信息应指出 provider 不存在，实际: {err}"
+    );
+
+    // 2) 能力不匹配：TTS provider 绑定为耳朵（Asr）→ 400
+    let mouth_po = ModelProviderPo::new(
+        "voice-mouth".to_string(),
+        ProviderType::Qwen,
+        ModelCapability::Tts,
+        "cosyvoice-v2".to_string(),
+        "sk-test".to_string(),
+        None,
+        None,
+        ctx.uid(),
+    );
+    crate::service::dao::model_provider::dao()
+        .insert(ctx.clone(), &ModelProvider::from_po(mouth_po.clone()).po)
+        .await
+        .expect("insert provider");
+    let err = update_agent(
+        ctx.clone(),
+        UpdateAgentRequest {
+            id: agent_id.clone(),
+            name: None,
+            roles: None,
+            description: None,
+            capabilities: None,
+            soul: None,
+            model_provider_id: None,
+            cerebellum_provider_id: None,
+            ear_provider_id: Some(mouth_po.id.clone()),
+            mouth_provider_id: None,
+            runtime_config: None,
+        },
+    )
+    .await
+    .expect_err("能力不匹配的绑定必须被拒");
+    assert!(
+        err.to_string().contains("不可用于"),
+        "错误信息应指出绑定不可用，实际: {err}"
+    );
+
+    // 3) 合法绑定（TTS → 嘴巴）可写入
+    let resp = update_agent(
+        ctx,
+        UpdateAgentRequest {
+            id: agent_id,
+            name: None,
+            roles: None,
+            description: None,
+            capabilities: None,
+            soul: None,
+            model_provider_id: None,
+            cerebellum_provider_id: None,
+            ear_provider_id: Some(String::new()),
+            mouth_provider_id: Some(mouth_po.id.clone()),
+            runtime_config: None,
+        },
+    )
+    .await
+    .expect("合法嘴巴绑定应写入成功");
+    assert_eq!(
+        resp.mouth_provider_id.as_deref(),
+        Some(mouth_po.id.as_str())
+    );
+    assert_eq!(resp.ear_provider_id, None, "空串表示清除绑定");
 }

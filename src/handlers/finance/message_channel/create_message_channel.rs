@@ -218,8 +218,9 @@ pub async fn create_message_channel(
 
     // 哨兵只在部分更新协议中有意义；创建路径防御性折叠，保证哨兵永不落库
     let agent_id = fold_clear_sentinel(params.agent_id.clone());
+    let scope_project = fold_clear_sentinel(params.scope_project.clone());
 
-    let channel_po = MessageChannelPo::new(
+    let mut channel_po = MessageChannelPo::new(
         common::new_id!(MessageChannel),
         org_id,
         user_id,
@@ -232,6 +233,7 @@ pub async fn create_message_channel(
         channel_config,
         ctx.uid(),
     );
+    channel_po.scope_project = scope_project;
     let channel = MessageChannel::from_po(channel_po);
 
     domain()

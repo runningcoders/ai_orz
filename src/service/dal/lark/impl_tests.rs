@@ -84,3 +84,28 @@ fn passes_when_bot_open_id_missing() {
     assert!(matches_bot_mention(&event, &None));
     assert!(matches_bot_mention(&event, &Some(String::new())));
 }
+
+// ===== 消息链 task_id 继承 =====
+
+/// 命中消息链 + 父消息带 task_id ⇒ 继承
+#[test]
+fn inherits_task_id_from_parent_in_chain() {
+    assert_eq!(
+        resolve_inherited_task_id(true, Some("task-42")),
+        Some("task-42".to_string())
+    );
+}
+
+/// 无消息链（普通消息）⇒ 即使传 task_id 也不猜
+#[test]
+fn no_task_id_without_message_chain() {
+    assert_eq!(resolve_inherited_task_id(false, Some("task-42")), None);
+    assert_eq!(resolve_inherited_task_id(false, None), None);
+}
+
+/// 有链但父消息无 task_id / 空串 ⇒ 不继承
+#[test]
+fn no_task_id_when_parent_has_none_or_empty() {
+    assert_eq!(resolve_inherited_task_id(true, None), None);
+    assert_eq!(resolve_inherited_task_id(true, Some("")), None);
+}

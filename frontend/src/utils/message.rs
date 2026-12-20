@@ -1,6 +1,7 @@
 //! 消息辅助工具 - 消息类型常量、角色映射、乐观消息辅助
 
 use common::api::MessageListItem;
+use common::api::message::FileMetaInfo;
 
 use super::time::now_ms;
 
@@ -35,6 +36,14 @@ pub const MESSAGE_POLL_LIMIT: usize = 50;
 /// 去重不是可选项：SSE 与轮询会同时送同一条消息（SSE 的 nack 重投也会），
 /// 不去重就会出现「同一句话两遍」。
 ///
+/// ⚠️ 同 ID 命中本地**乐观壳**时不是「重复」而是「回填」：发送成功后乐观气泡的
+/// `message_id` 已被写成服务端返回的真实 ID（为了让 Agent 回复的引用块按 ID 找到
+/// 目标），只剩 `from_id=OPTIMISTIC_USER_ID` / `tmp_` 前缀标记它是本地壳。用户发给
+/// Agent 的消息后端不回推 SSE，`replace_tmp_with_real` 那条路永远等不到它；轮询拉回
+/// 库里的真实消息若还按同 ID 跳过，乐观壳就会**永久滞留**（缺 `file_meta` / 真实
+/// 发送者 / 落库状态，语音气泡的附件摘要也迟迟不刷新）。因此这里必须用真实消息
+/// 就地替换，替换不计入 `added`（不触发回滚到底部，避免上翻阅读被打断）。
+///
 /// 排序同样不是可选项：轮询在**没有游标**时（会话刚切换 / 空会话）取的是「最新
 /// 一页」而不是「游标之后的增量」，这一页可能含有列表里还没有的**更早**消息 ——
 /// 直接 push 到尾部会让时间线错乱。`sort_by_key` 是稳定排序，同一毫秒内的多条
@@ -47,6 +56,13 @@ pub fn append_new_messages(
 ) -> usize {
     let mut added = 0;
     for msg in incoming {
+        if let Some(pos) = current.iter().position(|m| {
+            m.message_id == msg.message_id
+                && (m.from_id == OPTIMISTIC_USER_ID || m.message_id.starts_with("tmp_"))
+        }) {
+            current[pos] = msg;
+            continue;
+        }
         if current.iter().any(|m| m.message_id == msg.message_id) {
             continue;
         }
@@ -87,9 +103,92 @@ pub const MSG_MIXED: i32 = 13;
 /// 日程触发通知（对应 common MessageType::ScheduleTrigger=16；15 已被待验收占用）
 pub const MSG_SCHEDULE_TRIGGER: i32 = 16;
 
-/// 判断是否为附件消息（图片/文件/音频/视频）
+/// 判断是否为旧式「纯附件」消息（图片/文件/视频）
+///
+/// 语音消息（`MSG_AUDIO`）**不在其中**：它是一等消息类型，走专用语音气泡
+/// （原生音频播放 + 转写文字），不能被通用附件占位分支吞掉。
 pub fn is_attachment_message(msg_type: i32) -> bool {
-    matches!(msg_type, MSG_IMAGE | MSG_FILE | MSG_AUDIO | MSG_VIDEO)
+    matches!(msg_type, MSG_IMAGE | MSG_FILE | MSG_VIDEO)
+}
+
+/// 语音消息（`MSG_AUDIO`）的展示拆解视图
+///
+/// 语音消息正文承载（可选的平台自带）转写文案与音频附件引用；转写全文写入音频附件
+/// `description`（与图片摘要同字段，Agent `listen_audio` 按需补齐），气泡以附件摘要为
+/// 展示事实源、正文转写作拉取前 / 失败兜底。
+/// 前端气泡与引用预览共用这一份拆解口径，避免两处各写一套解析。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VoiceMessageView {
+    /// 音频附件 ID（新形态取第一个 `attachment` 引用；历史存量 `content` 即附件 ID）
+    pub audio_id: Option<String>,
+    /// 音频文件名（缺省「语音」）
+    pub audio_name: String,
+    /// 附件字节数（仅历史存量 `file_meta` 可得）
+    pub size: Option<u64>,
+    /// 展示用转写文字（已剥离音频附件引用与 `[语音转写]` 前缀）
+    pub transcript: String,
+}
+
+/// 拆解语音消息正文（`MSG_AUDIO`）→ 音频引用 + 转写文字
+///
+/// 两种存储形态：
+/// - 新形态（渠道入站 / 站内语音）：`content` =（渠道平台转写时 `[语音转写]` 文字 +）
+///   `[音频名](attachment:id)`（可带附言），
+///   第一个 `attachment` 引用即语音音频文件（与 `MessageType::Audio` 的存储契约一致）；
+/// - 历史存量：`content` = 附件 ID，`file_meta` 带名称 / 大小，无转写文字。
+///
+/// 音频引用或 `file_meta` 皆无时（例如附件落库失败仅余转写文本）仍保留文字展示。
+pub fn voice_message_view(content: &str, file_meta: Option<&FileMetaInfo>) -> VoiceMessageView {
+    if let Some((reference, name, span)) =
+        common::markdown_protocol::extract_refs_with_spans(content)
+            .into_iter()
+            .find(|(reference, _, _)| reference.scheme == "attachment")
+    {
+        let before = content[..span.start].trim_end();
+        let after = content[span.end..].trim_start();
+        let rest = match (before.is_empty(), after.is_empty()) {
+            (true, _) => after.to_string(),
+            (_, true) => before.to_string(),
+            (false, false) => format!("{before}\n\n{after}"),
+        };
+        let audio_name = name.trim();
+        return VoiceMessageView {
+            audio_id: Some(reference.id),
+            audio_name: if audio_name.is_empty() {
+                "语音".to_string()
+            } else {
+                audio_name.to_string()
+            },
+            size: None,
+            transcript: strip_voice_prefix(rest.trim()),
+        };
+    }
+    if let Some(meta) = file_meta {
+        let id = content.trim();
+        return VoiceMessageView {
+            audio_id: (!id.is_empty()).then(|| id.to_string()),
+            audio_name: if meta.name.trim().is_empty() {
+                "语音".to_string()
+            } else {
+                meta.name.clone()
+            },
+            size: Some(meta.size),
+            transcript: String::new(),
+        };
+    }
+    VoiceMessageView {
+        audio_id: None,
+        audio_name: "语音".to_string(),
+        size: None,
+        transcript: strip_voice_prefix(content.trim()),
+    }
+}
+
+/// 展示层剥离语音转写标记前缀；`content` 里保留原样（模型侧靠它识别这是转写）。
+fn strip_voice_prefix(text: &str) -> String {
+    text.strip_prefix("[语音转写]")
+        .map(|rest| rest.trim_start().to_string())
+        .unwrap_or_else(|| text.to_string())
 }
 
 /// 正文为 Markdown 文本、应按 `MSG_TEXT` 走 MarkdownRenderer 的消息类型。
@@ -333,11 +432,33 @@ pub fn replace_tmp_with_real(msgs: &mut Vec<MessageListItem>, real_msg: &Message
 }
 
 /// 构造乐观用户消息（发送成功后立即显示，SSE 真实消息到达后由 replace_tmp_with_real 替换）
+/// 构造乐观用户消息（普通文本 / 混排；语音消息走 [`build_optimistic_voice_msg`]）
 pub fn build_optimistic_user_msg(
     content: String,
     project_id: Option<String>,
     task_id: Option<String>,
     to_agent_id: Option<String>,
+) -> MessageListItem {
+    build_optimistic_message(content, project_id, task_id, to_agent_id, MSG_TEXT)
+}
+
+/// 构造乐观语音消息（`MSG_AUDIO`）：刚发出的语音立刻走专用语音气泡（音频播放器），
+/// 不经过 `MSG_TEXT | MSG_MIXED` Markdown 路径
+pub fn build_optimistic_voice_msg(
+    content: String,
+    project_id: Option<String>,
+    task_id: Option<String>,
+    to_agent_id: Option<String>,
+) -> MessageListItem {
+    build_optimistic_message(content, project_id, task_id, to_agent_id, MSG_AUDIO)
+}
+
+fn build_optimistic_message(
+    content: String,
+    project_id: Option<String>,
+    task_id: Option<String>,
+    to_agent_id: Option<String>,
+    message_type: i32,
 ) -> MessageListItem {
     MessageListItem {
         message_id: tmp_msg_id(),
@@ -347,7 +468,7 @@ pub fn build_optimistic_user_msg(
         from_role: 0,
         to_id: to_agent_id.unwrap_or_default(),
         to_role: 1,
-        message_type: MSG_TEXT,
+        message_type,
         status: 3,
         content,
         reply_to_id: None,
@@ -377,17 +498,38 @@ mod tests {
     }
 
     #[test]
-    fn optimistic_msg_stays_text_without_mixed_leak() {
-        // 乐观消息硬编码 MSG_TEXT（批3 方案 §7 不改面）：Mixed=13 写入路径仅 handler
-        // 单点（前端零写入路径），协议 chip 化由渲染层统一承担。
+    fn optimistic_msg_types_are_text_or_audio_without_mixed_leak() {
+        // 乐观消息只允许两种明确类型：普通消息 MSG_TEXT、语音消息 MSG_AUDIO。
+        // Mixed=13 写入路径仅 handler 单点（前端零写入路径），协议 chip 化由渲染层统一承担。
         //
-        // ⚠️ 不直接调用 build_optimistic_user_msg：其内部 tmp_msg_id() 依赖
-        // js_sys（wasm-bindgen 导入函数），原生测试 target 会 panic；改用源码结构守卫。
+        // ⚠️ 不直接调用 build_optimistic_*：其内部 tmp_msg_id() 依赖 js_sys
+        // （wasm-bindgen 导入函数），原生测试 target 会 panic；改用源码结构守卫。
         let src = include_str!("message.rs");
-        let occurrences = code_region(src).matches("message_type: MSG_TEXT,").count();
+        let code = code_region(src);
+        assert!(
+            !code.contains("message_type: MSG_MIXED"),
+            "乐观消息不得硬编码 Mixed"
+        );
+        assert!(
+            code.contains(
+                "build_optimistic_message(content, project_id, task_id, to_agent_id, MSG_TEXT)"
+            ),
+            "普通乐观消息必须走 MSG_TEXT"
+        );
+        assert!(
+            code.contains(
+                "build_optimistic_message(content, project_id, task_id, to_agent_id, MSG_AUDIO)"
+            ),
+            "语音乐观消息必须走 MSG_AUDIO（专用语音气泡）"
+        );
+        assert!(
+            code.contains("pub fn build_optimistic_voice_msg("),
+            "语音消息必须有独立的乐观构建入口（走 MSG_AUDIO 专用气泡）"
+        );
         assert_eq!(
-            occurrences, 1,
-            "build_optimistic_user_msg 须维持硬编码 MSG_TEXT（零 Mixed 泄漏）"
+            code.matches("build_optimistic_message(").count(),
+            3,
+            "内部统一构建函数 + 两个公开入口（Text / Audio）"
         );
     }
 
@@ -424,22 +566,157 @@ mod tests {
     #[test]
     fn rich_message_all_text_paths_are_collapsible() {
         // 长消息折叠是「所有消息」的保护，不是 TEXT/MIXED 的专属装饰。
-        // rich_message.rs 有且仅有 5 条正文渲染路径，每条都必须包 CollapsibleContent：
-        //   1) TEXT/MIXED 主路径   2) 未知类型兜底（历史 ae27fe4c 漏包处）
-        //   3) 工具卡 JSON 解析失败  4) 任务卡 JSON 解析失败
-        //   5) 任务卡 JSON 解析成功后的 description 正文（Ok 分支同样会超长）
+        // 正文渲染路径每条都必须包 CollapsibleContent：
+        //   rich_message.rs 5 条：
+        //     1) TEXT/MIXED 主路径   2) 未知类型兜底（历史 ae27fe4c 漏包处）
+        //     3) 工具卡 JSON 解析失败  4) 任务卡 JSON 解析失败
+        //     5) 任务卡 JSON 解析成功后的 description 正文（Ok 分支同样会超长）
+        //   voice_message.rs 1 条（Audio 专用气泡的转写图注，富消息与备用气泡共用）：
+        //     6) 语音附件摘要转写
         // 任一处漏包，该类型的长消息就会把整屏消息流顶走。
         let rich = code_region(include_str!("../components/chat/rich_message.rs"));
+        let voice = code_region(include_str!("../components/chat/voice_message.rs"));
         assert_eq!(
             rich.matches("CollapsibleContent {").count(),
             5,
-            "富消息 5 条正文渲染路径都须包 CollapsibleContent（含兜底与任务卡 Ok/Err）"
+            "富消息 5 条正文渲染路径须包 CollapsibleContent（含兜底与任务卡）"
+        );
+        assert_eq!(
+            voice.matches("CollapsibleContent {").count(),
+            1,
+            "语音气泡转写图注须包 CollapsibleContent（共享组件 voice_message.rs）"
         );
         assert_eq!(
             rich.matches("Err(_) => rsx! {").count(),
             2,
             "工具卡 / 任务卡各一条 JSON 解析失败分支"
         );
+    }
+
+    /// 语音消息是一等类型（`Audio`）：走专用语音气泡（音频播放 + 转写文字），
+    /// 不归一为 `Mixed`、不被 `is_attachment_message` 当旧式附件，也不走 Text/Mixed 渲染臂。
+    ///
+    /// 后端 producer 按 `Audio` 提交（正文仅音频引用 + 可选附言/平台自带转写；Agent 需要时
+    /// 调 `listen_audio` 按需转写）；若哪天改回 `Text`/`Mixed`，
+    /// 专用播放/渲染逻辑就失效，本守卫随即变红。
+    #[test]
+    fn voice_messages_use_dedicated_audio_path_not_mixed_or_attachment() {
+        assert!(
+            !is_attachment_message(MSG_AUDIO),
+            "语音消息不得被归入旧式纯附件类型"
+        );
+        assert!(
+            !is_attachment_message(MSG_MIXED),
+            "Mixed 不得被当成旧式附件占位消息"
+        );
+        assert_eq!(normalize_markdown_type(MSG_AUDIO), MSG_AUDIO);
+        assert_eq!(normalize_markdown_type(MSG_MIXED), MSG_MIXED);
+
+        let rich = code_region(include_str!("../components/chat/rich_message.rs"));
+        let voice_branch = rich
+            .find("if msg.message_type == MSG_AUDIO {")
+            .expect("富消息气泡必须先分派 Audio 专用渲染");
+        let attachment_branch = rich
+            .find("if is_attachment_message(msg.message_type) {")
+            .expect("富消息保留旧式附件分支");
+        assert!(
+            voice_branch < attachment_branch,
+            "Audio 分支必须在通用附件分支之前，否则语音会被附件占位吞掉"
+        );
+        assert!(
+            rich.contains("fn render_voice_message("),
+            "语音气泡须由专用渲染函数承担（音频播放器 + 附件摘要图注）"
+        );
+        assert!(
+            rich.contains("VoiceMessageBody {"),
+            "语音气泡展示须走共享组件（拉附件 description 作图注）"
+        );
+
+        let bubble = code_region(include_str!("../components/chat/message_bubble.rs"));
+        let bubble_voice = bubble
+            .find("if message_type == MSG_AUDIO {")
+            .expect("备用消息气泡必须先分派 Audio 专用渲染");
+        let bubble_attachment = bubble
+            .find("if is_attachment_message(message_type) {")
+            .expect("备用消息气泡保留旧式附件分支");
+        assert!(
+            bubble_voice < bubble_attachment,
+            "message_bubble 的 Audio 分支同样必须先于附件分支"
+        );
+        assert!(
+            bubble.contains("VoiceMessageBody {"),
+            "备用气泡的语音展示同样须走共享组件"
+        );
+
+        // producer 源码守卫：语音入站固定按 Audio 提交（不归一为 Mixed），
+        // 转写文本写入音频附件 description（与图片摘要同字段）
+        let producer = include_str!("../../../src/producer/message_channel.rs");
+        assert!(
+            producer.contains("MessageType::Audio"),
+            "入站语音必须按 Audio 提交"
+        );
+        assert!(
+            producer
+                .contains("if audio_attachment_id.is_some() && inbound_attachments.len() == 1 {"),
+            "语音类型判定须以音频附件落库成功且为唯一附件为准（Audio 特化契约）"
+        );
+        assert!(
+            producer.contains("describe_attachment"),
+            "语音转写须写入音频附件 description（与图片摘要同字段）"
+        );
+        assert!(
+            producer.contains("DESCRIPTION_SOURCE_ASR"),
+            "语音转写摘要须标记 ASR 来源"
+        );
+    }
+
+    #[test]
+    fn voice_message_view_splits_transcript_and_audio_ref() {
+        let view = voice_message_view(
+            "[语音转写] 今天天气不错\n\n[voice.webm](attachment:att_voice_1)",
+            None,
+        );
+        assert_eq!(view.audio_id.as_deref(), Some("att_voice_1"));
+        assert_eq!(view.audio_name, "voice.webm");
+        assert_eq!(view.transcript, "今天天气不错");
+        assert_eq!(view.size, None);
+    }
+
+    #[test]
+    fn voice_message_view_keeps_caption_and_only_strips_transcript_prefix() {
+        let view = voice_message_view(
+            "[语音转写] 帮我记一下\n\n[voice.ogg](attachment:att_voice_2)\n\n[语音转写] 第二段",
+            None,
+        );
+        assert_eq!(view.audio_id.as_deref(), Some("att_voice_2"));
+        assert_eq!(view.audio_name, "voice.ogg");
+        assert_eq!(view.transcript, "帮我记一下\n\n[语音转写] 第二段");
+    }
+
+    #[test]
+    fn voice_message_view_supports_legacy_file_meta_shape() {
+        let meta = FileMetaInfo {
+            name: "legacy.webm".to_string(),
+            mime_type: "audio/webm".to_string(),
+            size: 42,
+        };
+        let view = voice_message_view("att_legacy_1", Some(&meta));
+        assert_eq!(view.audio_id.as_deref(), Some("att_legacy_1"));
+        assert_eq!(view.audio_name, "legacy.webm");
+        assert_eq!(view.size, Some(42));
+        assert_eq!(view.transcript, "");
+    }
+
+    #[test]
+    fn voice_message_view_without_audio_ref_or_meta_keeps_transcript_only() {
+        let view = voice_message_view("[语音转写] 只有文字", None);
+        assert_eq!(view.audio_id, None);
+        assert_eq!(view.audio_name, "语音");
+        assert_eq!(view.transcript, "只有文字");
+
+        let unavailable = voice_message_view("[语音消息]（转写暂不可用）", None);
+        assert_eq!(unavailable.audio_id, None);
+        assert_eq!(unavailable.transcript, "[语音消息]（转写暂不可用）");
     }
 
     #[test]
@@ -517,6 +794,51 @@ mod tests {
         assert_eq!(append_new_messages(&mut current, vec![item("m1", 100)]), 0);
         let ids: Vec<&str> = current.iter().map(|m| m.message_id.as_str()).collect();
         assert_eq!(ids, vec!["m1", "m2"], "全为重复时不得重排（避免界面抖动）");
+    }
+
+    #[test]
+    fn append_replaces_optimistic_shell_with_real_message() {
+        // 乐观气泡发送成功后已被回填真实 ID（引用块要按 ID 解析），只剩占位 from_id
+        // 可辨；用户发给 Agent 的消息后端不回推 SSE，轮询是唯一回填通道 —— 同 ID
+        // 必须是"替换"而非"跳过"，否则乐观壳永久滞留（缺 file_meta / 真实发送者）。
+        let mut shell = item("real-1", 100);
+        shell.from_id = OPTIMISTIC_USER_ID.to_string();
+        shell.from_role = 0;
+        let mut current = vec![shell];
+
+        let mut real = item("real-1", 100);
+        real.from_id = "u1".to_string();
+        real.content = "完整正文".to_string();
+        assert_eq!(append_new_messages(&mut current, vec![real]), 0); // 替换不计新增
+        assert_eq!(current.len(), 1);
+        assert_eq!(current[0].from_id, "u1", "乐观壳必须被真实消息替换");
+        assert_eq!(current[0].content, "完整正文");
+
+        // 再拉一次同一条（此刻已是真身）不得重复推送、不得被当成新消息
+        assert_eq!(
+            append_new_messages(&mut current, vec![item("real-1", 100)]),
+            0
+        );
+        assert_eq!(current.len(), 1);
+        assert_eq!(current[0].from_id, "u1", "真实消息不得被后续轮询覆盖");
+    }
+
+    #[test]
+    fn voice_bubble_refreshes_attachment_meta_on_message_backfill() {
+        let body = include_str!("../components/chat/voice_message.rs");
+        assert!(
+            body.contains("&(audio_id.clone(), refresh_key, revision)"),
+            "语音气泡须把消息身份 + 增量更新 revision 纳入附件详情拉取依赖（写入即上屏）"
+        );
+        for src in [
+            include_str!("../components/chat/rich_message.rs"),
+            include_str!("../components/chat/message_bubble.rs"),
+        ] {
+            assert!(
+                src.contains("refresh_key: msg.from_id.clone()"),
+                "两处 VoiceMessageBody 调用点都须传 refresh_key（乐观壳回填后触发重拉）"
+            );
+        }
     }
 
     #[test]

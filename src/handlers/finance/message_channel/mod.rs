@@ -9,6 +9,7 @@ pub mod list_message_channels;
 pub mod query_message_channels;
 pub mod test_message_channel_connection;
 pub mod update_message_channel;
+pub mod update_message_channel_conversation;
 pub mod update_message_channel_status;
 
 #[cfg(test)]
@@ -23,4 +24,5 @@ pub use list_message_channel_conversations::list_message_channel_conversations_h
 pub use list_message_channels::list_message_channels_handler;
 pub use test_message_channel_connection::test_message_channel_connection_handler;
 pub use update_message_channel::update_message_channel_handler;
+pub use update_message_channel_conversation::update_message_channel_conversation_handler;
 pub use update_message_channel_status::update_message_channel_status_handler;

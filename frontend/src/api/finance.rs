@@ -362,6 +362,17 @@ pub async fn list_message_channel_conversations(
     .await
 }
 
+/// 更新外部会话绑定（把某群会话绑到项目 / 改群名备注）
+pub async fn update_message_channel_conversation(
+    req: common::api::UpdateMessageChannelConversationRequest,
+) -> Result<(), ApiError> {
+    api_put_empty(
+        &format!("/api/v1/finance/message-channels/{}/conversations", req.id),
+        &req,
+    )
+    .await
+}
+
 // ===== 工具调用记录 =====
 
 pub async fn query_tool_call_entries(

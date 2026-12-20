@@ -209,7 +209,10 @@ impl LarkDalImpl {
         // 群内其他成员的发言不会触发接待。
         let is_image = event.is_image();
         let is_post = event.is_post();
-        if !(event.is_p2p() || event.is_group()) || !(event.is_text() || is_image || is_post) {
+        let is_audio = event.is_audio();
+        if !(event.is_p2p() || event.is_group())
+            || !(event.is_text() || is_image || is_post || is_audio)
+        {
             // info 而非 debug：默认级别下「群里 @ 机器人 / 发文件」必须留痕，
             // 否则症状（没反应）与「上游没数据」完全同形（微信侧同规）
             log_info!(
@@ -223,7 +226,8 @@ impl LarkDalImpl {
             return Ok(None);
         }
 
-        // 2. 解析消息内容：纯图片 / 富文本可能无文本，用占位符维持气泡与消息链
+        // 2. 解析消息内容：纯图片 / 语音可能无文本，用占位符维持气泡与消息链
+        let mut audio_key: Option<String> = None;
         let (mut content, mut image_keys): (String, Vec<String>) = if is_post {
             match event.parse_post() {
                 Some(post) => {
@@ -249,6 +253,25 @@ impl LarkDalImpl {
                         &ctx,
                         "lark_adapt",
                         "skip post event with unparseable content: event_id={}",
+                        event.header.event_id
+                    );
+                    return Ok(None);
+                }
+            }
+        } else if is_audio {
+            match event.parse_audio_key() {
+                Some(key) => {
+                    audio_key = Some(key);
+                    (
+                        common::constants::message::AUDIO_ONLY_PLACEHOLDER.to_string(),
+                        Vec::new(),
+                    )
+                }
+                None => {
+                    log_info!(
+                        &ctx,
+                        "lark_adapt",
+                        "skip audio event with missing file_key: event_id={}",
                         event.header.event_id
                     );
                     return Ok(None);
@@ -385,7 +408,8 @@ impl LarkDalImpl {
                         app_id,
                         tenant_key,
                         chat_id,
-                        sender_channel.po.id.as_str(),
+                        &sender_channel,
+                        &event.event.message.chat_type,
                     )
                     .await;
                 }
@@ -507,6 +531,50 @@ impl LarkDalImpl {
             }
         }
 
+        // 3.6 语音资源下载（Ogg Opus；失败只丢语音，不阻断入站）
+        let mut audio: Option<crate::pkg::adapter::AdaptedAudio> = None;
+        if let Some(audio_key) = audio_key.as_deref() {
+            let message_id = event.event.message.message_id.as_str();
+            match self
+                .resolve_channel_credentials(ctx.clone(), &channel)
+                .await
+            {
+                Some(credentials) => match self
+                    .lark_dao
+                    .download_audio_resource(ctx.clone(), &credentials, message_id, audio_key)
+                    .await
+                {
+                    Ok(resource) => {
+                        let extension =
+                            crate::pkg::adapter::audio_extension_for_mime(&resource.mime_type);
+                        audio = Some(crate::pkg::adapter::AdaptedAudio {
+                            file_name: format!("lark_voice_{message_id}.{extension}"),
+                            mime_type: resource.mime_type,
+                            bytes: resource.bytes,
+                            // 飞书语音无平台转写，始终走耳朵听写
+                            platform_transcript: None,
+                        });
+                    }
+                    Err(e) => log_warn!(
+                        &ctx,
+                        "lark_adapt",
+                        "audio download failed (degrade to no-audio): event_id={} message_id={} file_key={} err={}",
+                        event.header.event_id,
+                        message_id,
+                        audio_key,
+                        e
+                    ),
+                },
+                None => log_warn!(
+                    &ctx,
+                    "lark_adapt",
+                    "audio download skipped: channel credential unresolved channel_id={} event_id={}",
+                    channel.po.id,
+                    event.header.event_id
+                ),
+            }
+        }
+
         // 4. 渠道绑定的 agent_id（可选，未绑定时 consumer 层做路由）
         let to_agent_id = channel.agent_id().map(|s| s.to_string());
 
@@ -553,6 +621,30 @@ impl LarkDalImpl {
             None => None,
         };
 
+        // 5.5 task_id 继承：命中消息链时，取直接父消息的 task_id 作为本条消息的
+        //     任务归属（同一消息链大概率属同一任务）。reply_to_id 已是反查到的父
+        //     消息内部 ID，直接 find_by_id 取任务字段；查不到 / 查询失败均降级
+        //     为「不继承」，不阻断入站（与消息链反查的降级口径一致）。
+        let inherited_task_id = match reply_to_id.as_deref() {
+            Some(parent_id) => match self.message_dao.find_by_id(ctx.clone(), parent_id).await {
+                Ok(parent) => resolve_inherited_task_id(
+                    parent.is_some(),
+                    parent.and_then(|p| p.task_id).as_deref(),
+                ),
+                Err(e) => {
+                    log_warn!(
+                        &ctx,
+                        "lark_adapt",
+                        "parent task_id lookup failed (degrade to no-inherit): parent={} err={}",
+                        parent_id,
+                        e
+                    );
+                    None
+                }
+            },
+            None => None,
+        };
+
         log_info!(
             &ctx,
             "lark_adapt",
@@ -567,6 +659,47 @@ impl LarkDalImpl {
             external_mentions.len()
         );
 
+        // 项目归属：会话绑定（项目↔群）优先，为空才回退渠道 scope_project。
+        // 群会话一旦在配置里绑了项目，同群后续所有入站消息都归该项目；
+        // 未绑项目的群/私聊仍走渠道原语义，行为与改造前一致。
+        let binding = match self
+            .conversation_dao
+            .find_binding(ctx.clone(), ChannelType::Lark, app_id, tenant_key, chat_id)
+            .await
+        {
+            Ok(binding) => binding,
+            Err(e) => {
+                log_warn!(
+                    "lark conversation project lookup failed (fallback to channel scope): chat_id={} err={}",
+                    chat_id,
+                    e
+                );
+                None
+            }
+        };
+        // 存量会话自愈：chat_type 列引入前绑定的会话类型为空串，靠本条入站事件的
+        // 平台真实类型回填（不靠 chat_id 前缀猜——飞书 p2p 也是 oc_ 开头）。
+        // 条件更新只在空值时写入，不覆盖已配置值；失败不影响消息处理。
+        if let Some(b) = binding.as_ref()
+            && b.chat_type.is_empty()
+            && !chat_id.is_empty()
+        {
+            let real_type = event.event.message.chat_type.as_str();
+            if let Err(e) = self
+                .conversation_dao
+                .set_chat_type_if_empty(ctx.clone(), &b.id, real_type)
+                .await
+            {
+                log_warn!(
+                    "lark conversation chat_type heal failed: id={} err={}",
+                    b.id,
+                    e
+                );
+            }
+        }
+        let binding_project = binding.and_then(|b| b.project_id);
+        let project_id = resolve_project_id(binding_project, channel.po.scope_project.clone());
+
         Ok(Some(AdaptedMessage {
             from_id,
             from_role: common::enums::MessageRole::User,
@@ -576,8 +709,9 @@ impl LarkDalImpl {
             is_group: event.is_group(),
             addressed_to_agent: matches_bot_mention(event, &channel.config().lark_bot_open_id),
             content,
-            project_id: None,
-            task_id: None,
+            project_id,
+            // 命中消息链时继承直接父消息的 task_id；无链 / 查不到则 None。
+            task_id: inherited_task_id,
             reply_to_id,
             external: common::models::ExternalMessageContext {
                 // 本消息的平台侧 ID 也落库留痕，供后续回复反查
@@ -598,6 +732,7 @@ impl LarkDalImpl {
                 external_mentions,
             },
             attachments,
+            audio,
         }))
     }
 
@@ -698,11 +833,34 @@ impl LarkDalImpl {
         app_id: &str,
         tenant_key: &str,
         chat_id: &str,
-        channel_id: &str,
+        channel: &MessageChannel,
+        chat_type: &str,
     ) {
+        let channel_id = channel.po.id.as_str();
         if chat_id.is_empty() || channel_id.is_empty() {
             return;
         }
+        // 群会话 best-effort 同步群名（只在首次绑定发生；无权限/失败留空，不阻断入站）
+        let display_name = if chat_type == "group" {
+            match self.resolve_channel_credentials(ctx.clone(), channel).await {
+                Some(credentials) => {
+                    match self.lark_dao.get_chat_name(&credentials, chat_id).await {
+                        Ok(name) => name,
+                        Err(e) => {
+                            log_warn!(
+                                "lark chat name lookup failed (leave empty): chat_id={} err={}",
+                                chat_id,
+                                e
+                            );
+                            None
+                        }
+                    }
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
         let now = chrono::Utc::now().timestamp_millis();
         let binding = crate::models::message_channel_conversation::MessageChannelConversationPo {
             id: common::new_id!(MessageChannelConversation),
@@ -711,6 +869,9 @@ impl LarkDalImpl {
             external_tenant_key: tenant_key.to_string(),
             external_chat_id: chat_id.to_string(),
             channel_id: channel_id.to_string(),
+            project_id: None,
+            chat_type: chat_type.to_string(),
+            display_name,
             created_at: now,
             updated_at: now,
         };
@@ -725,6 +886,16 @@ impl LarkDalImpl {
             );
         }
     }
+}
+
+/// 入站项目归属：会话绑定优先，为空才回退渠道 scope_project（纯函数便于测试）
+fn resolve_project_id(
+    binding_project: Option<String>,
+    channel_scope: Option<String>,
+) -> Option<String> {
+    binding_project
+        .filter(|id| !id.is_empty())
+        .or_else(|| channel_scope.filter(|id| !id.is_empty()))
 }
 
 /// 群消息是否 @ 了本应用机器人（未配置 bot open_id 时无法判定，放行）
@@ -1257,6 +1428,20 @@ impl crate::pkg::aop::Producer for LarkDalImpl {
         Ok(())
     }
 }
+/// 消息链 task_id 继承判定（纯函数，便于单测）：
+/// 仅当本条消息命中飞书消息链（`parent_id` / `root_id` 反查到内部父消息）时，
+/// 才沿用父消息的 task_id；无链 / 父消息无 task_id ⇒ 不猜，返回 None。
+///
+/// 语义：同一消息链（回复 / 话题）里的消息大概率属于同一任务，把 task 上下文
+/// 沿链传播，避免用户在群里追问时丢失 task 归属。只取**直接父消息**，不递归
+/// 向上（父消息若已归 task，其自身 task_id 即继承自更早祖先，一层足够）。
+fn resolve_inherited_task_id(has_parent: bool, parent_task_id: Option<&str>) -> Option<String> {
+    if !has_parent {
+        return None;
+    }
+    parent_task_id.filter(|s| !s.is_empty()).map(str::to_string)
+}
+
 #[cfg(test)]
 #[path = "impl_tests.rs"]
 mod tests;

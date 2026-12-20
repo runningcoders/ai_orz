@@ -16,8 +16,10 @@ use crate::api::message::poll_new_messages;
 use crate::components::workspace_graph::WorkspaceView;
 use crate::hooks::{EventSourceOptions, use_event_source};
 use crate::store::auth::use_auth_state;
+use crate::store::message_updates::use_message_updates;
 use crate::utils::{
     MESSAGE_POLL_LIMIT, MESSAGE_POLL_SECS, page_hidden, replace_tmp_with_real, request_scope,
+    sse_events::try_handle_message_update,
 };
 
 use super::helpers::{
@@ -62,8 +64,13 @@ fn use_sse(signals: MessageFeedSignals, auth: Signal<crate::store::auth::AuthSta
     let chat_project_id = signals.project_id;
     let chat_to_agent_id = signals.to_agent_id;
     let view = signals.view;
+    let message_updates = use_message_updates();
 
     let on_message = EventHandler::new(move |data: String| {
+        // 增量更新事件（如语音转写回写）只递增 revision，不当新消息上屏
+        if try_handle_message_update(&data, message_updates) {
+            return;
+        }
         let Ok(msg) = serde_json::from_str::<MessageListItem>(&data) else {
             return;
         };

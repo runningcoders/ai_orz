@@ -17,23 +17,40 @@ use crate::pkg::adapter::audio::AudioChunk;
 use crate::pkg::provider::audio_transport::AudioTransport;
 use crate::pkg::provider::tts_provider;
 use async_trait::async_trait;
+use common::enums::VoiceStyle;
 use common::error::{Error, ErrorCode, Result};
 use std::sync::Arc;
 
 /// 嘴巴 DAO 实现：持有 provider 配置 + 一个 transport（真实现或替身）
+///
+/// `voice_style` 是 Agent 级标准音色档位（业务语义，模型无关）：DAO 只做透传，
+/// 由协议层按 provider 厂商翻译成下游 `input.voice`；`None` 跟随模型默认音色。
 #[derive(Debug, Clone)]
 pub struct TtsDaoImpl {
     provider: ModelProviderPo,
     transport: Arc<dyn AudioTransport>,
+    voice_style: Option<VoiceStyle>,
 }
 
 impl TtsDaoImpl {
-    /// 构造
+    /// 构造（未指定音色风格：跟随模型默认音色）
     pub fn new(provider: ModelProviderPo, transport: Arc<dyn AudioTransport>) -> Self {
         Self {
             provider,
             transport,
+            voice_style: None,
         }
+    }
+
+    /// 附带 Agent 级标准音色档位（由 `SensesDal::mouth_dao` 从 `Senses` 传入）
+    pub fn with_voice_style(mut self, voice_style: Option<VoiceStyle>) -> Self {
+        self.voice_style = voice_style;
+        self
+    }
+
+    /// 当前生效的标准音色档位
+    pub fn voice_style(&self) -> Option<VoiceStyle> {
+        self.voice_style
     }
 }
 
@@ -52,7 +69,12 @@ impl TtsDao for TtsDaoImpl {
         })?;
         let started = std::time::Instant::now();
         let result = protocol
-            .synthesize(self.transport.as_ref(), &self.provider, text)
+            .synthesize(
+                self.transport.as_ref(),
+                &self.provider,
+                text,
+                self.voice_style,
+            )
             .await;
         match result {
             Ok(chunks) => {
@@ -67,10 +89,11 @@ impl TtsDao for TtsDaoImpl {
                 log_warn!(
                     ctx,
                     "tts_synthesize",
-                    "TTS failed: provider_id={} model={} voice={:?} error={:?}",
+                    "TTS failed: provider_id={} model={} voice={:?} style={:?} error={:?}",
                     self.provider.id,
                     self.provider.model_name,
                     self.provider.config().voice,
+                    self.voice_style,
                     error
                 );
                 Err(error)
@@ -134,7 +157,12 @@ impl TtsDao for TtsDaoImpl {
             )
         })?;
         protocol
-            .synthesize_stream(self.transport.as_ref(), &self.provider, text)
+            .synthesize_stream(
+                self.transport.as_ref(),
+                &self.provider,
+                text,
+                self.voice_style,
+            )
             .await
     }
 }

@@ -2,8 +2,8 @@
   "generated_by": "tools/wiki_index.py",
   "schema": 1,
   "note": "机器可读知识库索引，由 `make wiki-index` 重建，请勿手工编辑。path 相对 docs/modules/；status 只从文档显式信号推导，未标注表示需人工确认。",
-  "total": 687,
-  "total_bytes": 14570732,
+  "total": 688,
+  "total_bytes": 14595538,
   "modules": [
     {
       "id": "00-总览与架构",
@@ -687,11 +687,11 @@
     {
       "id": "02-Agent运行时",
       "counts": {
-        "A-设计": 12,
+        "A-设计": 13,
         "B-落地方案": 18,
         "C-知识": 19
       },
-      "total": 49,
+      "total": 50,
       "docs": [
         {
           "tier": "A-设计",
@@ -765,6 +765,65 @@
           "status": "已废弃",
           "scope": [],
           "related": []
+        },
+        {
+          "tier": "A-设计",
+          "path": "02-Agent运行时/A-设计/organ_standard_config_design.md",
+          "name": "organ_standard_config_design",
+          "title": "器官标准配置与协议层翻译设计",
+          "bytes": 19080,
+          "status": "现行",
+          "scope": [
+            "common/src/enums/voice_style.rs",
+            "common/src/api/agent.rs",
+            "common/src/api/voice.rs",
+            "common/src/constants/message.rs",
+            "src/models/agent.rs",
+            "src/models/artifact.rs",
+            "src/models/transcript.rs",
+            "src/models/senses.rs",
+            "src/service/domain/senses.rs",
+            "src/service/dal/senses.rs",
+            "src/service/dal/brain.rs",
+            "src/service/dal/model_provider.rs",
+            "src/service/dao/model_provider/",
+            "src/service/dao/audio/tts.rs",
+            "src/pkg/adapter/audio.rs",
+            "src/pkg/provider/audio.rs",
+            "src/pkg/provider/mod.rs",
+            "src/pkg/voice_session.rs",
+            "src/pkg/agent_runtime_state.rs",
+            "src/service/domain/runtime/awakening.rs",
+            "src/handlers/voice/",
+            "src/handlers/hr/agent/update_agent.rs",
+            "src/producer/message_channel.rs",
+            "src/handlers/finance/message/send_message_to_agent.rs",
+            "src/models/attachment.rs",
+            "src/models/message.rs",
+            "common/src/enums/message.rs",
+            "frontend/src/api/voice.rs",
+            "frontend/src/components/voice/",
+            "frontend/src/components/chat/voice_message.rs",
+            "frontend/src/components/chat/input_area.rs",
+            "frontend/src/hooks/use_voice_message.rs",
+            "frontend/src/components/chat/rich_message.rs",
+            "frontend/src/components/chat/message_bubble.rs",
+            "frontend/src/utils/message.rs",
+            "frontend/src/utils/sse_events.rs",
+            "frontend/src/utils/transcript.rs",
+            "frontend/src/components/markdown.rs",
+            "frontend/src/store/message_updates.rs",
+            "frontend/src/pages/message/chat.rs",
+            "frontend/src/pages/workspace/feed.rs",
+            "frontend/src/utils/mention.rs",
+            "frontend/src/pages/hr/agent_detail.rs",
+            "common/src/api/message.rs",
+            "src/service/dal/message_push.rs",
+            "src/service/domain/message/delivery.rs"
+          ],
+          "related": [
+            "02-Agent运行时/B-落地方案/Provider协议层与能力DAO解耦重构.md"
+          ]
         },
         {
           "tier": "A-设计",
@@ -1836,7 +1895,7 @@
           "path": "04-对话与消息/C-知识/消息渠道管理.md",
           "name": "消息渠道管理",
           "title": "消息渠道管理（业务功能层）",
-          "bytes": 32206
+          "bytes": 36917
         },
         {
           "tier": "C-知识",
@@ -6074,7 +6133,7 @@
           "path": "13-数据模型/C-知识/消息系统.md",
           "name": "消息系统",
           "title": "消息系统（数据模型层）",
-          "bytes": 22483
+          "bytes": 23498
         },
         {
           "tier": "C-知识",

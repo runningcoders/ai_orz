@@ -121,6 +121,29 @@ pub trait MessageChannelDal: Send + Sync {
         pagination: common::api::PaginationParams,
     ) -> Result<common::api::PagedResult<MessageChannelConversation>>;
 
+    /// 按 ID 查询单条会话（hander 归属校验用，避免分页遍历上限）
+    async fn find_conversation_by_id(
+        &self,
+        ctx: RequestContext,
+        id: &str,
+    ) -> Result<Option<crate::models::message_channel_conversation::MessageChannelConversation>>;
+
+    /// 更新会话绑定（项目归属 / 群备注）；归属校验由调用方 handler 保证
+    async fn update_conversation_binding(
+        &self,
+        ctx: RequestContext,
+        conversation_id: &str,
+        project_id: Option<&str>,
+        display_name: Option<&str>,
+    ) -> Result<()>;
+
+    /// 按项目反查已绑定的群会话（出站投影定位目标群）
+    async fn list_project_group_conversations(
+        &self,
+        ctx: RequestContext,
+        project_id: &str,
+    ) -> Result<Vec<crate::models::message_channel_conversation::MessageChannelConversation>>;
+
     /// 设置渠道状态
     async fn set_channel_status(
         &self,
@@ -150,6 +173,21 @@ pub trait MessageChannelDal: Send + Sync {
         ctx: RequestContext,
         message: &Message,
         user_id: &str,
+        reply_target: Option<ReplyTarget>,
+        attachments: &[OutboundAttachment],
+    ) -> Result<DeliveryResult>;
+
+    /// 投递到指定的一组渠道（项目群投影专用）
+    ///
+    /// 与 [`Self::deliver_message`] 的区别：不走「按 user_id 全量查渠道 + 双维过滤」，
+    /// 而是直接用调用方传入、已按项目/发送方筛选好的渠道 ID 列表逐个推送。用于
+    /// Agent↔Agent 站内消息向项目群的只读投影——这类消息收件人是 Agent 而非 user，
+    /// 无法走通知人的 user_id 路径。空列表直接返回空结果，不推 SSE。
+    async fn deliver_to_channels(
+        &self,
+        ctx: RequestContext,
+        message: &Message,
+        channel_ids: &[String],
         reply_target: Option<ReplyTarget>,
         attachments: &[OutboundAttachment],
     ) -> Result<DeliveryResult>;
@@ -266,6 +304,56 @@ impl MessageChannelDal for MessageChannelDalImpl {
         })
     }
 
+    async fn find_conversation_by_id(
+        &self,
+        ctx: RequestContext,
+        id: &str,
+    ) -> Result<Option<crate::models::message_channel_conversation::MessageChannelConversation>>
+    {
+        Ok(self
+            .conversation_dao
+            .find_by_id(ctx, id)
+            .await?
+            .map(crate::models::message_channel_conversation::MessageChannelConversation::from_po))
+    }
+
+    async fn update_conversation_binding(
+        &self,
+        ctx: RequestContext,
+        conversation_id: &str,
+        project_id: Option<&str>,
+        display_name: Option<&str>,
+    ) -> Result<()> {
+        // project_id: Some = 绑定 / None = 不动（解绑由调用方传 Some("") 归一化）；
+        // display_name: Some = 写入（含空串清空）/ None = 不动。
+        if let Some(pid) = project_id {
+            self.conversation_dao
+                .set_project(ctx.clone(), conversation_id, Some(pid))
+                .await?;
+        }
+        if let Some(name) = display_name {
+            self.conversation_dao
+                .set_display_name(ctx.clone(), conversation_id, name)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn list_project_group_conversations(
+        &self,
+        ctx: RequestContext,
+        project_id: &str,
+    ) -> Result<Vec<crate::models::message_channel_conversation::MessageChannelConversation>> {
+        let pos = self
+            .conversation_dao
+            .query_by_project(ctx, project_id)
+            .await?;
+        Ok(pos
+            .into_iter()
+            .map(crate::models::message_channel_conversation::MessageChannelConversation::from_po)
+            .collect())
+    }
+
     async fn set_channel_status(
         &self,
         ctx: RequestContext,
@@ -377,40 +465,40 @@ impl MessageChannelDal for MessageChannelDalImpl {
             })
             .collect();
 
-        if filtered_channels.is_empty() {
+        // 3. 逐个渠道推送
+        self.push_channel_pos(
+            &ctx,
+            message,
+            filtered_channels,
+            reply_target.as_ref(),
+            attachments,
+        )
+        .await
+    }
+
+    async fn deliver_to_channels(
+        &self,
+        ctx: RequestContext,
+        message: &Message,
+        channel_ids: &[String],
+        reply_target: Option<ReplyTarget>,
+        attachments: &[OutboundAttachment],
+    ) -> Result<DeliveryResult> {
+        if channel_ids.is_empty() {
             return Ok(DeliveryResult::empty());
         }
-
-        // 3. 逐个渠道推送
-        let mut details = Vec::with_capacity(filtered_channels.len());
-
-        for po in filtered_channels {
-            let channel = MessageChannel::from_po(po);
-            let result = self
-                .push_to_channel(
-                    ctx.clone(),
-                    message,
-                    &channel,
-                    reply_target.as_ref(),
-                    attachments,
-                )
-                .await;
-
-            // 4. 更新渠道推送状态
-            let _ = self
-                .update_channel_push_status(ctx.clone(), &channel, &result)
-                .await;
-
-            details.push(ChannelDeliveryDetail {
-                channel_id: channel.id().to_string(),
-                channel_type: channel.channel_type(),
-                channel_name: channel.po.channel_name.clone(),
-                success: result.is_ok(),
-                error: result.err().map(|e| e.to_string()),
-            });
+        let ctx = enrich_ctx!(&ctx, message);
+        let mut channels = Vec::with_capacity(channel_ids.len());
+        for id in channel_ids {
+            if let Some(po) = self.message_channel_dao.find_by_id(ctx.clone(), id).await? {
+                // 只投活跃渠道；停用/删除的渠道跳过（与 deliver_message 的 only_enabled 一致）
+                if po.status == ChannelStatus::Active {
+                    channels.push(po);
+                }
+            }
         }
-
-        Ok(DeliveryResult::from_details(details))
+        self.push_channel_pos(&ctx, message, channels, reply_target.as_ref(), attachments)
+            .await
     }
 
     async fn send_receipt(
@@ -474,6 +562,38 @@ impl MessageChannelDal for MessageChannelDalImpl {
 // ==================== 私有内部方法 ====================
 
 impl MessageChannelDalImpl {
+    /// 对给定的渠道 PO 列表逐个推送并回写推送状态（deliver_message / deliver_to_channels 共用）
+    async fn push_channel_pos(
+        &self,
+        ctx: &RequestContext,
+        message: &Message,
+        channels: Vec<crate::models::message_channel::MessageChannelPo>,
+        reply_target: Option<&ReplyTarget>,
+        attachments: &[OutboundAttachment],
+    ) -> Result<DeliveryResult> {
+        if channels.is_empty() {
+            return Ok(DeliveryResult::empty());
+        }
+        let mut details = Vec::with_capacity(channels.len());
+        for po in channels {
+            let channel = MessageChannel::from_po(po);
+            let result = self
+                .push_to_channel(ctx.clone(), message, &channel, reply_target, attachments)
+                .await;
+            let _ = self
+                .update_channel_push_status(ctx.clone(), &channel, &result)
+                .await;
+            details.push(ChannelDeliveryDetail {
+                channel_id: channel.id().to_string(),
+                channel_type: channel.channel_type(),
+                channel_name: channel.po.channel_name.clone(),
+                success: result.is_ok(),
+                error: result.err().map(|e| e.to_string()),
+            });
+        }
+        Ok(DeliveryResult::from_details(details))
+    }
+
     /// 解析渠道引用的飞书应用凭证（凭证行主键查询，轻量直查）
     ///
     /// 渠道 `lark_credential_id` → `UserCredentialDao::find_by_id` 凭证行 →

@@ -1028,3 +1028,42 @@ fn test_validate_send_target() {
     assert!(validate_send_target("peer", "").is_err());
     assert!(validate_send_target("peer", "ctx").is_ok());
 }
+
+/// 语音 encode_type → 兜底 MIME：数字与字符串形态归一，未知回落 audio/silk
+#[test]
+fn test_voice_mime_from_encode_type() {
+    use serde_json::Value;
+
+    // 数字形态（官方：1=SILK / 2=AMR / 3=MP3 / 4=OPUS）
+    assert_eq!(
+        voice_mime_from_encode_type(Some(&Value::from(1))),
+        "audio/silk"
+    );
+    assert_eq!(
+        voice_mime_from_encode_type(Some(&Value::from(2))),
+        "audio/amr"
+    );
+    assert_eq!(
+        voice_mime_from_encode_type(Some(&Value::from(3))),
+        "audio/mpeg"
+    );
+    assert_eq!(
+        voice_mime_from_encode_type(Some(&Value::from(4))),
+        "audio/ogg"
+    );
+    // 字符串形态（大小写不敏感）
+    assert_eq!(
+        voice_mime_from_encode_type(Some(&Value::from("SILK"))),
+        "audio/silk"
+    );
+    assert_eq!(
+        voice_mime_from_encode_type(Some(&Value::from("opus"))),
+        "audio/ogg"
+    );
+    // 缺失 / 未知值回落 SILK
+    assert_eq!(voice_mime_from_encode_type(None), "audio/silk");
+    assert_eq!(
+        voice_mime_from_encode_type(Some(&Value::from("unknown"))),
+        "audio/silk"
+    );
+}

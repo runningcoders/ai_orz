@@ -263,7 +263,8 @@ impl EmailDalImpl {
             is_group: false,
             addressed_to_agent: true,
             content: event.content.clone(),
-            project_id: None,
+            // 与飞书 / 微信一致：项目归属取命中渠道的 scope_project
+            project_id: channel.po.scope_project.clone(),
             task_id: None,
             reply_to_id: None,
             // 外部键随消息落库（delivery 持久化），供 IMAP 重投去重与出站回写同键对齐；
@@ -274,6 +275,8 @@ impl EmailDalImpl {
             },
             // 邮件附件暂不转内部附件（本次仅支持 IM 渠道图片）
             attachments: Vec::new(),
+            // 邮件暂不解析语音入站
+            audio: None,
         }))
     }
 }

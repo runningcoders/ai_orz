@@ -37,6 +37,9 @@ fn binding(
         external_tenant_key: tenant_key.to_string(),
         external_chat_id: chat_id.to_string(),
         channel_id: channel_id.to_string(),
+        project_id: None,
+        chat_type: String::new(),
+        display_name: None,
         created_at: 1,
         updated_at: 1,
     }
@@ -188,4 +191,89 @@ async fn test_query_by_channel_paginates(pool: SqlitePool) {
         3
     );
     assert_eq!(dao.count_by_channel(ctx, "channel_2").await.unwrap(), 1);
+}
+
+/// 核心不变量：入站 upsert 不得抹掉用户绑定的 project_id / display_name
+#[sqlx::test]
+async fn test_upsert_preserves_user_binding(pool: SqlitePool) {
+    let (dao, ctx) = init_test_env(pool);
+    let mut b = binding("b1", "cli_app", TENANT, "oc_chat", "channel_1");
+    b.chat_type = "group".to_string();
+    b.display_name = Some("群里同步的群名".to_string());
+    dao.upsert(ctx.clone(), &b).await.unwrap();
+
+    // 用户绑定到项目 + 改备注
+    dao.set_project(ctx.clone(), "b1", Some("proj-x"))
+        .await
+        .unwrap();
+    dao.set_display_name(ctx.clone(), "b1", "我改的备注")
+        .await
+        .unwrap();
+
+    // 后续入站消息再次 upsert（模拟新群名），绑定与备注都不应被覆盖
+    let mut refresh = binding("b2", "cli_app", TENANT, "oc_chat", "channel_1");
+    refresh.chat_type = "group".to_string();
+    refresh.display_name = Some("后来同步的新群名".to_string());
+    dao.upsert(ctx.clone(), &refresh).await.unwrap();
+
+    let found = dao.find_by_id(ctx.clone(), "b1").await.unwrap().unwrap();
+    assert_eq!(found.project_id.as_deref(), Some("proj-x"));
+    assert_eq!(found.display_name.as_deref(), Some("我改的备注"));
+    assert_eq!(found.channel_id, "channel_1");
+}
+
+/// 解绑：set_project 传 None 归一化为 NULL
+#[sqlx::test]
+async fn test_set_project_unbind(pool: SqlitePool) {
+    let (dao, ctx) = init_test_env(pool);
+    dao.upsert(
+        ctx.clone(),
+        &binding("b1", "cli_app", TENANT, "oc_chat", "channel_1"),
+    )
+    .await
+    .unwrap();
+    dao.set_project(ctx.clone(), "b1", Some("proj-x"))
+        .await
+        .unwrap();
+    dao.set_project(ctx.clone(), "b1", None).await.unwrap();
+
+    let found = dao.find_by_id(ctx, "b1").await.unwrap().unwrap();
+    assert_eq!(found.project_id, None);
+}
+
+/// 存量空类型自愈：空值回填为真，已配置值不被覆盖
+#[sqlx::test]
+async fn test_set_chat_type_if_empty(pool: SqlitePool) {
+    let (dao, ctx) = init_test_env(pool);
+    dao.upsert(
+        ctx.clone(),
+        &binding("b1", "cli_app", TENANT, "oc_chat1", "channel_1"),
+    )
+    .await
+    .unwrap();
+    let mut b2 = binding("b2", "cli_app", TENANT, "oc_chat2", "channel_1");
+    b2.chat_type = "p2p".to_string();
+    dao.upsert(ctx.clone(), &b2).await.unwrap();
+
+    // 空值回填为 group
+    dao.set_chat_type_if_empty(ctx.clone(), "b1", "group")
+        .await
+        .unwrap();
+    // 已有 p2p 不被 group 覆盖
+    dao.set_chat_type_if_empty(ctx.clone(), "b2", "group")
+        .await
+        .unwrap();
+
+    assert_eq!(
+        dao.find_by_id(ctx.clone(), "b1")
+            .await
+            .unwrap()
+            .unwrap()
+            .chat_type,
+        "group"
+    );
+    assert_eq!(
+        dao.find_by_id(ctx, "b2").await.unwrap().unwrap().chat_type,
+        "p2p"
+    );
 }

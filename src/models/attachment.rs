@@ -4,6 +4,7 @@
 
 use std::path::{Component, Path, PathBuf};
 
+use crate::models::transcript::{merge_transcript, split_description, transcript_from_description};
 use common::enums::FileType;
 use common::error::{Result, bail_err, err};
 use serde::{Deserialize, Serialize};
@@ -42,6 +43,14 @@ pub fn attachment_file_abs_path(attachments_dir: &Path, relative_path: &str) -> 
     }
     Ok(attachments_dir.join(path))
 }
+
+/// 附件摘要来源：语音转写（平台自带转写 / `listen_audio` 耳朵工具按需听写写入
+/// `description`，与图片摘要共用同字段）
+pub const DESCRIPTION_SOURCE_ASR: &str = "asr";
+
+/// 附件摘要来源：语音合成（`speak_text` 嘴巴工具生成的音频附件，`description`
+/// 记录朗读文本）
+pub const DESCRIPTION_SOURCE_TTS: &str = "tts";
 
 /// AttachmentPo 持久化对象。
 #[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
@@ -178,6 +187,84 @@ pub struct AttachmentDescriptionUpdate {
     pub message_id: String,
     /// 摘要写入时间戳（毫秒）。
     pub described_at: i64,
+}
+
+impl AttachmentDescriptionUpdate {
+    /// 语音转写 → 附件摘要写入载荷（平台自带转写 / `listen_audio` 耳朵工具共用）
+    ///
+    /// 音频附件 `description` 与图片摘要共用同字段（来源标记为 ASR 转写）；`usage`
+    /// 留给 Agent 后续按上下文补全，不在这里臆造用途。正文空白先 trim。
+    pub fn from_voice_transcript(transcript: &str) -> Self {
+        Self {
+            description: transcript.trim().to_string(),
+            usage: String::new(),
+            source: DESCRIPTION_SOURCE_ASR.to_string(),
+            model: String::new(),
+            message_id: String::new(),
+            described_at: common::constants::utils::current_timestamp_ms(),
+        }
+    }
+
+    /// 语音转写 → 附件摘要写入载荷（合并式，耳朵工具回写专用）
+    ///
+    /// `description` 划成「人工说明 + `[语音转写]` 段」两块：已有人工说明保留，
+    /// 只替换转写段；`force=true` 重听不会冲掉先前 `save_attachment_description`
+    /// 写下的内容。兼容历史数据——`existing_source='asr'` 且无标记时整段是旧转写，
+    /// 视为可替换段而非人工说明。
+    ///
+    /// `usage` / `model` / `message_id` 留给调用方按需要继承旧值，本方法只负责
+    /// `description` 划区。
+    pub fn from_voice_transcript_merged(
+        existing: &str,
+        existing_source: &str,
+        transcript: &str,
+    ) -> Self {
+        let human = match split_description(existing) {
+            (human, Some(_)) => human,
+            (human, None) if existing_source != DESCRIPTION_SOURCE_ASR => human,
+            _ => "",
+        };
+        let mut update = Self::from_voice_transcript(transcript);
+        if let Some(merged) = merge_transcript(human, transcript) {
+            update.description = merged;
+        } else if !existing.trim().is_empty() {
+            // 转写未变：保留原 description（含已有转写段与人工说明），不掉段。
+            update.description = existing.trim().to_string();
+        }
+        update
+    }
+
+    /// 语音合成 → 附件摘要写入载荷（`speak_text` 嘴巴工具生成音频附件时写入朗读文本）
+    ///
+    /// 与图片摘要 / 语音转写共用 `description` 字段；来源标记为 `tts`。
+    pub fn from_speech_text(text: &str) -> Self {
+        Self {
+            description: text.trim().to_string(),
+            usage: String::new(),
+            source: DESCRIPTION_SOURCE_TTS.to_string(),
+            model: String::new(),
+            message_id: String::new(),
+            described_at: common::constants::utils::current_timestamp_ms(),
+        }
+    }
+}
+
+impl AttachmentPo {
+    /// 附件里的语音转写全文（供耳朵缓存复用与唤醒资源行注入共用）。
+    ///
+    /// 新格式：`description` 含 `[语音转写]` 段，只取该段——人工说明不属于转写，
+    /// 不能当转写返回给模型。历史格式：`description_source='asr'` 且无标记时
+    /// 整段就是转写，原样返回，避免老数据突然失去缓存能力。
+    pub fn voice_transcript(&self) -> Option<&str> {
+        if let Some(text) = transcript_from_description(&self.description) {
+            return Some(text);
+        }
+        if self.description_source == DESCRIPTION_SOURCE_ASR {
+            let text = self.description.trim();
+            return (!text.is_empty()).then_some(text);
+        }
+        None
+    }
 }
 
 /// Attachment 文本内容业务返回对象。
@@ -529,5 +616,15 @@ mod tests {
         let json = serde_json::to_string(&po).unwrap();
         assert!(!json.contains("abs_path"), "实际: {json}");
         assert!(!json.contains("/srv/ai_orz"), "实际: {json}");
+    }
+
+    /// 嘴巴合成音频的摘要载荷：朗读文本写 description，来源标 `tts`，空白先 trim。
+    #[test]
+    fn speech_text_description_update_marks_tts_source_and_trims() {
+        let update = AttachmentDescriptionUpdate::from_speech_text("  早上好  ");
+        assert_eq!(update.description, "早上好");
+        assert_eq!(update.source, DESCRIPTION_SOURCE_TTS);
+        assert!(update.usage.is_empty(), "用途留给 Agent 后续按上下文补全");
+        assert!(update.described_at > 0, "写入时间戳必须落正数");
     }
 }

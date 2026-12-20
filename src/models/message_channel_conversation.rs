@@ -20,6 +20,12 @@ pub struct MessageChannelConversationPo {
     pub external_chat_id: String,
     /// 绑定的内部渠道 ID
     pub channel_id: String,
+    /// 绑定的项目 ID（NULL=未绑定；项目 ↔ 群的载体，由用户配置控制）
+    pub project_id: Option<String>,
+    /// 会话类型：`p2p` / `group`（空串=历史数据未记录）
+    pub chat_type: String,
+    /// 群名/备注（入站自动同步群名；用户改过的非空值不被覆盖）
+    pub display_name: Option<String>,
     /// 创建时间（毫秒）
     pub created_at: i64,
     /// 更新时间（毫秒）
@@ -47,6 +53,21 @@ impl MessageChannelConversation {
     /// 归属渠道 ID
     pub fn channel_id(&self) -> &str {
         &self.po.channel_id
+    }
+
+    /// 绑定的项目 ID（NULL=未绑定）
+    pub fn project_id(&self) -> Option<&str> {
+        self.po.project_id.as_deref()
+    }
+
+    /// 会话类型：`p2p` / `group`
+    pub fn chat_type(&self) -> &str {
+        &self.po.chat_type
+    }
+
+    /// 群名/备注
+    pub fn display_name(&self) -> Option<&str> {
+        self.po.display_name.as_deref()
     }
 
     /// 渠道类型

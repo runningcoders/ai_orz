@@ -16,7 +16,7 @@ use crate::service::domain::message::{
 use std::collections::HashSet;
 
 use common::constants::message::is_system_sender;
-use common::enums::{MessageRole, MessageType};
+use common::enums::{FileType, MessageRole, MessageType};
 use common::error::{Result, bail_err, err};
 use serde_json::json;
 
@@ -129,6 +129,96 @@ pub async fn push_message_to_audience(ctx: &RequestContext, message: &Message) -
 }
 
 impl MessageDomainImpl {
+    /// 出站项目群目标定位（三层优先级，主链路与项目群投影共用）
+    ///
+    /// 返回 `(channel_id, chat_id)`：群会话记录的 `channel_id` 是当初入站命中的
+    /// bot 渠道，出站必须复用它定向投递（否则按用户全部渠道广播，飞书 chat_id
+    /// 会被微信等渠道误用）。`chat_id` 交给 DAO 走群直发端点。
+    ///
+    /// - 有来源上下文（父消息带外部键，`reply_target` 非空）→ `None`，
+    ///   由 DAO 走「引用回复」端点原样回到来源会话，不被项目绑定改写；
+    /// - 无来源（应用内发的消息，仅有 project_id）+ 项目绑定了群 → 返回绑定群
+    ///   的 `(channel_id, chat_id)`，定向群直发；
+    /// - 无来源 + 未绑群 → `None`，DAO 回退 `open_id` 私聊。
+    ///
+    /// ⚠️ 渠道 Agent 归属门闩：绑定群所属渠道若绑了 Agent X，只有 X 产出的消息
+    /// 才能借这个渠道发出（`sender_agent_id` 与渠道 `agent_id` 必须一致）。
+    /// 典型反例：项目群绑的是前台接待 bot，项目负责人却是项目经理 Agent；
+    /// 用户在项目里 @ 项目经理得到的回复，不能顶着前台接待 bot 的身份发进群。
+    /// 不一致即返回 `None`：主链路降级私聊兜底（DAO 侧 agent 过滤会挡掉不匹配
+    /// 的专属渠道），投影则直接跳过。渠道未绑 Agent 视为通用渠道，维持原行为。
+    ///
+    /// 只认 `chat_type=group` 的绑定（项目语义是「群」，私聊会话不参与）。
+    /// 查询失败只告警、降级为私聊，不阻断出站主流程。
+    async fn resolve_outbound_group_target(
+        &self,
+        ctx: RequestContext,
+        project_id: Option<&str>,
+        has_reply_source: bool,
+        sender_agent_id: Option<&str>,
+    ) -> Option<(String, String)> {
+        if has_reply_source {
+            return None;
+        }
+        let project_id = project_id.filter(|id| !id.is_empty())?;
+        let groups = match self
+            .message_channel_dal
+            .list_project_group_conversations(ctx.clone(), project_id)
+            .await
+        {
+            Ok(groups) => groups,
+            Err(e) => {
+                log_warn!(ctx, "resolve_outbound_group_target", error = ?e, "查询项目绑定群失败，出站降级为私聊");
+                return None;
+            }
+        };
+        let target = groups
+            .into_iter()
+            .find(|c| c.chat_type() == "group" && !c.chat_id().is_empty())?;
+        let channel_id = target.channel_id().to_string();
+
+        // 归属门闩：专属 bot 渠道只发自己 Agent 产出的消息。会话由入站写入时
+        // 渠道必然存在；查不到或查询失败一律降级——放行后两条链路都走
+        // deliver_to_channels（按 channel_id 定向，无 agent 过滤），查询异常
+        // 绝不能成为借别人 bot 发言的越权口子。
+        match self
+            .message_channel_dal
+            .get_channel(ctx.clone(), &channel_id)
+            .await
+        {
+            Ok(Some(channel)) => {
+                if let Some(bound_agent) = channel.agent_id()
+                    && Some(bound_agent) != sender_agent_id
+                {
+                    log_warn!(
+                        ctx,
+                        "resolve_outbound_group_target",
+                        "渠道绑定 Agent 与消息产出方不一致，跳过群直发: channel={} bound={} sender={:?}",
+                        channel_id,
+                        bound_agent,
+                        sender_agent_id
+                    );
+                    return None;
+                }
+            }
+            Ok(None) => {
+                log_warn!(
+                    ctx,
+                    "resolve_outbound_group_target",
+                    "绑定群渠道 {} 已不存在，出站降级为私聊",
+                    channel_id
+                );
+                return None;
+            }
+            Err(e) => {
+                log_warn!(ctx, "resolve_outbound_group_target", error = ?e, "查询绑定群渠道失败，出站降级为私聊，不借专属渠道放行");
+                return None;
+            }
+        }
+
+        Some((channel_id, target.chat_id().to_string()))
+    }
+
     /// 收件人「角色 ⟷ ID」一致性门闩
     ///
     /// 背景：`to_role` 由本模块**硬编码**（`send_to_user` 恒 `User`、`send_to_agent` 恒
@@ -294,6 +384,22 @@ impl MessageDelivery for MessageDomainImpl {
         //    不必各判一次；AgentNotify 等语义类型保持不升级）。
         let mut content = cmd.content.to_string();
         let mut message_type = cmd.message_type;
+        // 语音消息特化（Audio）：与微信同口径 —— 一条语音消息只能有一个语音附件。
+        // handler 按 voice_message 置类型，这里守最终契约，防止工具调用 / 老客户端 /
+        // 伪造请求绕过 UI 携带多个附件或非音频附件。
+        let is_audio_message = message_type == MessageType::Audio;
+        if is_audio_message {
+            let Some(att_ids) = cmd.attachment_ids.filter(|ids| !ids.is_empty()) else {
+                bail_err!(InvalidRequest, "语音消息必须且只能包含一个语音附件");
+            };
+            if att_ids.len() != 1 {
+                bail_err!(
+                    InvalidRequest,
+                    "语音消息只能包含一个语音附件（收到 {} 个）",
+                    att_ids.len()
+                );
+            }
+        }
         if let Some(att_ids) = cmd.attachment_ids.filter(|ids| !ids.is_empty()) {
             // 请求侧已经写进正文的引用不重复拼装，展示名也以请求侧为准（用户可能
             // 主动改名 / 在光标位置插入引用，投递域无权重排）。
@@ -310,6 +416,10 @@ impl MessageDelivery for MessageDomainImpl {
                     .get_by_id(ctx.clone(), att_id)
                     .await?
                     .ok_or_else(|| err!(ResourceNotFound, "Attachment {} not found", att_id))?;
+
+                if is_audio_message && attachment.po.file_type != FileType::Audio {
+                    bail_err!(InvalidRequest, "语音消息的附件必须是音频文件");
+                }
 
                 // 校验归属：声明的附件必须属于当前用户
                 if !cmd.from_id.is_empty()
@@ -335,9 +445,25 @@ impl MessageDelivery for MessageDomainImpl {
             }
             content = common::markdown_protocol::append_refs(&content, &missing);
         }
+        // 语音消息正文必须且只能包含一个音频附件引用（缺引用时上面已兜底补 1 个；
+        // 正文自带其它/重复附件引用仍按多附件拒绝，避免「声明 1 个、正文嵌 2 个」）
+        if is_audio_message {
+            let attachment_ref_count = common::markdown_protocol::extract_refs(&content)
+                .into_iter()
+                .filter(|(r, _)| r.scheme == "attachment")
+                .count();
+            if attachment_ref_count != 1 {
+                bail_err!(
+                    InvalidRequest,
+                    "语音消息正文只能包含一个音频附件引用（收到 {} 个）",
+                    attachment_ref_count
+                );
+            }
+        }
         // Mixed 归一：正文含 attachment / artifact 引用即混排（mention 族不算）。
         // 只升级 Text —— 知会语义（AgentNotify，防协作乒乓）与结构化通知类型由
-        // 调用方决定，不能被这里覆盖。
+        // 调用方决定，不能被这里覆盖；语音消息（Audio）更不升级：它是带转写文字与
+        // 音频引用的独立消息类型，播放交互与混排正文不同（`Mixed` 只留给真正混排）。
         if message_type == MessageType::Text
             && resource_resolver::content_has_resource_refs(&content)
         {
@@ -726,6 +852,20 @@ impl MessageDelivery for MessageDomainImpl {
             None => None,
         };
 
+        // 出站目标三层优先级：有来源（飞书消息链）→ 原样回复（reply_target 已在上方解析）；
+        // 无来源 + 项目绑群 → 定向到绑定群（channel_id + chat_id）；
+        // 无来源 + 未绑群 → reply_target/chat_id 均空，DAO 回退 open_id 私聊。
+        // 关键：有来源时绝不查绑定群，避免覆盖飞书原消息上下文。
+        let group_target = self
+            .resolve_outbound_group_target(
+                ctx.clone(),
+                cmd.message.po.project_id.as_deref(),
+                reply_target.is_some(),
+                (cmd.message.po.from_role == MessageRole::Agent)
+                    .then_some(cmd.message.po.from_id.as_str()),
+            )
+            .await;
+
         let channel_result = if cmd.options.channels {
             // 外部渠道出站降级（批2）：协议引用（[文本](attachment:id) 等）在
             // 渠道分发前统一降级为纯文本占位（[附件：名]/[产物：名]，未命中快照
@@ -775,26 +915,53 @@ impl MessageDelivery for MessageDomainImpl {
                     &outbound_batch.skipped,
                 ));
             }
-            // 降级零改动（无协议引用，幂等）→ 原消息分发；有改动 → 局部降级副本，
-            // 仅作用于本次渠道分发，库内消息保持协议原文（SSE 站内同原文）。
-            let degraded_message;
-            let outbound = if degraded == cmd.message.content() {
-                cmd.message
-            } else {
+            // 降级零改动（无协议引用，幂等）→ 原消息分发；有改动或需改写目标群 →
+            // 局部副本，仅作用于本次渠道分发，库内消息保持协议原文（SSE 站内同原文）。
+            let outbound_message;
+            let outbound = if degraded != cmd.message.content() || group_target.is_some() {
                 let mut po = cmd.message.po.clone();
-                po.content = degraded;
-                degraded_message = Message::from_po(po);
-                &degraded_message
+                if degraded != cmd.message.content() {
+                    po.content = degraded;
+                }
+                // 无来源 + 项目绑群：把出站副本的 chat_id 指向绑定群，DAO 据此走
+                // 「按会话直发」端点（receive_id_type=chat_id），不再私聊 open_id。
+                if let Some((_, chat_id)) = &group_target {
+                    po.chat_id = Some(chat_id.clone());
+                }
+                outbound_message = Message::from_po(po);
+                &outbound_message
+            } else {
+                cmd.message
             };
-            self.message_channel_dal
-                .deliver_message(
-                    ctx.clone(),
-                    outbound,
-                    cmd.user_id,
-                    reply_target,
-                    &outbound_batch.attachments,
-                )
-                .await?
+            match &group_target {
+                Some((channel_id, _)) => {
+                    // 无来源 + 项目绑群：只投绑定记录里的那一个 bot 渠道（当初入站命中
+                    // 的渠道），定向群直发。避免按用户全部渠道广播——否则微信等渠道会
+                    // 拿到飞书 chat_id 误用。reply_target 此时必为 None（见 helper）。
+                    self.message_channel_dal
+                        .deliver_to_channels(
+                            ctx.clone(),
+                            outbound,
+                            std::slice::from_ref(channel_id),
+                            reply_target,
+                            &outbound_batch.attachments,
+                        )
+                        .await?
+                }
+                None => {
+                    // 有来源（飞书消息链，原样回复）或未绑群（DAO 走私聊兜底）：
+                    // 维持原有「按用户全部活跃渠道 + scope_project 过滤」投放。
+                    self.message_channel_dal
+                        .deliver_message(
+                            ctx.clone(),
+                            outbound,
+                            cmd.user_id,
+                            reply_target,
+                            &outbound_batch.attachments,
+                        )
+                        .await?
+                }
+            }
         } else {
             crate::service::dal::message_channel::DeliveryResult::empty()
         };
@@ -818,6 +985,108 @@ impl MessageDelivery for MessageDomainImpl {
             details: channel_result.details,
             sse_delivered,
         })
+    }
+
+    async fn deliver_projection(
+        &self,
+        ctx: RequestContext,
+        message: &Message,
+        from_agent_id: &str,
+        project_id: &str,
+    ) -> Result<crate::service::dal::message_channel::DeliveryResult> {
+        // 1. 项目群目标：投影天然是「把 Agent→Agent 消息镜像到项目群」，目标完全由
+        //    项目绑定群决定（channel_id = 群里在用的 bot 渠道，chat_id = 群会话）。
+        //    ❌ 不再用 scope_project 查渠道——那是渠道级范围过滤，一个 bot 要服务多个
+        //    项目，配死 scope_project 等于让该渠道只能给一个项目用。项目没绑群 => 不投影。
+        //    无条件查绑定群（has_reply_source=false）：即便消息带来源上下文，也要靠绑定
+        //    记录确定「用哪个 bot / 发到哪个群」，reply_target 只决定回复落点。
+        //    ⚠️ 但绑定群渠道绑定的 Agent 必须与产出方 from_agent_id 一致，否则不投影——
+        //    不能让 A 项目的 bot 替 B Agent 发言（见 resolve_outbound_group_target 门闩）。
+        let (channel_id, group_chat_id) = match self
+            .resolve_outbound_group_target(
+                ctx.clone(),
+                Some(project_id),
+                false,
+                Some(from_agent_id),
+            )
+            .await
+        {
+            Some(target) => target,
+            None => return Ok(crate::service::dal::message_channel::DeliveryResult::empty()),
+        };
+
+        // 2. 回复目标：与 deliver_message 同口径，按 reply_to_id 反查父消息外部键，
+        //    让投影精确落回原飞书群 / 话题（而非渠道默认会话）。
+        let reply_target = match message.po.reply_to_id.as_deref() {
+            Some(parent_id) => match self.message_dal.find_by_id(ctx.clone(), parent_id).await? {
+                Some(parent) => {
+                    parent
+                        .po
+                        .external_key
+                        .filter(|k| !k.is_empty())
+                        .map(|external_key| ReplyTarget {
+                            external_key,
+                            thread_id: parent.po.thread_id,
+                            chat_id: parent.po.chat_id,
+                        })
+                }
+                None => None,
+            },
+            None => None,
+        };
+
+        // 3. 正文降级（协议引用 → 纯文本占位）与出站附件提取（与 deliver_message 同口径）。
+        let (attachments, artifacts) = resource_resolver::resolve_message_resources(
+            &ctx,
+            &self.attachment_dal,
+            &self.artifact_dal,
+            message.content(),
+        )
+        .await;
+        let registry = resource_resolver::build_resolved_registry(attachments, artifacts);
+        let mut degraded = match message.file_meta() {
+            Some(meta) => {
+                let name = std::path::Path::new(&meta.file_path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("附件");
+                format!("[附件：{name}]")
+            }
+            None => resource_resolver::degrade_content_for_external(message.content(), &registry),
+        };
+        let direct_attachment_id = message.file_meta().map(|_| message.content());
+        let outbound_batch = resource_resolver::extract_outbound_attachments(
+            &ctx,
+            &self.attachment_dal,
+            message.content(),
+            direct_attachment_id,
+        )
+        .await;
+        if !outbound_batch.skipped.is_empty() {
+            let trimmed = degraded.trim_end_matches('\n').len();
+            degraded.truncate(trimmed);
+            degraded.push_str(&resource_resolver::skipped_attachment_notice(
+                &outbound_batch.skipped,
+            ));
+        }
+        // 出站副本：正文降级 + chat_id 指向绑定群。有 reply_target（来源消息链）时
+        // DAO 走引用回复端点并忽略 chat_id，二者互斥、不冲突。
+        let mut po = message.po.clone();
+        if degraded != message.content() {
+            po.content = degraded;
+        }
+        po.chat_id = Some(group_chat_id);
+        let projection_message = Message::from_po(po);
+
+        self.message_channel_dal
+            .deliver_to_channels(
+                ctx,
+                &projection_message,
+                std::slice::from_ref(&channel_id),
+                reply_target,
+                &outbound_batch.attachments,
+            )
+            .await
     }
 
     async fn send_receipt(
@@ -853,6 +1122,37 @@ impl MessageDelivery for MessageDomainImpl {
             .unsubscribe_sse(ctx, connection_id)
             .await;
         Ok(())
+    }
+
+    async fn push_message_update(
+        &self,
+        ctx: RequestContext,
+        user_id: &str,
+        event: common::api::MessageUpdateEvent,
+    ) -> Result<()> {
+        let user_id = user_id.trim();
+        if user_id.is_empty() {
+            return Ok(());
+        }
+        let payload = match serde_json::to_string(&event) {
+            Ok(p) => p,
+            Err(e) => {
+                log_warn!(ctx, "message_update", error = ?e, "序列化消息更新事件失败");
+                return Ok(());
+            }
+        };
+        match self
+            .message_push_dal
+            .push_json_to_sse(ctx.clone(), user_id, &payload)
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                // 展示增强，推送失败不影响业务主流程
+                log_warn!(ctx, "message_update", user_id = %user_id, error = ?e, "推送消息更新事件失败");
+                Ok(())
+            }
+        }
     }
 }
 

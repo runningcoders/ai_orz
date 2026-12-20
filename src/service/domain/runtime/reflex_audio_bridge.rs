@@ -49,12 +49,12 @@
 
 use crate::pkg::RequestContext;
 use crate::pkg::adapter::audio_control::AudioControlFrame;
+use crate::pkg::voice_session::VoiceSessionState;
 use crate::service::dao::audio::TtsDao;
 use crate::service::domain::message::SendToAgentCommand;
 use common::enums::{MessageRole, MessageType};
 use common::error::Result;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use tokio::task::JoinHandle;
 
 /// 一次转写落库的参数（「这条转写属于谁、在哪个上下文里」）
@@ -121,69 +121,25 @@ impl ControlOutcome {
     }
 }
 
-/// 在飞的合成任务（持有 `JoinHandle` 即持有取消能力）
-///
-/// 为什么必须持句柄：`TtsDao::synthesize` 是聚合式调用，除了 abort 它的
-/// future 之外没有任何「让它在半路停下」的接口——这正是「客户端放弃请求」在
-/// 客户端侧的唯一表达方式。
-#[derive(Debug)]
-pub struct AudioPlayback {
-    /// `Some` = 任务仍在飞；`cancel()` 后为 `None`（一个任务只能取消一次）
-    handle: Option<JoinHandle<()>>,
-}
-
-impl AudioPlayback {
-    /// 该合成任务是否仍在飞
-    pub fn is_running(&self) -> bool {
-        self.handle.as_ref().is_some_and(|h| !h.is_finished())
-    }
-
-    /// 取消：abort 并交出句柄（**每个任务只能取消一次**，重复调用返回 `None`）
-    ///
-    /// # 为什么已完成的句柄返回 `None`
-    ///
-    /// `JoinHandle::abort()` 对**已完成**的 future 是 no-op（tokio 语义）。若这里
-    /// 无条件交出句柄，调用侧就会为一次「什么都没停住」的 barge_in 递增取消计数
-    /// ——那个计数于是退化成「收到几次 barge_in」，未来有人拿它当打断指标必然误读。
-    /// 所以先判 `is_finished()`：已完成 ⇒ 清空槽位、返回 `None`、不计数。
-    ///
-    /// 计数口径因此精确定义为：**abort 被打在一个尚未完成的句柄上**。
-    /// 极窄竞态（判完 `is_finished()` 后任务恰好自行结束）无法消除也不影响判据：
-    /// 那一瞬任务确实尚未完成，abort 的语义正确。
-    ///
-    /// 返回句柄而不是 `bool`：调用方（含测试）要能对同一个 handle 断言
-    /// 「await 得 `Err` 且 `is_cancelled()`」，只回报 `bool` 就无法证明
-    /// 「abort 打在了正确的 handle 上」。
-    pub fn cancel(&mut self) -> Option<JoinHandle<()>> {
-        let handle = self.handle.take()?;
-        if handle.is_finished() {
-            return None;
-        }
-        handle.abort();
-        Some(handle)
-    }
-}
-
 /// 语音打断接线器（L2 内容面 + L0 控制面）
 ///
-/// 一个 Agent 一个实例（由装配方持有）；本模块**不注册全局单例**——它不需要
-/// 跨进程可见性，也就不引入静态状态。
+/// # 装配与生命周期（与旧静态缓存版的根本差异）
+///
+/// 生产由 handler 入口（`handlers::voice::bridge`）**按请求构造**：
+/// - `gateway`（嘴巴 DAO）：每次按 Agent 当前配置现场解析，配置变更下一次请求即生效；
+/// - 会话运行态（开关 / 在飞合成 / 计数）：来自
+///   `AgentRuntimeStateManager::voice_state(agent_id)`，每 Agent 一份、跨请求持久，
+///   随 Agent 运行时条目回收（`remove` 时中止在飞合成）。
+///
+/// 因此本模块**不注册任何进程级静态缓存**；包装实例可以每次重建，会话状态仍连续。
 ///
 /// 手写 `Debug` 而不是 derive：`Arc<dyn TtsDao>` 无 `Debug` 约束，
 /// 为它加超 trait 会污染 DAO 的 trait 定义。
 pub struct ReflexAudioBridge {
     /// 嘴巴 DAO（本模块只调 `synthesize`，类型上就拿不到 ASR 能力）
     gateway: Arc<dyn TtsDao>,
-    /// 当前在飞合成（同一时刻只允许一段机器说话，新的合成顶替旧的）
-    playback: Mutex<Option<AudioPlayback>>,
-    /// 语音会话开关：未开启时控制帧与转写**都不产生副作用**（W7 的判据载体）
-    enabled: AtomicBool,
-    /// 真的停住在飞合成的次数（**只在 abort 成功时 +1**，W3① 的断言对象）
-    cancels: AtomicUsize,
-    /// VAD 语音起点计数
-    vad_starts: AtomicUsize,
-    /// VAD 语音终点计数
-    vad_ends: AtomicUsize,
+    /// 每 Agent 语音会话运行态（可与新增包装实例共享）
+    session: Arc<VoiceSessionState>,
 }
 
 impl std::fmt::Debug for ReflexAudioBridge {
@@ -198,47 +154,47 @@ impl std::fmt::Debug for ReflexAudioBridge {
 }
 
 impl ReflexAudioBridge {
-    /// 构造：语音会话**默认关闭**（未显式开启前一切副作用都不发生）
+    /// 构造：语音会话**默认关闭**，使用独立会话状态（单测 / 独立实例用）
     pub fn new(gateway: Arc<dyn TtsDao>) -> Self {
         Self {
             gateway,
-            playback: Mutex::new(None),
-            enabled: AtomicBool::new(false),
-            cancels: AtomicUsize::new(0),
-            vad_starts: AtomicUsize::new(0),
-            vad_ends: AtomicUsize::new(0),
+            session: Arc::new(VoiceSessionState::new()),
         }
+    }
+
+    /// 绑定共享会话状态构造（生产装配：同一 Agent 跨请求复用运行态）
+    pub fn with_session(gateway: Arc<dyn TtsDao>, session: Arc<VoiceSessionState>) -> Self {
+        Self { gateway, session }
     }
 
     /// 开启 / 关闭语音会话
     pub fn set_enabled(&self, enabled: bool) {
-        self.enabled.store(enabled, Ordering::SeqCst);
+        self.session.set_enabled(enabled);
     }
 
     /// 语音会话是否开启
     pub fn is_enabled(&self) -> bool {
-        self.enabled.load(Ordering::SeqCst)
+        self.session.is_enabled()
     }
 
     /// 已停住在飞合成的次数（W3① 断言 `== 1`）
     pub fn cancels(&self) -> usize {
-        self.cancels.load(Ordering::SeqCst)
+        self.session.cancels()
     }
 
     /// VAD 起点计数
     pub fn vad_starts(&self) -> usize {
-        self.vad_starts.load(Ordering::SeqCst)
+        self.session.vad_starts()
     }
 
     /// VAD 终点计数
     pub fn vad_ends(&self) -> usize {
-        self.vad_ends.load(Ordering::SeqCst)
+        self.session.vad_ends()
     }
 
     /// 是否有一段机器说话正在进行（用于装配方判断要不要接新转写）
     pub fn is_speaking(&self) -> bool {
-        let guard = self.playback.lock().unwrap_or_else(|e| e.into_inner());
-        guard.as_ref().is_some_and(AudioPlayback::is_running)
+        self.session.is_speaking()
     }
 
     /// 发起一次合成（**不 await**：把任务交出去，控制面才有东西可打断）
@@ -267,10 +223,7 @@ impl ReflexAudioBridge {
             // 由装配方在自己的调用点决定（本模块不持有日志/上报通道）。
             let _ = gateway.synthesize(ctx, &text).await;
         });
-        let mut guard = self.playback.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = Some(AudioPlayback {
-            handle: Some(handle),
-        });
+        self.session.track_playback(handle);
         true
     }
 
@@ -288,10 +241,7 @@ impl ReflexAudioBridge {
         }
         match frame {
             AudioControlFrame::BargeIn => {
-                let cancelled = {
-                    let mut guard = self.playback.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.as_mut().and_then(AudioPlayback::cancel)
-                };
+                let cancelled = self.session.cancel_in_flight();
                 // 与 `requires_cancel()` 同源：新增帧类型时编译器会强制回答
                 // 「它要不要取消」，这里不会静默漏掉。
                 debug_assert!(frame.requires_cancel());
@@ -300,7 +250,6 @@ impl ReflexAudioBridge {
                     // 把它记成 1 会让 W3① 的 `== 1` 失去意义。
                     return ControlOutcome::ignored(frame);
                 };
-                self.cancels.fetch_add(1, Ordering::SeqCst);
                 ControlOutcome {
                     frame,
                     disposition: ControlDisposition::Cancelled,
@@ -308,11 +257,11 @@ impl ReflexAudioBridge {
                 }
             }
             AudioControlFrame::VadStart => {
-                self.vad_starts.fetch_add(1, Ordering::SeqCst);
+                self.session.inc_vad_start();
                 ControlOutcome::counted(frame)
             }
             AudioControlFrame::VadEnd => {
-                self.vad_ends.fetch_add(1, Ordering::SeqCst);
+                self.session.inc_vad_end();
                 ControlOutcome::counted(frame)
             }
         }

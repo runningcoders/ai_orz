@@ -385,3 +385,72 @@ async fn test_scope_project_roundtrip(pool: SqlitePool) -> Result<()> {
 
     Ok(())
 }
+
+/// 按 scope_project 反查项目渠道（项目 → 渠道）：只返回绑定该项目且启用/未删除的渠道。
+#[sqlx::test(migrations = "./migrations")]
+async fn test_query_by_scope_project(pool: SqlitePool) -> Result<()> {
+    let (dao, ctx) = init_test_env(pool);
+
+    let mut proj_a = create_test_channel("org-001", "user-a", "项目A群渠道");
+    proj_a.scope_project = Some("proj-a".to_string());
+    proj_a.agent_id = Some("agent-A".to_string());
+    dao.insert(ctx.clone(), &proj_a).await?;
+
+    let mut proj_a_other_agent = create_test_channel("org-001", "user-a", "项目A另一Agent渠道");
+    proj_a_other_agent.scope_project = Some("proj-a".to_string());
+    proj_a_other_agent.agent_id = Some("agent-B".to_string());
+    dao.insert(ctx.clone(), &proj_a_other_agent).await?;
+
+    let mut proj_b = create_test_channel("org-001", "user-b", "项目B群渠道");
+    proj_b.scope_project = Some("proj-b".to_string());
+    dao.insert(ctx.clone(), &proj_b).await?;
+
+    let plain = create_test_channel("org-001", "user-c", "通用渠道");
+    dao.insert(ctx.clone(), &plain).await?;
+
+    // 只按项目反查 → proj-a 的两条
+    let page = dao
+        .query(
+            ctx.clone(),
+            MessageChannelQuery {
+                scope_project: Some("proj-a".to_string()),
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert_eq!(page.total, 2, "proj-a 应反查出 2 条渠道");
+    assert!(
+        page.items
+            .iter()
+            .all(|c| c.scope_project.as_deref() == Some("proj-a"))
+    );
+
+    // 项目 + Agent 组合反查 → 只 agent-A 那条
+    let page2 = dao
+        .query(
+            ctx.clone(),
+            MessageChannelQuery {
+                scope_project: Some("proj-a".to_string()),
+                agent_id: Some("agent-A".to_string()),
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert_eq!(page2.total, 1, "proj-a + agent-A 应只反查出 1 条");
+    assert_eq!(page2.items[0].agent_id.as_deref(), Some("agent-A"));
+
+    // 未配置项目的 Agent → 空（边界：没配渠道的 Agent 不发投影）
+    let page3 = dao
+        .query(
+            ctx.clone(),
+            MessageChannelQuery {
+                scope_project: Some("proj-a".to_string()),
+                agent_id: Some("agent-Z".to_string()),
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert_eq!(page3.total, 0, "未配置项目渠道的 Agent 不应匹配");
+
+    Ok(())
+}

@@ -403,6 +403,22 @@ pub trait MessageChannelManage: Send + Sync {
         >,
     >;
 
+    /// 按 ID 查询单条会话（更新绑定前的归属校验）
+    async fn find_conversation_by_id(
+        &self,
+        ctx: RequestContext,
+        id: &str,
+    ) -> Result<Option<crate::models::message_channel_conversation::MessageChannelConversation>>;
+
+    /// 更新会话绑定（项目归属 / 群备注）
+    async fn update_conversation_binding(
+        &self,
+        ctx: RequestContext,
+        conversation_id: &str,
+        project_id: Option<&str>,
+        display_name: Option<&str>,
+    ) -> Result<()>;
+
     /// 更新 Message Channel
     async fn update_message_channel(
         &self,

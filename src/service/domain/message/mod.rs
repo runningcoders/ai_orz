@@ -697,6 +697,22 @@ pub trait MessageDelivery: Send + Sync {
         cmd: DeliverMessageCommand<'_>,
     ) -> Result<DeliveryResult>;
 
+    /// 把一条站内 Agent↔Agent 消息投影到项目群渠道（只读展示镜像）
+    ///
+    /// 仅当 `project_id` 绑定的群所属渠道绑定了「发送方 Agent」时才投递
+    /// （群会话 `project_id=project_id` && 渠道 `agent_id=from_agent_id`）：
+    /// 项目没绑群 / 绑定渠道的 Agent 不是发送方 / 渠道没绑 Agent => 不投影
+    /// （不能顶着别的 bot 的身份发言，也不知道该用什么身份发）。业务消息本身
+    /// 不改动，投影出去的消息回灌时由入站去重识别为重复。返回投影投递结果，
+    /// 空列表表示未投影。
+    async fn deliver_projection(
+        &self,
+        ctx: RequestContext,
+        message: &Message,
+        from_agent_id: &str,
+        project_id: &str,
+    ) -> Result<DeliveryResult>;
+
     /// 发送入站回执（一次性副作用，不落库、不进消息链、不推 SSE）
     ///
     /// 具体表达由渠道决定：飞书落为消息表情，微信落为 typing；
@@ -714,6 +730,17 @@ pub trait MessageDelivery: Send + Sync {
 
     /// 取消订阅 SSE 消息推送
     async fn unsubscribe_sse(&self, ctx: RequestContext, connection_id: &str) -> Result<()>;
+
+    /// 推送一条「消息增量更新」事件给指定用户的所有 SSE 连接。
+    ///
+    /// 用于已落库消息的后续变更（如 `listen_audio` 把转写写入附件 description 后，
+    /// 通知前端按附件 ID 重拉详情、立即上屏）。推送是展示增强，失败只记录、不抛错。
+    async fn push_message_update(
+        &self,
+        ctx: RequestContext,
+        user_id: &str,
+        event: common::api::MessageUpdateEvent,
+    ) -> Result<()>;
 }
 
 /// 消息管理 trait

@@ -60,6 +60,20 @@ impl From<ChannelType> for i32 {
 }
 
 impl ChannelType {
+    /// 是否支持「项目群投影」：把站内 Agent↔Agent 消息镜像一份到 IM 群做展示。
+    ///
+    /// 口径：只纳入「群聊形态 + 已接入站 `external_key` 去重配套」的 IM 渠道——
+    /// 投影消息回灌时靠 external_key 命中原消息去重，否则会二次唤醒 Agent。
+    /// - Lark / Wechat：群聊 + 入站去重已接入 ⇒ 可投影。
+    /// - Slack：虽是 IM，但入站尚未接入 external_key 去重，投影会引入重复唤醒风险；
+    ///   待补齐配套后再纳入。
+    /// - Email / Webhook / A2aCallback：点对点邮件 / 系统对接端点，非群聊展示渠道，不投影。
+    ///
+    /// 这是投影渠道范围的唯一判定点：新增 IM 渠道只需在此登记，业务代码不写死类型列表。
+    pub fn supports_group_projection(&self) -> bool {
+        matches!(self, ChannelType::Lark | ChannelType::Wechat)
+    }
+
     /// Get channel type name as string
     pub fn as_str(&self) -> &'static str {
         match self {
@@ -117,5 +131,24 @@ impl fmt::Display for ChannelStatus {
             ChannelStatus::Active => write!(f, "active"),
             ChannelStatus::Disabled => write!(f, "disabled"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 锁定项目群投影的渠道白名单口径：新增 IM 渠道且接入站去重配套后，须显式在此登记。
+    #[test]
+    fn group_projection_only_supports_dedup_ready_im_channels() {
+        assert!(ChannelType::Lark.supports_group_projection());
+        assert!(ChannelType::Wechat.supports_group_projection());
+        assert!(
+            !ChannelType::Slack.supports_group_projection(),
+            "Slack 入站未接 external_key 去重，纳入会导致投影回灌二次唤醒"
+        );
+        assert!(!ChannelType::Email.supports_group_projection());
+        assert!(!ChannelType::Webhook.supports_group_projection());
+        assert!(!ChannelType::A2aCallback.supports_group_projection());
     }
 }

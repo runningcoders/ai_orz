@@ -381,6 +381,29 @@ fn attachment_read_and_describe_tools_are_agent_reachable() {
     }
 }
 
+/// 护栏：语音器官（耳朵 `listen_audio` / 嘴巴 `speak_text`）是对每个 Agent 可达的神经工具。
+///
+/// 器官不是隐藏管道：Agent 看到音频附件/需要朗读时必须能自行调用；摘掉 `neural`
+/// 会让引导里的「调 listen_audio」静默落空。同时归入 `voice` 主题包便于安装检索。
+#[test]
+fn voice_organ_tools_are_neural_reachable() {
+    let registry = crate::pkg::tool_registry::get_registry();
+    for id in ["listen_audio", "speak_text"] {
+        let factory = registry
+            .get_builtin_factory(id)
+            .unwrap_or_else(|| panic!("builtin tool {} not registered", id));
+        let tags = factory.create_po().get_tags();
+        assert!(
+            tags.iter().any(|t| t == "neural"),
+            "{id} 是 Agent 天生器官工具，必须带 neural tag（否则不在任何 Agent 的工具面里）。实际 tags={tags:?}"
+        );
+        assert!(
+            tags.iter().any(|t| t == "voice"),
+            "{id} 必须归入 voice 主题包。实际 tags={tags:?}"
+        );
+    }
+}
+
 /// 护栏：所有内置工具的参数 schema 必须是「LLM 友好」形状（无 `$ref`/`anyOf`/`oneOf`）。
 ///
 /// 背景：模型在属性层看不到 `type`/`enum` 时，会把枚举值写成**未加引号的裸标识符**
@@ -766,4 +789,31 @@ fn policy_fragment_tools_are_reachable_via_skill_management() {
             tags
         );
     }
+}
+
+/// 护栏：会话↔项目绑定工具必须归 messaging/project_management 包，且不得挂 admin。
+///
+/// 把群绑到项目是「渠道（给 Agent 配的 bot）的协作配置」，属于消息 + 项目管理域，
+/// 不是组织模型/Provider 之类的管理面。挂 admin 会双重受损：
+/// ① `admin` 是 RESTRICTED_TOOL_PACKS，Agent 无法自行安装该包 ⇒ 工具面不可达；
+/// ② `bind_tool_to_agent` 拦「带 admin tag 的工具被 Agent 单独绑定」⇒ 单独授权也堵死。
+/// 资源级安全由 handler 内的归属校验保证（Agent 只能改配给自己的渠道 / 人只能改自己的），
+/// 不需要靠 tag 收紧——正因如此这里明确禁止回退到 admin。
+#[test]
+fn conversation_binding_tool_is_not_admin_gated() {
+    let registry = crate::pkg::tool_registry::get_registry();
+    let factory = registry
+        .get_builtin_factory("update_message_channel_conversation")
+        .expect("update_message_channel_conversation 未注册");
+    let tags = factory.create_po().get_tags();
+    for pack in ["messaging", "project_management"] {
+        assert!(
+            tags.iter().any(|t| t == pack),
+            "update_message_channel_conversation 必须挂 {pack}（否则装该包的 Agent 看不到它）：{tags:?}"
+        );
+    }
+    assert!(
+        !tags.iter().any(|t| t == "admin"),
+        "update_message_channel_conversation 不得挂 admin（受限包堵死 Agent 授权，资源安全靠 handler 归属校验）：{tags:?}"
+    );
 }

@@ -5,6 +5,7 @@
 
 use crate::models::events::AgentStateEvent;
 use crate::pkg::RequestContext;
+use crate::pkg::voice_session::VoiceSessionState;
 use common::enums::AgentRuntimeMode;
 use common::enums::AgentRuntimeState;
 use common::enums::ThinkingScene;
@@ -92,6 +93,8 @@ pub struct AgentRuntimeInfo {
     pub cerebellum_consecutive_failures: u32,
     /// 共享：熔断期间已跳过的尝试次数；满 [`CEREBELLUM_PROBE_EVERY`] 放一次真探针
     pub cerebellum_skipped_since_probe: u32,
+    /// 共享：语音会话运行态（每 Agent 一份；随运行时条目回收，不随状态转换清空）
+    pub voice: Arc<VoiceSessionState>,
 }
 
 /// 反射通路的独立运行态上下文
@@ -304,6 +307,7 @@ impl Default for AgentRuntimeInfo {
             reflex: ReflexRuntime::default(),
             cerebellum_consecutive_failures: 0,
             cerebellum_skipped_since_probe: 0,
+            voice: Arc::new(VoiceSessionState::new()),
         }
     }
 }
@@ -501,8 +505,22 @@ impl AgentRuntimeStateManager {
             if let Some(rt) = &entry.reflex.think_runtime {
                 rt.cancel();
             }
+            // 语音会话随 Agent 回收：关开关并中止在飞合成
+            entry.voice.set_enabled(false);
+            let _ = entry.voice.cancel_in_flight();
         }
         self.states.remove(agent_id).is_some()
+    }
+
+    /// 取（或创建）该 Agent 的语音会话运行态
+    ///
+    /// 每 Agent 一份，跨请求持久；随 [`Self::remove`] 回收（Drop 兜底 abort）。
+    pub fn voice_state(&self, agent_id: &str) -> Arc<VoiceSessionState> {
+        self.states
+            .entry(agent_id.to_string())
+            .or_default()
+            .voice
+            .clone()
     }
 
     /// 设置指定通路为空闲

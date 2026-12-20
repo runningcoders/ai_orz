@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::pkg::wechat_ilink::{
-    MESSAGE_ITEM_TYPE_IMAGE, MESSAGE_ITEM_TYPE_TEXT, MESSAGE_STATE_FINISH,
+    MESSAGE_ITEM_TYPE_IMAGE, MESSAGE_ITEM_TYPE_TEXT, MESSAGE_ITEM_TYPE_VOICE, MESSAGE_STATE_FINISH,
     MESSAGE_STATE_GENERATING, MESSAGE_STATE_NEW, MESSAGE_TYPE_BOT, MESSAGE_TYPE_NONE,
     MESSAGE_TYPE_USER,
 };
@@ -195,6 +195,9 @@ pub struct IlinkMessageItem {
     /// 图片条目（官方 `MessageItem.image_item`）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_item: Option<IlinkImageItem>,
+    /// 语音条目（官方 `MessageItem.voice_item`）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_item: Option<IlinkVoiceItem>,
 }
 
 impl IlinkMessageItem {
@@ -208,6 +211,7 @@ impl IlinkMessageItem {
                     &[
                         ("TEXT", MESSAGE_ITEM_TYPE_TEXT),
                         ("IMAGE", MESSAGE_ITEM_TYPE_IMAGE),
+                        ("VOICE", MESSAGE_ITEM_TYPE_VOICE),
                     ],
                     0,
                 )
@@ -265,6 +269,42 @@ pub struct IlinkImageItem {
     pub media: Option<IlinkCdnMedia>,
 }
 
+/// iLink 语音条目（官方 `VoiceItem`）
+///
+/// 微信语音编码为 SILK；协议自带腾讯侧转写 `text`（可为空），
+/// 音频字节经 `media`（与图片共用 CDN + AES 解密）下载。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct IlinkVoiceItem {
+    /// 腾讯侧平台转写文字（可能缺失或为空）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// 编码类型（官方数字/字符串；常见 SILK）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encode_type: Option<Value>,
+    /// 采样率
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_rate: Option<Value>,
+    /// 时长（毫秒）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playtime: Option<Value>,
+    /// CDN 定位 + AES 密钥
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media: Option<IlinkCdnMedia>,
+    /// 语音 AES 密钥（hex；部分下发形态放在条目顶层）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aeskey: Option<String>,
+}
+
+impl IlinkVoiceItem {
+    /// 平台侧转写文字（空白视为无）
+    pub fn transcript(&self) -> Option<&str> {
+        self.text
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+    }
+}
+
 /// `Value` → 幂等键字符串（数字走 `to_string`，与字符串形态归一）
 fn value_to_key(value: &Value) -> Option<String> {
     match value {
@@ -310,6 +350,20 @@ impl IlinkMessage {
     /// 提取首个图片条目（无图片返回 None）
     pub fn image(&self) -> Option<&IlinkImageItem> {
         self.images().into_iter().next()
+    }
+
+    /// 提取全部语音条目（保持 item_list 原顺序；无语音返回空 Vec）
+    pub fn voices(&self) -> Vec<&IlinkVoiceItem> {
+        self.item_list
+            .iter()
+            .filter(|item| item.item_type() == MESSAGE_ITEM_TYPE_VOICE)
+            .filter_map(|item| item.voice_item.as_ref())
+            .collect()
+    }
+
+    /// 提取首个语音条目（一条消息最多一段语音）
+    pub fn voice(&self) -> Option<&IlinkVoiceItem> {
+        self.voices().into_iter().next()
     }
 
     /// 幂等键：顶层 `message_id`（服务端权威）→ `client_id`（对端生成）→ item `msg_id`

@@ -1268,26 +1268,61 @@ impl MessageConsumer {
                         .await
                         .map(|_| ()),
 
-                    MessageRole::Agent => self
-                        .message_domain
-                        .delivery()
-                        .send_to_agent(
-                            ctx.clone(),
-                            SendToAgentCommand {
-                                from_id: agent_id,
-                                from_role: MessageRole::Agent,
-                                to_agent_id: &message.po.from_id,
-                                content: raw_output,
-                                project_id,
-                                task_id,
-                                reply_to_id,
-                                external: Default::default(),
-                                attachment_ids: None,
-                                message_type: MessageType::Text,
-                            },
-                        )
-                        .await
-                        .map(|_| ()),
+                    MessageRole::Agent => {
+                        let sent = self
+                            .message_domain
+                            .delivery()
+                            .send_to_agent(
+                                ctx.clone(),
+                                SendToAgentCommand {
+                                    from_id: agent_id,
+                                    from_role: MessageRole::Agent,
+                                    to_agent_id: &message.po.from_id,
+                                    content: raw_output,
+                                    project_id,
+                                    task_id,
+                                    reply_to_id,
+                                    external: Default::default(),
+                                    attachment_ids: None,
+                                    message_type: MessageType::Text,
+                                },
+                            )
+                            .await?;
+
+                        // 项目群投影：把这条站内 Agent→Agent 消息镜像一份到项目群渠道，
+                        // 供 IM 侧展示（A、B 两个 bot 在同一群里对话）。仅入口带 project_id
+                        // 时尝试；发送方 Agent 没配项目渠道时 deliver_projection 内部跳过。
+                        // 投影失败只告警，不阻塞已完成的站内投递（业务消息是事实源）。
+                        if let Some(pid) = project_id {
+                            match self
+                                .message_domain
+                                .delivery()
+                                .deliver_projection(ctx.clone(), &sent, agent_id, pid)
+                                .await
+                            {
+                                Ok(result) if result.success == 0 => {
+                                    sys_debug!(
+                                        "projection skipped or failed: message={} project={} (agent {} 可能未配置项目群渠道)",
+                                        sent.po.id,
+                                        pid,
+                                        agent_id
+                                    );
+                                }
+                                Err(e) => {
+                                    log_warn!(
+                                        &ctx,
+                                        "handle_agent_message",
+                                        "项目群投影失败（不阻塞主链路）: message={} project={} err={}",
+                                        sent.po.id,
+                                        pid,
+                                        e
+                                    );
+                                }
+                                _ => {}
+                            }
+                        }
+                        Ok(())
+                    }
 
                     // resolve_auto_reply_route 对 System 来源恒返回 Discard，
                     // 此分支不可达，仅为 match 穷尽性保留

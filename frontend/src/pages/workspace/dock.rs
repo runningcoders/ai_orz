@@ -417,6 +417,8 @@ fn ChatMessageList(
     on_load_older: EventHandler<()>,
     thread_root: Signal<Option<String>>,
     left_detail: Signal<Option<FocusLeftDetail>>,
+    /// 回复目标：点消息卡片的回复角标后写入，驱动输入区引用条
+    reply_target: Signal<Option<MessageListItem>>,
 ) -> Element {
     // 滚动跟随下沉到消息列表本体：use_effect 在 DOM 提交后执行，
     // 不靠页面壳的 16ms 定时（专注态几十上百条富消息渲染不完，
@@ -516,19 +518,29 @@ fn ChatMessageList(
             }
             div { class: "space-y-1",
                 for msg in (if focused { msgs.iter().collect::<Vec<_>>() } else { msgs.iter().rev().take(3).rev().collect::<Vec<_>>() }).into_iter() {
-                    RichMessageItem {
-                        key: "{msg.message_id}",
-                        msg: msg.clone(),
-                        show_receiver,
-                        avatar_popover: focus,
-                        collapse_height: if focus { 300 } else if focused { 180 } else { 96 },
-                        target_agent_id: target_agent_id.clone(),
-                        quoted: reply_map.get(&msg.message_id).map(|r| QuotedPreview {
-                            sender: r.sender.clone(),
-                            content: r.text.clone(),
-                            root_id: r.root_id.clone(),
-                        }),
-                        on_open_thread,
+                    {
+                        // 点「回复」角标：写入 reply_target，输入区据此显示引用条
+                        let reply_msg = msg.clone();
+                        let on_reply: Option<EventHandler<()>> = Some(Callback::new(move |_: ()| {
+                            reply_target.set(Some(reply_msg.clone()));
+                        }));
+                        rsx! {
+                            RichMessageItem {
+                                key: "{msg.message_id}",
+                                msg: msg.clone(),
+                                show_receiver,
+                                avatar_popover: focus,
+                                collapse_height: if focus { 300 } else if focused { 180 } else { 96 },
+                                target_agent_id: target_agent_id.clone(),
+                                quoted: reply_map.get(&msg.message_id).map(|r| QuotedPreview {
+                                    sender: r.sender.clone(),
+                                    content: r.text.clone(),
+                                    root_id: r.root_id.clone(),
+                                }),
+                                on_reply,
+                                on_open_thread,
+                            }
+                        }
                     }
                 }
                 // 停止思考入口落在消息区置底状态气泡内（对齐对话页），不再放右侧面板标题行
@@ -1302,6 +1314,8 @@ pub fn bottom_dock(
     mention: MentionState,
     auto_mention: Signal<Option<String>>,
     send_trigger: Signal<bool>,
+    // 正在回复的目标消息（1V1 回复引用条 + 发送 reply_to_id 共用）
+    mut reply_target: Signal<Option<MessageListItem>>,
     on_load_older: EventHandler<()>,
     // 当前专注的 Agent；Some 时浮层自己开启运行时轮询（无值 = 不在专注态）
     focus_agent_id: Option<String>,
@@ -1322,6 +1336,14 @@ pub fn bottom_dock(
     let mut chat_focused = chat_focused;
     let mut auto_mention = auto_mention;
     let mut send_trigger = send_trigger;
+    let directory = use_directory();
+    // 输入区回复引用条：正在回复谁 + 摘要（与对话页同口径，读 reply_target 订阅其变化）
+    let reply_preview = reply_target().map(|rt| {
+        let content: String = rt.content.chars().take(60).collect();
+        (directory.read().sender_name(&rt), content)
+    });
+    // EventHandler 是 Copy：取消回调只清 reply_target，不碰输入文本
+    let cancel_reply = EventHandler::new(move |_: MouseEvent| reply_target.set(None));
     // 现场快照句柄只在此创建、不 read；真正的读写都在独立子组件里。
     let scene = SceneSnapshots {
         runtime: use_signal(|| Option::<RuntimeStatusResponse>::None),
@@ -1421,6 +1443,7 @@ pub fn bottom_dock(
                         on_load_older,
                         thread_root,
                         left_detail,
+                        reply_target,
                     }
 
                     FocusThreadOverlay { focus, chat_messages, thread_root }
@@ -1447,8 +1470,8 @@ pub fn bottom_dock(
                     file_input_id: "workspace-chat-file-input",
                     compact: true,
                     agent_state: None,
-                    reply_preview: None,
-                    on_cancel_reply: None,
+                    reply_preview,
+                    on_cancel_reply: Some(cancel_reply),
                     on_remove_mention: Some(EventHandler::new(move |_key: String| {
                         // 用户手动摘除后，不再视为「自动写入的内容」，
                         // 否则切任务时会被当成可覆盖的旧锚定

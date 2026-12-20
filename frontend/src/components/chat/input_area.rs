@@ -16,6 +16,9 @@ use crate::components::mention_picker::{
 };
 use crate::components::state::Loading;
 use crate::hooks::use_attachments::{PendingAttachment, clipboard_files_from_paste};
+use crate::hooks::use_voice_message::{
+    MAX_VOICE_RECORDING_SECS, format_voice_duration, use_voice_message_composer,
+};
 use crate::store::toast::use_toast;
 use crate::utils::mention::{read_caret, restore_caret};
 use common::api::MessageListItem;
@@ -60,6 +63,27 @@ pub fn ChatInputArea(
     let mut pending_attachments = pending_attachments;
     let mut drag_hover = drag_hover;
     let messages = messages;
+    // 语音消息：点按钮开始录音，再点结束（或录满 60 秒自动停止）→ 自动上传附件
+    // → 独占待发送列表（语音消息只能有一个语音附件），等用户点发送
+    let voice = use_voice_message_composer(toast, pending_attachments, uploading);
+
+    // 附件入口守卫：语音附件独占待发送列表，录音 / 启动 / 上传语音期间也不接受普通附件，
+    // 避免「语音 + 其它附件」的非法组合经回形针 / 粘贴 / 拖放混进来
+    let pending_guard = pending_attachments;
+    let guarded_on_files = Callback::new(move |files: Vec<dioxus::html::FileData>| {
+        if files.is_empty() {
+            return;
+        }
+        if (voice.recording)()
+            || (voice.starting)()
+            || (voice.uploading)()
+            || pending_guard.peek().iter().any(|a| a.voice)
+        {
+            toast.warning("语音消息只能单独发送，请先发送或移除语音消息");
+            return;
+        }
+        on_files.call(files);
+    });
     // slash 态内聚在输入区：调用方不再持有 show_slash_menu / selected_index，
     // 也就不会出现一处开菜单、另一处关菜单的交叉。
     let mut show_slash_menu = use_signal(|| false);
@@ -89,7 +113,12 @@ pub fn ChatInputArea(
     let mut submit_menu = show_slash_menu;
     let submit_index = selected_slash_index;
     let submit_toast = toast;
+    // 录音 / 上传语音期间发送按钮已禁用；快捷键（Alt+回车 / slash 回车）走同一
+    // 提交口也必须拦住，否则会绕过 disabled 把消息提前发出去
     let submit = Callback::new(move |_| {
+        if (voice.recording)() || (voice.starting)() || (voice.uploading)() {
+            return;
+        }
         if submit_menu() {
             let prefix = submit_text().trim_start().to_lowercase();
             let filtered: Vec<(&str, &str)> = SLASH_COMMANDS
@@ -205,7 +234,7 @@ pub fn ChatInputArea(
                         div {
                             class: if compact { "badge orz-tag badge-sm gap-1" } else { "badge orz-tag badge-lg gap-2" },
                             key: "{att.id}",
-                            span { "📎" }
+                            span { if att.voice { "🎙️" } else { "📎" } }
                             span { "{att.name}" }
                             button {
                                 class: "btn hud-btn btn-ghost btn-xs btn-circle",
@@ -222,6 +251,19 @@ pub fn ChatInputArea(
                     }
                 }
             }
+            if (voice.recording)() || (voice.starting)() || (voice.uploading)() {
+                div { class: if compact { "flex items-center gap-1 px-2 pt-1 text-xs" } else { "flex items-center gap-1 mb-1 text-xs" },
+                    if (voice.recording)() {
+                        span { class: "inline-block w-2 h-2 rounded-full bg-error animate-pulse" }
+                        span { class: "text-error font-mono", "{format_voice_duration((voice.elapsed_secs)())} / {format_voice_duration(MAX_VOICE_RECORDING_SECS)}" }
+                        span { class: "text-error", "录音中…再点麦克风结束并上传（最长 60 秒）" }
+                    } else if (voice.starting)() {
+                        span { class: "text-base-content/60", "正在启动录音…" }
+                    } else {
+                        span { class: "text-base-content/60", "语音消息上传中…" }
+                    }
+                }
+            }
             div { class: if compact {
                 "border-t border-base-content/10 p-2 flex items-end gap-2"
             } else {
@@ -232,21 +274,54 @@ pub fn ChatInputArea(
                     multiple: "true",
                     class: "hidden",
                     id: file_input_id,
-                    onchange: move |e| on_files.call(e.files()),
+                    onchange: move |e| guarded_on_files.call(e.files()),
                 }
-                button {
-                    class: "btn hud-btn btn-ghost btn-square",
-                    r#type: "button",
-                    disabled: uploading(),
-                    onclick: move |_| {
-                        if let Some(window) = web_sys::window()
-                            && let Some(doc) = window.document()
-                            && let Some(el) = doc.get_element_by_id(file_input_id)
-                        {
-                            let _ = el.dyn_into::<web_sys::HtmlElement>().map(|h| h.click());
+                // 麦克风 + 回形针竖排成一组，避免与右侧输入框/发送按钮横排时左右不对称
+                div { class: "flex flex-col gap-1",
+                    button {
+                        class: if (voice.recording)() {
+                            "btn hud-btn btn-error btn-square animate-pulse"
+                        } else {
+                            "btn hud-btn btn-ghost btn-square"
+                        },
+                        r#type: "button",
+                        title: if (voice.recording)() {
+                            "录音中：点击停止并上传"
+                        } else if (voice.starting)() {
+                            "正在请求麦克风权限…"
+                        } else {
+                            "录制语音消息（最长 60 秒，录完自动上传，点发送送出）"
+                        },
+                        disabled: (voice.uploading)() || (voice.starting)(),
+                        onclick: move |_| voice.on_toggle.call(()),
+                        if (voice.uploading)() || (voice.starting)() {
+                            Loading { size: "sm" }
+                        } else if (voice.recording)() {
+                            "⏹"
+                        } else {
+                            "🎙️"
                         }
-                    },
-                    if uploading() { Loading { size: "sm" } } else { "📎" }
+                    }
+                    button {
+                        class: "btn hud-btn btn-ghost btn-square",
+                        r#type: "button",
+                        // 语音附件独占待发送列表 / 录音与上传期间，普通附件入口一并禁用
+                        // （guarded_on_files 仍是最终兜底，键盘粘贴与拖放同样拦得住）
+                        disabled: uploading()
+                            || (voice.recording)()
+                            || (voice.starting)()
+                            || (voice.uploading)()
+                            || pending_attachments().iter().any(|a| a.voice),
+                        onclick: move |_| {
+                            if let Some(window) = web_sys::window()
+                                && let Some(doc) = window.document()
+                                && let Some(el) = doc.get_element_by_id(file_input_id)
+                            {
+                                let _ = el.dyn_into::<web_sys::HtmlElement>().map(|h| h.click());
+                            }
+                        },
+                        if uploading() { Loading { size: "sm" } } else { "📎" }
+                    }
                 }
                 textarea {
                     class: {
@@ -271,7 +346,7 @@ pub fn ChatInputArea(
                         "输入消息...（Alt+回车发送，@ 提及 Agent / 任务 / 项目）"
                     },
                     onpaste: {
-                        let upload = on_files;
+                        let upload = guarded_on_files;
                         move |e: dioxus::events::ClipboardEvent| {
                             let files = clipboard_files_from_paste(&e);
                             if files.is_empty() {
@@ -283,7 +358,7 @@ pub fn ChatInputArea(
                         }
                     },
                     ondrop: {
-                        let upload = on_files;
+                        let upload = guarded_on_files;
                         move |e: dioxus::events::DragEvent| {
                             // 阻止浏览器把拖进来的文件当文档打开
                             e.prevent_default();
@@ -427,7 +502,10 @@ pub fn ChatInputArea(
                 button {
                     class: if compact { "btn hud-btn btn-primary btn-sm" } else { "btn hud-btn btn-primary" },
                     onclick: move |_| submit.call(()),
-                    disabled: input_text().trim().is_empty() && pending_attachments().is_empty(),
+                    disabled: (input_text().trim().is_empty() && pending_attachments().is_empty())
+                        || (voice.recording)()
+                        || (voice.starting)()
+                        || (voice.uploading)(),
                     "发送"
                 }
             }

@@ -27,6 +27,9 @@ struct AgentSearchRow {
     capabilities: String,
     runtime_config: String,
     model_provider_id: String,
+    cerebellum_provider_id: Option<String>,
+    ear_provider_id: Option<String>,
+    mouth_provider_id: Option<String>,
     status: AgentStatus,
     kind: common::enums::AgentKind,
     created_by: String,
@@ -129,7 +132,7 @@ impl AgentDaoSqliteImpl {
         let total: i64 = count_builder.build_query_scalar().fetch_one(pool).await?;
 
         let mut list_builder = sqlx::QueryBuilder::new(
-            r#"SELECT id, name, role, description, soul, capabilities, runtime_config, model_provider_id, status, kind, created_by, modified_by, created_at, updated_at FROM agents WHERE 1=1"#,
+            r#"SELECT id, name, role, description, soul, capabilities, runtime_config, model_provider_id, cerebellum_provider_id, ear_provider_id, mouth_provider_id, status, kind, created_by, modified_by, created_at, updated_at FROM agents WHERE 1=1"#,
         );
         push_query_filters(&mut list_builder, &query);
         list_builder.push(" ORDER BY created_at DESC");
@@ -156,7 +159,7 @@ impl AgentDao for AgentDaoSqliteImpl {
         let status = agent.status as i32;
         let kind = agent.kind as i32;
         sqlx::query!(
-            "INSERT INTO agents (id, name, role, description, soul, capabilities, model_provider_id, runtime_config, status, kind, created_by, modified_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO agents (id, name, role, description, soul, capabilities, model_provider_id, cerebellum_provider_id, ear_provider_id, mouth_provider_id, runtime_config, status, kind, created_by, modified_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             agent.id,
             agent.name,
             agent.role,
@@ -164,6 +167,9 @@ impl AgentDao for AgentDaoSqliteImpl {
             agent.soul,
             agent.capabilities,
             agent.model_provider_id,
+            agent.cerebellum_provider_id,
+            agent.ear_provider_id,
+            agent.mouth_provider_id,
             agent.runtime_config,
             status,
             kind,
@@ -194,7 +200,8 @@ impl AgentDao for AgentDaoSqliteImpl {
             AgentPo,
             r#"
 SELECT id, name, role, description, soul, capabilities, runtime_config,
-       model_provider_id, status as 'status: AgentStatus', kind as 'kind: AgentKind',
+       model_provider_id, cerebellum_provider_id, ear_provider_id, mouth_provider_id,
+       status as 'status: AgentStatus', kind as 'kind: AgentKind',
        created_by, modified_by, created_at, updated_at
 FROM agents WHERE id = ? AND status <> 0
             "#,
@@ -345,6 +352,9 @@ FROM agents WHERE id = ? AND status <> 0
                 capabilities: row.capabilities,
                 runtime_config: row.runtime_config,
                 model_provider_id: row.model_provider_id,
+                cerebellum_provider_id: row.cerebellum_provider_id,
+                ear_provider_id: row.ear_provider_id,
+                mouth_provider_id: row.mouth_provider_id,
                 status: row.status,
                 kind: row.kind,
                 created_by: row.created_by,
@@ -364,7 +374,8 @@ FROM agents WHERE id = ? AND status <> 0
         if let Some(match_expr) = &plan.match_expr {
             let mut builder = QueryBuilder::new(
                 r#"SELECT m.id, m.name, m.role, m.description, m.soul, m.capabilities, m.runtime_config,
-                      m.model_provider_id, m.status, m.kind, m.created_by, m.modified_by, m.created_at, m.updated_at,
+                      m.model_provider_id, m.cerebellum_provider_id, m.ear_provider_id, m.mouth_provider_id,
+                      m.status, m.kind, m.created_by, m.modified_by, m.created_at, m.updated_at,
                       agents_fts.rank as fts_rank
                FROM agents_fts
                JOIN agents m ON agents_fts.rowid = m.rowid
@@ -391,7 +402,8 @@ FROM agents WHERE id = ? AND status <> 0
         if !plan.like_patterns.is_empty() {
             let mut builder = QueryBuilder::new(
                 r#"SELECT m.id, m.name, m.role, m.description, m.soul, m.capabilities, m.runtime_config,
-                  m.model_provider_id, m.status, m.kind, m.created_by, m.modified_by, m.created_at, m.updated_at,
+                  m.model_provider_id, m.cerebellum_provider_id, m.ear_provider_id, m.mouth_provider_id,
+                  m.status, m.kind, m.created_by, m.modified_by, m.created_at, m.updated_at,
                   NULL as fts_rank
            FROM agents m
            WHERE "#,
@@ -461,7 +473,8 @@ FROM agents WHERE id = ? AND status <> 0
             r#"
 UPDATE agents
 SET name = ?, role = ?, description = ?, soul = ?, capabilities = ?, runtime_config = ?,
-    model_provider_id = ?, status = ?, kind = ?, created_by = ?, modified_by = ?, created_at = ?, updated_at = ?
+    model_provider_id = ?, cerebellum_provider_id = ?, ear_provider_id = ?, mouth_provider_id = ?,
+    status = ?, kind = ?, created_by = ?, modified_by = ?, created_at = ?, updated_at = ?
 WHERE id = ?
             "#,
             agent.name,
@@ -471,6 +484,9 @@ WHERE id = ?
             agent.capabilities,
             agent.runtime_config,
             agent.model_provider_id,
+            agent.cerebellum_provider_id,
+            agent.ear_provider_id,
+            agent.mouth_provider_id,
             status,
             kind,
             agent.created_by,
@@ -479,8 +495,8 @@ WHERE id = ?
             current_timestamp,
             agent.id
         )
-            .execute(_ctx.db_pool())
-            .await?;
+        .execute(_ctx.db_pool())
+        .await?;
 
         if self.cache_enabled {
             invalidate(&agent.id);

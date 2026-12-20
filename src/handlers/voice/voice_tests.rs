@@ -10,7 +10,6 @@
 use super::asr::AsrRequest;
 use super::asr::ProviderMeta;
 use super::asr::handle_asr_with;
-use super::bridge_in;
 use super::control::ControlResponse;
 use super::control::handle_control_with;
 use super::control::parse_frame;
@@ -31,7 +30,6 @@ use common::error::{Error, ErrorCode, Result};
 use futures_util::StreamExt;
 use sqlx::sqlite::SqlitePool;
 use std::sync::Arc;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 // ==================== 测试替身 ====================
@@ -455,58 +453,59 @@ async fn b1_4_layer2_counter_persists_across_calls() {
     assert_eq!(bridge.cancels(), 1, "无在飞时不许递增");
 }
 
-/// B1-4 ③ 单例层：`bridge_in` 两次调用返回**同一实例**（`Arc::ptr_eq`）
+/// B1-4 ③ 会话层：**重建包装实例仍共享同一 Agent 的会话运行态**
 ///
-/// 用 `Box::leak` 的独立 slot：零 DB、零下游、不污染生产 `BRIDGE` static。
+/// 每次请求现场装配新网关（配置变更即生效），运行态挂在 Agent 载体上
+/// （`AgentRuntimeInfo.voice`），不因重建丢失在飞句柄与控制计数。
 #[tokio::test]
-async fn b1_4_layer3_bridge_in_returns_same_instance() {
-    let slot: &'static OnceLock<Arc<ReflexAudioBridge>> = Box::leak(Box::new(OnceLock::new()));
-    let calls = Arc::new(AtomicUsize::new(0));
+async fn b1_4_layer3_rebuilt_bridge_shares_session_state() {
+    let session = Arc::new(crate::pkg::voice_session::VoiceSessionState::new());
+    let first = ReflexAudioBridge::with_session(Arc::new(HangingTtsDao), session.clone());
+    first.set_enabled(true);
+    assert!(first.speak(ctx().await, "进行中"), "首次应发起合成");
+    assert!(first.is_speaking(), "在飞任务应存在");
 
-    let build = || {
-        let calls = calls.clone();
-        async move {
-            calls.fetch_add(1, Ordering::SeqCst);
-            // 用 SilentTts 类型的替身即可：本层只关心实例同一性
-            Ok(Arc::new(SilentTtsDao) as Arc<dyn TtsDao>)
-        }
-    };
-
-    let first = bridge_in(slot, build).await.expect("首次装配");
-    let second = bridge_in(slot, build).await.expect("二次装配");
-
-    assert!(Arc::ptr_eq(&first, &second), "两次调用必须打同一实例");
-    assert_eq!(
-        calls.load(Ordering::SeqCst),
-        1,
-        "第二次必须命中 slot，不重建（build 只应被采纳一次）"
-    );
-    // 生产口径：初始化时必须已经 enable，否则控制面等于没接
-    assert!(first.is_enabled(), "bridge_in 必须 set_enabled(true)");
+    // 下一次请求：网关重新构造，但会话状态取自同一 Agent 载体
+    let second = ReflexAudioBridge::with_session(Arc::new(SilentTtsDao), session.clone());
+    assert!(second.is_enabled(), "会话开关应随载体共享");
+    assert!(second.is_speaking(), "在飞任务应随载体共享");
+    let frame = parse_frame(&serde_json::json!({"kind": "barge_in"})).expect("合法");
+    let response = handle_control_with(&second, frame).expect("不该失败");
+    assert_eq!(response.disposition, ControlResponse::CANCELLED);
+    assert_eq!(first.cancels(), 1, "取消计数应写回同一会话状态");
 }
 
-/// B1-4 ③ 配套：**失败不缓存**——`build` 返 Err 后，第二次调用能成功
+/// B1-4 ③ 配套：会话运行态**按 Agent 隔离**，Agent 条目回收后重置
 #[tokio::test]
-async fn b1_4_failed_build_is_not_cached() {
-    let slot: &'static OnceLock<Arc<ReflexAudioBridge>> = Box::leak(Box::new(OnceLock::new()));
+async fn b1_4_voice_state_is_per_agent_and_recycled() {
+    use crate::pkg::agent_runtime_state::AgentRuntimeStateManager;
 
-    let failed = bridge_in(slot, || async {
-        Err(Error::new(
-            ErrorCode::InvalidRequest,
-            "没配 provider".to_string(),
-        )) as Result<Arc<dyn TtsDao>>
-    })
-    .await;
-    assert!(failed.is_err(), "首次应当失败");
-    assert!(slot.get().is_none(), "失败不许缓存：slot 必须仍为空");
+    let manager = AgentRuntimeStateManager::global();
+    let agent_a = "agent-b1-4-state-a";
+    let agent_b = "agent-b1-4-state-b";
+    manager.remove(agent_a);
+    manager.remove(agent_b);
 
-    // 配置修好后重试必须成功（不是永久 500）
-    let recovered = bridge_in(slot, || async {
-        Ok(Arc::new(SilentTtsDao) as Arc<dyn TtsDao>)
-    })
-    .await
-    .expect("第二次应当成功");
-    assert!(recovered.is_enabled());
+    let state_a = manager.voice_state(agent_a);
+    let state_b = manager.voice_state(agent_b);
+    assert!(
+        !Arc::ptr_eq(&state_a, &state_b),
+        "不同 Agent 的语音会话状态必须隔离"
+    );
+    state_a.set_enabled(true);
+    state_a.inc_vad_start();
+    assert!(!state_b.is_enabled(), "一个 Agent 开启不影响另一个");
+    assert_eq!(state_b.vad_starts(), 0);
+
+    manager.remove(agent_a);
+    let state_a_after = manager.voice_state(agent_a);
+    assert!(
+        !Arc::ptr_eq(&state_a, &state_a_after),
+        "remove 回收条目后再次获取应是新会话状态"
+    );
+    assert!(!state_a_after.is_enabled(), "回收后开关重置");
+    assert_eq!(state_a_after.vad_starts(), 0, "回收后计数重置");
+    manager.remove(agent_b);
 }
 
 /// B1-4 **正向对照**：无在飞句柄时 `barge_in` ⇒ `Ignored` 且计数不动

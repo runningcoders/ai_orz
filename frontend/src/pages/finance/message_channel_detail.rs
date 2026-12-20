@@ -13,10 +13,12 @@ use dioxus_router::{Link, use_navigator};
 use crate::api::email_integration::get_email_integration_status;
 use crate::api::finance::{
     delete_message_channel, get_message_channel, list_message_channel_conversations,
-    test_message_channel, update_message_channel, update_message_channel_status,
+    test_message_channel, update_message_channel, update_message_channel_conversation,
+    update_message_channel_status,
 };
 use crate::api::hr::list_agents;
 use crate::api::lark_integration::get_lark_integration_status;
+use crate::api::project::list_projects;
 use crate::api::wechat_integration::get_wechat_integration_status;
 use crate::components::confirm_dialog::ConfirmDialog;
 use crate::components::modal::Modal;
@@ -27,7 +29,8 @@ use common::api::{
     AgentListItem, CreateEmailChannelConfig, CreateLarkChannelConfig, CreateMessageChannelConfig,
     CreateSlackChannelConfig, CreateWebhookChannelConfig, CreateWechatChannelConfig,
     EmailBotCredentialSnapshot, LarkCredentialSnapshot, LarkUserAuthSnapshot, ListAgentsRequest,
-    UpdateMessageChannelRequest, UpdateMessageChannelStatusRequest, WechatCredentialSnapshot,
+    ListProjectsRequest, ProjectListItem, UpdateMessageChannelRequest,
+    UpdateMessageChannelStatusRequest, WechatCredentialSnapshot,
 };
 use common::enums::{ChannelStatus, ChannelType};
 
@@ -53,9 +56,12 @@ pub fn FinanceMessageChannelDetail(id: String) -> Element {
     // ===== 绑定会话列表（分页；入站路由按会话自动绑定） =====
     const CONVERSATION_PAGE_SIZE: usize = 20;
     let mut conversation_offset = use_signal(|| 0usize);
+    // 保存绑定后 +1 触发重新拉取（避免闭包捕获 resource handle 的生命周期问题）
+    let mut conversation_refresh = use_signal(|| 0usize);
     let conversations_res = use_resource(move || {
         let id = rid();
         let offset = conversation_offset();
+        let _refresh = conversation_refresh();
         async move {
             if id.is_empty() {
                 return Ok(common::api::PagedResult {
@@ -76,6 +82,13 @@ pub fn FinanceMessageChannelDetail(id: String) -> Element {
             conversation_offset.set(0);
         }
     });
+    // ===== 会话绑定编辑（把群绑到项目 / 改群备注） =====
+    // 单条编辑态：同一时刻只编辑一行，记录会话 ID + 暂存的项目/备注。
+    let mut editing_conversation_id = use_signal(|| Option::<String>::None);
+    let mut edit_conv_project = use_signal(String::new);
+    let mut edit_conv_display_name = use_signal(String::new);
+    let mut saving_conversation = use_signal(|| false);
+
     let mut toggling = use_signal(|| false);
     let mut testing = use_signal(|| false);
     let mut show_delete_confirm = use_signal(|| false);
@@ -84,6 +97,7 @@ pub fn FinanceMessageChannelDetail(id: String) -> Element {
     let mut show_edit_modal = use_signal(|| false);
     let mut edit_channel_name = use_signal(String::new);
     let mut edit_agent_id = use_signal(String::new);
+    let mut edit_scope_project = use_signal(String::new);
     let mut edit_credential_id = use_signal(String::new);
     let mut edit_identity_mode = use_signal(String::new);
     let mut edit_open_id = use_signal(String::new);
@@ -147,6 +161,16 @@ pub fn FinanceMessageChannelDetail(id: String) -> Element {
         spawn(async move {
             if let Ok(page) = list_agents(ListAgentsRequest::default()).await {
                 agents.set(page.items);
+            }
+        });
+    });
+
+    // ===== 项目下拉（编辑弹窗「所属项目」用） =====
+    let mut projects = use_signal(Vec::<ProjectListItem>::new);
+    use_effect(move || {
+        spawn(async move {
+            if let Ok(page) = list_projects(ListProjectsRequest::default()).await {
+                projects.set(page.items);
             }
         });
     });
@@ -230,6 +254,7 @@ pub fn FinanceMessageChannelDetail(id: String) -> Element {
             if let Some(c) = &current {
                 edit_channel_name.set(c.channel_name.clone());
                 edit_agent_id.set(c.agent_id.clone().unwrap_or_default());
+                edit_scope_project.set(c.scope_project.clone().unwrap_or_default());
                 // 从嵌套 config 读取
                 let cfg = c.config.as_ref();
                 edit_credential_id.set(
@@ -346,6 +371,7 @@ pub fn FinanceMessageChannelDetail(id: String) -> Element {
             spawn(async move {
                 let channel_name = edit_channel_name();
                 let agent_id = edit_agent_id();
+                let scope_project = edit_scope_project();
                 if channel_name.trim().is_empty() {
                     toast.error("渠道名称不能为空");
                     saving.set(false);
@@ -390,6 +416,12 @@ pub fn FinanceMessageChannelDetail(id: String) -> Element {
                         Some(common::constants::sentinel::CLEAR_FIELD_SENTINEL.to_string())
                     } else {
                         Some(agent_id)
+                    },
+                    // 留空 = 解除项目绑定：提交清除哨兵（None 的协议语义是「不修改」）
+                    scope_project: if scope_project.trim().is_empty() {
+                        Some(common::constants::sentinel::CLEAR_FIELD_SENTINEL.to_string())
+                    } else {
+                        Some(scope_project)
                     },
                     channel_type: None,
                     channel_name: Some(channel_name),
@@ -549,6 +581,7 @@ pub fn FinanceMessageChannelDetail(id: String) -> Element {
         .and_then(|r| r.as_ref().err())
         .map(|e| format!("加载失败: {}", e));
     let agents_list = agents.read().clone();
+    let projects_list = projects.read().clone();
     let credentials_list = lark_credentials.read().clone();
     let wechat_credentials_list = wechat_credentials.read().clone();
     let email_credentials_list = email_credentials.read().clone();
@@ -841,9 +874,12 @@ pub fn FinanceMessageChannelDetail(id: String) -> Element {
                                 div { class: "md:col-span-2 mt-2",
                                     div { class: "text-sm text-base-content/60", "绑定的会话" }
                                     div { class: "text-xs text-base-content/50 mb-2",
-                                        "入站消息按「应用 + 租户 + 会话」自动绑定；同一会话的后续消息稳定路由到本渠道 / Agent。"
+                                        "入站消息按「应用 + 租户 + 会话」自动绑定。把群绑到项目后，该项目无来源上下文的回复会直接发到这个群（未绑群则私聊）。"
                                     }
-                                    match conversations_res.read().as_ref() {
+                                    // clone 出快照，避免 read guard 跨越含闭包的 rsx 树导致生命周期冲突
+                                    {
+                                    let conversations_snapshot = conversations_res.read().clone();
+                                    match conversations_snapshot.as_ref() {
                                         None => rsx! { div { class: "text-xs text-base-content/50", "加载中…" } },
                                         Some(Err(e)) => rsx! { div { class: "text-xs text-error", "加载失败：{e}" } },
                                         Some(Ok(page)) => {
@@ -863,19 +899,141 @@ pub fn FinanceMessageChannelDetail(id: String) -> Element {
                                                             thead {
                                                                 tr {
                                                                     th { "会话 ID" }
-                                                                    th { "应用" }
-                                                                    th { "租户" }
-                                                                    th { "绑定时间" }
+                                                                    th { "类型" }
+                                                                    th { "群名 / 备注" }
+                                                                    th { "所属项目" }
+                                                                    th { "操作" }
                                                                 }
                                                             }
                                                             tbody {
                                                                 for item in page.items.iter() {
-                                                                    tr { key: "{item.id}",
-                                                                        td { class: "font-mono text-xs", "{item.chat_id}" }
-                                                                        td { class: "font-mono text-xs", "{item.app_id}" }
-                                                                        td { class: "font-mono text-xs", "{item.tenant_key}" }
-                                                                        td { class: "font-mono text-xs",
-                                                                            "{crate::utils::format_datetime(item.created_at)}"
+                                                                    {
+                                                                        let conv_id = item.id.clone();
+                                                                        // 闭包需要 'static：预 clone 行字段，避免捕获借自快照的 item
+                                                                        let item_project = item.project_id.clone().unwrap_or_default();
+                                                                        let item_display = item.display_name.clone().unwrap_or_default();
+                                                                        let is_editing = editing_conversation_id()
+                                                                            .as_deref() == Some(conv_id.as_str());
+                                                                        let project_name = item.project_id.as_ref()
+                                                                            .and_then(|pid| projects().iter().find(|p| p.id == *pid).map(|p| p.name.clone()))
+                                                                            .unwrap_or_default();
+                                                                        // 项目语义是「群」：私聊 / 存量未知类型不可绑定（与后端校验同口径）
+                                                                        let can_bind = item.chat_type == "group";
+                                                                        // 类型标签统一走全站 HUD pill：群=主色、私聊=中性、未知=空心描边（待自愈）
+                                                                        let (type_badge, type_label) = match item.chat_type.as_str() {
+                                                                            "group" => ("badge hud-badge badge-sm badge-info", "群"),
+                                                                            "p2p" => ("badge hud-badge badge-sm badge-ghost", "私聊"),
+                                                                            _ => ("badge hud-badge badge-sm badge-outline", "未知"),
+                                                                        };
+                                                                        rsx! {
+                                                                            tr { key: "{conv_id}",
+                                                                                td { class: "font-mono text-xs",
+                                                                                    div { "{item.chat_id}" }
+                                                                                    div { class: "text-base-content/50", "{item.app_id} / {item.tenant_key}" }
+                                                                                }
+                                                                                td { class: "text-xs",
+                                                                                    span { class: type_badge, "{type_label}" }
+                                                                                }
+                                                                                td { class: "text-xs", "{item.display_name.clone().unwrap_or_default()}" }
+                                                                                td { class: "text-xs",
+                                                                                    if project_name.is_empty() { "—" } else { "{project_name}" }
+                                                                                }
+                                                                                td {
+                                                                                    button {
+                                                                                        class: "btn btn-xs hud-btn btn-ghost",
+                                                                                        disabled: !can_bind,
+                                                                                        title: if can_bind { "绑定项目 / 改备注" } else { "仅群会话可绑定项目" },
+                                                                                        onclick: move |_| {
+                                                                                            if !can_bind { return; }
+                                                                                            let cid = conv_id.clone();
+                                                                                            if editing_conversation_id().as_deref() == Some(cid.as_str()) {
+                                                                                                editing_conversation_id.set(None);
+                                                                                            } else {
+                                                                                                edit_conv_project.set(item_project.clone());
+                                                                                                edit_conv_display_name.set(item_display.clone());
+                                                                                                editing_conversation_id.set(Some(cid));
+                                                                                            }
+                                                                                        },
+                                                                                        if is_editing { "收起" } else { "绑定" }
+                                                                                    }
+                                                                                }
+                                                                            }
+                                                                            if is_editing {
+                                                                                tr { key: "{conv_id}-edit",
+                                                                                    td { colspan: "5",
+                                                                                        div { class: "flex flex-wrap items-center gap-2 py-1",
+                                                                                            select {
+                                                                                                class: "select select-xs select-bordered",
+                                                                                                value: "{edit_conv_project()}",
+                                                                                                onchange: move |e| edit_conv_project.set(e.value()),
+                                                                                                // 条件渲染的行内 select：value 早于 options 挂载会丢选中，
+                                                                                                // 浏览器回退到首项「不绑定」，导致显示与 signal 里的真实绑定不一致，
+                                                                                                // 保存时又按 signal 提交旧值 —— 必须给每个 option 显式 selected。
+                                                                                                {
+                                                                                                    let cur = edit_conv_project();
+                                                                                                    rsx! {
+                                                                                                        option { value: "", selected: cur.is_empty(), "不绑定（私聊）" }
+                                                                                                        for p in projects().iter() {
+                                                                                                            {
+                                                                                                                let pid = p.id.clone();
+                                                                                                                let pname = p.name.clone();
+                                                                                                                let is_cur = cur.as_str() == pid.as_str();
+                                                                                                                rsx! { option { key: "{pid}", value: "{pid}", selected: is_cur, "{pname}" } }
+                                                                                                            }
+                                                                                                        }
+                                                                                                    }
+                                                                                                }
+                                                                                            }
+                                                                                            input {
+                                                                                                class: "input input-xs input-bordered w-40",
+                                                                                                placeholder: "群备注（可选）",
+                                                                                                value: "{edit_conv_display_name()}",
+                                                                                                oninput: move |e| edit_conv_display_name.set(e.value()),
+                                                                                            }
+                                                                                            button {
+                                                                                                class: "btn btn-xs hud-btn btn-primary",
+                                                                                                disabled: saving_conversation(),
+                                                                                                onclick: {
+                                                                                                    let cid = conv_id.clone();
+                                                                                                    let channel_id = rid();
+                                                                                                    move |_| {
+                                                                                                        let cid = cid.clone();
+                                                                                                        let channel_id = channel_id.clone();
+                                                                                                        let pid = edit_conv_project();
+                                                                                                        let name = edit_conv_display_name();
+                                                                                                        saving_conversation.set(true);
+                                                                                                        spawn(async move {
+                                                                                                            let result = update_message_channel_conversation(
+                                                                                                                common::api::UpdateMessageChannelConversationRequest {
+                                                                                                                    id: channel_id,
+                                                                                                                    conversation_id: cid.clone(),
+                                                                                                                    project_id: Some(pid),
+                                                                                                                    display_name: Some(name),
+                                                                                                                },
+                                                                                                            ).await;
+                                                                                                            saving_conversation.set(false);
+                                                                                                            match result {
+                                                                                                                Ok(_) => {
+                                                                                                                    toast.success("会话绑定已保存");
+                                                                                                                    editing_conversation_id.set(None);
+                                                                                                                    conversation_refresh += 1;
+                                                                                                                }
+                                                                                                                Err(e) => toast.error(format!("保存失败: {}", e)),
+                                                                                                            }
+                                                                                                        });
+                                                                                                    }
+                                                                                                },
+                                                                                                "保存"
+                                                                                            }
+                                                                                            button {
+                                                                                                class: "btn btn-xs hud-btn btn-ghost",
+                                                                                                onclick: move |_| editing_conversation_id.set(None),
+                                                                                                "取消"
+                                                                                            }
+                                                                                        }
+                                                                                    }
+                                                                                }
+                                                                            }
                                                                         }
                                                                     }
                                                                 }
@@ -912,6 +1070,7 @@ pub fn FinanceMessageChannelDetail(id: String) -> Element {
                                             }
                                         }
                                     }
+                                    } // 会话快照块结束
                                 }
                             }
                         }
@@ -976,6 +1135,26 @@ pub fn FinanceMessageChannelDetail(id: String) -> Element {
                                 }
                                 label { class: "label",
                                     span { class: "label-text-alt text-base-content/60", "留空保存即解除与 Agent 的绑定关系" }
+                                }
+                            }
+                            div { class: "form-control w-full",
+                                label { class: "label",
+                                    span { class: "label-text font-medium", "所属项目（项目群渠道）" }
+                                }
+                                select { class: "select select-bordered hud-input w-full", value: "{edit_scope_project}",
+                                    onchange: move |e| edit_scope_project.set(e.value()),
+                                    option { value: "", "不绑定（通用渠道，所有项目）" }
+                                    for project in projects_list.iter() {
+                                        option {
+                                            key: "{project.id}",
+                                            value: "{project.id}",
+                                            selected: edit_scope_project() == project.id.clone(),
+                                            "{project.name}"
+                                        }
+                                    }
+                                }
+                                label { class: "label",
+                                    span { class: "label-text-alt text-base-content/60", "留空保存即解除项目绑定（回到通用渠道）" }
                                 }
                             }
                             if ct == ChannelType::Lark {

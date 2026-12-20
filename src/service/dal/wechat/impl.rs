@@ -136,19 +136,25 @@ impl WechatDalImpl {
         }
         let text = message.text();
         let images = message.images();
-        if text.is_none() && images.is_empty() {
+        let voice = message.voice();
+        if text.is_none() && images.is_empty() && voice.is_none() {
             log_info!(
                 &ctx,
                 "wechat_adapt",
-                "skip non-text/image message: channel_id={} message_key={}",
+                "skip unsupported message type: channel_id={} message_key={}",
                 event.channel_id,
                 event.message_key
             );
             return Ok(None);
         }
-        // 图片消息无文本：用占位符维持气泡与消息链，实际内容由附件承载
-        let content =
-            text.unwrap_or_else(|| common::constants::message::IMAGE_ONLY_PLACEHOLDER.to_string());
+        // 图片/语音消息无文本：用占位符维持气泡与消息链（语音转写后续由 producer 填）
+        let content = text.unwrap_or_else(|| {
+            if voice.is_some() {
+                common::constants::message::AUDIO_ONLY_PLACEHOLDER.to_string()
+            } else {
+                common::constants::message::IMAGE_ONLY_PLACEHOLDER.to_string()
+            }
+        });
 
         // 平台侧消息 ID（`message_id` 优先，回落 `client_id`）→ 落 `messages.external_key`，
         // 与飞书 `lark:{message_id}`、邮件 `email:<Message-ID>` 口径齐平。
@@ -311,6 +317,36 @@ impl WechatDalImpl {
             }
         }
 
+        // 5.5 语音下载（与图片共用 CDN + AES 解密）：失败降级不阻断入站
+        let mut audio: Option<crate::pkg::adapter::AdaptedAudio> = None;
+        if let Some(voice_item) = voice {
+            match self
+                .wechat_dao
+                .download_voice(ctx.clone(), voice_item)
+                .await
+            {
+                Ok(downloaded) => {
+                    let extension =
+                        crate::pkg::adapter::audio_extension_for_mime(&downloaded.mime_type);
+                    audio = Some(crate::pkg::adapter::AdaptedAudio {
+                        file_name: format!("wechat_voice_{base}.{extension}"),
+                        mime_type: downloaded.mime_type,
+                        bytes: downloaded.bytes,
+                        // 平台自带转写优先；为空则由 producer 走耳朵听写
+                        platform_transcript: voice_item.transcript().map(|t| t.to_string()),
+                    });
+                }
+                Err(e) => log_warn!(
+                    &ctx,
+                    "wechat_adapt",
+                    "voice download failed (degrade to no-audio): channel_id={} message_key={} err={}",
+                    event.channel_id,
+                    event.message_key,
+                    e
+                ),
+            }
+        }
+
         // 6. 用户映射 + 渠道绑定 Agent（可选）
         let from_id = channel.user_id().to_string();
         let to_agent_id = channel.agent_id().map(|s| s.to_string());
@@ -335,7 +371,8 @@ impl WechatDalImpl {
             is_group: false,
             addressed_to_agent: true,
             content,
-            project_id: None,
+            // 与飞书一致：项目归属取命中渠道的 scope_project（通用渠道仍为 None）
+            project_id: channel.po.scope_project.clone(),
             task_id: None,
             reply_to_id: None,
             external: common::models::ExternalMessageContext {
@@ -343,6 +380,7 @@ impl WechatDalImpl {
                 ..Default::default()
             },
             attachments,
+            audio,
         }))
     }
 }

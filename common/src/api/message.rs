@@ -293,3 +293,87 @@ pub struct TaskAssignmentMessagePayload {
     /// 接收 Agent ID
     pub to_agent_id: String,
 }
+
+// ==================== SSE 消息增量更新 ====================
+
+/// 消息更新事件的判别值（SSE payload 的 `sse_kind` 字段）。
+///
+/// 普通新消息 payload 不带 `sse_kind`，前端据此把「新消息」与「已落库消息的增量更新」
+/// 分流到不同处理链。
+pub const SSE_KIND_MESSAGE_UPDATE: &str = "message_update";
+
+/// 消息增量更新的类型。
+///
+/// 开放枚举（前端按字符串 match）：当前用于附件描述（语音转写）回写后的
+/// 「写入即上屏」；未来可扩展卡片式增量更新（先发框架、持续往里推内容）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageUpdateKind {
+    /// 某个附件的 `description` 已更新，前端按 `target_id`（附件 ID）重拉附件详情
+    AttachmentDescription,
+    /// 消息正文增量更新（预留：卡片式持续推送的内容片段）
+    ContentPatch,
+}
+
+/// SSE「消息增量更新」事件 envelope。
+///
+/// 与 `MessageListItem`（新消息）共用同一条 SSE 通道，靠 `sse_kind` 判别：
+/// - 新消息：payload 是 `MessageListItem`，无 `sse_kind` 字段；
+/// - 增量更新：payload 是本结构，`sse_kind = "message_update"`。
+///
+/// 设计意图：一条已上屏的消息，其关联资源（附件 description、产物内容、卡片正文）
+/// 可能在落库之后继续变化。后端在这些变更落盘后推一条轻量更新事件，前端按
+/// `target_id` 定位到对应气泡并局部刷新，无需整表轮询或重挂载。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct MessageUpdateEvent {
+    /// 判别位，恒为 [`SSE_KIND_MESSAGE_UPDATE`]
+    pub sse_kind: String,
+    /// 更新目标 ID（附件描述更新时 = attachment_id；卡片更新时 = message_id）
+    pub target_id: String,
+    /// 更新类型
+    pub kind: MessageUpdateKind,
+    /// 关联消息 ID（可选：供前端直接定位气泡；附件更新场景可为空，由 target_id 反查）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    /// 追加载荷（预留：卡片增量内容等）；当前附件描述更新不使用
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub patch: Option<serde_json::Value>,
+}
+
+impl MessageUpdateEvent {
+    /// 构造一条附件描述更新事件
+    pub fn attachment_description(attachment_id: impl Into<String>) -> Self {
+        Self {
+            sse_kind: SSE_KIND_MESSAGE_UPDATE.to_string(),
+            target_id: attachment_id.into(),
+            kind: MessageUpdateKind::AttachmentDescription,
+            message_id: None,
+            patch: None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn message_update_event_serializes_with_discriminator() {
+        let ev = MessageUpdateEvent::attachment_description("att_1");
+        let json = serde_json::to_string(&ev).unwrap();
+        assert!(json.contains("\"sse_kind\":\"message_update\""), "{json}");
+        assert!(json.contains("\"target_id\":\"att_1\""), "{json}");
+        // None 字段不序列化，保持 payload 轻量
+        assert!(!json.contains("message_id"), "{json}");
+        assert!(!json.contains("patch"), "{json}");
+        let back: MessageUpdateEvent = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, ev);
+    }
+
+    #[test]
+    fn message_item_without_discriminator_is_not_an_update_event() {
+        // 普通新消息 payload 不应被误判为更新事件（缺 sse_kind 必填字段）
+        let item_json = r#"{"message_id":"m1","from_id":"u1","from_role":0,"to_id":"a1","to_role":1,"message_type":0,"status":3,"content":"hi","created_at":1}"#;
+        assert!(serde_json::from_str::<MessageUpdateEvent>(item_json).is_err());
+    }
+}

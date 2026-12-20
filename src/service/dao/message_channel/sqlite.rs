@@ -330,6 +330,11 @@ fn push_query_filters<'args>(
     if let Some(agent_id) = &query.agent_id {
         builder.push(" AND agent_id = ").push_bind(agent_id.clone());
     }
+    if let Some(scope_project) = &query.scope_project {
+        builder
+            .push(" AND scope_project = ")
+            .push_bind(scope_project.clone());
+    }
     if let Some(channel_type) = query.channel_type {
         builder
             .push(" AND channel_type = ")

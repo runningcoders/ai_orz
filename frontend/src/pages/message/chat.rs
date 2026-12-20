@@ -19,18 +19,22 @@ use crate::components::chat::{
 use crate::components::mention_picker::{MentionState, mention_kinds_for, mention_tabs};
 use crate::components::modal::Modal;
 use crate::components::state::Loading;
-use crate::hooks::use_attachments::{compose_outbound_content, use_attachment_composer};
+use crate::hooks::use_attachments::{
+    compose_outbound_content, is_voice_message_attachments, use_attachment_composer,
+};
 use crate::hooks::{EventSourceOptions, use_event_source};
 use crate::layouts::navbar::Navbar;
 use crate::store::auth::use_auth_state;
 use crate::store::directory::use_directory;
+use crate::store::message_updates::use_message_updates;
 use crate::store::toast::use_toast;
 use crate::utils::local_store;
 use crate::utils::time::format_date_group_label;
 use crate::utils::{
     HISTORY_PAGE_SIZE, HISTORY_SCAN_MAX_PAGES, MESSAGE_POLL_LIMIT, MESSAGE_POLL_SECS, MSG_TEXT,
-    append_new_messages, build_optimistic_user_msg, in_project_context, is_attachment_message,
+    append_new_messages, build_optimistic_user_msg, build_optimistic_voice_msg, in_project_context,
     page_hidden, project_status_text as status_text, replace_tmp_with_real, request_scope,
+    sse_events::try_handle_message_update,
 };
 use common::api::{
     AgentListItem, CreateProjectRequest, GetAgentRequest, GetAgentResponse, GetProjectRequest,
@@ -821,7 +825,13 @@ pub fn MessageChat(project: Option<String>) -> Element {
         });
     };
 
+    // 消息更新总线（Copy）：SSE 增量更新事件在此递增 revision，触发对应气泡重拉
+    let message_updates = use_message_updates();
     let mut handle_sse_message = move |data: String| {
+        // 先分流「增量更新」：命中即消费并返回，不当成新消息上屏
+        if try_handle_message_update(&data, message_updates) {
+            return;
+        }
         let msg: MessageListItem = match serde_json::from_str(&data) {
             Ok(m) => m,
             Err(_) => return,
@@ -1061,6 +1071,9 @@ pub fn MessageChat(project: Option<String>) -> Element {
         if text.is_empty() && attachments.is_empty() {
             return;
         }
+        // 语音消息特化（参考微信）：待发送恰好只有一个语音附件时按 Audio 类型发送，
+        // 不走文本/混排路径（后端还会再验「只能有一个音频附件」）
+        let is_voice_message = is_voice_message_attachments(&attachments);
         // 忙碌不再拦截发送：消息照常入队，等当前唤醒结束后按队列顺序处理。
         // 忙碌提示保留在置底状态气泡（「正在思考中…」）与输入框 placeholder，
         // 只提示、不阻断——用户连发多条正是「边想边补充」的常见形态。
@@ -1122,6 +1135,7 @@ pub fn MessageChat(project: Option<String>) -> Element {
                 reply_to_id,
                 attachment_ids: attachment_ids_opt,
                 notify_only: None,
+                voice_message: is_voice_message.then_some(true),
             };
 
             match send_message_to_agent(req).await {
@@ -1131,12 +1145,22 @@ pub fn MessageChat(project: Option<String>) -> Element {
                     // （见 utils::message 的结构守卫），渲染层 `MSG_TEXT | MSG_MIXED`
                     // 同路，content 带引用即可正常出图。
                     // 修复 L18：tmp_msg_id 用 now_ms+random 避免同毫秒发送两条消息 ID 碰撞
-                    let mut user_msg = build_optimistic_user_msg(
-                        composed_content,
-                        project_id,
-                        None,
-                        to_agent_snapshot,
-                    );
+                    let mut user_msg = if is_voice_message {
+                        // 语音消息走专用语音气泡（MSG_AUDIO），不硬塞进 Text/Mixed
+                        build_optimistic_voice_msg(
+                            composed_content,
+                            project_id,
+                            None,
+                            to_agent_snapshot,
+                        )
+                    } else {
+                        build_optimistic_user_msg(
+                            composed_content,
+                            project_id,
+                            None,
+                            to_agent_snapshot,
+                        )
+                    };
                     // 用户消息（to_role=Agent）只触发 Agent 唤醒，后端**不回推 SSE**，
                     // 乐观消息永远不会被真实消息替换 → 本地恒持有 tmp_ ID。
                     // 而 Agent 回复的 reply_to_id 指向本条消息的**真实 ID**，
@@ -1393,15 +1417,9 @@ pub fn MessageChat(project: Option<String>) -> Element {
         let items: Vec<(MessageListItem, bool, String)> = snapshot
             .iter()
             .map(|m| {
-                let content =
-                    if is_attachment_message(m.message_type) && m.content.trim().is_empty() {
-                        m.file_meta
-                            .as_ref()
-                            .map(|f| format!("📎 {}", f.name))
-                            .unwrap_or_else(|| "[附件消息]".to_string())
-                    } else {
-                        m.content.clone()
-                    };
+                // 统一走 `message_preview_text`：语音取转写文字 / 音频名，纯附件取文件名，
+                // 不再让语音正文把原始 `attachment:` 引用带进话题预览。
+                let content = message_preview_text(m);
                 (
                     m.clone(),
                     root_id.as_str() == m.message_id.as_str(),
@@ -2086,6 +2104,7 @@ mod attachment_request_tests {
         vec![PendingAttachment {
             id: "att_1".to_string(),
             name: "设计稿.png".to_string(),
+            voice: false,
         }]
     }
 

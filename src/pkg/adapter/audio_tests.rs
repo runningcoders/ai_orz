@@ -18,6 +18,7 @@ use super::{
 };
 use crate::models::model_provider::ModelProviderPo;
 use base64::Engine as _;
+use common::enums::VoiceStyle;
 use common::enums::agent::ModelProviderStatus;
 use common::enums::provider::{ModelCapability, ProviderType};
 use common::error::ErrorCode;
@@ -313,7 +314,7 @@ fn asr_response_parses_text_and_sentences() {
 #[test]
 fn tts_request_requires_voice() {
     let po = tts_provider("{}");
-    let error = encode_tts_request(&po, "你好").expect_err("voice 缺失必须返回 Err");
+    let error = encode_tts_request(&po, "你好", None).expect_err("voice 缺失必须返回 Err");
     assert_eq!(error.code, ErrorCode::ConfigInvalid, "必须是 ConfigInvalid");
 }
 
@@ -324,7 +325,7 @@ fn tts_request_requires_voice() {
 #[test]
 fn tts_request_rejects_blank_voice() {
     let po = tts_provider(r#"{"voice":"   "}"#);
-    let error = encode_tts_request(&po, "你好").expect_err("纯空白 voice 必须返回 Err");
+    let error = encode_tts_request(&po, "你好", None).expect_err("纯空白 voice 必须返回 Err");
     assert_eq!(error.code, ErrorCode::ConfigInvalid);
 }
 
@@ -332,7 +333,7 @@ fn tts_request_rejects_blank_voice() {
 #[test]
 fn tts_request_places_voice_under_input() {
     let po = tts_provider(r#"{"voice":"Cherry"}"#);
-    let body = encode_tts_request(&po, "我先查一下。").expect("voice 存在必须成功");
+    let body = encode_tts_request(&po, "我先查一下。", None).expect("voice 存在必须成功");
 
     assert_eq!(
         body.pointer("/input/voice").and_then(Value::as_str),
@@ -357,6 +358,84 @@ fn tts_request_places_voice_under_input() {
         Some("mp3"),
         "格式必须是前端 decodeAudioData 原生可解的 mp3"
     );
+}
+
+// ==================== 标准音色档位 → 下游 voice 翻译 ====================
+
+/// 标准音色档位翻译：业务层档位 → DashScope 音色参数，且覆盖模型默认 voice
+#[test]
+fn tts_standard_voice_style_translates_per_provider() {
+    let po = tts_provider(r#"{"voice":"Cherry"}"#);
+    for (style, expected) in [
+        (VoiceStyle::GentleFemale, "Serena"),
+        (VoiceStyle::LivelyFemale, "Cherry"),
+        (VoiceStyle::SweetFemale, "Chelsie"),
+        (VoiceStyle::WarmMale, "Ethan"),
+    ] {
+        let body = encode_tts_request(&po, "你好", Some(style)).expect("标准档位应可翻译");
+        assert_eq!(
+            body.pointer("/input/voice").and_then(Value::as_str),
+            Some(expected),
+            "style={style:?} 必须翻译为 {expected}"
+        );
+    }
+}
+
+/// 标准档位可独立于模型默认 voice：Provider 未配 config.voice 也能出有效报文
+#[test]
+fn tts_voice_style_suffices_without_provider_default_voice() {
+    let po = tts_provider("{}");
+    let body = encode_tts_request(&po, "你好", Some(VoiceStyle::GentleFemale))
+        .expect("档位可翻译时必须成功");
+    assert_eq!(
+        body.pointer("/input/voice").and_then(Value::as_str),
+        Some("Serena")
+    );
+}
+
+/// 厂商无对应档位时回落模型默认 config.voice（切换/兜底模型时配置仍可用）
+#[test]
+fn tts_unmapped_style_falls_back_to_provider_default_voice() {
+    let mut po = tts_provider(r#"{"voice":"ProviderDefault"}"#);
+    po.provider_type = ProviderType::Custom;
+    let body = encode_tts_request(&po, "你好", Some(VoiceStyle::GentleFemale))
+        .expect("无映射应回落模型默认音色");
+    assert_eq!(
+        body.pointer("/input/voice").and_then(Value::as_str),
+        Some("ProviderDefault")
+    );
+}
+
+/// 档位无映射且无默认 voice → 仍按 O7 报 missing_voice
+#[test]
+fn tts_unmapped_style_without_default_voice_still_errors() {
+    let mut po = tts_provider("{}");
+    po.provider_type = ProviderType::Custom;
+    let error = encode_tts_request(&po, "你好", Some(VoiceStyle::GentleFemale))
+        .expect_err("没有任何可用音色时必须报错");
+    assert_eq!(error.code, ErrorCode::ConfigInvalid);
+}
+
+/// 新增支持 TTS 的厂商必须同步扩展标准音色翻译表（防静默回落模型默认）
+#[test]
+fn every_tts_provider_maps_standard_voice_style() {
+    for &pt in crate::pkg::provider::ALL_PROVIDER_TYPES {
+        if crate::pkg::provider::tts_provider(pt).is_none() {
+            continue;
+        }
+        let mut po = tts_provider(r#"{"voice":"ModelDefault"}"#);
+        po.provider_type = pt;
+        let resolved = super::resolve_tts_voice(&po, Some(VoiceStyle::GentleFemale));
+        assert!(
+            resolved.is_some(),
+            "厂商 {pt:?} 支持 TTS，但标准音色档位未翻译出音色"
+        );
+        assert_ne!(
+            resolved.as_deref(),
+            Some("ModelDefault"),
+            "厂商 {pt:?} 支持 TTS 却缺少标准音色映射：请在 resolve_tts_voice 与新厂商音色表补分支"
+        );
+    }
 }
 
 // ==================== O6 · 分片边界（重点） ====================
@@ -751,7 +830,7 @@ fn codec_is_synchronous_by_construction() {
     let _ = encode_asr_request(&po, b"x");
     let _ = decode_asr_response(br#"{"output":{"text":"ok"}}"#);
     let tts_po = tts_provider(r#"{"voice":"Cherry"}"#);
-    let _ = encode_tts_request(&tts_po, "ok");
+    let _ = encode_tts_request(&tts_po, "ok", None);
     let mut carry = Vec::new();
     let _ = decode_tts_chunk(b"", &mut carry);
 }

@@ -490,22 +490,17 @@ impl BrainDal for BrainDalImpl {
                 // 失败 ⇒ Agent 置忙后零进展，而消费侧 `wake_agent_brain` 的
                 // `inspect_err` 只 set_idle 不打日志，现场只剩沉默。
                 // ⇒ 失败降级为 `None`（= 无小脑），主流程照常走普通思考。
-                brain.cerebellum = match self
-                    .model_provider_dao
-                    .get_default_cerebellum_provider(ctx.clone())
-                    .await
-                {
-                    Ok(provider) => provider,
-                    Err(e) => {
-                        log_warn!(
-                            &ctx,
-                            "wake_brain",
-                            "load default cerebellum provider failed, degrade to no-cerebellum: {}",
-                            e
-                        );
-                        None
-                    }
-                };
+                // Agent 级小脑绑定优先（可用性校验：状态/能力/api_key/协议实现）；
+                // 未绑定或失效回落全局默认；默认查询失败降级 None，不阻断唤醒。
+                brain.cerebellum =
+                    crate::service::dal::model_provider::resolve_bound_or_default_provider(
+                        self.model_provider_dao.as_ref(),
+                        &ctx,
+                        agent.cerebellum_provider_id.as_deref(),
+                        ModelCapability::Decision,
+                        "wake_brain",
+                    )
+                    .await;
                 Ok(brain)
             }
             AgentKind::Cli | AgentKind::Remote => {
