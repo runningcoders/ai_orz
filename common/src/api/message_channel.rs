@@ -470,10 +470,30 @@ pub struct MessageChannelConversationItem {
     pub tenant_key: String,
     /// 外部会话 ID（飞书 chat_id，私聊 / 群聊均有）
     pub chat_id: String,
+    /// 会话类型：`p2p` / `group`（空串=历史数据未记录）
+    pub chat_type: String,
+    /// 群显示名（入站自动同步的群名；用户可改备注覆盖）
+    pub display_name: Option<String>,
+    /// 已绑定的项目 ID（NULL=未绑定）
+    pub project_id: Option<String>,
     /// 首次绑定时间（毫秒）
     pub created_at: i64,
     /// 最近一次绑定刷新时间（毫秒）
     pub updated_at: i64,
+}
+
+/// 更新会话绑定（项目归属 / 群备注）
+#[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema, Params)]
+pub struct UpdateMessageChannelConversationRequest {
+    /// Channel ID（路径参数，与会话列表接口一致）
+    #[param(source = "path")]
+    pub id: String,
+    /// 会话记录 ID（body）
+    pub conversation_id: String,
+    /// 要绑定的项目 ID；`None` = 不改，空串 / `__clear__` = 解绑
+    pub project_id: Option<String>,
+    /// 群显示名/备注；传 `None` 表示不改，`Some("")` 清空
+    pub display_name: Option<String>,
 }
 
 /// 查询渠道会话列表请求

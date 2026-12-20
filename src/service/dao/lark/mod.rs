@@ -177,6 +177,16 @@ pub trait LarkDao: Send + Sync {
     /// 机器人信息缺失时返回 `None`。
     async fn get_bot_open_id(&self, credentials: &LarkAppCredentials) -> Result<Option<String>>;
 
+    /// 查询会话名称（群名 / 会话名），用于项目绑群下拉展示
+    ///
+    /// 对应 `GET /open-apis/im/v1/chats/{chat_id}` 的 `data.name`。
+    /// 无 `im:chat:readonly` 权限 / 私聊 / 查询失败均返回 `None`，由 DAL 降级留空。
+    async fn get_chat_name(
+        &self,
+        credentials: &LarkAppCredentials,
+        chat_id: &str,
+    ) -> Result<Option<String>>;
+
     /// 下载入站图片资源
     ///
     /// 对应 `GET /open-apis/im/v1/messages/{message_id}/resources/{file_key}?type=image`。

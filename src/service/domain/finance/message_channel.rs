@@ -113,6 +113,29 @@ impl super::MessageChannelManage for FinanceDomainImpl {
             .await
     }
 
+    async fn find_conversation_by_id(
+        &self,
+        ctx: RequestContext,
+        id: &str,
+    ) -> Result<Option<crate::models::message_channel_conversation::MessageChannelConversation>>
+    {
+        self.message_channel_dal
+            .find_conversation_by_id(ctx, id)
+            .await
+    }
+
+    async fn update_conversation_binding(
+        &self,
+        ctx: RequestContext,
+        conversation_id: &str,
+        project_id: Option<&str>,
+        display_name: Option<&str>,
+    ) -> Result<()> {
+        self.message_channel_dal
+            .update_conversation_binding(ctx, conversation_id, project_id, display_name)
+            .await
+    }
+
     async fn update_message_channel(
         &self,
         ctx: RequestContext,

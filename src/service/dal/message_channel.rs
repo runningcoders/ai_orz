@@ -121,6 +121,29 @@ pub trait MessageChannelDal: Send + Sync {
         pagination: common::api::PaginationParams,
     ) -> Result<common::api::PagedResult<MessageChannelConversation>>;
 
+    /// 按 ID 查询单条会话（hander 归属校验用，避免分页遍历上限）
+    async fn find_conversation_by_id(
+        &self,
+        ctx: RequestContext,
+        id: &str,
+    ) -> Result<Option<crate::models::message_channel_conversation::MessageChannelConversation>>;
+
+    /// 更新会话绑定（项目归属 / 群备注）；归属校验由调用方 handler 保证
+    async fn update_conversation_binding(
+        &self,
+        ctx: RequestContext,
+        conversation_id: &str,
+        project_id: Option<&str>,
+        display_name: Option<&str>,
+    ) -> Result<()>;
+
+    /// 按项目反查已绑定的群会话（出站投影定位目标群）
+    async fn list_project_group_conversations(
+        &self,
+        ctx: RequestContext,
+        project_id: &str,
+    ) -> Result<Vec<crate::models::message_channel_conversation::MessageChannelConversation>>;
+
     /// 设置渠道状态
     async fn set_channel_status(
         &self,
@@ -279,6 +302,56 @@ impl MessageChannelDal for MessageChannelDalImpl {
                 .collect(),
             total,
         })
+    }
+
+    async fn find_conversation_by_id(
+        &self,
+        ctx: RequestContext,
+        id: &str,
+    ) -> Result<Option<crate::models::message_channel_conversation::MessageChannelConversation>>
+    {
+        Ok(self
+            .conversation_dao
+            .find_by_id(ctx, id)
+            .await?
+            .map(crate::models::message_channel_conversation::MessageChannelConversation::from_po))
+    }
+
+    async fn update_conversation_binding(
+        &self,
+        ctx: RequestContext,
+        conversation_id: &str,
+        project_id: Option<&str>,
+        display_name: Option<&str>,
+    ) -> Result<()> {
+        // project_id: Some = 绑定 / None = 不动（解绑由调用方传 Some("") 归一化）；
+        // display_name: Some = 写入（含空串清空）/ None = 不动。
+        if let Some(pid) = project_id {
+            self.conversation_dao
+                .set_project(ctx.clone(), conversation_id, Some(pid))
+                .await?;
+        }
+        if let Some(name) = display_name {
+            self.conversation_dao
+                .set_display_name(ctx.clone(), conversation_id, name)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn list_project_group_conversations(
+        &self,
+        ctx: RequestContext,
+        project_id: &str,
+    ) -> Result<Vec<crate::models::message_channel_conversation::MessageChannelConversation>> {
+        let pos = self
+            .conversation_dao
+            .query_by_project(ctx, project_id)
+            .await?;
+        Ok(pos
+            .into_iter()
+            .map(crate::models::message_channel_conversation::MessageChannelConversation::from_po)
+            .collect())
     }
 
     async fn set_channel_status(

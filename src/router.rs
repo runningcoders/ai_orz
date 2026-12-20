@@ -1092,7 +1092,8 @@ fn finance_routes() -> Router {
         )
         .route(
             "/message-channels/{id}/conversations",
-            get(handlers::finance::message_channel::list_message_channel_conversations::list_message_channel_conversations_handler),
+            get(handlers::finance::message_channel::list_message_channel_conversations::list_message_channel_conversations_handler)
+                .put(handlers::finance::message_channel::update_message_channel_conversation::update_message_channel_conversation_handler),
         )
         .route(
             "/message-channels/{id}",

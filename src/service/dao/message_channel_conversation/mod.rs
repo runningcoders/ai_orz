@@ -40,6 +40,76 @@ pub trait MessageChannelConversationDao: Send + Sync {
 
     /// 统计某渠道绑定的会话总数
     async fn count_by_channel(&self, ctx: RequestContext, channel_id: &str) -> Result<usize>;
+
+    /// 按会话记录 ID 查询（绑定项目/改备注前的归属校验）
+    async fn find_by_id(
+        &self,
+        ctx: RequestContext,
+        id: &str,
+    ) -> Result<Option<MessageChannelConversationPo>>;
+
+    /// 按外部会话键查询完整绑定（入站取 project_id：会话优先、渠道兜底）
+    async fn find_binding(
+        &self,
+        ctx: RequestContext,
+        channel_type: ChannelType,
+        app_id: &str,
+        tenant_key: &str,
+        chat_id: &str,
+    ) -> Result<Option<MessageChannelConversationPo>>;
+
+    /// 查询指定渠道集合下的群会话（项目绑群下拉；传空集合直接返回空）
+    /// `chat_type` 传 `Some("group")` 只取群聊；`None` 不过滤。
+    async fn query_groups_by_channels(
+        &self,
+        ctx: RequestContext,
+        channel_ids: &[String],
+        chat_type: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<MessageChannelConversationPo>>;
+
+    /// 统计指定渠道集合下的群会话总数（与 query_groups_by_channels 同过滤）
+    async fn count_groups_by_channels(
+        &self,
+        ctx: RequestContext,
+        channel_ids: &[String],
+        chat_type: Option<&str>,
+    ) -> Result<usize>;
+
+    /// 按项目反查绑定的群会话（出站投影定位目标群）
+    async fn query_by_project(
+        &self,
+        ctx: RequestContext,
+        project_id: &str,
+    ) -> Result<Vec<MessageChannelConversationPo>>;
+
+    /// 设置/解除会话的项目归属（`None` = 解绑）
+    async fn set_project(
+        &self,
+        ctx: RequestContext,
+        id: &str,
+        project_id: Option<&str>,
+    ) -> Result<()>;
+
+    /// 设置会话展示名（群名/备注；空串=清空，恢复自动同步）
+    async fn set_display_name(
+        &self,
+        ctx: RequestContext,
+        id: &str,
+        display_name: &str,
+    ) -> Result<()>;
+
+    /// 回填存量空类型（仅当 chat_type 为空时写入；幂等，不覆盖已有值）
+    ///
+    /// 存量会话在 chat_type 列引入前绑定，类型为 ''，靠入站事件的平台真实类型自愈。
+    /// ❌ 不从 chat_id 前缀推断——飞书 p2p 单聊的 chat_id 同样以 `oc_` 开头。
+    async fn set_chat_type_if_empty(
+        &self,
+        ctx: RequestContext,
+        id: &str,
+        chat_type: &str,
+    ) -> Result<()>;
 }
 
 // ==================== 实现 ====================

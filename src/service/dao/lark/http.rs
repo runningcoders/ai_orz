@@ -35,6 +35,8 @@ const PATH_ADD_REACTION: &str = "/open-apis/im/v1/messages/{message_id}/reaction
 const PATH_MESSAGE_RESOURCE: &str = "/open-apis/im/v1/messages/{message_id}/resources/{file_key}";
 /// 应用机器人信息（返回顶层 `bot.open_id`，不套 `data`）
 const PATH_BOT_INFO: &str = "/open-apis/bot/v3/info";
+/// 会话信息（群名）：`GET /open-apis/im/v1/chats/{chat_id}`
+const PATH_CHAT_INFO: &str = "/open-apis/im/v1/chats/";
 /// 上传图片（`?image_type=message`）：multipart 字段名 `image`，返回 `data.image_key`
 const PATH_UPLOAD_IMAGE: &str = "/open-apis/im/v1/images";
 /// 上传文件：multipart 字段名 `file`/`file_name`/`file_type`，返回 `data.file_key`
@@ -1097,6 +1099,46 @@ impl LarkDao for LarkDaoHttpImpl {
             .bot
             .map(|bot| bot.open_id)
             .filter(|open_id| !open_id.is_empty()))
+    }
+
+    async fn get_chat_name(
+        &self,
+        credentials: &LarkAppCredentials,
+        chat_id: &str,
+    ) -> Result<Option<String>> {
+        if chat_id.is_empty() {
+            return Ok(None);
+        }
+        // `/im/v1/chats/{chat_id}` 需要 im:chat:readonly；无权限时飞书返回非 0 code，
+        // 由调用方（DAL）降级留空，不阻断入站。
+        #[derive(Default, Deserialize)]
+        struct ChatInfoData {
+            #[serde(default)]
+            name: String,
+        }
+        let token = self
+            .get_tenant_access_token(&credentials.app_id, &credentials.app_secret)
+            .await?;
+        let url = format!("{}{}{}", API_BASE, PATH_CHAT_INFO, chat_id);
+        let resp = self
+            .http
+            .get(&url)
+            .bearer_auth(&token)
+            .send()
+            .await
+            .map_err(|e| from_reqwest("chat_info", e))?
+            .json::<LarkResponse<ChatInfoData>>()
+            .await
+            .map_err(|e| from_reqwest("chat_info", e))?;
+        if resp.code != 0 {
+            return Err(err!(
+                ThirdPartyError,
+                "lark chat_info failed: code={} msg={}",
+                resp.code,
+                resp.msg
+            ));
+        }
+        Ok(resp.data.map(|d| d.name).filter(|name| !name.is_empty()))
     }
 
     async fn download_image_resource(

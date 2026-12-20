@@ -790,3 +790,30 @@ fn policy_fragment_tools_are_reachable_via_skill_management() {
         );
     }
 }
+
+/// 护栏：会话↔项目绑定工具必须归 messaging/project_management 包，且不得挂 admin。
+///
+/// 把群绑到项目是「渠道（给 Agent 配的 bot）的协作配置」，属于消息 + 项目管理域，
+/// 不是组织模型/Provider 之类的管理面。挂 admin 会双重受损：
+/// ① `admin` 是 RESTRICTED_TOOL_PACKS，Agent 无法自行安装该包 ⇒ 工具面不可达；
+/// ② `bind_tool_to_agent` 拦「带 admin tag 的工具被 Agent 单独绑定」⇒ 单独授权也堵死。
+/// 资源级安全由 handler 内的归属校验保证（Agent 只能改配给自己的渠道 / 人只能改自己的），
+/// 不需要靠 tag 收紧——正因如此这里明确禁止回退到 admin。
+#[test]
+fn conversation_binding_tool_is_not_admin_gated() {
+    let registry = crate::pkg::tool_registry::get_registry();
+    let factory = registry
+        .get_builtin_factory("update_message_channel_conversation")
+        .expect("update_message_channel_conversation 未注册");
+    let tags = factory.create_po().get_tags();
+    for pack in ["messaging", "project_management"] {
+        assert!(
+            tags.iter().any(|t| t == pack),
+            "update_message_channel_conversation 必须挂 {pack}（否则装该包的 Agent 看不到它）：{tags:?}"
+        );
+    }
+    assert!(
+        !tags.iter().any(|t| t == "admin"),
+        "update_message_channel_conversation 不得挂 admin（受限包堵死 Agent 授权，资源安全靠 handler 归属校验）：{tags:?}"
+    );
+}

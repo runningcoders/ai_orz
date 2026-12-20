@@ -408,7 +408,8 @@ impl LarkDalImpl {
                         app_id,
                         tenant_key,
                         chat_id,
-                        sender_channel.po.id.as_str(),
+                        &sender_channel,
+                        &event.event.message.chat_type,
                     )
                     .await;
                 }
@@ -658,6 +659,47 @@ impl LarkDalImpl {
             external_mentions.len()
         );
 
+        // 项目归属：会话绑定（项目↔群）优先，为空才回退渠道 scope_project。
+        // 群会话一旦在配置里绑了项目，同群后续所有入站消息都归该项目；
+        // 未绑项目的群/私聊仍走渠道原语义，行为与改造前一致。
+        let binding = match self
+            .conversation_dao
+            .find_binding(ctx.clone(), ChannelType::Lark, app_id, tenant_key, chat_id)
+            .await
+        {
+            Ok(binding) => binding,
+            Err(e) => {
+                log_warn!(
+                    "lark conversation project lookup failed (fallback to channel scope): chat_id={} err={}",
+                    chat_id,
+                    e
+                );
+                None
+            }
+        };
+        // 存量会话自愈：chat_type 列引入前绑定的会话类型为空串，靠本条入站事件的
+        // 平台真实类型回填（不靠 chat_id 前缀猜——飞书 p2p 也是 oc_ 开头）。
+        // 条件更新只在空值时写入，不覆盖已配置值；失败不影响消息处理。
+        if let Some(b) = binding.as_ref()
+            && b.chat_type.is_empty()
+            && !chat_id.is_empty()
+        {
+            let real_type = event.event.message.chat_type.as_str();
+            if let Err(e) = self
+                .conversation_dao
+                .set_chat_type_if_empty(ctx.clone(), &b.id, real_type)
+                .await
+            {
+                log_warn!(
+                    "lark conversation chat_type heal failed: id={} err={}",
+                    b.id,
+                    e
+                );
+            }
+        }
+        let binding_project = binding.and_then(|b| b.project_id);
+        let project_id = resolve_project_id(binding_project, channel.po.scope_project.clone());
+
         Ok(Some(AdaptedMessage {
             from_id,
             from_role: common::enums::MessageRole::User,
@@ -667,10 +709,7 @@ impl LarkDalImpl {
             is_group: event.is_group(),
             addressed_to_agent: matches_bot_mention(event, &channel.config().lark_bot_open_id),
             content,
-            // 项目归属来自命中渠道的 scope_project（会话绑定优先，回退发送者渠道）：
-            // 群 → 渠道 → 项目，让入站消息带上项目上下文供出站投影与展示复用。
-            // 通用渠道（scope_project=NULL）仍为 None，行为与改造前一致。
-            project_id: channel.po.scope_project.clone(),
+            project_id,
             // 命中消息链时继承直接父消息的 task_id；无链 / 查不到则 None。
             task_id: inherited_task_id,
             reply_to_id,
@@ -794,11 +833,34 @@ impl LarkDalImpl {
         app_id: &str,
         tenant_key: &str,
         chat_id: &str,
-        channel_id: &str,
+        channel: &MessageChannel,
+        chat_type: &str,
     ) {
+        let channel_id = channel.po.id.as_str();
         if chat_id.is_empty() || channel_id.is_empty() {
             return;
         }
+        // 群会话 best-effort 同步群名（只在首次绑定发生；无权限/失败留空，不阻断入站）
+        let display_name = if chat_type == "group" {
+            match self.resolve_channel_credentials(ctx.clone(), channel).await {
+                Some(credentials) => {
+                    match self.lark_dao.get_chat_name(&credentials, chat_id).await {
+                        Ok(name) => name,
+                        Err(e) => {
+                            log_warn!(
+                                "lark chat name lookup failed (leave empty): chat_id={} err={}",
+                                chat_id,
+                                e
+                            );
+                            None
+                        }
+                    }
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
         let now = chrono::Utc::now().timestamp_millis();
         let binding = crate::models::message_channel_conversation::MessageChannelConversationPo {
             id: common::new_id!(MessageChannelConversation),
@@ -807,6 +869,9 @@ impl LarkDalImpl {
             external_tenant_key: tenant_key.to_string(),
             external_chat_id: chat_id.to_string(),
             channel_id: channel_id.to_string(),
+            project_id: None,
+            chat_type: chat_type.to_string(),
+            display_name,
             created_at: now,
             updated_at: now,
         };
@@ -821,6 +886,16 @@ impl LarkDalImpl {
             );
         }
     }
+}
+
+/// 入站项目归属：会话绑定优先，为空才回退渠道 scope_project（纯函数便于测试）
+fn resolve_project_id(
+    binding_project: Option<String>,
+    channel_scope: Option<String>,
+) -> Option<String> {
+    binding_project
+        .filter(|id| !id.is_empty())
+        .or_else(|| channel_scope.filter(|id| !id.is_empty()))
 }
 
 /// 群消息是否 @ 了本应用机器人（未配置 bot open_id 时无法判定，放行）
