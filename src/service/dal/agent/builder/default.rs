@@ -1937,7 +1937,14 @@ fn reflex_tail(
         "按关键词检索，再用 `get_skill` 读全文（含 `skill.md`）。复盘沉淀前先搜一次同题技能，",
     );
     out.push_str("避免造重复的；需要新动作时优先复用游戏说明书里已有的操作。\n");
-    out.push_str("退出复盘时还可以把抽象知识 / 关系写回图谱。\n\n");
+    out.push_str("- **记忆自动兜底，无需你手动补写**：上下文压缩轮与本次最终返回（Final），");
+    out.push_str("框架都会把本轮完整工作**自动总结为短期记忆**——你不必为了「别丢上下文」而专门 ");
+    out.push_str("`save_short_term_memory`，漏调也不会缺记忆。");
+    out.push_str("这两条是「工作总结」兜底，不是知识沉淀：跨会话值得留存的抽象知识 / 关系，");
+    out.push_str(
+        "退出复盘时仍要用 ontology 工具把它们写进知识图谱，写节点时用 `source_short_term_ids` ",
+    );
+    out.push_str("标注来源，串起溯源链。\n\n");
 
     out.push_str("## 主动拉取：读不读、多快读，由你写在产物里\n");
     out.push_str("多数游戏不会主动推状态。需要实时决策的对局，在下面要写入的产物 JSON **顶层**加 `poll` 段，");

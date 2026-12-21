@@ -347,6 +347,11 @@ fn reflex_tail_splits_guidance_and_review_scenes() {
     for text in [&guidance, &review] {
         assert!(text.contains("reflex/manual.md"), "{text}");
         assert!(text.contains("用本体提升认知"), "{text}");
+        // 记忆自动兜底：压缩轮与 Final 都会自动总结为短期记忆，Agent 不必手动补写；
+        // 两种场景都会拼这段公共块，退出复盘仍要把抽象知识统一沉淀图谱。
+        assert!(text.contains("记忆自动兜底"), "{text}");
+        assert!(text.contains("自动总结为短期记忆"), "{text}");
+        assert!(text.contains("source_short_term_ids"), "{text}");
         assert!(text.contains("不含继承链与边的类约束"), "{text}");
         assert!(text.contains("search_memory"), "{text}");
         assert!(text.contains("search_skills"), "{text}");

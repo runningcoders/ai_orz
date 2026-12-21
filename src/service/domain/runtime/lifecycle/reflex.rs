@@ -13,24 +13,23 @@ use async_trait::async_trait;
 use std::sync::Arc;
 
 use crate::models::agent::Agent;
-use crate::models::cortex_types::{ChatMessage, ToolDescriptor};
 use crate::models::message::{Message, MessagePo};
-use crate::models::prompt_builder::{ReflexPromptInput, ReflexPromptScene};
-use crate::models::reflex_artifact::{
-    REFLEX_ARTIFACT_FS_PATH, REFLEX_ARTIFACT_SOURCE_PATH, ReflexArtifact, ReflexArtifactScope,
-};
+use crate::models::prompt_builder::ReflexPromptScene;
+use crate::models::reflex_artifact::{ReflexArtifact, ReflexArtifactScope};
 use crate::models::skill::{Skill, SkillPo};
-use crate::pkg::agent_runtime_state::{AgentRuntimeStateManager, AgentThinkRuntime};
+use crate::pkg::agent_runtime_state::AgentRuntimeStateManager;
 use crate::pkg::reflex::{REFLEX_GUIDANCE_BUSY_ID, REFLEX_REVIEW_BUSY_ID};
 use crate::service::domain::runtime::RuntimeAwakening;
 use crate::service::domain::runtime::RuntimeDomainImpl;
 use crate::service::domain::runtime::awakening::{
-    PromptBaseInput, build_scene_tool_descriptors, fill_prompt_base, init_think_runtime_in,
+    build_scene_tool_descriptors, init_think_runtime_in,
 };
 use crate::service::domain::runtime::busy_guard::BusyGuard;
 use crate::service::domain::runtime::lifecycle::{AgentLifecycle, LifecycleSpec, LifecycleTurn};
+use crate::service::domain::runtime::reflex_graph::{self, ReflexDeps, ReflexPromptSeed};
 use crate::service::domain::runtime::reflex_inbox::ReflexInbox;
-use crate::service::domain::runtime::types::{ThinkLoopParams, ThinkLoopResult, ThinkingOptions};
+use crate::service::domain::runtime::types::config_resolve;
+use crate::service::domain::runtime::types::{ThinkingOptions, WakeUsage};
 use common::enums::AgentRuntimeMode;
 use common::enums::{MessageRole, MessageType, ThinkingScene};
 use common::error::{Error, Result, err};
@@ -60,10 +59,8 @@ pub(crate) struct ReflexLifecycle {
     busy_message_id: Option<String>,
     /// 本次旁路大脑思考占用 Busy（drop 时释放）
     scene_busy: Option<BusyGuard>,
-    /// prepare 阶段装配好的初始消息 / 工具 / 运行时 / 策略
-    initial_messages: Vec<ChatMessage>,
-    tool_descriptors: Vec<ToolDescriptor>,
-    think_runtime: Option<Arc<AgentThinkRuntime>>,
+    /// prepare 装配好的外层图依赖（含初始消息 / 工具 / 运行时 / prompt 素材）
+    graph_deps: Option<Arc<ReflexDeps>>,
     /// execute 产出的 Final 正文：由调用方取走回写触发者，生命周期不负责投递。
     final_content: Option<String>,
 }
@@ -92,9 +89,7 @@ impl ReflexLifecycle {
             images,
             busy_message_id,
             scene_busy: None,
-            initial_messages: Vec::new(),
-            tool_descriptors: Vec::new(),
-            think_runtime: None,
+            graph_deps: None,
             final_content: None,
         }
     }
@@ -112,7 +107,7 @@ impl AgentLifecycle for ReflexLifecycle {
             name: "reflex",
             scene: ThinkingScene::Reflex,
             streaming_inbox: self.inbox.is_some(),
-            context_compaction: false,
+            context_compaction: true,
             artifact_emission: true,
         }
     }
@@ -242,57 +237,21 @@ impl AgentLifecycle for ReflexLifecycle {
         // 构造仅用于 Prompt 公共区块渲染的最小指导消息，放进通用上下文
         turn.set_message(reflex_guidance_message(&self.agent_id, &self.guidance));
 
-        // 5. 公共 base：人设 + 技能 + 历史/项目/任务/词表/当前消息。
-        //    ⚠️ 只在这里调一次 `skills()`：fill_prompt_base 内部也会注入，
-        //    重复调用会让技能索引摘要出现两遍。
-        let mut builder = self.domain.prompt_builder(turn.agent()?);
+        // 5. 公共 base 素材：人设 + 技能 + 历史/项目/任务/词表/当前消息。
+        //    ⚠️ 只在这里取一次 `skills()` 并缓存素材：溢出压缩回环要用同一份素材
+        //    + 压缩摘要重建 prompt，重复取数既浪费预算也会让召回结果漂移。
         let skills: Vec<SkillPo> = turn
             .agent()?
             .skills()
             .iter()
             .map(|s| s.po.clone())
             .collect();
-        // 与正常唤醒共用【前序消息】/【相关记忆（摘要）】区块及其引导词：
-        // 本场景只负责取数口径（消息按 to_id+项目/任务隔离、记忆按游戏/技能关键词召回），
-        // 渲染与「窗口外怎么查」的文案全部交给共享 builder，避免两套口径漂移。
-        let prior = crate::service::domain::runtime::awakening::PriorMessages {
-            scope: crate::models::prompt_builder::PriorMessageScope::Conversation,
-            items: pack.recent_messages.clone(),
-            oldest_ts_ms: pack.recent_oldest_ts_ms,
+        let seed = ReflexPromptSeed {
+            pack,
+            artifact_index,
+            skill_index,
+            skills,
         };
-        fill_prompt_base(
-            builder.as_mut(),
-            PromptBaseInput {
-                ctx: &turn.ctx,
-                agent: turn.agent()?,
-                message: turn.message()?,
-                options: &turn.options,
-                trace_id: "reflex-guidance",
-                memory_recall: &pack.short_term_summaries,
-                prior_messages: &prior,
-                skills: &skills,
-                compacted: None,
-                past_memories: &[],
-                resource_lines: &[],
-                vision_parts: &self.images,
-            },
-        )
-        .await;
-
-        // 历史帧不再自动拼进大脑上下文：脚本用 `needs_reflection` 自己标关键帧，
-        // 框架只按标注计数，上下文由脚本按需写进 `ask`。
-        let context_lines = pack.render_lines();
-        let initial_messages = builder.build_reflex_initial_messages(ReflexPromptInput {
-            scene: self.scene,
-            guidance: &self.guidance,
-            fs_path: REFLEX_ARTIFACT_FS_PATH,
-            source_path: REFLEX_ARTIFACT_SOURCE_PATH,
-            project_id: &self.project_id,
-            task_id: &self.task_id,
-            artifact_index: &artifact_index,
-            skill_index: &skill_index,
-            context_lines: &context_lines,
-        });
 
         // 6. 场景工具集：FS 写锚点 + 产物注册 + 项目任务上下文 + 神经工具
         let tool_descriptors = build_scene_tool_descriptors(turn.agent()?, ThinkingScene::Reflex);
@@ -302,61 +261,65 @@ impl AgentLifecycle for ReflexLifecycle {
         let think_runtime =
             init_think_runtime_in(turn.agent()?, &turn.run_id, AgentRuntimeMode::Reflex);
 
-        self.initial_messages = initial_messages;
-        self.tool_descriptors = tool_descriptors;
-        self.think_runtime = Some(think_runtime);
+        // 8. 装配外层图依赖（owned，节点是 `'static`）。Initial messages 由 deps
+        //    的共享 builder 渲染；溢出回环时同一 deps 用压缩摘要重建 prompt。
+        let max_rounds = config_resolve::max_thinking_rounds(turn.agent()?);
+        let runtime = reflex_graph::new_runtime(Vec::new(), WakeUsage::shared());
+        let deps = Arc::new(ReflexDeps {
+            domain: Arc::clone(&self.domain),
+            ctx: turn.ctx.clone(),
+            agent: Arc::new(turn.agent()?.clone()),
+            message: turn.message()?.clone(),
+            options: turn.options.clone(),
+            run_id: turn.run_id.clone(),
+            tool_descriptors,
+            think_runtime,
+            brain_dal: self.domain.brain_dal_handle(),
+            inbox: self.inbox.clone(),
+            max_rounds,
+            scene: self.scene,
+            guidance: self.guidance.clone(),
+            project_id: self.project_id.clone(),
+            task_id: self.task_id.clone(),
+            images: self.images.clone(),
+            seed,
+            runtime: Arc::clone(&runtime),
+        });
+        // 历史帧不再自动拼进大脑上下文：脚本用 `needs_reflection` 自己标关键帧，
+        // 框架只按标注计数，上下文由脚本按需写进 `ask`。
+        let initial_messages = deps.assemble_messages(None).await?;
+        {
+            let mut state = reflex_graph::lock_state(&runtime)?;
+            state.messages = initial_messages;
+        }
+        self.graph_deps = Some(deps);
         Ok(())
     }
 
-    /// 收尾：显式释放反射通路 Busy 与思考运行时句柄
+    /// 收尾：显式释放反射通路 Busy
     ///
     /// `scene_busy.take()` drop 会清反射槽 `think_runtime` 并置 Idle（焦点已回常规时
-    /// 顺手解锁锁定 task/project）。成功 / 失败 / prepare 半途返回都由 TurnRunner 恰好
-    /// 调一次；panic 由字段 Drop 兜底。
+    /// 顺手解锁锁定 task/project）。思考运行时句柄本身随 `ReflexDeps` 在外层图
+    /// 结束时释放，生命周期不再单独持有。成功 / 失败 / prepare 半途返回都由
+    /// TurnRunner 恰好调一次；panic 由字段 Drop 兜底。
     async fn finish(&mut self, _turn: &LifecycleTurn, _failure: Option<&Error>) -> Result<()> {
         self.scene_busy.take();
-        self.think_runtime.take();
         Ok(())
     }
 
-    async fn execute(&mut self, turn: &mut LifecycleTurn) -> Result<()> {
-        let think_runtime = self
-            .think_runtime
+    /// 执行：驱动反射外层图（与 awaken / think_round 同一台引擎）
+    ///
+    /// 原先这里是手写循环（装配 → 思考 → 溢出压缩回环 → Final 归档）。现在编排
+    /// 逻辑收敛进 `reflex_graph` 蓝图与节点；生命周期只负责跑图、取回 Final 正文
+    /// 与最终结论。BusyGuard / 双通路状态机仍在 prepare / finish 图外持有。
+    async fn execute(&mut self, _turn: &mut LifecycleTurn) -> Result<()> {
+        let deps = self
+            .graph_deps
             .as_ref()
-            .ok_or_else(|| err!(Internal, "reflex lifecycle: think_runtime 未准备"))?;
-        let initial_messages = std::mem::take(&mut self.initial_messages);
-
-        // 轮次 / 超时沿用 ThinkLoopParams::new 的 Agent 配置解析
-        // （config_resolve::max_thinking_rounds / think_timeout_secs）：
-        // 反思可能是战术战略总结、写脚本辅助，不在这里另设上限。
-        let mut params = ThinkLoopParams::new(
-            turn.ctx.clone(),
-            turn.agent()?,
-            ThinkingScene::Reflex,
-            &turn.run_id,
-            initial_messages,
-            &self.tool_descriptors,
-        )
-        .with_brain_dal(self.domain.brain_dal_handle())
-        .with_monitoring(think_runtime);
-        // 增量收件箱：思考期间落库的新指导由 run_think 每轮 LLM 前按游标查库注入，
-        // 感知实时消息而不重起一次独立思考（信号只做唤醒，正文在 messages 表）。
-        if let Some(inbox) = &self.inbox {
-            params = params.with_reflex_inbox(inbox);
-        }
-        // Final 是给用户看的报告（复盘报告 / 本次改动说明），同时是**给触发者的
-        // 答复正文**：由 `publish_think_output` 事件展示，并由调用方 bridge 按来源
-        // 回写一条消息（等价于常规 Consumer 的 Final 处理）。产物落地全靠思考循环
-        // 里的工具调用完成：`fs_write` 写四份正文 + 索引、`register_artifact_from_path`
-        // 注册。⚠️ 框架不从 Final 解析 JSON、不做任何兜底写入——避免替 Agent 包揽
-        // 输出后的事；回写只发原文，不改写一个字。
-        match self.domain.run_think_loop(params).await? {
-            ThinkLoopResult::Final { content, .. } => {
-                self.final_content = Some(content);
-                Ok(())
-            }
-            _ => Err(err!(Internal, "reflex brain 未产出 Final")),
-        }
+            .ok_or_else(|| err!(Internal, "reflex lifecycle: graph deps 未准备"))?;
+        let (final_content, outcome) = reflex_graph::run(Arc::clone(deps)).await?;
+        self.final_content = final_content;
+        outcome
     }
 }
 

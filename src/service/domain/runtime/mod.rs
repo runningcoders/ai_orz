@@ -670,6 +670,7 @@ mod reflex_decision;
 mod reflex_inbox;
 // 反射旁路大脑：Reflex 场景的一次唤醒（与 awakening/legacy_settle 平级的编排），
 // 复用同一套思考底座，只换场景词与产物落盘。
+pub(crate) mod reflex_graph;
 mod reflex_guidance;
 // 语音打断接线（V4）：内容面走消息、控制面走自建入口直连 cancel hook。
 // ⚠️ 这一行是**新增模块声明**，不是对既有 runtime 逻辑的改动（W6 回报口径）。

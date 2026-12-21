@@ -1602,3 +1602,79 @@ fn resource_reference_guidance_lives_in_system_only() {
         "指引不得渲染进 User（否则破坏 System 前缀缓存）"
     );
 }
+
+/// 反射溢出压缩回环：压缩摘要经共享 builder 注入 Reflex 初始消息
+///
+/// 反射旁路大脑上下文溢出后，框架用 `CompactMode::Overflow` 压缩，把摘要交给
+/// `compacted_context` 重建 prompt 再跑一轮。这条路径与 awaken 共用
+/// `awaken_user_part()`，压缩摘要必须出现在 Reflex 的 User 消息里，否则重跑
+/// 等于丢失上一轮已完成的全部工作。
+#[test]
+fn reflex_prompt_injects_compacted_context() {
+    use crate::models::prompt_builder::ReflexPromptInput;
+
+    let agent = make_simple_agent();
+    let mut builder = DefaultPromptBuilder::new();
+    builder.current_trace_id("trace-reflex-compact");
+    builder.system_prompt(&agent);
+    builder.compacted_context("已完成战绩分析，待办是改写 script.rhai 的 decide 分支");
+
+    let messages = builder.build_reflex_initial_messages(ReflexPromptInput {
+        scene: crate::models::prompt_builder::ReflexPromptScene::Guidance,
+        guidance: "继续",
+        fs_path: "work/reflex/manual.md",
+        source_path: "skills/demo/manual.md",
+        project_id: "proj-1",
+        task_id: "task-1",
+        artifact_index: "",
+        skill_index: "",
+        context_lines: "",
+    });
+
+    let ChatMessage::User { content: user } = &messages[1] else {
+        panic!("期望 Reflex User 消息为第二条");
+    };
+    assert!(
+        user.contains("【上一轮工作压缩结果】"),
+        "Reflex 重跑 prompt 必须含压缩摘要区块: {user}"
+    );
+    assert!(
+        user.contains("已完成战绩分析"),
+        "压缩摘要正文必须注入 Reflex prompt: {user}"
+    );
+    assert!(
+        user.contains("search_memory"),
+        "压缩摘要区块应保留按需检索指引: {user}"
+    );
+}
+
+/// 反射未压缩时不应渲染摘要区块（与 awaken 同口径）
+#[test]
+fn reflex_prompt_omits_compacted_context_when_absent() {
+    use crate::models::prompt_builder::ReflexPromptInput;
+
+    let agent = make_simple_agent();
+    let mut builder = DefaultPromptBuilder::new();
+    builder.current_trace_id("trace-reflex-no-compact");
+    builder.system_prompt(&agent);
+
+    let messages = builder.build_reflex_initial_messages(ReflexPromptInput {
+        scene: crate::models::prompt_builder::ReflexPromptScene::Guidance,
+        guidance: "继续",
+        fs_path: "work/reflex/manual.md",
+        source_path: "skills/demo/manual.md",
+        project_id: "proj-1",
+        task_id: "task-1",
+        artifact_index: "",
+        skill_index: "",
+        context_lines: "",
+    });
+
+    let ChatMessage::User { content: user } = &messages[1] else {
+        panic!("期望 Reflex User 消息为第二条");
+    };
+    assert!(
+        !user.contains("【上一轮工作压缩结果】"),
+        "未压缩不应渲染压缩摘要区块: {user}"
+    );
+}
