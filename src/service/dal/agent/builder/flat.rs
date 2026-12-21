@@ -196,6 +196,11 @@ impl crate::models::prompt_builder::PromptBuilder for FlatPromptBuilder {
         self.inner.set_context_capacity_tokens(capacity);
     }
 
+    /// 强度配置基准同样必须转发：Flat 意图 Prompt 走 inner，默认空实现会丢掉基准区块。
+    fn set_thinking_intensity_base(&mut self, base: Option<common::enums::ThinkingIntensity>) {
+        self.inner.set_thinking_intensity_base(base);
+    }
+
     fn settled_reference(&mut self, items: &[String]) {
         self.inner.settled_reference(items);
     }

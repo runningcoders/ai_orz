@@ -885,6 +885,11 @@ impl RuntimeDomainImpl {
         // C 路径 / settle）都从这里拿 builder，装配点无需各自记得注入 —— 漏一处
         // 就会静默退化成「不裁」，这类缺口不该靠人工枚举装配点来防。
         builder.set_context_capacity_tokens(compaction::context_capacity_of(agent));
+        // 思考强度配置基准（Agent 覆盖 → Provider → 默认 50）同样在唯一工厂注入：
+        // 意图 Prompt 据此告知模型相对基准与双向可调空间（与小脑强度判据对齐）。
+        builder.set_thinking_intensity_base(
+            agent.brain.as_ref().map(thinking_strength::strength_base),
+        );
         builder
     }
 }

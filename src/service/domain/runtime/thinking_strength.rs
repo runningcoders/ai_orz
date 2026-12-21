@@ -112,12 +112,13 @@ pub(crate) enum StrengthVerdict {
 /// 图创建、生命周期就是**一次唤醒**；而「回到意图识别」是唤醒内部的**新一轮**，
 /// 回意图时把上一轮 `Selected` 判定结转进 `carried`、verdict 打回 `Pending`。
 ///
-/// 两个值各管一件事（2026-12-12 AMan 拍板）：
+/// 两个值各管一件事（2026-12-12 AMan 拍板，2026-12-21 改由意图直接给推荐偏移）：
 /// - `carried` 只给新轮 **intent 审题**用：`max(carried, base)`，防「上一轮判深了、
 ///   有新输入反而审题变浅」。审题不判小脑、只读这个值。
-/// - 新轮 **deliberate 执行**时小脑带完整历史消息重新判一次，判出什么就存什么
-///   （`Selected(new)` 直接覆盖 verdict，**不与 carried 比大小**）——新判定本身
-///   已含旧输入+新输入，是更完整的结论；后续同轮 discover/compact 全量复用它。
+/// - 新轮 **deliberate 执行**时直接用意图重识别产出的推荐偏移折算（不再调小脑），
+///   判出什么就存什么（`Selected(new)` 直接覆盖 verdict，**不与 carried 比大小**）
+///   —— 新识别本身已含旧输入+新输入，是更完整的结论；后续同轮 discover/compact
+///   全量复用它。
 ///
 /// 透传给 run_think_loop 时不碰 `runtime`（那个字段控制 poll_round 拓扑，
 /// discover / compact 不能开）。
@@ -404,6 +405,17 @@ pub(crate) fn strength_fallback(
     dynamic_offset: i32,
 ) -> ThinkingIntensity {
     base.offset(fixed_offset + dynamic_offset)
+}
+
+/// 把意图识别直接给出的推荐偏移（-50..+50）折算成最终下发强度
+///
+/// 2026-12-21 起主思考链（awaken）不再额外调用小脑判强度，由意图阶段在读完输入与
+/// 检索结果后直接输出推荐偏移（`IntentAnalysis.thinking_intensity_offset`）。
+/// 折算口径沿用旧小脑判定：偏移是相对配置基准的**力度**，按剩余空间折算后即最终值，
+/// 下游不得再叠加场景/意图偏移；越界由 [`ThinkingIntensity::offset_with_headroom`]
+/// 按 `MAX_DELTA` 钳制。
+pub(crate) fn strength_from_offset(base: ThinkingIntensity, offset: i32) -> ThinkingIntensity {
+    base.offset_with_headroom(offset, MAX_DELTA)
 }
 
 /// 「强度原值」块：配置基准 + 场景重要度 + 默认建议值（先验，不是硬加成）

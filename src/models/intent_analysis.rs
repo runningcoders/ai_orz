@@ -56,6 +56,14 @@ pub struct IntentAnalysis {
     /// 图会从 `intent` 直接进 `consolidate`；`summary` 仍只放理解结论，不混入答复。
     #[serde(default)]
     pub direct_answer: String,
+    /// 意图识别直接给出的**后续阶段思考强度推荐偏移**（-50..+50，0 = 与配置基准相当）
+    ///
+    /// 2026-12-21 AMan 拍板：意图阶段已经完整读过输入与检索结果，由它直接给出推荐
+    /// 偏移，主思考链不再额外调用一次小脑做强度决策。正数表示比配置基准更深、
+    /// 负数表示更浅；偏移语义与旧小脑判定一致（按剩余空间折算，量程 ±50）。
+    /// 缺省 / 解析失败为 0（与配置基准相当），越界由消费侧钳制。
+    #[serde(default)]
+    pub thinking_intensity_offset: i32,
     /// 一句话总结：Agent 最终确认自己理解用户想要什么
     #[serde(default)]
     pub summary: String,
@@ -79,82 +87,11 @@ impl IntentAnalysis {
             self.retrieved_context.push(HINT.to_string());
         }
     }
-
-    /// 意图识别产出的「后续阶段思考强度动态偏移」（分）
-    ///
-    /// 目标：让「这一步要花多少思考」由意图本身决定，而不是所有会话都用同一个分数。
-    ///
-    /// 规则（确定性启发式，先覆盖能明确判断的三种情形，其余保持 0）：
-    /// - **低置信（< 0.5）** → `+20`：连意图都没把握，后续更需要深度推理，
-    ///   提高预算避免「没想明白就草率作答」
-    /// - **任务 / 代码 / 计划类** → `+10`：多步执行、易出错，适度提强度
-    /// - **简单且高置信（≥ 0.8）** → `-10`：闲聊/问答/确认，降强度更快更省
-    /// - **其余** → `0`
-    ///
-    /// 结果与场景固定偏移一起构成 `strength_fallback`（由
-    /// `ThinkingIntensity::offset` 饱和钳制到 [0, 100]）：作为「场景重要度先验」
-    /// 的数值部分写进题面/state，**只在小脑无结论时**才硬兑现；判断有结论时
-    /// 完全以它为准。因此这里不需要自带边界；但总幅度刻意压在 ±20 内 ——
-    /// 动态偏移是「微调」，不该盖过用户在 Provider/Agent 上的显式配置。
-    pub fn thinking_intensity_offset(&self) -> i32 {
-        if self.confidence < 0.5 {
-            return 20;
-        }
-
-        let ty = self.intent_type.trim().to_ascii_lowercase();
-        let is_task_like = [
-            "task",
-            "task_request",
-            "code",
-            "coding",
-            "plan",
-            "planning",
-            "mixed",
-            "任务",
-            "代码",
-            "编程",
-            "计划",
-            "混合",
-        ]
-        .iter()
-        .any(|k| ty.contains(k));
-        if is_task_like {
-            return 10;
-        }
-
-        let is_simple_like = [
-            "chat",
-            "question",
-            "followup",
-            "follow_up",
-            "confirm",
-            "闲聊",
-            "聊天",
-            "问答",
-            "确认",
-            "追问",
-        ]
-        .iter()
-        .any(|k| ty.contains(k));
-        if self.confidence >= 0.8 && is_simple_like {
-            return -10;
-        }
-
-        0
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::IntentAnalysis;
-
-    fn intent(intent_type: &str, confidence: f32) -> IntentAnalysis {
-        IntentAnalysis {
-            intent_type: intent_type.to_string(),
-            confidence,
-            ..Default::default()
-        }
-    }
 
     /// 降级提示：空集合补一行、幂等不叠加、正常集合不被污染。
     #[test]
@@ -185,52 +122,20 @@ mod tests {
         assert_eq!(healthy.retrieved_context[0], "大脑精选的知识");
     }
 
-    /// 低置信优先：连意图都没把握时一律提强度（即使类型看着像闲聊）
+    /// 思考强度推荐偏移由意图 JSON 直接携带：缺省为 0（与基准相当），有值原样保留。
     #[test]
-    fn low_confidence_raises_intensity() {
-        assert_eq!(intent("Chat", 0.3).thinking_intensity_offset(), 20);
-        assert_eq!(intent("", 0.0).thinking_intensity_offset(), 20);
-    }
+    fn thinking_intensity_offset_defaults_to_zero_and_roundtrips() {
+        let missing: IntentAnalysis =
+            serde_json::from_str(r#"{"intent_type":"TaskRequest"}"#).expect("缺省字段应可解析");
+        assert_eq!(missing.thinking_intensity_offset, 0);
 
-    /// 任务/代码/计划类：多步执行，适度提强度
-    #[test]
-    fn task_like_raises_intensity() {
-        for ty in [
-            "TaskRequest",
-            "Coding",
-            "Plan",
-            "Mixed",
-            "任务",
-            "代码",
-            "编程",
-        ] {
-            assert_eq!(
-                intent(ty, 0.9).thinking_intensity_offset(),
-                10,
-                "intent_type={ty} 应命中任务类"
-            );
-        }
-    }
+        let picked: IntentAnalysis =
+            serde_json::from_str(r#"{"intent_type":"Chat","thinking_intensity_offset":-20}"#)
+                .expect("显式字段应可解析");
+        assert_eq!(picked.thinking_intensity_offset, -20);
 
-    /// 简单且高置信：降强度更快更省
-    #[test]
-    fn simple_high_confidence_lowers_intensity() {
-        for ty in [
-            "Chat", "Question", "FollowUp", "Confirm", "闲聊", "问答", "确认",
-        ] {
-            assert_eq!(
-                intent(ty, 0.9).thinking_intensity_offset(),
-                -10,
-                "intent_type={ty} 应命中简单类"
-            );
-        }
-    }
-
-    /// 简单类但置信不足，或不认识的类型：保持基准
-    #[test]
-    fn ambiguous_or_unknown_intent_keeps_base() {
-        assert_eq!(intent("Chat", 0.6).thinking_intensity_offset(), 0);
-        assert_eq!(intent("Unknown", 0.9).thinking_intensity_offset(), 0);
-        assert_eq!(intent("", 0.9).thinking_intensity_offset(), 0);
+        let json = serde_json::to_string(&picked).expect("应可序列化");
+        let back: IntentAnalysis = serde_json::from_str(&json).expect("应可回读");
+        assert_eq!(back.thinking_intensity_offset, -20);
     }
 }

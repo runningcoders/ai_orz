@@ -581,7 +581,7 @@ impl RuntimeDomainImpl {
 
 /// 本次 think loop 的思考强度裁决：一轮只判一次，判完写槽供后续节点复用
 ///
-/// # 四种口径（2026-12-12 AMan 拍板）
+/// # 四种口径（2026-12-12 AMan 拍板，2026-12-21 改为意图直接给推荐强度）
 /// - `IntentAnalyze`：不判小脑。首轮用配置基准；回意图重入（新轮次）带槽时用
 ///   `max(carried, base)` 审题——`carried` 是上一轮 deliberate 的判定值，取更大
 ///   值防「上一轮判深了、有新输入反而审题变浅」。只用于审题，不写槽。
@@ -589,11 +589,11 @@ impl RuntimeDomainImpl {
 ///   [`think_round::runner::resolve_call_options`] 的 `fallback`，即
 ///   `base + scene.fixed + dynamic`。
 /// - awaken 主链（带了 `slot`）：槽里 `Selected` / `Degraded` 都直接复用，
-///   绝不二次调用小脑；只有 `Pending` 才判一次并写入。判出的新值直接覆盖 verdict
-///   （不与 carried 比大小——新判定已含旧输入+新输入，是更完整的结论）。回意图
-///   时 `carry_to_new_round` 结转到 carried、verdict 打回 Pending ⇒ 新轮 deliberate
-///   重新判一次，同轮 discover/compact 复用新值。
-/// - Reflex / 无槽场景：每次各判一次（独立生命周期，没有跨阶段槽位）。
+///   绝不二次调用小脑；只有 `Pending` 才用意图识别直接产出的推荐偏移
+///   （`dynamic_offset`）按剩余空间折算并写入 `Selected`，不再调小脑。回意图时
+///   `carry_to_new_round` 结转到 carried、verdict 打回 Pending ⇒ 新轮 deliberate
+///   用新识别的推荐值覆盖，同轮 discover/compact 复用新值。
+/// - Reflex / 无槽场景：仍各判一次小脑（没有意图识别阶段，独立生命周期）。
 ///
 /// trace 口径：判了才写一条 `thinking_strength.*`；复用 / 跳过不写，避免
 /// 看板把「一次判定被用三次」误读成三次判定。
@@ -641,6 +641,34 @@ async fn resolve_thinking_strength(
             StrengthVerdict::Degraded => return None,
             StrengthVerdict::Pending => {}
         }
+    }
+
+    // awaken 主链：意图识别阶段已经读完输入并直接给出推荐偏移，这里按配置基准的
+    // 剩余空间折算成最终下发强度，写入槽位供同轮 discover / compact 复用——
+    // 不再额外调用一次小脑（2026-12-21 AMan 拍板）。
+    if scene == ThinkingScene::Awaken {
+        let base = thinking_strength::strength_base(brain);
+        let resolved = thinking_strength::strength_from_offset(base, dynamic_offset);
+        // 与降级留痕同口径：`applied` = Provider 是否启用下发力（未配置时
+        // `resolve_call_options` 整链不下发该字段，算出的值只留痕）。
+        let applied = brain
+            .model_provider()
+            .is_some_and(|po| po.supports_thinking_intensity());
+        if let Some(slot) = slot {
+            slot.record(StrengthVerdict::Selected(resolved));
+        }
+        crate::log_info!(
+            ctx,
+            "thinking_strength",
+            decision = "intent",
+            scene = thinking_strength::trace_scene(scene),
+            base = base.score(),
+            offset = dynamic_offset,
+            strength = resolved.score(),
+            applied = applied,
+            "thinking strength resolved from intent recommendation"
+        );
+        return Some(resolved);
     }
 
     // 无小脑：零调用，也不写 trace（「第 0 案」已在入口记账）

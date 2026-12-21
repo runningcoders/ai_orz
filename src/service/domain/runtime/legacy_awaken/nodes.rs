@@ -897,9 +897,10 @@ impl ThinkNode for DeliberateNode {
         // thinking_intensity_offset 强度分流，再问一次属于重复分流，已删除。
         let max_rounds = input.options().effective_max_rounds();
 
-        // 意图阶段可能被跳过/降级：读不到就按默认空结构处理（偏移 0，即老口径）
+        // 意图阶段可能被跳过/降级：读不到就按默认空结构处理（偏移 0，即老口径）。
+        // 强度由意图识别直接给推荐偏移，主思考链不再额外调用小脑判定。
         let intent = read_bus::<IntentAnalysis>(bus, ContextKey::Intent).unwrap_or_default();
-        let thinking_intensity_offset = intent.thinking_intensity_offset();
+        let thinking_intensity_offset = intent.thinking_intensity_offset;
 
         crate::log_info!(
             &input.ctx(),

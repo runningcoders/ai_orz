@@ -1265,3 +1265,31 @@ fn intent_strength_takes_max_of_carried_and_base() {
     // 首轮无 carried ⇒ 基准
     assert_eq!(intent_strength(None, base), base);
 }
+
+/// 意图推荐偏移 → 最终下发强度：按剩余空间折算（与旧小脑同口径），越界钳制
+#[test]
+fn strength_from_offset_applies_headroom_and_clamps() {
+    let base = ThinkingIntensity::new(50);
+    assert_eq!(strength_from_offset(base, 0), base, "0 = 与基准相当");
+    assert_eq!(
+        strength_from_offset(base, 20),
+        ThinkingIntensity::new(70),
+        "基准中位时偏移 1:1 兑现"
+    );
+    assert_eq!(strength_from_offset(base, -20), ThinkingIntensity::new(30));
+    assert_eq!(
+        strength_from_offset(base, 999),
+        ThinkingIntensity::MAX,
+        "超出 +50 量程按上限钳制"
+    );
+    assert_eq!(
+        strength_from_offset(base, -999),
+        ThinkingIntensity::MIN,
+        "超出 -50 量程按下限钳制"
+    );
+    // 基准贴近极值时按剩余空间打折：base=80 +20 → 88
+    assert_eq!(
+        strength_from_offset(ThinkingIntensity::new(80), 20),
+        ThinkingIntensity::new(88)
+    );
+}

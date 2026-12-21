@@ -343,6 +343,15 @@ fn try_lenient_parse(s: &str) -> Option<IntentAnalysis> {
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
+    // 思考强度推荐偏移：数字或数字字符串都接，缺省 / 非法值按 0（与基准相当）
+    let thinking_intensity_offset = val
+        .get("thinking_intensity_offset")
+        .and_then(|v| {
+            v.as_i64()
+                .or_else(|| v.as_f64().map(|f| f.round() as i64))
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+        })
+        .unwrap_or(0) as i32;
 
     // 至少要有 intent_type / summary / 直答答复任一非空，才算解析出有效结果
     if intent_type.is_empty() && summary.is_empty() && direct_answer.is_empty() {
@@ -358,6 +367,7 @@ fn try_lenient_parse(s: &str) -> Option<IntentAnalysis> {
         related_skills,
         need_clarification,
         direct_answer,
+        thinking_intensity_offset,
         summary,
     })
 }

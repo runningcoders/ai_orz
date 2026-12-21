@@ -783,6 +783,7 @@ fn intent_analysis_json_roundtrip() {
         ],
         need_clarification: vec![],
         direct_answer: String::new(),
+        thinking_intensity_offset: 0,
         summary: "用户想知道项目 X 方案 A 的当前推进进度".into(),
     };
 
