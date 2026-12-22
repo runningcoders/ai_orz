@@ -2268,7 +2268,7 @@ frontend 几何：`properCrossings=0 / resolvedCrossovers=1 / maxBends=3 / route
 
 ### 2026-12-22 增量同步（PR #34 追加批：3 张重渲染 think-path / reflex / frontend，revision → `38d8ed4a`）
 
-**判图基数**：`git diff --no-renames --name-only origin/main...HEAD` = **55 条**（PR #34 `feature/intent-strength-reflex-graph-20261221` 全量，5 笔）。与每张图 HTML `archify-source-evidence-data` 的 `nodes{}` 求交（本批代码路径=31 条，`33f29253..HEAD`）。
+**判图基数**：`git diff --no-renames --name-only origin/main...HEAD` = 入场 `38d8ed4a` 时 **55 条 / 5 笔**；加 2 笔文档提交（`4ff802d6` / `e3783498`）后的 PR 全量 = **65 条 / 7 笔**（`feature/intent-strength-reflex-graph-20261221`）。与每张图 HTML `archify-source-evidence-data` 的 `nodes{}` 求交（本批代码路径=31 条，`33f29253..38d8ed4a`）。
 
 | 图 | touched（PR 全量） | 档位 | 理由 |
 |---|---|---|---|
