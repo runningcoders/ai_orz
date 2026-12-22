@@ -18,7 +18,8 @@
 //! - 左下角：当前对话上下文 / 选中 Agent 信息卡（名称 + 运行状态 + 角色标签 + 简介）
 //! - 中间：对话框（消息区 + 输入行 + @ 提及浮层）；聚焦与否仅消息区展开高度不同，布局两态一致
 //! - 视图联动（三种对话场景 + 一种锚定）：
-//!   - Global = 默认对话（后端兜底到前台接待）
+//!   - Global = 无上下文的 1v1 私聊（后端兜底到前台接待）：跨所有项目上下文展示
+//!     「我 ↔ 当前接待 Agent」的双向记录，退出项目上下文时之前聊过的话不消失
 //!   - ProjectDetail = 项目会话：消息按 project_id 过滤，发给项目 owner（PMO）
 //!   - AgentDetail = Agent 私聊：无项目域，发给该 Agent
 //!   - TaskDetail = **项目会话锚定到某任务**：对话上下文与 ProjectDetail 完全一致
@@ -68,7 +69,7 @@ use crate::store::toast::use_toast;
 use crate::utils::mention::MentionKind;
 use crate::utils::{
     HISTORY_PAGE_SIZE, HISTORY_SCAN_MAX_PAGES, build_optimistic_user_msg,
-    build_optimistic_voice_msg, request_scope,
+    build_optimistic_voice_msg,
 };
 use common::api::{
     AgentListItem, MessageListItem, PaginationParams, SendMessageToAgentParams, TaskQueryRequest,
@@ -88,7 +89,8 @@ mod source;
 use helpers::{
     EntryScene, RUNTIME_METRICS_WINDOW_MINUTES, context_agent_filter, entry_scene_agent,
     entry_scene_from_query, filter_in_context, private_chat_participants, reflex_target_from_query,
-    resolve_chat_context, view_from_query, view_to_query, voice_panel_visible,
+    request_project_scope, resolve_chat_context, view_from_query, view_to_query,
+    voice_panel_visible,
 };
 use scene::SceneField;
 use scene::seats::SEAT_COUNT;
@@ -227,6 +229,10 @@ pub fn Workspace(view: Option<String>) -> Element {
             }
         });
     });
+    // 无上下文（Global）也是与当前接待 Agent 的 1v1：跨所有项目上下文拉取
+    // 「我 ↔ 接待 Agent」的双向记录。派生 agent_id 供消息四条链路共用同一口径。
+    let reception_agent_id =
+        use_memo(move || reception_agent.read().as_ref().map(|r| r.agent_id.clone()));
 
     // @ 提及：与对话页（pages/message/chat.rs）共用同一套状态机（触发判定 / 候选加载 /
     // 键盘导航 / 已提及胶囊）。候选范围直接跟随对话上下文 chat_project_id：
@@ -351,8 +357,14 @@ pub fn Workspace(view: Option<String>) -> Element {
         // `chat_messages.set(visible)`，会丢掉用户上拉加载的历史，专注态还会跟着
         // `scroll_to_latest()`，表现为周期性「一抖、只剩最新几条」。
         // 只有上下文真正变化（切会话 / owner 变更 / 任务锚点回填）才重载。
-        let last_chat_ctx =
-            use_signal(|| Option::<(Option<String>, Option<String>, Option<String>)>::None);
+        let last_chat_ctx = use_signal(|| {
+            Option::<(
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+            )>::None
+        });
         let mut last_chat_ctx = last_chat_ctx;
 
         use_effect(move || {
@@ -360,6 +372,9 @@ pub fn Workspace(view: Option<String>) -> Element {
             let sidebar_data = sidebar_signal.read().clone();
             // 任务锚点（TaskDetail 专用）：随图数据异步回填，回填后本 effect 自动重跑
             let anchor = task_anchor.read().clone();
+            // 接待 Agent 异步加载：到位后 Global 的 1v1 过滤条件从 None 变为 Some，
+            // 纳入上下文比对以触发一次重载（订阅本 signal 即会自动重跑本 effect）
+            let reception_id = reception_agent_id.read().clone();
 
             // 计算新的对话上下文
             //
@@ -375,7 +390,7 @@ pub fn Workspace(view: Option<String>) -> Element {
                     None => (None, None, None),
                 },
             };
-            let ctx = (pid.clone(), tid.clone(), aid.clone());
+            let ctx = (pid.clone(), tid.clone(), aid.clone(), reception_id.clone());
             if last_chat_ctx.peek().as_ref() == Some(&ctx) {
                 return;
             }
@@ -403,21 +418,13 @@ pub fn Workspace(view: Option<String>) -> Element {
 
             // 加载首屏历史消息（页大小 HISTORY_PAGE_SIZE，更早的靠上拉续拉）
             let pid_clone = pid.clone();
-            // Agent 私聊是唯一「按人收窄」的视图（见 `context_agent_filter`）
-            let agent_only = context_agent_filter(&view, aid.clone());
-            // 请求侧 project_id（见 `utils::message::request_scope`）：
-            // - Global（pid = None，默认对话）→ 哨兵值，后端精确返回 `project_id IS NULL`
-            // - Agent 私聊 → 必须保持 None（= 不过滤，另按 to/from 收窄），否则会丢掉
-            //   带 project_id 的私聊消息
-            // - 项目 / 任务会话 → 项目 id，原样透传
-            let req_pid = if matches!(view, WorkspaceView::AgentDetail(_)) {
-                None
-            } else {
-                request_scope(pid.as_deref())
-            };
-            // Agent 私聊：让后端在 SQL 层按双向参与者收窄（其余视图为 None）
+            // 1V1 私聊（AgentDetail 点选 Agent / Global 前台接待 Agent）按人收窄，
+            // 且跨所有项目上下文（见 `context_agent_filter` / `request_project_scope`）
+            let agent_only = context_agent_filter(&view, aid.clone(), reception_id.as_deref());
+            let req_pid = request_project_scope(agent_only.as_deref(), pid.as_deref());
+            // 1V1 私聊：让后端在 SQL 层按双向参与者收窄（项目会话为 None）
             let participants =
-                private_chat_participants(&view, aid.as_deref(), &auth.peek().user_id);
+                private_chat_participants(&view, agent_only.as_deref(), &auth.peek().user_id);
             spawn(async move {
                 // 首屏也可能「整页都不可见」：Agent 私聊的可见性收敛在前端
                 // （后端 to/from 是「或」关系），一页原始消息有可能被滤到一条不剩，
@@ -475,27 +482,22 @@ pub fn Workspace(view: Option<String>) -> Element {
     //
     // `before_timestamp` 是**开区间**（后端取 `created_at < before`），所以用当前
     // 首条消息的时间戳做游标不会重复拉回同一条。
-    // ⚠️ Agent 私聊拿不到精确的服务端过滤（它的 to/from 是「或」关系，后端按
-    // project 过滤帮不上忙），一页原始消息可能被过滤到一条不剩。这时如果直接停手，
-    // 用户既看不到新内容、也不会再有滚动事件 —— 所以整页被滤空时继续往前翻，
-    // 最多 MAX_SCAN 页，避免长卡顿。
-    // （Global 自「默认对话哨兵值」改造后已由后端精确返回，这段兜底对它不再触发。）
+    // ⚠️ 1V1 私聊（Global / AgentDetail）已由 `participants` 在 SQL 层收窄成严格
+    // 双向，正常不会整页被滤空；但 auth 尚未就绪等降级态仍可能由前端兜底过滤，
+    // 所以保留「整页滤空就继续往前翻」最多 MAX_SCAN 页，避免滚动停滞。
     let load_older = move || {
         if !chat_has_more() || chat_loading_older() {
             return;
         }
         let pid = chat_project_id();
         let view = effective_view.read().clone();
-        let agent_only = context_agent_filter(&view, chat_to_agent_id());
-        // 请求侧 project_id：与首屏同口径（Global 用哨兵、Agent 私聊保持 None）
-        let req_pid = if matches!(view, WorkspaceView::AgentDetail(_)) {
-            None
-        } else {
-            request_scope(pid.as_deref())
-        };
-        // 与首屏同口径：Agent 私聊按双向参与者收窄
+        let reception_id = reception_agent_id.peek().clone();
+        let agent_only = context_agent_filter(&view, chat_to_agent_id(), reception_id.as_deref());
+        // 请求侧 project_id：与首屏同口径（1V1 私聊跨所有上下文，项目会话按项目）
+        let req_pid = request_project_scope(agent_only.as_deref(), pid.as_deref());
+        // 与首屏同口径：1V1 私聊按双向参与者收窄
         let participants =
-            private_chat_participants(&view, chat_to_agent_id().as_deref(), &auth.peek().user_id);
+            private_chat_participants(&view, agent_only.as_deref(), &auth.peek().user_id);
         let Some(mut before) = chat_messages.read().first().map(|m| m.created_at) else {
             return;
         };
@@ -610,6 +612,7 @@ pub fn Workspace(view: Option<String>) -> Element {
         project_id: chat_project_id,
         task_id: chat_task_id,
         to_agent_id: chat_to_agent_id,
+        reception_agent_id,
         poll_cursor,
         view: effective_view,
         project_unread,
