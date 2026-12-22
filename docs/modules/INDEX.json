@@ -3,7 +3,7 @@
   "schema": 1,
   "note": "机器可读知识库索引，由 `make wiki-index` 重建，请勿手工编辑。path 相对 docs/modules/；status 只从文档显式信号推导，未标注表示需人工确认。",
   "total": 688,
-  "total_bytes": 14614858,
+  "total_bytes": 14617240,
   "modules": [
     {
       "id": "00-总览与架构",
@@ -1507,7 +1507,7 @@
           "path": "04-对话与消息/A-设计/lark_channel_integration_design.md",
           "name": "lark_channel_integration_design",
           "title": "飞书（Lark）渠道集成设计 —— 长连接协议对齐版",
-          "bytes": 9784,
+          "bytes": 11865,
           "status": "现行",
           "scope": [],
           "related": []
@@ -1738,7 +1738,7 @@
           "path": "04-对话与消息/B-落地方案/飞书P2P消息集成.md",
           "name": "飞书P2P消息集成",
           "title": "飞书P2P消息集成",
-          "bytes": 14869,
+          "bytes": 15170,
           "status": "已完成",
           "scope": [],
           "related": []

@@ -56,10 +56,10 @@ impl FinanceDomainImpl {
         Ok(credential)
     }
 
-    /// 授权入口惰性初始化用的 LarkApp 凭证（默认凭证优先，回退最新一条）
+    /// 授权入口的 LarkApp 凭证（默认凭证优先，回退最新一条）
     ///
     /// 返回解密后的 `(app_id, app_secret)`；无任何 LarkApp 凭证时为 None
-    /// （由调用方保持「尚未绑定」引导语义）。
+    /// （保留 config init --new 建出的 config，交由 `start_device_login` 前置检查）。
     async fn lark_credential_for_cli(
         &self,
         ctx: RequestContext,
@@ -649,23 +649,26 @@ impl super::IdentityCredentialManage for FinanceDomainImpl {
     // ==================== 飞书集成授权/绑定（handler 禁直调 pkg，经 Domain 包装） ====================
 
     /// 发起飞书用户授权 device flow（返回设备码 + 验证 URL）
+    ///
+    /// 授权目标 APP 唯一由后端库内默认凭证决定（无默认才回退最新一条）：
+    /// 比对 `.lark-cli/config.json` 当前生效 appId，一致零开销跳过，不一致则
+    /// `clear_cli_config` 后按默认 APP 重建（同一用户仅一份用户身份，切换会清掉
+    /// 旧 APP 的授权 token）。**不沿用已被新建应用 / lark_cli 工具调用改写的 config**，
+    /// 保证「默认 APP」设置真正决定后端授权行为。
     async fn lark_auth_start(
         &self,
         ctx: RequestContext,
         user_id: &str,
         domains: &[String],
     ) -> Result<crate::pkg::lark_integration::DeviceLoginStart> {
-        // HOME config 缺失时用库内凭证惰性补建：手动录入凭证只落库，config 仅由
-        // 自动绑定或 lark_cli 工具调用生成（编辑凭证 clear 后同理），直接发起
-        // 授权会被前置检查拦成「尚未绑定飞书应用」。ensure 幂等，存在即零开销。
-        if !crate::pkg::lark_integration::home_config_exists(user_id)
-            && let Some((app_id, app_secret)) = self.lark_credential_for_cli(ctx, user_id).await?
-        {
+        // 库内无凭证时保留 config init --new 建出的 config（secret 在 keychain，
+        // 尚未手工补录到库），交由 start_device_login 前置检查决定提示。
+        if let Some((app_id, secret)) = self.lark_credential_for_cli(ctx, user_id).await? {
             let home = crate::pkg::tool_registry::lark_cli::lark_home(
                 &crate::config::get().base_data_path(),
                 user_id,
             );
-            crate::pkg::tool_registry::lark_cli::ensure_cli_config(&home, &app_id, &app_secret)
+            crate::pkg::tool_registry::lark_cli::ensure_cli_app_config(&home, &app_id, &secret)
                 .await?;
         }
         crate::pkg::lark_integration::start_device_login(user_id, domains).await

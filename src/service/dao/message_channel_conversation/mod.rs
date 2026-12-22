@@ -84,6 +84,13 @@ pub trait MessageChannelConversationDao: Send + Sync {
         project_id: &str,
     ) -> Result<Vec<MessageChannelConversationPo>>;
 
+    /// 按外部会话键反查所有绑定渠道（同群多 app / 多 bot 各一条；来源群出站用）
+    async fn query_by_chat_id(
+        &self,
+        ctx: RequestContext,
+        chat_id: &str,
+    ) -> Result<Vec<MessageChannelConversationPo>>;
+
     /// 设置/解除会话的项目归属（`None` = 解绑）
     async fn set_project(
         &self,

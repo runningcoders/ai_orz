@@ -144,6 +144,13 @@ pub trait MessageChannelDal: Send + Sync {
         project_id: &str,
     ) -> Result<Vec<crate::models::message_channel_conversation::MessageChannelConversation>>;
 
+    /// 按外部会话键反查所有绑定渠道（来源群出站定位本 Agent 的 bot 渠道）
+    async fn list_conversations_by_chat_id(
+        &self,
+        ctx: RequestContext,
+        chat_id: &str,
+    ) -> Result<Vec<crate::models::message_channel_conversation::MessageChannelConversation>>;
+
     /// 设置渠道状态
     async fn set_channel_status(
         &self,
@@ -348,6 +355,18 @@ impl MessageChannelDal for MessageChannelDalImpl {
             .conversation_dao
             .query_by_project(ctx, project_id)
             .await?;
+        Ok(pos
+            .into_iter()
+            .map(crate::models::message_channel_conversation::MessageChannelConversation::from_po)
+            .collect())
+    }
+
+    async fn list_conversations_by_chat_id(
+        &self,
+        ctx: RequestContext,
+        chat_id: &str,
+    ) -> Result<Vec<crate::models::message_channel_conversation::MessageChannelConversation>> {
+        let pos = self.conversation_dao.query_by_chat_id(ctx, chat_id).await?;
         Ok(pos
             .into_iter()
             .map(crate::models::message_channel_conversation::MessageChannelConversation::from_po)

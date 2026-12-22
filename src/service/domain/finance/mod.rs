@@ -568,6 +568,9 @@ pub trait IdentityCredentialManage: Send + Sync {
     // ==================== 飞书集成授权/绑定（handler 禁直调 pkg，经 Domain 包装） ====================
 
     /// 发起飞书用户授权 device flow（返回设备码 + 验证 URL）
+    ///
+    /// 授权目标 APP 唯一由后端库内默认凭证决定（无默认则最新一条），与当前
+    /// `.lark-cli/config.json` 的 appId 比对后按默认 APP 校准。
     async fn lark_auth_start(
         &self,
         ctx: RequestContext,

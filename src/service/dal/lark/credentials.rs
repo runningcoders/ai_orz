@@ -53,6 +53,18 @@ pub trait LarkCredentialDal: Send + Sync {
         open_id: &str,
     ) -> Result<Option<MessageChannel>>;
 
+    /// 按 app_id 定位兜底渠道（发送者 open_id 未绑定时的通用渠道）
+    ///
+    /// 与 `find_channel_by_lark_identity` 配合构成两级身份解析：先按
+    /// `(app_id, sender_open_id)` 找到发送者专属渠道；未命中时按本方法取该
+    /// 应用的通用渠道（未配置 `lark_open_id`），用渠道归属者（`user_id`）作为
+    /// `from_id`。专属渠道不参与兜底，避免绕过 `adapt_lark` 的 open_id 门禁。
+    async fn find_channel_by_app_id(
+        &self,
+        ctx: RequestContext,
+        app_id: &str,
+    ) -> Result<Option<MessageChannel>>;
+
     /// 按凭证引用解析应用机器人自身 open_id（渠道配置自动回填用）
     ///
     /// 渠道 `lark_credential_id` → 凭证行 → 解密凭证 → `GET /bot/v3/info`。

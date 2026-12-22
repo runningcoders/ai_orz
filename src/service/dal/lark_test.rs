@@ -286,6 +286,18 @@ fn text_event_json(
     message_id: &str,
     parent_id: Option<&str>,
 ) -> String {
+    text_event_json_in_chat(app_id, open_id, message_id, parent_id, "oc_multi", "p2p")
+}
+
+/// 可指定会话 ID / 类型的入站事件构造（群聊绑定后用 group 覆盖默认 p2p）
+fn text_event_json_in_chat(
+    app_id: &str,
+    open_id: &str,
+    message_id: &str,
+    parent_id: Option<&str>,
+    chat_id: &str,
+    chat_type: &str,
+) -> String {
     let parent_field = parent_id
         .map(|id| format!(r#""parent_id": "{id}","#))
         .unwrap_or_default();
@@ -308,8 +320,8 @@ fn text_event_json(
                     "message_id": "{message_id}",
                     {parent_field}
                     "create_time": "1700000000000",
-                    "chat_id": "oc_multi",
-                    "chat_type": "p2p",
+                    "chat_id": "{chat_id}",
+                    "chat_type": "{chat_type}",
                     "message_type": "text",
                     "content": "{{\"text\":\"@_user_1 帮忙看下\"}}"
                 }}
@@ -476,4 +488,190 @@ async fn adapt_lark_reply_links_shared_thread_chain_across_agents(pool: SqlitePo
     assert_eq!(adapted_b.to_agent_id.as_deref(), Some("agent-b"));
     assert_eq!(adapted_b.reply_to_id.as_deref(), Some(parent.id.as_str()));
     assert_eq!(adapted_b.task_id.as_deref(), Some("task-a"));
+}
+
+/// 兜底渠道定位：只取通用渠道（未配 lark_open_id），按 app_id 隔离，跳过关闭监听的渠道；
+/// 只有专属渠道的 app 不返回兜底，避免绕过专属渠道门禁
+#[sqlx::test]
+async fn find_channel_by_app_id_returns_only_general_channel(pool: SqlitePool) {
+    let ctx = init_env(pool).await;
+    let base_dal = crate::service::dal::message_channel::dal();
+    let dal = test_dal();
+
+    seed_lark_user(&ctx, "user-owner", "cli_app_a", "secret-a").await;
+    seed_lark_user(&ctx, "user-alice", "cli_app_a", "secret-a").await;
+    seed_lark_user(&ctx, "user-other", "cli_app_b", "secret-b").await;
+    seed_lark_user(&ctx, "user-solo", "cli_app_c", "secret-c").await;
+
+    let mut personal = lark_channel_with_agent(
+        "lark-personal",
+        "user-alice",
+        Some("agent-alice"),
+        Some("cred-user-alice"),
+        Some("ou_alice"),
+    );
+    personal.po.config_json.0.lark_listen_inbound = Some(true);
+    let mut general = lark_channel_with_agent(
+        "lark-general",
+        "user-owner",
+        Some("agent-general"),
+        Some("cred-user-owner"),
+        None,
+    );
+    general.po.config_json.0.lark_listen_inbound = Some(true);
+    let mut disabled_listen = lark_channel_with_agent(
+        "lark-no-listen",
+        "user-owner",
+        Some("agent-no-listen"),
+        Some("cred-user-owner"),
+        None,
+    );
+    disabled_listen.po.config_json.0.lark_listen_inbound = Some(false);
+    let other_app = lark_channel_with_agent(
+        "lark-other-app",
+        "user-other",
+        Some("agent-other"),
+        Some("cred-user-other"),
+        None,
+    );
+    let personal_only = lark_channel_with_agent(
+        "lark-personal-only",
+        "user-solo",
+        Some("agent-solo"),
+        Some("cred-user-solo"),
+        Some("ou_solo"),
+    );
+    for channel in [personal, general, disabled_listen, other_app, personal_only] {
+        base_dal
+            .create_channel(ctx.clone(), &channel)
+            .await
+            .unwrap();
+    }
+
+    let found = dal
+        .find_channel_by_app_id(ctx.clone(), "cli_app_a")
+        .await
+        .unwrap()
+        .expect("同 app 应有兜底渠道");
+    assert_eq!(found.id(), "lark-general");
+
+    let found = dal
+        .find_channel_by_app_id(ctx.clone(), "cli_app_b")
+        .await
+        .unwrap()
+        .expect("其他 app 应有兜底渠道");
+    assert_eq!(found.id(), "lark-other-app");
+
+    assert!(
+        dal.find_channel_by_app_id(ctx.clone(), "cli_app_c")
+            .await
+            .unwrap()
+            .is_none(),
+        "只有专属渠道的 app 不应提供兜底"
+    );
+    assert!(
+        dal.find_channel_by_app_id(ctx.clone(), "cli_app_missing")
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// 身份归属与专属门禁：专属渠道只服务绑定的 open_id；通用渠道按 sender open_id
+/// 匹配身份，未匹配则回退渠道归属者；会话路由仍按会话绑定优先。
+#[sqlx::test]
+async fn adapt_lark_identity_matches_sender_then_falls_back_to_channel_owner(pool: SqlitePool) {
+    let ctx = init_env(pool).await;
+    let base_dal = crate::service::dal::message_channel::dal();
+    let dal = test_dal();
+
+    seed_lark_user(&ctx, "user-owner", "cli_app_a", "secret-a").await;
+    seed_lark_user(&ctx, "user-alice", "cli_app_a", "secret-a").await;
+
+    let general = lark_channel_with_agent(
+        "lark-general",
+        "user-owner",
+        Some("agent-general"),
+        Some("cred-user-owner"),
+        None,
+    );
+    let personal = lark_channel_with_agent(
+        "lark-personal",
+        "user-alice",
+        Some("agent-alice"),
+        Some("cred-user-alice"),
+        Some("ou_alice"),
+    );
+    base_dal
+        .create_channel(ctx.clone(), &general)
+        .await
+        .unwrap();
+    base_dal
+        .create_channel(ctx.clone(), &personal)
+        .await
+        .unwrap();
+
+    // 1) 专属用户 alice 发言：命中 (app_id, ou_alice) → from_id=user-alice，路由 agent-alice
+    let event_alice: crate::models::events::lark::LarkMessageEvent = serde_json::from_str(
+        &text_event_json_in_chat("cli_app_a", "ou_alice", "om_1", None, "oc_room", "p2p"),
+    )
+    .unwrap();
+    let adapted = dal
+        .adapt_lark(ctx.clone(), "cli_app_a", &event_alice)
+        .await
+        .unwrap()
+        .expect("专属用户消息应放行");
+    assert_eq!(adapted.from_id, "user-alice");
+    assert_eq!(adapted.to_agent_id.as_deref(), Some("agent-alice"));
+
+    // 2) 非绑定者在已绑定到专属渠道的会话发言：被 open_id 门禁拒绝，不能借用 alice 身份
+    let event_unknown: crate::models::events::lark::LarkMessageEvent = serde_json::from_str(
+        &text_event_json_in_chat("cli_app_a", "ou_unknown", "om_2", None, "oc_room", "p2p"),
+    )
+    .unwrap();
+    assert!(
+        dal.adapt_lark(ctx.clone(), "cli_app_a", &event_unknown)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // 3) 未绑定用户在全新会话发言：走同 app 的通用渠道，身份为渠道归属者
+    let event_new: crate::models::events::lark::LarkMessageEvent = serde_json::from_str(
+        &text_event_json_in_chat("cli_app_a", "ou_unknown", "om_3", None, "oc_new", "p2p"),
+    )
+    .unwrap();
+    let adapted = dal
+        .adapt_lark(ctx.clone(), "cli_app_a", &event_new)
+        .await
+        .unwrap()
+        .expect("通用渠道应放行未绑定发送者");
+    assert_eq!(adapted.from_id, "user-owner");
+    assert_eq!(adapted.to_agent_id.as_deref(), Some("agent-general"));
+
+    // 4) 已绑定通用渠道后，未绑定发送者沿用该渠道，身份仍回退渠道归属者
+    let event_general: crate::models::events::lark::LarkMessageEvent = serde_json::from_str(
+        &text_event_json_in_chat("cli_app_a", "ou_unknown", "om_4", None, "oc_new", "p2p"),
+    )
+    .unwrap();
+    let adapted = dal
+        .adapt_lark(ctx.clone(), "cli_app_a", &event_general)
+        .await
+        .unwrap()
+        .expect("通用渠道内未绑定发送者应放行");
+    assert_eq!(adapted.from_id, "user-owner");
+    assert_eq!(adapted.to_agent_id.as_deref(), Some("agent-general"));
+
+    // 5) 有专属渠道的用户在通用渠道发言：身份按 sender open_id 精确匹配
+    let event_alice_general: crate::models::events::lark::LarkMessageEvent = serde_json::from_str(
+        &text_event_json_in_chat("cli_app_a", "ou_alice", "om_5", None, "oc_new", "p2p"),
+    )
+    .unwrap();
+    let adapted = dal
+        .adapt_lark(ctx.clone(), "cli_app_a", &event_alice_general)
+        .await
+        .unwrap()
+        .expect("专属用户消息应放行");
+    assert_eq!(adapted.from_id, "user-alice");
+    assert_eq!(adapted.to_agent_id.as_deref(), Some("agent-general"));
 }

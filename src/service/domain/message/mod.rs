@@ -697,20 +697,18 @@ pub trait MessageDelivery: Send + Sync {
         cmd: DeliverMessageCommand<'_>,
     ) -> Result<DeliveryResult>;
 
-    /// 把一条站内 Agent↔Agent 消息投影到项目群渠道（只读展示镜像）
+    /// 把一条站内 Agent↔Agent 消息投到群里（两个 Agent 在飞书上无法私聊，只能在群里对话）
     ///
-    /// 仅当 `project_id` 绑定的群所属渠道绑定了「发送方 Agent」时才投递
-    /// （群会话 `project_id=project_id` && 渠道 `agent_id=from_agent_id`）：
-    /// 项目没绑群 / 绑定渠道的 Agent 不是发送方 / 渠道没绑 Agent => 不投影
-    /// （不能顶着别的 bot 的身份发言，也不知道该用什么身份发）。业务消息本身
-    /// 不改动，投影出去的消息回灌时由入站去重识别为重复。返回投影投递结果，
-    /// 空列表表示未投影。
+    /// 群目标优先级：消息自带/沿链继承的来源群 `chat_id` → `project_id` 绑定群；
+    /// 两者皆无则不投影，也不退回私聊（避免死信）。群渠道必须绑定了「发送方 Agent」
+    /// 才投递，不能顶着别的 bot 的身份发言。业务消息本身不改动，投出去的消息
+    /// 回灌时由入站去重识别为重复。返回投影投递结果，空列表表示未投影。
     async fn deliver_projection(
         &self,
         ctx: RequestContext,
         message: &Message,
         from_agent_id: &str,
-        project_id: &str,
+        project_id: Option<&str>,
     ) -> Result<DeliveryResult>;
 
     /// 发送入站回执（一次性副作用，不落库、不进消息链、不推 SSE）
