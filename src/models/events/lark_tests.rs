@@ -234,15 +234,13 @@ fn test_non_text_event_parse_text_returns_none() {
 fn test_lark_inbound_event_roundtrip() {
     use crate::pkg::aop::Event;
     let inner: LarkMessageEvent = serde_json::from_str(P2P_TEXT_EVENT).unwrap();
-    let aop_event = LarkInboundEvent {
-        app_id: "cli_app".to_string(),
-        event: inner,
-    };
+    let aop_event = LarkInboundEvent::new("cli_app", inner);
     assert_eq!(
         aop_event.kind(),
         common::enums::EventTopic::LarkInboundMessage
     );
-    assert_eq!(aop_event.id(), "evt_xxx");
+    // AOP 去重键带 app_id 前缀：不同应用收到同一 event_id 时互不吞事件
+    assert_eq!(aop_event.id(), "cli_app:evt_xxx");
     assert_eq!(aop_event.order_key(), "cli_app");
     assert_eq!(aop_event.created_at(), 1700000000000);
 
@@ -250,6 +248,7 @@ fn test_lark_inbound_event_roundtrip() {
     let value = serde_json::to_value(&aop_event).unwrap();
     let back: LarkInboundEvent = serde_json::from_value(value).unwrap();
     assert_eq!(back.app_id, "cli_app");
+    assert_eq!(back.id(), "cli_app:evt_xxx");
     assert_eq!(back.event.header.event_id, "evt_xxx");
     assert_eq!(back.event.parse_text(), Some("你好".to_string()));
 }

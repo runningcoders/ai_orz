@@ -114,7 +114,7 @@ DO UPDATE SET
 
 投影把 A 的话发进飞书群，群里 B 的 bot 也会收到一条消息事件。按普通入站走，B 会被同一句话再唤醒一次。
 
-去重用的是现有的 `external_key`：推送成功时 DAL 把 `external_key = lark:{om_id}` 回写在那条**站内消息**上（失败只告警），回灌入站时 `adapt_lark` 的幂等查重（`find_id_by_external_key`）命中即丢弃。没有新增隐形标记，也没改正文。
+去重用的是现有的 `external_key`：推送成功时 DAL 把 `external_key = lark:{om_id}` 回写在那条**站内消息**上（失败只告警），回灌入站时 `adapt_lark` 的幂等查重（按 `(external_key, 渠道绑定 agent)` 即 `find_id_by_external_key_for_recipient` 命中；站内消息 `to_id` 正是目标 Agent）即丢弃。没有新增隐形标记，也没改正文。
 
 ## 配置接口：PUT /message-channels/{id}/conversations
 

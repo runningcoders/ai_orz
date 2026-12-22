@@ -590,10 +590,7 @@ impl LarkWsAdapter {
         );
 
         // publish 入队即返回（读循环不做业务）
-        let aop_event = LarkInboundEvent {
-            app_id: self.app_id.clone(),
-            event: *event,
-        };
+        let aop_event = LarkInboundEvent::new(self.app_id.clone(), *event);
         let ctx = RequestContext::new_system();
         crate::pkg::aop::registry().publish(&ctx, aop_event).await;
 

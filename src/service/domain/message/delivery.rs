@@ -307,8 +307,11 @@ impl MessageDelivery for MessageDomainImpl {
         self.ensure_recipient_role(&ctx, cmd.to_agent_id, MessageRole::Agent)
             .await?;
 
-        // 入站幂等吸收：external_key 已存在 → 该外部消息已落过库（游标回退 / 服务端
-        // 重推 / 事件重投后的重复拉取），返回既有消息避免重复投递给 Agent。
+        // 入站幂等吸收：同一外部消息会按接收者各落一份副本（external_key 相同、
+        // to_id 不同，如飞书群里同时 @ 多个 Agent），去重必须带接收者维度：
+        // (external_key, to_agent_id) 已存在 → 该外部消息已投递给这个 Agent
+        // （游标回退 / 服务端重推 / 事件重投后的重复拉取），返回既有消息避免重复
+        // 投递；不同接收者互不影响，各自落库并唤醒各自的 Agent。
         // 先查后插存在 TOCTOU 窗口，但 AOP 队列按 event_id 在途去重已挡掉绝大多数
         // 并发路径，残余窗口与「单实例」威胁模型匹配（email 适配层同款模式）。
         // 查重失败上抛：宁可重复投递也不静默丢消息。
@@ -319,14 +322,15 @@ impl MessageDelivery for MessageDomainImpl {
             .filter(|k| !k.is_empty())
             && let Some(existing_id) = self
                 .message_dal
-                .find_id_by_external_key(ctx.clone(), external_key)
+                .find_id_by_external_key_for_recipient(ctx.clone(), external_key, cmd.to_agent_id)
                 .await?
         {
             log_info!(
                 &ctx,
                 "message_delivery",
-                "duplicate external message skipped: external_key={} existing_id={}",
+                "duplicate external message skipped: external_key={} to_agent_id={} existing_id={}",
                 external_key,
+                cmd.to_agent_id,
                 existing_id
             );
             if let Some(existing) = self

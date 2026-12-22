@@ -1671,6 +1671,64 @@ async fn test_send_to_user_inherits_parent_thread_id(pool: SqlitePool) {
     assert_eq!(reply.po.reply_to_id.as_deref(), Some(parent.po.id.as_str()));
 }
 
+/// 同一外部消息按接收者去重（飞书群里同时 @ 多个 Agent）：
+/// 同一 external_key 发给不同 Agent 各落一份副本；同一 Agent 重复投递仍被幂等吸收。
+#[sqlx::test]
+async fn test_send_to_agent_external_key_dedup_is_per_recipient(pool: SqlitePool) {
+    let (domain, ctx) = init_test_env(pool);
+
+    fn make_cmd(to_agent_id: &'static str) -> SendToAgentCommand<'static> {
+        SendToAgentCommand {
+            from_id: "user-1",
+            from_role: MessageRole::User,
+            to_agent_id,
+            content: "群里同时 @ 两个 Agent",
+            project_id: None,
+            task_id: None,
+            reply_to_id: None,
+            external: common::models::ExternalMessageContext {
+                external_key: Some("lark:om_multi_recipient".to_string()),
+                chat_id: Some("oc_group_1".to_string()),
+                ..Default::default()
+            },
+            attachment_ids: None,
+            message_type: MessageType::Text,
+        }
+    }
+
+    let a1 = domain
+        .delivery()
+        .send_to_agent(ctx.clone(), make_cmd("agent-1"))
+        .await
+        .unwrap();
+    let b1 = domain
+        .delivery()
+        .send_to_agent(ctx.clone(), make_cmd("agent-2"))
+        .await
+        .unwrap();
+
+    // 不同接收者各落一份副本，external_key 保持同一条外部消息的键
+    assert_ne!(a1.po.id, b1.po.id, "不同接收者应各落一份副本");
+    assert_eq!(a1.po.to_id, "agent-1");
+    assert_eq!(b1.po.to_id, "agent-2");
+    assert_eq!(
+        a1.po.external_key.as_deref(),
+        Some("lark:om_multi_recipient")
+    );
+    assert_eq!(
+        b1.po.external_key.as_deref(),
+        Some("lark:om_multi_recipient")
+    );
+
+    // 同一接收者重复投递 → 幂等返回既有消息，不重复落库
+    let a2 = domain
+        .delivery()
+        .send_to_agent(ctx.clone(), make_cmd("agent-1"))
+        .await
+        .unwrap();
+    assert_eq!(a2.po.id, a1.po.id);
+}
+
 /// 群消息落库：chat_id 与平台提及原始信息随入站消息存档；
 /// 出站回复继承父消息群会话键，供后续按群直发。
 #[sqlx::test]

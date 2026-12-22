@@ -64,11 +64,22 @@ fn lark_channel(
     credential_id: Option<&str>,
     open_id: Option<&str>,
 ) -> MessageChannel {
+    lark_channel_with_agent(channel_id, user_id, None, credential_id, open_id)
+}
+
+/// 创建绑定指定 Agent 的飞书测试渠道（多 Agent 同群消息场景）
+fn lark_channel_with_agent(
+    channel_id: &str,
+    user_id: &str,
+    agent_id: Option<&str>,
+    credential_id: Option<&str>,
+    open_id: Option<&str>,
+) -> MessageChannel {
     let po = MessageChannelPo::new(
         channel_id.to_string(),
         "org-1".to_string(),
         user_id.to_string(),
-        None,
+        agent_id.map(|s| s.to_string()),
         ChannelType::Lark,
         format!("lark-{}", channel_id),
         None,
@@ -266,4 +277,203 @@ async fn listener_lifecycle_is_safe_without_channel_reference(pool: SqlitePool) 
     dal.release_listener_if_unused("cli_app_ghost")
         .await
         .unwrap();
+}
+
+/// 构造一条纯文本入站事件（私聊形态，避免群名查询走网络；去重与 chat_type 无关）
+fn text_event_json(
+    app_id: &str,
+    open_id: &str,
+    message_id: &str,
+    parent_id: Option<&str>,
+) -> String {
+    let parent_field = parent_id
+        .map(|id| format!(r#""parent_id": "{id}","#))
+        .unwrap_or_default();
+    format!(
+        r#"{{
+            "schema": "2.0",
+            "header": {{
+                "event_id": "evt_multi",
+                "event_type": "im.message.receive_v1",
+                "create_time": "1700000000000",
+                "app_id": "{app_id}",
+                "tenant_key": "tenant_multi"
+            }},
+            "event": {{
+                "sender": {{
+                    "sender_id": {{"open_id": "{open_id}"}},
+                    "sender_type": "open_id"
+                }},
+                "message": {{
+                    "message_id": "{message_id}",
+                    {parent_field}
+                    "create_time": "1700000000000",
+                    "chat_id": "oc_multi",
+                    "chat_type": "p2p",
+                    "message_type": "text",
+                    "content": "{{\"text\":\"@_user_1 帮忙看下\"}}"
+                }}
+            }}
+        }}"#
+    )
+}
+
+/// 多接收者幂等：同一条外部消息（同 message_id）对不同应用/不同绑定 Agent 互不去重；
+/// 已投递过的接收者仍按 (external_key, agent_id) 跳过。
+#[sqlx::test]
+async fn adapt_lark_dedup_is_scoped_by_bound_agent(pool: SqlitePool) {
+    let ctx = init_env(pool).await;
+    let base_dal = crate::service::dal::message_channel::dal();
+    let dal = test_dal();
+
+    seed_lark_user(&ctx, "user-a", "cli_app_a", "secret-a").await;
+    seed_lark_user(&ctx, "user-b", "cli_app_b", "secret-b").await;
+    let channel_a = lark_channel_with_agent(
+        "lark-multi-a",
+        "user-a",
+        Some("agent-a"),
+        Some("cred-user-a"),
+        Some("ou_a"),
+    );
+    let channel_b = lark_channel_with_agent(
+        "lark-multi-b",
+        "user-b",
+        Some("agent-b"),
+        Some("cred-user-b"),
+        Some("ou_b"),
+    );
+    base_dal
+        .create_channel(ctx.clone(), &channel_a)
+        .await
+        .unwrap();
+    base_dal
+        .create_channel(ctx.clone(), &channel_b)
+        .await
+        .unwrap();
+
+    // 已存在 agent-a 的副本（external_key 相同、to_id=agent-a）
+    let existing = crate::models::message::MessagePo::new(
+        "msg-copy-agent-a".to_string(),
+        None,
+        None,
+        "user-a".to_string(),
+        "agent-a".to_string(),
+        common::enums::MessageRole::User,
+        common::enums::MessageRole::Agent,
+        common::enums::MessageType::Text,
+        "@_user_1 帮忙看下".to_string(),
+        None,
+        crate::models::file::FileMeta::new("".to_string(), "".to_string(), 0),
+        None,
+        None,
+        None,
+        "test-user".to_string(),
+    );
+    crate::service::dao::message::dao()
+        .insert(ctx.clone(), &existing)
+        .await
+        .unwrap();
+    crate::service::dao::message::dao()
+        .set_external_key(ctx.clone(), &existing.id, "lark:om_multi_1")
+        .await
+        .unwrap();
+
+    // 同一 message_id 再次到达 app_a（绑定 agent-a）：命中该接收者的副本 → 跳过
+    let event_a: crate::models::events::lark::LarkMessageEvent =
+        serde_json::from_str(&text_event_json("cli_app_a", "ou_a", "om_multi_1", None)).unwrap();
+    let adapted_a = dal
+        .adapt_lark(ctx.clone(), "cli_app_a", &event_a)
+        .await
+        .unwrap();
+    assert!(adapted_a.is_none(), "已投递过的接收者应被去重跳过");
+
+    // 同一 message_id 到达 app_b（绑定 agent-b）：接收者不同 → 放行并保留同一 external_key
+    let event_b: crate::models::events::lark::LarkMessageEvent =
+        serde_json::from_str(&text_event_json("cli_app_b", "ou_b", "om_multi_1", None)).unwrap();
+    let adapted_b = dal
+        .adapt_lark(ctx.clone(), "cli_app_b", &event_b)
+        .await
+        .unwrap()
+        .expect("不同接收者不应被去重");
+    assert_eq!(adapted_b.to_agent_id.as_deref(), Some("agent-b"));
+    assert_eq!(
+        adapted_b.external.external_key.as_deref(),
+        Some("lark:om_multi_1")
+    );
+}
+
+/// 话题链跨 Agent 共享（已确认口径）：用户回复 A 的消息但 @ 了 B 时，B 按
+/// (external_key, agent-b) 无副本 → 回退全局外部键命中 A 的副本，R 挂到 M1 下
+/// 并沿链继承 task_id（同一话题属同一任务）。
+#[sqlx::test]
+async fn adapt_lark_reply_links_shared_thread_chain_across_agents(pool: SqlitePool) {
+    let ctx = init_env(pool).await;
+    let base_dal = crate::service::dal::message_channel::dal();
+    let dal = test_dal();
+
+    seed_lark_user(&ctx, "user-a", "cli_app_a", "secret-a").await;
+    seed_lark_user(&ctx, "user-b", "cli_app_b", "secret-b").await;
+    let channel_a = lark_channel_with_agent(
+        "lark-share-a",
+        "user-a",
+        Some("agent-a"),
+        Some("cred-user-a"),
+        Some("ou_a"),
+    );
+    let channel_b = lark_channel_with_agent(
+        "lark-share-b",
+        "user-b",
+        Some("agent-b"),
+        Some("cred-user-b"),
+        Some("ou_b"),
+    );
+    base_dal
+        .create_channel(ctx.clone(), &channel_a)
+        .await
+        .unwrap();
+    base_dal
+        .create_channel(ctx.clone(), &channel_b)
+        .await
+        .unwrap();
+
+    // M1 只投递给 A（to_id=agent-a），挂在 task-a 下
+    let parent = crate::models::message::MessagePo::new(
+        "msg-parent-agent-a".to_string(),
+        None,
+        Some("task-a".to_string()),
+        "user-a".to_string(),
+        "agent-a".to_string(),
+        common::enums::MessageRole::User,
+        common::enums::MessageRole::Agent,
+        common::enums::MessageType::Text,
+        "@_user_1 M1 正文".to_string(),
+        None,
+        crate::models::file::FileMeta::new("".to_string(), "".to_string(), 0),
+        None,
+        None,
+        None,
+        "test-user".to_string(),
+    );
+    crate::service::dao::message::dao()
+        .insert(ctx.clone(), &parent)
+        .await
+        .unwrap();
+    crate::service::dao::message::dao()
+        .set_external_key(ctx.clone(), &parent.id, "lark:om_parent")
+        .await
+        .unwrap();
+
+    // B 收到 R：回复 M1 并 @B（parent_id 指向 M1 的外部 message_id）
+    let event_b: crate::models::events::lark::LarkMessageEvent = serde_json::from_str(
+        &text_event_json("cli_app_b", "ou_b", "om_reply_b", Some("om_parent")),
+    )
+    .unwrap();
+    let adapted_b = dal
+        .adapt_lark(ctx.clone(), "cli_app_b", &event_b)
+        .await
+        .unwrap()
+        .expect("回复消息应放行");
+    assert_eq!(adapted_b.to_agent_id.as_deref(), Some("agent-b"));
+    assert_eq!(adapted_b.reply_to_id.as_deref(), Some(parent.id.as_str()));
+    assert_eq!(adapted_b.task_id.as_deref(), Some("task-a"));
 }

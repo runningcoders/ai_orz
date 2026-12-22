@@ -55,11 +55,11 @@ lark/ws.rs (WsClientAdapter)         ← 协议语义：取配置 → 建连 →
   │  复用 pkg::ws（连接生命周期：supervisor 退避重连 / 心跳 tick / 状态快照）
   │  协议参数全部走 adapter 接口：heartbeat() / reconnect_policy() / terminal_reason()
   ▼
-AOP 事件 (LarkInboundEvent, order_key=app_id)
+AOP 事件 (LarkInboundEvent, 去重键 id={app_id}:{event_id}, order_key=app_id)
   ▼
 consumer/lark_inbound.rs             ← ConsumeMode::Async；adapt 失败上报 Err（decide_retry 归消费者）
   ▼
-dal/lark/impl.rs adapt_lark          ← 过滤（info 留痕）→ 幂等查重（external_key 反查）→ 渠道定位（cached_credential）
+dal/lark/impl.rs adapt_lark          ← 过滤（info 留痕）→ 渠道路由/会话绑定 → 幂等查重（(external_key, 渠道绑定 agent) 反查）→ 消息链解析
   ▼
 MessageAdapterCallback → 上层路由（feishu_reception 档位链 / 渠道绑定 agent_id）
 ```
@@ -87,8 +87,9 @@ MessageAdapterCallback → 上层路由（feishu_reception 档位链 / 渠道绑
 2. 帧是 pbbp2 protobuf 二进制；`pkg::ws` 的 `Message::Text` 通路只属于联邦——飞书数据帧禁走文本通路。
 3. 数据帧必须回 ACK（同 headers + `biz_rt` + `{"code":200}`），在读循环内入队后立即回（3s 窗口）。
 4. 心跳/重连参数以服务端 `ClientConfig` 下发值为准；`exceed_conn_limit` → `terminal_reason` 停机，**禁**无限重连。
-5. 入站幂等查重（`find_id_by_external_key`）是 D8 单实例假设的前提，**禁**跳过；反查失败降级为不去重时必须 warn 留痕。
+5. 入站幂等查重按 `(external_key, 接收者 to_id)` 反查（`find_id_by_external_key_for_recipient`）：同一外部消息按接收者各落一份副本（`external_key` 相同、`to_id` 不同），只按 `external_key` 全局查会吞掉群里同时 @ 的后续接收者。渠道已绑定 Agent 时在 adapt 层查，未绑定（接待角色兜底）留给投递层 `send_to_agent` 查；AOP 在途去重键为 `{app_id}:{event_id}`（隔离多应用同 `event_id`）。这是 D8 单实例假设的前提，**禁**跳过；反查失败降级为不去重时必须 warn 留痕。
 6. 协议字段级修复只依据官方 SDK 源码；社区文章的「源码行号引用」必须回仓核实（已发现伪造引用先例）。
+7. 消息链反查优先命中 `(external_key, 本渠道 agent)` 副本，缺失时回退全局 `external_key`：机器人出站消息（`to_id` 是用户）只能全局命中；「回复 A 的消息但 @ 了 B」时同一飞书话题链跨 Agent 共享上文（群消息公开），`task_id` 沿链继承。话题链共享是现行口径（不按 Agent 隔离）；对同一消息的重复投递仍按接收者各自幂等。
 
 ## 五、验收
 

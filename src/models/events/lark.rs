@@ -243,6 +243,29 @@ pub struct LarkInboundEvent {
     pub app_id: String,
     /// 飞书原始事件
     pub event: LarkMessageEvent,
+    /// AOP 事件去重键：`{app_id}:{event_id}`
+    ///
+    /// 同一条群消息会分别推给每个被 @ 的机器人应用，不同应用的 `event_id` 可能相同；
+    /// AOP 队列按 `id()` 去重，必须带 app_id 前缀隔离，否则后到应用的事件会被队列
+    /// 静默丢弃。为空时（旧序列化数据）回退 `header.event_id`。
+    ///
+    /// 私有字段 + 统一经 [`Self::new`] 构造，避免字面量漏填导致去重键退回裸
+    /// `event_id`、重新引入跨应用吞事件。
+    #[serde(default)]
+    aop_id: String,
+}
+
+impl LarkInboundEvent {
+    /// 构造入站事件信封（自动填充按应用隔离的 AOP 去重键）
+    pub fn new(app_id: impl Into<String>, event: LarkMessageEvent) -> Self {
+        let app_id = app_id.into();
+        let aop_id = format!("{}:{}", app_id, event.header.event_id);
+        Self {
+            app_id,
+            event,
+            aop_id,
+        }
+    }
 }
 
 impl crate::pkg::aop::Event for LarkInboundEvent {
@@ -251,7 +274,11 @@ impl crate::pkg::aop::Event for LarkInboundEvent {
     }
 
     fn id(&self) -> &str {
-        &self.event.header.event_id
+        if self.aop_id.is_empty() {
+            &self.event.header.event_id
+        } else {
+            &self.aop_id
+        }
     }
 
     fn order_key(&self) -> &str {

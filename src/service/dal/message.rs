@@ -188,6 +188,17 @@ pub trait MessageDal: Send + Sync {
         external_key: &str,
     ) -> Result<Option<String>>;
 
+    /// 按外部渠道键 + 接收者（`to_id`）反查内部消息 ID（未留痕返回 None）
+    ///
+    /// 同一外部消息按接收者各落一份副本（`external_key` 相同、`to_id` 不同），
+    /// 入站幂等去重与消息链反查都需要带接收者维度，避免多个接收者互相吞消息。
+    async fn find_id_by_external_key_for_recipient(
+        &self,
+        ctx: RequestContext,
+        external_key: &str,
+        to_id: &str,
+    ) -> Result<Option<String>>;
+
     /// 检查指定任务是否已有「未完成」的指定类型消息（`Pending` 或 `Processing`）
     ///
     /// ⚠️ 必须用 `unfinished` 而非 `pending`（见 [`common::enums::MessageStatus::is_unfinished`]）：
@@ -507,6 +518,17 @@ impl MessageDal for MessageDalImpl {
     ) -> Result<Option<String>> {
         self.message_dao
             .find_id_by_external_key(ctx, external_key)
+            .await
+    }
+
+    async fn find_id_by_external_key_for_recipient(
+        &self,
+        ctx: RequestContext,
+        external_key: &str,
+        to_id: &str,
+    ) -> Result<Option<String>> {
+        self.message_dao
+            .find_id_by_external_key_for_recipient(ctx, external_key, to_id)
             .await
     }
 

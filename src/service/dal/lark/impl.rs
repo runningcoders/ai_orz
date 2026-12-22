@@ -330,41 +330,6 @@ impl LarkDalImpl {
             return Ok(None);
         }
 
-        // 2.5 幂等查重（F20）：官方 3s 未 ACK 会重推、集群模式非广播（多实例随机
-        // 分发），同一 message 可能到达两次。落库前用 external_key 反查，命中即
-        // 跳过——这是「单实例订阅 + 幂等兜底」假设（D8）成立的前提。
-        let dedup_key = format!("lark:{}", event.event.message.message_id);
-        match self
-            .message_dao
-            .find_id_by_external_key(ctx.clone(), &dedup_key)
-            .await
-        {
-            Ok(Some(existing_id)) => {
-                log_info!(
-                    &ctx,
-                    "lark_adapt",
-                    "duplicate inbound event skipped: event_id={} message_id={} existing_message_id={}",
-                    event.header.event_id,
-                    event.event.message.message_id,
-                    existing_id
-                );
-                return Ok(None);
-            }
-            Ok(None) => {}
-            Err(e) => {
-                // 反查失败不阻断入站（降级为不去重）：宁可小概率重复，
-                // 不可让一次 DB 抖动吞掉消息。留痕便于事后核对。
-                log_warn!(
-                    &ctx,
-                    "lark_adapt",
-                    "dedup lookup failed (degrade to no-dedup): event_id={} key={} err={}",
-                    event.header.event_id,
-                    dedup_key,
-                    e
-                );
-            }
-        }
-
         // 3. 路由 + 用户映射
         //
         // 路由主键是「应用 + 租户 + 会话」（私聊 / 群聊都有 chat_id）：同一会话的
@@ -416,6 +381,48 @@ impl LarkDalImpl {
                 sender_channel
             }
         };
+
+        // 3.05 幂等查重（F20）：官方 3s 未 ACK 会重推、集群模式非广播（多实例随机
+        // 分发），同一 message 可能到达两次。外部消息按接收者各落一份副本
+        // （external_key 相同、to_id 不同），查重必须带接收者维度：渠道已绑定
+        // Agent 时按 (external_key, agent_id) 反查，命中即跳过；渠道未绑定（走
+        // 接待角色兜底）时接收者要到消费层才确定，留给投递层按最终 to_agent_id
+        // 去重（重复推送会多下载一次附件，属极少数降级路径）。
+        let dedup_key = format!("lark:{}", event.event.message.message_id);
+        if let Some(bound_agent_id) = channel.agent_id() {
+            match self
+                .message_dao
+                .find_id_by_external_key_for_recipient(ctx.clone(), &dedup_key, bound_agent_id)
+                .await
+            {
+                Ok(Some(existing_id)) => {
+                    log_info!(
+                        &ctx,
+                        "lark_adapt",
+                        "duplicate inbound event skipped: event_id={} message_id={} agent_id={} existing_message_id={}",
+                        event.header.event_id,
+                        event.event.message.message_id,
+                        bound_agent_id,
+                        existing_id
+                    );
+                    return Ok(None);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    // 反查失败不阻断入站（降级为不去重）：宁可小概率重复，
+                    // 不可让一次 DB 抖动吞掉消息。留痕便于事后核对。
+                    log_warn!(
+                        &ctx,
+                        "lark_adapt",
+                        "dedup lookup failed (degrade to no-dedup): event_id={} key={} agent_id={} err={}",
+                        event.header.event_id,
+                        dedup_key,
+                        bound_agent_id,
+                        e
+                    );
+                }
+            }
+        }
 
         // 3.1 协议转换完成：是否处理交给上层统一入站过滤（producer），
         // 适配层只负责把平台语义翻译成渠道无关信号（是否群聊 / 是否指向机器人）。
@@ -598,11 +605,32 @@ impl LarkDalImpl {
         let reply_to_id = match thread_source {
             Some(om_id) => {
                 let key = format!("lark:{}", om_id);
-                match self
-                    .message_dao
-                    .find_id_by_external_key(ctx.clone(), &key)
-                    .await
-                {
+                // 同一外部消息按接收者各有副本（external_key 相同、to_id 不同）：
+                // 优先命中所属 Agent 的副本；本接收者无副本时回退全局外部键反查。
+                // 回退的两种合法来源：机器人出站消息（to_id 是用户，只能全局命中）；
+                // 「回复 A 的消息但 @ 了 B」——同一飞书话题链跨 Agent 共享上文（群
+                // 消息本身公开），链不因 B 没有 M1 副本而断开。
+                let lookup = match to_agent_id.as_deref() {
+                    Some(agent_id) => match self
+                        .message_dao
+                        .find_id_by_external_key_for_recipient(ctx.clone(), &key, agent_id)
+                        .await
+                    {
+                        Ok(Some(id)) => Ok(Some(id)),
+                        Ok(None) => {
+                            self.message_dao
+                                .find_id_by_external_key(ctx.clone(), &key)
+                                .await
+                        }
+                        Err(e) => Err(e),
+                    },
+                    None => {
+                        self.message_dao
+                            .find_id_by_external_key(ctx.clone(), &key)
+                            .await
+                    }
+                };
+                match lookup {
                     Ok(internal_id) => internal_id,
                     Err(e) => {
                         // 反查失败不阻断入站，仅降级为不挂链
@@ -622,9 +650,11 @@ impl LarkDalImpl {
         };
 
         // 5.5 task_id 继承：命中消息链时，取直接父消息的 task_id 作为本条消息的
-        //     任务归属（同一消息链大概率属同一任务）。reply_to_id 已是反查到的父
-        //     消息内部 ID，直接 find_by_id 取任务字段；查不到 / 查询失败均降级
-        //     为「不继承」，不阻断入站（与消息链反查的降级口径一致）。
+        //     任务归属（同一消息链大概率属同一任务）。父消息可能是共享话题链上
+        //     另一 Agent 的副本（见第 5 步回退），按「同一话题属同一任务」照常继承。
+        //     reply_to_id 已是反查到的父消息内部 ID，直接 find_by_id 取任务字段；
+        //     查不到 / 查询失败均降级为「不继承」，不阻断入站（与消息链反查的降级
+        //     口径一致）。
         let inherited_task_id = match reply_to_id.as_deref() {
             Some(parent_id) => match self.message_dao.find_by_id(ctx.clone(), parent_id).await {
                 Ok(parent) => resolve_inherited_task_id(
