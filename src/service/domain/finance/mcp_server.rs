@@ -50,6 +50,15 @@ impl McpServerManage for FinanceDomainImpl {
             .collect())
     }
 
+    /// 列出全部 MCP Server（原始配置，仅供 seed 导出）
+    async fn list_mcp_servers_for_export(&self, ctx: RequestContext) -> Result<Vec<McpServer>> {
+        Ok(self
+            .mcp_server_dal
+            .query(ctx, McpServerQuery::default())
+            .await?
+            .items)
+    }
+
     /// 更新 MCP Server
     async fn update_mcp_server(&self, ctx: RequestContext, server: &McpServer) -> Result<()> {
         let mut server_to_update = server.clone();

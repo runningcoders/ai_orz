@@ -35,8 +35,9 @@ pub struct SeedLoadTask {
 }
 
 impl SeedLoadTask {
-    /// 导入阶段：用户(1) + Provider(2) + Agent(3) + Skill(4) + 词表注入(5)
-    const TOTAL_STEPS: usize = 5;
+    /// 导入阶段：用户(1) + Provider(2) + Agent(3) + Skill(4) + 词表(5)
+    /// + 策略(6) + MCP(7) + 工具与绑定(8) + 渠道(9)
+    const TOTAL_STEPS: usize = 10;
 
     /// 创建新的导入任务对象（状态为 Pending，等待 registry spawn 后执行）
     pub fn new(ctx: RequestContext, params: LoadSeedRequest) -> Self {
@@ -124,7 +125,7 @@ impl BackgroundTask for SeedLoadTask {
 impl SeedLoadTask {
     /// 执行导入步骤（从原 load_seed handler 迁移逻辑）
     ///
-    /// 读文件 → 解析快照 → 调用 apply_snapshot_to_db_with_progress（进度回调更新 step 1-4）
+    /// 读文件 → 解析快照 → 调用 apply_snapshot_to_db_with_progress（进度回调更新 step 1-10）
     async fn run_steps(&self) -> Result<LoadSeedResponse> {
         let ctx = self.ctx.clone();
         let params = self.params.clone();
@@ -137,13 +138,15 @@ impl SeedLoadTask {
         // 快照是压缩包：拆出主文件元信息 + 各技能包
         let (snapshot, packages) = crate::service::domain::system::seed::bundle::read_bundle(&raw)?;
 
-        // Step 1-4: 应用到 DB（进度回调更新 current_step；DryRun 在 step 1 完成）
+        // Step 1-10: 应用到 DB（进度回调更新 current_step；DryRun 在 step 1 完成）
         super::apply_snapshot_to_db_with_progress(
             ctx,
             &snapshot,
             params.strategy,
             &params.sensitive_values,
             &packages,
+            // 文件导入 = 还原：按快照覆盖已有实体与组织资料
+            super::SeedApplyMode::Restore,
             &|step, msg| self.set_step(step, msg),
         )
         .await

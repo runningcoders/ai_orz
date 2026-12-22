@@ -72,6 +72,10 @@ static EMBEDDED_SKILL_FILES: &[(&str, &str)] = &[
         "skills/GAME_ONBOARDING_GUIDE/skill.md",
         include_str!("skills/GAME_ONBOARDING_GUIDE/skill.md"),
     ),
+    (
+        "skills/PENGUIN_SQUAD_COLLABORATION/skill.md",
+        include_str!("skills/PENGUIN_SQUAD_COLLABORATION/skill.md"),
+    ),
 ];
 
 /// 全部内嵌技能文件条目（`(相对路径, 文件内容)`）
@@ -80,6 +84,49 @@ static EMBEDDED_SKILL_FILES: &[(&str, &str)] = &[
 /// 可读可 diff，产物不入库，包格式与导出快照一致。
 pub fn embedded_skill_files() -> &'static [(&'static str, &'static str)] {
     EMBEDDED_SKILL_FILES
+}
+
+/// 内嵌 Agent 档案路径前缀（`agents/<Agent ID>/<包内相对路径>`）
+pub const AGENT_REF_PREFIX: &str = "agents/";
+
+/// 内嵌的预置 Agent 档案文件注册表
+///
+/// 只嵌 `profile.md`：`## 灵魂设定` 与 `## 示例对话` 两节在加载时抽出来做 soul，
+/// 其余节（决策链 / 禁区 / 原型）留在文件里供人读，不进 Prompt。
+static EMBEDDED_AGENT_FILES: &[(&str, &str)] = &[
+    (
+        "agents/TEMPLATE_RECEPTION_AGENT/profile.md",
+        include_str!("agents/TEMPLATE_RECEPTION_AGENT/profile.md"),
+    ),
+    (
+        "agents/TEMPLATE_HR_AGENT/profile.md",
+        include_str!("agents/TEMPLATE_HR_AGENT/profile.md"),
+    ),
+    (
+        "agents/TEMPLATE_KNOWLEDGE_GRAPH_AGENT/profile.md",
+        include_str!("agents/TEMPLATE_KNOWLEDGE_GRAPH_AGENT/profile.md"),
+    ),
+    (
+        "agents/TEMPLATE_SKIPPER_AGENT/profile.md",
+        include_str!("agents/TEMPLATE_SKIPPER_AGENT/profile.md"),
+    ),
+    (
+        "agents/TEMPLATE_KOWALSKI_AGENT/profile.md",
+        include_str!("agents/TEMPLATE_KOWALSKI_AGENT/profile.md"),
+    ),
+    (
+        "agents/TEMPLATE_RICO_AGENT/profile.md",
+        include_str!("agents/TEMPLATE_RICO_AGENT/profile.md"),
+    ),
+    (
+        "agents/TEMPLATE_PRIVATE_AGENT/profile.md",
+        include_str!("agents/TEMPLATE_PRIVATE_AGENT/profile.md"),
+    ),
+];
+
+/// 全部内嵌 Agent 档案条目（`(相对路径, 文件内容)`）
+pub fn embedded_agent_files() -> &'static [(&'static str, &'static str)] {
+    EMBEDDED_AGENT_FILES
 }
 
 #[cfg(test)]
@@ -108,6 +155,7 @@ mod tests {
             ("TEMPLATE_PROBLEM_SOLVING", Some("问题求解策略")),
             ("TEMPLATE_SCHEDULE_MANAGEMENT", Some("日程管理")),
             ("GAME_ONBOARDING_GUIDE", Some("游戏接入指南")),
+            ("PENGUIN_SQUAD_COLLABORATION", Some("企鹅小队专属技能")),
         ];
 
         for (skill_id, marker) in markers {

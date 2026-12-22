@@ -771,6 +771,16 @@ pub trait McpServerManage: Send + Sync {
         ctx: RequestContext,
     ) -> Result<Vec<crate::models::mcp_server::McpServer>>;
 
+    /// 列出全部 MCP Server（**原始连接配置，不做管理面脱敏**）
+    ///
+    /// 唯一用途：seed 快照导出。跨机器迁移必须带走真实 URL（管理面那份被替换成
+    /// `[REDACTED]` 的配置导过去会连不通）；凭据本体在用户凭证库，不在此列。
+    /// 管理面展示一律走 `list_mcp_servers` / `query_mcp_servers`（脱敏版）。
+    async fn list_mcp_servers_for_export(
+        &self,
+        ctx: RequestContext,
+    ) -> Result<Vec<crate::models::mcp_server::McpServer>>;
+
     /// 更新 MCP Server
     async fn update_mcp_server(
         &self,

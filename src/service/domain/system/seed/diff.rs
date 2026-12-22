@@ -22,6 +22,35 @@ pub fn diff_snapshots(base: &SeedSnapshot, target: &SeedSnapshot) -> SeedDiff {
     let agents = diff_vec(&base.agents, &target.agents, &mut summary, |a| a.id.clone());
     let skills = diff_vec(&base.skills, &target.skills, &mut summary, |s| s.id.clone());
     let ontology = diff_ontology(&base.ontology, &target.ontology, &mut summary);
+    // 新增段位：策略名是 `Ref(name)` 的引用键；工具/绑定/渠道按 ID（绑定按 agent×tool 复合键）
+    let policy_definitions = diff_vec(
+        &base.policy.definitions,
+        &target.policy.definitions,
+        &mut summary,
+        |d| d.name.clone(),
+    );
+    let policy_fragments = diff_vec(
+        &base.policy.fragments,
+        &target.policy.fragments,
+        &mut summary,
+        |f| f.name.clone(),
+    );
+    let policy_sets = diff_vec(&base.policy.sets, &target.policy.sets, &mut summary, |s| {
+        s.name.clone()
+    });
+    let mcp_servers = diff_vec(&base.mcp_servers, &target.mcp_servers, &mut summary, |m| {
+        m.id.clone()
+    });
+    let tools = diff_vec(&base.tools, &target.tools, &mut summary, |t| t.id.clone());
+    let agent_tools = diff_vec(&base.agent_tools, &target.agent_tools, &mut summary, |b| {
+        format!("{}:{}", b.agent_id, b.tool_id)
+    });
+    let message_channels = diff_vec(
+        &base.message_channels,
+        &target.message_channels,
+        &mut summary,
+        |c| c.id.clone(),
+    );
 
     SeedDiff {
         meta: DiffMeta {
@@ -37,6 +66,13 @@ pub fn diff_snapshots(base: &SeedSnapshot, target: &SeedSnapshot) -> SeedDiff {
         agents,
         skills,
         ontology,
+        policy_definitions,
+        policy_fragments,
+        policy_sets,
+        mcp_servers,
+        tools,
+        agent_tools,
+        message_channels,
     }
 }
 
@@ -303,7 +339,13 @@ pub fn resolve_password(
         PENDING_INPUT => {
             let key = format!("user:{}:password", user_id);
             match sensitive_values.get(&key) {
-                Some(v) => Ok(v.clone()),
+                // 空串视为未填（前端输入后删空会留下空串）：已存在用户沿用现有密码哈希，
+                // 避免一次导入把已有账号密码覆盖成空密码；新建且无现值时保留空串交上层处理
+                Some(v) if !v.trim().is_empty() => Ok(v.clone()),
+                Some(v) => Ok(current_password_hash
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| v.clone())),
                 None => current_password_hash
                     .map(str::to_string)
                     .ok_or_else(|| format!("缺少密码: {} (目标环境无此用户，必须提供)", key)),
@@ -334,7 +376,13 @@ pub fn resolve_api_key(
         PENDING_INPUT => {
             let key = format!("model_provider:{}:api_key", provider_id);
             match sensitive_values.get(&key) {
-                Some(v) => Ok(v.clone()),
+                // 空串视为未填：已存在 Provider 沿用现有 API Key，避免被空值覆盖；
+                // 新建且无现值时保留空串（如模板占位 Provider 的空 key 场景）
+                Some(v) if !v.trim().is_empty() => Ok(v.clone()),
+                Some(v) => Ok(current_api_key
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| v.clone())),
                 None => current_api_key.map(str::to_string).ok_or_else(|| {
                     format!("缺少 API Key: {} (目标环境无此 Provider，必须提供)", key)
                 }),
@@ -347,5 +395,33 @@ pub fn resolve_api_key(
             )
         }),
         _ => Err(format!("未知占位符: {}", ref_value)),
+    }
+}
+
+/// 解析消息渠道密钥占位符（纯函数）
+///
+/// 渠道密钥（webhook token / secret / slack bot token）与用户密码、模型 API Key
+/// 不同：它只是「出站可选增强」，缺了不该阻断整份快照导入（否则迁移一个带 N 个
+/// 渠道的环境要先集齐 N 个令牌）。因此取值顺序为：
+/// 调用方补填 → 目标环境已有渠道的现值 → 缺失（None，导入后到渠道页补填）。
+///
+/// - `ref_value` 为空串：源环境本就没有该密钥 → `None`
+/// - `PENDING_INPUT`：已脱敏，按上述顺序解析
+/// - 其他字面值：原样使用（兼容在快照里直接改写密钥的场景）
+pub fn resolve_channel_secret(
+    ref_value: &str,
+    channel_id: &str,
+    field: &str,
+    sensitive_values: &HashMap<String, String>,
+    current: Option<&str>,
+) -> Option<String> {
+    match ref_value {
+        "" => None,
+        PENDING_INPUT => sensitive_values
+            .get(&format!("message_channel:{}:{}", channel_id, field))
+            .filter(|v| !v.trim().is_empty())
+            .cloned()
+            .or_else(|| current.filter(|v| !v.is_empty()).map(str::to_string)),
+        literal => Some(literal.to_string()),
     }
 }
