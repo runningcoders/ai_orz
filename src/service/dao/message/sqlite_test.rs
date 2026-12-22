@@ -515,6 +515,66 @@ async fn test_set_and_find_external_key(pool: SqlitePool) -> Result<()> {
     Ok(())
 }
 
+/// 同一外部消息按接收者反查：同 external_key 不同 to_id 各命中自己的副本
+/// （飞书群里同时 @ 多个 Agent 时，同一消息按接收者各落一份）。
+#[sqlx::test(migrations = "./migrations")]
+async fn test_find_external_key_scoped_by_recipient(pool: SqlitePool) -> Result<()> {
+    let (message_dao, ctx) = init_test_env(pool);
+
+    let make_msg = |id: &str, to_id: &str| {
+        MessagePo::new(
+            id.to_string(),
+            None,
+            None,
+            "user-001".to_string(),
+            to_id.to_string(),
+            MessageRole::User,
+            MessageRole::Agent,
+            MessageType::Text,
+            "群里同时 @ 两个 Agent".to_string(),
+            None,
+            FileMeta::new("".to_string(), "".to_string(), 0),
+            None,
+            None,
+            None,
+            "test-user".to_string(),
+        )
+    };
+    let msg_a = make_msg("msg-copy-a", "agent-1");
+    let msg_b = make_msg("msg-copy-b", "agent-2");
+    message_dao.insert(ctx.clone(), &msg_a).await?;
+    message_dao.insert(ctx.clone(), &msg_b).await?;
+    message_dao
+        .set_external_key(ctx.clone(), &msg_a.id, "lark:om_multi")
+        .await?;
+    message_dao
+        .set_external_key(ctx.clone(), &msg_b.id, "lark:om_multi")
+        .await?;
+
+    // 每个接收者只命中自己的副本，互不串号
+    assert_eq!(
+        message_dao
+            .find_id_by_external_key_for_recipient(ctx.clone(), "lark:om_multi", "agent-1")
+            .await?,
+        Some(msg_a.id.clone())
+    );
+    assert_eq!(
+        message_dao
+            .find_id_by_external_key_for_recipient(ctx.clone(), "lark:om_multi", "agent-2")
+            .await?,
+        Some(msg_b.id.clone())
+    );
+    // 未投递过的接收者未命中
+    assert_eq!(
+        message_dao
+            .find_id_by_external_key_for_recipient(ctx.clone(), "lark:om_multi", "agent-3")
+            .await?,
+        None
+    );
+
+    Ok(())
+}
+
 /// 测试话题键随消息落库并可按 ID 读回（飞书话题贯通）
 #[sqlx::test(migrations = "./migrations")]
 async fn test_insert_and_find_thread_id(pool: SqlitePool) -> Result<()> {

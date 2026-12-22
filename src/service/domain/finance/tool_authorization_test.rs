@@ -207,6 +207,15 @@ mod tests {
             unimplemented!("本测试不需要")
         }
 
+        async fn find_id_by_external_key_for_recipient(
+            &self,
+            _ctx: RequestContext,
+            _k: &str,
+            _to_id: &str,
+        ) -> Result<Option<String>> {
+            unimplemented!("本测试不需要")
+        }
+
         async fn has_unfinished_message_for_task(
             &self,
             _ctx: RequestContext,

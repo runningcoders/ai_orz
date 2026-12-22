@@ -1269,8 +1269,7 @@ impl MessageConsumer {
                         .map(|_| ()),
 
                     MessageRole::Agent => {
-                        let sent = self
-                            .message_domain
+                        self.message_domain
                             .delivery()
                             .send_to_agent(
                                 ctx.clone(),
@@ -1289,38 +1288,8 @@ impl MessageConsumer {
                             )
                             .await?;
 
-                        // 项目群投影：把这条站内 Agent→Agent 消息镜像一份到项目群渠道，
-                        // 供 IM 侧展示（A、B 两个 bot 在同一群里对话）。仅入口带 project_id
-                        // 时尝试；发送方 Agent 没配项目渠道时 deliver_projection 内部跳过。
-                        // 投影失败只告警，不阻塞已完成的站内投递（业务消息是事实源）。
-                        if let Some(pid) = project_id {
-                            match self
-                                .message_domain
-                                .delivery()
-                                .deliver_projection(ctx.clone(), &sent, agent_id, pid)
-                                .await
-                            {
-                                Ok(result) if result.success == 0 => {
-                                    sys_debug!(
-                                        "projection skipped or failed: message={} project={} (agent {} 可能未配置项目群渠道)",
-                                        sent.po.id,
-                                        pid,
-                                        agent_id
-                                    );
-                                }
-                                Err(e) => {
-                                    log_warn!(
-                                        &ctx,
-                                        "handle_agent_message",
-                                        "项目群投影失败（不阻塞主链路）: message={} project={} err={}",
-                                        sent.po.id,
-                                        pid,
-                                        e
-                                    );
-                                }
-                                _ => {}
-                            }
-                        }
+                        // 群投影已统一收口在 send_to_agent 内（覆盖自动回发、收口知会、
+                        // 工具主动发消息等所有 A→B 来源），此处不再重复投递。
                         Ok(())
                     }
 

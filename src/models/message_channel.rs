@@ -199,7 +199,7 @@ impl MessageChannelPo {
 }
 
 /// 渠道配置结构体（对应 config_json 字段）
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ChannelConfig {
     // 飞书配置
     /// 飞书凭证引用 ID（指向 user_credentials 表凭证行 ID）

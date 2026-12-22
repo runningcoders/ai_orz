@@ -8,7 +8,7 @@ use dioxus::prelude::*;
 use crate::components::hud::StatReadout;
 use crate::components::workspace_graph::WorkspaceView;
 use crate::hooks::use_workspace_data::WorkspaceData;
-use crate::utils::{in_project_context, is_from_me};
+use crate::utils::{in_project_context, is_from_me, request_scope};
 use common::api::MessageListItem;
 
 /// Project 状态标签：转发公共映射，避免与 status.rs 各维护一份文案。
@@ -105,14 +105,14 @@ pub const WORKSPACE_CHAT_SCROLL_ID: &str = "workspace-chat-scroll";
 /// 历史首屏 / 上拉翻页 / SSE 实时推送三条链路**必须同一口径**，否则会出现
 /// 「实时推来的看得见、一刷新就没了」。收口成一个函数就是为了杜绝这种漂移。
 ///
-/// - `agent_id = Some`（Agent 私聊）：唯一「按人收窄」的视图，且是**严格双向** ——
-///   只留「我→该 Agent」与「该 Agent→我」，与 1v1 私聊语义一致。中间那些
-///   （其他用户→该 Agent、该 Agent→其他用户、Agent 间横向派发）都是干扰项，
-///   属于项目 / 默认对话该看的，不在这里出现。
-/// - 其余按 `project_id` 判定：项目会话（ProjectDetail / TaskDetail）展示项目内
-///   **全部**往来（含 Agent 之间的横向交流，用户是旁听者 —— ⚠️ 不可按项目 owner
-///   收窄，那正是「刷新即丢失」的成因）；Global（`None`）收敛为「只显示无 project
-///   的默认对话」
+/// - `agent_id = Some`（1v1 私聊：AgentDetail 点选的 Agent / Global 前台接待 Agent）：
+///   **严格双向**且**跨所有项目上下文** —— 只留「我→该 Agent」与「该 Agent→我」，
+///   与 1v1 私聊语义一致。中间那些（其他用户→该 Agent、该 Agent→其他用户、
+///   Agent 间横向派发）都是干扰项，属于项目会话该看的，不在这里出现。
+///   退出项目上下文回到 Global 时，之前在上下文下与该 Agent 的对话因此不会消失。
+/// - `agent_id = None`：只剩专注的项目会话（ProjectDetail / TaskDetail），按
+///   `project_id` 展示项目内**全部**往来（含 Agent 之间的横向交流，用户是旁听者
+///   —— ⚠️ 不可按项目 owner 收窄，那正是「刷新即丢失」的成因）
 ///
 /// ⚠️ `user_id` 未就绪（auth 尚未回填）时退回旧的「与 Agent 相关」宽松口径，
 /// 避免首屏把该 Agent 的消息全滤成空。乐观消息（占位发送者）由 [`is_from_me`] 归一。
@@ -145,20 +145,41 @@ pub fn filter_in_context(
         .collect()
 }
 
-/// 仅在 Agent 私聊视图下才把收件人当作过滤条件
+/// 1V1 私聊视图的「目标 Agent」过滤条件（见 `message_in_context`）
 ///
-/// ⚠️ 项目会话的 `to_agent_id` 也是 `Some`（项目 owner / PMO），直接拿去当过滤器
-/// 会把 Agent 之间的横向交流全滤掉 —— 这里显式只在 AgentDetail 生效。
-pub fn context_agent_filter(view: &WorkspaceView, to_agent_id: Option<String>) -> Option<String> {
+/// - `AgentDetail`：点选的 Agent
+/// - `Global`：当前前台接待 Agent —— 无上下文的默认对话也是与接待 Agent 的 1v1，
+///   不该被上下文切碎；跨所有项目上下文展示「我 ↔ 接待 Agent」的全部交流
+/// - 项目 / 任务会话：返回 `None`，按 `project_id` 收敛（它们的 `to_agent_id`
+///   也是 Some=项目 owner / PMO，按人收窄会把 Agent 横向交流全滤掉）
+pub fn context_agent_filter(
+    view: &WorkspaceView,
+    to_agent_id: Option<String>,
+    reception_agent_id: Option<&str>,
+) -> Option<String> {
     match view {
         WorkspaceView::AgentDetail(_) => to_agent_id,
+        WorkspaceView::Global => reception_agent_id.map(str::to_string),
         _ => None,
     }
 }
 
-/// Agent 私聊的「双向参与者」请求参数（逗号分隔单键，GET query 不支持重复键）。
+/// 请求侧 `project_id`：1V1 私聊跨所有上下文（不按项目收窄），专注上下文才只看该上下文。
 ///
-/// 只在 AgentDetail 且 user_id / agent_id 都就绪时给出 `我,目标Agent`，
+/// 与 `context_agent_filter` 联动：`agent_only` 就绪即当前是 1V1 私聊，传 `None`
+/// 让后端拉全部项目下「我 ↔ 目标 Agent」的双向记录；否则沿用 `request_scope`
+/// （默认对话哨兵 / 项目 id）—— 接待 Agent 尚未加载时保持原口径，不拉回全组织消息。
+pub fn request_project_scope(agent_only: Option<&str>, project_id: Option<&str>) -> Option<String> {
+    if agent_only.is_some() {
+        None
+    } else {
+        request_scope(project_id)
+    }
+}
+
+/// 1V1 私聊的「双向参与者」请求参数（逗号分隔单键，GET query 不支持重复键）。
+///
+/// Global / AgentDetail 且 user_id / agent_id 都就绪时给出 `我,目标Agent`，
 /// 让后端在 SQL 层就收窄成严格双向私聊（见 `ListMessagesRequest::participants`）。
 /// ⚠️ auth 未就绪时宁可返回 `None`（不过滤、由前端降级宽松口径），
 /// 也不能只带一侧 ID —— 双向 AND 会把整个 1v1 流滤空导致白屏。
@@ -167,7 +188,8 @@ pub fn private_chat_participants(
     agent_id: Option<&str>,
     user_id: &str,
 ) -> Option<String> {
-    if !matches!(view, WorkspaceView::AgentDetail(_)) || user_id.is_empty() {
+    if !matches!(view, WorkspaceView::Global | WorkspaceView::AgentDetail(_)) || user_id.is_empty()
+    {
         return None;
     }
     agent_id.map(|aid| format!("{user_id},{aid}"))
@@ -380,15 +402,66 @@ mod tests {
             private_chat_participants(&agent_view, Some("a1"), "u1").as_deref(),
             Some("u1,a1")
         );
-        // 非 Agent 视图（项目 / 默认对话）→ 不给，走后端各自的隔离口径
+        // Global（默认对话 = 与接待 Agent 的 1v1）同样按双向参与者收窄
         assert_eq!(
-            private_chat_participants(&WorkspaceView::Global, Some("a1"), "u1"),
+            private_chat_participants(&WorkspaceView::Global, Some("a1"), "u1").as_deref(),
+            Some("u1,a1")
+        );
+        // 项目会话 → 不给，走后端 project_id 隔离口径
+        assert_eq!(
+            private_chat_participants(
+                &WorkspaceView::ProjectDetail("p1".to_string()),
+                Some("a1"),
+                "u1"
+            ),
             None
         );
         // user_id 未就绪 → 宁可不过滤（前端降级），不能只带 agent_id 把双向滤空
         assert_eq!(private_chat_participants(&agent_view, Some("a1"), ""), None);
         // agent_id 未就绪 → 同样不给
         assert_eq!(private_chat_participants(&agent_view, None, "u1"), None);
+    }
+
+    #[test]
+    fn global_private_chat_spans_all_project_contexts() {
+        // 回归：无上下文（Global）是与当前接待 Agent 的 1v1，必须跨所有项目上下文
+        // 保留「我 ↔ 接待 Agent」的交流，退出项目上下文时消息不能突然消失。
+        assert_eq!(
+            context_agent_filter(&WorkspaceView::Global, None, Some("reception")),
+            Some("reception".to_string())
+        );
+        // 项目会话仍按 project_id 收敛，不按人收窄
+        assert_eq!(
+            context_agent_filter(
+                &WorkspaceView::ProjectDetail("p1".to_string()),
+                Some("pmo".to_string()),
+                Some("reception")
+            ),
+            None
+        );
+        // 1v1 私聊请求侧不按项目过滤；专注上下文才按项目过滤
+        assert_eq!(request_project_scope(Some("reception"), None), None);
+        assert_eq!(
+            request_project_scope(None, Some("p1")),
+            Some("p1".to_string())
+        );
+        assert_eq!(
+            request_project_scope(None, None),
+            Some(common::constants::message::DEFAULT_CONVERSATION_PROJECT_ID.to_string())
+        );
+
+        let mut in_project = msg("u1", 0, "reception", 1);
+        in_project.project_id = Some("p1".to_string());
+        assert!(
+            message_in_context(&in_project, None, Some("reception"), "u1"),
+            "带 project_id 的「我→接待 Agent」消息在无上下文 1v1 中必须可见"
+        );
+        let mut project_reply = msg("reception", 1, "u1", 0);
+        project_reply.project_id = Some("p1".to_string());
+        assert!(
+            message_in_context(&project_reply, None, Some("reception"), "u1"),
+            "带 project_id 的「接待 Agent→我」消息在无上下文 1v1 中必须可见"
+        );
     }
 
     #[test]

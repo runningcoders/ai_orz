@@ -34,8 +34,9 @@ pub struct SeedApplyDefaultTask {
 }
 
 impl SeedApplyDefaultTask {
-    /// 导入阶段：用户(1) + Provider(2) + Agent(3) + Skill(4) + 词表注入(5)
-    const TOTAL_STEPS: usize = 5;
+    /// 导入阶段：用户(1) + Provider(2) + Agent(3) + Skill(4) + 词表(5)
+    /// + 策略(6) + MCP(7) + 工具与绑定(8) + 渠道(9)（与 load 同一编排）
+    const TOTAL_STEPS: usize = 10;
 
     /// 创建新的应用默认模板任务对象（状态为 Pending，等待 registry spawn 后执行）
     pub fn new(ctx: RequestContext, params: ApplyDefaultSeedRequest) -> Self {
@@ -132,7 +133,7 @@ impl SeedApplyDefaultTask {
         *self.step_message.lock().unwrap() = "正在加载默认模板".to_string();
         let snapshot = crate::service::domain::system::seed::default::embedded_default_snapshot();
 
-        // Step 1-4: 应用到 DB（进度回调更新 current_step；DryRun 在 step 1 完成）
+        // Step 1-10: 应用到 DB（进度回调更新 current_step；DryRun 在 step 1 完成）
         // 技能包由编译期内嵌的技能正文在运行时打成，与导出快照同格式
         let packages =
             crate::service::domain::system::seed::default::embedded_default_skill_packages();
@@ -142,6 +143,8 @@ impl SeedApplyDefaultTask {
             params.strategy,
             &params.sensitive_values,
             packages,
+            // 模板只补业务实体：不改组织资料，也不覆盖已有 Agent 的模型/状态/运行配置
+            super::SeedApplyMode::ApplyTemplate,
             &|step, msg| self.set_step(step, msg),
         )
         .await

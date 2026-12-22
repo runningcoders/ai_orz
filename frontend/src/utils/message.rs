@@ -315,20 +315,23 @@ pub fn in_project_context(msg: &MessageListItem, project_id: Option<&str>) -> bo
     }
 }
 
-/// 把内部对话上下文（`None` = 默认对话）翻译成**请求侧**的 `project_id` 取值
+/// 把内部对话上下文（`None` = 无项目）翻译成**请求侧**的 `project_id` 取值
 ///
 /// 后端 `project_id = None` 的语义是「不限制该条件 / 返回全部消息」，只有传
 /// [`DEFAULT_CONVERSATION_PROJECT_ID`](common::constants::message::DEFAULT_CONVERSATION_PROJECT_ID)
-/// 哨兵值才会被精确翻译成 `project_id IS NULL`。所以默认对话在发请求前必须翻一刀，
-/// 否则拉回来的是全组织消息、只能靠前端过滤，`total` / `has_more` 会失真，
-/// 一页被滤空还会让上拉卡在原地翻不到更早的历史。
+/// 哨兵值才会被精确翻译成 `project_id IS NULL`。
 ///
-/// ⚠️ 只对**默认对话**用。Agent 私聊的 `None` 含义是「不过滤 / 全部消息」——
-/// 它没有项目域、另按 to/from 收窄，套用本函数会把带 `project_id` 的私聊消息丢掉。
+/// ⚠️ **1V1 私聊不可用本函数**：工作台的 AgentDetail（点选 Agent）与 Global
+/// （无上下文 = 与前台接待 Agent 的私聊）都应跨所有项目上下文拉「我 ↔ 目标 Agent」
+/// 的双向记录，请求侧必须保持 `None` 并由 `participants` 收窄（统一收口在
+/// `pages::workspace::helpers::request_project_scope`）。套用本函数会把带
+/// `project_id` 的私聊消息丢掉，表现为「退出上下文后之前聊过的话突然消失」。
+/// 本函数只用于专注的项目会话（原样透传 `Some(pid)`）以及 1V1 目标 Agent
+/// 尚未就绪时的保守降级（哨兵 = 与我相关的无项目消息）。
 ///
 /// ⚠️ 后端对哨兵还会额外按归属用户收窄（`list_messages` 注入 `root_user_id = ctx.uid()`）：
-/// 默认对话现在是「与我相关的无项目消息」集合，不再把同组织其他人的无项目消息拉回来。
-/// 项目会话与 Agent 私聊（`None`）不受该收窄影响。
+/// 降级态是「与我相关的无项目消息」集合，不再把同组织其他人的无项目消息拉回来。
+/// 项目会话与 1V1 私聊（`None`）不受该收窄影响。
 ///
 /// ⚠️ 前端内部状态（`selected_project` / `chat_project_id`）的 `None` 语义**不变**：
 /// `mention_kinds_for`、`is_project_mode` 等都靠 `is_some()` 判定「是否项目会话」，

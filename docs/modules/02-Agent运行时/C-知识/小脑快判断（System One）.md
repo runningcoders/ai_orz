@@ -488,3 +488,15 @@ result   = base.offset_with_headroom(delta, 50)        （最终下发值）
 4. 新轮 deliberate 读到 verdict=Pending ⇒ 重新判一次并覆盖 verdict（`Selected(new)` 直接落，不与 carried 比大小——新判定已含旧输入+新输入）。discover / 图内 compact 继续复用这一轮的新值。
 **边界**：compact 回环、supplement 回 prepare 仍属同一轮，强度照旧复用；意图阶段永远只读 carried、不复用 verdict；`carried` 只影响审题、绝不参与执行阶段的新旧取舍。题型、折算、Provider 能力开关、Reflex 各判各的，均不动。
 **验证**：`thinking_strength_tests` 新增 5 条护栏（Selected 结转+重置、新判定低于 carried 仍覆盖、Degraded 清空、Pending 保留、intent_strength 取大）；全量门禁见当日工作日志。
+
+---
+
+### 更新摘要（2026-12-21，awaken 思考强度改由意图识别直出推荐偏移）【现行口径】
+**主题**：主思考链（awaken）不再在意图识别之后额外调用小脑判强度——`IntentAnalyze` 已读完输入、前序消息与检索结果，直接在 `IntentAnalysis` JSON 里给出 `thinking_intensity_offset`（-50..+50 相对配置基准的推荐偏移），`resolve_thinking_strength` 按剩余空间折算成最终下发值并写入 `StrengthSlot`，同轮 deliberate / discover / compact / summary 全量复用。
+**关键变更**：
+1. `src/models/intent_analysis.rs`——新增字段 `thinking_intensity_offset: i32`（`serde(default)`，缺省 0）；删除由 `intent_type` / `confidence` 推导偏移的确定性启发式方法（那只是「意图类型分流」，不是真正的强度推荐）。
+2. `src/service/dal/agent/builder/default.rs`——意图 Prompt 字段说明 / 示例 JSON / 增量修订合并协议补 `thinking_intensity_offset`（0 = 与配置基准相当；刻度比照小脑 11 档压缩为 -50/-30/-10/+10/+30/+40/+50 语义锚点；复杂多步取正、简单闲聊取负、拿不准填 0，直答填 0；「按基准剩余空间折算后直接下发」）。同时在静态 SOP 之后、增量修订之前渲染【思考强度配置基准】区块（基准分 + 向上/向下可调空间），基准由 `PromptBuilder::set_thinking_intensity_base` 在 `RuntimeDomainImpl::prompt_builder()` 唯一工厂从 `agent.brain` 注入（`FlatPromptBuilder` 显式转发；未装配大脑跳过不猜）。
+3. `src/service/domain/runtime/think_loop.rs`——`resolve_thinking_strength` 新增 `Awaken` 分支：槽位 `Pending` 时用意图推荐偏移经 `strength_from_offset`（`offset_with_headroom(base, offset, 50)`）折算并写 `Selected`，不再调用 `thinking_strength::select`；`Reflex`（无意图阶段）与独立 `Summary`/`Compact` 仍走小脑；`Settle` 仍走配置偏移兜底。
+4. `src/service/domain/runtime/legacy_awaken/nodes.rs`——`DeliberateNode` 直接读 `intent.thinking_intensity_offset`；`intent_analyze.rs` 宽容解析同步接该字段。
+**边界**：配置基准取值链（Agent → Provider → 50）、剩余空间折算、Provider 能力开关、`strength_fallback`（小脑降级/无槽兜底）均不动；`thinking_strength::select` 与 11 级偏移锚点保留给 Reflex 等场景；`IntentAnalyze` 自身仍不判小脑（首轮 base、回意图 `max(carried, base)`）。
+**验证**：`cargo check --all-targets`、`cargo clippy -D warnings`、`cargo fmt --check`、`inline-test-lint` 全绿；`models::intent_analysis` 2 passed、`thinking_strength`/`prompt_builder` 相关 97 passed、`legacy_awaken` 90 passed。

@@ -1671,6 +1671,64 @@ async fn test_send_to_user_inherits_parent_thread_id(pool: SqlitePool) {
     assert_eq!(reply.po.reply_to_id.as_deref(), Some(parent.po.id.as_str()));
 }
 
+/// 同一外部消息按接收者去重（飞书群里同时 @ 多个 Agent）：
+/// 同一 external_key 发给不同 Agent 各落一份副本；同一 Agent 重复投递仍被幂等吸收。
+#[sqlx::test]
+async fn test_send_to_agent_external_key_dedup_is_per_recipient(pool: SqlitePool) {
+    let (domain, ctx) = init_test_env(pool);
+
+    fn make_cmd(to_agent_id: &'static str) -> SendToAgentCommand<'static> {
+        SendToAgentCommand {
+            from_id: "user-1",
+            from_role: MessageRole::User,
+            to_agent_id,
+            content: "群里同时 @ 两个 Agent",
+            project_id: None,
+            task_id: None,
+            reply_to_id: None,
+            external: common::models::ExternalMessageContext {
+                external_key: Some("lark:om_multi_recipient".to_string()),
+                chat_id: Some("oc_group_1".to_string()),
+                ..Default::default()
+            },
+            attachment_ids: None,
+            message_type: MessageType::Text,
+        }
+    }
+
+    let a1 = domain
+        .delivery()
+        .send_to_agent(ctx.clone(), make_cmd("agent-1"))
+        .await
+        .unwrap();
+    let b1 = domain
+        .delivery()
+        .send_to_agent(ctx.clone(), make_cmd("agent-2"))
+        .await
+        .unwrap();
+
+    // 不同接收者各落一份副本，external_key 保持同一条外部消息的键
+    assert_ne!(a1.po.id, b1.po.id, "不同接收者应各落一份副本");
+    assert_eq!(a1.po.to_id, "agent-1");
+    assert_eq!(b1.po.to_id, "agent-2");
+    assert_eq!(
+        a1.po.external_key.as_deref(),
+        Some("lark:om_multi_recipient")
+    );
+    assert_eq!(
+        b1.po.external_key.as_deref(),
+        Some("lark:om_multi_recipient")
+    );
+
+    // 同一接收者重复投递 → 幂等返回既有消息，不重复落库
+    let a2 = domain
+        .delivery()
+        .send_to_agent(ctx.clone(), make_cmd("agent-1"))
+        .await
+        .unwrap();
+    assert_eq!(a2.po.id, a1.po.id);
+}
+
 /// 群消息落库：chat_id 与平台提及原始信息随入站消息存档；
 /// 出站回复继承父消息群会话键，供后续按群直发。
 #[sqlx::test]
@@ -2048,7 +2106,7 @@ async fn test_deliver_projection_skips_agent_without_project_channel(pool: Sqlit
     // 项目未绑定任何群会话 → 投影无目标群 → 空结果、不报错
     let result = domain
         .delivery()
-        .deliver_projection(ctx.clone(), &message, "agent-A", "proj-a")
+        .deliver_projection(ctx.clone(), &message, "agent-A", Some("proj-a"))
         .await
         .unwrap();
     assert_eq!(result.total, 0, "没绑群的项目不应投影");
@@ -2126,7 +2184,7 @@ async fn test_deliver_projection_targets_bound_group_channel(pool: SqlitePool) {
 
     let result = domain
         .delivery()
-        .deliver_projection(ctx.clone(), &message, "agent-A", "proj-a")
+        .deliver_projection(ctx.clone(), &message, "agent-A", Some("proj-a"))
         .await
         .unwrap();
     // 只投绑定群所属的一个渠道（Webhook 配置无效 → 失败，但被选中即证明定向生效）
@@ -2185,7 +2243,7 @@ async fn test_deliver_projection_ignores_p2p_binding(pool: SqlitePool) {
 
     let result = domain
         .delivery()
-        .deliver_projection(ctx.clone(), &message, "agent-A", "proj-p2p")
+        .deliver_projection(ctx.clone(), &message, "agent-A", Some("proj-p2p"))
         .await
         .unwrap();
     assert_eq!(result.total, 0, "p2p 会话不应作为项目群投影目标");
@@ -2409,7 +2467,7 @@ async fn test_deliver_projection_skips_when_sender_is_not_bound_agent(pool: Sqli
 
     let result = domain
         .delivery()
-        .deliver_projection(ctx.clone(), &message, "pm-agent", "proj-mismatch")
+        .deliver_projection(ctx.clone(), &message, "pm-agent", Some("proj-mismatch"))
         .await
         .unwrap();
     assert_eq!(result.total, 0, "产出方不是渠道绑定 Agent 时不应投影");
@@ -2567,7 +2625,7 @@ async fn test_deliver_projection_allows_when_sender_is_bound_agent(pool: SqliteP
 
     let result = domain
         .delivery()
-        .deliver_projection(ctx.clone(), &message, "reception-agent", "proj-match")
+        .deliver_projection(ctx.clone(), &message, "reception-agent", Some("proj-match"))
         .await
         .unwrap();
     assert_eq!(result.total, 1, "产出方就是渠道绑定 Agent 时应正常投影");
@@ -2655,4 +2713,437 @@ async fn test_deliver_message_routes_group_when_sender_is_bound_agent(pool: Sqli
         .unwrap();
     assert_eq!(result.total, 1, "产出方就是渠道绑定 Agent 时应走绑定群渠道");
     assert_eq!(result.details[0].channel_id, "reception-channel");
+}
+
+/// 群聊触发的协作消息（A→B / B→A 均走 send_to_agent）：无 reply_to_id 时用
+/// ctx.trigger_message_id() 补群上下文，但不动 reply_to_id / root_id 的消息链语义。
+#[sqlx::test]
+async fn test_send_to_agent_inherits_group_context_from_trigger(pool: SqlitePool) {
+    let (domain, ctx) = init_test_env(pool);
+    use crate::models::file::FileMeta;
+    use crate::models::message::Message;
+
+    let entry = Message::new_with_context(
+        "entry-group-msg".to_string(),
+        None,
+        None,
+        "user-1".to_string(),
+        "agent-1".to_string(),
+        MessageRole::User,
+        MessageRole::Agent,
+        MessageType::Text,
+        "@A 帮看下".to_string(),
+        None,
+        FileMeta::default(),
+        None,
+        None,
+        None,
+        "user-1".to_string(),
+    );
+    let mut entry_po = entry.po.clone();
+    entry_po.chat_id = Some("oc_source_group".to_string());
+    entry_po.thread_id = Some("om_thread_1".to_string());
+    crate::service::dal::message::dal()
+        .save_message(ctx.clone(), &Message::from_po(entry_po))
+        .await
+        .unwrap();
+
+    let trigger_ctx = ctx
+        .to_builder()
+        .trigger_message_id("entry-group-msg")
+        .build();
+    let sent = domain
+        .delivery()
+        .send_to_agent(
+            trigger_ctx,
+            SendToAgentCommand {
+                from_id: "agent-2",
+                from_role: MessageRole::Agent,
+                to_agent_id: "agent-1",
+                content: "B 帮补充一下",
+                project_id: None,
+                task_id: None,
+                reply_to_id: None,
+                external: Default::default(),
+                attachment_ids: None,
+                message_type: MessageType::Text,
+            },
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(sent.po.chat_id.as_deref(), Some("oc_source_group"));
+    assert_eq!(sent.po.thread_id.as_deref(), Some("om_thread_1"));
+    assert_eq!(sent.po.reply_to_id, None, "只补群上下文，不改消息链锚点");
+    assert_eq!(sent.po.root_id.as_deref(), Some(sent.po.id.as_str()));
+}
+
+/// Agent→Agent 群投影：来源群优先于项目绑定群，且遵守渠道 Agent 归属门闩
+/// （同群多 bot 时挑出本 Agent 自己的渠道，不借用其他 Agent 的 bot）。
+#[sqlx::test]
+async fn test_deliver_projection_prefers_source_group_over_project_binding(pool: SqlitePool) {
+    let (domain, ctx) = init_test_env(pool);
+    use crate::models::file::FileMeta;
+    use crate::models::message::Message;
+    use crate::models::message_channel::{ChannelConfig, MessageChannel, MessageChannelPo};
+    use crate::models::message_channel_conversation::MessageChannelConversationPo;
+    use common::enums::message_channel::ChannelType;
+
+    for (channel_id, agent_id) in [
+        ("src-channel", Some("agent-A")),
+        ("proj-channel", Some("agent-A")),
+        ("other-agent-channel", Some("agent-other")),
+    ] {
+        let po = MessageChannelPo::new(
+            channel_id.to_string(),
+            "org-projection".to_string(),
+            "owner-user".to_string(),
+            agent_id.map(str::to_string),
+            ChannelType::Webhook,
+            channel_id.to_string(),
+            Some("https://example.com/webhook".to_string()),
+            None,
+            None,
+            ChannelConfig::default(),
+            "owner-user".to_string(),
+        );
+        crate::service::dal::message_channel::dal()
+            .create_channel(ctx.clone(), &MessageChannel::from_po(po))
+            .await
+            .unwrap();
+    }
+
+    let dao = crate::service::dao::message_channel_conversation::dao();
+    // 来源群：同时有别的 Agent 的绑定（更新时间更晚）和本 Agent 的绑定
+    for (id, channel_id, updated_at) in [
+        ("conv-src-other", "other-agent-channel", 20),
+        ("conv-src-own", "src-channel", 10),
+    ] {
+        dao.upsert(
+            ctx.clone(),
+            &MessageChannelConversationPo {
+                id: id.to_string(),
+                channel_type: ChannelType::Lark,
+                external_app_id: "cli_test".to_string(),
+                external_tenant_key: "tenant_test".to_string(),
+                external_chat_id: "oc_source_group".to_string(),
+                channel_id: channel_id.to_string(),
+                project_id: None,
+                chat_type: "group".to_string(),
+                display_name: None,
+                created_at: 1,
+                updated_at,
+            },
+        )
+        .await
+        .unwrap();
+    }
+    // 项目绑定群：来源群缺失时才应命中
+    dao.upsert(
+        ctx.clone(),
+        &MessageChannelConversationPo {
+            id: "conv-proj-group".to_string(),
+            channel_type: ChannelType::Lark,
+            external_app_id: "cli_test".to_string(),
+            external_tenant_key: "tenant_test".to_string(),
+            external_chat_id: "oc_project_group".to_string(),
+            channel_id: "proj-channel".to_string(),
+            project_id: Some("proj-a".to_string()),
+            chat_type: "group".to_string(),
+            display_name: None,
+            created_at: 1,
+            updated_at: 1,
+        },
+    )
+    .await
+    .unwrap();
+
+    let mut message = Message::new_with_context(
+        "collab-msg".to_string(),
+        Some("proj-a".to_string()),
+        None,
+        "agent-A".to_string(),
+        "agent-B".to_string(),
+        MessageRole::Agent,
+        MessageRole::Agent,
+        MessageType::Text,
+        "A 给 B 的协作消息".to_string(),
+        None,
+        FileMeta::default(),
+        None,
+        None,
+        None,
+        "user-1".to_string(),
+    );
+    message.po.chat_id = Some("oc_source_group".to_string());
+
+    let result = domain
+        .delivery()
+        .deliver_projection(ctx.clone(), &message, "agent-A", Some("proj-a"))
+        .await
+        .unwrap();
+    assert_eq!(result.total, 1, "只投来源群本 Agent 的一个渠道");
+    assert_eq!(
+        result.details[0].channel_id, "src-channel",
+        "来源群优先于项目绑定群，且跳过其他 Agent 的渠道"
+    );
+}
+
+/// Agent→Agent 消息既无来源群也无项目绑定群时，不投影也不退回私聊（飞书无法 bot 私聊）。
+#[sqlx::test]
+async fn test_deliver_projection_skips_without_group_context(pool: SqlitePool) {
+    let (domain, ctx) = init_test_env(pool);
+    use crate::models::file::FileMeta;
+    use crate::models::message::Message;
+
+    let message = Message::new_with_context(
+        "collab-msg-no-group".to_string(),
+        None,
+        None,
+        "agent-A".to_string(),
+        "agent-B".to_string(),
+        MessageRole::Agent,
+        MessageRole::Agent,
+        MessageType::Text,
+        "无群上下文的协作消息".to_string(),
+        None,
+        FileMeta::default(),
+        None,
+        None,
+        None,
+        "user-1".to_string(),
+    );
+
+    let result = domain
+        .delivery()
+        .deliver_projection(ctx.clone(), &message, "agent-A", None)
+        .await
+        .unwrap();
+    assert_eq!(result.total, 0, "无群上下文时协作消息投不出去");
+    assert_eq!(result.success, 0);
+}
+
+/// Agent→User 回复：消息自带来源群 `chat_id` 时，`deliver_message` 优先定向来源群中
+/// 本 Agent 的活跃渠道（跳过停用渠道与其他 Agent 渠道），而不是项目绑定群。
+#[sqlx::test]
+async fn test_deliver_message_prefers_source_group_for_user_reply(pool: SqlitePool) {
+    let (domain, ctx) = init_test_env(pool);
+    use crate::models::file::FileMeta;
+    use crate::models::message_channel::{ChannelConfig, MessageChannel, MessageChannelPo};
+    use crate::models::message_channel_conversation::MessageChannelConversationPo;
+    use common::enums::{ChannelStatus, message_channel::ChannelType};
+
+    let user_id = "user-reply";
+    for (channel_id, agent_id, status) in [
+        ("src-disabled", Some("agent-A"), ChannelStatus::Disabled),
+        ("src-other", Some("agent-other"), ChannelStatus::Active),
+        ("src-own", Some("agent-A"), ChannelStatus::Active),
+        ("proj-own", Some("agent-A"), ChannelStatus::Active),
+    ] {
+        let mut po = MessageChannelPo::new(
+            channel_id.to_string(),
+            "org-reply".to_string(),
+            user_id.to_string(),
+            agent_id.map(str::to_string),
+            ChannelType::Webhook,
+            channel_id.to_string(),
+            Some("https://example.com/webhook".to_string()),
+            None,
+            None,
+            ChannelConfig::default(),
+            user_id.to_string(),
+        );
+        po.status = status;
+        crate::service::dal::message_channel::dal()
+            .create_channel(ctx.clone(), &MessageChannel::from_po(po))
+            .await
+            .unwrap();
+    }
+
+    let dao = crate::service::dao::message_channel_conversation::dao();
+    for (id, channel_id, chat_id, project_id, updated_at) in [
+        (
+            "conv-src-disabled",
+            "src-disabled",
+            "oc_source_group",
+            None,
+            40,
+        ),
+        ("conv-src-other", "src-other", "oc_source_group", None, 30),
+        ("conv-src-own", "src-own", "oc_source_group", None, 10),
+        (
+            "conv-proj-own",
+            "proj-own",
+            "oc_project_group",
+            Some("proj-a"),
+            20,
+        ),
+    ] {
+        dao.upsert(
+            ctx.clone(),
+            &MessageChannelConversationPo {
+                id: id.to_string(),
+                channel_type: ChannelType::Lark,
+                external_app_id: "cli_test".to_string(),
+                external_tenant_key: "tenant_test".to_string(),
+                external_chat_id: chat_id.to_string(),
+                channel_id: channel_id.to_string(),
+                project_id: project_id.map(str::to_string),
+                chat_type: "group".to_string(),
+                display_name: None,
+                created_at: 1,
+                updated_at,
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    let mut message = Message::new_with_context(
+        "reply-to-user".to_string(),
+        Some("proj-a".to_string()),
+        None,
+        "agent-A".to_string(),
+        user_id.to_string(),
+        MessageRole::Agent,
+        MessageRole::User,
+        MessageType::Text,
+        "群里触发的回复".to_string(),
+        None,
+        FileMeta::default(),
+        None,
+        None,
+        None,
+        user_id.to_string(),
+    );
+    message.po.chat_id = Some("oc_source_group".to_string());
+
+    let result = domain
+        .delivery()
+        .deliver_message(
+            ctx.clone(),
+            DeliverMessageCommand {
+                message: &message,
+                user_id,
+                options: DeliveryOptions::default(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.total, 1, "只投来源群本 Agent 的一个活跃渠道");
+    assert_eq!(result.details[0].channel_id, "src-own");
+}
+
+/// Agent→Agent 协作消息（含工具主动发消息、收口知会 AgentNotify）在 send_to_agent
+/// 内统一投影到来源群，不再依赖消费层单独调用 deliver_projection。
+#[sqlx::test]
+async fn test_send_to_agent_auto_projects_source_group(pool: SqlitePool) {
+    let (domain, ctx) = init_test_env(pool);
+    use crate::models::file::FileMeta;
+    use crate::models::message_channel::{ChannelConfig, MessageChannel, MessageChannelPo};
+    use crate::models::message_channel_conversation::MessageChannelConversationPo;
+    use common::enums::{ChannelStatus, message_channel::ChannelType};
+
+    let user_id = "user-auto-proj";
+    let channel_id = "src-own-auto";
+    let po = MessageChannelPo::new(
+        channel_id.to_string(),
+        "org-auto-proj".to_string(),
+        user_id.to_string(),
+        Some("agent-A".to_string()),
+        ChannelType::Webhook,
+        channel_id.to_string(),
+        Some("https://example.com/webhook".to_string()),
+        None,
+        None,
+        ChannelConfig::default(),
+        user_id.to_string(),
+    );
+    let mut channel = MessageChannel::from_po(po);
+    crate::service::dal::message_channel::dal()
+        .create_channel(ctx.clone(), &channel)
+        .await
+        .unwrap();
+    crate::service::dao::message_channel_conversation::dao()
+        .upsert(
+            ctx.clone(),
+            &MessageChannelConversationPo {
+                id: "conv-auto-proj".to_string(),
+                channel_type: ChannelType::Lark,
+                external_app_id: "cli_test".to_string(),
+                external_tenant_key: "tenant_test".to_string(),
+                external_chat_id: "oc_source_group".to_string(),
+                channel_id: channel_id.to_string(),
+                project_id: None,
+                chat_type: "group".to_string(),
+                display_name: None,
+                created_at: 1,
+                updated_at: 1,
+            },
+        )
+        .await
+        .unwrap();
+
+    let mut entry = Message::new_with_context(
+        "entry-auto-proj".to_string(),
+        None,
+        None,
+        user_id.to_string(),
+        "agent-A".to_string(),
+        MessageRole::User,
+        MessageRole::Agent,
+        MessageType::Text,
+        "@A 转发给 B".to_string(),
+        None,
+        FileMeta::default(),
+        None,
+        None,
+        None,
+        user_id.to_string(),
+    );
+    entry.po.chat_id = Some("oc_source_group".to_string());
+    crate::service::dal::message::dal()
+        .save_message(ctx.clone(), &entry)
+        .await
+        .unwrap();
+
+    let trigger_ctx = ctx
+        .to_builder()
+        .trigger_message_id("entry-auto-proj")
+        .build();
+    let sent = domain
+        .delivery()
+        .send_to_agent(
+            trigger_ctx,
+            SendToAgentCommand {
+                from_id: "agent-A",
+                from_role: MessageRole::Agent,
+                to_agent_id: "agent-B",
+                content: "B，这条协作消息应出现在群里",
+                project_id: None,
+                task_id: None,
+                reply_to_id: Some("entry-auto-proj"),
+                external: Default::default(),
+                attachment_ids: None,
+                message_type: MessageType::Text,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(sent.po.chat_id.as_deref(), Some("oc_source_group"));
+
+    channel = crate::service::dal::message_channel::dal()
+        .get_channel(ctx.clone(), channel_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        channel.po.status,
+        ChannelStatus::Active,
+        "群投影应触达来源群本 Agent 渠道"
+    );
+    assert!(
+        channel.po.last_pushed_at.is_some(),
+        "send_to_agent 应自动投影到来源群（含工具主动发消息路径）"
+    );
 }

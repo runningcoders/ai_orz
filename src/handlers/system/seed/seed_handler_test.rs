@@ -27,7 +27,7 @@ async fn export_packages(
     ctx: crate::pkg::RequestContext,
     snapshot: &crate::service::domain::system::seed::defs::SeedSnapshot,
 ) -> HashMap<String, Vec<u8>> {
-    super::export_skill_packages(ctx, snapshot)
+    super::export_packages(ctx, snapshot)
         .await
         .unwrap()
         .into_iter()
@@ -190,9 +190,146 @@ async fn test_apply_snapshot_with_preserve_ids_round_trip(pool: SqlitePool) {
     .unwrap();
 
     // apply_snapshot_to_db 对快照中每个已存在的实体执行 upsert，
-    // 因此 1 user + 2 providers + 1 agent = 4 个 updated（不是仅 Agent）
-    assert_eq!(result.updated, 4);
+    // 因此 1 user + 2 providers + 1 agent = 4 个 updated 起步；
+    // 策略 / MCP / 工具 / 渠道等全局段位若目标环境已存在同键记录，也各自计一次 updated。
+    assert!(
+        result.updated >= 4,
+        "至少 4 个已存在实体被 upsert，实际 {}",
+        result.updated
+    );
     assert_eq!(result.created, 0);
+}
+
+#[sqlx::test]
+async fn test_apply_snapshot_uses_target_org_and_keeps_agent_bindings(pool: SqlitePool) {
+    let ctx = init_test_env(pool).await;
+    let org_id = prepare_test_data(&ctx).await;
+
+    // 给 Agent 配上小脑 / 耳朵 / 嘴巴（用户个性化配置，迁移必须带走）
+    let hr = crate::service::domain::hr::domain();
+    let provider_id = crate::service::domain::finance::domain()
+        .model_provider_manage()
+        .list_model_providers(ctx.clone())
+        .await
+        .unwrap()[0]
+        .po
+        .id
+        .clone();
+    let agent = hr
+        .agent_manage()
+        .get_agent(ctx.clone(), &agent_id(&ctx).await, Default::default())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut agent_po = agent.po.clone();
+    agent_po.cerebellum_provider_id = Some(provider_id.clone());
+    agent_po.ear_provider_id = Some(provider_id.clone());
+    agent_po.mouth_provider_id = Some(provider_id.clone());
+    hr.agent_manage()
+        .update_agent(ctx.clone(), &crate::models::agent::Agent::from_po(agent_po))
+        .await
+        .unwrap();
+
+    // 导出：三个绑定必须进快照
+    let mut snapshot = super::assemble_snapshot_from_db(ctx.clone(), &org_id, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        snapshot.agents[0].cerebellum_provider_id.as_deref(),
+        Some(provider_id.as_str())
+    );
+    assert_eq!(
+        snapshot.agents[0].ear_provider_id.as_deref(),
+        Some(provider_id.as_str())
+    );
+    assert_eq!(
+        snapshot.agents[0].mouth_provider_id.as_deref(),
+        Some(provider_id.as_str())
+    );
+
+    // 模拟目标环境：本地三项绑定是空的（新机器没有这些绑定）
+    let mut local = hr
+        .agent_manage()
+        .get_agent(ctx.clone(), &agent_id(&ctx).await, Default::default())
+        .await
+        .unwrap()
+        .unwrap();
+    local.po.cerebellum_provider_id = None;
+    local.po.ear_provider_id = None;
+    local.po.mouth_provider_id = None;
+    hr.agent_manage()
+        .update_agent(ctx.clone(), &crate::models::agent::Agent::from_po(local.po))
+        .await
+        .unwrap();
+
+    // 快照里换一个组织名，验证「组织资料按快照覆盖当前组织」
+    snapshot.organization.name = "迁移后的组织".to_string();
+
+    // 带组织上下文的 ctx：导入应把用户归到当前实例组织，而不是快照源组织
+    let org_ctx = ctx
+        .clone()
+        .to_builder()
+        .organization_id(org_id.clone())
+        .build();
+    super::apply_snapshot_to_db(
+        org_ctx,
+        &snapshot,
+        common::api::seed::ImportStrategy::PreserveIds,
+        &HashMap::new(),
+        &HashMap::new(),
+    )
+    .await
+    .unwrap();
+
+    let org = crate::service::domain::organization::domain()
+        .organization_manage()
+        .get_by_id(ctx.clone(), &org_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(org.name, "迁移后的组织", "组织资料应被快照覆盖");
+
+    let user = crate::service::domain::organization::domain()
+        .user_manage()
+        .get_user_by_id(ctx.clone(), &snapshot.users[0].id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(user.organization_id, org_id, "用户必须归到当前实例组织");
+
+    let restored = hr
+        .agent_manage()
+        .get_agent(ctx.clone(), &snapshot.agents[0].id, Default::default())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        restored.po.cerebellum_provider_id.as_deref(),
+        Some(provider_id.as_str()),
+        "小脑绑定应随快照恢复"
+    );
+    assert_eq!(
+        restored.po.ear_provider_id.as_deref(),
+        Some(provider_id.as_str())
+    );
+    assert_eq!(
+        restored.po.mouth_provider_id.as_deref(),
+        Some(provider_id.as_str())
+    );
+}
+
+/// 取测试环境里唯一的 Agent ID（prepare_test_data 只建一个）
+async fn agent_id(ctx: &crate::pkg::RequestContext) -> String {
+    crate::service::domain::hr::domain()
+        .agent_manage()
+        .list_agents(ctx.clone())
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("prepare_test_data 应已建一个 Agent")
+        .po
+        .id
 }
 
 #[sqlx::test]
@@ -273,7 +410,7 @@ async fn test_apply_default_template_creates_template_entities(pool: SqlitePool)
     // 恒不命中，Agent 永不压缩上下文。
     let created_provider = crate::service::domain::finance::domain()
         .model_provider_manage()
-        .get_model_provider(ctx, "TEMPLATE_CHAT_PROVIDER")
+        .get_model_provider(ctx.clone(), "TEMPLATE_CHAT_PROVIDER")
         .await
         .unwrap()
         .expect("TEMPLATE_CHAT_PROVIDER 应已创建");
@@ -281,6 +418,218 @@ async fn test_apply_default_template_creates_template_entities(pool: SqlitePool)
         created_provider.po.config().max_context_length,
         Some(128_000),
         "默认模板的对话模型应带上 max_context_length"
+    );
+
+    // Agent 写入后已调用 train_agent：技能先于 Agent 导入，副本应已复制到 Agent 目录
+    let copies = crate::service::domain::hr::domain()
+        .skill_manage()
+        .list_for_agent(ctx, "TEMPLATE_RECEPTION_AGENT")
+        .await
+        .unwrap();
+    assert!(
+        copies
+            .iter()
+            .any(|s| s.po.parent_skill_id == "TEMPLATE_USER_RECEPTION"),
+        "导入的 Onboarded Agent 应已安装 reception 技能副本，实际: {:?}",
+        copies
+            .iter()
+            .map(|s| s.po.parent_skill_id.as_str())
+            .collect::<Vec<_>>()
+    );
+}
+
+/// 应用默认模板（ApplyTemplate）对已存在 Agent：身份字段按模板对齐，
+/// 现场配置（模型绑定 / 生命周期状态 / 类型 / 运行时配置 / 三项语音绑定）不得被覆盖
+#[sqlx::test]
+async fn test_apply_default_template_preserves_existing_agent_config(pool: SqlitePool) {
+    let ctx = init_test_env(pool).await;
+    use crate::models::organization::OrganizationPo;
+    let org = OrganizationPo::new(
+        "TEMPLATE_ORG".to_string(),
+        "模板组织".to_string(),
+        "测试".to_string(),
+        None,
+        "TEMPLATE_ORG".to_string(),
+    );
+    crate::service::dal::organization::dal()
+        .create(ctx.clone(), &org)
+        .await
+        .unwrap();
+
+    let snapshot = crate::service::domain::system::seed::default::embedded_default_snapshot();
+    let packages = crate::service::domain::system::seed::default::embedded_default_skill_packages();
+    let mut sensitive = HashMap::new();
+    sensitive.insert(
+        "user:TEMPLATE_ADMIN:password".to_string(),
+        "hashed".to_string(),
+    );
+    sensitive.insert(
+        "model_provider:TEMPLATE_CHAT_PROVIDER:api_key".to_string(),
+        String::new(),
+    );
+    sensitive.insert(
+        "model_provider:TEMPLATE_EMBEDDING_PROVIDER:api_key".to_string(),
+        String::new(),
+    );
+
+    // 第一次应用模板：创建模板实体
+    super::apply_snapshot_to_db_with_progress(
+        ctx.clone(),
+        &snapshot,
+        common::api::seed::ImportStrategy::PreserveIds,
+        &sensitive,
+        packages,
+        super::SeedApplyMode::ApplyTemplate,
+        &|_, _| {},
+    )
+    .await
+    .unwrap();
+
+    // 模拟用户现场配置
+    let hr = crate::service::domain::hr::domain();
+    let mut agent = hr
+        .agent_manage()
+        .get_agent(ctx.clone(), "TEMPLATE_RECEPTION_AGENT", Default::default())
+        .await
+        .unwrap()
+        .unwrap();
+    agent.po.name = "我的前台".to_string();
+    agent.po.model_provider_id = "USER_CHAT_PROVIDER".to_string();
+    agent.po.status = common::enums::AgentStatus::Incubating;
+    agent.po.kind = common::enums::AgentKind::Cli;
+    agent.po.cerebellum_provider_id = Some("USER_CHAT_PROVIDER".to_string());
+    agent.po.ear_provider_id = Some("USER_CHAT_PROVIDER".to_string());
+    agent.po.mouth_provider_id = Some("USER_CHAT_PROVIDER".to_string());
+    agent.po.runtime_config = serde_json::json!({
+        "max_thinking_depth": 42,
+        "thinking_intensity": 80,
+        "installed_tags": ["custom_tag"],
+        "installed_skill_packs": ["custom_pack"]
+    })
+    .to_string();
+    hr.agent_manage()
+        .update_agent(ctx.clone(), &agent)
+        .await
+        .unwrap();
+
+    // 再次应用模板（覆盖策略）：身份对齐，现场配置保护
+    super::apply_snapshot_to_db_with_progress(
+        ctx.clone(),
+        &snapshot,
+        common::api::seed::ImportStrategy::PreserveIds,
+        &sensitive,
+        packages,
+        super::SeedApplyMode::ApplyTemplate,
+        &|_, _| {},
+    )
+    .await
+    .unwrap();
+
+    let after = hr
+        .agent_manage()
+        .get_agent(ctx.clone(), "TEMPLATE_RECEPTION_AGENT", Default::default())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.po.name, "前台接待", "身份字段仍按模板对齐");
+    assert_eq!(
+        after.po.model_provider_id, "USER_CHAT_PROVIDER",
+        "应用模板不得覆盖用户模型绑定"
+    );
+    assert_eq!(
+        after.po.status,
+        common::enums::AgentStatus::Incubating,
+        "应用模板不得覆盖生命周期状态"
+    );
+    assert_eq!(
+        after.po.kind,
+        common::enums::AgentKind::Cli,
+        "应用模板不得覆盖 Agent 类型"
+    );
+    assert_eq!(
+        after.po.cerebellum_provider_id.as_deref(),
+        Some("USER_CHAT_PROVIDER")
+    );
+    assert_eq!(
+        after.po.ear_provider_id.as_deref(),
+        Some("USER_CHAT_PROVIDER")
+    );
+    assert_eq!(
+        after.po.mouth_provider_id.as_deref(),
+        Some("USER_CHAT_PROVIDER")
+    );
+    let cfg: serde_json::Value = serde_json::from_str(&after.po.runtime_config).unwrap();
+    assert_eq!(cfg["max_thinking_depth"], 42, "应用模板不得重置思考深度");
+    assert_eq!(cfg["thinking_intensity"], 80, "应用模板不得清空思考强度");
+    let tags: Vec<&str> = cfg["installed_tags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(tags.contains(&"custom_tag"), "已装自定义工具包应保留");
+    assert!(tags.contains(&"neural"), "seed 新增的默认工具包应补齐");
+    let packs: Vec<&str> = cfg["installed_skill_packs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(packs.contains(&"custom_pack"), "已装自定义技能包应保留");
+    assert!(packs.contains(&"reception"), "seed 新增的默认技能包应补齐");
+}
+
+/// 同步预置技能不得改写用户设置的技能状态（草稿/归档的预置技能不能被重新启用，
+/// 否则 update_skill 会拒绝「非 Published → Published」跃迁而让同步直接失败）
+#[sqlx::test]
+async fn test_apply_single_preset_skill_preserves_existing_status(pool: SqlitePool) {
+    let ctx = init_test_env(pool).await;
+    let snapshot = crate::service::domain::system::seed::default::embedded_default_snapshot();
+    let packages = crate::service::domain::system::seed::default::embedded_default_skill_packages();
+    let skill_def = &snapshot.skills[0];
+
+    super::apply_single_preset_skill(ctx.clone(), skill_def, None, false, packages)
+        .await
+        .unwrap();
+
+    // 用户把预置技能改成草稿（非 Published）
+    let hr = crate::service::domain::hr::domain();
+    let mut skill = hr
+        .skill_manage()
+        .get_skill(ctx.clone(), &skill_def.id)
+        .await
+        .unwrap()
+        .unwrap();
+    skill.po.status = common::enums::SkillStatus::Draft;
+    hr.skill_manage()
+        .update_skill(
+            ctx.clone(),
+            crate::service::domain::hr::UpdateSkillParams {
+                skill: &skill,
+                imports: vec![],
+                file_deletes: vec![],
+                remote_source: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    // 再次同步（覆盖）：不得把状态改回 Published
+    let action = super::apply_single_preset_skill(ctx.clone(), skill_def, None, false, packages)
+        .await
+        .unwrap();
+    assert_eq!(action, super::PresetSkillAction::Updated);
+
+    let after = hr
+        .skill_manage()
+        .get_skill(ctx.clone(), &skill_def.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        after.po.status,
+        common::enums::SkillStatus::Draft,
+        "同步不得改写用户设置的技能状态"
     );
 }
 
@@ -378,6 +727,22 @@ async fn test_apply_single_preset_agent(pool: SqlitePool) {
         .expect("prepare_test_data 应已创建 chat provider");
     let mut with_model = agent.clone();
     with_model.po.model_provider_id = chat_provider.po.id.clone();
+    // 小脑 / 耳朵 / 嘴巴也是用户本地配置：同步（全列覆盖）不得清空
+    with_model.po.cerebellum_provider_id = Some(chat_provider.po.id.clone());
+    with_model.po.ear_provider_id = Some(chat_provider.po.id.clone());
+    with_model.po.mouth_provider_id = Some(chat_provider.po.id.clone());
+    // Agent 类型也是用户现场配置，同步不得改回 seed 的 Local
+    with_model.po.kind = common::enums::AgentKind::Cli;
+    // runtime_config 里的用户个性化配置（思考强度 / 思考深度 / 已装自定义包）也不得被覆盖清掉
+    with_model.po.runtime_config = serde_json::json!({
+        "max_thinking_depth": 42,
+        "thinking_intensity": 80,
+        "installed_tags": ["custom_tag"],
+        "installed_skill_packs": ["custom_pack"]
+    })
+    .to_string();
+    let created_at = with_model.po.created_at;
+    let created_by = with_model.po.created_by.clone();
     hr::domain()
         .agent_manage()
         .update_agent(ctx.clone(), &with_model)
@@ -401,6 +766,57 @@ async fn test_apply_single_preset_agent(pool: SqlitePool) {
     assert_eq!(
         agent.po.model_provider_id, chat_provider.po.id,
         "覆盖不应冲掉用户本地配置的模型"
+    );
+    assert_eq!(
+        agent.po.cerebellum_provider_id.as_deref(),
+        Some(chat_provider.po.id.as_str()),
+        "覆盖不应清空小脑（决策）模型绑定"
+    );
+    assert_eq!(
+        agent.po.ear_provider_id.as_deref(),
+        Some(chat_provider.po.id.as_str()),
+        "覆盖不应清空耳朵（ASR）模型绑定"
+    );
+    assert_eq!(
+        agent.po.mouth_provider_id.as_deref(),
+        Some(chat_provider.po.id.as_str()),
+        "覆盖不应清空嘴巴（TTS）模型绑定"
+    );
+    assert_eq!(agent.po.created_at, created_at, "覆盖不应重置创建时间");
+    assert_eq!(agent.po.created_by, created_by, "覆盖不应改写创建者");
+    assert_eq!(
+        agent.po.kind,
+        common::enums::AgentKind::Cli,
+        "覆盖不应改写用户设置的 Agent 类型"
+    );
+    // runtime_config 合并：用户配置保留，seed 新增包标签补齐
+    let cfg: serde_json::Value = serde_json::from_str(&agent.po.runtime_config).unwrap();
+    assert_eq!(
+        cfg["max_thinking_depth"], 42,
+        "覆盖不应重置用户调过的思考深度"
+    );
+    assert_eq!(cfg["thinking_intensity"], 80, "覆盖不应清空思考强度配置");
+    let tags: Vec<&str> = cfg["installed_tags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(tags.contains(&"custom_tag"), "用户后装的工具包标签应保留");
+    assert!(
+        tags.contains(&"neural"),
+        "seed 新增的默认工具包标签应补齐，实际: {tags:?}"
+    );
+    let packs: Vec<&str> = cfg["installed_skill_packs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(packs.contains(&"custom_pack"), "用户后装的技能包标签应保留");
+    assert!(
+        packs.contains(&"reception"),
+        "seed 新增的默认技能包标签应补齐，实际: {packs:?}"
     );
 
     // 4. 软删（误删）+ OnlyMissing → 恢复；状态回 seed 定义，模型绑定保留本地现值
@@ -437,6 +853,41 @@ async fn test_apply_single_preset_agent(pool: SqlitePool) {
     assert_eq!(
         agent.po.model_provider_id, chat_provider.po.id,
         "恢复不应冲掉软删行原有的模型绑定"
+    );
+    assert_eq!(
+        agent.po.cerebellum_provider_id.as_deref(),
+        Some(chat_provider.po.id.as_str()),
+        "恢复不应冲掉软删行原有的小脑绑定"
+    );
+    assert_eq!(
+        agent.po.ear_provider_id.as_deref(),
+        Some(chat_provider.po.id.as_str()),
+        "恢复不应冲掉软删行原有的耳朵绑定"
+    );
+    assert_eq!(
+        agent.po.mouth_provider_id.as_deref(),
+        Some(chat_provider.po.id.as_str()),
+        "恢复不应冲掉软删行原有的嘴巴绑定"
+    );
+    assert_eq!(agent.po.created_at, created_at, "恢复不应重置创建时间");
+    assert_eq!(agent.po.created_by, created_by, "恢复不应改写创建者");
+    assert_eq!(
+        agent.po.kind,
+        common::enums::AgentKind::Cli,
+        "恢复不应改写软删行原有的 Agent 类型"
+    );
+    let cfg: serde_json::Value = serde_json::from_str(&agent.po.runtime_config).unwrap();
+    assert_eq!(
+        cfg["max_thinking_depth"], 42,
+        "恢复不应重置用户调过的思考深度"
+    );
+    assert!(
+        cfg["installed_tags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "custom_tag"),
+        "恢复应保留软删行原有的已装工具包标签"
     );
 }
 
@@ -674,11 +1125,11 @@ async fn test_skill_content_round_trip_through_bundle(pool: SqlitePool) {
         "package 名必须由 skill_id 推导"
     );
 
-    // 3. 打整包 → 拆包
-    let packages = super::export_skill_packages(ctx.clone(), &snapshot)
+    // 3. 打整包 → 拆包（技能包 + Agent 档案包各随快照走）
+    let packages = super::export_packages(ctx.clone(), &snapshot)
         .await
         .unwrap();
-    assert_eq!(packages.len(), 1);
+    assert_eq!(packages.len(), 2);
     let bundle_bytes = bundle::build_bundle(&snapshot, &packages).unwrap();
     let (loaded, loaded_packages) = bundle::read_bundle(&bundle_bytes).unwrap();
 
@@ -777,5 +1228,275 @@ async fn test_apply_skill_rejects_missing_package(pool: SqlitePool) {
     assert!(
         msg.contains("缺少技能包"),
         "错误应说明缺的是哪个技能包: {msg}"
+    );
+}
+
+/// 新段位（策略 / MCP / 自建工具 / 绑定 / 消息渠道）端到端：
+/// 导出脱敏 → 打整包 → 拆包 → 导入还原
+///
+/// 三条硬约束钉在一起：
+/// 1. 渠道密钥导出必须脱敏（明文不得出现在主文件里）；
+/// 2. MCP 连接 URL 必须**原样**导出（管理面脱敏版导过去会连不通）；
+/// 3. 工具借用关系随包往返（解绑后再导入能重建）。
+#[sqlx::test]
+async fn test_new_segments_round_trip_and_secret_redaction(pool: SqlitePool) {
+    use crate::models::mcp_server::{McpServer, McpServerConfig, McpTransport};
+    use crate::models::message_channel::{ChannelConfig, MessageChannel, MessageChannelPo};
+    use crate::models::policy::PolicyDefinitionPo;
+    use crate::models::tool::{Tool, ToolPo};
+    use crate::service::domain::system::seed::bundle;
+    use common::enums::{ChannelType, ToolProtocol};
+
+    let ctx = init_test_env(pool).await;
+    let org_id = prepare_test_data(&ctx).await;
+    let user_id = "TESTUSER000000001".to_string();
+    let agent_id = crate::service::domain::hr::domain()
+        .agent_manage()
+        .list_agents(ctx.clone())
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("prepare_test_data 应已建一个 Agent")
+        .po
+        .id;
+
+    // 策略：一个定义 + 一个内置脚本片段 + 一个内置脚本集
+    let builtin = crate::service::dao::policy::seed::builtin_policies();
+    let system_domain = crate::service::domain::system::domain();
+    let policy = system_domain.policy_config();
+    policy
+        .save_definition(
+            ctx.clone(),
+            &PolicyDefinitionPo {
+                name: "seed_test_def".to_string(),
+                kind: "threshold".to_string(),
+                params_json: r#"{"value":1}"#.to_string(),
+                status: 1,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let fragment_name = builtin.fragments[0].name.clone();
+    let set_name = builtin.sets[0].name.clone();
+    policy
+        .save_fragment(ctx.clone(), &builtin.fragments[0])
+        .await
+        .unwrap();
+    policy
+        .save_set(ctx.clone(), &builtin.sets[0])
+        .await
+        .unwrap();
+
+    // MCP Server：URL 带 query 密钥，导出必须原样带走（不是管理面的 [REDACTED]）
+    let mut mcp_config = McpServerConfig::default_streamable_http();
+    mcp_config.url = Some("https://mcp.example.com/sse?key=real-key".to_string());
+    crate::service::domain::finance::domain()
+        .mcp_server_manage()
+        .create_mcp_server(
+            ctx.clone(),
+            &McpServer::new(
+                "MCPSEEDTEST".to_string(),
+                "seed-mcp".to_string(),
+                McpTransport::StreamableHttp,
+                mcp_config,
+                Some(user_id.clone()),
+            ),
+        )
+        .await
+        .unwrap();
+
+    // 自建 HTTP 工具 + 绑定到 Agent
+    let tool_po = ToolPo::new(
+        String::new(),
+        "seed-http-tool".to_string(),
+        "seed 往返测试工具".to_string(),
+        ToolProtocol::Http,
+        serde_json::json!({
+            "actions": [{
+                "action": "search",
+                "description": "关键词搜索",
+                "method": "GET",
+                "url": "https://api.example.com/search"
+            }],
+            "timeout_ms": 1000,
+            "response_max_bytes": 1024
+        }),
+        None,
+        vec!["seed_test".to_string()],
+        Some(user_id.clone()),
+    );
+    let tool = Tool::from_po_for_management(tool_po);
+    let tool_id = tool.po.id.clone();
+    crate::service::domain::finance::domain()
+        .tool_provider_manage()
+        .create_tool(ctx.clone(), &tool)
+        .await
+        .unwrap();
+    crate::service::domain::finance::domain()
+        .tool_provider_manage()
+        .bind_tool_to_agent(ctx.clone(), &agent_id, &tool_id)
+        .await
+        .unwrap();
+
+    // 消息渠道：明文密钥必须被导出脱敏
+    let channel_config = ChannelConfig {
+        slack_bot_token: Some("xoxb-secret".to_string()),
+        ..Default::default()
+    };
+    let channel = MessageChannel::from_po(MessageChannelPo::new(
+        "CHSEEDTEST".to_string(),
+        org_id.clone(),
+        user_id.clone(),
+        None,
+        ChannelType::Webhook,
+        "seed 测试渠道".to_string(),
+        Some("https://example.com/hook".to_string()),
+        Some("plain-secret".to_string()),
+        Some("plain-sign".to_string()),
+        channel_config,
+        user_id.clone(),
+    ));
+    crate::service::domain::finance::domain()
+        .message_channel_manage()
+        .create_message_channel(ctx.clone(), &channel)
+        .await
+        .unwrap();
+
+    // 1. 导出：新段位齐全，密钥脱敏、MCP URL 保真
+    let snapshot = super::assemble_snapshot_from_db(ctx.clone(), &org_id, None)
+        .await
+        .unwrap();
+    assert_eq!(snapshot.policy.definitions.len(), 1);
+    assert!(
+        snapshot
+            .policy
+            .fragments
+            .iter()
+            .any(|f| f.name == fragment_name)
+    );
+    assert!(snapshot.policy.sets.iter().any(|s| s.name == set_name));
+    assert!(snapshot.mcp_servers.iter().any(|m| m.id == "MCPSEEDTEST"));
+    assert!(snapshot.tools.iter().any(|t| t.id == tool_id));
+    assert!(
+        snapshot
+            .agent_tools
+            .iter()
+            .any(|b| b.agent_id == agent_id && b.tool_id == tool_id)
+    );
+    let channel_def = snapshot
+        .message_channels
+        .iter()
+        .find(|c| c.id == "CHSEEDTEST")
+        .expect("快照应包含测试渠道");
+    assert_eq!(channel_def.access_token_ref, super::PENDING_INPUT);
+    assert_eq!(channel_def.secret_ref, super::PENDING_INPUT);
+    assert_eq!(
+        channel_def.config.slack_bot_token.as_deref(),
+        Some(super::PENDING_INPUT),
+        "配置里的 bot token 也必须脱敏"
+    );
+
+    let manifest = serde_json::to_string(&snapshot).unwrap();
+    assert!(
+        !manifest.contains("plain-secret"),
+        "主文件不得出现渠道明文密钥"
+    );
+    assert!(
+        !manifest.contains("xoxb-secret"),
+        "主文件不得出现配置明文密钥"
+    );
+    assert!(
+        manifest.contains("real-key"),
+        "MCP 连接 URL 必须原样导出（否则目标环境连不通）"
+    );
+
+    // 2. 打整包 → 拆包：Agent 灵魂从档案包回填
+    let packages = super::export_packages(ctx.clone(), &snapshot)
+        .await
+        .unwrap();
+    let bytes = bundle::build_bundle(&snapshot, &packages).unwrap();
+    let (loaded, loaded_packages) = bundle::read_bundle(&bytes).unwrap();
+    assert_eq!(
+        loaded.agents[0].soul, snapshot.agents[0].soul,
+        "Agent 灵魂必须经档案包无损往返"
+    );
+
+    // 3. 模拟目标环境：解绑工具、清空渠道密钥
+    crate::service::domain::finance::domain()
+        .tool_provider_manage()
+        .unbind_tool_from_agent(ctx.clone(), &agent_id, &tool_id)
+        .await
+        .unwrap();
+    let mut channel = crate::service::domain::finance::domain()
+        .message_channel_manage()
+        .get_message_channel(ctx.clone(), "CHSEEDTEST")
+        .await
+        .unwrap()
+        .unwrap();
+    channel.po.access_token = None;
+    channel.po.secret = None;
+    // 推送运行态是本地现场数据：导入不应把它清空
+    channel.po.last_pushed_at = Some(1_700_000_000_000);
+    channel.po.last_error = Some("last push failed".to_string());
+    crate::service::domain::finance::domain()
+        .message_channel_manage()
+        .update_message_channel(ctx.clone(), &channel)
+        .await
+        .unwrap();
+
+    // 4. 导入：绑定重建；未补填的渠道密钥保持空（需人工补填）
+    let result = super::apply_snapshot_to_db(
+        ctx.clone(),
+        &loaded,
+        common::api::seed::ImportStrategy::PreserveIds,
+        &HashMap::new(),
+        &loaded_packages,
+    )
+    .await
+    .unwrap();
+    assert!(result.created >= 1, "解绑后的借用关系应被重建");
+
+    let bound = crate::service::domain::finance::domain()
+        .tool_provider_manage()
+        .get_agent_bound_tool_ids(ctx.clone(), &agent_id)
+        .await
+        .unwrap();
+    assert!(bound.contains(&tool_id), "工具借用关系应随快照还原");
+
+    let channel = crate::service::domain::finance::domain()
+        .message_channel_manage()
+        .get_message_channel(ctx.clone(), "CHSEEDTEST")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        channel.po.access_token.is_none(),
+        "无补填值时渠道密钥应保持空（占位符不得落库）"
+    );
+    assert_eq!(
+        channel.po.last_pushed_at,
+        Some(1_700_000_000_000),
+        "导入不应清空渠道最后推送时间"
+    );
+    assert_eq!(
+        channel.po.last_error.as_deref(),
+        Some("last push failed"),
+        "导入不应清空渠道最后推送错误"
+    );
+
+    // MCP 原始 URL 落库保真（导入不走管理面脱敏合并）
+    let mcp = crate::service::domain::finance::domain()
+        .mcp_server_manage()
+        .list_mcp_servers_for_export(ctx.clone())
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|s| s.po.id == "MCPSEEDTEST")
+        .expect("MCP Server 应仍在");
+    assert!(
+        mcp.po.config().url.as_deref() == Some("https://mcp.example.com/sse?key=real-key"),
+        "MCP 连接 URL 必须原样落库"
     );
 }

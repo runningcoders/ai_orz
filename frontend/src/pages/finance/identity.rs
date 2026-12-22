@@ -421,6 +421,11 @@ pub fn FinanceIdentity() -> Element {
         .and_then(|a| a.user_name.as_deref())
         .map(|n| format!("（{}）", n))
         .unwrap_or_default();
+    let default_cred_label = credentials
+        .iter()
+        .find(|c| c.is_default)
+        .map(|c| format!("{} · {}", c.name, c.app_id))
+        .unwrap_or_else(|| "最新绑定凭证".to_string());
     let degraded_hint = user_auth
         .as_ref()
         .and_then(|a| a.hint.clone())
@@ -588,6 +593,13 @@ pub fn FinanceIdentity() -> Element {
                                         }
                                     }
                                 }
+                                if !credentials.is_empty() {
+                                    div { class: "flex items-center gap-2 flex-wrap mt-3",
+                                        span { class: "text-xs text-base-content/50 shrink-0", "授权 APP" }
+                                        span { class: "text-xs text-base-content/70", "{default_cred_label}" }
+                                        span { class: "text-xs text-base-content/40", "（后端按默认凭证校准；更换默认 APP 需先取消授权）" }
+                                    }
+                                }
                                 if let Some(auth) = &user_auth {
                                     if auth.degraded {
                                         HudCallout { tone: Some("warning".to_string()), extra_class: Some("mt-3".to_string()),
@@ -596,7 +608,7 @@ pub fn FinanceIdentity() -> Element {
                                     }
                                 }
                                 p { class: "text-xs text-base-content/50 mt-2",
-                                    "用户身份授权后，渠道身份模式为「用户身份」时可代表你操作个人资源（日历/云文档等）"
+                                    "用户身份授权后，渠道身份模式为「用户身份」时可代表你操作个人资源（日历/云文档等）；同一时间仅支持一个 APP 持有用户身份，默认 APP 为最终准绳"
                                 }
                             }
                         }

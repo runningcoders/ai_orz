@@ -296,6 +296,44 @@ pub async fn clear_cli_config(home_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// 从 config.json 文本解析当前生效的 app_id（`apps[0].appId`）
+///
+/// 解析失败 / 空值返回 None，由 `ensure_cli_app_config` 重建配置。
+pub fn cli_config_app_id_from_json(content: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(content).ok()?;
+    value
+        .get("apps")
+        .and_then(|apps| apps.as_array())
+        .and_then(|apps| apps.first())
+        .and_then(|app| app.get("appId").or_else(|| app.get("app_id")))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// 读取 lark-cli 当前生效的 app_id（config.json 中 `apps[0].appId`）
+///
+/// 不存在 / 解析失败返回 None，由调用方重建配置。
+pub async fn cli_config_app_id(home_dir: &Path) -> Option<String> {
+    let content = tokio::fs::read_to_string(home_dir.join(".lark-cli").join("config.json"))
+        .await
+        .ok()?;
+    cli_config_app_id_from_json(&content)
+}
+
+/// 确保 lark-cli 配置指向指定 APP；与当前生效 APP 不同才清除旧配置后重建
+///
+/// 一致时零开销跳过，避免误删用户授权 token 与身份模式 marker；
+/// 切换 APP 时必须 clear（`.lark-cli` 目录同时存放用户 token），
+/// 调用方须提示用户「切换 APP 会取消当前用户授权」。
+pub async fn ensure_cli_app_config(home_dir: &Path, app_id: &str, app_secret: &str) -> Result<()> {
+    if cli_config_app_id(home_dir).await.as_deref() == Some(app_id) {
+        return Ok(());
+    }
+    clear_cli_config(home_dir).await?;
+    ensure_cli_config(home_dir, app_id, app_secret).await
+}
+
 /// 幂等设置 lark-cli 身份模式（`config default-as <mode>`）
 ///
 /// HOME 下 `.lark-cli/.default_as_marker` 记录当前已生效的模式，
@@ -590,5 +628,51 @@ mod tests {
             assert_eq!(v["success"], false);
             assert!(v["error"].as_str().unwrap().contains("command"));
         }
+    }
+
+    #[tokio::test]
+    async fn ensure_cli_app_config_keeps_existing_config_for_same_app() {
+        let home =
+            std::env::temp_dir().join(format!("ai_orz_lark_cli_app_id_{}", std::process::id()));
+        let config_dir = home.join(".lark-cli");
+        tokio::fs::create_dir_all(&config_dir).await.unwrap();
+        let config_path = config_dir.join("config.json");
+        tokio::fs::write(
+            &config_path,
+            r#"{"apps":[{"appId":"cli_default","appSecret":"secret"}]}"#,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            cli_config_app_id(&home).await.as_deref(),
+            Some("cli_default")
+        );
+        // 同 APP 不删目录：保留用户授权 token 与身份模式 marker
+        ensure_cli_app_config(&home, "cli_default", "unused")
+            .await
+            .unwrap();
+        assert!(config_path.exists());
+        assert_eq!(
+            cli_config_app_id(&home).await.as_deref(),
+            Some("cli_default")
+        );
+
+        tokio::fs::remove_dir_all(&home).await.unwrap();
+    }
+
+    #[test]
+    fn cli_config_app_id_from_json_detects_app_switch() {
+        let config = r#"{"apps":[{"appId":"cli_default","appSecret":{"source":"keychain"}}]}"#;
+        assert_eq!(
+            cli_config_app_id_from_json(config).as_deref(),
+            Some("cli_default")
+        );
+        assert_eq!(
+            cli_config_app_id_from_json(r#"{"apps":[{"app_id":"cli_alt"}]}"#).as_deref(),
+            Some("cli_alt")
+        );
+        assert_eq!(cli_config_app_id_from_json("not json"), None);
+        assert_eq!(cli_config_app_id_from_json(r#"{"apps":[]}"#), None);
     }
 }

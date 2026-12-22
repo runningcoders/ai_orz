@@ -65,7 +65,7 @@
       <li><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/articles/10-voice-organs.md">耳朵和嘴巴：语音不是输入框的附属品</a><span class="desc">人与人怎么交流 · 器官是绑定、音色是档位、听说是工具、语音是一等消息类型 Audio</span></li>
       <li><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/articles/11-write-is-onscreen.md">写入即上屏：转写回来之前，消息已经在屏上了</a><span class="desc">人与人怎么交流 · SSE 增量更新事件 + 全局 revision 总线 + 乐观消息同 ID 回填；store 只当失效信号，不缓存内容</span></li>
       <li><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/articles/12-listen-once.md">听过的话不必再听：转写是缓存，description 要划区</a><span class="desc">人与人怎么交流 · description 划区（人工说明 + [语音转写] 段）+ listen_audio 缓存复用（force 才重听）+ 资源行注入转写全文</span></li>
-      <li><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/articles/13-project-group.md">项目有群：绑的是群，不是 bot</a><span class="desc">人与人怎么交流 · 项目 ↔ 群会话绑定（message_channel_conversations.project_id / chat_type / display_name，入站 upsert 不覆盖用户绑定）+ 入站会话绑定优先、渠道 scope_project 兜底 + 出站三层优先级（群直发前过渠道 Agent 归属门闩）+ Agent↔Agent Final 投影进群（external_key 去重）+ 绑定接口 PUT /message-channels/{id}/conversations 对 Agent 开放</span></li>
+      <li><a href="https://github.com/runningcoders/ai_orz/blob/main/docs/articles/13-project-group.md">项目有群：绑的是群，不是 bot</a><span class="desc">人与人怎么交流 · 项目 ↔ 群会话绑定（message_channel_conversations.project_id / chat_type / display_name，入站 upsert 不覆盖用户绑定）+ 入站会话绑定优先、渠道 scope_project 兜底 + 入站身份两级归属（专属渠道 / 通用渠道）+ 出站引用回复 → 来源群 → 项目绑群 → 私聊（群直发前过渠道 Agent 归属门闩）+ Agent↔Agent 消息统一在 send_to_agent 里镜像进群（external_key 去重）+ 绑定接口 PUT /message-channels/{id}/conversations 对 Agent 开放</span></li>
     </ul>
   </div>
 
@@ -83,7 +83,7 @@
       <h3>思维轨迹与思考图 · 组件级</h3>
       <p class="q">Agent 怎么「想」：唤醒 → 三层预算思考循环 → 七相位图引擎 → 两段式轨迹落盘 → 轨迹查询走旁车索引 → 前端时间线</p>
       <ul>
-        <li><a href="./diagrams/ai-orz-think-path.html">打开专题子图</a><span class="desc">一轮思考 · 两阶段唤醒（注入面＝前序消息 + 语义召回记忆摘要，整块历史索引已退场） · 思考中注入新输入（两层判据：相关性多选 + 意图偏移二选一，循环分批 + token 预算总账，无时间窗）· 轨迹链路（收尾守卫 + 跨周期收集 + 旁车索引分页）· 实时思考图 SSE（思考结果可读：Responses 索取 summary、Chat 合成 reasoning_content 展示项）· 认知分层（回环预算由 declared_loops 推导、总线公开面 30 方法登记钉死）· 小脑判定全程留痕（七类出口各写一条，detail 承接场景上下文）· 2026-12-12 删除意图前置门与唤醒浅答门两个成本门（意图阶段已产出直答/强度偏移/检索裁剪，前置再问一次小脑属重复分流）</span></li>
+        <li><a href="./diagrams/ai-orz-think-path.html">打开专题子图</a><span class="desc">一轮思考 · 两阶段唤醒（注入面＝前序消息 + 语义召回记忆摘要，整块历史索引已退场） · 思考中注入新输入（两层判据：相关性多选 + 意图偏移二选一，循环分批 + token 预算总账，无时间窗）· 轨迹链路（收尾守卫 + 跨周期收集 + 旁车索引分页）· 实时思考图 SSE（思考结果可读：Responses 索取 summary、Chat 合成 reasoning_content 展示项）· 认知分层（回环预算由 declared_loops 推导、总线公开面 30 方法登记钉死）· awaken 思考强度改由意图识别直出（IntentAnalysis.thinking_intensity_offset；Reflex / Summary / Compact 仍走小脑）· 小脑判定全程留痕（七类出口各写一条，detail 承接场景上下文）· 2026-12-12 删除意图前置门与唤醒浅答门两个成本门（意图阶段已产出直答/强度偏移/检索裁剪，前置再问一次小脑属重复分流）</span></li>
       </ul>
     </section>
 
@@ -115,7 +115,7 @@
       <h3>专注模式（Reflex） · 组件级</h3>
       <p class="q">快慢双环：三来源（用户 / Agent / 系统）走旁路大脑深思，其余开放来源走规则集快反射；上行刺激 → 纯函数分流 → 常驻 tick 会话 → 决策（gap 够大直返，否则升级小脑）→ 协议翻译成输入步骤 → 工具执行；关键帧只推三型（判定 > 变化 > 3 秒抽样）；三条硬前提：input 同步不排队不重试、会话表封在宿主私有字段、500ms 监督者只补状态不补历史</p>
       <ul>
-        <li><a href="./diagrams/ai-orz-reflex.html">打开专题子图</a><span class="desc">五段主链路 · 脚本主路径与四档阶梯（小脑 / 战术脑都是脚本发起的子调用）· 批量帧协议 · 三型关键帧 · 载体分工 · 主动拉取 · 动作组与元动作 · 对局变量注入</span></li>
+        <li><a href="./diagrams/ai-orz-reflex.html">打开专题子图</a><span class="desc">五段主链路 · 脚本主路径与四档阶梯（小脑 / 战术脑都是脚本发起的子调用）· 批量帧协议 · 三型关键帧 · 载体分工 · 主动拉取 · 动作组与元动作 · 对局变量注入 · 反射外层图 reflex_graph（deliberate → compact → archive，context_compaction=true）</span></li>
       </ul>
     </section>
 
@@ -154,7 +154,7 @@
       <h3>对话与消息 · 组件级</h3>
       <p class="q">消息怎么进来、怎么出去：渠道入站归一化 → 路由策略 → 入站过滤（规则门 + 小脑相关性门，渠道无关）→ MessageDomain（builder / delivery）→ 附件字节流与正文引用 → DAL/DAO → SSE 推送与 Agent 唤醒</p>
       <ul>
-        <li><a href="./diagrams/ai-orz-messaging.html">打开专题子图</a><span class="desc">入站与路由（写侧三身份归属 · 正文 @ 绑定会话上下文）· 编排与投递（出站媒体分类）· 存储与唤醒（读侧按归属用户 / 双向参与者收窄，过滤与分页一律下推 SQL，前端内存筛会让分页与总数失真）· 无需回复哨兵下沉 common 单一协议 · 语音消息一等类型 Audio（仅 1 个音频附件 + 正文 1 条引用，不归一为 Mixed，入站不自动 ASR） · 消息 SSE 增量更新（message_update 判别位分流 → 按 target_id 递增 revision → 气泡重拉附件详情，写入即上屏；best-effort，轮询兜底）· 转写划区（[语音转写] 段）+ listen_audio 缓存复用 + 资源行注入转写全文 · 项目 ↔ 群会话绑定（message_channel_conversations.project_id / chat_type / display_name；入站 upsert 不覆盖用户绑定）+ 入站会话绑定优先、渠道 scope_project 兜底 + 出站三层优先级（有来源原样回复 → 无来源+绑群直发绑定群 → 未绑群私聊；群直发前过渠道 Agent 归属门闩）+ PUT /message-channels/{id}/conversations 对 Agent 开放</span></li>
+        <li><a href="./diagrams/ai-orz-messaging.html">打开专题子图</a><span class="desc">入站与路由（写侧三身份归属 · 正文 @ 绑定会话上下文）· 编排与投递（出站媒体分类）· 存储与唤醒（读侧按归属用户 / 双向参与者收窄，过滤与分页一律下推 SQL，前端内存筛会让分页与总数失真）· 无需回复哨兵下沉 common 单一协议 · 语音消息一等类型 Audio（仅 1 个音频附件 + 正文 1 条引用，不归一为 Mixed，入站不自动 ASR） · 消息 SSE 增量更新（message_update 判别位分流 → 按 target_id 递增 revision → 气泡重拉附件详情，写入即上屏；best-effort，轮询兜底）· 转写划区（[语音转写] 段）+ listen_audio 缓存复用 + 资源行注入转写全文 · 项目 ↔ 群会话绑定（message_channel_conversations.project_id / chat_type / display_name；入站 upsert 不覆盖用户绑定）+ 入站会话绑定优先、渠道 scope_project 兜底 + 入站身份两级归属（专属渠道 / 通用渠道）· 出站引用回复 → 来源群 → 项目绑群 → 私聊（群直发前过渠道 Agent 归属门闩）+ Agent↔Agent 消息统一在 send_to_agent 里镜像进群 + PUT /message-channels/{id}/conversations 对 Agent 开放</span></li>
       </ul>
     </section>
     <section class="card ">
@@ -196,7 +196,7 @@
       <h3>前端应用 · Dioxus WASM</h3>
       <p class="q">界面怎么搭：入口 → 路由与布局 → 页面模块 → HUD 组件与 API 客户端；build.rs 把 docs 与静态资源打进 dist</p>
       <ul>
-        <li><a href="./diagrams/ai-orz-frontend.html">打开专题子图</a><span class="desc">应用骨架 · 页面与组件（含聊天输入区单一实现、气泡身份视角四档（视角恒为当前用户，只有「我」用彩色）与 1v1 取数按双向参与者收窄 + 工作台现场化 + 缓存管理页 + 专注浮层实时中心：一轮思考跟真实轮次走、结果不被过程覆盖、标题行带思考强度、上下文水位改事件驱动（事件到即刷新，轮询降为兜底），专注浮层累计用量改事件账本（四项 usage 逐轮相加、无 TTL，只有从未收到事件才回落 60min 窗口；换 Agent 清账并丢弃错代事件），思考正文/意图按 Markdown 渲染、工具详情保持原文）· 专注入口收敛为全局单弹窗 · 对话页左栏项目列表真分页（类型 + 状态过滤与分页下推后端，专注项目按 kind 单独成 tab）· 消息 SSE 两类 payload 按 sse_kind 分流（message_update → 全局 revision 总线 → 气泡重拉）· 乐观消息同 ID 命中就地回填 · 数据与产物</span></li>
+        <li><a href="./diagrams/ai-orz-frontend.html">打开专题子图</a><span class="desc">应用骨架 · 页面与组件（含聊天输入区单一实现、气泡身份视角四档（视角恒为当前用户，只有「我」用彩色）与 1v1 取数按双向参与者收窄（Global 无上下文＝与接待 Agent 的 1v1，跨所有项目上下文） + 工作台现场化 + 缓存管理页 + 专注浮层实时中心：一轮思考跟真实轮次走、结果不被过程覆盖、标题行带思考强度、上下文水位改事件驱动（事件到即刷新，轮询降为兜底），专注浮层累计用量改事件账本（四项 usage 逐轮相加、无 TTL，只有从未收到事件才回落 60min 窗口；换 Agent 清账并丢弃错代事件），思考正文/意图按 Markdown 渲染、工具详情保持原文）· 专注入口收敛为全局单弹窗 · 对话页左栏项目列表真分页（类型 + 状态过滤与分页下推后端，专注项目按 kind 单独成 tab）· 消息 SSE 两类 payload 按 sse_kind 分流（message_update → 全局 revision 总线 → 气泡重拉）· 乐观消息同 ID 命中就地回填 · 数据与产物</span></li>
       </ul>
     </section>
     <section class="card ">

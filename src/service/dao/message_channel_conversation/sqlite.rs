@@ -258,6 +258,29 @@ impl MessageChannelConversationDao for MessageChannelConversationDaoSqliteImpl {
         Ok(items)
     }
 
+    async fn query_by_chat_id(
+        &self,
+        ctx: RequestContext,
+        chat_id: &str,
+    ) -> Result<Vec<MessageChannelConversationPo>> {
+        if chat_id.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        let items = sqlx::query_as::<_, MessageChannelConversationPo>(
+            r#"
+            SELECT id, channel_type, external_app_id, external_tenant_key,
+                   external_chat_id, channel_id, project_id, chat_type, display_name,
+                   created_at, updated_at
+            FROM message_channel_conversations WHERE external_chat_id = ?
+            ORDER BY updated_at DESC, id DESC
+            "#,
+        )
+        .bind(chat_id)
+        .fetch_all(ctx.db_pool())
+        .await?;
+        Ok(items)
+    }
+
     async fn set_project(
         &self,
         ctx: RequestContext,

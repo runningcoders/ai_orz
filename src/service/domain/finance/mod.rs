@@ -568,6 +568,9 @@ pub trait IdentityCredentialManage: Send + Sync {
     // ==================== 飞书集成授权/绑定（handler 禁直调 pkg，经 Domain 包装） ====================
 
     /// 发起飞书用户授权 device flow（返回设备码 + 验证 URL）
+    ///
+    /// 授权目标 APP 唯一由后端库内默认凭证决定（无默认则最新一条），与当前
+    /// `.lark-cli/config.json` 的 appId 比对后按默认 APP 校准。
     async fn lark_auth_start(
         &self,
         ctx: RequestContext,
@@ -767,6 +770,16 @@ pub trait McpServerManage: Send + Sync {
 
     /// 列出所有 MCP Server
     async fn list_mcp_servers(
+        &self,
+        ctx: RequestContext,
+    ) -> Result<Vec<crate::models::mcp_server::McpServer>>;
+
+    /// 列出全部 MCP Server（**原始连接配置，不做管理面脱敏**）
+    ///
+    /// 唯一用途：seed 快照导出。跨机器迁移必须带走真实 URL（管理面那份被替换成
+    /// `[REDACTED]` 的配置导过去会连不通）；凭据本体在用户凭证库，不在此列。
+    /// 管理面展示一律走 `list_mcp_servers` / `query_mcp_servers`（脱敏版）。
+    async fn list_mcp_servers_for_export(
         &self,
         ctx: RequestContext,
     ) -> Result<Vec<crate::models::mcp_server::McpServer>>;

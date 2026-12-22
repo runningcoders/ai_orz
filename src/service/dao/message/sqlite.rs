@@ -183,6 +183,22 @@ FROM messages WHERE id = ? AND "status" != 0
         Ok(row.map(|r| r.id))
     }
 
+    async fn find_id_by_external_key_for_recipient(
+        &self,
+        ctx: RequestContext,
+        external_key: &str,
+        to_id: &str,
+    ) -> Result<Option<String>> {
+        let row = sqlx::query!(
+            "SELECT id FROM messages WHERE external_key = ? AND to_id = ? LIMIT 1",
+            external_key,
+            to_id
+        )
+        .fetch_optional(ctx.db_pool())
+        .await?;
+        Ok(row.map(|r| r.id))
+    }
+
     async fn list_by_task_id(
         &self,
         ctx: RequestContext,

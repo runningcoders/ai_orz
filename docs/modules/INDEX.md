@@ -7,7 +7,7 @@
 > 覆盖三个层：`A-设计`（为什么）· `B-落地方案`（要去哪）· `C-知识`（是什么）。
 > 机器可读版见 `INDEX.json`；Agent 实现需求请从 `docs/AGENT_GUIDE.md` 进入。
 
-**合计 688 篇 / 14,595,538 B**，分布于 15 个模块。
+**合计 688 篇 / 14,618,373 B**，分布于 15 个模块。
 
 ## 模块概览
 
@@ -15,17 +15,17 @@
 |---|---:|---:|---:|---:|---:|
 | [00-总览与架构](#00-总览与架构) | 0 | 2 | 35 | 37 | 652,418 |
 | [01-组织与权限](#01-组织与权限) | 4 | 7 | 36 | 47 | 906,320 |
-| [02-Agent运行时](#02-agent运行时) | 13 | 18 | 19 | 50 | 1,369,422 |
+| [02-Agent运行时](#02-agent运行时) | 13 | 18 | 19 | 50 | 1,372,209 |
 | [03-记忆系统](#03-记忆系统) | 1 | 4 | 13 | 18 | 385,379 |
-| [04-对话与消息](#04-对话与消息) | 8 | 9 | 21 | 38 | 921,116 |
+| [04-对话与消息](#04-对话与消息) | 8 | 9 | 21 | 38 | 926,240 |
 | [05-任务与项目](#05-任务与项目) | 7 | 11 | 53 | 71 | 1,299,803 |
 | [06-工具与技能](#06-工具与技能) | 12 | 14 | 52 | 78 | 1,845,013 |
 | [07-外部Agent(A2A)](#07-外部agenta2a) | 3 | 3 | 20 | 26 | 515,641 |
 | [08-搜索](#08-搜索) | 5 | 10 | 21 | 36 | 854,510 |
 | [09-统计与监控](#09-统计与监控) | 3 | 6 | 8 | 17 | 299,745 |
 | [10-异步基建(AOP)](#10-异步基建aop) | 3 | 3 | 32 | 38 | 798,792 |
-| [11-前端应用](#11-前端应用) | 4 | 31 | 49 | 84 | 1,970,825 |
-| [12-基础设施与部署](#12-基础设施与部署) | 5 | 5 | 79 | 89 | 1,674,853 |
+| [11-前端应用](#11-前端应用) | 4 | 31 | 49 | 84 | 1,971,144 |
+| [12-基础设施与部署](#12-基础设施与部署) | 5 | 5 | 79 | 89 | 1,689,458 |
 | [13-数据模型](#13-数据模型) | 5 | 4 | 39 | 48 | 888,491 |
 | [14-测试](#14-测试) | 2 | 5 | 4 | 11 | 213,210 |
 
@@ -200,7 +200,7 @@
 | 7 | [Intent 感知两阶段唤醒：IntentAnalyze Phase1 七字段意图分析 + 6 级 JSON 降级兜底 + Awaken Phase2](<02-Agent运行时/C-知识/Intent 感知两阶段唤醒：IntentAnalyze Phase1 七字段意图分析 + 6 级 JSON 降级兜底 + Awaken Phase2 正式执行串联/Intent 感知两阶段唤醒：IntentAnalyze Phase1 七字段意图分析 + 6 级 JSON 降级兜底 + Awaken Phase2 正式执行串联.md>) | 28,014 |
 | 8 | [ThinkTrace 轮级轨迹：JSONL 落盘 + query_think_traces 作用域守门 + 轮次时间线与轨迹面板](<02-Agent运行时/C-知识/ThinkTrace 轮级轨迹：JSONL 落盘 + query_think_traces 作用域守门 + 轮次时间线与轨迹面板/ThinkTrace 轮级轨迹：JSONL 落盘 + query_think_traces 作用域守门 + 轮次时间线与轨迹面板.md>) | 13,626 |
 | 9 | [小脑快判断（Cerebellum）：System One 协议 DTO + SystemOneCerebellumDao client + 默认小脑获取 + 运行时快判断路由三分类](<02-Agent运行时/C-知识/小脑快判断（Cerebellum）：System One 协议 DTO + SystemOneCerebellumDao client + 默认小脑获取 + 运行时快判断路由三分类/小脑快判断（Cerebellum）：System One 协议 DTO + SystemOneCerebellumDao client + 默认小脑获取 + 运行时快判断路由三分类.md>) | 18,042 |
-| 10 | [小脑快判断（System One）](<02-Agent运行时/C-知识/小脑快判断（System One）.md>) | 61,214 |
+| 10 | [小脑快判断（System One）](<02-Agent运行时/C-知识/小脑快判断（System One）.md>) | 63,950 |
 | 11 | [工具绑定管理](<02-Agent运行时/C-知识/工具绑定管理.md>) | 15,638 |
 | 12 | [思考循环异常退出兜底总结与错误上报结构化](<02-Agent运行时/C-知识/思考循环异常退出兜底总结与错误上报结构化/思考循环异常退出兜底总结与错误上报结构化.md>) | 4,735 |
 | 13 | [思考运行时前端观测：runtime-status cancel-thinking runtime-list 接口与 runtime_panel 组件](<02-Agent运行时/C-知识/思考运行时前端观测：runtime-status cancel-thinking runtime-list 接口与 runtime_panel 组件/思考运行时前端观测：runtime-status cancel-thinking runtime-list 接口与 runtime_panel 组件.md>) | 12,473 |
@@ -209,7 +209,7 @@
 | 16 | [策略引擎：Policy trait + PolicyGroup 嵌套组合 + policy_set! 宏声明式写法 + PolicyAction 动作上浮 + Shell 拦截层 + PolicyAction 动作上浮 + Shell 拦截层](<02-Agent运行时/C-知识/策略引擎：Policy trait + PolicyGroup 嵌套组合 + policy_set! 宏声明式写法 + PolicyAction 动作上浮 + Shell 拦截层/策略引擎：Policy trait + PolicyGroup 嵌套组合 + policy_set! 宏声明式写法 + PolicyAction 动作上浮 + Shell 拦截层.md>) | 17,139 |
 | 17 | [记忆系统管理](<02-Agent运行时/C-知识/记忆系统管理.md>) | 36,203 |
 | 18 | [运行时诊断工具注册为 Agent 可调用工具：runtime-status cancel-thinking runtime-list 三接口工具化](<02-Agent运行时/C-知识/运行时诊断工具注册为 Agent 可调用工具：runtime-status cancel-thinking runtime-list 三接口工具化/运行时诊断工具注册为 Agent 可调用工具：runtime-status cancel-thinking runtime-list 三接口工具化.md>) | 13,011 |
-| 19 | [运行时领域](<02-Agent运行时/C-知识/运行时领域.md>) | 62,245 |
+| 19 | [运行时领域](<02-Agent运行时/C-知识/运行时领域.md>) | 62,296 |
 
 ### 03-记忆系统
 
@@ -253,7 +253,7 @@
 | # | 页面 | 状态 | 字节 |
 |---:|---|---|---:|
 | 1 | [Agent 间协作压力（链深度 + 信息疲劳度）可复用组件设计](<04-对话与消息/A-设计/collaboration_pressure_design.md>) | 现行 | 19,154 |
-| 2 | [飞书（Lark）渠道集成设计 —— 长连接协议对齐版](<04-对话与消息/A-设计/lark_channel_integration_design.md>) | 现行 | 8,859 |
+| 2 | [飞书（Lark）渠道集成设计 —— 长连接协议对齐版](<04-对话与消息/A-设计/lark_channel_integration_design.md>) | 现行 | 11,865 |
 | 3 | [lark-cli 集成与飞书渠道多应用化设计](<04-对话与消息/A-设计/lark_cli_integration.md>) | 已废弃 | 16,194 |
 | 4 | [消息渠道设计文档](<04-对话与消息/A-设计/message_channel_design.md>) | 已废弃 | 30,889 |
 | 5 | [用户-Agent 消息交互设计](<04-对话与消息/A-设计/message_interaction_design.md>) | 已废弃 | 20,415 |
@@ -270,7 +270,7 @@
 | 3 | [微信 iLink 协议对齐重构方案](<04-对话与消息/B-落地方案/微信iLink协议对齐重构方案.md>) | 进行中 | 34,378 |
 | 4 | [消息撤回与取消能力落地](<04-对话与消息/B-落地方案/消息撤回与取消能力.md>) | 已完成 | 19,985 |
 | 5 | [聊天MVP](<04-对话与消息/B-落地方案/聊天MVP.md>) | 已完成 | 13,992 |
-| 6 | [飞书P2P消息集成](<04-对话与消息/B-落地方案/飞书P2P消息集成.md>) | 已完成 | 14,869 |
+| 6 | [飞书P2P消息集成](<04-对话与消息/B-落地方案/飞书P2P消息集成.md>) | 已完成 | 15,170 |
 | 7 | [飞书出站引用回复 Implementation Plan](<04-对话与消息/B-落地方案/飞书出站引用回复方案.md>) | 已完成 | 34,238 |
 | 8 | [飞书链路对齐审查](<04-对话与消息/B-落地方案/飞书链路对齐审查.md>) | 已完成 | 51,829 |
 | 9 | [飞书链路对齐重构方案](<04-对话与消息/B-落地方案/飞书链路对齐重构方案.md>) | 进行中 | 26,751 |
@@ -290,11 +290,11 @@
 | 9 | [实时推送](<04-对话与消息/C-知识/实时推送.md>) | 22,204 |
 | 10 | [微信 iLink 专属渠道](<04-对话与消息/C-知识/微信 iLink 专属渠道.md>) | 38,871 |
 | 11 | [微信 iLink 专属渠道闭环（wechat_dal + ilink_dao + inbound_state + 授权流程）](<04-对话与消息/C-知识/微信 iLink 专属渠道闭环：wechat_dal + ilink_dao + inbound_state + 授权流程/微信 iLink 专属渠道闭环：wechat_dal + ilink_dao + inbound_state + 授权流程.md>) | 23,805 |
-| 12 | [消息交互与SSE推送：MessageDomain双能力 + AgentLoopConsumer循环 + 多渠道出站5类](<04-对话与消息/C-知识/消息交互与SSE推送：MessageDomain双能力 + AgentLoopConsumer循环 + 多渠道出站5类/消息交互与SSE推送：MessageDomain双能力 + AgentLoopConsumer循环 + 多渠道出站5类.md>) | 46,320 |
+| 12 | [消息交互与SSE推送：MessageDomain双能力 + AgentLoopConsumer循环 + 多渠道出站5类](<04-对话与消息/C-知识/消息交互与SSE推送：MessageDomain双能力 + AgentLoopConsumer循环 + 多渠道出站5类/消息交互与SSE推送：MessageDomain双能力 + AgentLoopConsumer循环 + 多渠道出站5类.md>) | 47,004 |
 | 13 | [消息出站引用回复：thread_id 继承 + ReplyTarget 反查父消息 + 飞书 reply 端点 + 静默降级](<04-对话与消息/C-知识/消息出站引用回复：thread_id 继承 + ReplyTarget 反查父消息 + 飞书 reply 端点 + 静默降级/消息出站引用回复：thread_id 继承 + ReplyTarget 反查父消息 + 飞书 reply 端点 + 静默降级.md>) | 9,478 |
 | 14 | [消息处理核心](<04-对话与消息/C-知识/消息处理核心.md>) | 21,767 |
 | 15 | [消息渠道入站适配中台（MessageInboundAdapter + Registry + 生命周期）](<04-对话与消息/C-知识/消息渠道入站适配中台：MessageInboundAdapter trait + MessageAdapterRegistry 全局注册 + start_all stop_all 生命周期/消息渠道入站适配中台：MessageInboundAdapter trait + MessageAdapterRegistry 全局注册 + start_all stop_all 生命周期.md>) | 46,227 |
-| 16 | [消息渠道管理（业务功能层）](<04-对话与消息/C-知识/消息渠道管理.md>) | 36,917 |
+| 16 | [消息渠道管理（业务功能层）](<04-对话与消息/C-知识/消息渠道管理.md>) | 38,050 |
 | 17 | [消息渠道适配器](<04-对话与消息/C-知识/消息渠道适配器.md>) | 33,875 |
 | 18 | [消息管理](<04-对话与消息/C-知识/消息管理.md>) | 20,082 |
 | 19 | [消息系统（业务功能层）](<04-对话与消息/C-知识/消息系统.md>) | 22,683 |
@@ -732,7 +732,7 @@
 | 10 | [Rust Workspace + Dioxus WASM 全栈构建与 CI_CD 流水线](<11-前端应用/C-知识/Rust Workspace + Dioxus WASM 全栈构建与 CI_CD 流水线/Rust Workspace + Dioxus WASM 全栈构建与 CI_CD 流水线.md>) | 16,413 |
 | 11 | [Tailwind CSS v4 + DaisyUI v5 主题系统与 HUD 驾驶舱风格](<11-前端应用/C-知识/Tailwind CSS v4 + DaisyUI v5 主题系统与 HUD 驾驶舱风格/Tailwind CSS v4 + DaisyUI v5 主题系统与 HUD 驾驶舱风格.md>) | 14,279 |
 | 12 | [UI Design System 组件设计系统：6 层组件分层 + Hooks 3 个 + Store 2 个 + DaisyUI 主题 + 交互组件复用约束](<11-前端应用/C-知识/UI Design System 组件设计系统：6 层组件分层 + Hooks 3 个 + Store 2 个 + DaisyUI 主题 + 交互组件复用约束/UI Design System 组件设计系统：6 层组件分层 + Hooks 3 个 + Store 2 个 + DaisyUI 主题 + 交互组件复用约束.md>) | 23,207 |
-| 13 | [UI 样式与主题](<11-前端应用/C-知识/UI 样式与主题.md>) | 32,007 |
+| 13 | [UI 样式与主题](<11-前端应用/C-知识/UI 样式与主题.md>) | 32,179 |
 | 14 | [recommend_seed_nodes 种子节点推荐：主题融合检索优先 + 度数补齐（含零度数节点）+ Agent 归属加权 + 一跳邻域 hint + KnowledgeGraph 组件两端复用](<11-前端应用/C-知识/recommend_seed_nodes 种子节点推荐：三因子打分 0.45 连通度 0.35 内容丰富度 0.2 分享权重 + KnowledgeGraph 组件两端复用/recommend_seed_nodes 种子节点推荐：三因子打分 0.45 连通度 0.35 内容丰富度 0.2 分享权重 + KnowledgeGraph 组件两端复用.md>) | 16,943 |
 | 15 | [业务组件](<11-前端应用/C-知识/业务组件.md>) | 24,297 |
 | 16 | [任务管理功能](<11-前端应用/C-知识/任务管理功能.md>) | 23,204 |
@@ -755,7 +755,7 @@
 | 33 | [消息与工作区页面](<11-前端应用/C-知识/消息与工作区页面.md>) | 29,198 |
 | 34 | [消息渠道管理（前端 UI 层）](<11-前端应用/C-知识/消息渠道管理.md>) | 17,001 |
 | 35 | [用户与组织页面](<11-前端应用/C-知识/用户与组织页面.md>) | 18,217 |
-| 36 | [种子数据管理（前端 UI 层）](<11-前端应用/C-知识/种子数据管理.md>) | 17,899 |
+| 36 | [种子数据管理（前端 UI 层）](<11-前端应用/C-知识/种子数据管理.md>) | 18,046 |
 | 37 | [系统健康检查](<11-前端应用/C-知识/系统健康检查.md>) | 16,179 |
 | 38 | [系统管理页面](<11-前端应用/C-知识/系统管理页面.md>) | 21,255 |
 | 39 | [组件系统](<11-前端应用/C-知识/组件系统.md>) | 29,533 |
@@ -861,9 +861,9 @@
 | 63 | [消息系统处理器](<12-基础设施与部署/C-知识/消息系统处理器.md>) | 19,774 |
 | 64 | [消息通道生产者](<12-基础设施与部署/C-知识/消息通道生产者.md>) | 15,614 |
 | 65 | [监控指标 API](<12-基础设施与部署/C-知识/监控指标 API.md>) | 18,105 |
-| 66 | [种子数据处理器](<12-基础设施与部署/C-知识/种子数据处理器.md>) | 20,757 |
+| 66 | [种子数据处理器](<12-基础设施与部署/C-知识/种子数据处理器.md>) | 21,056 |
 | 67 | [种子数据管理 API](<12-基础设施与部署/C-知识/种子数据管理 API.md>) | 18,856 |
-| 68 | [种子数据管理（业务功能层）](<12-基础设施与部署/C-知识/种子数据管理.md>) | 33,116 |
+| 68 | [种子数据管理（业务功能层）](<12-基础设施与部署/C-知识/种子数据管理.md>) | 47,422 |
 | 69 | [种子配置与系统两阶段初始化：5 套 TEMPLATE_SKILL 编译期嵌入 + seed diff 增量导入 + 两阶段 init aop 严格分离](<12-基础设施与部署/C-知识/种子配置与系统两阶段初始化：5 套 TEMPLATE_SKILL 编译期嵌入 + seed diff 增量导入 + 两阶段 init aop 严格分离 + init_all_base_data 域派发/种子配置与系统两阶段初始化：5 套 TEMPLATE_SKILL 编译期嵌入 + seed diff 增量导入 + 两阶段 init aop 严格分离 + init_all_base_data 域派发.md>) | 30,407 |
 | 70 | [系统初始化](<12-基础设施与部署/C-知识/系统初始化.md>) | 25,932 |
 | 71 | [系统管理](<12-基础设施与部署/C-知识/系统管理.md>) | 20,151 |

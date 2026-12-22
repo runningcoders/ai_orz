@@ -670,6 +670,7 @@ mod reflex_decision;
 mod reflex_inbox;
 // 反射旁路大脑：Reflex 场景的一次唤醒（与 awakening/legacy_settle 平级的编排），
 // 复用同一套思考底座，只换场景词与产物落盘。
+pub(crate) mod reflex_graph;
 mod reflex_guidance;
 // 语音打断接线（V4）：内容面走消息、控制面走自建入口直连 cancel hook。
 // ⚠️ 这一行是**新增模块声明**，不是对既有 runtime 逻辑的改动（W6 回报口径）。
@@ -885,6 +886,11 @@ impl RuntimeDomainImpl {
         // C 路径 / settle）都从这里拿 builder，装配点无需各自记得注入 —— 漏一处
         // 就会静默退化成「不裁」，这类缺口不该靠人工枚举装配点来防。
         builder.set_context_capacity_tokens(compaction::context_capacity_of(agent));
+        // 思考强度配置基准（Agent 覆盖 → Provider → 默认 50）同样在唯一工厂注入：
+        // 意图 Prompt 据此告知模型相对基准与双向可调空间（与小脑强度判据对齐）。
+        builder.set_thinking_intensity_base(
+            agent.brain.as_ref().map(thinking_strength::strength_base),
+        );
         builder
     }
 }

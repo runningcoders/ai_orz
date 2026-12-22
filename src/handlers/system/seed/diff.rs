@@ -8,6 +8,7 @@ use common::error::Result;
 
 use crate::pkg::RequestContext;
 use crate::service::domain::system::seed::{
+    bundle,
     defs::{DiffKind, SeedDiff, SeedSnapshot},
     diff, store,
 };
@@ -17,6 +18,8 @@ pub async fn diff(ctx: RequestContext, params: DiffSeedRequest) -> Result<SeedDi
     let dir = store::seeds_dir();
     let file_resp = store::read_file(&dir, &params.name).await?;
     let snapshot: SeedSnapshot = serde_json::from_str(&file_resp.content)?;
+    // 旧格式快照无法导入，diff 也不再给预览（避免「看着能对比、导不进去」）
+    bundle::ensure_current_version(&snapshot)?;
 
     // 编排各 domain 拉取当前 DB
     let current =

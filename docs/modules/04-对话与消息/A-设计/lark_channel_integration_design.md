@@ -55,11 +55,11 @@ lark/ws.rs (WsClientAdapter)         ← 协议语义：取配置 → 建连 →
   │  复用 pkg::ws（连接生命周期：supervisor 退避重连 / 心跳 tick / 状态快照）
   │  协议参数全部走 adapter 接口：heartbeat() / reconnect_policy() / terminal_reason()
   ▼
-AOP 事件 (LarkInboundEvent, order_key=app_id)
+AOP 事件 (LarkInboundEvent, 去重键 id={app_id}:{event_id}, order_key=app_id)
   ▼
 consumer/lark_inbound.rs             ← ConsumeMode::Async；adapt 失败上报 Err（decide_retry 归消费者）
   ▼
-dal/lark/impl.rs adapt_lark          ← 过滤（info 留痕）→ 幂等查重（external_key 反查）→ 渠道定位（cached_credential）
+dal/lark/impl.rs adapt_lark          ← 过滤（info 留痕）→ 渠道路由/会话绑定 → 幂等查重（(external_key, 渠道绑定 agent) 反查）→ 消息链解析
   ▼
 MessageAdapterCallback → 上层路由（feishu_reception 档位链 / 渠道绑定 agent_id）
 ```
@@ -87,8 +87,12 @@ MessageAdapterCallback → 上层路由（feishu_reception 档位链 / 渠道绑
 2. 帧是 pbbp2 protobuf 二进制；`pkg::ws` 的 `Message::Text` 通路只属于联邦——飞书数据帧禁走文本通路。
 3. 数据帧必须回 ACK（同 headers + `biz_rt` + `{"code":200}`），在读循环内入队后立即回（3s 窗口）。
 4. 心跳/重连参数以服务端 `ClientConfig` 下发值为准；`exceed_conn_limit` → `terminal_reason` 停机，**禁**无限重连。
-5. 入站幂等查重（`find_id_by_external_key`）是 D8 单实例假设的前提，**禁**跳过；反查失败降级为不去重时必须 warn 留痕。
+5. 入站幂等查重按 `(external_key, 接收者 to_id)` 反查（`find_id_by_external_key_for_recipient`）：同一外部消息按接收者各落一份副本（`external_key` 相同、`to_id` 不同），只按 `external_key` 全局查会吞掉群里同时 @ 的后续接收者。渠道已绑定 Agent 时在 adapt 层查，未绑定（接待角色兜底）留给投递层 `send_to_agent` 查；AOP 在途去重键为 `{app_id}:{event_id}`（隔离多应用同 `event_id`）。这是 D8 单实例假设的前提，**禁**跳过；反查失败降级为不去重时必须 warn 留痕。
 6. 协议字段级修复只依据官方 SDK 源码；社区文章的「源码行号引用」必须回仓核实（已发现伪造引用先例）。
+7. 消息链反查优先命中 `(external_key, 本渠道 agent)` 副本，缺失时回退全局 `external_key`：机器人出站消息（`to_id` 是用户）只能全局命中；「回复 A 的消息但 @ 了 B」时同一飞书话题链跨 Agent 共享上文（群消息公开），`task_id` 沿链继承。话题链共享是现行口径（不按 Agent 隔离）；对同一消息的重复投递仍按接收者各自幂等。
+8. 入站身份归属（`lark_open_id` 语义）：`find_channel_by_lark_identity(app_id, sender_open_id)` 在启用且监听入站的渠道中按 `(app_id, lark_open_id)` 精确映射发送者 → `from_id`；会话绑定优先，未绑定优先发送者专属渠道，否则取同 app 下**未配 `lark_open_id` 的通用渠道**并以渠道归属者兜底。**专属渠道准入门禁**：最终路由渠道配了 `lark_open_id` 且不等于 `sender_open_id` 时直接丢弃；无通用渠道的 app 不为未绑定发送者兜底。配了 openid = 个人专属，未配 = 通用渠道，❌ 禁让未绑定发送者借用专属渠道归属者身份。
+9. 用户授权目标 APP 唯一由后端库内**默认凭证**决定（无默认回退最新一条）：`auth/start` 比对 `.lark-cli/config.json` 当前 `apps[0].appId`，同 APP 零开销跳过、不同则 `clear_cli_config` 后按默认 APP 重建（同一用户同一时刻仅一份用户身份，切换 APP 会清掉旧用户授权 token）。新建应用导致 config 漂移时，点「授权用户身份」即按默认 APP 纠正；❌ 禁沿用已有 config 或由前端传参覆盖默认 APP。
+10. 群聊协作归属：群聊触发的 A→B / B→A / B→用户消息统一由 `send_to_agent` / `send_to_user_with_type` 在 `reply_to_id` 为空时用 `ctx.trigger_message_id()` 补 `chat_id`/`thread_id`（只补群上下文，❌ 不改 `reply_to_id`/`root_id` 消息链语义）。出站群目标优先级 = 引用回复 → 消息来源群（按 `chat_id` 反查会话绑定，挑当前 Agent 自己的活跃群渠道）→ `project` 绑定群 → 私聊；Agent→Agent 站内消息**统一在 `send_to_agent` 内调用 `deliver_projection` 投群**（覆盖自动回发、收口知会、`Send Message to Agent` 工具等所有 A→B 来源；飞书无法 bot 私聊），来源群与项目绑群皆无则不投、❌ 禁退回私聊。两路均守「渠道绑定 Agent == 产出方」门闩，❌ 禁借别人 bot 发言。项目绑群仅作无群上下文时的兜底，不再是群聊协作前置条件。
 
 ## 五、验收
 

@@ -158,6 +158,18 @@ pub trait MessageDao: Send + Sync {
         external_key: &str,
     ) -> Result<Option<String>>;
 
+    /// 按外部渠道键 + 接收者（`to_id`）反查内部消息 ID（未留痕返回 None）
+    ///
+    /// 多渠道多接收者场景：同一条外部消息会按接收者各落一份副本（`external_key` 相同、
+    /// `to_id` 不同，如飞书群里同时 @ 多个 Agent），幂等去重必须带接收者维度，
+    /// 否则第二个接收者会被误判为重复消息而吞掉。
+    async fn find_id_by_external_key_for_recipient(
+        &self,
+        ctx: RequestContext,
+        external_key: &str,
+        to_id: &str,
+    ) -> Result<Option<String>>;
+
     /// 根据任务 ID 查询所有消息，按创建时间升序排列
     /// 如果传入 limit 则限制返回数量
     async fn list_by_task_id(

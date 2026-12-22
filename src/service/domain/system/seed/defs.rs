@@ -38,15 +38,33 @@ pub struct SeedSnapshot {
     pub skills: Vec<SkillDef>,
     /// 预置本体词表（classes / relation_types / synonym_mappings）
     ///
-    /// 词表是全局共享资产（无组织维度），随快照分发/迁移；
-    /// `#[serde(default)]` 兼容不带词表段的老快照（空词表 = 注入阶段跳过）。
+    /// 词表是全局共享资产（无组织维度），随快照分发/迁移。
     #[serde(default)]
     pub ontology: PresetOntologyLexicon,
+    /// 策略配置中心资产（策略定义 / 规则片段 / 策略集）
+    #[serde(default)]
+    pub policy: PolicyAssetsDef,
+    /// MCP Server 连接配置（凭据走用户凭证库，不随快照导出）
+    #[serde(default)]
+    pub mcp_servers: Vec<McpServerDef>,
+    /// 自建工具（HTTP / MCP / Shell；内置工具由代码同步，不进快照）
+    #[serde(default)]
+    pub tools: Vec<ToolDef>,
+    /// Agent 工具借用关系（内置工具同样适用：绑定关系是用户配置，必须迁移）
+    #[serde(default)]
+    pub agent_tools: Vec<AgentToolBindingDef>,
+    /// 消息渠道（密钥字段脱敏为占位符，导入时补填或沿用本地凭据）
+    #[serde(default)]
+    pub message_channels: Vec<MessageChannelDef>,
 }
 
 impl SeedSnapshot {
     /// 当前快照格式版本
-    pub const CURRENT_VERSION: &'static str = "1.0.0";
+    ///
+    /// 2.0.0 起**不再兼容旧格式**：Agent 灵魂正文改为 `agents/<ID>.zip` 包承载，
+    /// 与技能包同构；策略 / MCP / 自建工具 / 消息渠道成为一等段位。
+    /// 导入侧按本常量严格校验，旧快照直接拒收（避免半截格式被静默接受）。
+    pub const CURRENT_VERSION: &'static str = "2.0.0";
 }
 
 /// 组织定义
@@ -109,13 +127,86 @@ pub struct AgentDef {
     pub roles: Vec<String>,
     pub description: String,
     pub capabilities: Vec<String>,
+    /// 灵魂正文（长文本，**不进主文件**）
+    ///
+    /// 主文件只声明 `soul_path`，正文整体打包进 `agents/<ID>.zip` 的 `profile.md`，
+    /// 与技能「只登记 package、正文进技能包」同构：跨机器迁移时正文随包走，
+    /// 主文件保持短小可读。
+    ///
+    /// 该字段是**运行期派生值**（文件里永不出现）：
+    /// - 内置默认快照：`default.rs` 按 `soul_path` 从编译期内嵌档案回填；
+    /// - 导入快照：`bundle::read_bundle` 拆包后从 Agent 档案包回填。
+    ///
+    /// 因此序列化 / 反序列化一律跳过（`#[serde(skip)]`）：文件里既不会写正文，
+    /// 手写一个 `soul` 字段也不会被采信——正文唯一来源就是 Agent 档案包。
+    /// diff 同样不按正文比对（与技能正文同口径）。
+    #[serde(skip)]
     pub soul: String,
+    /// 灵魂正文的目录路径（`agents/<Agent ID>`）
+    ///
+    /// 与 `content_path` 同构：只声明位置，正文由压缩包内 `agents/<ID>.zip` 承载。
+    /// 为空表示快照不合规（2.0.0 起必填）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub soul_path: String,
     /// 关联的 ModelProvider ID（引用 model_providers 中的某项）
     pub model_provider_id: String,
+    /// 小脑（决策）模型 Provider ID；None = 跟随全局默认
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cerebellum_provider_id: Option<String>,
+    /// 耳朵（ASR）模型 Provider ID；None = 跟随全局默认
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ear_provider_id: Option<String>,
+    /// 嘴巴（TTS）模型 Provider ID；None = 跟随全局默认
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mouth_provider_id: Option<String>,
     /// 运行时配置（JSON）
     pub runtime_config: String,
     pub status: i32,
     pub kind: i32,
+}
+
+/// 合并 Agent 运行时配置（同步预置 Agent 用，纯函数）
+///
+/// `runtime_config` 里混着两类东西：
+/// - 用户个性化配置：思考深度 / 思考强度 / 语音 / 外部执行配置等；
+/// - 运行态包标签：`installed_tags` / `installed_skill_packs`（入职或手动装的包）。
+///
+/// 同步预置 Agent 的「覆盖」只针对身份字段，**不能整体替换 runtime_config**：
+/// 那会把用户的思考配置清回默认、把后装的工具包 / 技能包从 Prompt 里抹掉。
+/// 因此以本地 JSON 为底（保留全部键，包括 seed 未声明的个性化字段），只把 seed
+/// 声明的两个包标签数组**并集**进来，让用户拿到 seed 新增的包而不丢已有配置。
+///
+/// 本地值缺失 / 非法（新行、脏数据）时退回 seed 值。
+pub fn merge_agent_runtime_config(seed_json: &str, local_json: &str) -> String {
+    let Ok(seed) = serde_json::from_str::<serde_json::Value>(seed_json) else {
+        return local_json.to_string();
+    };
+    let Ok(mut local) = serde_json::from_str::<serde_json::Value>(local_json) else {
+        return seed_json.to_string();
+    };
+    let Some(local_obj) = local.as_object_mut() else {
+        return seed_json.to_string();
+    };
+
+    for key in ["installed_tags", "installed_skill_packs"] {
+        let Some(seed_arr) = seed.get(key).and_then(|v| v.as_array()) else {
+            continue;
+        };
+        match local_obj.get_mut(key).and_then(|v| v.as_array_mut()) {
+            Some(local_arr) => {
+                for item in seed_arr {
+                    if !local_arr.contains(item) {
+                        local_arr.push(item.clone());
+                    }
+                }
+            }
+            None => {
+                local_obj.insert(key.to_string(), serde_json::Value::Array(seed_arr.clone()));
+            }
+        }
+    }
+
+    local.to_string()
 }
 
 /// Skill 定义（元数据 + 技能包引用）
@@ -144,6 +235,126 @@ pub struct SkillDef {
     pub package: String,
 }
 
+/// 策略配置中心资产（三层：定义 / 片段 / 策略集）
+///
+/// 三层都按 `name` 幂等（name 是 `Ref(name)` 的引用键），导入侧天然可重放。
+/// `id` / `version` / 审计列由目标库生成，不进快照（跨机器无意义）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct PolicyAssetsDef {
+    #[serde(default)]
+    pub definitions: Vec<PolicyDefinitionDef>,
+    #[serde(default)]
+    pub fragments: Vec<PolicyFragmentDef>,
+    #[serde(default)]
+    pub sets: Vec<PolicySetDef>,
+}
+
+/// 策略定义：原子判定单元（算子 + 参数）
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct PolicyDefinitionDef {
+    pub name: String,
+    pub kind: String,
+    /// 算子参数 JSON（字符串形态，与 `policy_definitions.params_json` 同构）
+    pub params_json: String,
+    /// 域标签 JSON 数组
+    pub domain_tags: String,
+    pub description: String,
+    pub status: i32,
+}
+
+/// 规则片段：可复用子树（`kind=ruleset` 子树 JSON / `kind=script` 脚本源码）
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct PolicyFragmentDef {
+    pub name: String,
+    pub kind: String,
+    pub body: String,
+    pub domain_tags: String,
+    pub description: String,
+    pub status: i32,
+}
+
+/// 策略集：根树（调用方按 name 取用执行）
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct PolicySetDef {
+    pub name: String,
+    pub kind: String,
+    pub body: String,
+    /// 输出契约提示：bool / actions / ids
+    pub output_kind: String,
+    pub domain_tags: String,
+    pub description: String,
+    pub status: i32,
+}
+
+/// MCP Server 连接定义
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct McpServerDef {
+    pub id: String,
+    pub name: String,
+    /// transport：0=stdio / 1=streamable_http（`McpTransport`）
+    pub transport: i32,
+    /// 连接配置 JSON（与 `McpServerConfig` 同构）
+    ///
+    /// 只含连接参数与凭据**需求声明**；实际凭据落在用户凭证库（`user_credentials`），
+    /// 不随快照导出 —— 导入后在凭证页重绑即可。
+    pub config: String,
+    pub status: i32,
+}
+
+/// 自建工具定义（内置工具由代码同步，不进快照）
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ToolDef {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    /// 协议：1=HTTP / 2=MCP / 3=Shell（`ToolProtocol`）
+    pub protocol: i32,
+    /// 控制模式：0=auto / 1=manual（`ControlMode`）
+    pub control_mode: i32,
+    /// 协议配置（JSON 对象；凭据需求只存声明）
+    pub config: serde_json::Value,
+    /// 参数 JSON Schema
+    pub parameters_schema: Option<serde_json::Value>,
+    pub tags: Vec<String>,
+    pub status: i32,
+}
+
+/// Agent ↔ Tool 借用关系
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct AgentToolBindingDef {
+    pub agent_id: String,
+    pub tool_id: String,
+}
+
+/// 消息渠道定义
+///
+/// 密钥类字段（`access_token` / `secret` / 配置里的 `slack_bot_token`）导出为
+/// [`PENDING_INPUT`] 占位符：跨机器迁移时由操作者补填，或沿用目标环境已有渠道的现值。
+/// lark / wechat / email 渠道的凭据本身在用户凭证库，不随快照导出（渠道只保留引用）。
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct MessageChannelDef {
+    pub id: String,
+    pub user_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    pub channel_type: i32,
+    pub channel_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook_url: Option<String>,
+    /// 访问 Token（`PENDING_INPUT` = 已脱敏，需补填 / 沿用本地值；空串 = 无）
+    #[serde(default)]
+    pub access_token_ref: String,
+    /// 签名密钥/Secret（语义同 `access_token_ref`）
+    #[serde(default)]
+    pub secret_ref: String,
+    /// 扩展配置（与 `ChannelConfig` 同构）
+    #[serde(default)]
+    pub config: crate::models::message_channel::ChannelConfig,
+    pub status: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_project: Option<String>,
+}
+
 // ==================== Diff 结构 ====================
 
 /// Diff 报告
@@ -158,6 +369,20 @@ pub struct SeedDiff {
     pub skills: Vec<DiffEntry<SkillDef>>,
     /// 本体词表 diff（词表无独立 ID，整体作为单一实体比对；None = 两侧词表均为空）
     pub ontology: Option<DiffEntry<PresetOntologyLexicon>>,
+    #[serde(default)]
+    pub policy_definitions: Vec<DiffEntry<PolicyDefinitionDef>>,
+    #[serde(default)]
+    pub policy_fragments: Vec<DiffEntry<PolicyFragmentDef>>,
+    #[serde(default)]
+    pub policy_sets: Vec<DiffEntry<PolicySetDef>>,
+    #[serde(default)]
+    pub mcp_servers: Vec<DiffEntry<McpServerDef>>,
+    #[serde(default)]
+    pub tools: Vec<DiffEntry<ToolDef>>,
+    #[serde(default)]
+    pub agent_tools: Vec<DiffEntry<AgentToolBindingDef>>,
+    #[serde(default)]
+    pub message_channels: Vec<DiffEntry<MessageChannelDef>>,
 }
 
 /// Diff 元信息

@@ -116,7 +116,7 @@ B --> H
 
 ## 核心组件
 - **按钮（Button）**：封装多种变体（主色、强调、次要、危险、幽灵），尺寸控制，禁用态与点击事件处理，全部基于 DaisyUI 的 btn 系列类。
-- **模态（Modal）**：基于原生 dialog 与 DaisyUI modal 类，提供标题、关闭按钮、底部操作区与遮罩点击关闭。
+- **模态（Modal）**：基于原生 dialog 与 DaisyUI modal 类，提供标题、关闭按钮、底部操作区与遮罩点击关闭（2026-12-22 起遮罩关闭带 mousedown 门禁：按下点与点击目标都在 dialog 上才关闭，避免原生 `<select>` 选完选项后合成 click 误关弹窗）。
 - **Toast 通知**：全局容器 + 单条通知，类型（成功/错误/警告/信息）、图标、自动消失、退出动画与进度条。
 - **状态展示**：Loading、EmptyState、ErrorAlert、SuccessAlert，统一使用 DaisyUI alert/loading 类。
 - **图形与 Canvas**：SVG 知识图谱背景、HUD 装饰、节点呼吸/扫描环/旋转刻度、边流动与发光；CanvasScene 支持拖拽、hover、选中光晕与力导向布局。

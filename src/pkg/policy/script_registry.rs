@@ -120,36 +120,45 @@ pub fn evaluate(name: &str, input: Value) -> Result<Value, ScriptError> {
     program.call_json("evaluate", input, memory)
 }
 
-/// 单元测试专用：注册表未装载时补一份内置脚本。
+/// 单元测试专用：注册表缺失内置脚本时补一份，避免单测依赖 DB 启动流程。
 ///
 /// 生产路径永远来自 DB（`init_base_data`），这里只在 `cfg(test)` 下生效，
 /// 让引擎单测无需自建 DB 也能覆盖判定逻辑。集成测试走真实启动流程，
 /// 不会命中这条分支。
+///
+/// 不能只装一次（`Once`）：seed 导入 / 配置重载会按 DB 整表替换注册表
+/// （`replace_all`，停用必须生效），测试进程没有生产启动时的 DB 兜底，
+/// 被某条用例重载清掉后后续用例会全部报「策略脚本未装载」。这里每次按名
+/// 补齐缺失项，已装载的（含 DB 版本）不覆盖。
 ///
 /// ⚠️ 不要在单测里用 `replace_all` 清空全局表来模拟「脚本缺失」：本表是进程级
 /// 共享状态，并行用例会互相干扰。缺失 / 非法输出由各引擎的纯翻译层直接覆盖
 /// （见 `shell_policy_tests` 的 fail-closed 用例）。
 #[cfg(test)]
 fn ensure_test_scripts() {
-    use std::sync::Once;
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
-        use crate::pkg::policy::builtin_scripts as bs;
-        for (name, source) in [
-            (bs::SHELL_POLICY_SCRIPT_NAME, bs::SHELL_POLICY_SCRIPT),
-            (bs::WAKE_GATE_SCRIPT_NAME, bs::WAKE_GATE_SCRIPT),
-            (bs::MESSAGE_ROUTE_SCRIPT_NAME, bs::MESSAGE_ROUTE_SCRIPT),
-            (bs::COMPACTION_SCRIPT_NAME, bs::COMPACTION_SCRIPT),
-            (
-                bs::COLLABORATION_PRESSURE_SCRIPT_NAME,
-                bs::COLLABORATION_PRESSURE_SCRIPT,
-            ),
-        ] {
-            if let Err(e) = install_source(name, source) {
-                panic!("内置策略脚本 {name} 编译失败：{e}");
-            }
+    use crate::pkg::policy::builtin_scripts as bs;
+    let builtin = [
+        (bs::SHELL_POLICY_SCRIPT_NAME, bs::SHELL_POLICY_SCRIPT),
+        (bs::WAKE_GATE_SCRIPT_NAME, bs::WAKE_GATE_SCRIPT),
+        (bs::MESSAGE_ROUTE_SCRIPT_NAME, bs::MESSAGE_ROUTE_SCRIPT),
+        (bs::COMPACTION_SCRIPT_NAME, bs::COMPACTION_SCRIPT),
+        (
+            bs::COLLABORATION_PRESSURE_SCRIPT_NAME,
+            bs::COLLABORATION_PRESSURE_SCRIPT,
+        ),
+    ];
+    let missing: Vec<(&str, &str)> = {
+        let guard = table().read().unwrap_or_else(|e| e.into_inner());
+        builtin
+            .into_iter()
+            .filter(|(name, _)| !guard.contains_key(*name))
+            .collect()
+    };
+    for (name, source) in missing {
+        if let Err(e) = install_source(name, source) {
+            panic!("内置策略脚本 {name} 编译失败：{e}");
         }
-    });
+    }
 }
 
 #[cfg(not(test))]

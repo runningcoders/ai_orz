@@ -238,6 +238,14 @@ pub(crate) mod credential_stubs {
             unimplemented!("not needed by credential stub")
         }
 
+        async fn find_channel_by_app_id(
+            &self,
+            _ctx: RequestContext,
+            _app_id: &str,
+        ) -> Result<Option<MessageChannel>> {
+            unimplemented!("not needed by credential stub")
+        }
+
         async fn resolve_bot_open_id(
             &self,
             _ctx: RequestContext,

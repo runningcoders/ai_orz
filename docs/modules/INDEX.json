@@ -3,7 +3,7 @@
   "schema": 1,
   "note": "机器可读知识库索引，由 `make wiki-index` 重建，请勿手工编辑。path 相对 docs/modules/；status 只从文档显式信号推导，未标注表示需人工确认。",
   "total": 688,
-  "total_bytes": 14595538,
+  "total_bytes": 14618373,
   "modules": [
     {
       "id": "00-总览与架构",
@@ -1244,7 +1244,7 @@
           "path": "02-Agent运行时/C-知识/小脑快判断（System One）.md",
           "name": "小脑快判断（System One）",
           "title": "小脑快判断（System One）",
-          "bytes": 61214
+          "bytes": 63950
         },
         {
           "tier": "C-知识",
@@ -1307,7 +1307,7 @@
           "path": "02-Agent运行时/C-知识/运行时领域.md",
           "name": "运行时领域",
           "title": "运行时领域",
-          "bytes": 62245
+          "bytes": 62296
         }
       ]
     },
@@ -1507,7 +1507,7 @@
           "path": "04-对话与消息/A-设计/lark_channel_integration_design.md",
           "name": "lark_channel_integration_design",
           "title": "飞书（Lark）渠道集成设计 —— 长连接协议对齐版",
-          "bytes": 8859,
+          "bytes": 11865,
           "status": "现行",
           "scope": [],
           "related": []
@@ -1738,7 +1738,7 @@
           "path": "04-对话与消息/B-落地方案/飞书P2P消息集成.md",
           "name": "飞书P2P消息集成",
           "title": "飞书P2P消息集成",
-          "bytes": 14869,
+          "bytes": 15170,
           "status": "已完成",
           "scope": [],
           "related": []
@@ -1867,7 +1867,7 @@
           "path": "04-对话与消息/C-知识/消息交互与SSE推送：MessageDomain双能力 + AgentLoopConsumer循环 + 多渠道出站5类/消息交互与SSE推送：MessageDomain双能力 + AgentLoopConsumer循环 + 多渠道出站5类.md",
           "name": "消息交互与SSE推送：MessageDomain双能力 + AgentLoopConsumer循环 + 多渠道出站5类",
           "title": "消息交互与SSE推送：MessageDomain双能力 + AgentLoopConsumer循环 + 多渠道出站5类",
-          "bytes": 46320
+          "bytes": 47004
         },
         {
           "tier": "C-知识",
@@ -1895,7 +1895,7 @@
           "path": "04-对话与消息/C-知识/消息渠道管理.md",
           "name": "消息渠道管理",
           "title": "消息渠道管理（业务功能层）",
-          "bytes": 36917
+          "bytes": 38050
         },
         {
           "tier": "C-知识",
@@ -4861,7 +4861,7 @@
           "path": "11-前端应用/C-知识/UI 样式与主题.md",
           "name": "UI 样式与主题",
           "title": "UI 样式与主题",
-          "bytes": 32007
+          "bytes": 32179
         },
         {
           "tier": "C-知识",
@@ -5022,7 +5022,7 @@
           "path": "11-前端应用/C-知识/种子数据管理.md",
           "name": "种子数据管理",
           "title": "种子数据管理（前端 UI 层）",
-          "bytes": 17899
+          "bytes": 18046
         },
         {
           "tier": "C-知识",
@@ -5725,7 +5725,7 @@
           "path": "12-基础设施与部署/C-知识/种子数据处理器.md",
           "name": "种子数据处理器",
           "title": "种子数据处理器",
-          "bytes": 20757
+          "bytes": 21056
         },
         {
           "tier": "C-知识",
@@ -5739,7 +5739,7 @@
           "path": "12-基础设施与部署/C-知识/种子数据管理.md",
           "name": "种子数据管理",
           "title": "种子数据管理（业务功能层）",
-          "bytes": 33116
+          "bytes": 47422
         },
         {
           "tier": "C-知识",

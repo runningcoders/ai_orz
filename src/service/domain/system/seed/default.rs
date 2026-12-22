@@ -17,8 +17,50 @@ use std::sync::OnceLock;
 const DEFAULT_JSON: &str = include_str!("default.json");
 
 /// 获取内置默认快照
+///
+/// 主文件里的 Agent 只写 `soul_path` 声明，正文在此按路径回填 —— 与技能「只登记
+/// `package`、正文由 `embedded_skill_files` 现打」同构：主文件短小可读，运行期
+/// 拿到的 `AgentDef` 形状与导出快照完全一致（`soul` 有值）。
 pub fn embedded_default_snapshot() -> super::defs::SeedSnapshot {
-    serde_json::from_str(DEFAULT_JSON).expect("内置 default.json 解析失败（编译期检查）")
+    let mut snapshot: super::defs::SeedSnapshot =
+        serde_json::from_str(DEFAULT_JSON).expect("内置 default.json 解析失败（编译期检查）");
+    hydrate_agent_souls(&mut snapshot);
+    snapshot
+}
+
+/// 按 `soul_path` 找到内嵌档案，抽出注入 Prompt 的正文
+///
+/// 找不到档案或抽不出正文直接 panic：预置 Agent 没有灵魂 = 身份缺失，
+/// 属初始化前就该炸的编译期错误（漏注册 `embedded.rs` 时立刻暴露），
+/// 不能退化成空字符串落库。
+fn hydrate_agent_souls(snapshot: &mut super::defs::SeedSnapshot) {
+    for agent in &mut snapshot.agents {
+        if !agent.soul.trim().is_empty() || agent.soul_path.is_empty() {
+            continue;
+        }
+        let expected = format!("{}{}", embedded::AGENT_REF_PREFIX, agent.id);
+        if agent.soul_path.trim_end_matches('/') != expected {
+            panic!(
+                "预置 Agent {} 的 soul_path={} 与 id 不匹配（约定 agents/<ID>）",
+                agent.id, agent.soul_path
+            );
+        }
+        let path = format!("{expected}/profile.md");
+        let content = embedded::embedded_agent_files()
+            .iter()
+            .find(|(p, _)| *p == path)
+            .map(|(_, c)| *c)
+            .unwrap_or_else(|| {
+                panic!(
+                    "预置 Agent {} 的 profile.md 未在 embedded.rs 注册: {path}",
+                    agent.id
+                )
+            });
+        agent.soul = super::bundle::extract_injected_soul(content);
+        if agent.soul.is_empty() {
+            panic!("预置 Agent {} 的档案抽取后为空", agent.id);
+        }
+    }
 }
 
 /// 内置默认快照的技能包（key = 主文件里登记的 `package` 名）

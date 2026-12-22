@@ -897,9 +897,10 @@ impl ThinkNode for DeliberateNode {
         // thinking_intensity_offset 强度分流，再问一次属于重复分流，已删除。
         let max_rounds = input.options().effective_max_rounds();
 
-        // 意图阶段可能被跳过/降级：读不到就按默认空结构处理（偏移 0，即老口径）
+        // 意图阶段可能被跳过/降级：读不到就按默认空结构处理（偏移 0，即老口径）。
+        // 强度由意图识别直接给推荐偏移，主思考链不再额外调用小脑判定。
         let intent = read_bus::<IntentAnalysis>(bus, ContextKey::Intent).unwrap_or_default();
-        let thinking_intensity_offset = intent.thinking_intensity_offset();
+        let thinking_intensity_offset = intent.thinking_intensity_offset;
 
         crate::log_info!(
             &input.ctx(),
@@ -1378,22 +1379,29 @@ impl ThinkNode for ConsolidateNode {
                 } else {
                     artifacts.messages.clone()
                 };
-                let _ = input
-                    .compact(CompactInput {
-                        messages,
-                        trace_ids: vec![trace_id.clone()],
-                        // 正常结束后的存档是「总结本轮工作」，不是上下文溢出压缩
-                        mode: CompactMode::TurnArchive,
-                    })
-                    .await
-                    .map_err(|e| {
+                // 归档产出只用于框架写入短期记忆（及留痕），不回填本轮回复，
+                // 所以不阻塞 Final 交付：异步执行，失败仅 warn（与反射 archive 同口径）。
+                let archive_input = Arc::clone(&self.input);
+                let archive_ctx = input.ctx().clone();
+                let archive_trace_id = trace_id.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = archive_input
+                        .compact(CompactInput {
+                            messages,
+                            trace_ids: vec![archive_trace_id],
+                            // 正常结束后的存档是「总结本轮工作」，不是上下文溢出压缩
+                            mode: CompactMode::TurnArchive,
+                        })
+                        .await
+                    {
                         crate::log_warn!(
-                            &input.ctx(),
+                            &archive_ctx,
                             "legacy_awaken",
                             "post-completion compaction failed: {:?}, continuing (non-fatal)",
                             e
                         );
-                    });
+                    }
+                });
             }
 
             let _ = crate::record_event!(

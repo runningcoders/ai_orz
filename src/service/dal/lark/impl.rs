@@ -187,14 +187,15 @@ impl LarkDalImpl {
     /// 1. 事件过滤：仅处理 P2P / 群聊的文本、图片或富文本消息
     /// 2. 解析消息内容：文本取 content JSON；图片取 `image_key` 并置 `[图片]` 占位；
     ///    富文本（`post`，图文混排）取标题 + 正文 + 全部 `image_key`
-    /// 3. 渠道查找：按 app_id + sender open_id 二维定位归属渠道
+    /// 3. 身份与路由：先按 app_id + sender open_id 匹配发送者专属渠道（命中则用其
+    ///    user_id 作为 from_id）；未命中则按会话绑定 / 同 app 兜底渠道路由，并用
+    ///    兜底渠道的 user_id（渠道归属者）作为 from_id
     /// 4. 图片下载：按渠道凭证逐张下载资源字节，失败只丢该图、不阻断入站
-    /// 5. 用户映射：渠道的 user_id 作为 from_id
     ///
     /// **不做 Agent 路由**：返回的 `AdaptedMessage.to_agent_id` 为 `None`，
     /// consumer 层根据渠道绑定 agent_id 或 feishu_reception 角色策略自行决定。
     ///
-    /// 返回 `None` 表示事件被过滤（非 P2P/群聊、非文本/图片、未绑定渠道、内容为空），
+    /// 返回 `None` 表示事件被过滤（非 P2P/群聊、非文本/图片、无任何可用渠道、内容为空），
     /// consumer 可据此决定是否推送"未绑定/不可用"提示。
     pub async fn adapt_lark(
         &self,
@@ -204,9 +205,8 @@ impl LarkDalImpl {
     ) -> Result<Option<AdaptedMessage>> {
         // 1. 事件过滤：仅处理 P2P / 群聊的文本或图片消息
         //
-        // 群聊消息同样放行：未绑定用户在下方第 3 步「渠道查找」按 open_id 被过滤，
-        // 因此实际只接收「绑定用户」的群消息（沿用 open_id 绑定，最小改动），
-        // 群内其他成员的发言不会触发接待。
+        // 群聊消息同样放行：未绑定发送者在下方第 3 步回退到会话 / 应用兜底渠道，
+        // 以渠道归属者身份入站（通用渠道语义），群内成员均可触发。
         let is_image = event.is_image();
         let is_post = event.is_post();
         let is_audio = event.is_audio();
@@ -330,92 +330,134 @@ impl LarkDalImpl {
             return Ok(None);
         }
 
-        // 2.5 幂等查重（F20）：官方 3s 未 ACK 会重推、集群模式非广播（多实例随机
-        // 分发），同一 message 可能到达两次。落库前用 external_key 反查，命中即
-        // 跳过——这是「单实例订阅 + 幂等兜底」假设（D8）成立的前提。
-        let dedup_key = format!("lark:{}", event.event.message.message_id);
-        match self
-            .message_dao
-            .find_id_by_external_key(ctx.clone(), &dedup_key)
-            .await
-        {
-            Ok(Some(existing_id)) => {
-                log_info!(
-                    &ctx,
-                    "lark_adapt",
-                    "duplicate inbound event skipped: event_id={} message_id={} existing_message_id={}",
-                    event.header.event_id,
-                    event.event.message.message_id,
-                    existing_id
-                );
-                return Ok(None);
-            }
-            Ok(None) => {}
-            Err(e) => {
-                // 反查失败不阻断入站（降级为不去重）：宁可小概率重复，
-                // 不可让一次 DB 抖动吞掉消息。留痕便于事后核对。
-                log_warn!(
-                    &ctx,
-                    "lark_adapt",
-                    "dedup lookup failed (degrade to no-dedup): event_id={} key={} err={}",
-                    event.header.event_id,
-                    dedup_key,
-                    e
-                );
-            }
-        }
-
-        // 3. 路由 + 用户映射
+        // 3. 身份解析 + 会话路由（两级归属）
         //
-        // 路由主键是「应用 + 租户 + 会话」（私聊 / 群聊都有 chat_id）：同一会话的
-        // 消息稳定落到同一个渠道 / Agent。首次收到会话消息时用发送者身份兜底定位
-        // 渠道，成功后将会话绑定落库；此后即使换人发送也按会话路由。
-        // 发送者身份只用于 `from_id`（外部用户 → 内部用户），未绑定发送者仍丢弃。
-        let open_id = event.sender_open_id();
+        // 身份：sender open_id 在 (app_id, open_id) 维度命中渠道 → 该渠道的 user_id
+        // 就是发送者（专属渠道）；未命中则说明发送者不是专属绑定用户，回退到路由渠道
+        // 的归属者（渠道创建者 / 所使用的飞书身份）。`from_id` 决定消息 root_user_id，
+        // 也就是 Agent 后续调用工具凭据所用的用户身份。
+        //
+        // 路由：会话绑定优先（应用 + 租户 + 会话）；未绑定时优先用发送者专属渠道，
+        // 否则取同 app 的通用渠道（未配 lark_open_id），成功后落库会话绑定。
+        // 未配置 lark_open_id 的渠道即「通用渠道」，任何绑定发送者都可触发；
+        // 配置了的即「个人专属」，下方门禁只允许该 open_id 的发送者通过。
+        let open_id = event.sender_open_id().trim();
         let tenant_key = event.header.tenant_key.as_str();
         let chat_id = event.event.message.chat_id.trim();
 
         let sender_channel = self
             .find_channel_by_lark_identity(ctx.clone(), app_id, open_id)
             .await?;
-        let sender_channel = match sender_channel {
-            Some(c) => c,
-            None => {
-                log_info!(
-                    &ctx,
-                    "lark_adapt",
-                    "no bound channel for sender: app_id={} open_id={} chat_id={} event_id={}",
-                    app_id,
-                    open_id,
-                    chat_id,
-                    event.header.event_id
-                );
-                return Ok(None);
-            }
-        };
-        let from_id = sender_channel.user_id().to_string();
 
-        // 会话优先：已绑定的会话沿用绑定渠道；未绑定 / 渠道已停用则回退发送者渠道
         let channel = match self
             .find_channel_by_conversation(ctx.clone(), app_id, tenant_key, chat_id)
             .await?
         {
             Some(channel) => channel,
             None => {
+                let fallback = match sender_channel.as_ref() {
+                    Some(c) => Some(c.clone()),
+                    None => self.find_channel_by_app_id(ctx.clone(), app_id).await?,
+                };
+                let Some(fallback) = fallback else {
+                    log_info!(
+                        &ctx,
+                        "lark_adapt",
+                        "no bound channel for app: app_id={} open_id={} chat_id={} event_id={}",
+                        app_id,
+                        open_id,
+                        chat_id,
+                        event.header.event_id
+                    );
+                    return Ok(None);
+                };
                 if !chat_id.is_empty() {
                     self.bind_conversation(
                         ctx.clone(),
                         app_id,
                         tenant_key,
                         chat_id,
-                        &sender_channel,
+                        &fallback,
                         &event.event.message.chat_type,
                     )
                     .await;
                 }
-                sender_channel
+                fallback
             }
         };
+
+        // 专属渠道门禁：配了 lark_open_id 的渠道只服务该飞书用户。会话绑定或兜底
+        // 落到专属渠道、但发送者不是绑定者时直接丢弃，否则 open_id 配置形同虚设，
+        // 群内其他人会借用该渠道的归属者身份与 Agent。未配置 lark_open_id 的即
+        // 通用渠道，不限制发送者（身份再按 sender open_id 匹配 / 渠道归属者兜底）。
+        if let Some(owner_open_id) = channel
+            .config()
+            .lark_open_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && owner_open_id != open_id
+        {
+            log_info!(
+                &ctx,
+                "lark_adapt",
+                "sender rejected by exclusive channel: channel_id={} bound_open_id={} sender_open_id={} chat_id={} event_id={}",
+                channel.id(),
+                owner_open_id,
+                open_id,
+                chat_id,
+                event.header.event_id
+            );
+            return Ok(None);
+        }
+
+        let from_id = sender_channel
+            .as_ref()
+            .map(|c| c.user_id())
+            .unwrap_or_else(|| channel.user_id())
+            .to_string();
+
+        // 3.05 幂等查重（F20）：官方 3s 未 ACK 会重推、集群模式非广播（多实例随机
+        // 分发），同一 message 可能到达两次。外部消息按接收者各落一份副本
+        // （external_key 相同、to_id 不同），查重必须带接收者维度：渠道已绑定
+        // Agent 时按 (external_key, agent_id) 反查，命中即跳过；渠道未绑定（走
+        // 接待角色兜底）时接收者要到消费层才确定，留给投递层按最终 to_agent_id
+        // 去重（重复推送会多下载一次附件，属极少数降级路径）。
+        let dedup_key = format!("lark:{}", event.event.message.message_id);
+        if let Some(bound_agent_id) = channel.agent_id() {
+            match self
+                .message_dao
+                .find_id_by_external_key_for_recipient(ctx.clone(), &dedup_key, bound_agent_id)
+                .await
+            {
+                Ok(Some(existing_id)) => {
+                    log_info!(
+                        &ctx,
+                        "lark_adapt",
+                        "duplicate inbound event skipped: event_id={} message_id={} agent_id={} existing_message_id={}",
+                        event.header.event_id,
+                        event.event.message.message_id,
+                        bound_agent_id,
+                        existing_id
+                    );
+                    return Ok(None);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    // 反查失败不阻断入站（降级为不去重）：宁可小概率重复，
+                    // 不可让一次 DB 抖动吞掉消息。留痕便于事后核对。
+                    log_warn!(
+                        &ctx,
+                        "lark_adapt",
+                        "dedup lookup failed (degrade to no-dedup): event_id={} key={} agent_id={} err={}",
+                        event.header.event_id,
+                        dedup_key,
+                        bound_agent_id,
+                        e
+                    );
+                }
+            }
+        }
 
         // 3.1 协议转换完成：是否处理交给上层统一入站过滤（producer），
         // 适配层只负责把平台语义翻译成渠道无关信号（是否群聊 / 是否指向机器人）。
@@ -598,11 +640,32 @@ impl LarkDalImpl {
         let reply_to_id = match thread_source {
             Some(om_id) => {
                 let key = format!("lark:{}", om_id);
-                match self
-                    .message_dao
-                    .find_id_by_external_key(ctx.clone(), &key)
-                    .await
-                {
+                // 同一外部消息按接收者各有副本（external_key 相同、to_id 不同）：
+                // 优先命中所属 Agent 的副本；本接收者无副本时回退全局外部键反查。
+                // 回退的两种合法来源：机器人出站消息（to_id 是用户，只能全局命中）；
+                // 「回复 A 的消息但 @ 了 B」——同一飞书话题链跨 Agent 共享上文（群
+                // 消息本身公开），链不因 B 没有 M1 副本而断开。
+                let lookup = match to_agent_id.as_deref() {
+                    Some(agent_id) => match self
+                        .message_dao
+                        .find_id_by_external_key_for_recipient(ctx.clone(), &key, agent_id)
+                        .await
+                    {
+                        Ok(Some(id)) => Ok(Some(id)),
+                        Ok(None) => {
+                            self.message_dao
+                                .find_id_by_external_key(ctx.clone(), &key)
+                                .await
+                        }
+                        Err(e) => Err(e),
+                    },
+                    None => {
+                        self.message_dao
+                            .find_id_by_external_key(ctx.clone(), &key)
+                            .await
+                    }
+                };
+                match lookup {
                     Ok(internal_id) => internal_id,
                     Err(e) => {
                         // 反查失败不阻断入站，仅降级为不挂链
@@ -622,9 +685,11 @@ impl LarkDalImpl {
         };
 
         // 5.5 task_id 继承：命中消息链时，取直接父消息的 task_id 作为本条消息的
-        //     任务归属（同一消息链大概率属同一任务）。reply_to_id 已是反查到的父
-        //     消息内部 ID，直接 find_by_id 取任务字段；查不到 / 查询失败均降级
-        //     为「不继承」，不阻断入站（与消息链反查的降级口径一致）。
+        //     任务归属（同一消息链大概率属同一任务）。父消息可能是共享话题链上
+        //     另一 Agent 的副本（见第 5 步回退），按「同一话题属同一任务」照常继承。
+        //     reply_to_id 已是反查到的父消息内部 ID，直接 find_by_id 取任务字段；
+        //     查不到 / 查询失败均降级为「不继承」，不阻断入站（与消息链反查的降级
+        //     口径一致）。
         let inherited_task_id = match reply_to_id.as_deref() {
             Some(parent_id) => match self.message_dao.find_by_id(ctx.clone(), parent_id).await {
                 Ok(parent) => resolve_inherited_task_id(
@@ -1086,7 +1151,10 @@ impl LarkCredentialDal for LarkDalImpl {
         let mut cache: HashMap<String, Option<UserCredentialPo>> = HashMap::new();
         for channel in page.items {
             let config = channel.config();
-            if config.lark_open_id.as_deref() != Some(open_id) {
+            if !config.lark_listen_inbound.unwrap_or(true) {
+                continue;
+            }
+            if config.lark_open_id.as_deref().map(str::trim) != Some(open_id.trim()) {
                 continue;
             }
             let Some(credential_id) = config
@@ -1111,6 +1179,67 @@ impl LarkCredentialDal for LarkDalImpl {
             }
         }
         Ok(None)
+    }
+
+    async fn find_channel_by_app_id(
+        &self,
+        ctx: RequestContext,
+        app_id: &str,
+    ) -> Result<Option<MessageChannel>> {
+        let query = MessageChannelQuery {
+            channel_type: Some(ChannelType::Lark),
+            only_enabled: true,
+            ..Default::default()
+        };
+        let page = self
+            .message_channel_dal
+            .query_channels(ctx.clone(), query)
+            .await?;
+
+        let mut cache: HashMap<String, Option<UserCredentialPo>> = HashMap::new();
+        // 同 app 可能有多个通用渠道：默认凭证优先，其次沿用 query_channels 的
+        // created_at DESC（最新优先），保证兜底身份与 Agent 稳定可预期。
+        let mut candidates: Vec<(bool, MessageChannel)> = Vec::new();
+        for channel in page.items {
+            if !channel.config().lark_listen_inbound.unwrap_or(true) {
+                continue;
+            }
+            // 只取通用渠道：配了 lark_open_id 的专属渠道不能作为未绑定发送者的兜底，
+            // 否则会绕过专属渠道门禁（见 adapt_lark 第 3 步）。
+            if channel
+                .config()
+                .lark_open_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_some()
+            {
+                continue;
+            }
+            let Some(credential_id) = channel
+                .config()
+                .lark_credential_id
+                .as_deref()
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let Some(row) = self
+                .cached_credential(&mut cache, ctx.clone(), credential_id)
+                .await
+            else {
+                continue;
+            };
+            if Self::resolve_credentials_from_row(&row, &channel)
+                .map(|c| c.app_id)
+                .as_deref()
+                == Some(app_id)
+            {
+                candidates.push((row.is_default, channel));
+            }
+        }
+        candidates.sort_by_key(|(is_default, _)| std::cmp::Reverse(*is_default));
+        Ok(candidates.into_iter().next().map(|(_, c)| c))
     }
 
     async fn resolve_bot_open_id(

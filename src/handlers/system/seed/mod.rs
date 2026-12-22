@@ -149,6 +149,14 @@ pub async fn apply_single_preset_agent(
         })
         .unwrap_or_default();
 
+    // 本地现值（在用行或同 ID 软删行）：小脑 / 耳朵 / 嘴巴绑定与创建信息不在同步范围内
+    let local_po = existing.as_ref().map(|a| a.po.clone()).or_else(|| {
+        any_status
+            .iter()
+            .find(|a| a.po.status == common::enums::AgentStatus::Deleted)
+            .map(|a| a.po.clone())
+    });
+
     let mut agent_po = crate::models::agent::AgentPo::new(
         agent_def.name.clone(),
         agent_def.roles.clone(),
@@ -161,6 +169,20 @@ pub async fn apply_single_preset_agent(
     agent_po.id = agent_def.id.clone();
     agent_po.kind = common::enums::AgentKind::from_i32(agent_def.kind);
     agent_po.runtime_config = agent_def.runtime_config.clone();
+    // update SQL 是全列覆盖：不显式继承就等于把这三项绑定清空、把创建信息重置
+    if let Some(local) = &local_po {
+        agent_po.cerebellum_provider_id = local.cerebellum_provider_id.clone();
+        agent_po.ear_provider_id = local.ear_provider_id.clone();
+        agent_po.mouth_provider_id = local.mouth_provider_id.clone();
+        // Agent 类型（Local/Cli/Remote）也是用户现场配置，同步不把它改回 seed 值
+        agent_po.kind = local.kind;
+        agent_po.created_by = local.created_by.clone();
+        agent_po.created_at = local.created_at;
+        // runtime_config 不能整体覆盖：保留本地思考强度 / 语音 / 已装包等配置，
+        // 只补齐 seed 新增的 installed_tags / installed_skill_packs
+        agent_po.runtime_config =
+            merge_agent_runtime_config(&agent_def.runtime_config, &local.runtime_config);
+    }
     let agent = crate::models::agent::Agent::from_po(agent_po);
 
     if let Some(existing) = existing {
@@ -256,7 +278,12 @@ pub async fn apply_single_preset_skill(
         common::enums::skill::SkillAuthorType::from(skill_def.author_type),
         skill_def.content_path.clone(),
     );
-    skill_po.status = common::enums::SkillStatus::from(skill_def.status);
+    // 已存在技能保留本地生命周期状态：用户停用/归档的预置技能同步后不能被重新启用
+    //（也避免 update_skill 拒绝「非 Published → Published」的状态跃迁）
+    skill_po.status = match &existing {
+        Some(skill) => skill.po.status,
+        None => common::enums::SkillStatus::from(skill_def.status),
+    };
     let skill = crate::models::skill::Skill::from_po(skill_po);
 
     // 技能内容只有一条通路：整包还原（zip magic 触发解包，子目录与可执行位一并保真）
@@ -357,7 +384,7 @@ pub async fn apply_preset_skills(
 async fn pack_skill_package(
     ctx: RequestContext,
     skill_id: &str,
-) -> Result<crate::service::domain::system::seed::bundle::SkillPackage> {
+) -> Result<crate::service::domain::system::seed::bundle::BundlePackage> {
     use crate::pkg::skill_package;
     use crate::service::domain::{hr, system::seed::bundle};
 
@@ -387,25 +414,42 @@ async fn pack_skill_package(
         });
     }
 
-    Ok(bundle::SkillPackage {
+    Ok(bundle::BundlePackage {
         name: bundle::skill_package_name(skill_id),
         bytes: skill_package::pack_skill_zip(&entries)?,
     })
 }
 
-/// 按快照主文件导出全部技能包
+/// 按快照导出全部子包：技能包 + Agent 档案包
 ///
-/// 逐个技能调用 `pack_skill_package`，包名与主文件登记的 `skill_def.package` 同源。
-pub async fn export_skill_packages(
+/// - 技能包由 `pack_skill_package` 从 DB 文件系统整体打包；
+/// - Agent 档案包由快照内的灵魂正文生成（`assemble` 已从 DB 回填）。
+///
+/// 包名与主文件登记的 `skill_def.package` / `agent_def.soul_path` 同源，
+/// 只要一处改名，导入侧就会立刻报「缺少子包」。
+pub async fn export_packages(
     ctx: RequestContext,
     snapshot: &SeedSnapshot,
-) -> Result<Vec<crate::service::domain::system::seed::bundle::SkillPackage>> {
-    use crate::service::domain::system::seed::bundle::SkillPackage;
+) -> Result<Vec<crate::service::domain::system::seed::bundle::BundlePackage>> {
+    use crate::service::domain::system::seed::bundle::BundlePackage;
 
-    let mut packages: Vec<SkillPackage> = Vec::with_capacity(snapshot.skills.len());
+    let mut packages: Vec<BundlePackage> =
+        Vec::with_capacity(snapshot.skills.len() + snapshot.agents.len());
     for skill_def in &snapshot.skills {
         let pkg = pack_skill_package(ctx.clone(), &skill_def.id).await?;
         debug_assert_eq!(pkg.name, skill_def.package);
+        packages.push(pkg);
+    }
+    for agent_def in &snapshot.agents {
+        let pkg = crate::service::domain::system::seed::bundle::build_agent_package(
+            &agent_def.id,
+            &agent_def.name,
+            &agent_def.soul,
+        )?;
+        debug_assert_eq!(
+            pkg.name,
+            crate::service::domain::system::seed::bundle::agent_package_name(&agent_def.id)
+        );
         packages.push(pkg);
     }
     Ok(packages)
@@ -512,8 +556,14 @@ pub async fn assemble_snapshot_from_db_with_progress(
             roles: a.po.get_roles(),
             description: a.po.description.clone(),
             capabilities: a.po.get_capabilities(),
+            // 灵魂正文只进 `agents/<id>.zip`（序列化时跳过），这里回填供打包使用
             soul: a.po.soul.clone(),
+            soul_path: bundle::agent_soul_path(&a.po.id),
             model_provider_id: a.po.model_provider_id.clone(),
+            // 小脑 / 耳朵 / 嘴巴是用户个性化配置，跨机器迁移必须带走
+            cerebellum_provider_id: a.po.cerebellum_provider_id.clone(),
+            ear_provider_id: a.po.ear_provider_id.clone(),
+            mouth_provider_id: a.po.mouth_provider_id.clone(),
             runtime_config: a.po.runtime_config.clone(),
             status: a.po.status.to_i32(),
             kind: a.po.kind.to_i32(),
@@ -552,6 +602,22 @@ pub async fn assemble_snapshot_from_db_with_progress(
         .export_lexicon(ctx.clone())
         .await?;
 
+    // 7. 策略配置中心（全局资产：定义 / 片段 / 策略集）
+    progress(7, "正在导出策略配置");
+    let policy = assemble_policy_assets(ctx.clone()).await?;
+
+    // 8. MCP Server（全局资产；凭据在用户凭证库，不进快照）
+    progress(8, "正在导出 MCP Server");
+    let mcp_servers = assemble_mcp_servers(ctx.clone()).await?;
+
+    // 9. 自建工具 + Agent 工具借用关系（内置工具由代码同步，不进快照）
+    progress(9, "正在导出自建工具");
+    let (tools, agent_tools) = assemble_tools(ctx.clone(), &agent_defs).await?;
+
+    // 10. 消息渠道（密钥字段脱敏为占位符）
+    progress(10, "正在导出消息渠道");
+    let message_channels = assemble_message_channels(ctx.clone(), org_id).await?;
+
     Ok(SeedSnapshot {
         version: SeedSnapshot::CURRENT_VERSION.to_string(),
         generated_at: common::constants::utils::current_timestamp_ms(),
@@ -563,7 +629,190 @@ pub async fn assemble_snapshot_from_db_with_progress(
         agents: agent_defs,
         skills: skill_defs,
         ontology,
+        policy,
+        mcp_servers,
+        tools,
+        agent_tools,
+        message_channels,
     })
+}
+
+/// 组装策略配置中心资产
+///
+/// `list_snapshot` 只返回启用记录（停用资产不导出：导入侧按 name 幂等 upsert，
+/// 导出停用态没有意义，反而会把目标环境刚启用的同名胜物停掉）。
+async fn assemble_policy_assets(ctx: RequestContext) -> Result<PolicyAssetsDef> {
+    let snapshot = crate::service::domain::system::domain()
+        .policy_config()
+        .list_snapshot(ctx)
+        .await?;
+    Ok(PolicyAssetsDef {
+        definitions: snapshot
+            .definitions
+            .into_iter()
+            .map(|d| PolicyDefinitionDef {
+                name: d.name,
+                kind: d.kind,
+                params_json: d.params_json,
+                domain_tags: d.domain_tags,
+                description: d.description,
+                status: d.status,
+            })
+            .collect(),
+        fragments: snapshot
+            .fragments
+            .into_iter()
+            .map(|f| PolicyFragmentDef {
+                name: f.name,
+                kind: f.kind,
+                body: f.body,
+                domain_tags: f.domain_tags,
+                description: f.description,
+                status: f.status,
+            })
+            .collect(),
+        sets: snapshot
+            .sets
+            .into_iter()
+            .map(|s| PolicySetDef {
+                name: s.name,
+                kind: s.kind,
+                body: s.body,
+                output_kind: s.output_kind,
+                domain_tags: s.domain_tags,
+                description: s.description,
+                status: s.status,
+            })
+            .collect(),
+    })
+}
+
+/// 组装 MCP Server 连接配置（未软删全部导出）
+///
+/// 必须走 `list_mcp_servers_for_export`（原始配置）：管理面那份 URL 被替换成
+/// `[REDACTED]`，用来导出会让目标环境连不通。
+async fn assemble_mcp_servers(ctx: RequestContext) -> Result<Vec<McpServerDef>> {
+    let servers = crate::service::domain::finance::domain()
+        .mcp_server_manage()
+        .list_mcp_servers_for_export(ctx)
+        .await?;
+    Ok(servers
+        .into_iter()
+        .map(|s| McpServerDef {
+            id: s.po.id,
+            name: s.po.name,
+            transport: s.po.transport.into(),
+            config: s.po.config,
+            status: s.po.status.into(),
+        })
+        .collect())
+}
+
+/// 组装自建工具与 Agent 工具借用关系
+///
+/// - 工具：排除 `Builtin`（由 `sync_builtin_tools` 按代码定义同步，导出会与代码定义打架）
+/// - 绑定：**不排除内置工具**——绑定关系是用户配置，不迁移会让 Agent 丢掉已装工具
+async fn assemble_tools(
+    ctx: RequestContext,
+    agents: &[AgentDef],
+) -> Result<(Vec<ToolDef>, Vec<AgentToolBindingDef>)> {
+    use crate::service::domain::finance;
+
+    let tools = finance::domain()
+        .tool_provider_manage()
+        .query_tools(ctx.clone(), Default::default())
+        .await?;
+    let tool_defs: Vec<ToolDef> = tools
+        .items
+        .into_iter()
+        .filter(|t| t.po.protocol != common::enums::ToolProtocol::Builtin)
+        .map(|t| {
+            let tags = t.po.get_tags();
+            ToolDef {
+                id: t.po.id,
+                name: t.po.name,
+                description: t.po.description,
+                protocol: t.po.protocol.to_i32(),
+                control_mode: t.po.control_mode.to_i32(),
+                config: t.po.config,
+                parameters_schema: t.po.parameters_schema,
+                tags,
+                status: t.po.status.to_i32(),
+            }
+        })
+        .collect();
+
+    let mut bindings = Vec::new();
+    for agent in agents {
+        let tool_ids = finance::domain()
+            .tool_provider_manage()
+            .get_agent_bound_tool_ids(ctx.clone(), &agent.id)
+            .await?;
+        for tool_id in tool_ids {
+            bindings.push(AgentToolBindingDef {
+                agent_id: agent.id.clone(),
+                tool_id,
+            });
+        }
+    }
+    Ok((tool_defs, bindings))
+}
+
+/// 组装消息渠道（密钥脱敏）
+///
+/// 脱敏口径：`access_token` / `secret` / `config.slack_bot_token` 有值即写
+/// [`PENDING_INPUT`]，导入侧按「补填 → 沿用本地现值 → 置空」解析。
+/// lark / wechat / email 渠道的凭据本体在用户凭证库，不随快照导出（渠道只留引用 ID）。
+async fn assemble_message_channels(
+    ctx: RequestContext,
+    org_id: &str,
+) -> Result<Vec<MessageChannelDef>> {
+    let page = crate::service::domain::finance::domain()
+        .message_channel_manage()
+        .query_channels(
+            ctx,
+            crate::service::dao::message_channel::MessageChannelQuery {
+                org_id: Some(org_id.to_string()),
+                ..Default::default()
+            },
+        )
+        .await?;
+
+    Ok(page
+        .items
+        .into_iter()
+        .map(|c| {
+            let mut config = c.po.config_json.0;
+            if config
+                .slack_bot_token
+                .as_deref()
+                .is_some_and(|v| !v.trim().is_empty())
+            {
+                config.slack_bot_token = Some(PENDING_INPUT.to_string());
+            }
+            MessageChannelDef {
+                id: c.po.id,
+                user_id: c.po.user_id,
+                agent_id: c.po.agent_id,
+                channel_type: c.po.channel_type.to_i32(),
+                channel_name: c.po.channel_name,
+                webhook_url: c.po.webhook_url,
+                access_token_ref: secret_ref(&c.po.access_token),
+                secret_ref: secret_ref(&c.po.secret),
+                config,
+                status: i32::from(c.po.status),
+                scope_project: c.po.scope_project,
+            }
+        })
+        .collect())
+}
+
+/// 密钥字段导出口径：有值即脱敏为占位符，无值留空串
+fn secret_ref(value: &Option<String>) -> String {
+    match value {
+        Some(v) if !v.trim().is_empty() => PENDING_INPUT.to_string(),
+        _ => String::new(),
+    }
 }
 
 /// 将快照应用到 DB（编排各 domain upsert）
@@ -588,54 +837,96 @@ pub async fn apply_snapshot_to_db(
         strategy,
         sensitive_values,
         packages,
+        // 文件导入 = 还原本实例：按快照覆盖已有实体与组织资料
+        SeedApplyMode::Restore,
         &|_, _| {},
     )
     .await
 }
 
+/// 快照应用模式：区分「还原快照」与「应用默认模板」
+///
+/// 两者都走同一套 upsert 编排，但对已存在实体的覆盖范围不同：
+/// - `Restore`（文件导入 / 回滚）：还原语义，按快照覆盖已有实体的运行态与个性化字段；
+/// - `ApplyTemplate`（应用默认模板）：补充模板实体语义，只对齐身份/内容字段，
+///   不覆盖已存在 Agent 的模型绑定、生命周期状态、运行时配置，也不覆盖组织资料。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeedApplyMode {
+    Restore,
+    ApplyTemplate,
+}
+
 /// 带进度回调的 `apply_snapshot_to_db`
 ///
 /// `progress(step, message)` 在各导入阶段被调用（1-based step）。
-/// DryRun 模式只触发 step 1；写入模式下 step 1-5 分别对应用户/Provider/Agent/Skill/词表注入。
+/// DryRun 模式只触发 step 1；写入模式下 step 1-10 分别对应组织与用户/Provider/
+/// Skill/词表注入/策略配置/MCP/自建工具/Agent（含进修补副本）/Agent 工具绑定/消息渠道。
+/// Skill、MCP、自建工具必须先于 Agent 入库：Agent 写入后立即调用 `train_agent`，
+/// 按包标签从共享库复制技能副本并做职业/组织绑定自愈。
+///
+/// `mode` 见 [`SeedApplyMode`]：文件导入传 `Restore`；「应用默认模板」传 `ApplyTemplate`。
 pub async fn apply_snapshot_to_db_with_progress(
     ctx: RequestContext,
     snapshot: &SeedSnapshot,
     strategy: common::api::seed::ImportStrategy,
     sensitive_values: &HashMap<String, String>,
     packages: &HashMap<String, Vec<u8>>,
+    mode: SeedApplyMode,
     progress: &(dyn Fn(usize, &str) + Send + Sync),
 ) -> Result<common::api::seed::LoadSeedResponse> {
     use crate::service::domain::{finance, hr, organization};
     use common::api::seed::ImportStrategy;
 
+    let apply_org_profile = matches!(mode, SeedApplyMode::Restore);
+    let apply_template = matches!(mode, SeedApplyMode::ApplyTemplate);
+
+    // 目标组织 = 当前实例组织；ctx 没有组织上下文（系统初始化 / 测试）时退回快照组织 ID。
+    // 导入是「还原到本实例」语义：组织 ID 不跟快照走（新机器初始化生成的是新 ID），
+    // 否则用户/渠道会挂在一个目标实例不存在的老组织上，变成孤儿数据。
+    let target_org_id = ctx
+        .organization_id()
+        .cloned()
+        .unwrap_or_else(|| snapshot.organization.id.clone());
+
     // 1. DryRun 直接返回 diff（不调用本函数的写入路径）
     if matches!(strategy, ImportStrategy::DryRun) {
         progress(1, "正在计算 diff");
         // 尝试拉取当前 DB 快照；若组织不存在（典型场景：默认模板应用到新组织），使用空快照
-        let current =
-            match assemble_snapshot_from_db(ctx.clone(), &snapshot.source_organization_id, None)
-                .await
-            {
-                Ok(s) => s,
-                Err(_) => SeedSnapshot {
-                    version: SeedSnapshot::CURRENT_VERSION.to_string(),
-                    generated_at: 0,
-                    description: None,
-                    source_organization_id: snapshot.source_organization_id.clone(),
-                    organization: snapshot.organization.clone(),
-                    users: vec![],
-                    model_providers: vec![],
-                    agents: vec![],
-                    skills: vec![],
-                    // 词表是全局资产不随组织存在性变化：fallback 仍拉当前 DB 词表，
-                    // 避免把已存在的词表误判为 New；导出异常时降级为空词表
-                    ontology: hr::domain()
-                        .ontology_domain()
-                        .export_lexicon(ctx.clone())
-                        .await
-                        .unwrap_or_default(),
-                },
-            };
+        let current = match assemble_snapshot_from_db(ctx.clone(), &target_org_id, None).await {
+            Ok(s) => s,
+            Err(_) => SeedSnapshot {
+                version: SeedSnapshot::CURRENT_VERSION.to_string(),
+                generated_at: 0,
+                description: None,
+                source_organization_id: snapshot.source_organization_id.clone(),
+                organization: snapshot.organization.clone(),
+                users: vec![],
+                model_providers: vec![],
+                agents: vec![],
+                skills: vec![],
+                // 词表是全局资产不随组织存在性变化：fallback 仍拉当前 DB 词表，
+                // 避免把已存在的词表误判为 New；导出异常时降级为空词表
+                ontology: hr::domain()
+                    .ontology_domain()
+                    .export_lexicon(ctx.clone())
+                    .await
+                    .unwrap_or_default(),
+                // 策略 / MCP / 工具 / 渠道同样是全局或跨组织资产：fallback 也拉真实值，
+                // 否则「模板应用到新组织」会把已存在的全局资产全报成 New
+                policy: assemble_policy_assets(ctx.clone())
+                    .await
+                    .unwrap_or_default(),
+                mcp_servers: assemble_mcp_servers(ctx.clone()).await.unwrap_or_default(),
+                tools: assemble_tools(ctx.clone(), &[])
+                    .await
+                    .map(|v| v.0)
+                    .unwrap_or_default(),
+                agent_tools: vec![],
+                message_channels: assemble_message_channels(ctx.clone(), &snapshot.organization.id)
+                    .await
+                    .unwrap_or_default(),
+            },
+        };
         let diff = crate::service::domain::system::seed::diff::diff_snapshots(&current, snapshot);
         // DiffEntry<T> 的 T 因实体类型而异，无法直接 chain；分别统计后求和
         // （词表条目无独立 ID，整体作为单一实体参与计数）
@@ -643,11 +934,25 @@ pub async fn apply_snapshot_to_db_with_progress(
             + count_new(&diff.model_providers)
             + count_new(&diff.agents)
             + count_new(&diff.skills)
+            + count_new(&diff.policy_definitions)
+            + count_new(&diff.policy_fragments)
+            + count_new(&diff.policy_sets)
+            + count_new(&diff.mcp_servers)
+            + count_new(&diff.tools)
+            + count_new(&diff.agent_tools)
+            + count_new(&diff.message_channels)
             + usize::from(matches!(diff.ontology, Some(DiffEntry::New { .. })));
         let updated = count_updated(&diff.users)
             + count_updated(&diff.model_providers)
             + count_updated(&diff.agents)
             + count_updated(&diff.skills)
+            + count_updated(&diff.policy_definitions)
+            + count_updated(&diff.policy_fragments)
+            + count_updated(&diff.policy_sets)
+            + count_updated(&diff.mcp_servers)
+            + count_updated(&diff.tools)
+            + count_updated(&diff.agent_tools)
+            + count_updated(&diff.message_channels)
             + usize::from(matches!(diff.ontology, Some(DiffEntry::Updated { .. })));
         return Ok(common::api::seed::LoadSeedResponse {
             created,
@@ -700,8 +1005,11 @@ pub async fn apply_snapshot_to_db_with_progress(
     let mut updated = 0usize;
     let mut skipped = 0usize;
 
-    // 5. 写入用户
-    progress(1, "正在写入用户");
+    // 1. 写入组织资料（仅文件导入）+ 用户
+    progress(1, "正在写入组织与用户");
+    if apply_org_profile {
+        apply_organization(ctx.clone(), snapshot, &target_org_id).await?;
+    }
     for user_def in &snapshot.users {
         let existing = organization::domain()
             .user_manage()
@@ -726,7 +1034,8 @@ pub async fn apply_snapshot_to_db_with_progress(
 
         let user_po = crate::models::user::UserPo {
             id: user_def.id.clone(),
-            organization_id: user_def.organization_id.clone(),
+            // 归属当前实例组织，不沿用快照里的源组织 ID（见 target_org_id 说明）
+            organization_id: target_org_id.clone(),
             username: user_def.username.clone(),
             display_name: user_def.display_name.clone(),
             email: user_def.email.clone(),
@@ -818,8 +1127,60 @@ pub async fn apply_snapshot_to_db_with_progress(
         }
     }
 
-    // 7. 写入 Agent
-    progress(3, "正在写入 Agent");
+    // 3. 写入 Skill（先于 Agent：Agent 进修要按技能包 tag 从共享库复制副本）
+    progress(3, "正在写入 Skill");
+    let skill_result = apply_preset_skills(
+        ctx.clone(),
+        &snapshot.skills,
+        None,
+        matches!(strategy, ImportStrategy::SkipExisting),
+        packages,
+    )
+    .await?;
+    created += skill_result.created;
+    updated += skill_result.updated;
+    skipped += skill_result.skipped;
+
+    // 4. 注入本体词表（仅补缺，跳过计 skipped；词表为空（老快照）时三段循环零执行）
+    progress(4, "正在注入本体词表");
+    let lexicon_report = hr::domain()
+        .ontology_domain()
+        .apply_default_lexicon(ctx.clone(), &snapshot.ontology)
+        .await?;
+    created += lexicon_report.inserted_classes.len()
+        + lexicon_report.inserted_relation_types.len()
+        + lexicon_report.inserted_synonyms;
+    skipped += lexicon_report.skipped;
+
+    let skip_existing = matches!(strategy, ImportStrategy::SkipExisting);
+
+    // 5. 写入策略配置（定义 → 片段 → 策略集：片段可被策略集引用，顺序不能反）
+    progress(5, "正在写入策略配置");
+    let policy_counts = apply_policy_assets(ctx.clone(), &snapshot.policy, skip_existing).await?;
+    created += policy_counts.0;
+    updated += policy_counts.1;
+    skipped += policy_counts.2;
+
+    // 6. 写入 MCP Server（工具壳引用 server_id，必须先于工具）
+    progress(6, "正在写入 MCP Server");
+    let mcp_counts = apply_mcp_servers(ctx.clone(), &snapshot.mcp_servers, skip_existing).await?;
+    created += mcp_counts.0;
+    updated += mcp_counts.1;
+    skipped += mcp_counts.2;
+
+    // 7. 写入自建工具（先于 Agent：Agent 进修要按工具包 tag 找已启用工具）
+    progress(7, "正在写入自建工具");
+    let tool_counts = apply_tools(ctx.clone(), &snapshot.tools, skip_existing).await?;
+    created += tool_counts.0;
+    updated += tool_counts.1;
+    skipped += tool_counts.2;
+
+    // 8. 写入 Agent
+    //    前置依赖（Skill / MCP / 自建工具）已在步骤 3-7 入库，写完后立即进修：
+    //    train_agent 按 runtime_config 的包标签复制技能副本，并按 roles / 组织要求
+    //    做绑定自愈。新建 Agent 是先 Incubating 建再 update 到目标状态，绕过了
+    //    状态机边的入职流程，这一步是补齐技能副本的唯一时机。
+    progress(8, "正在写入 Agent");
     for agent_def in &snapshot.agents {
         let existing = hr::domain()
             .agent_manage()
@@ -846,6 +1207,36 @@ pub async fn apply_snapshot_to_db_with_progress(
         agent_po.status = common::enums::AgentStatus::from_i32(agent_def.status);
         agent_po.kind = common::enums::AgentKind::from_i32(agent_def.kind);
         agent_po.runtime_config = agent_def.runtime_config.clone();
+        // 小脑 / 耳朵 / 嘴巴：快照声明优先；快照未声明（老数据 / 模板）时沿用本地现值，
+        // 避免一次导入把用户本地的音频/决策模型绑定清空（update SQL 是全列覆盖）
+        let local = existing.as_ref().map(|a| &a.po);
+        agent_po.cerebellum_provider_id = agent_def
+            .cerebellum_provider_id
+            .clone()
+            .or_else(|| local.and_then(|p| p.cerebellum_provider_id.clone()));
+        agent_po.ear_provider_id = agent_def
+            .ear_provider_id
+            .clone()
+            .or_else(|| local.and_then(|p| p.ear_provider_id.clone()));
+        agent_po.mouth_provider_id = agent_def
+            .mouth_provider_id
+            .clone()
+            .or_else(|| local.and_then(|p| p.mouth_provider_id.clone()));
+        // 创建信息不随导入重置（否则每次导入都会把"谁建的、什么时候建的"改写）
+        if let Some(p) = local {
+            agent_po.created_by = p.created_by.clone();
+            agent_po.created_at = p.created_at;
+            // 应用默认模板不是还原：已存在 Agent 的模型绑定 / 生命周期状态 / 运行时配置
+            // 是用户现场配置，不能被模板值（TEMPLATE_CHAT_PROVIDER / status=3 / 默认思考参数）
+            // 覆盖；身份字段（name/roles/description/capabilities/soul）仍按模板对齐
+            if apply_template {
+                agent_po.status = p.status;
+                agent_po.model_provider_id = p.model_provider_id.clone();
+                agent_po.kind = p.kind;
+                agent_po.runtime_config =
+                    merge_agent_runtime_config(&agent_def.runtime_config, &p.runtime_config);
+            }
+        }
         let agent = crate::models::agent::Agent::from_po(agent_po);
 
         if existing.is_some() {
@@ -857,10 +1248,7 @@ pub async fn apply_snapshot_to_db_with_progress(
         } else {
             // seed 导入是"数据恢复"语义，需要绕过 hr domain 的"新建必须 Incubating"校验。
             // 实现方式：先以 Incubating 创建（满足 hr domain 不变量），再 update 覆写为目标状态。
-            //
-            // 注意：直接覆写状态不会触发状态机边上的绑定（职业选择/入职），
-            // 所以这样导入的 Agent 缺角色相关包 —— 由 train_agent
-            // （阶段 3 对非 Incubating 的 Agent 重跑职业匹配）补齐。
+            // 直接覆写状态不会触发状态机边上的入职流程，角色相关包由下面的 train_agent 补齐。
             let mut interim = agent.clone();
             interim.po.status = common::enums::AgentStatus::Incubating;
             hr::domain()
@@ -876,32 +1264,35 @@ pub async fn apply_snapshot_to_db_with_progress(
             }
             created += 1;
         }
+
+        // 写入后进修：技能 / 工具 / 技能副本均已在前置步骤入库
+        hr::domain()
+            .agent_manage()
+            .train_agent(ctx.clone(), &agent_def.id)
+            .await?;
     }
 
-    // 8. 写入 Skill（复用 apply_preset_skills，传 None 保留模板原始 author_id）
-    progress(4, "正在写入 Skill");
-    let skill_result = apply_preset_skills(
+    // 9. 写入 Agent 工具借用关系（依赖 Agent 与工具均已入库）
+    progress(9, "正在写入 Agent 工具绑定");
+    let binding_counts =
+        apply_agent_tools(ctx.clone(), &snapshot.agent_tools, &snapshot.agents).await?;
+    created += binding_counts.0;
+    updated += binding_counts.1;
+    skipped += binding_counts.2;
+
+    // 10. 写入消息渠道（密钥按占位符解析：补填 → 沿用本地现值 → 置空）
+    progress(10, "正在写入消息渠道");
+    let channel_counts = apply_message_channels(
         ctx.clone(),
-        &snapshot.skills,
-        None,
-        matches!(strategy, ImportStrategy::SkipExisting),
-        packages,
+        &target_org_id,
+        &snapshot.message_channels,
+        sensitive_values,
+        skip_existing,
     )
     .await?;
-    created += skill_result.created;
-    updated += skill_result.updated;
-    skipped += skill_result.skipped;
-
-    // 9. 注入本体词表（仅补缺，跳过计 skipped；词表为空（老快照）时三段循环零执行）
-    progress(5, "正在注入本体词表");
-    let lexicon_report = hr::domain()
-        .ontology_domain()
-        .apply_default_lexicon(ctx.clone(), &snapshot.ontology)
-        .await?;
-    created += lexicon_report.inserted_classes.len()
-        + lexicon_report.inserted_relation_types.len()
-        + lexicon_report.inserted_synonyms;
-    skipped += lexicon_report.skipped;
+    created += channel_counts.0;
+    updated += channel_counts.1;
+    skipped += channel_counts.2;
 
     Ok(common::api::seed::LoadSeedResponse {
         created,
@@ -909,6 +1300,414 @@ pub async fn apply_snapshot_to_db_with_progress(
         skipped,
         diff: None,
     })
+}
+
+/// 把快照的组织资料应用到当前实例组织（目标组织不存在则跳过）
+///
+/// 只覆盖「名称 / 描述 / 组织级配置」：`base_url` 是机器相关配置、`status` / `scope`
+/// 是实例运行状态，跨机器照搬会破坏本地环境；组织 ID 永远是本地的（见调用点）。
+async fn apply_organization(
+    ctx: RequestContext,
+    snapshot: &SeedSnapshot,
+    org_id: &str,
+) -> Result<()> {
+    let org_domain = crate::service::domain::organization::domain();
+    let manage = org_domain.organization_manage();
+    let Some(mut org) = manage.get_by_id(ctx.clone(), org_id).await? else {
+        // 目标组织不存在（初始化上下文 / 测试环境）：没有可覆盖的本地组织
+        return Ok(());
+    };
+    org.name = snapshot.organization.name.clone();
+    org.description = snapshot.organization.description.clone();
+    manage.update(ctx.clone(), &org).await?;
+    if let Some(config) = &snapshot.organization.config {
+        manage.update_org_config(ctx, org_id, config).await?;
+    }
+    Ok(())
+}
+
+/// 写入策略配置中心资产，返回 (created, updated, skipped)
+///
+/// 三层都按 name 幂等 upsert（name 是 `Ref(name)` 的引用键）；
+/// `required_facts` 是装载期派生字段，导入时置空由装载器重算。
+async fn apply_policy_assets(
+    ctx: RequestContext,
+    policy: &PolicyAssetsDef,
+    skip_existing: bool,
+) -> Result<(usize, usize, usize)> {
+    use crate::models::policy::{PolicyDefinitionPo, PolicySetPo, RuleFragmentPo};
+    use crate::service::domain::system;
+
+    let system_domain = system::domain();
+    let manager = system_domain.policy_config();
+    let mut created = 0usize;
+    let mut updated = 0usize;
+    let mut skipped = 0usize;
+
+    for def in &policy.definitions {
+        let existed = manager
+            .get_definition(ctx.clone(), &def.name)
+            .await?
+            .is_some();
+        if existed && skip_existing {
+            skipped += 1;
+            continue;
+        }
+        manager
+            .save_definition(
+                ctx.clone(),
+                &PolicyDefinitionPo {
+                    name: def.name.clone(),
+                    kind: def.kind.clone(),
+                    params_json: def.params_json.clone(),
+                    domain_tags: def.domain_tags.clone(),
+                    description: def.description.clone(),
+                    status: def.status,
+                    ..Default::default()
+                },
+            )
+            .await?;
+        if existed {
+            updated += 1;
+        } else {
+            created += 1;
+        }
+    }
+
+    for def in &policy.fragments {
+        let existed = manager
+            .get_fragment(ctx.clone(), &def.name)
+            .await?
+            .is_some();
+        if existed && skip_existing {
+            skipped += 1;
+            continue;
+        }
+        manager
+            .save_fragment(
+                ctx.clone(),
+                &RuleFragmentPo {
+                    name: def.name.clone(),
+                    kind: def.kind.clone(),
+                    body: def.body.clone(),
+                    domain_tags: def.domain_tags.clone(),
+                    description: def.description.clone(),
+                    status: def.status,
+                    ..Default::default()
+                },
+            )
+            .await?;
+        if existed {
+            updated += 1;
+        } else {
+            created += 1;
+        }
+    }
+
+    // 片段保存只失效缓存、不重建脚本注册表；策略集编译时要解析片段模块，
+    // 因此在写策略集前显式重载一次（否则新片段引用的策略集会被判编译失败）
+    crate::service::domain::system::policy_config::reload_script_registry(&ctx).await;
+
+    for def in &policy.sets {
+        let existed = manager.get_set(ctx.clone(), &def.name).await?.is_some();
+        if existed && skip_existing {
+            skipped += 1;
+            continue;
+        }
+        manager
+            .save_set(
+                ctx.clone(),
+                &PolicySetPo {
+                    name: def.name.clone(),
+                    kind: def.kind.clone(),
+                    body: def.body.clone(),
+                    output_kind: def.output_kind.clone(),
+                    domain_tags: def.domain_tags.clone(),
+                    description: def.description.clone(),
+                    status: def.status,
+                    ..Default::default()
+                },
+            )
+            .await?;
+        if existed {
+            updated += 1;
+        } else {
+            created += 1;
+        }
+    }
+
+    Ok((created, updated, skipped))
+}
+
+/// 写入 MCP Server 连接配置，返回 (created, updated, skipped)
+async fn apply_mcp_servers(
+    ctx: RequestContext,
+    servers: &[McpServerDef],
+    skip_existing: bool,
+) -> Result<(usize, usize, usize)> {
+    use crate::models::mcp_server::{McpServer, McpServerConfig, McpServerStatus, McpTransport};
+
+    let finance_domain = crate::service::domain::finance::domain();
+    let manage = finance_domain.mcp_server_manage();
+    let mut created = 0usize;
+    let mut updated = 0usize;
+    let mut skipped = 0usize;
+
+    for def in servers {
+        let existing = manage.get_mcp_server(ctx.clone(), &def.id).await?;
+        if existing.is_some() && skip_existing {
+            skipped += 1;
+            continue;
+        }
+        let config: McpServerConfig = serde_json::from_str(&def.config).map_err(|e| {
+            Error::bad_request(format!(
+                "MCP Server {} 的 config 不是合法 JSON: {}",
+                def.id, e
+            ))
+        })?;
+        let mut server = McpServer::new(
+            def.id.clone(),
+            def.name.clone(),
+            McpTransport::from(def.transport),
+            config,
+            Some("seed_import".to_string()),
+        );
+        server.po.status = McpServerStatus::from(def.status);
+        if existing.is_some() {
+            manage.update_mcp_server(ctx.clone(), &server).await?;
+            updated += 1;
+        } else {
+            manage.create_mcp_server(ctx.clone(), &server).await?;
+            created += 1;
+        }
+    }
+
+    Ok((created, updated, skipped))
+}
+
+/// 写入自建工具，返回 (created, updated, skipped)
+///
+/// 借用关系是「用户配置」而非派生数据，内置工具同样要迁移（工具本体由代码同步，
+/// 目标环境启动即存在）。引用了不存在的 Agent / 工具时告警跳过，不阻断整份导入。
+async fn apply_tools(
+    ctx: RequestContext,
+    tools: &[ToolDef],
+    skip_existing: bool,
+) -> Result<(usize, usize, usize)> {
+    use crate::models::tool::{Tool, ToolPo};
+    use common::enums::{ControlMode, ToolProtocol, ToolStatus};
+
+    let finance_domain = crate::service::domain::finance::domain();
+    let manage = finance_domain.tool_provider_manage();
+    let mut created = 0usize;
+    let mut updated = 0usize;
+    let mut skipped = 0usize;
+
+    for def in tools {
+        let existing = manage.get_tool(ctx.clone(), &def.id).await?;
+        if existing.is_some() && skip_existing {
+            skipped += 1;
+            continue;
+        }
+        let mut po = ToolPo::new(
+            def.id.clone(),
+            def.name.clone(),
+            def.description.clone(),
+            ToolProtocol::from(def.protocol),
+            def.config.clone(),
+            def.parameters_schema.clone(),
+            def.tags.clone(),
+            Some("seed_import".to_string()),
+        );
+        po.control_mode = ControlMode::from_i32(def.control_mode);
+        po.status = ToolStatus::from(def.status);
+        let tool = Tool::from_po_for_management(po);
+        if existing.is_some() {
+            manage.update_tool(ctx.clone(), &tool).await?;
+            updated += 1;
+        } else {
+            manage.create_tool(ctx.clone(), &tool).await?;
+            created += 1;
+        }
+    }
+
+    Ok((created, updated, skipped))
+}
+
+/// 写入 Agent 工具借用关系，返回 (created, updated, skipped)
+///
+/// 只在「快照内 Agent」与「快照内工具 / 目标环境已有内置工具」之间建立；
+/// 必须在 Agent 与工具均已入库后调用。
+async fn apply_agent_tools(
+    ctx: RequestContext,
+    bindings: &[AgentToolBindingDef],
+    agents: &[AgentDef],
+) -> Result<(usize, usize, usize)> {
+    let finance_domain = crate::service::domain::finance::domain();
+    let manage = finance_domain.tool_provider_manage();
+    let mut created = 0usize;
+    let updated = 0usize;
+    let mut skipped = 0usize;
+
+    // 借用关系：只在「快照内 Agent」与「快照内工具 / 目标环境已有内置工具」之间建立
+    let known_agents: std::collections::HashSet<&str> =
+        agents.iter().map(|a| a.id.as_str()).collect();
+    let mut known_tools: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for binding in bindings {
+        if !known_agents.contains(binding.agent_id.as_str()) {
+            skipped += 1;
+            continue;
+        }
+        if !known_tools.contains(&binding.tool_id) {
+            if manage
+                .get_tool(ctx.clone(), &binding.tool_id)
+                .await?
+                .is_none()
+            {
+                sys_warn!(
+                    "快照里的工具借用关系引用了不存在的工具，已跳过: agent={} tool={}",
+                    binding.agent_id,
+                    binding.tool_id
+                );
+                skipped += 1;
+                continue;
+            }
+            known_tools.insert(binding.tool_id.clone());
+        }
+        let bound = manage
+            .get_agent_bound_tool_ids(ctx.clone(), &binding.agent_id)
+            .await?;
+        if bound.contains(&binding.tool_id) {
+            skipped += 1;
+            continue;
+        }
+        manage
+            .bind_tool_to_agent(ctx.clone(), &binding.agent_id, &binding.tool_id)
+            .await?;
+        created += 1;
+    }
+
+    Ok((created, updated, skipped))
+}
+
+/// 写入消息渠道，返回 (created, updated, skipped)
+///
+/// 密钥脱敏字段按 `resolve_channel_secret` 解析（补填 → 沿用本地现值 → 置空）；
+/// 渠道归属组织取当前请求上下文，避免把源组织 ID 带进目标环境。
+async fn apply_message_channels(
+    ctx: RequestContext,
+    fallback_org_id: &str,
+    channels: &[MessageChannelDef],
+    sensitive_values: &HashMap<String, String>,
+    skip_existing: bool,
+) -> Result<(usize, usize, usize)> {
+    use crate::models::message_channel::MessageChannelPo;
+    use common::enums::{ChannelStatus, ChannelType};
+
+    // 渠道归属组织：已存在渠道保持原组织（更新不搬家）→ 归属用户的组织
+    //（用户导入按快照里的 organization_id 落库，渠道必须跟用户同组织）→ 当前请求组织
+    // → 快照源组织（如系统初始化 / 测试上下文无组织）
+    let ctx_org_id = ctx
+        .organization_id()
+        .cloned()
+        .unwrap_or_else(|| fallback_org_id.to_string());
+    let finance_domain = crate::service::domain::finance::domain();
+    let manage = finance_domain.message_channel_manage();
+    let mut created = 0usize;
+    let mut updated = 0usize;
+    let mut skipped = 0usize;
+
+    for def in channels {
+        let existing = manage.get_message_channel(ctx.clone(), &def.id).await?;
+        if existing.is_some() && skip_existing {
+            skipped += 1;
+            continue;
+        }
+
+        if existing.is_none() && def.user_id.is_empty() {
+            // 渠道必须挂在用户下；源环境用户未随快照导出时只能跳过
+            sys_warn!("消息渠道 {} 缺少归属用户，已跳过", def.id);
+            skipped += 1;
+            continue;
+        }
+
+        let org_id = match existing.as_ref().map(|c| c.po.org_id.clone()) {
+            Some(org_id) => org_id,
+            None => match crate::service::domain::organization::domain()
+                .user_manage()
+                .get_user_by_id(ctx.clone(), &def.user_id)
+                .await?
+            {
+                Some(user) => user.organization_id,
+                None => ctx_org_id.clone(),
+            },
+        };
+
+        let current_access_token = existing.as_ref().and_then(|c| c.po.access_token.as_deref());
+        let current_secret = existing.as_ref().and_then(|c| c.po.secret.as_deref());
+        let current_slack_token = existing
+            .as_ref()
+            .and_then(|c| c.po.config_json.0.slack_bot_token.as_deref());
+
+        let access_token = crate::service::domain::system::seed::diff::resolve_channel_secret(
+            &def.access_token_ref,
+            &def.id,
+            "access_token",
+            sensitive_values,
+            current_access_token,
+        );
+        let secret = crate::service::domain::system::seed::diff::resolve_channel_secret(
+            &def.secret_ref,
+            &def.id,
+            "secret",
+            sensitive_values,
+            current_secret,
+        );
+        let mut config = def.config.clone();
+        if config.slack_bot_token.as_deref() == Some(PENDING_INPUT) {
+            config.slack_bot_token =
+                crate::service::domain::system::seed::diff::resolve_channel_secret(
+                    PENDING_INPUT,
+                    &def.id,
+                    "slack_bot_token",
+                    sensitive_values,
+                    current_slack_token,
+                );
+        }
+
+        let mut po = MessageChannelPo::new(
+            def.id.clone(),
+            org_id.clone(),
+            def.user_id.clone(),
+            def.agent_id.clone(),
+            ChannelType::from_i32(def.channel_type),
+            def.channel_name.clone(),
+            def.webhook_url.clone(),
+            access_token,
+            secret,
+            config,
+            "seed_import".to_string(),
+        );
+        po.status = ChannelStatus::from(def.status);
+        po.scope_project = def.scope_project.clone();
+        // 推送运行态不在快照里：已存在渠道沿用本地最后推送时间与错误信息，
+        // 否则一次导入会把推送历史 / 失败现场清空（update SQL 覆盖这两列）
+        if let Some(p) = &existing {
+            po.last_pushed_at = p.po.last_pushed_at;
+            po.last_error = p.po.last_error.clone();
+        }
+        let channel = crate::models::message_channel::MessageChannel::from_po(po);
+
+        if existing.is_some() {
+            manage.update_message_channel(ctx.clone(), &channel).await?;
+            updated += 1;
+        } else {
+            manage.create_message_channel(ctx.clone(), &channel).await?;
+            created += 1;
+        }
+    }
+
+    Ok((created, updated, skipped))
 }
 
 #[cfg(test)]

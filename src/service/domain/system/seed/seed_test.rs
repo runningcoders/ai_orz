@@ -40,6 +40,11 @@ mod tests {
             skills: vec![],
             // 空词表：diff_ontology 两侧均空返回 None，不影响既有 diff 计数断言
             ontology: PresetOntologyLexicon::default(),
+            policy: PolicyAssetsDef::default(),
+            mcp_servers: vec![],
+            tools: vec![],
+            agent_tools: vec![],
+            message_channels: vec![],
         }
     }
 
@@ -222,6 +227,30 @@ mod tests {
     }
 
     #[test]
+    fn test_resolve_password_empty_value_falls_back_to_current() {
+        // 前端输入后删空会留下空串：已存在用户必须沿用现有密码哈希，不能被空密码覆盖
+        let mut sensitive = HashMap::new();
+        sensitive.insert("user:U1:password".to_string(), String::new());
+        let result =
+            resolve_password(PENDING_INPUT, "U1", &sensitive, Some("current_hash")).unwrap();
+        assert_eq!(result, "current_hash");
+        // 新建且无现值时保留空串（既有行为，交给上层处理）
+        let result = resolve_password(PENDING_INPUT, "U1", &sensitive, None).unwrap();
+        assert_eq!(result, "");
+    }
+
+    #[test]
+    fn test_resolve_api_key_empty_value_falls_back_to_current() {
+        let mut sensitive = HashMap::new();
+        sensitive.insert("model_provider:P1:api_key".to_string(), String::new());
+        let result = resolve_api_key(PENDING_INPUT, "P1", &sensitive, Some("sk-current")).unwrap();
+        assert_eq!(result, "sk-current");
+        // 新建且无现值（模板占位 Provider）时保留空串
+        let result = resolve_api_key(PENDING_INPUT, "P1", &sensitive, None).unwrap();
+        assert_eq!(result, "");
+    }
+
+    #[test]
     fn test_resolve_password_inherit_current() {
         let sensitive = HashMap::new();
         let result =
@@ -254,7 +283,7 @@ mod tests {
 
         let bytes = bundle::build_bundle(
             &snapshot,
-            &[bundle::SkillPackage {
+            &[bundle::BundlePackage {
                 name: pkg_name.clone(),
                 bytes: vec![0x50, 0x4B, 0x03, 0x04, 0x00],
             }],
@@ -348,15 +377,17 @@ mod tests {
     #[test]
     fn test_default_snapshot_parses_successfully() {
         let snapshot = crate::service::domain::system::seed::default::embedded_default_snapshot();
-        assert_eq!(snapshot.version, "1.0.0");
+        assert_eq!(snapshot.version, SeedSnapshot::CURRENT_VERSION);
         assert_eq!(snapshot.users.len(), 1);
         assert_eq!(snapshot.model_providers.len(), 2);
         // 预置 3 个基础员工：前台接待 / 招聘官 / 图谱专家
-        assert_eq!(snapshot.agents.len(), 3);
-        // 预置 14 个技能（8 个 neural + 1 个 project_management + 1 个 git_branch_workflow
+        // + 4 个企鹅小队成员：Skipper / Kowalski / Rico / Private
+        assert_eq!(snapshot.agents.len(), 7);
+        // 预置 15 个技能（8 个 neural + 1 个 project_management + 1 个 git_branch_workflow
         // + 1 个 agent_recruitment + 1 个 user_reception + 1 个 thinking_method
-        // + 1 个 skill/game 的 GAME_ONBOARDING_GUIDE 元技能）
-        assert_eq!(snapshot.skills.len(), 14);
+        // + 1 个 skill/game 的 GAME_ONBOARDING_GUIDE 元技能
+        // + 1 个企鹅小队专属技能）
+        assert_eq!(snapshot.skills.len(), 15);
         assert_eq!(
             snapshot.agents[0].model_provider_id,
             "TEMPLATE_CHAT_PROVIDER"
@@ -563,6 +594,8 @@ mod tests {
         assert!(ids.contains(&"TEMPLATE_PROBLEM_SOLVING"));
         assert!(ids.contains(&"TEMPLATE_SCHEDULE_MANAGEMENT"));
         assert!(ids.contains(&"GAME_ONBOARDING_GUIDE"));
+        // 企鹅小队专属技能：四个小队成员默认绑定的协作协议
+        assert!(ids.contains(&"PENGUIN_SQUAD_COLLABORATION"));
 
         // 下列神经技能必须包含 neural tag（含日程管理：工具侧 neural 保证可达，
         // 技能侧 neural 保证出生自带，两侧缺一不可）
@@ -611,6 +644,104 @@ mod tests {
                 crate::service::domain::system::seed::bundle::skill_package_name(&skill.id),
                 "预置技能 {} 的 package 名必须由 skill_id 推导",
                 skill.id
+            );
+        }
+    }
+
+    /// 企鹅小队：四个预置 Agent 必须默认绑定「企鹅小队」技能包
+    ///
+    /// 技能进 Prompt 的唯一判据是「副本是否已安装」，seed 里的 `installed_skill_packs`
+    /// 是 train/sync 建副本的依据。漏写 tag 的表现是「soul 里写了小队协议，模型却
+    /// 从没见过它」——两侧都不报错，只能靠这条断言拦住。
+    #[test]
+    fn test_penguin_squad_agents_bind_squad_skill() {
+        let snapshot = crate::service::domain::system::seed::default::embedded_default_snapshot();
+        let squad = [
+            ("TEMPLATE_SKIPPER_AGENT", "commander"),
+            ("TEMPLATE_KOWALSKI_AGENT", "analyst"),
+            ("TEMPLATE_RICO_AGENT", "executor"),
+            ("TEMPLATE_PRIVATE_AGENT", "reviewer"),
+        ];
+        for (id, role) in squad {
+            let agent = snapshot
+                .agents
+                .iter()
+                .find(|a| a.id == id)
+                .unwrap_or_else(|| panic!("预置企鹅小队成员 {id} 缺失"));
+            assert!(
+                agent.roles.iter().any(|r| r == role),
+                "企鹅小队成员 {id} 缺少角色标签 {role}"
+            );
+            let cfg: serde_json::Value = serde_json::from_str(&agent.runtime_config)
+                .unwrap_or_else(|e| panic!("企鹅小队成员 {id} 的 runtime_config 非法: {e}"));
+            let packs: Vec<&str> = cfg["installed_skill_packs"]
+                .as_array()
+                .unwrap_or_else(|| panic!("企鹅小队成员 {id} 缺少 installed_skill_packs"))
+                .iter()
+                .filter_map(|v| v.as_str())
+                .collect();
+            assert!(
+                packs.contains(&"企鹅小队"),
+                "企鹅小队成员 {id} 未默认绑定「企鹅小队」技能包"
+            );
+            assert!(
+                agent.soul.contains("企鹅小队专属技能"),
+                "企鹅小队成员 {id} 的 soul 未指向《企鹅小队专属技能》"
+            );
+        }
+    }
+
+    /// 预置 Agent 的 soul 就是整份档案（只去掉 H1），主文件只留声明
+    ///
+    /// 与技能「主文件只登记 package」同构。断言覆盖四类漏法：漏写 `soul_path`
+    /// （正文无处可寻）、路径与 ID 不一致（按 ID 匹配会错位）、漏注册
+    /// `embedded.rs`（编译能过、运行才炸）、档案小节没进 soul（写了等于没写）。
+    #[test]
+    fn test_preset_agent_souls_resolve_from_declared_path() {
+        use crate::service::domain::system::seed::embedded;
+        let snapshot = crate::service::domain::system::seed::default::embedded_default_snapshot();
+        for agent in &snapshot.agents {
+            assert!(
+                !agent.soul_path.is_empty(),
+                "预置 Agent {} 缺少 soul_path 声明（正文不许内联进主文件）",
+                agent.id
+            );
+            assert_eq!(
+                agent.soul_path,
+                format!("agents/{}", agent.id),
+                "预置 Agent {} 的 soul_path 必须由 ID 推导（约定 agents/<ID>）",
+                agent.id
+            );
+            let path = format!("{}/profile.md", agent.soul_path);
+            let content = embedded::embedded_agent_files()
+                .iter()
+                .find(|(p, _)| *p == path)
+                .map(|(_, c)| *c)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "预置 Agent {} 的档案未在 embedded.rs 注册: {path}",
+                        agent.id
+                    )
+                });
+            assert_eq!(
+                agent.soul,
+                crate::service::domain::system::seed::bundle::extract_injected_soul(content),
+                "预置 Agent {} 的 soul 与档案抽取结果不一致",
+                agent.id
+            );
+            // 档案里每一节都必须进 soul：只留在文档里等于没写
+            for title in content.lines().filter_map(|line| line.strip_prefix("## ")) {
+                assert!(
+                    agent.soul.contains(title),
+                    "预置 Agent {} 的档案小节「{title}」没有进 soul",
+                    agent.id
+                );
+            }
+            // H1（名字）由 name 字段承载，不进 soul
+            assert!(
+                !agent.soul.starts_with("# "),
+                "预置 Agent {} 的 soul 混入了 H1 标题（名字应由 name 承载）",
+                agent.id
             );
         }
     }
@@ -727,18 +858,213 @@ mod tests {
         assert_eq!(diff.summary.same_count, 3); // org + user + ontology
     }
 
+    /// 版本闸门：旧格式（1.x）快照必须被拒收，不静默接受半截格式
     #[test]
-    fn test_seed_snapshot_backward_compat_without_ontology() {
-        // 老快照无 ontology 段 → serde default 空词表，不得反序列化失败
-        let json = r#"{
-            "version": "1.0.0",
-            "generated_at": 1000,
-            "source_organization_id": "ORG1",
-            "organization": {"id": "ORG1", "name": "组织", "description": "", "base_url": "", "status": 1, "scope": 0},
-            "users": [], "model_providers": [], "agents": [], "skills": []
-        }"#;
-        let snapshot: SeedSnapshot = serde_json::from_str(json).unwrap();
-        assert!(snapshot.ontology.is_empty());
+    fn test_read_bundle_rejects_legacy_version() {
+        use crate::service::domain::system::seed::bundle;
+
+        let mut snapshot = make_test_snapshot("Legacy");
+        snapshot.version = "1.0.0".to_string();
+        let bytes = bundle::build_bundle(&snapshot, &[]).unwrap();
+        let err = bundle::read_bundle(&bytes).expect_err("旧版本快照必须拒收");
+        let msg = format!("{err}");
+        assert!(msg.contains("1.0.0"), "错误应说明来源版本: {msg}");
+        assert!(msg.contains("2.0.0"), "错误应说明支持的版本: {msg}");
+    }
+
+    /// Agent 档案包：打包 → 拆包 → 灵魂按「去 H1」规则原样还原
+    #[test]
+    fn test_agent_package_round_trip_restores_soul() {
+        use crate::service::domain::system::seed::bundle;
+
+        let soul = "使命：把复杂请求拆成可执行任务。\n\n边界：不代替用户做决定。";
+        let pkg = bundle::build_agent_package("AGENT1", "前台接待", soul).unwrap();
+        assert_eq!(pkg.name, bundle::agent_package_name("AGENT1"));
+
+        let profile = bundle::read_agent_profile(&pkg.bytes).unwrap();
+        assert!(profile.starts_with("# 前台接待"), "档案应带 H1 标题");
+        assert_eq!(bundle::extract_injected_soul(&profile), soul);
+    }
+
+    /// 灵魂正文自带 H1 时必须原样保留：只吃掉导出时写入的档案标题那一行，
+    /// 否则「导出 → 导入」会静默改写用户灵魂（丢掉首行 `# 角色设定`）
+    #[test]
+    fn test_agent_package_keeps_soul_leading_headings() {
+        use crate::service::domain::system::seed::bundle;
+
+        let soul = "# 角色设定\n\n你是前台。\n\n## 使命\n接待访客。";
+        let pkg = bundle::build_agent_package("AGENT2", "前台", soul).unwrap();
+        let profile = bundle::read_agent_profile(&pkg.bytes).unwrap();
+        assert_eq!(bundle::extract_injected_soul(&profile), soul);
+    }
+
+    /// 主文件不承载灵魂正文：序列化后只有 soul_path 声明（正文随包走）
+    #[test]
+    fn test_agent_soul_is_not_serialized() {
+        let mut snapshot = make_test_snapshot("AgentSerialization");
+        snapshot.agents.push(AgentDef {
+            id: "AGENT1".to_string(),
+            name: "前台".to_string(),
+            roles: vec![],
+            description: String::new(),
+            capabilities: vec![],
+            soul: "这段正文只应进档案包".to_string(),
+            soul_path: crate::service::domain::system::seed::bundle::agent_soul_path("AGENT1"),
+            model_provider_id: String::new(),
+            cerebellum_provider_id: None,
+            ear_provider_id: None,
+            mouth_provider_id: None,
+            runtime_config: "{}".to_string(),
+            status: 1,
+            kind: 0,
+        });
+
+        let json = serde_json::to_string(&snapshot).unwrap();
+        assert!(
+            !json.contains("这段正文只应进档案包"),
+            "主文件不得内联灵魂正文"
+        );
+        assert!(json.contains("agents/AGENT1"), "主文件应声明 soul_path");
+    }
+
+    /// 同步预置 Agent 合并 runtime_config：保留本地个性化配置，补齐 seed 新包标签
+    #[test]
+    fn test_merge_agent_runtime_config_keeps_local_and_adds_seed_tags() {
+        let seed = serde_json::json!({
+            "max_thinking_depth": 100,
+            "installed_tags": ["neural", "browser"],
+            "installed_skill_packs": ["neural", "企鹅小队"]
+        })
+        .to_string();
+        let local = serde_json::json!({
+            "max_thinking_depth": 42,
+            "thinking_intensity": 80,
+            "voice": { "style": "calm" },
+            "installed_tags": ["custom_tag", "neural"],
+            "installed_skill_packs": ["custom_pack"]
+        })
+        .to_string();
+
+        let merged: serde_json::Value =
+            serde_json::from_str(&merge_agent_runtime_config(&seed, &local)).unwrap();
+        // 用户配置保留（seed 未声明 / 与 seed 不同的字段都不覆盖）
+        assert_eq!(merged["max_thinking_depth"], 42);
+        assert_eq!(merged["thinking_intensity"], 80);
+        assert_eq!(merged["voice"]["style"], "calm");
+        // 包标签取并集（去重）
+        let tags: Vec<&str> = merged["installed_tags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(tags, vec!["custom_tag", "neural", "browser"]);
+        let packs: Vec<&str> = merged["installed_skill_packs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(packs, vec!["custom_pack", "neural", "企鹅小队"]);
+    }
+
+    /// 本地 runtime_config 缺失 / 非法时退回 seed 值（新行 / 脏数据兜底）
+    #[test]
+    fn test_merge_agent_runtime_config_falls_back_to_seed() {
+        let seed = r#"{"installed_tags":["neural"]}"#;
+        assert_eq!(merge_agent_runtime_config(seed, ""), seed);
+        assert_eq!(merge_agent_runtime_config(seed, "not-json"), seed);
+    }
+
+    /// 缺 Agent 档案包必须报错（不许静默导入空灵魂）
+    #[test]
+    fn test_read_bundle_rejects_missing_agent_package() {
+        use crate::service::domain::system::seed::bundle;
+
+        let mut snapshot = make_test_snapshot("MissingAgentPackage");
+        snapshot.agents.push(AgentDef {
+            id: "AGENT1".to_string(),
+            name: "前台".to_string(),
+            roles: vec![],
+            description: String::new(),
+            capabilities: vec![],
+            soul: "正文只进包".to_string(),
+            soul_path: bundle::agent_soul_path("AGENT1"),
+            model_provider_id: String::new(),
+            cerebellum_provider_id: None,
+            ear_provider_id: None,
+            mouth_provider_id: None,
+            runtime_config: "{}".to_string(),
+            status: 1,
+            kind: 0,
+        });
+
+        let bytes = bundle::build_bundle(&snapshot, &[]).unwrap();
+        let err = bundle::read_bundle(&bytes).expect_err("缺 Agent 档案包必须失败");
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("agents/AGENT1.zip"),
+            "错误应指出缺的是哪个档案包: {msg}"
+        );
+    }
+
+    /// 新段位 diff：策略 / MCP / 工具 / 绑定 / 渠道按各自键比对
+    #[test]
+    fn test_diff_snapshots_detects_new_segments() {
+        let base = make_test_snapshot("name");
+        let mut target = base.clone();
+        target.policy.definitions.push(PolicyDefinitionDef {
+            name: "def1".to_string(),
+            kind: "threshold".to_string(),
+            params_json: "{}".to_string(),
+            domain_tags: "[]".to_string(),
+            description: String::new(),
+            status: 1,
+        });
+        target.mcp_servers.push(McpServerDef {
+            id: "mcp1".to_string(),
+            name: "echo".to_string(),
+            transport: 0,
+            config: "{}".to_string(),
+            status: 1,
+        });
+        target.tools.push(ToolDef {
+            id: "tool1".to_string(),
+            name: "weather".to_string(),
+            description: String::new(),
+            protocol: 1,
+            control_mode: 1,
+            config: serde_json::json!({}),
+            parameters_schema: None,
+            tags: vec![],
+            status: 1,
+        });
+        target.agent_tools.push(AgentToolBindingDef {
+            agent_id: "A1".to_string(),
+            tool_id: "tool1".to_string(),
+        });
+        target.message_channels.push(MessageChannelDef {
+            id: "ch1".to_string(),
+            user_id: "U1".to_string(),
+            agent_id: None,
+            channel_type: 4,
+            channel_name: "webhook".to_string(),
+            webhook_url: None,
+            access_token_ref: PENDING_INPUT.to_string(),
+            secret_ref: String::new(),
+            config: Default::default(),
+            status: 1,
+            scope_project: None,
+        });
+
+        let diff = diff_snapshots(&base, &target);
+        assert_eq!(diff.policy_definitions.len(), 1);
+        assert_eq!(diff.mcp_servers.len(), 1);
+        assert_eq!(diff.tools.len(), 1);
+        assert_eq!(diff.agent_tools.len(), 1);
+        assert_eq!(diff.message_channels.len(), 1);
+        // org + user 两个 same，其余新段位各 1 个 new
+        assert_eq!(diff.summary.new_count, 5);
     }
 
     #[test]

@@ -18,12 +18,13 @@ use crate::hooks::{EventSourceOptions, use_event_source};
 use crate::store::auth::use_auth_state;
 use crate::store::message_updates::use_message_updates;
 use crate::utils::{
-    MESSAGE_POLL_LIMIT, MESSAGE_POLL_SECS, page_hidden, replace_tmp_with_real, request_scope,
+    MESSAGE_POLL_LIMIT, MESSAGE_POLL_SECS, page_hidden, replace_tmp_with_real,
     sse_events::try_handle_message_update,
 };
 
 use super::helpers::{
     context_agent_filter, filter_in_context, message_in_context, private_chat_participants,
+    request_project_scope,
 };
 
 /// 内存里保留的消息上限（超出后丢最旧的；上拉可再翻回来）
@@ -40,6 +41,8 @@ pub struct MessageFeedSignals {
     pub task_id: Signal<Option<String>>,
     /// Agent 私聊收件人（其余视图为 `None`）
     pub to_agent_id: Signal<Option<String>>,
+    /// 当前前台接待 Agent ID（Global 无上下文 1v1 的对话对象）
+    pub reception_agent_id: Memo<Option<String>>,
     /// 增量轮询游标（服务端时间戳，毫秒）
     pub poll_cursor: Signal<Option<i64>>,
     /// 有效对话视图（聚焦席位时是 AgentDetail，而非路由视图）
@@ -63,6 +66,7 @@ fn use_sse(signals: MessageFeedSignals, auth: Signal<crate::store::auth::AuthSta
     let mut agent_unread = signals.agent_unread;
     let chat_project_id = signals.project_id;
     let chat_to_agent_id = signals.to_agent_id;
+    let reception_agent_id = signals.reception_agent_id;
     let view = signals.view;
     let message_updates = use_message_updates();
 
@@ -82,9 +86,13 @@ fn use_sse(signals: MessageFeedSignals, auth: Signal<crate::store::auth::AuthSta
         // 三处必须一致，否则会出现「实时推来的看得到、一刷新就消失」。
         let cur_pid = chat_project_id.read().clone();
         // raw_aid 供红点判定（保持「当前对话对象」原义），
-        // cur_aid 是过滤用的（仅 Agent 私聊才收窄，见 context_agent_filter）
+        // cur_aid 是过滤用的（1v1 私聊才收窄，Global 取前台接待，见 context_agent_filter）
         let raw_aid = chat_to_agent_id.read().clone();
-        let cur_aid = context_agent_filter(&view.read().clone(), raw_aid.clone());
+        let cur_aid = context_agent_filter(
+            &view.read().clone(),
+            raw_aid.clone(),
+            reception_agent_id.read().as_deref(),
+        );
         let user_id = auth.read().user_id.clone();
         let matched = message_in_context(&msg, cur_pid.as_deref(), cur_aid.as_deref(), &user_id);
 
@@ -133,6 +141,7 @@ fn use_polling_fallback(signals: MessageFeedSignals, auth: Signal<crate::store::
     let chat_project_id = signals.project_id;
     let chat_task_id = signals.task_id;
     let chat_to_agent_id = signals.to_agent_id;
+    let reception_agent_id = signals.reception_agent_id;
     let mut poll_cursor = signals.poll_cursor;
     let view = signals.view;
 
@@ -151,14 +160,14 @@ fn use_polling_fallback(signals: MessageFeedSignals, auth: Signal<crate::store::
                 if matches!(cur_view, WorkspaceView::TaskDetail(_)) && pid.is_none() {
                     continue;
                 }
-                let agent_only = context_agent_filter(&cur_view, chat_to_agent_id.read().clone());
-                // 请求侧 project_id 与首屏 / 上拉同口径（默认对话用哨兵、Agent 私聊保持 None）
-                let req_pid = if matches!(cur_view, WorkspaceView::AgentDetail(_)) {
-                    None
-                } else {
-                    request_scope(pid.as_deref())
-                };
-                // 与首屏 / 上拉同口径：Agent 私聊按双向参与者收窄
+                let agent_only = context_agent_filter(
+                    &cur_view,
+                    chat_to_agent_id.read().clone(),
+                    reception_agent_id.read().as_deref(),
+                );
+                // 请求侧 project_id 与首屏 / 上拉同口径（1v1 私聊跨所有上下文）
+                let req_pid = request_project_scope(agent_only.as_deref(), pid.as_deref());
+                // 与首屏 / 上拉同口径：1v1 私聊按双向参与者收窄
                 let participants = private_chat_participants(
                     &cur_view,
                     agent_only.as_deref(),

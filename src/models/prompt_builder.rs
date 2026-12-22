@@ -27,6 +27,7 @@ use crate::models::intent_analysis::IntentAnalysis;
 use crate::models::message::Message;
 use crate::models::skill::SkillPo;
 use crate::models::user::UserPo;
+use common::enums::ThinkingIntensity;
 
 /// Reflex 旁路大脑初始消息的装配入参。
 ///
@@ -97,6 +98,20 @@ pub trait PromptBuilder: Send + Sync {
     /// （intent / awaken / C 路径 / settle）都从那里拿 builder。
     fn set_context_capacity_tokens(&mut self, capacity: Option<u64>) {
         let _ = capacity;
+    }
+
+    /// 注入后续**正式执行阶段**的思考强度配置基准（0–100 分）
+    ///
+    /// 仅意图分析 Prompt 的尾部区块使用：让模型看到当前基准分与双向可调空间，
+    /// 与旧小脑强度判据（题面带基准 / 可调空间）对齐。取值链为 Agent 覆盖 →
+    /// Provider 基准 → 平台默认 50；同一 Agent 恒定 ⇒ 放在静态意图指令之后、
+    /// 增量修订之前，不破坏前缀缓存。
+    ///
+    /// 默认空实现只适用于不渲染意图区块的实现；包装 `DefaultPromptBuilder`
+    /// 的实现（如 `FlatPromptBuilder`）**必须显式转发**，否则外部 Agent 的
+    /// 意图 Prompt 会丢失基准说明。
+    fn set_thinking_intensity_base(&mut self, base: Option<ThinkingIntensity>) {
+        let _ = base;
     }
 
     /// 设置「更早的记忆」参考条目（仅 awaken 场景，压缩后的轮次）

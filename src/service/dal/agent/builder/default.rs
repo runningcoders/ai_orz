@@ -103,6 +103,9 @@ pub struct DefaultPromptBuilder {
     /// provider 上下文容量（token）：由 domain 工厂在 `prompt_builder()` 里注入，
     /// 供按占比派生的区块预算使用（词表注入 / 意图区块）。None = 未配置 ⇒ 不裁。
     context_capacity_tokens: Option<u64>,
+    /// 后续正式执行阶段的思考强度配置基准（仅意图分析 Prompt 尾部区块渲染；
+    /// 由 `RuntimeDomainImpl::prompt_builder` 工厂从 `agent.brain` 统一注入）
+    thinking_intensity_base: Option<common::enums::ThinkingIntensity>,
     /// 近期已沉淀记忆参考条目（仅沉淀场景，已完成沉淀，不作为待处理对象）
     settled_reference: Vec<String>,
     /// 上一轮工作压缩结果（仅 awaken 场景，压缩后由框架直接注入）
@@ -374,6 +377,10 @@ fn clip_to_tokens(s: &str, budget: Option<usize>) -> String {
 impl crate::models::prompt_builder::PromptBuilder for DefaultPromptBuilder {
     fn set_context_capacity_tokens(&mut self, capacity: Option<u64>) {
         self.context_capacity_tokens = capacity;
+    }
+
+    fn set_thinking_intensity_base(&mut self, base: Option<common::enums::ThinkingIntensity>) {
+        self.thinking_intensity_base = base;
     }
 
     fn current_trace_id(&mut self, trace_id: &str) {
@@ -1598,6 +1605,25 @@ impl crate::models::prompt_builder::PromptBuilder for DefaultPromptBuilder {
 }
 
 impl DefaultPromptBuilder {
+    /// 渲染思考强度配置基准区块（意图 SOP 之后、增量修订之前）
+    ///
+    /// 与旧小脑强度判据对齐：让模型知道「基准 N 分、向上/向下各有多少可调空间、
+    /// 越近边界越难调」。基准同一 Agent 恒定，放静态 SOP 后不破坏前缀缓存；
+    /// 未注入基准（如单测 / 大脑未装配）时整块跳过，不猜默认值。
+    fn push_intent_thinking_base(&self, out: &mut String) {
+        let Some(base) = self.thinking_intensity_base else {
+            return;
+        };
+        let score = base.score();
+        out.push_str(&format!(
+            "\n\n===== 【思考强度配置基准】 =====\n\
+             配置基准强度 = {score} 分（值域 0–100，**100 是最大值**）。\
+             你的 thinking_intensity_offset 是相对该基准的偏移，系统按剩余空间折算后下发：\
+             向上可调 {} 分、向下可调 {score} 分（越接近边界，朝该方向越难改动；基准 100 时正偏移不再增加）。\n",
+            100 - score
+        ));
+    }
+
     /// 渲染意图增量修订尾部区块（上次结论 + 新增输入 + 合并协议）
     fn push_intent_revision(&self, out: &mut String) {
         let Some((previous, inputs)) = &self.intent_revision else {
@@ -1612,7 +1638,7 @@ impl DefaultPromptBuilder {
         }
         out.push_str("\n合并协议：\n");
         out.push_str("1. 新输入回答了此前 `need_clarification` 中的问题时，清空已解决条目；\n");
-        out.push_str("2. 新输入改变目标 / 对象 / 约束时，重写 `summary` 与 `key_terms`，并清空 `direct_answer`；\n");
+        out.push_str("2. 新输入改变目标 / 对象 / 约束时，重写 `summary`、`key_terms` 与 `thinking_intensity_offset`，并清空 `direct_answer`；\n");
         out.push_str(
             "3. 新输入只是补充细节时，合并进 `key_terms` / `resolutions`，其余保持不变；\n",
         );
@@ -1809,6 +1835,7 @@ fn intent_analyze_tail(builder: &DefaultPromptBuilder) -> String {
     let mut out = String::new();
     out.push_str("\n\n");
     push_intent_analyze_instructions(&mut out);
+    builder.push_intent_thinking_base(&mut out);
     builder.push_intent_revision(&mut out);
     out.push_str(
         "\n\n现在开始：在思考中走完 Step 1~5，然后按上面的 INTENT_ANALYSIS_START/END 锚点格式输出最终 JSON。",
@@ -1910,7 +1937,14 @@ fn reflex_tail(
         "按关键词检索，再用 `get_skill` 读全文（含 `skill.md`）。复盘沉淀前先搜一次同题技能，",
     );
     out.push_str("避免造重复的；需要新动作时优先复用游戏说明书里已有的操作。\n");
-    out.push_str("退出复盘时还可以把抽象知识 / 关系写回图谱。\n\n");
+    out.push_str("- **记忆自动兜底，无需你手动补写**：上下文压缩轮与本次最终返回（Final），");
+    out.push_str("框架都会把本轮完整工作**自动总结为短期记忆**——你不必为了「别丢上下文」而专门 ");
+    out.push_str("`save_short_term_memory`，漏调也不会缺记忆。");
+    out.push_str("这两条是「工作总结」兜底，不是知识沉淀：跨会话值得留存的抽象知识 / 关系，");
+    out.push_str(
+        "退出复盘时仍要用 ontology 工具把它们写进知识图谱，写节点时用 `source_short_term_ids` ",
+    );
+    out.push_str("标注来源，串起溯源链。\n\n");
 
     out.push_str("## 主动拉取：读不读、多快读，由你写在产物里\n");
     out.push_str("多数游戏不会主动推状态。需要实时决策的对局，在下面要写入的产物 JSON **顶层**加 `poll` 段，");
@@ -2086,7 +2120,7 @@ fn push_intent_analyze_instructions(result: &mut String) {
     result.push_str("- 不需要调用任何工具（不查库、不读写文件、不发消息、不改状态）\n");
     result.push_str("- 没有指代歧义，无需向用户澄清\n");
     result.push_str("- 你能用 1~3 句话给出确定、完整、无需后续跟进的答复\n\n");
-    result.push_str("命中时：跳过下方 Step 1~5，把答复写进 direct_answer，其余字段按真实判断填写（key_terms / retrieved_context / related_skills / need_clarification 留空，summary 写一句话理解结论）；不要为了凑字段编造检索结果。\n");
+    result.push_str("命中时：跳过下方 Step 1~5，把答复写进 direct_answer，其余字段按真实判断填写（key_terms / retrieved_context / related_skills / need_clarification 留空，thinking_intensity_offset 填 0，summary 写一句话理解结论）；不要为了凑字段编造检索结果。\n");
     result.push_str(
         "只要有任何一条不满足（包括「把握不准」），direct_answer 必须留空，正常走 Step 1~5。\n\n",
     );
@@ -2186,6 +2220,7 @@ fn push_intent_analyze_instructions(result: &mut String) {
         "- need_clarification：字符串数组，需要向用户澄清的具体问题（空列表 = 理解充分）\n",
     );
     result.push_str("- direct_answer：字符串，只在「直答前置判断」命中时填写给用户的最终答复；其余情况必须为空字符串 \"\"\n");
+    result.push_str("- thinking_intensity_offset：整数，-50 到 50，你对【后续正式执行阶段】思考强度的推荐偏移（相对配置基准；系统按基准剩余空间折算后直接下发，不再另行判断）。0 = 与基准相当；正数 = 比基准更深，负数 = 比基准更浅；刻度参考：-50 明显更浅（几乎无需推理）、-30 浅一些（少量检索就能答）、-10 稍微浅一点、+10 稍微深一点、+30 更深（多轮推理或多次工具调用）、+40 深很多（复杂任务、反复验证）、+50 明显更深（穷尽式排查与充分自证）。任务复杂 / 多步执行 / 需反复验证取正，简单问答或闲聊取负；只按任务相对基准的深浅判断，不按身份或情绪，拿不准填 0\n");
     result.push_str("- summary：字符串，一句话总结你最终理解的用户需求\n\n");
     result.push_str("示例 JSON（请严格模仿此结构，字段名和类型必须一致）：\n");
     result.push_str("--- INTENT_ANALYSIS_START ---\n");
@@ -2200,6 +2235,7 @@ fn push_intent_analyze_instructions(result: &mut String) {
     result.push_str("  \"related_skills\": [\"skill_id=sk_review | 名称：代码评审流程 | 本轮用途：评审方案 A 的落地代码时按该流程逐项检查\"],\n");
     result.push_str("  \"need_clarification\": [],\n");
     result.push_str("  \"direct_answer\": \"\",\n");
+    result.push_str("  \"thinking_intensity_offset\": 10,\n");
     result.push_str(
         "  \"summary\": \"用户想知道项目 X 中之前讨论过的方案 A 的当前推进进度与结果\"\n",
     );

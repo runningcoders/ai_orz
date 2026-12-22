@@ -83,6 +83,7 @@ MessageChannelDal match ChannelType::Lark → lark_dao.push()
 3. **Agent 路由上移到 Consumer**：LarkEventDispatcher 通过 HrDomain.agent_manage().query() 查询，roles 参数精确匹配 `feishu_reception` tag
 4. **WebSocket 长连接**：断线必须指数退避重连；飞书事件有 `event_id` 去重机制，业务层无需幂等
 5. **用户绑定前置**：`lark_open_id` 未在 MessageChannel 表找到时，记录警告并**不入队**，禁止自动创建 User（避免垃圾数据）
+   > 现状补充：后续引入「通用渠道」概念——未配 `lark_open_id` 的渠道允许未绑定发送者以渠道归属者身份入站；配了 `lark_open_id` 的专属渠道仍严格门禁（非绑定者丢弃）。详见 `A-设计/lark_channel_integration_design.md` 红线第 8 条。
 
 ---
 

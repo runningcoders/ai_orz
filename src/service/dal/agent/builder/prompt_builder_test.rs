@@ -110,7 +110,7 @@ fn build_intent_analyze_prompt_contains_sop_and_schema() {
         prompt.chars().take(500).collect::<String>()
     );
 
-    // 2. 包含全部 9 个字段名（JSON Schema 说明）
+    // 2. 包含全部 10 个字段名（JSON Schema 说明）
     let schema_fields = [
         "intent_type",
         "confidence",
@@ -120,6 +120,7 @@ fn build_intent_analyze_prompt_contains_sop_and_schema() {
         "related_skills",
         "need_clarification",
         "direct_answer",
+        "thinking_intensity_offset",
         "summary",
     ];
     for field in &schema_fields {
@@ -128,6 +129,20 @@ fn build_intent_analyze_prompt_contains_sop_and_schema() {
             "Prompt 应包含字段名 '{}' 但未找到。Output 片段:\n{}",
             field,
             prompt.chars().take(800).collect::<String>()
+        );
+    }
+
+    // 2.1 强度偏移字段须与小脑强度判据对齐：相对基准的语义锚点 + 剩余空间折算说明
+    for needle in [
+        "-50 明显更浅",
+        "+30 更深",
+        "+50 明显更深",
+        "按基准剩余空间折算",
+        "不按身份或情绪",
+    ] {
+        assert!(
+            prompt.contains(needle),
+            "意图提示词的 thinking_intensity_offset 应与小脑判据对齐，缺少: {needle}"
         );
     }
 
@@ -172,6 +187,44 @@ fn build_intent_analyze_prompt_contains_sop_and_schema() {
     assert!(
         prompt.contains("上次那个方案结果呢？"),
         "Prompt 末尾应包含当前用户消息原文"
+    );
+}
+
+/// 意图 Prompt 注入思考强度配置基准与双向可调空间（与小脑判据对齐）
+#[test]
+fn build_intent_analyze_prompt_injects_thinking_intensity_base() {
+    let agent = make_simple_agent();
+    let message = make_simple_message("帮我重构一下这个模块");
+
+    let mut builder = DefaultPromptBuilder::new();
+    builder.current_trace_id("trace-strength-base-001");
+    builder.system_prompt(&agent);
+    builder.current_message(&message);
+    builder.set_thinking_intensity_base(Some(common::enums::ThinkingIntensity::new(80)));
+
+    let prompt = builder.build_intent_analyze_prompt();
+    assert!(prompt.contains("【思考强度配置基准】"), "应渲染基准区块");
+    assert!(prompt.contains("配置基准强度 = 80 分"));
+    assert!(
+        prompt.contains("向上可调 20 分、向下可调 80 分"),
+        "应告知按基准剩余空间折算的双向可调空间"
+    );
+    // 基准区块必须位于静态 SOP 之后（保前缀缓存：静态段不被配置值切断）
+    let sop_pos = prompt
+        .find("===== 【输入理解阶段】指令结束 =====")
+        .expect("意图 SOP 结束标记");
+    let base_pos = prompt.find("【思考强度配置基准】").expect("强度基准区块");
+    assert!(base_pos > sop_pos, "强度基准区块应追加在静态 SOP 之后");
+
+    // 未注入基准（如测试 / 大脑未装配）不猜默认值，整块跳过
+    let mut bare = DefaultPromptBuilder::new();
+    bare.current_trace_id("trace-strength-base-002");
+    bare.system_prompt(&agent);
+    bare.current_message(&message);
+    assert!(
+        !bare
+            .build_intent_analyze_prompt()
+            .contains("【思考强度配置基准】")
     );
 }
 
@@ -243,6 +296,7 @@ fn render_intent_analysis_section_truncation_rules() {
         related_skills: huge_skills,
         need_clarification: huge_clarify,
         direct_answer: String::new(),
+        thinking_intensity_offset: 0,
         summary: huge_summary,
     };
 
@@ -308,6 +362,7 @@ fn build_prompt_contains_input_understanding_before_current_message() {
         ],
         need_clarification: vec![],
         direct_answer: String::new(),
+        thinking_intensity_offset: 0,
         summary: "用户想修改 doc_789 文档".into(),
     };
 
@@ -1545,5 +1600,81 @@ fn resource_reference_guidance_lives_in_system_only() {
     assert!(
         !user.contains("§6. 资源引用（附件 / 产物）的处理"),
         "指引不得渲染进 User（否则破坏 System 前缀缓存）"
+    );
+}
+
+/// 反射溢出压缩回环：压缩摘要经共享 builder 注入 Reflex 初始消息
+///
+/// 反射旁路大脑上下文溢出后，框架用 `CompactMode::Overflow` 压缩，把摘要交给
+/// `compacted_context` 重建 prompt 再跑一轮。这条路径与 awaken 共用
+/// `awaken_user_part()`，压缩摘要必须出现在 Reflex 的 User 消息里，否则重跑
+/// 等于丢失上一轮已完成的全部工作。
+#[test]
+fn reflex_prompt_injects_compacted_context() {
+    use crate::models::prompt_builder::ReflexPromptInput;
+
+    let agent = make_simple_agent();
+    let mut builder = DefaultPromptBuilder::new();
+    builder.current_trace_id("trace-reflex-compact");
+    builder.system_prompt(&agent);
+    builder.compacted_context("已完成战绩分析，待办是改写 script.rhai 的 decide 分支");
+
+    let messages = builder.build_reflex_initial_messages(ReflexPromptInput {
+        scene: crate::models::prompt_builder::ReflexPromptScene::Guidance,
+        guidance: "继续",
+        fs_path: "work/reflex/manual.md",
+        source_path: "skills/demo/manual.md",
+        project_id: "proj-1",
+        task_id: "task-1",
+        artifact_index: "",
+        skill_index: "",
+        context_lines: "",
+    });
+
+    let ChatMessage::User { content: user } = &messages[1] else {
+        panic!("期望 Reflex User 消息为第二条");
+    };
+    assert!(
+        user.contains("【上一轮工作压缩结果】"),
+        "Reflex 重跑 prompt 必须含压缩摘要区块: {user}"
+    );
+    assert!(
+        user.contains("已完成战绩分析"),
+        "压缩摘要正文必须注入 Reflex prompt: {user}"
+    );
+    assert!(
+        user.contains("search_memory"),
+        "压缩摘要区块应保留按需检索指引: {user}"
+    );
+}
+
+/// 反射未压缩时不应渲染摘要区块（与 awaken 同口径）
+#[test]
+fn reflex_prompt_omits_compacted_context_when_absent() {
+    use crate::models::prompt_builder::ReflexPromptInput;
+
+    let agent = make_simple_agent();
+    let mut builder = DefaultPromptBuilder::new();
+    builder.current_trace_id("trace-reflex-no-compact");
+    builder.system_prompt(&agent);
+
+    let messages = builder.build_reflex_initial_messages(ReflexPromptInput {
+        scene: crate::models::prompt_builder::ReflexPromptScene::Guidance,
+        guidance: "继续",
+        fs_path: "work/reflex/manual.md",
+        source_path: "skills/demo/manual.md",
+        project_id: "proj-1",
+        task_id: "task-1",
+        artifact_index: "",
+        skill_index: "",
+        context_lines: "",
+    });
+
+    let ChatMessage::User { content: user } = &messages[1] else {
+        panic!("期望 Reflex User 消息为第二条");
+    };
+    assert!(
+        !user.contains("【上一轮工作压缩结果】"),
+        "未压缩不应渲染压缩摘要区块: {user}"
     );
 }
