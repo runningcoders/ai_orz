@@ -6,7 +6,7 @@
 
 项目里几个 Agent 分工协作，人想在群里看它们说话，不是一条条翻站内消息。做法是给项目认领一个外部 IM 群：**项目绑定的是群会话，不是某个 bot 渠道**。
 
-绑定落在 `message_channel_conversations.project_id` 上。入站「会话绑定优先、渠道 `scope_project` 兜底」定项目归属，出站按三层优先级定目标，Agent↔Agent 的 Final 回发再镜像一份到项目群。站内消息始终是事实源。
+绑定落在 `message_channel_conversations.project_id` 上。入站「会话绑定优先、渠道 `scope_project` 兜底」定项目归属，出站先看有没有来源群、再看项目绑定群，Agent↔Agent 的 Final 回发在 `send_to_agent` 里统一镜像一份到群里。站内消息始终是事实源。
 
 ## 为什么绑的是群，不是 bot
 
@@ -29,7 +29,7 @@ CREATE INDEX IF NOT EXISTS idx_mcc_project ON message_channel_conversations (pro
 - `chat_type`：`p2p` / `group`，**项目只认群**。存量会话是空串，靠下一次入站事件的真实类型自愈（`set_chat_type_if_empty`，只在空值时写）。不从 `chat_id` 前缀猜：飞书的私聊 `chat_id` 也是 `oc_` 开头。
 - `display_name`：群名 / 用户备注。首次绑群时 best-effort 拉一次平台群名（`GET /im/v1/chats/{chat_id}`，需要 `im:chat:readonly`），拉不到就留空，不阻断入站。
 
-不另起一张绑定表：会话子表只在「入站发送者命中已配置渠道」时才写（未命中整条消息丢弃），所以每条会话记录本身就证明这个群里有人注册过、配过渠道、发过言。约束天然成立。
+不另起一张绑定表：会话记录是在「有消息真的从这个群进来」时才写一条，所以每条会话记录本身就证明这个群是活会话（有人在用、能路由到某个渠道）。约束天然成立。
 
 ## 入站：会话绑定优先，渠道兜底
 
@@ -46,6 +46,17 @@ let project_id = resolve_project_id(
 - 查绑定失败只 `log_warn`、回退兜底，不阻断消息处理。
 
 微信 / 邮件入站没有会话绑定这一步，仍按渠道的 `scope_project` 归项目。
+
+## 入站身份：谁能发、以谁的名义
+
+入站要回答两件事：这条消息该由哪个渠道接（路由），以及**以谁的身份**进站（`from_id`，它决定消息的 `root_user_id`，也就是 Agent 后面调工具时用谁的凭据）。
+
+- **路由**：会话绑定优先（应用 + 租户 + 会话 → 已绑的渠道）；没绑时候选是「发送者专属渠道」→「同 app 的通用渠道」。都找不到就丢弃。
+- **身份**：`(app_id, sender open_id)` 能命中专属渠道 → `from_id` 是这个渠道的归属者（就是这位飞书用户）；否则 `from_id` 回退到路由渠道的归属者（渠道创建者那个用户）。
+- **专属渠道门禁**：路由落到的渠道配了 `lark_open_id` 且不等于 `sender_open_id` → 直接丢弃。配了 `lark_open_id` 的是**个人专属渠道**，只服务那一个飞书用户；没配的是**通用渠道**，任何发送者都能触发，以渠道归属者的身份入站。
+- 通用渠道的查找（`find_channel_by_app_id`）只取没配 `lark_open_id` 的渠道、跳过 `lark_listen_inbound = false` 的、按 `app_id` 隔离，默认凭证的渠道优先。只有专属渠道的 app 不为未绑定发送者兜底。
+
+这么分是为了让「群」能用起来：群里的成员没一个个绑过飞书 open_id，以前他们在群里说一句话整条消息就被丢弃，群对 Agent 而言等于静音。现在群落到通用渠道就以渠道归属者身份入站；而配了 open_id 的个人渠道仍然只认本人，不会被群里其他人借用身份。
 
 **任务归属沿消息链继承（仅飞书）**：回复的消息命中飞书消息链时，取直接父消息的 `task_id`（`resolve_inherited_task_id` 纯函数），让群里同一任务的追问延续 task 归属。
 
@@ -82,33 +93,36 @@ DO UPDATE SET
 - `display_name` 一旦有非空值（用户备注或已同步群名），入站不再覆盖它。
 - `chat_type` 入站给的为空时保留旧值，否则存量自愈会被空值冲回去。
 
-## 出站三层优先级
+## 出站：来源群优先，项目绑群兜底
 
-`resolve_outbound_group_target(ctx, project_id, has_reply_source, sender_agent_id) -> Option<(channel_id, chat_id)>`，`deliver_message` 与 `deliver_projection` 共用。
+`resolve_outbound_group_target(ctx, source_chat_id, project_id, has_reply_source, sender_agent_id) -> Option<(channel_id, chat_id)>`，`deliver_message` 与 `deliver_projection` 共用。
 
 | 情形 | 结果 | 投递 |
 |---|---|---|
-| 有来源（父消息带外部键） | `None`，不查绑定群 | 原样引用回复，落回原会话 / 话题 |
-| 无来源 + 项目绑了群 | `Some(绑定记录的 channel_id, chat_id)` | `deliver_to_channels` 只投那一个渠道 + 群 `chat_id` 直发 |
-| 无来源 + 项目未绑群 | `None` | 原有全部活跃渠道（私聊兜底） |
+| 有引用回复（父消息带外部键） | `None`，不另选群 | 原样引用回复，落回原会话 / 话题 |
+| 无引用回复 + 消息有来源群 `chat_id` | `Some(来源群里本 Agent 的活跃群渠道, chat_id)` | `deliver_to_channels` 只投那一个渠道 + 群 `chat_id` 直发，回原群 |
+| 无引用回复 + 无来源群 + 项目绑了群 | `Some(绑定记录的 channel_id, chat_id)` | 同上，直发绑定群 |
+| 都没有 | `None` | 原有全部活跃渠道（私聊兜底） |
 
-- 有来源绝不查绑定群，否则回复会被项目绑定拐去另一个群。
-- 绑了群的直发只投绑定记录里那个 `channel_id`（当初入站命中的 bot），不经过「用户全部渠道」：同一条消息带的飞书 `chat_id` 不会被微信等渠道拿去用。
+- 有引用回复绝不另选群，否则回复会被项目绑定拐去另一个群。
+- **来源群优先**：群里聊起来的事就回那个群，不再依赖「先手动把群绑到项目」。消息的 `chat_id` 自带（入站群消息带进来）或沿消息链继承；群聊触发的 A→B / B→A / B→用户 消息在 `reply_to_id` 为空时用 `ctx.trigger_message_id()` 补上 `chat_id` / `thread_id`——只补群上下文，不动 `reply_to_id` / `root_id` 的消息链语义。
+- 来源群按 `chat_id` 反查会话绑定（`list_conversations_by_chat_id`）：同一个群可能有多条绑定（多 app / 多 bot 各一条），按「渠道绑定的 Agent 等于产出方、渠道 Active」挑出本 Agent 自己的那一个。
+- 绑了群的直发只投那一个 `channel_id`（当初入站命中的 bot），不经过「用户全部渠道」：同一条消息带的飞书 `chat_id` 不会被微信等渠道拿去用。
 - 只认 `chat_type == "group"` 且 `chat_id` 非空的绑定（出站副本的 `po.chat_id` 指向群，DAO 据此走 `receive_id_type=chat_id`）。
-- 查询失败只告警、降级私聊，出站主流程不因绑定查询挂掉。
+- 查询失败只告警、继续尝试下一级目标，出站主流程不因绑定查询挂掉。
 - **渠道 Agent 归属门闩**：绑定群所属的渠道若绑了 Agent X，只有 X 产出的消息才能借这个渠道发出（`sender_agent_id` 与渠道 `agent_id` 必须一致）。典型反例：项目群绑的是前台接待 bot，项目负责人却是项目经理 Agent——用户在项目里 @ 项目经理得到的回复，不能顶着前台接待 bot 的身份发进群。不一致即返回 `None`：主链路降级私聊兜底（DAO 侧的 agent 过滤会挡掉不匹配的专属渠道），投影直接跳过。渠道没绑 Agent 视为通用渠道，维持原行为。
 - 查渠道失败 / 渠道已不存在一律降级，**不放行**：群直发走 `deliver_to_channels` 是按 `channel_id` 定向、不做 agent 过滤，查询异常绝不能成为借别人 bot 发言的越权口子。
 
 `deliver_message` 私有路径上原有的两维过滤不变：渠道 `scope_project` 匹配（`None` 恒放行）与渠道 `agent_id` 绑定（发送方必须是那个 Agent）。
 
-## 投影：Agent 之间的 Final 镜像一份到项目群
+## 投影：Agent 之间的消息统一在 send_to_agent 里镜像进群
 
-`consumer/message.rs` 的 `Peer` 路由、`from_role == Agent` 分支里，站内 `send_to_agent` 之后多做一件事：`deliver_projection(ctx, &sent, agent_id, project_id)`。
+投影收口在站内 `send_to_agent` 的末尾（`from_role == Agent` 的消息）——自动回发、收口知会、`Send Message to Agent` 工具主动发的消息都走这一条路，`consumer/message.rs` 里那处重复的 `deliver_projection` 调用已删。飞书上两个 bot 没法私聊，所以 Agent↔Agent 的消息只能投到群里。
 
-- 目标由项目绑定的群决定：`resolve_outbound_group_target(project, has_reply_source=false, Some(from_agent_id))` 拿到那一个 `channel_id` + 群 `chat_id`。**没绑群就不投影**；绑定群所属渠道绑的不是产出方这个 Agent 也不投影（同一道归属门闩）。
+- 群目标同样先来源群、再项目绑定群：`resolve_outbound_group_target(chat_id, project_id, has_reply_source=false, Some(from_agent_id))` 拿到那一个 `channel_id` + 群 `chat_id`。**两样都没有就不投影**，也不退回私聊（避免死信）；渠道绑的不是产出方这个 Agent 也不投影（同一道归属门闩）。
 - 回复落点与 `deliver_message` 同口径：按 `reply_to_id` 反查父消息的 `external_key`，精确落回原群 / 原话题。
-- 正文降级（协议引用 → 纯文本占位）与出站附件提取同口径；出站副本的 `chat_id` 指向绑定群。
-- 投影是只读镜像：站内那条消息一个字段都不改；投影失败只 `log_warn`，不阻塞已完成的站内投递。知会类（`AgentNotify` / `CloseChainAsNotify`）与思考中调的工具 `send_to_agent` 不投影，避免刷屏。
+- 正文降级（协议引用 → 纯文本占位）与出站附件提取同口径——两条路共用 `deliver_external_channels` 这一个执行口，不再各写一遍；出站副本的 `chat_id` 指向群。
+- 投影是只读镜像：站内那条消息一个字段都不改；投影失败只 `log_warn`，不阻塞已落库的站内消息。
 
 ## 去重：不新增隐形标记，复用 external_key
 
@@ -149,4 +163,4 @@ DO UPDATE SET
 
 ## 一句话
 
-项目不绑 bot，项目绑群。绑定在会话表的 `project_id` 上，入站「会话绑定优先、渠道兜底」，出站「有来源原样回复 → 无来源 + 绑群直发那个群 → 都没就私聊」，Agent 之间的 Final 再镜像一份进群、靠 `external_key` 认得出「这条我回过」。同一个 bot 终于可以同时给几个项目的群干活，每条绑定也不会被下一次入站消息抹掉。
+项目不绑 bot，项目绑群。绑定在会话表的 `project_id` 上，入站「会话绑定优先、渠道兜底」，出站「引用回复 → 来源群 → 项目绑群 → 私聊兜底」，Agent 之间的消息统一在 `send_to_agent` 里镜像进群、靠 `external_key` 认得出「这条我回过」。同一个 bot 终于可以同时给几个项目的群干活，每条绑定也不会被下一次入站消息抹掉。
