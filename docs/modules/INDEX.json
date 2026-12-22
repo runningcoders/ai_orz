@@ -3,7 +3,7 @@
   "schema": 1,
   "note": "机器可读知识库索引，由 `make wiki-index` 重建，请勿手工编辑。path 相对 docs/modules/；status 只从文档显式信号推导，未标注表示需人工确认。",
   "total": 688,
-  "total_bytes": 14598325,
+  "total_bytes": 14613933,
   "modules": [
     {
       "id": "00-总览与架构",
@@ -1867,7 +1867,7 @@
           "path": "04-对话与消息/C-知识/消息交互与SSE推送：MessageDomain双能力 + AgentLoopConsumer循环 + 多渠道出站5类/消息交互与SSE推送：MessageDomain双能力 + AgentLoopConsumer循环 + 多渠道出站5类.md",
           "name": "消息交互与SSE推送：MessageDomain双能力 + AgentLoopConsumer循环 + 多渠道出站5类",
           "title": "消息交互与SSE推送：MessageDomain双能力 + AgentLoopConsumer循环 + 多渠道出站5类",
-          "bytes": 46320
+          "bytes": 47004
         },
         {
           "tier": "C-知识",
@@ -4861,7 +4861,7 @@
           "path": "11-前端应用/C-知识/UI 样式与主题.md",
           "name": "UI 样式与主题",
           "title": "UI 样式与主题",
-          "bytes": 32007
+          "bytes": 32179
         },
         {
           "tier": "C-知识",
@@ -5022,7 +5022,7 @@
           "path": "11-前端应用/C-知识/种子数据管理.md",
           "name": "种子数据管理",
           "title": "种子数据管理（前端 UI 层）",
-          "bytes": 17899
+          "bytes": 18046
         },
         {
           "tier": "C-知识",
@@ -5725,7 +5725,7 @@
           "path": "12-基础设施与部署/C-知识/种子数据处理器.md",
           "name": "种子数据处理器",
           "title": "种子数据处理器",
-          "bytes": 20757
+          "bytes": 21056
         },
         {
           "tier": "C-知识",
@@ -5739,7 +5739,7 @@
           "path": "12-基础设施与部署/C-知识/种子数据管理.md",
           "name": "种子数据管理",
           "title": "种子数据管理（业务功能层）",
-          "bytes": 33116
+          "bytes": 47422
         },
         {
           "tier": "C-知识",
