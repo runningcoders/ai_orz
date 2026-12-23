@@ -75,7 +75,6 @@ use common::api::{
     AgentListItem, MessageListItem, PaginationParams, SendMessageToAgentParams, TaskQueryRequest,
 };
 use common::api::{PresenceDims, SceneAttention, SceneEntity, SceneEntityKind};
-use common::mention::{extract_mentions, first_context_mention};
 use wasm_bindgen::{JsCast, closure::Closure};
 
 mod dock;
@@ -202,12 +201,10 @@ pub fn Workspace(view: Option<String>) -> Element {
     let chat_project_id = use_signal(|| Option::<String>::None);
     let chat_task_id = use_signal(|| Option::<String>::None);
     let chat_to_agent_id = use_signal(|| Option::<String>::None);
-    // 专注会话绑定上下文 `(agent_id, project_id, task_id)`：前端显式上下文来源之二
-    // （来源之一是输入框显式 @ 上下文，或项目/任务视图自带上下文）。只在 `reflex:`
-    // 入口且对话对象 = 场景主体时，视图切换时查询一次；视图变化 / 退出专注 /
-    // 席位切走先清空旧值。发送时若其他上下文均无则随请求显式携带（`@` 优先），
-    // 后端不再为缺失上下文的消息兜底（无上下文留在普通通路）。
-    let focus_binding = use_signal(|| Option::<(String, String, String)>::None);
+    // 当前 URL 是否是专注场景入口（`reflex:<id>`）及其场景主体 Agent：
+    // 只表示「场景」，不缓存绑定。发送专注消息时当场查运行时状态取权威绑定，
+    // 避免缓存过期 / 异步查询未回 / 退出重进后宿主任务已更换。
+    let focus_scene_agent = use_signal(|| Option::<String>::None);
     // 历史分页：是否还有更早的消息 / 是否正在上拉加载（滚到消息区顶部按
     // `before_timestamp` 续拉，因此「首屏 50 条」只是页大小，不是历史深度上限）
     let mut chat_has_more = use_signal(|| true);
@@ -653,58 +650,95 @@ pub fn Workspace(view: Option<String>) -> Element {
             // 语音消息特化：待发送恰好只有一个语音附件时按 Audio 类型发送
             let is_voice_message = is_voice_message_attachments(&pending);
 
-            let pid = chat_project_id.read().clone();
-            let tid = chat_task_id.read().clone();
-            let aid = chat_to_agent_id.read().clone();
+            let view_pid = chat_project_id.read().clone();
+            let view_tid = chat_task_id.read().clone();
+            // 专注场景主体（`reflex:<id>` 入口）：与运行时绑定缓存分开维护，首帧 /
+            // 重新进入时即使绑定尚未刷新，也能确认这条消息属于专注场景。
+            let focus_target = focus_scene_agent.peek().clone();
+            // 对话对象以当前视图为准（effect 同步可能滞后一帧，直接看视图不会
+            // 把消息发给上一个 Agent）；非 AgentDetail 视图沿用上下文里的收件人。
+            let view_agent = match &*effective_view.peek() {
+                WorkspaceView::AgentDetail(id) => Some(id.clone()),
+                _ => None,
+            };
+            let aid = view_agent.or_else(|| chat_to_agent_id.read().clone());
+            let in_focus_scene = focus_target
+                .as_deref()
+                .is_some_and(|target| aid.as_deref() == Some(target));
             let text_snapshot = text.clone();
             let pending_snapshot = pending.clone();
             // 回复目标：本次发送携带 reply_to_id（引用条已清空则不带）
             let reply_to_id = reply_target.peek().as_ref().map(|m| m.message_id.clone());
             // 附件引用在请求侧写进正文，attachment_ids 同时带给后端做归属校验
             let composed = compose_outbound_content(&text, &pending);
-            // 上下文来源优先级（前端显式）：
-            // 1) 视图自带上下文（项目/任务会话；1v1/专注页视图本身不给上下文）
-            // 2) 正文显式 @ 项目/任务：不附带专注绑定，交由后端按提及绑定（否则
-            //    「已有上下文不覆盖 @」会让显式 @ 失效）
-            // 3) 当前专注会话绑定上下文：专注模式下绑定是长期的，前端显式携带
-            //    （后端不做兜底；无上下文的消息留在普通通路）
-            let has_explicit_context = pid.is_some() || tid.is_some();
-            let has_context_mention = first_context_mention(&extract_mentions(&text)).is_some();
-            let (pid, tid) = if !has_explicit_context && !has_context_mention {
-                focus_binding
-                    .peek()
-                    .as_ref()
-                    .filter(|(bound_aid, _, _)| aid.as_deref() == Some(bound_aid.as_str()))
-                    .map(|(_, p, t)| (Some(p.clone()), Some(t.clone())))
-                    .unwrap_or((None, None))
+            // 上下文：
+            // - 专注场景：一律取当前专注绑定 `(project_id, task_id)` 且必须成对。
+            //   发送瞬间在下方现查运行时状态（不信过期缓存）；正文 `@项目/@任务`
+            //   只作内容提及不改道——专注通路只处理绑定上下文，@ 切走会让消息
+            //   脱离专注会话。进入专注后只要未退出，新消息必须落专注上下文：
+            //   状态查询失败 / 绑定不完整时**中止发送并保留草稿**（不降级为无上下文，
+            //   否则会落进默认对话）；查询成功且运行时已非 reflex（已退出）才按普通消息发。
+            // - 非专注场景：视图自带上下文随请求带上；缺失时（如 1v1 默认对话）
+            //   留给后端按正文 `@` 解析。
+            let (pid, tid) = if in_focus_scene {
+                (None, None)
             } else {
-                (pid, tid)
+                (view_pid, view_tid)
             };
             let attachment_ids: Vec<String> = pending.iter().map(|a| a.id.clone()).collect();
             let attachment_ids_opt = (!attachment_ids.is_empty()).then_some(attachment_ids);
 
-            chat_input.set(String::new());
-            attachments.pending.set(Vec::new());
-            reply_target.set(None);
-            // 提及已随正文一起发出，「已提及」记录只服务于本次输入；
-            // 锚定记录一并清空，否则下次会自动复用上一次的判定基准
-            mention.reset_picked();
-            auto_mention.set(None);
-            chat_is_typing.set(true);
-
-            {
-                let mut chat_is_typing = chat_is_typing;
-                // 一次性延时复位：用 callback::Timeout + forget() 泄露安全，
-                // 避免 spawn + TimeoutFuture 在组件卸载时 drop 触发 "closure invoked recursively or after being dropped"。
-                gloo_timers::callback::Timeout::new(60_000, move || {
-                    chat_is_typing.set(false);
-                })
-                .forget();
-            }
-
             // 乐观消息的回复指向快照（reply_to_id 本体已 move 进请求）
             let reply_to_id_snapshot = reply_to_id.clone();
             spawn(async move {
+                // 专注场景：绑定以运行时状态为准，发送瞬间现查（避免绑定缓存过期 /
+                // 刚进入尚未返回 / 退出后重进宿主任务已更换），必须成对才携带。
+                let (pid, tid) = if in_focus_scene {
+                    match get_runtime_status(RuntimeStatusRequest {
+                        id: aid.clone().unwrap_or_default(),
+                    })
+                    .await
+                    {
+                        Ok(rt) if rt.mode == "reflex" => {
+                            let project = rt.project_id.filter(|v| !v.trim().is_empty());
+                            let task = rt.task_id.filter(|v| !v.trim().is_empty());
+                            match (project, task) {
+                                (Some(p), Some(t)) => (Some(p), Some(t)),
+                                _ => {
+                                    toast.error("专注上下文不完整，消息未发送，请重试");
+                                    return;
+                                }
+                            }
+                        }
+                        // 运行时已不在 reflex：专注已从其他入口退出，按普通消息发送
+                        Ok(_) => (None, None),
+                        Err(_) => {
+                            toast.error("无法确认专注状态，消息未发送，请重试");
+                            return;
+                        }
+                    }
+                } else {
+                    (pid, tid)
+                };
+
+                // 状态判定通过后才清空输入并启动发送（中止时草稿原样保留）
+                chat_input.set(String::new());
+                attachments.pending.set(Vec::new());
+                reply_target.set(None);
+                // 提及已随正文一起发出，「已提及」记录只服务于本次输入；
+                // 锚定记录一并清空，否则下次会自动复用上一次的判定基准
+                mention.reset_picked();
+                auto_mention.set(None);
+                chat_is_typing.set(true);
+                {
+                    let mut chat_is_typing = chat_is_typing;
+                    // 一次性延时复位：用 callback::Timeout + forget() 泄露安全，
+                    // 避免 spawn + TimeoutFuture 在组件卸载时 drop 触发 "closure invoked recursively or after being dropped"。
+                    gloo_timers::callback::Timeout::new(60_000, move || {
+                        chat_is_typing.set(false);
+                    })
+                    .forget();
+                }
                 let req = SendMessageToAgentParams {
                     to_agent_id: aid.clone(),
                     content: composed.clone(),
@@ -835,65 +869,21 @@ pub fn Workspace(view: Option<String>) -> Element {
     // 点 a2 席位时面板隐藏、点回 a1 立刻恢复（URL 从未变动），状态可恢复而非被销毁。
     let entry_scene = entry_scene_from_query(&view);
     let scene_agent = entry_scene_agent(&view);
-    // 专注绑定上下文（前端显式携带来源）：`reflex:` 入口 + 对话对象 = 场景主体时查询
-    // 后端权威绑定并缓存；视图变化 / 退出专注 / 席位切走先清空旧值（effect 内读
-    // `effective_view`，席位聚焦变化同样会重跑）。查询失败或尚未切到 reflex 时最多
-    // 重试 2 次（共 3 次，间隔 800ms）后放弃，不做轮询；未就绪前发送按无上下文处理。
+    // 场景入口（`reflex:<id>`）→ 专注场景主体同步到信号，供发送 effect 判定
+    // 「本次消息是否属于专注场景」。不在这里缓存绑定：发送时才查运行时状态取
+    // 当下权威绑定，避免缓存过期 / 异步查询未回 / 重进后宿主任务已更换。
     // ⚠️ 这里只是 `view` prop 的响应式派生（推送侧），场景真相源仍只有 URL 一处。
-    let focus_query_gen = use_signal(|| 0u64);
     {
-        let mut focus_binding = focus_binding;
-        let mut focus_query_gen_w = focus_query_gen;
+        let mut focus_scene_agent = focus_scene_agent;
         use_effect(use_reactive!(|view| {
-            let scene = entry_scene_from_query(&view);
-            let scene_agent_id = entry_scene_agent(&view).map(str::to_string);
-            let target = if scene == EntryScene::Focus {
-                let in_view = scene_agent_id.as_deref().is_some_and(|aid| {
-                    matches!(&*effective_view.read(), WorkspaceView::AgentDetail(id) if id == aid)
-                });
-                if in_view { scene_agent_id } else { None }
+            let subject = if entry_scene_from_query(&view) == EntryScene::Focus {
+                entry_scene_agent(&view).map(str::to_string)
             } else {
                 None
             };
-            let my_gen = focus_query_gen_w.peek().wrapping_add(1);
-            focus_query_gen_w.set(my_gen);
-            // 视图/席位变化先清旧绑定：发送侧不会读到上一会话遗留的上下文
-            if focus_binding.peek().is_some() {
-                focus_binding.set(None);
+            if focus_scene_agent.peek().as_ref() != subject.as_ref() {
+                focus_scene_agent.set(subject);
             }
-            let Some(aid) = target else {
-                return;
-            };
-            let mut focus_binding = focus_binding;
-            spawn(async move {
-                for attempt in 0..3u8 {
-                    if attempt > 0 {
-                        gloo_timers::future::TimeoutFuture::new(800).await;
-                    }
-                    if *focus_query_gen_w.peek() != my_gen {
-                        return;
-                    }
-                    let Ok(rt) = get_runtime_status(RuntimeStatusRequest { id: aid.clone() }).await
-                    else {
-                        continue;
-                    };
-                    if *focus_query_gen_w.peek() != my_gen {
-                        return;
-                    }
-                    if rt.mode != "reflex" {
-                        continue;
-                    }
-                    if let (Some(p), Some(t)) = (rt.project_id, rt.task_id)
-                        && !p.is_empty()
-                        && !t.is_empty()
-                    {
-                        if *focus_query_gen_w.peek() == my_gen {
-                            focus_binding.set(Some((aid.clone(), p, t)));
-                        }
-                        return;
-                    }
-                }
-            });
         }));
     }
     let agent_voice_scene =

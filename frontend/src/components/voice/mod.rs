@@ -922,6 +922,12 @@ async fn run_start_chain(
     }
 
     // 上行分流：通话中音频**只**走 WS 二进制帧；没接通话时退回 HTTP ASR。
+    // 退回 HTTP 时也要带上本次通话的成对上下文（`/call/start` 已返回）：
+    // 通话模式下直到挂断/离场，语音消息都必须落通话任务，不能掉回默认对话。
+    let call_context_for_asr = dialer
+        .read()
+        .call_binding()
+        .map(|(p, t)| (p.to_string(), t.to_string()));
     if let Some(capture) = mic.write().as_mut() {
         let router_for_uplink = ws_router.read().clone();
         let mut notice_uplink = notice;
@@ -936,8 +942,10 @@ async fn run_start_chain(
             // 非通话：既有 HTTP ASR 路径保持可用（那条链路仍然是活的）
             let upstream_agent = agent_for_uplink.clone();
             let mut notice = notice_uplink;
+            let call_context = call_context_for_asr.clone();
             wasm_bindgen_futures::spawn_local(async move {
-                match crate::api::voice::upload_asr(bytes, upstream_agent).await {
+                let ctx = call_context.as_ref().map(|(p, t)| (p.as_str(), t.as_str()));
+                match crate::api::voice::upload_asr(bytes, upstream_agent, ctx).await {
                     Ok(transcript) => {
                         let text = transcript.text.trim().to_string();
                         if !text.is_empty() {
