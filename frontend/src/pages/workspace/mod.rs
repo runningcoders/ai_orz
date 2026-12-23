@@ -87,10 +87,11 @@ mod scene;
 mod source;
 
 use helpers::{
-    EntryScene, RUNTIME_METRICS_WINDOW_MINUTES, context_agent_filter, entry_scene_agent,
-    entry_scene_from_query, filter_in_context, private_chat_participants, reflex_target_from_query,
-    request_project_scope, resolve_chat_context, view_from_query, view_to_query,
-    voice_panel_visible,
+    EntryScene, RUNTIME_METRICS_WINDOW_MINUTES, TaskAnchorState, context_agent_filter,
+    entry_scene_agent, entry_scene_from_query, filter_in_context, in_focus_scene_for_send,
+    private_chat_participants, reflex_target_from_query, request_project_scope,
+    resolve_chat_context, task_anchor_ready, task_send_block_reason, view_from_query,
+    view_to_query, voice_panel_visible,
 };
 use scene::SceneField;
 use scene::seats::SEAT_COUNT;
@@ -215,10 +216,14 @@ pub fn Workspace(view: Option<String>) -> Element {
     // 切换视图时置空，回落到列表最大值重新起算。
     let mut poll_cursor = use_signal(|| Option::<i64>::None);
 
-    // 任务视图锚点：(task_id, 任务标题, project_id)，由 TaskDetail 的图数据加载回填。
-    // 用途：① 把任务视图解析成「项目会话 + 该任务」（`resolve_chat_context`）
-    //       ② 进入任务视图时默认 @ 该任务（见下方「任务视图锚定」effect）
-    let mut task_anchor = use_signal(|| Option::<(String, String, Option<String>)>::None);
+    // 任务视图锚点（P0-6 三态：Loading / Failed / Ready{...}），由 TaskDetail 的
+    // 图数据加载回填。用途：
+    //   ① 把任务视图解析成「项目会话 + 该任务」或「游离任务 → task-only」（`resolve_chat_context`）
+    //   ② 进入任务视图时默认 @ 该任务（见下方「任务视图锚定」effect）
+    //   ③ 发送闸门：Loading / Failed 禁发（`task_send_block_reason`）
+    let task_anchor = use_signal(TaskAnchorState::default);
+    // 锚点查询的重试计数：Failed 时「重试」按钮 += 1 → 锚点 effect 重跑（重发 query_tasks）
+    let anchor_retry = use_signal(|| 0u32);
     // 上一次由锚定 effect 自动写入输入框的**完整文本**，用于判断「内容是否仍是我写的」
     // —— 只有输入框为空、或内容与它完全一致时才允许覆盖，绝不碰用户正在输入的内容。
     let auto_mention = use_signal(|| Option::<String>::None);
@@ -320,11 +325,16 @@ pub fn Workspace(view: Option<String>) -> Element {
         let view = current_view.read().clone();
         let live_view = current_view;
         let toast = toast;
+        let mut task_anchor = task_anchor;
+        // 重试计数（Failed 的「重试」按钮 += 1）—— 读它让本 effect 重跑、重发 query_tasks
+        let _retry = anchor_retry.read();
 
+        let WorkspaceView::TaskDetail(tid) = view else {
+            return;
+        };
+        // 进入 / 重试任务视图：锚点在途 → Loading（发送闸门据此禁发 + placeholder）
+        task_anchor.set(TaskAnchorState::Loading);
         spawn(async move {
-            let WorkspaceView::TaskDetail(tid) = view else {
-                return;
-            };
             let req = TaskQueryRequest {
                 ids: Some(vec![tid.clone()]),
                 pagination: PaginationParams::default(),
@@ -336,15 +346,19 @@ pub fn Workspace(view: Option<String>) -> Element {
                     if live_view.read().clone() != WorkspaceView::TaskDetail(tid) {
                         return;
                     }
-                    if let Some(task) = page.items.into_iter().next() {
-                        task_anchor.set(Some((
-                            task.id.clone(),
-                            task.title.clone(),
-                            task.project_id.clone(),
-                        )));
+                    match page.items.into_iter().next() {
+                        Some(task) => task_anchor.set(TaskAnchorState::ready_from_task(&task)),
+                        // 查到空页（任务不存在 / 已删）：按失败处置，给重试出口，
+                        // 不能永远停在 Loading（那会永久禁发）
+                        None => task_anchor.set(TaskAnchorState::Failed),
                     }
                 }
-                Err(e) => toast.error(format!("获取 Task 失败: {}", e)),
+                Err(e) => {
+                    toast.error(format!("获取 Task 失败: {}", e));
+                    if live_view.read().clone() == WorkspaceView::TaskDetail(tid) {
+                        task_anchor.set(TaskAnchorState::Failed);
+                    }
+                }
             }
         });
     });
@@ -390,10 +404,12 @@ pub fn Workspace(view: Option<String>) -> Element {
             let (pid, tid, aid) = match &view {
                 WorkspaceView::AgentDetail(aid) => (None, None, Some(aid.clone())),
                 _ => match &sidebar_data {
-                    Some(data) => resolve_chat_context(&view, data, anchor.as_ref()),
+                    Some(data) => resolve_chat_context(&view, data, &anchor),
                     None => (None, None, None),
                 },
             };
+            // 锚点是否就绪（TaskDetail：Ready 且 task_id 匹配；其余视图恒 true）
+            let anchor_ready = task_anchor_ready(&view, &anchor);
             let ctx = (pid.clone(), tid.clone(), aid.clone(), reception_id.clone());
             if last_chat_ctx.peek().as_ref() == Some(&ctx) {
                 return;
@@ -402,9 +418,11 @@ pub fn Workspace(view: Option<String>) -> Element {
             // 换会话 ⇒ 清掉上一条会话的回复引用（避免引用条跨会话残留）
             reply_target.set(None);
 
-            // 任务视图的 project_id 依赖异步锚点：未就绪时先不拉消息，
+            // 任务视图的锚点未就绪（Loading / Failed / 旧锚点不匹配）时先不拉消息，
             // 否则会先闪一次「全组织最近 20 条」再被项目会话覆盖。
-            if matches!(view, WorkspaceView::TaskDetail(_)) && pid.is_none() {
+            // ⚠️ 不能用 `pid.is_none()` 判「未就绪」：游离任务（Ready 且 pid=None）
+            // 是合法就绪态，必须继续走下面的加载与上下文写入。
+            if matches!(view, WorkspaceView::TaskDetail(_)) && !anchor_ready {
                 chat_project_id.set(None);
                 chat_task_id.set(tid.clone());
                 chat_to_agent_id.set(None);
@@ -577,7 +595,12 @@ pub fn Workspace(view: Option<String>) -> Element {
         let mut chat_input = chat_input;
         let mut auto_mention = auto_mention;
         use_effect(move || {
-            let Some((tid, title, _)) = task_anchor.read().clone() else {
+            let TaskAnchorState::Ready {
+                task_id: tid,
+                title,
+                ..
+            } = task_anchor.read().clone()
+            else {
                 return;
             };
             // 仅当对话上下文确实停在该任务上才锚定（席位聚焦 / 图数据回填都可能滞后）
@@ -611,6 +634,11 @@ pub fn Workspace(view: Option<String>) -> Element {
     }
 
     // 实时消息：SSE + 可见时兜底轮询（过滤口径与首屏 / 上拉共用，详见 `feed.rs`）
+    // P0-6 三态：轮询兜底的「锚点就绪」判据（喂给 feed；不能用 pid.is_none() 代替）
+    let anchor_ready_for_feed = use_memo(move || {
+        let anchor = task_anchor.read().clone();
+        task_anchor_ready(&effective_view(), &anchor)
+    });
     feed::use_message_feed(feed::MessageFeedSignals {
         messages: chat_messages,
         project_id: chat_project_id,
@@ -619,12 +647,16 @@ pub fn Workspace(view: Option<String>) -> Element {
         reception_agent_id,
         poll_cursor,
         view: effective_view,
+        anchor_ready: anchor_ready_for_feed,
         project_unread,
         agent_unread,
     });
 
     // 发送消息的信号触发器
     let send_trigger = use_signal(|| false);
+    // P0-3：发送瞬间「是否专注场景」的判据来自路由 query。这里留一份当帧 view prop 的副本
+    // —— use_effect 的闭包每次渲染都被 use_callback 替换，闭包里拿到的永远是最新那份。
+    let view_query_for_send = view.clone();
 
     // 发送消息
     {
@@ -650,21 +682,29 @@ pub fn Workspace(view: Option<String>) -> Element {
             // 语音消息特化：待发送恰好只有一个语音附件时按 Audio 类型发送
             let is_voice_message = is_voice_message_attachments(&pending);
 
+            // 当前视图快照（peek 不订阅）：P0-6 发送闸门与收件人判定共用
+            let view_at_send = effective_view.peek().clone();
+            // P0-6 三态闸门：TaskDetail 的锚点未就绪（Loading / Failed / 旧锚点不匹配）
+            // 或游离任务没有 Agent 负责人时**绝不发送** —— 否则会拼出
+            // 「task-only + to_agent_id=None」的请求，被后端兜底发给前台接待（半上下文）。
+            let anchor_state = task_anchor.peek().clone();
+            if let Some(reason) = task_send_block_reason(&view_at_send, &anchor_state) {
+                toast.error(reason);
+                return;
+            }
             let view_pid = chat_project_id.read().clone();
             let view_tid = chat_task_id.read().clone();
-            // 专注场景主体（`reflex:<id>` 入口）：与运行时绑定缓存分开维护，首帧 /
-            // 重新进入时即使绑定尚未刷新，也能确认这条消息属于专注场景。
-            let focus_target = focus_scene_agent.peek().clone();
             // 对话对象以当前视图为准（effect 同步可能滞后一帧，直接看视图不会
             // 把消息发给上一个 Agent）；非 AgentDetail 视图沿用上下文里的收件人。
-            let view_agent = match &*effective_view.peek() {
+            let view_agent = match &view_at_send {
                 WorkspaceView::AgentDetail(id) => Some(id.clone()),
                 _ => None,
             };
             let aid = view_agent.or_else(|| chat_to_agent_id.read().clone());
-            let in_focus_scene = focus_target
-                .as_deref()
-                .is_some_and(|target| aid.as_deref() == Some(target));
+            // P0-3：专注场景判定改由 `view` 路由 query **同步派生**（不再经
+            // `focus_scene_agent` 信号二传——它由 use_effect 后置赋值，进专注第一帧
+            // 可能仍为 None，会被误判成「不在专注」而丢上下文落常规通路）。
+            let in_focus_scene = in_focus_scene_for_send(&view_query_for_send, aid.as_deref());
             let text_snapshot = text.clone();
             let pending_snapshot = pending.clone();
             // 回复目标：本次发送携带 reply_to_id（引用条已清空则不带）
@@ -926,10 +966,12 @@ pub fn Workspace(view: Option<String>) -> Element {
             format!("{} · Agent 对话", name)
         }
         WorkspaceView::TaskDetail(tid) => {
-            // 有锚点用真实标题（更可读），否则退回 ID 前 8 位
-            match task_anchor().filter(|(anchor_tid, _, _)| anchor_tid == tid) {
-                Some((_, title, _)) => format!("{} · 项目对话", title),
-                None => format!("任务 {} · 对话", &tid[..tid.len().min(8)]),
+            // 有就绪锚点用真实标题（更可读），否则退回 ID 前 8 位
+            match task_anchor() {
+                TaskAnchorState::Ready { task_id, title, .. } if task_id == *tid => {
+                    format!("{} · 项目对话", title)
+                }
+                _ => format!("任务 {} · 对话", &tid[..tid.len().min(8)]),
             }
         }
     };
@@ -940,6 +982,23 @@ pub fn Workspace(view: Option<String>) -> Element {
             .and_then(|d| d.agents.iter().find(|a| &a.id == aid))
             .cloned(),
         _ => None,
+    };
+    // P0-6 发送闸门（三态锚点）：TaskDetail 锚点未就绪（Loading / Failed / 旧锚点不匹配）
+    // → 禁用输入区 + placeholder 显示原因；Failed 另给「重试」入口（重锚 → 重发 query_tasks）。
+    // 其余视图恒 None（私聊前端直带 / 项目页 owner 派生现状不变）。
+    let anchor_state_for_dock = task_anchor.read().clone();
+    let chat_blocked_reason = task_send_block_reason(&dock_view, &anchor_state_for_dock);
+    let on_retry_anchor: Option<EventHandler<()>> = if matches!(
+        (&dock_view, &anchor_state_for_dock),
+        (WorkspaceView::TaskDetail(_), TaskAnchorState::Failed)
+    ) {
+        Some(EventHandler::new(move |_: ()| {
+            let mut anchor_retry = anchor_retry;
+            let next = *anchor_retry.peek() + 1;
+            anchor_retry.set(next);
+        }))
+    } else {
+        None
     };
     let on_load_older = Callback::new(move |_: ()| load_older());
     let on_navigate = Callback::new(move |v: WorkspaceView| {
@@ -1305,6 +1364,8 @@ pub fn Workspace(view: Option<String>) -> Element {
                     on_load_older,
                     focus_agent_id,
                     call_composer,
+                    chat_blocked_reason,
+                    on_retry_anchor,
                 )}
             }
         }
@@ -1640,5 +1701,113 @@ mod f1_url_suffix_cleanup_tests {
             "on_call_ended 不得用 push"
         );
         assert!(!call_block.contains("reload"), "on_call_ended 不得 reload");
+    }
+    /// P0-3 源码守卫：发送 effect 的 `in_focus_scene` 必须由 view query **同步派生**
+    /// （`in_focus_scene_for_send`），不得再读 `focus_scene_agent` 信号二传
+    /// （它由 use_effect 后置赋值 → 进专注第一帧可能仍为 None）。
+    #[test]
+    fn p0_3_send_effect_derives_focus_scene_from_view_not_signal() {
+        let src = include_str!("mod.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or("");
+        let at = prod
+            .find("if !*send_trigger.read() {")
+            .expect("发送 effect 必须存在");
+        let end = prod[at..]
+            .find("// 项目上下文：工位场只保留该项目成员")
+            .map(|i| at + i)
+            .unwrap_or(prod.len());
+        let send_effect = &prod[at..end];
+        assert!(
+            send_effect.contains("in_focus_scene_for_send("),
+            "发送 effect 的 in_focus_scene 必须由 in_focus_scene_for_send 同步派生"
+        );
+        // 注释里会提到旧信号名；这里断的是「代码里不再读它」（peek / read 两种读法）
+        assert!(
+            !send_effect.contains("focus_scene_agent.peek()")
+                && !send_effect.contains("focus_scene_agent.read()"),
+            "发送 effect 不得再读 focus_scene_agent 信号（effect 后置赋值有时序竞态）"
+        );
+    }
+
+    /// P0-6 源码守卫：发送 effect 开头必须有锚点三态闸门 ——
+    /// `task_send_block_reason` 返回 Some 时直接 return（不发请求）。
+    #[test]
+    fn p0_6_send_effect_gates_on_task_anchor_state() {
+        let src = include_str!("mod.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or("");
+        let at = prod
+            .find("if !*send_trigger.read() {")
+            .expect("发送 effect 必须存在");
+        let gate = prod.get(at..(at + 2_500).min(prod.len())).unwrap_or(prod);
+        let gate_at = gate
+            .find("task_send_block_reason(&view_at_send, &anchor_state)")
+            .expect("发送 effect 必须用 task_send_block_reason 做闸门");
+        let after = &gate[gate_at..];
+        let ret_at = after
+            .find("return;")
+            .expect("闸门命中必须直接 return（禁发）");
+        // 闸门必须在 SendMessageToAgentParams 构造之前（否则已发出请求）
+        let first_send = gate
+            .find("SendMessageToAgentParams {")
+            .expect("发送请求构造必须存在");
+        assert!(
+            gate_at < first_send && ret_at < first_send - gate_at,
+            "闸门的 return 必须在构造并发送 SendMessageToAgentParams 之前"
+        );
+    }
+
+    /// P0-6 源码守卫：三态锚点与重试链 ——
+    /// ① 信号类型是 TaskAnchorState（三态），锚点 effect 读 anchor_retry 并置 Loading；
+    /// ② Failed 时存在重试回调（anchor_retry += 1）→ 重跑锚点 effect（重发 query_tasks）；
+    /// ③ 透传给 bottom_dock（chat_blocked_reason / on_retry_anchor）。
+    #[test]
+    fn p0_6_anchor_three_state_retry_chain_is_wired() {
+        let src = include_str!("mod.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or("");
+        assert!(
+            prod.contains("let task_anchor = use_signal(TaskAnchorState::default);"),
+            "task_anchor 必须改为三态 TaskAnchorState 信号"
+        );
+        assert!(
+            prod.contains("let anchor_retry = use_signal(|| 0u32);"),
+            "Failed 重试必须靠 anchor_retry 计数驱动锚点 effect 重跑"
+        );
+        // 锚点 effect：读 anchor_retry + 置 Loading + 失败置 Failed
+        assert!(prod.contains("let _retry = anchor_retry.read();"));
+        assert!(prod.contains("task_anchor.set(TaskAnchorState::Loading);"));
+        assert!(prod.contains("task_anchor.set(TaskAnchorState::Failed);"));
+        // 重试回调：anchor_retry += 1
+        assert!(
+            prod.contains("let next = *anchor_retry.peek() + 1;")
+                && prod.contains("anchor_retry.set(next);"),
+            "Failed 的重试回调必须把 anchor_retry += 1（触发 query_tasks 重发）"
+        );
+        // 闸门与重试入口透传给 dock
+        assert!(prod.contains("chat_blocked_reason,"));
+        assert!(prod.contains("on_retry_anchor,"));
+    }
+    /// P0-6 源码守卫：轮询兜底（feed.rs）也必须用三态 `anchor_ready` 判「锚点就绪」，
+    /// 不能再用 `pid.is_none()` —— 游离任务（Ready 且 pid=None）是就绪态，会被老判据
+    /// 永久跳过轮询（实时消息收不到）。
+    #[test]
+    fn p0_6_feed_polling_skips_on_anchor_not_ready_not_on_pid_none() {
+        let feed = include_str!("feed.rs");
+        let prod = feed.split("#[cfg(test)]").next().unwrap_or("");
+        assert!(
+            prod.contains("anchor_ready()"),
+            "feed 轮询必须按三态 anchor_ready 跳过未就绪锚点"
+        );
+        assert!(
+            !prod.contains("pid.is_none()"),
+            "feed 不得再用 pid.is_none() 判 TaskDetail 未就绪（游离任务会被永久跳过）"
+        );
+        // mod.rs 侧：给 feed 的实参来自 task_anchor_ready
+        let src = include_str!("mod.rs");
+        let mprod = src.split("#[cfg(test)]").next().unwrap_or("");
+        assert!(
+            mprod.contains("task_anchor_ready(&effective_view(), &anchor)"),
+            "anchor_ready_for_feed 必须由 task_anchor_ready 派生"
+        );
+        assert!(mprod.contains("anchor_ready: anchor_ready_for_feed,"));
     }
 }

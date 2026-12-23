@@ -1421,6 +1421,11 @@ pub fn bottom_dock(
     // 转写，等于把耳朵堵上做通话。这正是当年 `hide_composer` 布尔量升级成
     // slot 的原因——通话面板要占的**就是**输入区那块位置，不是浮在别处。
     call_composer: Option<Element>,
+    // P0-6 锚点三态发送闸门：`Some(reason)` = 禁发（发送按钮置灰 + placeholder 显示原因）。
+    // 只在 TaskDetail 锚点未就绪 / 游离任务无 Agent 负责人时给出；其余视图恒 None。
+    chat_blocked_reason: Option<&'static str>,
+    // P0-6 Failed 重试入口：`Some` 时在输入区上方画「重试」条（重发 query_tasks）。
+    on_retry_anchor: Option<EventHandler<()>>,
 ) -> Element {
     let focused = *chat_focused.read() || focus;
     let mut chat_focused = chat_focused;
@@ -1546,6 +1551,16 @@ pub fn bottom_dock(
                 if let Some(panel) = call_composer {
                     {panel}
                 } else {
+                if let Some(retry) = on_retry_anchor {
+                    div { class: "px-3 py-1.5 flex items-center justify-between gap-2 text-xs text-warning bg-warning/10 border-t border-warning/30",
+                        span { "任务上下文加载失败，无法发送" }
+                        button {
+                            class: "btn btn-xs btn-warning",
+                            onclick: move |_| retry.call(()),
+                            "重试"
+                        }
+                    }
+                }
                 ChatInputArea {
                     input_text: chat_input,
                     pending_attachments: attachments.pending,
@@ -1570,6 +1585,7 @@ pub fn bottom_dock(
                     focus_selector: Some("#workspace-chat-dialog"),
                     on_focus: Some(EventHandler::new(move |_| chat_focused.set(true))),
                     on_blur: Some(EventHandler::new(move |_| chat_focused.set(false))),
+                    blocked_reason: chat_blocked_reason,
                 }
                 }
             }
@@ -2107,6 +2123,49 @@ mod scene_stale_step_tests {
             src.contains("let mut was_reflex = use_signal(|| false);")
                 || src.contains("let was_reflex = use_signal(|| false);"),
             "was_reflex 须以局部 `let` 绑定 + use_signal 声明"
+        );
+    }
+}
+
+#[cfg(test)]
+mod p0_6_send_gate_tests {
+    /// P0-6 源码守卫：`bottom_dock` 的发送闸门接线 ——
+    /// ① 接住 `chat_blocked_reason` 并透传给 `ChatInputArea { blocked_reason: ... }`；
+    /// ② `on_retry_anchor` 为 Some 时画「重试」条并真的把回调接进按钮 onclick。
+    #[test]
+    fn dock_blocks_send_and_offers_retry_when_anchor_not_ready() {
+        let src = include_str!("dock.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or("");
+        let at = prod
+            .find("pub fn bottom_dock(")
+            .expect("bottom_dock must exist");
+        let shell = &prod[at..];
+        assert!(
+            shell.contains("chat_blocked_reason: Option<&'static str>,"),
+            "bottom_dock 必须接住三态发送闸门（chat_blocked_reason）"
+        );
+        assert!(
+            shell.contains("on_retry_anchor: Option<EventHandler<()>>,"),
+            "bottom_dock 必须接住 Failed 重试回调"
+        );
+        assert!(
+            shell.contains("blocked_reason: chat_blocked_reason,"),
+            "必须把 blocked_reason 透传给 ChatInputArea（placeholder / disabled）"
+        );
+        // 重试条：Some 时渲染按钮，onclick 调 retry.call(())
+        let retry_at = shell
+            .find("if let Some(retry) = on_retry_anchor {")
+            .expect("Failed 重试条必须在场");
+        let retry_block = shell
+            .get(retry_at..(retry_at + 500).min(shell.len()))
+            .unwrap_or(shell);
+        assert!(
+            retry_block.contains("retry.call(())"),
+            "重试按钮必须真的调用 on_retry_anchor（重跑 query_tasks）"
+        );
+        assert!(
+            retry_block.contains("\"重试\""),
+            "重试条必须给出「重试」按钮文案"
         );
     }
 }

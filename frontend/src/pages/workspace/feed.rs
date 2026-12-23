@@ -47,6 +47,10 @@ pub struct MessageFeedSignals {
     pub poll_cursor: Signal<Option<i64>>,
     /// 有效对话视图（聚焦席位时是 AgentDetail，而非路由视图）
     pub view: Memo<WorkspaceView>,
+    /// TaskDetail 锚点是否就绪（P0-6 三态：`Loading` / `Failed` → 轮询跳过；
+    /// 游离任务 `Ready { project_id: None }` → 就绪，正常轮询）。
+    /// ⚠️ 不能用 `chat_project_id.is_none()` 代替：三态后它不再等价于「未就绪」。
+    pub anchor_ready: Memo<bool>,
     /// 侧边栏红点
     pub project_unread: Signal<HashSet<String>>,
     pub agent_unread: Signal<HashSet<String>>,
@@ -144,6 +148,7 @@ fn use_polling_fallback(signals: MessageFeedSignals, auth: Signal<crate::store::
     let reception_agent_id = signals.reception_agent_id;
     let mut poll_cursor = signals.poll_cursor;
     let view = signals.view;
+    let anchor_ready = signals.anchor_ready;
 
     use_effect(move || {
         spawn(async move {
@@ -156,8 +161,9 @@ fn use_polling_fallback(signals: MessageFeedSignals, auth: Signal<crate::store::
                 let pid = chat_project_id.read().clone();
                 let tid = chat_task_id.read().clone();
                 let cur_view = view.read().clone();
-                // 任务视图锚点未就绪时首屏都没加载，轮询同样跳过
-                if matches!(cur_view, WorkspaceView::TaskDetail(_)) && pid.is_none() {
+                // 任务视图锚点未就绪（Loading / Failed）时首屏都没加载，轮询同样跳过；
+                // 游离任务（Ready 且 pid=None）是就绪态，必须继续轮询（P0-6 三态）
+                if matches!(cur_view, WorkspaceView::TaskDetail(_)) && !anchor_ready() {
                     continue;
                 }
                 let agent_only = context_agent_filter(
