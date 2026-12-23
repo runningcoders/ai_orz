@@ -111,6 +111,7 @@ source_files:
 14. ✅ （2026-09-XX 新增）本体词表运行时注入必须走 `OntologyDal.load_lexicon_summary` → `common::ontology` 纯函数解析链路，handler 层不得自行拼接词表或跳过 OntologyDal 直查三表
 15. ✅ （2026-10-11 新增，4b4e9e7a）技能区块「**装了就进**」：神经技能（须挂 neural tag 且模板内容跨次稳定，如新增 TEMPLATE_ONTOLOGY_COGNITION）置前常驻，其余技能只渲染 Agent 实际持有（安装副本 + 自有副本），禁止 builder 侧按 tag 二次兜底把未安装技能塞进 Prompt；需要某技能的语义走安装（install_skill_pack / sync_packs），不靠 Prompt 隐式补全
 16. ✅ （2026-11-02 新增）**前缀稳定性三红线**：①【历史对话】必须时间正序（`get_recent_context` 反转 DB 的 `created_at DESC`）——倒序会让新增记忆插到整块最前，其后全部区块失配；②技能区块渲染按 `name + id` 排序，与 DB `updated_at DESC` 解耦——任何技能更新都不得重排 System 前缀；③小脑路由 Inject 必须**尾插**，禁止 `insert(0, System)`——插头会让「人设+技能+词表+历史」整段后移，跨唤醒缓存归零
+17. ✅ （2026-12-23 新增）**人设自检索引导段 `PERSONA_RECALL_HINT` 是静态常量**：紧跟 `system_prompt`（核心灵魂记忆）之后、技能区之前，进 System 稳定前缀；不得携带时间/会话态/事件数据（否则破 I1 两阶段逐字节一致）；只在 `system_prompt` 存在时拼（无 soul 不拼）。段内只给「何时搜 / 怎么搜 / 搜到什么程度」的可判定口径（`search_memory` 按情境写 query、`query_memory(ids=[...])` 反查、够用即止、不得编造、与 soul 冲突以 soul 为准），框架**不**做主动检索。
 
 ## §5 历史演进
 
@@ -123,3 +124,4 @@ source_files:
 | db46a354 → 5b52c72c | 2026-09 | 本体词表前移为稳定前缀、运行时落地：awakening.rs → OntologyDal.load_lexicon_summary → OntologyDomain.list_lexicon → builder.ontology_lexicon() 完整注入链路 | src/service/dal/ontology.rs；src/service/domain/hr/ontology.rs |
 | 4b4e9e7a | 2026-10-11 | 技能区块「装了就进」：build_skills_sections 取消 tag 二次兜底，非神经区块只渲染实际持有；新增神经技能 TEMPLATE_ONTOLOGY_COGNITION（neural+ontology） | src/service/dal/agent/builder/default.rs#L408-L440；seed TEMPLATE_ONTOLOGY_COGNITION |
 | 2026-11-02 | 前缀稳定性加固：①【历史对话】改时间正序（窗口未满时纯尾插）②技能区块按 name+id 排序，不再跟随 DB updated_at ③小脑 Inject 改尾插，避免整段前缀错位 | src/service/domain/runtime/memory.rs#L18-L43；src/service/dal/agent/builder/default.rs#L441-L475；src/service/domain/runtime/think_loop.rs#L415-L426 |
+| 2026-12-23 | feat(prompt): 人设自检索引导（PERSONA_RECALL_HINT） | `awaken_system_part()` 在 `system_prompt` 之后、`build_skills_sections()` 之前拼一段静态常量：引导 Agent 在思考中按情境用 `search_memory` 检索与自身人设相关的知识节点（含 tags/seed_node_ids 展开、`query_memory(ids=[...])` 反查、够用即止、不许编造）；两阶段 System 逐字节一致不变（I1） | src/service/dal/agent/builder/default.rs；src/service/dal/agent/builder/default_tests.rs |
