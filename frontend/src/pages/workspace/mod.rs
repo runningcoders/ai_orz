@@ -710,8 +710,18 @@ pub fn Workspace(view: Option<String>) -> Element {
                                 }
                             }
                         }
-                        // 运行时已不在 reflex：专注已从其他入口退出，按普通消息发送
-                        Ok(_) => (None, None),
+                        // 运行时已不在 reflex：专注已从其他入口退出。
+                        // P0-1 / F1：先清掉 URL 的 `reflex:` 场景后缀（回 `agent:<id>`），
+                        // 再按常规路径发 —— 不清的话 URL 会一直停在 reflex: 深链，
+                        // 后续刷新/发送还会回到「专注场景」分支。
+                        Ok(_) => {
+                            if let Some(aid) = aid.clone() {
+                                navigator.replace(Route::Workspace {
+                                    view: Some(format!("agent:{aid}")),
+                                });
+                            }
+                            (None, None)
+                        }
                         Err(_) => {
                             toast.error("无法确认专注状态，消息未发送，请重试");
                             return;
@@ -1007,6 +1017,37 @@ pub fn Workspace(view: Option<String>) -> Element {
             }
         }
     });
+    // 被动退出自愈（P0-1 / F1）：Agent 自己退出专注 / 从别的入口被退出后，
+    // 入口 URL 还停在 `reflex:<id>`。dock 的 5s 轮询见到「进过 reflex 又退回常规」
+    // 时上报到这里 —— 清掉场景后缀，回消息场景（`agent:<id>`）。
+    // 用 replace 而非 push：否则「后退」会退回 reflex: 深链再弹一次启动窗。
+    // 取场景主体（`entry_scene_agent`，既接受 reflex: 也接受 call:，非场景入口
+    // 返回 None → 不动作，防错误清掉非场景 URL）。
+    // ⚠️ 场景主体必须镜像进信号、回调里现读：这个回调由 dock 的长生命周期轮询
+    // future 调用（FocusScenePanel 的 use_future 只在挂载首帧捕获一次 prop），
+    // 渲染期捕获的 `view` 是**首帧那份**，换 Agent / 换场景后会读到旧值。
+    let mut scene_stale_agent = use_signal(|| entry_scene_agent(&view).map(str::to_string));
+    use_effect(use_reactive!(|view| {
+        let next = entry_scene_agent(&view).map(str::to_string);
+        if *scene_stale_agent.peek() != next {
+            scene_stale_agent.set(next);
+        }
+    }));
+    let on_scene_stale = Callback::new(move |_: ()| {
+        // 轮询盯的是视图主体（dock_view）：席位聚焦时它是席位 Agent，不是场景主体。
+        // 两者不一致时，它退出 reflex 不代表这个 URL 的场景已失效 → 不据此清后缀。
+        if let Some(seat) = focus_seat.peek().as_ref()
+            && Some(seat.as_str()) != scene_stale_agent.peek().as_deref()
+        {
+            return;
+        }
+        let Some(aid) = scene_stale_agent.peek().clone() else {
+            return;
+        };
+        navigator.replace(Route::Workspace {
+            view: Some(format!("agent:{aid}")),
+        });
+    });
     // 席位场点击 → 就地聚焦该 Agent（对话在底部横幅完成，不跳路由）；
     // 点空白 / 空席 → 退出聚焦回到全景
     let mut agent_unread = agent_unread;
@@ -1154,6 +1195,8 @@ pub fn Workspace(view: Option<String>) -> Element {
     //
     // ⚠️ 判据是 `agent_voice_scene`（场景 + 场景主体）而非 `agent_focus`，
     // 与旧挂载点同口径；`embedded: true` 让面板用输入区外观（撑满、去阴影）。
+    // 通话结束回调捕获的场景主体（owned）：闭包必须是 'static，不能借 `view`。
+    let call_ended_agent = scene_agent.unwrap_or_default().to_string();
     let call_composer = if agent_voice_scene {
         // 场景主体 == 视图主体（`voice_panel_visible` 第 3 条已保证），故用
         // `scene_agent` 而非 `focus_agent_id`：语音「说给谁」由入口定。
@@ -1166,6 +1209,13 @@ pub fn Workspace(view: Option<String>) -> Element {
                 on_navigate: Some(EventHandler::new(move |task_id: String| {
                     navigator.push(Route::Workspace {
                         view: view_to_query(&WorkspaceView::TaskDetail(task_id)),
+                    });
+                })),
+                // 通话结束（挂断 / WS 断线 / 停止语音）→ 清掉 URL 的 `call:` 场景后缀
+                // （P0-1 / F1；只 replace 不 reload，草稿与 last_scene_view 不动）。
+                on_call_ended: Some(EventHandler::new(move |_: ()| {
+                    navigator.replace(Route::Workspace {
+                        view: Some(format!("agent:{call_ended_agent}")),
                     });
                 })),
                 embedded: true,
@@ -1241,6 +1291,7 @@ pub fn Workspace(view: Option<String>) -> Element {
                     entry_scene,
                     on_scene_mode,
                     on_exit_focus,
+                    on_scene_stale,
                     chat_messages,
                     chat_focused,
                     chat_is_typing,
@@ -1305,10 +1356,11 @@ mod tests {
         let at = src
             .find(anchor)
             .expect("语音面板必须挂在 agent_voice_scene 下");
-        // 窗口 900：锚点到 `VoicePanel {` 之间夹着一段设计口径注释。**窗口
-        // 不够就加宽**，不许靠删注释或缩短 class 迁就断言。
+        // 窗口 1500：锚点到 `VoicePanel {` 之间夹着一段设计口径注释与 on_call_ended
+        // 回调块（P0-1 / F1 落的）。**窗口不够就加宽**，不许靠删注释或缩短 class
+        // 迁就断言。
         // 用 `get(..)` 字符安全切片：中文注释按字节硬切会切在字符中间 panic。
-        let block = src.get(at..(at + 900).min(src.len())).unwrap_or(src);
+        let block = src.get(at..(at + 1500).min(src.len())).unwrap_or(src);
         assert!(
             block.contains("VoicePanel {"),
             "agent_voice_scene 分支必须构造 VoicePanel 作为输入区 slot"
@@ -1442,5 +1494,151 @@ mod tests {
             WorkspaceView::Global
         );
         assert_eq!(view_from_query(&None), WorkspaceView::Global);
+    }
+}
+
+#[cfg(test)]
+mod f1_url_suffix_cleanup_tests {
+    /// P0-1 / F1：五类出口清 URL 场景后缀的源码守卫。
+    ///
+    /// 断的是「出口真的把 URL 还原成 `agent:<id>`」：
+    /// ① 挂断 / 断线 / 停止语音（`VoicePanel::on_call_ended` 注入页面壳）
+    /// ② 被动退出（dock 轮询 → `on_scene_stale` → 页面壳）
+    /// ③ 发送瞬间撞退出（发送 effect 的 `Ok(_)` 分支先 replace 再按常规发）
+    ///
+    /// 不测真实路由（组件测试在本仓没有设施）：断言的是**接线**与**形态**——
+    /// `navigator.replace` + `agent:{...}`，不是 `push`、不是 reload。
+    #[test]
+    fn voice_panel_gets_on_call_ended_that_replaces_to_agent_url() {
+        let src = include_str!("mod.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or("");
+        let at = prod
+            .find("on_call_ended: Some(EventHandler::new(")
+            .expect("页面壳必须给 VoicePanel 传 on_call_ended");
+        let block = prod.get(at..(at + 400).min(prod.len())).unwrap_or(prod);
+        assert!(
+            block.contains("navigator.replace("),
+            "通话结束回调必须用 navigator.replace（push 会留历史栈、后退又回 call: 深链）"
+        );
+        assert!(
+            block.contains("format!(\"agent:{call_ended_agent}\")"),
+            "通话结束 → URL 必须回到 agent:<id>（call: 后缀清掉）"
+        );
+        assert!(
+            !block.contains("reload") && !block.contains("location.reload"),
+            "只改 URL 不 reload（页面元素由既有 effect 链刷新）"
+        );
+    }
+
+    /// 被动退出：dock 的 on_scene_stale 回调必须走 `entry_scene_agent` 取场景主体
+    /// 并 replace 到 `agent:<id>`；非场景入口取到 None 时不得动作。
+    #[test]
+    fn on_scene_stale_replaces_only_when_there_is_a_scene_agent() {
+        let src = include_str!("mod.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or("");
+        let at = prod
+            .find("let mut scene_stale_agent = use_signal(|| entry_scene_agent(&view)")
+            .expect("页面壳必须用 entry_scene_agent 取场景主体并镜像进信号（非场景入口为 None）");
+        let end = prod[at..]
+            .find("// 席位场点击")
+            .map(|i| at + i)
+            .unwrap_or(prod.len());
+        let block = &prod[at..end];
+        assert!(
+            block.contains("let on_scene_stale = Callback::new("),
+            "页面壳必须定义 on_scene_stale 回调"
+        );
+        assert!(
+            block.contains("scene_stale_agent.peek()"),
+            "回调必须现读场景主体信号（轮询 future 只在首帧捕获 prop，渲染期值是旧的）"
+        );
+        assert!(
+            block.contains("focus_seat.peek()"),
+            "席位聚焦时 poll 盯的是席位 Agent 不是场景主体 → 不一致时不得据此清场景 URL"
+        );
+        assert!(
+            block.contains("let Some(aid) = "),
+            "取不到场景主体时必须早退（不得错误清掉非场景 URL）"
+        );
+        assert!(
+            block.contains("navigator.replace("),
+            "被动退出必须用 replace 回 agent:<id>"
+        );
+        assert!(
+            block.contains("format!(\"agent:{aid}\")"),
+            "被动退出 → URL 必须回 agent:<id>"
+        );
+        // 传给 dock（bottom_dock 实参里带着）
+        assert!(
+            prod.contains("on_scene_stale,"),
+            "on_scene_stale 必须真的传给 bottom_dock"
+        );
+    }
+
+    /// 发送瞬间撞退出：`Ok(_)` 分支先 navigator.replace 清 `reflex:` 后缀，
+    /// 再按常规路径发（返回 `(None, None)`）。
+    #[test]
+    fn send_while_exited_clears_suffix_before_regular_send() {
+        let src = include_str!("mod.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or("");
+        let at = prod
+            .find("Ok(_) => {")
+            .expect("发送 effect 的 Ok(_) 分支必须存在");
+        let block = prod.get(at..(at + 500).min(prod.len())).unwrap_or(prod);
+        assert!(
+            block.contains("navigator.replace("),
+            "已退出专注的 Ok(_) 分支必须先把 URL 清回 agent:<id>"
+        );
+        assert!(
+            block.contains("format!(\"agent:{aid}\")"),
+            "清后缀必须落到 agent:<id>"
+        );
+        assert!(
+            block.contains("(None, None)"),
+            "清完后缀仍按常规路径发（无上下文）"
+        );
+        // 顺序：replace 在返回 (None, None) 之前
+        let rep = block.find("navigator.replace(").unwrap();
+        let ret = block.find("(None, None)").unwrap();
+        assert!(
+            rep < ret,
+            "必须先 replace 清后缀再返回 (None, None) 继续发送"
+        );
+    }
+
+    /// 刷新边界：全套出口只用 navigator.replace，不用 push、不 reload。
+    #[test]
+    fn cleanup_never_pushes_and_never_reloads() {
+        let src = include_str!("mod.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or("");
+        // 两个出口各自截到下一个标记为止（窗口太宽会把邻居的 push 算进来）
+        let stale_at = prod
+            .find("let mut scene_stale_agent = use_signal(|| entry_scene_agent(&view)")
+            .expect("on_scene_stale 块必须存在");
+        let stale_end = prod[stale_at..]
+            .find("// 席位场点击")
+            .map(|i| stale_at + i)
+            .unwrap_or(prod.len());
+        let stale_block = &prod[stale_at..stale_end];
+        assert!(
+            !stale_block.contains("navigator.push("),
+            "on_scene_stale 不得用 push（后退会回到场景深链）"
+        );
+        assert!(
+            !stale_block.contains("reload"),
+            "on_scene_stale 不得 reload（只改 URL，页面由 effect 链刷新）"
+        );
+
+        let call_at = prod
+            .find("on_call_ended: Some(EventHandler::new(")
+            .expect("on_call_ended 块必须存在");
+        let call_block = prod
+            .get(call_at..(call_at + 300).min(prod.len()))
+            .unwrap_or(prod);
+        assert!(
+            !call_block.contains("navigator.push("),
+            "on_call_ended 不得用 push"
+        );
+        assert!(!call_block.contains("reload"), "on_call_ended 不得 reload");
     }
 }

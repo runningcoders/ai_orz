@@ -140,6 +140,60 @@ pub(crate) fn resolve_scene_for_buttons(
     }
 }
 
+/// 被动退出自愈的一步采样结果（[`scene_stale_step`] 的产物，便于单测）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct SceneStaleDecision {
+    /// 本次采样是否发现「场景已过期」—— `true` 时调用方通知页面壳清 URL（只应发生一次）
+    pub(crate) fire: bool,
+    /// 下一步要记住的 `was_reflex` 状态
+    pub(crate) was_reflex: bool,
+}
+
+/// 被动退出自愈判定（P0-1 / F1）：入口是场景深链（`reflex:` / `call:`）时，
+/// 轮询**见过** `reflex` 之后又见回非 reflex，才算「被动退出」——通知页面壳
+/// 清掉 URL 场景后缀一次。
+///
+/// 两类深链都走这条自愈（`call:` 场景的通话建立同样 `enter_reflex`，mode 也是
+/// `reflex`）：主动挂断 / 断线 / 停止语音有 `VoicePanel::on_call_ended` 直清；
+/// 这里兜的是「别的入口退出了专注（Agent 自退 / 另一个 tab 退出 / 运行面板切回）
+/// 而 URL 还停在场景深链」的被动路径。
+///
+/// `was_reflex` 守卫不可省：深链 `reflex:<id>` 且运行时一直是 standard（启动弹窗
+/// 还没确认 / 刚点进来）时，若直接按「mode != reflex 就清」会把启动弹窗的场景抹掉。
+/// `call:` 深链未拨号时同理（mode 还是 standard，**不许**把 call: URL 清走）。
+/// 只有**真进过** reflex 再退出才清。判定谓词与 [`resolve_scene_for_buttons`] 同源
+/// （场景深链 + mode != reflex ⇒ 场景已失效）。
+pub(crate) fn scene_stale_step(
+    entry_scene: EntryScene,
+    runtime_mode: Option<&str>,
+    was_reflex: bool,
+) -> SceneStaleDecision {
+    match entry_scene {
+        EntryScene::Focus | EntryScene::Call => match runtime_mode {
+            // 见过 reflex：记住「真进过」，不触发
+            Some("reflex") => SceneStaleDecision {
+                fire: false,
+                was_reflex: true,
+            },
+            // 进过 reflex 又退回常规：判被动退出（清一次，随后 was_reflex 归零）
+            Some(_) if was_reflex => SceneStaleDecision {
+                fire: true,
+                was_reflex: false,
+            },
+            // 运行时首帧未到（None）或从未进过 reflex：保持原状态，绝不误清
+            _ => SceneStaleDecision {
+                fire: false,
+                was_reflex,
+            },
+        },
+        // 非场景入口（Message）：不适用，was_reflex 复位
+        EntryScene::Message => SceneStaleDecision {
+            fire: false,
+            was_reflex: false,
+        },
+    }
+}
+
 // 置底状态气泡文案由 `utils::agent_runtime::agent_status_line` 统一提供，
 // 与对话页 `ChatAgentStatusBubble` 同口径。
 
@@ -837,6 +891,9 @@ fn FocusScenePanel(
     entry_scene: EntryScene,
     /// 场景快捷入口：组件只上报动作，导航与后端状态位由页面壳处理
     on_scene_mode: EventHandler<SceneModeAction>,
+    /// 被动退出自愈：轮询发现「进过 reflex 又退回常规」时上报一次，
+    /// 由页面壳清掉 URL 的 `reflex:` 场景后缀（P0-1 / F1）
+    on_scene_stale: EventHandler<()>,
 ) -> Element {
     let SceneSnapshots {
         runtime: focus_runtime,
@@ -856,6 +913,18 @@ fn FocusScenePanel(
     let mut event_context = use_signal(|| Option::<ContextUsageUpdate>::None);
     // 本次专注期间逐轮累加的 token 账本；由事件中心写入，无事件时回落 profile 轮询。
     let mut event_tokens: Signal<Option<TokenUsageTotals>> = use_signal(|| None);
+    // 被动退出自愈（P0-1 / F1）：`was_reflex` 记住本轮是否见过 mode=="reflex"；
+    // entry_scene 是 prop，而下面的轮询 future 只在首帧创建一次 —— 直接捕获 prop
+    // 会永远读第一帧，故镜像进信号（reflex: / call: 两类场景深链共用）。
+    let mut was_reflex = use_signal(|| false);
+    let mut entry_scene_sig = use_signal(|| entry_scene);
+    use_effect(use_reactive!(|entry_scene| {
+        if *entry_scene_sig.peek() != entry_scene {
+            entry_scene_sig.set(entry_scene);
+            // 场景换了（如清后缀后 reflex: → agent:）：上一场景的 was_reflex 不再适用
+            was_reflex.set(false);
+        }
+    }));
     use_effect(use_reactive!(|focus_agent_id| {
         if active_agent.peek().as_ref() != focus_agent_id.as_ref() {
             active_agent.set(focus_agent_id.clone());
@@ -874,6 +943,8 @@ fn FocusScenePanel(
         let mut focus_task = focus_task;
         let mut focus_profile = focus_profile;
         let mut focus_project = focus_project;
+        let mut was_reflex = was_reflex;
+        let entry_scene_sig = entry_scene_sig;
         async move {
             let mut last_agent = Option::<String>::None;
             let mut last_project = Option::<String>::None;
@@ -899,11 +970,28 @@ fn FocusScenePanel(
                                 focus_project.set(None);
                             }
                             last_project = None;
+                            // 换 Agent：上一轮的 was_reflex 不属于新目标，必须复位
+                            // （否则新 Agent 首次采样就可能拿旧 true 误清 URL）。
+                            was_reflex.set(false);
                         }
                         if !crate::utils::page_hidden() {
                             if let Ok(rt) =
                                 get_runtime_status(RuntimeStatusRequest { id: aid.clone() }).await
                             {
+                                // P0-1 / F1 被动退出自愈：见过 reflex 之后又见回非 reflex
+                                // 且入口仍是场景深链（reflex:/call:）→ 上报一次（was_reflex
+                                // 守卫保证「从未进过专注的深链」不会误清启动窗 / 拨号前 call:）。
+                                let decision = scene_stale_step(
+                                    *entry_scene_sig.peek(),
+                                    Some(rt.mode.as_str()),
+                                    *was_reflex.peek(),
+                                );
+                                if decision.was_reflex != *was_reflex.peek() {
+                                    was_reflex.set(decision.was_reflex);
+                                }
+                                if decision.fire {
+                                    on_scene_stale.call(());
+                                }
                                 let tid = rt.task_id.clone();
                                 if focus_runtime.peek().as_ref() != Some(&rt) {
                                     focus_runtime.set(Some(rt));
@@ -1305,6 +1393,8 @@ pub fn bottom_dock(
     // 场景快捷入口动作：本函数只上报，导航与专注状态位由页面壳执行
     on_scene_mode: EventHandler<SceneModeAction>,
     on_exit_focus: EventHandler<()>,
+    // 被动退出自愈：轮询发现「进过 reflex 又退回常规」时上报一次（页面壳清 URL）
+    on_scene_stale: EventHandler<()>,
     chat_messages: Signal<Vec<MessageListItem>>,
     chat_focused: Signal<bool>,
     chat_is_typing: Signal<bool>,
@@ -1494,6 +1584,7 @@ pub fn bottom_dock(
                     left_detail,
                     entry_scene,
                     on_scene_mode,
+                    on_scene_stale,
                 }
             }
 
@@ -1907,6 +1998,115 @@ mod scene_mode_button_tests {
         assert_eq!(
             resolve_scene_for_buttons(EntryScene::Message, Some("reflex")),
             EntryScene::Message
+        );
+    }
+}
+
+#[cfg(test)]
+mod scene_stale_step_tests {
+    use super::{EntryScene, scene_stale_step};
+
+    /// 回放一条 runtime.mode 采样序列（`None` = 首帧未到 / 请求失败），
+    /// 返回 fire 发生的下标序列（按「恰好一次」断言用）。
+    fn replay(entry: EntryScene, modes: &[Option<&str>]) -> Vec<usize> {
+        let mut was_reflex = false;
+        let mut fires = Vec::new();
+        for (i, mode) in modes.iter().enumerate() {
+            let d = scene_stale_step(entry, *mode, was_reflex);
+            if d.fire {
+                fires.push(i);
+            }
+            was_reflex = d.was_reflex;
+        }
+        fires
+    }
+
+    /// P0-1 / F1 主链：见过 reflex 之后再回到非 reflex（被动退出）→ 恰好 fire 一次。
+    #[test]
+    fn seen_reflex_then_standard_fires_exactly_once() {
+        let fires = replay(
+            EntryScene::Focus,
+            &[
+                None,
+                Some("reflex"),
+                Some("reflex"),
+                Some("standard"),
+                Some("standard"),
+            ],
+        );
+        assert_eq!(
+            fires,
+            vec![3],
+            "第三次采样（reflex→standard）应恰好 fire 一次"
+        );
+    }
+
+    /// was_reflex 守卫：深链 reflex:<id> 但从未见过 reflex（例如还没点启动弹窗、
+    /// 或刚进来运行时还没切）→ 绝不 fire，防误清把启动弹窗场景抹掉。
+    #[test]
+    fn never_reflex_deeplink_never_fires() {
+        let fires = replay(
+            EntryScene::Focus,
+            &[None, Some("standard"), Some("standard"), None],
+        );
+        assert!(
+            fires.is_empty(),
+            "从未进过 reflex 的 reflex: 深链不得触发清 URL（was_reflex 守卫）"
+        );
+    }
+
+    /// 通话深链 `call:` 同样走自愈：未拨号时也是 standard → 不 fire；
+    /// 拨号成功进 reflex 后又退回 → fire 一次（被动退出兜底）。
+    #[test]
+    fn call_deeplink_waits_for_reflex_then_fires() {
+        let fires = replay(
+            EntryScene::Call,
+            &[
+                Some("standard"),
+                Some("standard"),
+                Some("reflex"),
+                Some("standard"),
+            ],
+        );
+        assert_eq!(
+            fires,
+            vec![3],
+            "call: 拨号前不 fire，进过 reflex 再退回才 fire"
+        );
+    }
+
+    /// 非场景入口（Message）永不 fire，且 was_reflex 复位（切换场景后不带旧值）。
+    #[test]
+    fn message_scene_never_fires_and_resets() {
+        let fires = replay(EntryScene::Message, &[Some("reflex"), Some("standard")]);
+        assert!(fires.is_empty(), "Message 场景没有可清的场景后缀");
+        let d = scene_stale_step(EntryScene::Message, Some("standard"), true);
+        assert!(!d.fire && !d.was_reflex, "非场景入口必须把 was_reflex 复位");
+    }
+
+    /// 源码守卫：轮询循环里真的把三件东西接上（防「函数写了没人用」）。
+    #[test]
+    fn poll_loop_wires_scene_stale_step_into_on_scene_stale() {
+        let src = include_str!("dock.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or("");
+        assert!(
+            src.contains("scene_stale_step("),
+            "轮询必须调用 scene_stale_step 做被动退出判定"
+        );
+        assert!(
+            src.contains("on_scene_stale.call(())"),
+            "判定 fire 时必须上报 on_scene_stale"
+        );
+        assert!(
+            src.contains("was_reflex = use_signal(|| false);"),
+            "was_reflex 必须是跨轮询持有的信号（不是局部变量）"
+        );
+        assert!(
+            src.contains("let mut was_reflex = use_signal(|| false);")
+                || src.contains("let was_reflex = use_signal(|| false);"),
+            "was_reflex 须以局部 `let` 绑定 + use_signal 声明"
         );
     }
 }

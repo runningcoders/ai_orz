@@ -760,6 +760,8 @@ async fn run_start_chain(
     // 同款处理，不是漏接线。
     #[cfg_attr(not(target_arch = "wasm32"), allow(unused_mut, unused_variables))]
     mut restart_policy: Signal<call::RecorderRestartPolicy>,
+    // P0-1 / F1：通话结束（WS 断线）时通知页面壳清掉 URL 的 `call:` 后缀。
+    on_call_ended: Option<EventHandler<()>>,
 ) -> StartOutcome {
     let created = match runtime::Player::new() {
         Ok(created) => created,
@@ -878,6 +880,10 @@ async fn run_start_chain(
                 wasm_bindgen_futures::spawn_local(async move {
                     if let Err(e) = call::http_call_end(&agent).await {
                         tracing::warn!(error = ?e, "断线后通知后端结束通话失败");
+                    }
+                    // P0-1 / F1：WS 断线 = 通话结束 → 通知页面壳清掉 URL 的 `call:` 后缀
+                    if let Some(on_call_ended) = on_call_ended {
+                        on_call_ended.call(());
                     }
                 });
             }
@@ -1065,6 +1071,9 @@ pub fn VoicePanel(
     /// 跳转到本次通话任务（`Some` 时面板显示「任务 xxx」并可点）。
     /// 由页面壳注入 `WorkspaceView::TaskDetail`，本组件不碰路由类型。
     on_navigate: Option<EventHandler<String>>,
+    /// 通话结束回调：挂断成功 / WS 断线（`http_call_end` 之后）/ 停止语音后调用一次。
+    /// 页面壳用它清掉 URL 的 `call:` 场景后缀（P0-1 / F1）——本组件不碰路由类型。
+    on_call_ended: Option<EventHandler<()>>,
     /// `true` = 嵌在左下角消息输入区（Call 场景，取代文字输入框）；
     /// `false` = 右上浮层（Focus 场景，保留文字输入）。
     /// 只决定外观容器，不碰通话逻辑——同一套状态机两种摆放。
@@ -1168,6 +1177,10 @@ pub fn VoicePanel(
                             tracing::warn!(error = ?e, "挂断请求失败");
                             e
                         }));
+                    // P0-1 / F1：停止语音 = 通话结束 → 通知页面壳清掉 URL 的 `call:` 后缀
+                    if let Some(on_call_ended) = on_call_ended {
+                        on_call_ended.call(());
+                    }
                 });
             }
             bus.write().stop_capture();
@@ -1267,6 +1280,7 @@ pub fn VoicePanel(
                     badge,
                     stop_all_for_start,
                     restart_policy,
+                    on_call_ended,
                 )
                 .await;
                 // 启动链结束即放行闸门（成功 / 失败都放行；成功态由 running 接管）。
@@ -1446,6 +1460,11 @@ pub fn VoicePanel(
                         .mark_hang_up(format!("{msg}（本地已断开）"));
                 } else {
                     badge_after.write().mark_hang_up("已挂断");
+                    // P0-1 / F1：挂断成功 = 通话结束 → 通知页面壳清掉 URL 的 `call:` 后缀
+                    // （只改 URL、不 reload；本组件不碰路由类型）。
+                    if let Some(on_call_ended) = on_call_ended {
+                        on_call_ended.call(());
+                    }
                 }
             });
         } else {
@@ -2015,6 +2034,97 @@ mod tests {
         assert!(
             close_at < http_at,
             "必须先断开 WS 再通知后端：否则后端关连触发的 onclose 会把主动离场误报成掉线"
+        );
+    }
+
+    /// P0-1 / F1：通话结束三出口（挂断成功 / WS 断线 / 停止语音）必须上报
+    /// `on_call_ended`（页面壳用它清掉 URL 的 `call:` 场景后缀）。
+    ///
+    /// 断的是「真的调用了，且在正确的分支/时序里」：三处都在 `http_call_end`
+    /// 之后（先通知后端结束通话，再清 URL），且挂断**失败**分支不调用
+    /// （失败走「本地已断开」徽标，不当作通话已结束）。
+    #[test]
+    fn call_ended_is_reported_on_three_exits() {
+        let src = include_str!("mod.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or("");
+
+        // ① 挂断成功分支：徽标写「已挂断」的同一分支里调用一次
+        let hang_at = prod
+            .find("badge_after.write().mark_hang_up(\"已挂断\");")
+            .expect("挂断成功分支必须写「已挂断」徽标");
+        let hang_block = prod
+            .get(hang_at..(hang_at + 500).min(prod.len()))
+            .unwrap_or(prod);
+        assert!(
+            hang_block.contains("on_call_ended.call(())"),
+            "挂断成功必须上报 on_call_ended（清 URL 的 call: 后缀）"
+        );
+        // 失败分支（「本地已断开」）不得调用
+        let fail_at = prod
+            .find(".mark_hang_up(format!(\"{msg}（本地已断开）\"));")
+            .expect("挂断失败分支必须保留「本地已断开」徽标");
+        let fail_block = prod
+            .get(fail_at..(fail_at + 300).min(prod.len()))
+            .unwrap_or(prod);
+        assert!(
+            !fail_block.contains("on_call_ended.call(())"),
+            "挂断失败不当作通话已结束，不得上报 on_call_ended（口径：成功分支）"
+        );
+
+        // ② WS 断线：http_call_end 之后调用（同一 spawn_local 里、之后）
+        let ws_at = prod
+            .find("断线后通知后端结束通话失败")
+            .expect("WS 断线收尾的 http_call_end 必须在场");
+        let ws_block = prod
+            .get(ws_at..(ws_at + 500).min(prod.len()))
+            .unwrap_or(prod);
+        assert!(
+            ws_block.contains("on_call_ended.call(())"),
+            "WS 断线（http_call_end 之后）必须上报 on_call_ended"
+        );
+
+        // ③ 停止语音（stop_all）：http_call_end 之后调用
+        let stop_at = prod
+            .find("let result = call::http_call_end(&agent_for_hangup).await;")
+            .expect("stop_all 的 http_call_end 必须在场");
+        let stop_block = prod
+            .get(stop_at..(stop_at + 600).min(prod.len()))
+            .unwrap_or(prod);
+        assert!(
+            stop_block.contains("on_call_ended.call(())"),
+            "stop_all 停止语音（http_call_end 之后）必须上报 on_call_ended"
+        );
+
+        // 三处合计恰好三次调用（不多不少——每一处都要起效）
+        assert_eq!(
+            prod.matches("on_call_ended.call(())").count(),
+            3,
+            "on_call_ended 必须恰好三处上报（挂断成功 / WS 断线 / stop_all）"
+        );
+    }
+
+    /// P0-1 / F1：`VoicePanel` 必须有 `on_call_ended` 这个可选 prop（页面壳才能注入），
+    /// 且经 `run_start_chain` 透传到 WS 断线回调（否则断线路径拿不到它）。
+    #[test]
+    fn voice_panel_exposes_on_call_ended_and_forwards_to_start_chain() {
+        let src = include_str!("mod.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or("");
+        assert!(
+            prod.contains("on_call_ended: Option<EventHandler<()>>,"),
+            "VoicePanel 必须暴露 on_call_ended prop"
+        );
+        assert!(
+            prod.contains("on_call_ended: Option<EventHandler<()>>,"),
+            "run_start_chain 必须接住 on_call_ended 并透传给 on_ws_close"
+        );
+        // 调用侧：start_call 的 run_start_chain(...) 实参里带 on_call_ended
+        let at = prod
+            .find("let outcome = run_start_chain(")
+            .expect("run_start_chain 的调用点必须在场");
+        let call_block = prod.get(at..(at + 1_200).min(prod.len())).unwrap_or(prod);
+        assert!(
+            call_block.contains("on_call_ended,"),
+            "start_call 必须把 on_call_ended 传给 run_start_chain"
         );
     }
 }
