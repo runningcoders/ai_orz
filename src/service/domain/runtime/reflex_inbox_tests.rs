@@ -1,7 +1,7 @@
 //! Reflex 增量收件箱的 DB 级回归测试
 //!
 //! 覆盖：status 不限（Processed 也能拉到）、来源不限、游标严格推进（含同毫秒 tie-break）、
-//! 上下文隔离（显式别的 project/task 被挡，NULL 游离消息由绑定兜底）。
+//! 上下文隔离（只放行显式匹配专注绑定的 project/task，未声明/别的上下文都挡住）。
 
 use super::*;
 use crate::models::file::FileMeta;
@@ -210,9 +210,10 @@ async fn drain_is_idempotent_across_rounds(pool: SqlitePool) {
     );
 }
 
-/// 上下文隔离：别的 project / task 被挡；同上下文不同来源、NULL 游离消息放行
+/// 上下文隔离：只放行显式匹配专注上下文的指导；别的 project/task、
+/// 以及未声明上下文（NULL）的消息都不进专注会话（留在常规通路）
 #[sqlx::test]
-async fn drain_filters_foreign_context_but_keeps_loose_messages(pool: SqlitePool) {
+async fn drain_filters_foreign_and_unspecified_context(pool: SqlitePool) {
     let ctx = init(pool);
     let tag = uuid::Uuid::now_v7().to_string();
     let first = make_msg(
@@ -268,7 +269,7 @@ async fn drain_filters_foreign_context_but_keeps_loose_messages(pool: SqlitePool
         ),
     )
     .await;
-    // 游离消息（NULL）：由会话绑定兜底，放行
+    // 未声明上下文（NULL）：不再由绑定兜底，留在常规通路 → 挡住
     save(
         &ctx,
         &make_msg(
@@ -288,7 +289,7 @@ async fn drain_filters_foreign_context_but_keeps_loose_messages(pool: SqlitePool
     inbox.seed_cursor(&first.po);
     let batch = inbox.drain(&ctx).await.expect("drain");
     let contents: Vec<&str> = batch.iter().map(|g| g.content.as_str()).collect();
-    assert_eq!(contents, vec!["同上下文 Agent 指导", "游离消息"]);
+    assert_eq!(contents, vec!["同上下文 Agent 指导"]);
 }
 
 /// 回归：被上下文隔离挡下的陈旧消息不能把游标卡死，导致后续同会话消息饥饿。

@@ -582,9 +582,9 @@ pub struct SendMessageParams {
     pub to_user_id: String,
     /// 消息内容。
     pub content: String,
-    /// 关联项目 ID。
+    /// 关联项目 ID（可省略：两侧都未填时整对继承当前调用上下文 ctx；缺侧仅在同项目时继承 ctx.task_id）。
     pub project_id: Option<String>,
-    /// 关联任务 ID。
+    /// 关联任务 ID（可省略：双侧未填时继承 ctx.task_id；缺侧仅在同任务时继承 ctx.project_id）。
     pub task_id: Option<String>,
     /// 回复的消息 ID。
     pub reply_to_id: Option<String>,
@@ -609,9 +609,9 @@ pub struct SendMessageToAgentParams {
     pub to_agent_id: Option<String>,
     /// 消息内容。
     pub content: String,
-    /// 关联项目 ID（默认对话框场景为 None）。
+    /// 关联项目 ID（默认对话框场景为 None；未填时继承当前调用上下文 ctx 的 project_id）。
     pub project_id: Option<String>,
-    /// 关联任务 ID。
+    /// 关联任务 ID（未填时继承当前调用上下文 ctx 的 task_id；仅在同源一致时继承）。
     pub task_id: Option<String>,
     /// 回复的消息 ID。
     pub reply_to_id: Option<String>,
@@ -766,7 +766,7 @@ pub struct SendTaskAssignmentMessageParams {
     pub task_description: Option<String>,
     /// 接收 Agent ID。
     pub to_agent_id: String,
-    /// 关联项目 ID。
+    /// 关联项目 ID（可省略：未填时继承当前调用上下文 ctx 的 project_id；派发任务 ID 来自 task_id 参数，不继承 ctx.task_id）。
     pub project_id: Option<String>,
 }
 

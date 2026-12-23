@@ -75,6 +75,7 @@ use common::api::{
     AgentListItem, MessageListItem, PaginationParams, SendMessageToAgentParams, TaskQueryRequest,
 };
 use common::api::{PresenceDims, SceneAttention, SceneEntity, SceneEntityKind};
+use common::mention::{extract_mentions, first_context_mention};
 use wasm_bindgen::{JsCast, closure::Closure};
 
 mod dock;
@@ -201,6 +202,12 @@ pub fn Workspace(view: Option<String>) -> Element {
     let chat_project_id = use_signal(|| Option::<String>::None);
     let chat_task_id = use_signal(|| Option::<String>::None);
     let chat_to_agent_id = use_signal(|| Option::<String>::None);
+    // 专注会话绑定上下文 `(agent_id, project_id, task_id)`：前端显式上下文来源之二
+    // （来源之一是输入框显式 @ 上下文，或项目/任务视图自带上下文）。只在 `reflex:`
+    // 入口且对话对象 = 场景主体时，视图切换时查询一次；视图变化 / 退出专注 /
+    // 席位切走先清空旧值。发送时若其他上下文均无则随请求显式携带（`@` 优先），
+    // 后端不再为缺失上下文的消息兜底（无上下文留在普通通路）。
+    let focus_binding = use_signal(|| Option::<(String, String, String)>::None);
     // 历史分页：是否还有更早的消息 / 是否正在上拉加载（滚到消息区顶部按
     // `before_timestamp` 续拉，因此「首屏 50 条」只是页大小，不是历史深度上限）
     let mut chat_has_more = use_signal(|| true);
@@ -655,6 +662,24 @@ pub fn Workspace(view: Option<String>) -> Element {
             let reply_to_id = reply_target.peek().as_ref().map(|m| m.message_id.clone());
             // 附件引用在请求侧写进正文，attachment_ids 同时带给后端做归属校验
             let composed = compose_outbound_content(&text, &pending);
+            // 上下文来源优先级（前端显式）：
+            // 1) 视图自带上下文（项目/任务会话；1v1/专注页视图本身不给上下文）
+            // 2) 正文显式 @ 项目/任务：不附带专注绑定，交由后端按提及绑定（否则
+            //    「已有上下文不覆盖 @」会让显式 @ 失效）
+            // 3) 当前专注会话绑定上下文：专注模式下绑定是长期的，前端显式携带
+            //    （后端不做兜底；无上下文的消息留在普通通路）
+            let has_explicit_context = pid.is_some() || tid.is_some();
+            let has_context_mention = first_context_mention(&extract_mentions(&text)).is_some();
+            let (pid, tid) = if !has_explicit_context && !has_context_mention {
+                focus_binding
+                    .peek()
+                    .as_ref()
+                    .filter(|(bound_aid, _, _)| aid.as_deref() == Some(bound_aid.as_str()))
+                    .map(|(_, p, t)| (Some(p.clone()), Some(t.clone())))
+                    .unwrap_or((None, None))
+            } else {
+                (pid, tid)
+            };
             let attachment_ids: Vec<String> = pending.iter().map(|a| a.id.clone()).collect();
             let attachment_ids_opt = (!attachment_ids.is_empty()).then_some(attachment_ids);
 
@@ -810,6 +835,67 @@ pub fn Workspace(view: Option<String>) -> Element {
     // 点 a2 席位时面板隐藏、点回 a1 立刻恢复（URL 从未变动），状态可恢复而非被销毁。
     let entry_scene = entry_scene_from_query(&view);
     let scene_agent = entry_scene_agent(&view);
+    // 专注绑定上下文（前端显式携带来源）：`reflex:` 入口 + 对话对象 = 场景主体时查询
+    // 后端权威绑定并缓存；视图变化 / 退出专注 / 席位切走先清空旧值（effect 内读
+    // `effective_view`，席位聚焦变化同样会重跑）。查询失败或尚未切到 reflex 时最多
+    // 重试 2 次（共 3 次，间隔 800ms）后放弃，不做轮询；未就绪前发送按无上下文处理。
+    // ⚠️ 这里只是 `view` prop 的响应式派生（推送侧），场景真相源仍只有 URL 一处。
+    let focus_query_gen = use_signal(|| 0u64);
+    {
+        let mut focus_binding = focus_binding;
+        let mut focus_query_gen_w = focus_query_gen;
+        use_effect(use_reactive!(|view| {
+            let scene = entry_scene_from_query(&view);
+            let scene_agent_id = entry_scene_agent(&view).map(str::to_string);
+            let target = if scene == EntryScene::Focus {
+                let in_view = scene_agent_id.as_deref().is_some_and(|aid| {
+                    matches!(&*effective_view.read(), WorkspaceView::AgentDetail(id) if id == aid)
+                });
+                if in_view { scene_agent_id } else { None }
+            } else {
+                None
+            };
+            let my_gen = focus_query_gen_w.peek().wrapping_add(1);
+            focus_query_gen_w.set(my_gen);
+            // 视图/席位变化先清旧绑定：发送侧不会读到上一会话遗留的上下文
+            if focus_binding.peek().is_some() {
+                focus_binding.set(None);
+            }
+            let Some(aid) = target else {
+                return;
+            };
+            let mut focus_binding = focus_binding;
+            spawn(async move {
+                for attempt in 0..3u8 {
+                    if attempt > 0 {
+                        gloo_timers::future::TimeoutFuture::new(800).await;
+                    }
+                    if *focus_query_gen_w.peek() != my_gen {
+                        return;
+                    }
+                    let Ok(rt) = get_runtime_status(RuntimeStatusRequest { id: aid.clone() }).await
+                    else {
+                        continue;
+                    };
+                    if *focus_query_gen_w.peek() != my_gen {
+                        return;
+                    }
+                    if rt.mode != "reflex" {
+                        continue;
+                    }
+                    if let (Some(p), Some(t)) = (rt.project_id, rt.task_id)
+                        && !p.is_empty()
+                        && !t.is_empty()
+                    {
+                        if *focus_query_gen_w.peek() == my_gen {
+                            focus_binding.set(Some((aid.clone(), p, t)));
+                        }
+                        return;
+                    }
+                }
+            });
+        }));
+    }
     let agent_voice_scene =
         voice_panel_visible(entry_scene, scene_agent, focus_agent_id.as_deref());
     // Agent 之间也会互相说话，气泡头部拼出接收方（复用正文 @ 提及的 chip

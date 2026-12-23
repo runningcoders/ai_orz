@@ -39,6 +39,57 @@ fn generate_id() -> String {
     common::new_id!(Message)
 }
 
+/// 解析消息最终归属上下文：显式参数优先，未填时继承调用方 `ctx`
+///
+/// 发送工具（`send_message` / `send_message_to_agent` / `send_task_assignment_message`）
+/// 的 `project_id` / `task_id` 是可选参数：模型/调用方不填时，统一用当前唤醒上下文
+/// （专注态 = 会话绑定，普通态 = 触发消息上下文）的同一对值，避免工具调用落 NULL。
+///
+/// 缺侧继承必须同源成对：只填了 project、但显式 project 与 `ctx` 不同项目时，
+/// 不把 `ctx.task_id` 拼到别的项目下；反过来同理。空串 / 纯空白视同未填。
+/// project 侧同时防御性折叠 `__default__` 查询哨兵（不依赖调用方先归一），永不落库。
+pub(super) fn resolve_message_context(
+    project_id: Option<&str>,
+    task_id: Option<&str>,
+    ctx: &RequestContext,
+) -> (Option<String>, Option<String>) {
+    fn non_empty(id: Option<&str>) -> Option<&str> {
+        id.filter(|s| !s.trim().is_empty())
+    }
+    fn project(id: Option<&str>) -> Option<&str> {
+        non_empty(common::constants::message::normalize_project_id(id))
+    }
+    let project_id = project(project_id);
+    let task_id = non_empty(task_id);
+    let ctx_project = project(ctx.project_id().map(String::as_str));
+    let ctx_task = non_empty(ctx.task_id().map(String::as_str));
+    match (project_id, task_id) {
+        (Some(p), Some(t)) => (Some(p.to_string()), Some(t.to_string())),
+        // 缺 task：仅当显式 project 与 ctx 同一项目时继承 ctx 的 task
+        (Some(p), None) => (
+            Some(p.to_string()),
+            if ctx_project == Some(p) {
+                ctx_task.map(str::to_string)
+            } else {
+                None
+            },
+        ),
+        // 缺 project：仅当显式 task 与 ctx 同一任务时继承 ctx 的 project
+        (None, Some(t)) => (
+            if ctx_task == Some(t) {
+                ctx_project.map(str::to_string)
+            } else {
+                None
+            },
+            Some(t.to_string()),
+        ),
+        (None, None) => (
+            ctx_project.map(str::to_string),
+            ctx_task.map(str::to_string),
+        ),
+    }
+}
+
 /// 消息 → SSE 推送体
 ///
 /// 与 `MessageListItem` 字段对齐：前端把 SSE 事件体直接反序列化为
@@ -394,14 +445,7 @@ impl MessageDelivery for MessageDomainImpl {
             }
         }
 
-        let project_id = cmd
-            .project_id
-            .or_else(|| ctx.project_id().map(|s| s.as_str()))
-            .map(|s| s.to_string());
-        let task_id = cmd
-            .task_id
-            .or_else(|| ctx.task_id().map(|s| s.as_str()))
-            .map(|s| s.to_string());
+        let (project_id, task_id) = resolve_message_context(cmd.project_id, cmd.task_id, &ctx);
 
         // 先生成消息 ID：正文（含附件引用）就是这一条，不再有旁路附件消息
         let root_msg_id = generate_id();
@@ -610,14 +654,7 @@ impl MessageDelivery for MessageDomainImpl {
             .await?;
 
         let id = generate_id();
-        let project_id = cmd
-            .project_id
-            .or_else(|| ctx.project_id().map(|s| s.as_str()))
-            .map(|s| s.to_string());
-        let task_id = cmd
-            .task_id
-            .or_else(|| ctx.task_id().map(|s| s.as_str()))
-            .map(|s| s.to_string());
+        let (project_id, task_id) = resolve_message_context(cmd.project_id, cmd.task_id, &ctx);
 
         // 查一次父消息，同时继承消息链根（root_id）、话题 ID（thread_id）与
         // 群会话 ID（chat_id）：
@@ -672,14 +709,7 @@ impl MessageDelivery for MessageDomainImpl {
         cmd: SendToolCallRequestCommand<'_>,
     ) -> Result<Message> {
         let id = generate_id();
-        let project_id = cmd
-            .project_id
-            .or_else(|| ctx.project_id().map(|s| s.as_str()))
-            .map(|s| s.to_string());
-        let task_id = cmd
-            .task_id
-            .or_else(|| ctx.task_id().map(|s| s.as_str()))
-            .map(|s| s.to_string());
+        let (project_id, task_id) = resolve_message_context(cmd.project_id, cmd.task_id, &ctx);
 
         let mut payload = ToolCallMessage::new_request(
             cmd.request_id.to_string(),
@@ -806,10 +836,9 @@ impl MessageDelivery for MessageDomainImpl {
             .await?;
 
         let id = generate_id();
-        let project_id = cmd
-            .project_id
-            .or_else(|| ctx.project_id().map(|s| s.as_str()))
-            .map(|s| s.to_string());
+        // 派单的 task_id 是「被派发的任务」（payload 字段），不是上下文；
+        // 这里只有 project_id 可继承 ctx，缺失/空串时回退调用方上下文。
+        let project_id = resolve_message_context(cmd.project_id, None, &ctx).0;
 
         let payload = TaskAssignmentMessage::new(
             cmd.task_id.to_string(),

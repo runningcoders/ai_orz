@@ -5,10 +5,18 @@ fn binding() -> ReflexContext {
 }
 
 #[test]
-fn accepts_unspecified_context_as_session_guidance() {
+fn rejects_unspecified_context() {
     let ctx = binding();
-    assert!(ctx.accepts(None, None), "默认对话的游离消息归本会话");
-    assert!(ctx.accepts(Some(""), Some("")), "空串等同未声明");
+    assert!(
+        !ctx.accepts(None, None),
+        "未声明上下文不属于专注会话，交由常规通路"
+    );
+    assert!(!ctx.accepts(Some(""), Some("")), "空串等同未声明，不命中");
+    assert!(
+        !ctx.accepts(Some("proj-reflex"), None),
+        "缺 task 也不算专注上下文"
+    );
+    assert!(!ctx.accepts(None, Some("task-session")));
 }
 
 #[test]

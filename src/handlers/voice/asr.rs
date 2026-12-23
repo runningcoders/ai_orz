@@ -126,9 +126,8 @@ pub struct AsrRequest {
     ///
     /// # 为什么必须是 `Option`（不是必填）
     ///
-    /// 老调用方（B1/B3 时期的报文）不带这两个字段，行为必须与今天**逐字一致**：
-    /// 不传 ⇒ `None` ⇒ `ReflexContext::accepts(None, None) == true`（默认对话的游离
-    /// 消息归本会话，既有语义）。加必填等于给所有既有调用方返 400。
+    /// 老调用方（B1/B3 时期的报文）不带这两个字段：消息按无上下文落库，**不进入**
+    /// 专注通路（留在常规通路处理，`injected=false`）。加必填等于给所有既有调用方返 400。
     #[serde(default)]
     pub project_id: Option<String>,
     /// **通话上下文：任务 ID**（可选，与 `project_id` 成对使用）
@@ -372,8 +371,8 @@ pub(crate) async fn deliver_transcript_message(
     // `reflex_shortcut_eligible` 都只读这两个绑定，没有第二条赋值路径。
     let (project_id, task_id) = match call_context {
         Some((project_id, task_id)) => (Some(project_id.as_str()), Some(task_id.as_str())),
-        // 不带通话上下文（老调用方）⇒ 按「默认对话的游离消息归本会话」处理
-        // （`ReflexContext::accepts(None, None) == true`，既有语义），能正常注入。
+        // 不带通话上下文（老调用方）⇒ 按「无上下文」落库，不进入专注通路
+        // （专注只处理显式匹配绑定上下文的输入），消息留在常规通路。
         None => (None, None),
     };
 

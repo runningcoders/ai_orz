@@ -766,7 +766,8 @@ impl ReflexHost {
     /// 由调用方决定回退强队列还是当作丢弃。正文不在这里搬运，信号只带 `message_id`；
     /// 旁路大脑每轮调 LLM 前会按游标从库里拉最新消息兜底，所以丢信号不丢消息。
     ///
-    /// 上下文兜底：消息未声明 project/task 时回落到会话绑定，保证产物归档有真实项目。
+    /// 上下文：信号携带消息自带/会话绑定的 project/task（路由已保证只有显式匹配
+    /// 绑定上下文的消息会走到这里，此处绑定仅作防御性回退）。
     // 六个参数是「一条消息的定位与来源」这一件事的字段，各自从上游不同结构取用；
     // 收成结构体只在两处调用点各加一层搬运样板，不减少任何真实信息。
     // 沿用仓内既有口径（`models/message.rs` 的构造器、`inbox_relevance::trace_verdict`）。
@@ -1180,7 +1181,8 @@ impl ReflexExecutor for ReflexBridgeExecutor {
                     .get("message_id")
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
-                // 消息未声明上下文时用会话绑定兜底；不能留空，否则 ReflexInbox
+                // 信号自带上下文优先；路由收紧后进入这里的信号都已显式匹配绑定，
+                // 这里的 bound 回退只作防御——注意不能让期望值留空，否则 ReflexInbox
                 // 的期望值为空会变成「接受所有上下文」，破坏会话隔离。
                 let project_id = non_empty_or_binding(
                     signal.payload.get("project_id").and_then(|v| v.as_str()),

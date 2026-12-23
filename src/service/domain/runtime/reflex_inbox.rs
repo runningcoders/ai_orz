@@ -7,9 +7,9 @@
 //!   判定**——会话已由 per-agent 单飞限定，连发消息按时间顺序进同一思考，不会并发
 //!   串写产物。
 //!
-//! ⚠️ 上下文隔离有两道：消费端先把「显式声明了别的 project/task」的消息暂缓，
-//! 不投 reflex 信号；这里再用会话绑定做一次 DB 侧过滤，兜住漏网的信号。
-//! 未声明上下文（NULL）的消息属于本会话，由绑定兜底。
+//! ⚠️ 上下文隔离有两道：消费端只把「显式匹配会话绑定」的消息改道 reflex 信号，
+//! 未声明上下文或别的 project/task 走常规通路；这里再用会话绑定做一次 DB 侧过滤，
+//! 兜住漏网的信号。没有显式上下文的消息不进入专注会话。
 //!
 //! ⚠️ 游标存在 [`SharedGuidanceStream`] 里（跨轮、跨 worker 接力单调推进），
 //! 本结构只持有定位字段，每次 `drain` 读游标 → 查库 → 推进，无内存正文队列。
@@ -53,7 +53,7 @@ impl ReflexGuidance {
 pub(crate) struct ReflexInbox {
     /// 接收方 Agent（`to_id`）——reflex 会话按它唯一标识
     agent_id: String,
-    /// 会话绑定的项目 / 任务（来自触发信号，游离消息已由它兜底）
+    /// 会话绑定的项目 / 任务（来自触发信号；无上下文的消息不进专注会话）
     expected_project: Option<String>,
     expected_task: Option<String>,
     /// 跨轮游标（复用 host 的 per-agent 锚点）

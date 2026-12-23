@@ -14,10 +14,11 @@ use common::enums::{AgentRuntimeMode, AgentRuntimeState};
 /// 判据（全部满足）：
 /// 1. 非全局静默：常规通路不是 `Resting`（沉淀期间任何通路都不接活）；
 /// 2. 注意力焦点在反射通路（`focus == Reflex`）；
-/// 3. 消息落在会话绑定上下文内（`binding.accepts(project, task)`）；
-///    `binding == None`（无绑定）时视为命中，由焦点通路接管游离消息。
+/// 3. 存在会话绑定（`binding.is_some()`）；
+/// 4. 消息**显式携带**并匹配该绑定上下文（`binding.accepts(project, task)`）。
 ///
-/// 未命中时走常规通路（常规通路自己的 Busy/Resting 门禁由调用方判定）。
+/// 未声明上下文或声明了别的上下文的消息都不进反射通路，走常规通路（两条通路各管
+/// 各的）；常规通路自己的 Busy/Resting 门禁由调用方判定。
 pub fn routes_to_reflex(
     states: &AgentRuntimeStateManager,
     agent_id: &str,
@@ -31,7 +32,9 @@ pub fn routes_to_reflex(
     if states.get_focus(agent_id) != AgentRuntimeMode::Reflex {
         return false;
     }
-    binding
-        .map(|b| b.accepts(project_id, task_id))
-        .unwrap_or(true)
+    binding.is_some_and(|b| b.accepts(project_id, task_id))
 }
+
+#[cfg(test)]
+#[path = "routing_tests.rs"]
+mod tests;
