@@ -405,7 +405,7 @@ pub fn ThinkRoundsTimeline(rounds: Vec<ThinkTraceRoundDto>) -> Element {
                                         }
                                     }
                                 }
-                                // 本轮工具调用：状态 + 入参 / 结果预览（call_id 可回查完整 trace）
+                                // 本轮工具调用：状态 + 意图说明；入参 / 结果 / 全文统一收进默认收起的「展开详情」
                                 for (tool_idx, tool) in tools.iter().enumerate() {
                                     {
                                         let name = tool.name.clone();
@@ -413,12 +413,6 @@ pub fn ThinkRoundsTimeline(rounds: Vec<ThinkTraceRoundDto>) -> Element {
                                         let intent = tool.intent.clone();
                                         let arguments = tool.arguments.clone();
                                         let result = tool.result.clone();
-                                        let result_preview = result
-                                            .as_deref()
-                                            .map(|r| preview_text(r, TEXT_PREVIEW_CHARS));
-                                        let result_expand = result
-                                            .as_deref()
-                                            .is_some_and(|r| needs_expand(r, TEXT_PREVIEW_CHARS));
                                         let call_id = tool.call_id.clone();
                                         rsx! {
                                             div {
@@ -444,20 +438,27 @@ pub fn ThinkRoundsTimeline(rounds: Vec<ThinkTraceRoundDto>) -> Element {
                                                         "{intent}"
                                                     }
                                                 }
+                                                // 入参 / 结果 / 原文全文统一收进单一折叠入口：默认收起，
+                                                // 展开后一次性给出完整入参与结果；收起态只保留上方
+                                                // 工具名 / 状态 / call_id / 意图说明（AMan 2026-12-23 定案）。
+                                                // 原生 <details> 逐条独立、可反复开合，无需额外状态，
+                                                // 多条并列互不干扰。
                                                 details {
-                                                    summary { class: "cursor-pointer text-[11px] text-base-content/50", "入参" }
-                                                    pre { class: "mt-0.5 whitespace-pre-wrap break-all text-[11px] text-base-content/60", "{arguments}" }
-                                                }
-                                                if let Some(preview) = result_preview.clone() {
-                                                    div { class: "space-y-0.5",
-                                                        div { class: "text-[11px] text-base-content/50", "结果" }
-                                                        div { class: "text-[11px] text-base-content/60 whitespace-pre-wrap break-all", "{preview}" }
-                                                        if result_expand {
-                                                            if let Some(full) = result.clone() {
-                                                                details {
-                                                                    summary { class: "cursor-pointer text-[11px] text-primary", "展开全文" }
-                                                                    pre { class: "mt-1 whitespace-pre-wrap break-all text-[11px] text-base-content/60", "{full}" }
-                                                                }
+                                                    class: "group",
+                                                    summary {
+                                                        class: "cursor-pointer select-none text-[11px] text-base-content/50 hover:text-primary",
+                                                        span { class: "group-open:hidden", "展开详情" }
+                                                        span { class: "hidden group-open:inline", "收起详情" }
+                                                    }
+                                                    div { class: "mt-1 space-y-1",
+                                                        div { class: "space-y-0.5",
+                                                            div { class: "text-[11px] text-base-content/50", "入参" }
+                                                            pre { class: "whitespace-pre-wrap break-all text-[11px] text-base-content/60", "{arguments}" }
+                                                        }
+                                                        if let Some(full) = result.clone() {
+                                                            div { class: "space-y-0.5",
+                                                                div { class: "text-[11px] text-base-content/50", "结果" }
+                                                                pre { class: "whitespace-pre-wrap break-all text-[11px] text-base-content/60", "{full}" }
                                                             }
                                                         }
                                                     }
@@ -704,5 +705,62 @@ mod tests {
             "new_status",
             "未知状态原样透出"
         );
+    }
+
+    /// 工具调用块源码区间：从「本轮工具调用」注释到轮次时间线组件结束（折叠态概览注释之前）。
+    ///
+    /// 后续两条结构守卫都只在这个区间里断言，避免被同文件别处的「推理摘要」「模型输出」
+    /// 的「展开全文」误命中（那两块的展开是独立需求，本轮不动）。
+    fn tool_call_block() -> String {
+        let src = include_str!("think_rounds_timeline.rs");
+        let start = src.find("本轮工具调用").expect("工具调用块注释不得丢失");
+        let end = src
+            .find("折叠态的轮次概览")
+            .expect("折叠态概览注释不得丢失");
+        assert!(start < end, "工具调用块应在折叠态概览之前");
+        src[start..end].to_string()
+    }
+
+    #[test]
+    fn tool_details_single_entry_default_collapsed() {
+        let block = tool_call_block();
+        // 单一入口：一个 details，默认不带 open（收起态）
+        assert_eq!(
+            block.matches("details {").count(),
+            1,
+            "工具调用块只应有一个折叠入口"
+        );
+        assert!(!block.contains("open: true"), "「展开详情」默认必须收起");
+        // 展开 / 收起两态文案由 group-open 变体切换
+        assert!(
+            block.contains("\"展开详情\""),
+            "收起态入口文案应为「展开详情」"
+        );
+        assert!(block.contains("\"收起详情\""), "展开态文案应为「收起详情」");
+        assert!(block.contains("group-open:hidden"));
+        assert!(block.contains("group-open:inline"));
+        // 收起态不再保留旧的「入参 / 结果 / 展开全文」三块入口
+        assert!(
+            !block.contains("\"展开全文\""),
+            "旧「展开全文」入口应已收进「展开详情」"
+        );
+        assert!(!block.contains(
+            "summary { class: \"cursor-pointer text-[11px] text-base-content/50\", \"入参\" }"
+        ));
+    }
+
+    #[test]
+    fn tool_details_expands_arguments_and_full_result() {
+        let block = tool_call_block();
+        // 入参：完整 arguments 原文（不再是折叠态下可见的独立行）
+        assert!(block.contains("\"{arguments}\""));
+        // 结果：一次性给到完整 result 原文（不再先预览再「展开全文」）
+        assert!(block.contains("\"{full}\""));
+        assert!(block.contains("\"结果\""));
+        // 首行（工具名 / 状态 / call_id / 意图说明）保持现状不动
+        assert!(block.contains("\"{name}\""));
+        assert!(block.contains("tool_status_class(&status)"));
+        assert!(block.contains("title: \"{intent}\""));
+        assert!(block.contains("preview_text(&id, 24)"));
     }
 }
