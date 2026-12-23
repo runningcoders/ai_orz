@@ -46,6 +46,31 @@ const NEURAL_TAG: &str = "neural";
 /// 意图分析区块最多渲染的条目数（**条数**上限，不是 token 预算）
 const MAX_INTENT_ITEMS: usize = 10;
 
+/// 「人设自检索」引导（System 稳定前缀内，紧跟核心灵魂记忆之后、技能区之前）
+///
+/// 为什么要有这一段：soul 只是「我是谁」的骨架，关于这个个体的来历、处事旧例、
+/// 对某人的看法大多散在知识图谱里。框架**不做**主动检索——检索词与意图相关，
+/// 事前不知道搜什么——改由 Agent 在思考时按情境自己想起；本段只把
+/// 「什么时候值得搜 / 怎么搜 / 搜到什么程度」说清楚。
+///
+/// 前缀缓存：全静态常量（无时间、无会话态、无事件数据），且两阶段共用
+/// `awaken_system_part` ⇒ System 逐字节一致，不破 I1。只有 system_prompt 在时
+/// 才拼（没有 soul 就没有「自检索人设」这件事）。
+const PERSONA_RECALL_HINT: &str = "\
+【人设自检索 · 可以这样做】
+上面是你的身份与【灵魂设定】——那是「我是谁」的骨架，不是全部的你。关于你这个个体的来历、\
+处事旧例、对某人某事的看法，常常散在知识图谱里：用到时自己想起来，比每轮全量塞进来更准。
+- 什么时候值得搜（**不是每轮都搜**）：这次回应取决于「我是谁 / 我怎么处事 / 我以前怎么处理过这类事 / \
+我怎么看这个人」时——要拿主意、要表态、要判断分寸、要延续自己一贯的做法；\
+例行事务（查资料、走流程、报进度）不必专门为「人设」再搜。
+- 怎么搜：用 `search_memory` 按情境写 query（如「<你的名字> 处事原则」「对 X 的立场」「上次怎么处理 Y」）；\
+可用 tags 收窄（如 `user_context` 是你对某个人的认知），想沿关系展开用 seed_node_ids + traversal_depth；\
+命中的是摘要行——要全文用 `query_memory(ids=[...])` 按 `[...]` 内 ID 反查。
+- 搜到什么程度：**够用即止**——一两条贴得上的就回来干活，不要为了「更了解自己」反复翻；\
+搜不到就按【灵魂设定】本身行事，**不要编造**自己没沉淀过的经历或态度；\
+搜到的旧认知与【灵魂设定】冲突时，以【灵魂设定】为准（那是你现在的人格）。
+";
+
 /// 同一份 prompt 内三个区块的份额上限之和：编译期自校验（≤ 100%）
 ///
 /// 本体词表（system 前缀）、意图条目、意图摘要**同时出现在同一份 awaken prompt**
@@ -1113,11 +1138,17 @@ impl crate::models::prompt_builder::PromptBuilder for DefaultPromptBuilder {
         out.push('\n');
     }
 
-    /// Awaken 场景的 System 部分：人设 + 技能方法论 + 回复规则指引
+    /// Awaken 场景的 System 部分：人设 + 人设自检索引导 + 技能方法论 + 回复规则指引
     fn awaken_system_part(&self) -> String {
         let mut s = String::new();
         if let Some(system) = &self.system_prompt {
             s.push_str(system);
+            s.push_str("\n\n");
+            // 核心灵魂记忆（soul）拼完紧跟这段静态引导：引导 Agent 在思考中
+            // 按情境自己用 search_memory 检索「与自己个性相关」的知识节点。
+            // 放在这里而不是 User 区：soul 本身就是全静态前缀，紧挨着它语义最顺，
+            // 且与两阶段的 System 共用同一份装配（不破前缀缓存）。
+            s.push_str(PERSONA_RECALL_HINT);
             s.push_str("\n\n");
         }
         s.push_str(&self.build_skills_sections());

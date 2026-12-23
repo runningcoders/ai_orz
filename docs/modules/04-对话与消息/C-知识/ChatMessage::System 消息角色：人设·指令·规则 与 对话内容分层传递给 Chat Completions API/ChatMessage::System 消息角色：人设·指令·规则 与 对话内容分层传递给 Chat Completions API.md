@@ -25,7 +25,7 @@ source_files:
 **95a0b1bf 修复**：新增 `ChatMessage::System { content: String }` 变体 + `system()` 构造器 + `to_summary_text` 处理，PromptBuilder trait 新增 4 个构建方法（`build_initial_messages / build_sleep_initial_messages / build_summary_initial_messages / build_intent_analyze_initial_messages`）统一输出 `Vec<ChatMessage>` 而非扁平字符串。
 
 分层后的消息结构：
-- **ChatMessage::System**：人设 + 全量技能规范 + 回复规则 §0-§5（审题 SOP + 何时直接回复 + send_message 正确用途 + 闲聊豁免 + 检索空结果 + 禁止假忙）
+- **ChatMessage::System**：人设 + 【人设自检索】静态引导（2026-12-23 新增：紧跟灵魂设定，引导 Agent 按情境用 `search_memory` 检索自身人设相关的知识节点；全静态、不破前缀缓存） + 全量技能规范 + 回复规则 §0-§5（审题 SOP + 何时直接回复 + send_message 正确用途 + 闲聊豁免 + 检索空结果 + 禁止假忙）
 - **ChatMessage::User**：当前用户信息（含 user_id / 偏好）+ 历史对话 20 条 + 上下文（compaction 压缩后的近期摘要 / 长期沉淀知识图谱引用）+ 当前消息
 
 修复后首次调用模型时，System 角色以 Chat Completions API 规范传递，指令约束力显著提升，告别"Agent 误以为必须调用 send_message 才能结束任务"的心理陷阱。

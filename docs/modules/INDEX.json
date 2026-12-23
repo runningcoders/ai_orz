@@ -3,7 +3,7 @@
   "schema": 1,
   "note": "机器可读知识库索引，由 `make wiki-index` 重建，请勿手工编辑。path 相对 docs/modules/；status 只从文档显式信号推导，未标注表示需人工确认。",
   "total": 688,
-  "total_bytes": 14618373,
+  "total_bytes": 14619692,
   "modules": [
     {
       "id": "00-总览与架构",
@@ -1818,7 +1818,7 @@
           "path": "04-对话与消息/C-知识/ChatMessage::System 消息角色：人设·指令·规则 与 对话内容分层传递给 Chat Completions API/ChatMessage::System 消息角色：人设·指令·规则 与 对话内容分层传递给 Chat Completions API.md",
           "name": "ChatMessage::System 消息角色：人设·指令·规则 与 对话内容分层传递给 Chat Completions API",
           "title": "ChatMessage::System 消息角色：人设/指令/规则 与 对话内容 分层传递给 Chat Completions API",
-          "bytes": 4549
+          "bytes": 4746
         },
         {
           "tier": "C-知识",
@@ -3745,7 +3745,7 @@
           "path": "08-搜索/C-知识/PromptBuilder 工作空间与本体词表注入 + 前缀缓存优化：workspace_context, ontology_lexicon, 稳定性递减排序/PromptBuilder 工作空间与本体词表注入 + 前缀缓存优化：workspace_context, ontology_lexicon, 稳定性递减排序.md",
           "name": "PromptBuilder 工作空间与本体词表注入 + 前缀缓存优化：workspace_context, ontology_lexicon, 稳定性递减排序",
           "title": "PromptBuilder 工作空间与本体词表注入 + 前缀缓存优化：workspace_context, ontology_lexicon, 稳定性递减排序",
-          "bytes": 18978
+          "bytes": 20100
         },
         {
           "tier": "C-知识",
