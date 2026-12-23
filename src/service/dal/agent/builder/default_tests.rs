@@ -461,3 +461,80 @@ fn memory_recall_block_explains_summary_vs_raw_messages() {
     assert!(text.contains("list_messages"));
     assert!(text.contains("search_messages"));
 }
+
+/// 「人设自检索」引导：紧跟核心灵魂记忆（system_prompt）之后、回复规则之前，
+/// 且只进 System 不进 User（前缀缓存）。无 system_prompt 时不拼。
+#[test]
+fn persona_recall_hint_sits_between_soul_and_reply_rules() {
+    let mut builder = DefaultPromptBuilder {
+        system_prompt: Some("PERSONA".to_string()),
+        ..Default::default()
+    };
+    builder.skills.push(SkillPo::default());
+    builder.current_message = Some("CURRENT".to_string());
+
+    let system = builder.awaken_system_part();
+    let hint_at = system
+        .find("【人设自检索 · 可以这样做】")
+        .expect("应渲染人设自检索引导");
+    assert!(
+        hint_at > system.find("PERSONA").unwrap(),
+        "引导须在核心灵魂记忆之后"
+    );
+    assert!(
+        hint_at < system.find("【回复规则（必须严格遵守）】").unwrap(),
+        "引导须在回复规则之前"
+    );
+    assert!(
+        hint_at < system.find("§0. 先审题再回答").unwrap(),
+        "引导须在回复规则 §0 之前"
+    );
+    // 精准口径的四要素：触发条件 / 工具与用法 / 停止条件 / 不许编造；语气是「可以」
+    for anchor in [
+        "不是每轮都搜",
+        "search_memory",
+        "query_memory(ids=[...])",
+        "seed_node_ids + traversal_depth",
+        "够用即止",
+        "不要编造",
+        "以【灵魂设定】为准",
+    ] {
+        assert!(system.contains(anchor), "缺关键句「{anchor}」: {system}");
+    }
+    assert!(
+        !builder.awaken_user_part().contains("【人设自检索"),
+        "引导不得进 User 区（会破跨唤醒前缀缓存）"
+    );
+
+    // 无 system_prompt ⇒ 没有「自检索人设」这件事，不拼
+    let bare = DefaultPromptBuilder::default();
+    assert!(
+        !bare.awaken_system_part().contains("【人设自检索"),
+        "无 system_prompt 时不该出现引导段"
+    );
+}
+
+/// 新增段是静态常量：awaken / 意图分析两阶段的 System 逐字节一致（I1 不变量），
+/// 且同一份 builder 连拼两次不变（无时变值）。
+#[test]
+fn persona_recall_hint_keeps_two_phase_system_identical() {
+    let mut builder = DefaultPromptBuilder {
+        system_prompt: Some("PERSONA".to_string()),
+        ..Default::default()
+    };
+    builder.current_message = Some("CURRENT".to_string());
+
+    let base = builder.awaken_system_part();
+    let awaken = builder.build_initial_messages();
+    let intent = builder.build_intent_analyze_initial_messages();
+    for (label, messages) in [("awaken", &awaken), ("intent", &intent)] {
+        match &messages[0] {
+            ChatMessage::System { content } => {
+                assert_eq!(content, &base, "{label} 的 System 必须与 base 逐字节一致");
+                assert!(content.contains("【人设自检索"), "{label} 缺引导段");
+            }
+            _ => panic!("{label} 首条必须是 System"),
+        }
+    }
+    assert_eq!(base, builder.awaken_system_part(), "引导段须为静态常量");
+}
