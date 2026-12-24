@@ -69,6 +69,8 @@ pub enum EventTopic {
     EmailInboundMessage,
     /// `lark.inbound.message`
     LarkInboundMessage,
+    /// `lark.bot.added`（飞书机器人进群 im.chat.member.bot.added_v1）
+    LarkBotAdded,
     /// `wechat.inbound.message`
     WechatInboundMessage,
     /// `federation.outbound`
@@ -119,6 +121,7 @@ impl EventTopic {
         EventTopic::OrganizationChanged,
         EventTopic::EmailInboundMessage,
         EventTopic::LarkInboundMessage,
+        EventTopic::LarkBotAdded,
         EventTopic::WechatInboundMessage,
         EventTopic::FederationOutbound,
         EventTopic::FederationInboundSendTask,
@@ -158,6 +161,7 @@ impl EventTopic {
             EventTopic::OrganizationChanged => "organization.changed",
             EventTopic::EmailInboundMessage => "email.inbound.message",
             EventTopic::LarkInboundMessage => "lark.inbound.message",
+            EventTopic::LarkBotAdded => "lark.bot.added",
             EventTopic::WechatInboundMessage => "wechat.inbound.message",
             EventTopic::FederationOutbound => "federation.outbound",
             EventTopic::FederationInboundSendTask => "federation.inbound.send_task",
@@ -197,6 +201,7 @@ impl EventTopic {
             "organization.changed" => Some(EventTopic::OrganizationChanged),
             "email.inbound.message" => Some(EventTopic::EmailInboundMessage),
             "lark.inbound.message" => Some(EventTopic::LarkInboundMessage),
+            "lark.bot.added" => Some(EventTopic::LarkBotAdded),
             "wechat.inbound.message" => Some(EventTopic::WechatInboundMessage),
             "federation.outbound" => Some(EventTopic::FederationOutbound),
             "federation.inbound.send_task" => Some(EventTopic::FederationInboundSendTask),
@@ -307,6 +312,7 @@ mod tests {
             "federation.inbound.send_task"
         );
         assert_eq!(EventTopic::A2aPollRequested.as_str(), "a2a.poll.requested");
+        assert_eq!(EventTopic::LarkBotAdded.as_str(), "lark.bot.added");
         // 命名收敛：禁止回退到下划线旧串
         assert_eq!(
             EventTopic::TaskStatusChanged.as_str(),

@@ -951,6 +951,63 @@ impl LarkDalImpl {
             );
         }
     }
+
+    /// 机器人进群事件建档：机器人被拉进群即落一条群会话记录（`chat_type = "group"`）
+    ///
+    /// 与入站消息共用 bind_conversation 的 upsert（零新增 SQL），但**只新建、
+    /// 不覆盖**：已有活绑定（含专属渠道绑定）一律原样保留 —— 入群事件不是用户
+    /// 绑定动作，不能把会话改绑到通用渠道。
+    ///
+    /// 返回 `true` = 本次新落一条绑定；`false` = 入参为空 / 已有活绑定 /
+    /// 找不到可用渠道（含 lark_listen_inbound = false 与只有专属渠道的情形）。
+    pub async fn bind_bot_added_conversation(
+        &self,
+        ctx: RequestContext,
+        app_id: &str,
+        tenant_key: &str,
+        chat_id: &str,
+    ) -> Result<bool> {
+        let chat_id = chat_id.trim();
+        if chat_id.is_empty() || app_id.is_empty() {
+            log_info!(
+                "lark bot added conversation skipped: empty chat_id or app_id (app_id={})",
+                app_id
+            );
+            return Ok(false);
+        }
+        // 已有活绑定不覆盖：防入群事件把已绑定的会话（含专属渠道绑定）改绑到通用渠道
+        if self
+            .find_channel_by_conversation(ctx.clone(), app_id, tenant_key, chat_id)
+            .await?
+            .is_some()
+        {
+            log_info!(
+                "lark bot added conversation skipped: already bound (app_id={} tenant={} chat_id={})",
+                app_id,
+                tenant_key,
+                chat_id
+            );
+            return Ok(false);
+        }
+        let Some(channel) = self.find_channel_by_app_id(ctx.clone(), app_id).await? else {
+            log_info!(
+                "lark bot added conversation skipped: no available channel (app_id={} chat_id={})",
+                app_id,
+                chat_id
+            );
+            return Ok(false);
+        };
+        self.bind_conversation(ctx, app_id, tenant_key, chat_id, &channel, "group")
+            .await;
+        log_info!(
+            "lark bot added conversation bound: app_id={} tenant={} chat_id={} channel_id={}",
+            app_id,
+            tenant_key,
+            chat_id,
+            channel.po.id
+        );
+        Ok(true)
+    }
 }
 
 /// 入站项目归属：会话绑定优先，为空才回退渠道 scope_project（纯函数便于测试）

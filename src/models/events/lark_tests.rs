@@ -391,3 +391,47 @@ fn test_parse_audio_key() {
     let blank_event: LarkMessageEvent = serde_json::from_str(&blank).unwrap();
     assert_eq!(blank_event.parse_audio_key(), None);
 }
+
+/// 机器人进群事件：JSON → LarkBotAddedEvent → AOP 信封（id/kind/order_key/created_at）
+#[test]
+fn test_lark_bot_added_inbound_event_semantics() {
+    use crate::pkg::aop::Event;
+    const BOT_ADDED_EVENT: &str = r#"{
+        "schema": "2.0",
+        "header": {
+            "event_id": "evt_bot_added",
+            "event_type": "im.chat.member.bot.added_v1",
+            "create_time": "1700000000123",
+            "tenant_key": "tenant_xxx",
+            "app_id": "cli_xxx"
+        },
+        "event": {
+            "chat_id": "oc_group_1",
+            "operator_id": {"open_id": "ou_op", "user_id": "uid", "union_id": "un"}
+        }
+    }"#;
+    let inner: LarkBotAddedEvent = serde_json::from_str(BOT_ADDED_EVENT).unwrap();
+    assert_eq!(inner.header.event_type, "im.chat.member.bot.added_v1");
+    assert_eq!(inner.event.chat_id, "oc_group_1");
+    assert_eq!(
+        inner
+            .event
+            .operator_id
+            .as_ref()
+            .and_then(|v| v.get("open_id"))
+            .and_then(serde_json::Value::as_str),
+        Some("ou_op")
+    );
+
+    let aop_event = LarkBotAddedInboundEvent::new("cli_x", inner);
+    assert_eq!(aop_event.kind(), common::enums::EventTopic::LarkBotAdded);
+    assert_eq!(aop_event.id(), "cli_x:evt_bot_added");
+    assert_eq!(aop_event.order_key(), "cli_x");
+    assert_eq!(aop_event.created_at(), 1700000000123);
+
+    // Value 往返（AOP 队列以 serde_json::Value 传输）
+    let value = serde_json::to_value(&aop_event).unwrap();
+    let back: LarkBotAddedInboundEvent = serde_json::from_value(value).unwrap();
+    assert_eq!(back.id(), "cli_x:evt_bot_added");
+    assert_eq!(back.event.event.chat_id, "oc_group_1");
+}

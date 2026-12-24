@@ -1,6 +1,7 @@
 //! 飞书事件订阅类型定义（AOP 事件统一目录）
 //!
-//! 覆盖 `im.message.receive_v1` 事件结构（P2P 私信场景）与 AOP 入站事件信封。
+//! 覆盖 `im.message.receive_v1` 事件结构（P2P 私信场景）与 AOP 入站事件信封；
+//! 另覆盖 `im.chat.member.bot.added_v1`（机器人进群）。
 //! 事件类型为纯数据（serde DTO + Event impl），归属 models 层；
 //! DAO 侧长连接 adapter 只负责收帧解析后 publish，消费在 `consumer/lark_inbound`。
 //! 字段参考：https://open.feishu.cn/document/event/im.message.receive_v1
@@ -271,6 +272,90 @@ impl LarkInboundEvent {
 impl crate::pkg::aop::Event for LarkInboundEvent {
     fn kind(&self) -> common::enums::EventTopic {
         common::enums::EventTopic::LarkInboundMessage
+    }
+
+    fn id(&self) -> &str {
+        if self.aop_id.is_empty() {
+            &self.event.header.event_id
+        } else {
+            &self.aop_id
+        }
+    }
+
+    fn order_key(&self) -> &str {
+        // 同应用内按到达顺序串行处理；不同应用并行
+        &self.app_id
+    }
+
+    fn created_at(&self) -> i64 {
+        self.event.header.create_time.parse().unwrap_or(0)
+    }
+}
+
+// ==================== 机器人进群事件（im.chat.member.bot.added_v1） ====================
+
+/// `im.chat.member.bot.added_v1` 事件顶层包装（机器人被拉进群）
+///
+/// 事件体只有 `chat_id` 与 `operator_id`（无 sender / message），与消息事件不同构；
+/// 处理链也不走入站消息语义（不经过 adapt_inbound / 群触发门禁）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LarkBotAddedEvent {
+    /// schema 版本
+    #[serde(default)]
+    pub schema: String,
+    /// 事件头
+    pub header: LarkEventHeader,
+    /// 事件数据
+    pub event: LarkBotAddedEventData,
+}
+
+/// 机器人进群事件体
+///
+/// 飞书只推给被拉进群的那个 bot，事件体不含被加入 bot 的 open_id。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LarkBotAddedEventData {
+    /// 群会话 ID（`oc_xxx`）
+    ///
+    /// 缺字段 → 空串（**不**让解析失败）：由消费侧「空 chat_id → 跳过并 ACK」，
+    /// 否则服务端 3 秒重推会形成刷屏。
+    #[serde(default)]
+    pub chat_id: String,
+    /// 操作者 ID（事件体为对象 `{open_id,user_id,union_id}`；宽松接住，只留痕不判断）
+    #[serde(default)]
+    pub operator_id: Option<Value>,
+}
+
+/// 飞书机器人进群事件（AOP 信封）
+///
+/// 形制与 [`LarkInboundEvent`] 逐字对齐：DAO 侧长连接 adapter 收到
+/// `im.chat.member.bot.added_v1` 后 publish，由 `consumer/lark_bot_added` 异步消费。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LarkBotAddedInboundEvent {
+    /// 事件归属的飞书应用（多应用路由依据）
+    pub app_id: String,
+    /// 飞书原始事件
+    pub event: LarkBotAddedEvent,
+    /// AOP 事件去重键：`{app_id}:{event_id}`（私有字段 + 统一经 [`Self::new`] 构造）
+    #[serde(default)]
+    aop_id: String,
+}
+
+impl LarkBotAddedInboundEvent {
+    /// 构造机器人进群事件信封（自动填充按应用隔离的 AOP 去重键）
+    pub fn new(app_id: impl Into<String>, event: LarkBotAddedEvent) -> Self {
+        let app_id = app_id.into();
+        let aop_id = format!("{}:{}", app_id, event.header.event_id);
+        Self {
+            app_id,
+            event,
+            aop_id,
+        }
+    }
+}
+
+impl crate::pkg::aop::Event for LarkBotAddedInboundEvent {
+    fn kind(&self) -> common::enums::EventTopic {
+        common::enums::EventTopic::LarkBotAdded
     }
 
     fn id(&self) -> &str {

@@ -3,7 +3,7 @@
   "schema": 1,
   "note": "机器可读知识库索引，由 `make wiki-index` 重建，请勿手工编辑。path 相对 docs/modules/；status 只从文档显式信号推导，未标注表示需人工确认。",
   "total": 688,
-  "total_bytes": 14622833,
+  "total_bytes": 14625298,
   "modules": [
     {
       "id": "00-总览与架构",
@@ -1832,7 +1832,7 @@
           "path": "04-对话与消息/C-知识/WebSocket 与 SSE.md",
           "name": "WebSocket 与 SSE",
           "title": "WebSocket 与 SSE",
-          "bytes": 15293
+          "bytes": 15427
         },
         {
           "tier": "C-知识",
@@ -1902,7 +1902,7 @@
           "path": "04-对话与消息/C-知识/消息渠道适配器.md",
           "name": "消息渠道适配器",
           "title": "消息渠道适配器",
-          "bytes": 33875
+          "bytes": 35337
         },
         {
           "tier": "C-知识",
@@ -3999,7 +3999,7 @@
           "path": "09-统计与监控/C-知识/Lark P2P WS 私信入站：身份凭证引用解析 + app_id 聚合 WS + open_id 自动映射 + LarkWsMetrics 健康指标/Lark P2P WS 私信入站：身份凭证引用解析 + app_id 聚合 WS + open_id 自动映射 + LarkWsMetrics 健康指标.md",
           "name": "Lark P2P WS 私信入站：身份凭证引用解析 + app_id 聚合 WS + open_id 自动映射 + LarkWsMetrics 健康指标",
           "title": "Lark P2P WS 私信入站（凭证引用解析 + 多渠道按 app_id 聚合 + 用户身份自动映射 + 健康指标）",
-          "bytes": 14187
+          "bytes": 14379
         },
         {
           "tier": "C-知识",
@@ -4059,7 +4059,7 @@
           "path": "10-异步基建(AOP)/A-设计/aop_producer_consumer_contract_design.md",
           "name": "aop_producer_consumer_contract_design",
           "title": "AOP 生产者-消费者契约重构设计",
-          "bytes": 83831,
+          "bytes": 84170,
           "status": "现行",
           "scope": [
             "common/src/api/system.rs",
@@ -4193,7 +4193,7 @@
           "path": "10-异步基建(AOP)/C-知识/事件生产者.md",
           "name": "事件生产者",
           "title": "事件生产者",
-          "bytes": 22483
+          "bytes": 22652
         },
         {
           "tier": "C-知识",
@@ -4340,7 +4340,7 @@
           "path": "10-异步基建(AOP)/C-知识/生产者消费者模式.md",
           "name": "生产者消费者模式",
           "title": "生产者消费者模式",
-          "bytes": 24140
+          "bytes": 24309
         },
         {
           "tier": "C-知识",

@@ -50,7 +50,7 @@ source_files:
 **(a) Lark WebSocket 连接层（dao/lark/ws.rs + LarkWsTokenSource）**：
 - 每个飞书 app（app_id 唯一）一条独立的 WS 连接。心跳/自动重连（指数退避：1s、2s、4s、8s、16s、30s 封顶）由 dao 层内部处理。
 - **LarkWsTokenSource**：WS 握手时需要短期 tenant_access_token（2 小时过期）；因为重连会反复需要新 token，`LarkWsTokenSource` 把 http:reqwest::Client + token_caches（Arc<RwLock<HashMap<String, SharedTokenCache>>》 + app_id + app_secret 打包，实现 `WsTokenSource::ws_token()` 接口；重连时内部刷新 token，上层完全无感。
-- 订阅事件：连接建立后调 `im.message.receive_v1`（私信接收）订阅；其他事件（加入群、卡片按钮等）暂不启用（按需后续增加）。
+- 订阅事件：连接建立后调 `im.message.receive_v1`（私信接收）订阅；**2026-12-24 起另接 `im.chat.member.bot.added_v1`（机器人进群）** → `lark.bot.added` → 落群会话记录（其余事件如卡片按钮等仍暂不启用；需在飞书开发者后台「事件与回调」订阅该事件 + `im:chat:readonly` 才能收群名）。
 - 指标上报：每条连接内部维护计数 reconnect_count、last_ping_latency_ms、inbound_message_count。
 
 **(b) LarkMessageChannelDal 入站管理（MessageInboundAdapter 实现）**：
