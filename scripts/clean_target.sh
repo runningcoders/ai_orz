@@ -66,9 +66,12 @@ has_target() {
     }
 }
 
-# macOS 用 stat -f，Linux 用 stat -c
+# Linux（GNU coreutils）用 stat -c，macOS（BSD）用 stat -f —— 必须先 -c 后 -f：
+# GNU 的 `stat -f` 是「看文件系统信息」而不是取 mtime：它把 %m 当路径、往 stdout 打一整块
+# `File: "/path"` 且退出码非 0；回退前的输出已混进 last → `$((now - last))` 在 set -u 下
+# 把 `File:` 当变量名 → unbound variable → 脚本 exit 1（Linux 上 stale GC 因此从未真正执行）。
 file_mtime() {
-    stat -f %m "$1" 2>/dev/null || stat -c %Y "$1" 2>/dev/null || echo 0
+    stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null || echo 0
 }
 
 # 短时间内重复编译不必重扫；dry-run 与 slim 不受节流影响
@@ -78,6 +81,8 @@ throttled() {
     local now last
     now=$(date +%s)
     last=$(file_mtime "$STAMP")
+    # 数值护栏：last 非纯数字（stat 吐出异常杂质）→ 当作「没有节流记录」，宁可多扫一遍也不炸脚本
+    case "$last" in '' | *[!0-9]*) return 1 ;; esac
     [ "$((now - last))" -lt "$MIN_INTERVAL" ]
 }
 
