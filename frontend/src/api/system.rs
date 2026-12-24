@@ -7,8 +7,8 @@ pub use common::api::{
     AopStatsDistributionItem, AopStatsDistributionResponse, AopStatsOverviewResponse,
     AopStatsTimeSeriesPoint, AopStatsTimeSeriesResponse, BackupInfo, CleanupToolLogsRequest,
     CleanupToolLogsResponse, EventDetailResponse, EventSummaryResponse, GetWorkspaceMetricsRequest,
-    HealthMetricsResponse, LogEntry, QueryLogsResponse, QueueStatsResponse, ToolLogStorageResponse,
-    WechatPollChannelMetrics, WorkspaceMetricsResponse,
+    HealthMetricsResponse, LogEntry, QueryLogsResponse, QueueStatsResponse, TaskIdResponse,
+    ToolLogStorageResponse, WechatPollChannelMetrics, WorkspaceMetricsResponse,
 };
 
 use super::{
@@ -161,8 +161,12 @@ pub async fn list_backups() -> Result<Vec<BackupInfo>, ApiError> {
     api_get_or_default("/api/v1/system/backups").await
 }
 
-/// 创建新备份，返回其元信息
-pub async fn create_backup() -> Result<BackupInfo, ApiError> {
+/// 创建新备份（异步后台任务，返回 task_id）
+///
+/// 接口只负责登记任务并立刻返回；进度与结果走
+/// `GET /api/v1/system/tasks/{task_id}/progress` 轮询
+/// （`crate::api::background_task::get_task_progress`）。
+pub async fn create_backup() -> Result<TaskIdResponse, ApiError> {
     let body = serde_json::json!({});
     api_post("/api/v1/system/backups", &body).await
 }
