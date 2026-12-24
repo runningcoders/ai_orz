@@ -229,7 +229,7 @@ end
 - 协议要点
   - 通过 HTTP 获取 WS 端点 URL，建立连接。
   - 每 30 秒发送 {"type":"ping"}，等待 {"type":"pong"}。
-  - 下行消息 type 包括 event、pong、close，仅处理 im.message.receive_v1 事件。
+  - 下行消息 type 包括 event、pong、close，处理 im.message.receive_v1（入站消息）与 im.chat.member.bot.added_v1（机器人进群 → `lark.bot.added`）两类事件，其余 event 类型归 Ignored 并 ACK。
 - 状态管理
   - WsState 包含心跳任务句柄、接收任务句柄与关闭信号。
   - stop_event_loop 发送关闭信号并等待任务退出。

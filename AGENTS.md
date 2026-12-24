@@ -27,7 +27,7 @@
 | 🔌 外部 Agent | A2A 协议 Client/Server + 异步回调 |
 | 🔎 搜索 | FTS5 + 向量 + 图谱三位一体混合搜索 |
 | 📊 统计监控 | DuckDB 五维统计 + 运行时观测 + 系统健康仪表盘 |
-| 🚀 异步基建 | AOP 事件中心 + 22 个消费者注册（10 Async / 12 Sync）+ cron 定时触发器 |
+| 🚀 异步基建 | AOP 事件中心 + 23 个消费者注册（11 Async / 12 Sync）+ cron 定时触发器 |
 | 🎨 前端 | Dioxus 46 路由 + HUD Canvas + Markdown/Mermaid 全链路 |
 | 🎙️ 语音五官 | ASR（一次性 / SSE 流式）+ TTS 流式下行 + WebSocket 通话会话 |
 | 🧩 反射模式 | 策略脚本化（Rhai）+ 四档决策阶梯 + 批量帧协议 + 对局变量注入 |

@@ -92,6 +92,7 @@ related: []
 | `tool_exec_stats` | `agent.tool.executed` | Sync | — | [tool_exec_stats_consumer.rs](src/consumer/tool_exec_stats_consumer.rs#L34-L40) |
 | `task_event` | `task.status.changed` | Async | 1 | [task_event_consumer.rs](src/consumer/task_event_consumer.rs#L44-L50) |
 | `lark_inbound` | `lark.inbound.message` | Async | 1 | [lark_inbound.rs](src/consumer/lark_inbound.rs#L34-L41) |
+| `lark_bot_added` | `lark.bot.added` | Async | 1 | [lark_bot_added.rs](src/consumer/lark_bot_added.rs#L31-L44) |
 | `wechat_inbound` | `wechat.inbound.message` | Async | 1 | [wechat_inbound.rs](src/consumer/wechat_inbound.rs#L33-L40) |
 | `email_inbound` | `email.inbound.message` | Async | 1 | [email_inbound.rs](src/consumer/email_inbound.rs#L34-L41) |
 | `federation_inbound_task` | `federation.inbound.send_task` | Async | 1 | [federation_inbound_task.rs](src/consumer/federation_inbound_task.rs#L42-L49) |
@@ -369,6 +370,7 @@ pub enum EventTopic {
     OrganizationChanged,        // organization.changed
     EmailInboundMessage,        // email.inbound.message
     LarkInboundMessage,         // lark.inbound.message
+    LarkBotAdded,               // lark.bot.added（2026-12-24 增）
     WechatInboundMessage,       // wechat.inbound.message
     FederationOutbound,         // federation.outbound
     FederationInboundSendTask,  // federation.inbound.send_task
@@ -765,6 +767,7 @@ pub struct A2aPollRequestedEvent { pub agent_id: String, pub event_id: String, p
 | `FederationInboundSendTask` | federation_inbound_task | Async(1) | 待定 | 待定 |
 | `FederationInboundOther` | **无** | — | ❌ | ❌ |
 | `LarkInboundMessage` | lark_inbound | Async(1) | **飞书 DAL 单例自身** | ✅（无游标可推进 → `on_consumed` 仅留痕；`on_failed` 判 `Discard`，修 P6。§7.3-3） |
+| `LarkBotAdded` | lark_bot_added | Async(1) | ❌（无 Producer；`notify_producer` 未声明） | ❌（`on_failed` 留痕缺；无游标可推进） |
 | `WechatInboundMessage` | wechat_inbound | Async(1) | **微信 DAL 单例自身** | ✅（推进 opaque 游标，修 P2） |
 | `EmailInboundMessage` | email_inbound | Async(1) | **邮件 DAL 单例自身** | ✅（推进 `last_uid`，修 P2） |
 | `A2aPollRequested` | **a2a_poll** | Async(1) | `A2aPollingProducer`（**只认领**，执行已搬进消费者；§7.3-2） | ❌ |
