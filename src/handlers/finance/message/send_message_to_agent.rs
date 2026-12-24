@@ -297,4 +297,109 @@ mod tests {
             "拒绝时必须零新增消息（不能落一条 status=4 的失败记录）"
         );
     }
+
+    /// B 判据（话题继承）：用户消息唤醒态（caller_type=User、agent_id=A、trigger=M）下
+    /// 调 send_message_to_agent 且不传 reply_to_id → 落库 reply_to_id == M、
+    /// root_id 沿 M 的链、thread_id / chat_id 继承 M 的群与话题。
+    /// 改前必红：旧门闩 `caller_role() != Agent` 在 User 唤醒态直接 return None
+    /// → reply_to_id=None、root_id=自身，对照断言 line「reply_to_id」即失败。
+    #[sqlx::test]
+    async fn user_wakeup_auto_anchors_trigger_and_inherits_thread(pool: sqlx::SqlitePool) {
+        use crate::models::agent::AgentPo;
+        use crate::models::file::FileMeta;
+        use crate::models::message::{Message, MessagePo};
+        use common::enums::{CallerType, MessageRole};
+        init_full_service();
+        let ctx = test_ctx(pool);
+
+        const AGENT: &str = "__reply_anchor_agent_e2e";
+        const TRIGGER: &str = "msg_reply_anchor_trigger";
+        const CHAIN_ROOT: &str = "root_reply_anchor_chain";
+
+        let mut po = AgentPo::new(
+            "reply-anchor-agent".to_string(),
+            vec!["assistant".to_string()],
+            "reply anchor test".to_string(),
+            vec!["chat".to_string()],
+            "soul".to_string(),
+            "provider-stub".to_string(),
+            ctx.uid(),
+        );
+        po.id = AGENT.to_string();
+        crate::service::dao::agent::dao()
+            .insert(ctx.clone(), &po)
+            .await
+            .expect("insert agent");
+
+        // trigger 消息 M：飞书入站话题消息（thread_id / chat_id 有值、链根是更早的父消息）
+        let mut trigger_po = MessagePo::new(
+            TRIGGER.to_string(),
+            None,
+            None,
+            "user-1".to_string(),
+            AGENT.to_string(),
+            MessageRole::User,
+            MessageRole::Agent,
+            MessageType::Text,
+            "在话题里 @你 帮我转达".to_string(),
+            None,
+            FileMeta::default(),
+            None,
+            Some(CHAIN_ROOT.to_string()),
+            None,
+            "user-1".to_string(),
+        );
+        trigger_po.thread_id = Some("omt_reply_anchor".to_string());
+        trigger_po.chat_id = Some("oc_reply_anchor".to_string());
+        crate::service::dal::message::dal()
+            .save_message(ctx.clone(), &Message::from_po(trigger_po))
+            .await
+            .expect("save trigger message");
+
+        // 运行态槽：get(agent_id) 必须有值（get 不自动建槽）→ enter_reflex 造槽，末尾 remove 清场
+        let mgr = crate::pkg::agent_runtime_state::AgentRuntimeStateManager::global();
+        mgr.remove(AGENT);
+        mgr.enter_reflex(AGENT, None, None);
+        assert!(mgr.get(AGENT).is_some(), "状态槽必须就位");
+
+        let wake_ctx = ctx
+            .to_builder()
+            .caller_type(CallerType::User)
+            .agent_id(AGENT)
+            .trigger_message_id(TRIGGER)
+            .build();
+        let mut params = params_for(Some(AGENT));
+        params.reply_to_id = None;
+        let resp = send_message_to_agent(wake_ctx, params)
+            .await
+            .expect("用户唤醒态发消息应成功");
+
+        let saved = message::domain()
+            .management()
+            .get_by_id(ctx.clone(), &resp.message_id)
+            .await
+            .expect("读回落库消息")
+            .expect("消息必须落库");
+        assert_eq!(
+            saved.po.reply_to_id.as_deref(),
+            Some(TRIGGER),
+            "不传 reply_to_id 时必须自动挂 trigger 锚点"
+        );
+        assert_eq!(
+            saved.po.root_id.as_deref(),
+            Some(CHAIN_ROOT),
+            "root_id 必须沿 trigger 的链"
+        );
+        assert_eq!(
+            saved.po.thread_id.as_deref(),
+            Some("omt_reply_anchor"),
+            "thread_id 必须继承 trigger 的话题"
+        );
+        assert_eq!(
+            saved.po.chat_id.as_deref(),
+            Some("oc_reply_anchor"),
+            "chat_id 必须继承 trigger 的群"
+        );
+        mgr.remove(AGENT);
+    }
 }
