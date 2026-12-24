@@ -41,7 +41,10 @@ pub use federation::{
     FEDERATION_CMD_RESPONSE, FEDERATION_CMD_SEND_TASK, FederationFrame, FederationInboundEvent,
     FederationOutboundEvent,
 };
-pub use lark::{LarkInboundEvent, LarkMessageEvent, LarkTextContent};
+pub use lark::{
+    LarkBotAddedEvent, LarkBotAddedEventData, LarkBotAddedInboundEvent, LarkInboundEvent,
+    LarkMessageEvent, LarkTextContent,
+};
 pub use memory_terms::{MemoryTermsWrittenEvent, WrittenTerm};
 pub use message::MessageCreatedEvent;
 pub use organization::OrganizationChangedEvent;

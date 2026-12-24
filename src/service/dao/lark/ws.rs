@@ -29,7 +29,9 @@ use serde::Deserialize;
 
 use super::LarkAppCredentials;
 use super::pbbp2::{self, ConnConfigError, Frame, error_code, header_key, msg_type};
-use crate::models::events::{LarkInboundEvent, LarkMessageEvent};
+use crate::models::events::{
+    LarkBotAddedEvent, LarkBotAddedInboundEvent, LarkInboundEvent, LarkMessageEvent,
+};
 use crate::pkg::RequestContext;
 use crate::pkg::ws::{
     FrameAction, FrameOutcome, Heartbeat, ReconnectPolicy, WsClientAdapter, WsFrame, WsOutFrame,
@@ -60,6 +62,8 @@ const DEFAULT_RECONNECT_NONCE_SECS: u64 = 30;
 const LOG_BODY_LIMIT: usize = 512;
 /// 订阅的事件类型（本轮只处理私信文本）
 const EVENT_TYPE_MESSAGE: &str = "im.message.receive_v1";
+/// 订阅的事件类型：机器人被拉进群（`im.chat.member.bot.added_v1`）
+const EVENT_TYPE_BOT_ADDED: &str = "im.chat.member.bot.added_v1";
 
 // ==================== 对外类型（生命周期部分由 pkg::ws 提供） ====================
 
@@ -341,6 +345,8 @@ struct LarkEventProbeHeader {
 enum EventPayload {
     /// 订阅的消息事件（完整解析成功，publish；Box 避免大枚举变体）
     Message(Box<LarkMessageEvent>),
+    /// 订阅的机器人进群事件（完整解析成功，publish；Box 避免大枚举变体）
+    BotAdded(Box<LarkBotAddedEvent>),
     /// 合法但未订阅的事件（ACK 后跳过，避免服务端持续重推）
     Ignored {
         event_id: String,
@@ -358,15 +364,18 @@ fn parse_event_payload(bytes: &[u8]) -> std::result::Result<EventPayload, serde_
     if probe.header.event_type.trim().is_empty() {
         return Err(serde::de::Error::custom("header.event_type is empty"));
     }
-    if probe.header.event_type != EVENT_TYPE_MESSAGE {
-        return Ok(EventPayload::Ignored {
+    match probe.header.event_type.as_str() {
+        EVENT_TYPE_MESSAGE => Ok(EventPayload::Message(Box::new(serde_json::from_slice(
+            bytes,
+        )?))),
+        EVENT_TYPE_BOT_ADDED => Ok(EventPayload::BotAdded(Box::new(serde_json::from_slice(
+            bytes,
+        )?))),
+        _ => Ok(EventPayload::Ignored {
             event_id: probe.header.event_id,
             event_type: probe.header.event_type,
-        });
+        }),
     }
-    Ok(EventPayload::Message(Box::new(serde_json::from_slice(
-        bytes,
-    )?)))
 }
 
 /// 取连接地址 + 服务端下发的连接参数
@@ -557,6 +566,19 @@ impl LarkWsAdapter {
         // 完整解析必须限定在订阅事件内，否则合法事件会被误报为坏帧且服务端持续重推。
         let event = match parse_event_payload(&bytes) {
             Ok(EventPayload::Message(event)) => event,
+            Ok(EventPayload::BotAdded(event)) => {
+                log_info!(
+                    "lark ws received bot added event: id={} type={} chat_id={} message_id={}",
+                    event.header.event_id,
+                    event.header.event_type,
+                    event.event.chat_id,
+                    message_id
+                );
+                let aop_event = LarkBotAddedInboundEvent::new(self.app_id.clone(), *event);
+                let ctx = RequestContext::new_system();
+                crate::pkg::aop::registry().publish(&ctx, aop_event).await;
+                return FrameOutcome::cont().with_reply(self.ack_reply(frame, 200, started));
+            }
             Ok(EventPayload::Ignored {
                 event_id,
                 event_type,

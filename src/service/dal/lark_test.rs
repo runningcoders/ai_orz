@@ -675,3 +675,319 @@ async fn adapt_lark_identity_matches_sender_then_falls_back_to_channel_owner(poo
     assert_eq!(adapted.from_id, "user-alice");
     assert_eq!(adapted.to_agent_id.as_deref(), Some("agent-general"));
 }
+
+// ==================== 机器人进群建档（bind_bot_added_conversation） ====================
+
+/// 桩 LarkDao：只有 get_chat_name 返回预设值，其余 11 个方法 unimplemented!()
+///
+/// 必须用桩：真实 LarkDaoHttpImpl::get_chat_name 会真发 HTTPS 到 open.feishu.cn，
+/// 测试不许依赖外网 / 超时。
+struct StubLarkDao {
+    chat_name: Option<String>,
+}
+
+#[async_trait::async_trait]
+impl crate::service::dao::lark::LarkDao for StubLarkDao {
+    async fn push(
+        &self,
+        _ctx: RequestContext,
+        _message: &crate::models::message::Message,
+        _channel: &MessageChannel,
+        _credentials: &crate::service::dao::lark::LarkAppCredentials,
+        _reply: Option<&crate::service::dao::lark::LarkReply>,
+        _attachments: &[crate::models::outbound_media::OutboundAttachment],
+    ) -> common::error::Result<Option<String>> {
+        unimplemented!()
+    }
+
+    async fn add_reaction(
+        &self,
+        _ctx: RequestContext,
+        _credentials: &crate::service::dao::lark::LarkAppCredentials,
+        _message_id: &str,
+        _emoji_type: &str,
+    ) -> common::error::Result<()> {
+        unimplemented!()
+    }
+
+    async fn get_bot_open_id(
+        &self,
+        _credentials: &crate::service::dao::lark::LarkAppCredentials,
+    ) -> common::error::Result<Option<String>> {
+        unimplemented!()
+    }
+
+    async fn get_chat_name(
+        &self,
+        _credentials: &crate::service::dao::lark::LarkAppCredentials,
+        _chat_id: &str,
+    ) -> common::error::Result<Option<String>> {
+        Ok(self.chat_name.clone())
+    }
+
+    async fn download_image_resource(
+        &self,
+        _ctx: RequestContext,
+        _credentials: &crate::service::dao::lark::LarkAppCredentials,
+        _message_id: &str,
+        _file_key: &str,
+    ) -> common::error::Result<crate::service::dao::lark::LarkImageResource> {
+        unimplemented!()
+    }
+
+    async fn download_audio_resource(
+        &self,
+        _ctx: RequestContext,
+        _credentials: &crate::service::dao::lark::LarkAppCredentials,
+        _message_id: &str,
+        _file_key: &str,
+    ) -> common::error::Result<crate::service::dao::lark::LarkImageResource> {
+        unimplemented!()
+    }
+
+    async fn test_connection(
+        &self,
+        _ctx: RequestContext,
+        _credentials: &crate::service::dao::lark::LarkAppCredentials,
+    ) -> common::error::Result<()> {
+        unimplemented!()
+    }
+
+    async fn start_event_listener(
+        &self,
+        _credentials: crate::service::dao::lark::LarkAppCredentials,
+    ) -> common::error::Result<()> {
+        unimplemented!()
+    }
+
+    async fn stop_event_listener(&self, _app_id: &str) -> common::error::Result<()> {
+        unimplemented!()
+    }
+
+    async fn stop_all_event_listeners(&self) -> common::error::Result<()> {
+        unimplemented!()
+    }
+
+    async fn is_listening(&self, _app_id: &str) -> bool {
+        unimplemented!()
+    }
+
+    async fn listener_stats(&self) -> common::api::LarkWsMetrics {
+        unimplemented!()
+    }
+}
+
+/// 用桩 LarkDao 构造 dal（其余依赖走真实测试库上的单例，数据随 sqlx::test 隔离）
+fn stub_dal(chat_name: Option<&str>) -> std::sync::Arc<crate::service::dal::lark::LarkDalImpl> {
+    crate::service::dal::lark::new_with_credential_dao(
+        crate::service::dal::message_channel::dal(),
+        std::sync::Arc::new(StubLarkDao {
+            chat_name: chat_name.map(str::to_string),
+        }),
+        crate::service::dao::user_credential::dao(),
+        crate::service::dao::message::dao(),
+    )
+}
+
+/// T1 入群事件 → 群会话记录出现：选通用渠道（专属渠道不参与），群名走桩、project_id 留空
+#[sqlx::test]
+async fn bind_bot_added_conversation_creates_group_conversation(pool: SqlitePool) {
+    let ctx = init_env(pool).await;
+    let base_dal = crate::service::dal::message_channel::dal();
+    let dal = stub_dal(Some("入群测试群"));
+
+    seed_lark_user(&ctx, "user-bot", "cli_app_bot", "secret-bot").await;
+    let mut general = lark_channel("lark-general-bot", "user-bot", Some("cred-user-bot"), None);
+    general.po.config_json.0.lark_listen_inbound = Some(true);
+    let mut personal = lark_channel(
+        "lark-personal-bot",
+        "user-bot",
+        Some("cred-user-bot"),
+        Some("ou_someone"),
+    );
+    personal.po.config_json.0.lark_listen_inbound = Some(true);
+    base_dal
+        .create_channel(ctx.clone(), &general)
+        .await
+        .unwrap();
+    base_dal
+        .create_channel(ctx.clone(), &personal)
+        .await
+        .unwrap();
+
+    let created = dal
+        .bind_bot_added_conversation(ctx.clone(), "cli_app_bot", "tenant_x", "oc_group_1")
+        .await
+        .unwrap();
+    assert!(created, "入群事件应新建群会话记录");
+
+    let binding = crate::service::dao::message_channel_conversation::new()
+        .find_binding(
+            ctx.clone(),
+            ChannelType::Lark,
+            "cli_app_bot",
+            "tenant_x",
+            "oc_group_1",
+        )
+        .await
+        .unwrap()
+        .expect("入群事件应落一条群会话记录");
+    assert_eq!(binding.channel_id, "lark-general-bot");
+    assert_eq!(binding.chat_type, "group");
+    assert_eq!(binding.display_name.as_deref(), Some("入群测试群"));
+    assert!(binding.project_id.is_none());
+}
+
+/// T2 找不到渠道 / 开关关 → 不留记录：只有专属渠道、lark_listen_inbound=false、未知 app
+#[sqlx::test]
+async fn bind_bot_added_conversation_skips_without_available_channel(pool: SqlitePool) {
+    let ctx = init_env(pool).await;
+    let base_dal = crate::service::dal::message_channel::dal();
+    let dal = stub_dal(Some("入群测试群"));
+
+    seed_lark_user(&ctx, "user-personal", "cli_app_personal", "secret-p").await;
+    seed_lark_user(&ctx, "user-off", "cli_app_off", "secret-o").await;
+
+    let personal = lark_channel(
+        "lark-personal-only",
+        "user-personal",
+        Some("cred-user-personal"),
+        Some("ou_only"),
+    );
+    base_dal
+        .create_channel(ctx.clone(), &personal)
+        .await
+        .unwrap();
+    let mut off = lark_channel("lark-listen-off", "user-off", Some("cred-user-off"), None);
+    off.po.config_json.0.lark_listen_inbound = Some(false);
+    base_dal.create_channel(ctx.clone(), &off).await.unwrap();
+
+    let conv_dao = crate::service::dao::message_channel_conversation::new();
+    for (app_id, chat_id) in [
+        ("cli_app_personal", "oc_group_personal"),
+        ("cli_app_off", "oc_group_off"),
+        ("cli_app_unknown", "oc_group_unknown"),
+    ] {
+        let created = dal
+            .bind_bot_added_conversation(ctx.clone(), app_id, "tenant_x", chat_id)
+            .await
+            .unwrap();
+        assert!(!created, "app {app_id} 不应建档");
+        let binding = conv_dao
+            .find_binding(ctx.clone(), ChannelType::Lark, app_id, "tenant_x", chat_id)
+            .await
+            .unwrap();
+        assert!(binding.is_none(), "app {app_id} 不应留下会话记录");
+    }
+
+    // 空 chat_id → Ok(false)，不落库
+    let created = dal
+        .bind_bot_added_conversation(ctx.clone(), "cli_app_personal", "tenant_x", "   ")
+        .await
+        .unwrap();
+    assert!(!created);
+}
+
+/// T3 重投幂等 + 不覆盖既有绑定：第二次 Ok(false)、count == 1、id 不变；既有活绑定保持原渠道
+#[sqlx::test]
+async fn bind_bot_added_conversation_is_idempotent_and_never_overwrites(pool: SqlitePool) {
+    let ctx = init_env(pool).await;
+    let base_dal = crate::service::dal::message_channel::dal();
+    let dal = stub_dal(Some("入群测试群"));
+
+    seed_lark_user(&ctx, "user-bot", "cli_app_bot", "secret-bot").await;
+    let mut general = lark_channel("lark-general-bot", "user-bot", Some("cred-user-bot"), None);
+    general.po.config_json.0.lark_listen_inbound = Some(true);
+    let other = lark_channel(
+        "lark-other-bound",
+        "user-bot",
+        Some("cred-user-bot"),
+        Some("ou_owner"),
+    );
+    base_dal
+        .create_channel(ctx.clone(), &general)
+        .await
+        .unwrap();
+    base_dal.create_channel(ctx.clone(), &other).await.unwrap();
+
+    let conv_dao = crate::service::dao::message_channel_conversation::new();
+
+    // 首次：建档
+    assert!(
+        dal.bind_bot_added_conversation(ctx.clone(), "cli_app_bot", "tenant_x", "oc_group_idem")
+            .await
+            .unwrap()
+    );
+    let first = conv_dao
+        .find_binding(
+            ctx.clone(),
+            ChannelType::Lark,
+            "cli_app_bot",
+            "tenant_x",
+            "oc_group_idem",
+        )
+        .await
+        .unwrap()
+        .expect("首绑应有记录");
+    assert_eq!(first.channel_id, "lark-general-bot");
+
+    // 同参数重投 → Ok(false)，id 不变，该渠道只有 1 条绑定
+    assert!(
+        !dal.bind_bot_added_conversation(ctx.clone(), "cli_app_bot", "tenant_x", "oc_group_idem")
+            .await
+            .unwrap()
+    );
+    let second = conv_dao
+        .find_binding(
+            ctx.clone(),
+            ChannelType::Lark,
+            "cli_app_bot",
+            "tenant_x",
+            "oc_group_idem",
+        )
+        .await
+        .unwrap()
+        .expect("重投后记录仍在");
+    assert_eq!(second.id, first.id);
+    assert_eq!(
+        conv_dao
+            .count_by_channel(ctx.clone(), "lark-general-bot")
+            .await
+            .unwrap(),
+        1
+    );
+
+    // 既有活绑定指向另一渠道：入群事件不覆盖
+    let now = chrono::Utc::now().timestamp_millis();
+    let existing = crate::models::message_channel_conversation::MessageChannelConversationPo {
+        id: common::new_id!(MessageChannelConversation),
+        channel_type: ChannelType::Lark,
+        external_app_id: "cli_app_bot".to_string(),
+        external_tenant_key: "tenant_x".to_string(),
+        external_chat_id: "oc_group_bound".to_string(),
+        channel_id: "lark-other-bound".to_string(),
+        project_id: None,
+        chat_type: "group".to_string(),
+        display_name: Some("已绑群".to_string()),
+        created_at: now,
+        updated_at: now,
+    };
+    conv_dao.upsert(ctx.clone(), &existing).await.unwrap();
+    assert!(
+        !dal.bind_bot_added_conversation(ctx.clone(), "cli_app_bot", "tenant_x", "oc_group_bound")
+            .await
+            .unwrap()
+    );
+    let kept = conv_dao
+        .find_binding(
+            ctx.clone(),
+            ChannelType::Lark,
+            "cli_app_bot",
+            "tenant_x",
+            "oc_group_bound",
+        )
+        .await
+        .unwrap()
+        .expect("既有绑定仍在");
+    assert_eq!(kept.channel_id, "lark-other-bound");
+}

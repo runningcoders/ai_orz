@@ -7,6 +7,7 @@ pub mod federation_directory;
 pub mod federation_inbound_task;
 pub mod federation_ws_outbound;
 pub mod focus_live_consumer;
+pub mod lark_bot_added;
 pub mod lark_inbound;
 pub mod message;
 pub mod message_route_policy;
@@ -131,6 +132,10 @@ pub async fn init() -> Result<()> {
     // 飞书入站消息（iLink 之前的 WS 长连事件）：适配走 message domain 门面，
     // 投递回调经中台取用，consumer 不再持有渠道 DAL
     aop::registry().register_consumer(Arc::new(lark_inbound::LarkInboundConsumer::new()))?;
+
+    // 飞书机器人进群事件（im.chat.member.bot.added_v1）：被拉进群即落群会话记录，
+    // 不走入站消息语义（不经过 adapt_inbound / 群触发门禁）
+    aop::registry().register_consumer(Arc::new(lark_bot_added::LarkBotAddedConsumer::new()))?;
 
     // 微信入站消息（iLink 长轮询事件）：同上
     aop::registry().register_consumer(Arc::new(wechat_inbound::WechatInboundConsumer::new()))?;

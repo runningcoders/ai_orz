@@ -308,6 +308,7 @@ fn reaction_event_classified_as_ignored() {
             assert_eq!(event_type, "im.message.reaction.created_v1");
         }
         EventPayload::Message(_) => panic!("reaction event must not be parsed as a message"),
+        EventPayload::BotAdded(_) => panic!("reaction event must not be parsed as bot added"),
     }
 }
 
@@ -322,6 +323,7 @@ fn subscribed_message_event_fully_parsed() {
             assert_eq!(event.parse_text().as_deref(), Some("hi"));
         }
         EventPayload::Ignored { .. } => panic!("subscribed event must not be ignored"),
+        EventPayload::BotAdded(_) => panic!("message event must not be parsed as bot added"),
     }
 }
 
@@ -347,4 +349,74 @@ fn payload_without_header_errors() {
 fn empty_event_type_errors() {
     let body = br#"{"header":{"event_id":"evt-3","event_type":""},"event":{}}"#;
     assert!(parse_event_payload(body).is_err());
+}
+
+/// 机器人进群事件：按 header.event_type 分流到 BotAdded，并完整解析 chat_id / operator_id
+#[test]
+fn bot_added_event_classified_as_bot_added() {
+    let body = br#"{"schema":"2.0","header":{"event_id":"evt-bot-1","event_type":"im.chat.member.bot.added_v1","create_time":"1795001004597","app_id":"cli_x","tenant_key":"tenant_x"},"event":{"chat_id":"oc_group_1","operator_id":{"open_id":"ou_op","user_id":null,"union_id":null}}}"#;
+    match parse_event_payload(body).expect("bot added event should parse") {
+        EventPayload::BotAdded(event) => {
+            assert_eq!(event.header.event_type, EVENT_TYPE_BOT_ADDED);
+            assert_eq!(event.event.chat_id, "oc_group_1");
+            assert_eq!(
+                event
+                    .event
+                    .operator_id
+                    .as_ref()
+                    .and_then(|v| v.get("open_id"))
+                    .and_then(serde_json::Value::as_str),
+                Some("ou_op")
+            );
+        }
+        EventPayload::Message(_) => panic!("bot added event must not be parsed as a message"),
+        EventPayload::Ignored { .. } => panic!("bot added event must not be ignored"),
+    }
+}
+
+/// 缺 chat_id 仍可解析（空串，由消费侧跳过并 ACK —— 否则服务端 3s 重推刷屏）；
+/// 真坏帧（缺 header）仍 Err 不 ACK
+#[test]
+fn bot_added_event_missing_chat_id_still_parses() {
+    let body = br#"{"header":{"event_id":"evt-bot-2","event_type":"im.chat.member.bot.added_v1","create_time":"1"},"event":{}}"#;
+    match parse_event_payload(body).expect("missing chat_id must not fail") {
+        EventPayload::BotAdded(event) => {
+            assert_eq!(event.event.chat_id, "");
+            assert!(event.event.operator_id.is_none());
+        }
+        other => panic!("expected BotAdded, got {other:?}"),
+    }
+    assert!(parse_event_payload(br#"{"event":{"chat_id":"oc_1"}}"#).is_err());
+}
+
+/// handle_data 的 BotAdded 分支同样回 ACK（无订阅者时 publish 早退，安全）
+#[tokio::test]
+async fn bot_added_event_handle_data_acks() {
+    // handle_data 内 RequestContext::new_system() 取全局 storage → 先初始化测试 storage
+    crate::pkg::storage::test_support::init_for_test().await;
+    let adapter = test_adapter();
+    let payload = br#"{"schema":"2.0","header":{"event_id":"evt-bot-ack","event_type":"im.chat.member.bot.added_v1","create_time":"1795001004597","app_id":"cli_x","tenant_key":"tenant_x"},"event":{"chat_id":"oc_group_ack","operator_id":{"open_id":"ou_op"}}}"#;
+    let frame = Frame {
+        seq_id: 1,
+        log_id: 1,
+        service: 1,
+        method: pbbp2::frame_type::DATA,
+        headers: vec![pbbp2::Header {
+            key: header_key::TYPE.to_string(),
+            value: msg_type::EVENT.to_string(),
+        }],
+        payload_encoding: "json".to_string(),
+        payload_type: "event".to_string(),
+        payload: payload.to_vec(),
+        log_id_new: String::new(),
+    };
+    let out = adapter
+        .on_message(WsFrame::Binary(frame.encode_to_vec()))
+        .await;
+    assert_eq!(out.replies.len(), 1, "bot added event must be ACKed");
+    let Some(WsOutFrame::Binary(bytes)) = out.replies.first() else {
+        panic!("expected binary ack frame");
+    };
+    let ack = Frame::decode(bytes.as_slice()).expect("decode ack");
+    assert_eq!(ack.payload_text(), Some(r#"{"code":200}"#));
 }
