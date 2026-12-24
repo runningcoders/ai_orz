@@ -1,6 +1,7 @@
 //! Backup 管理 HTTP 接口
 //! 按方法粒度拆分，每个方法单独一个文件。
 
+pub mod backup_create_task;
 pub mod create_backup;
 pub mod delete_backup;
 pub mod list_backups;

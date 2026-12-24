@@ -1025,14 +1025,16 @@ pub enum CrossChannelProject {
 /// 跨渠道「群 ↔ 项目」读时派生的唯一值裁决（纯函数，入站 / 出站共用同一份）
 ///
 /// 口径（AMan 2026-12-24）：该 chat 的**全部绑定行**（不按 chat_type 过滤）里
-/// 非空 `project_id` 去重——恰好 1 个才采信；≥2 个不同即歧义放弃（候选去重排序后
+/// 非空白 `project_id` 去重——恰好 1 个才采信；≥2 个不同即歧义放弃（候选去重排序后
 /// 随 `Ambiguous` 带回，由调用方留痕）；0 个不填。只读派生、不回写。
+/// 空串与纯空白同义（= 没有绑定项目，`trim().is_empty()` 即滤）；只滤不 trim 采信，
+/// `Unique` 里返回原样字符串。
 pub fn pick_cross_channel_project<'a>(
     projects: impl IntoIterator<Item = Option<&'a str>>,
 ) -> CrossChannelProject {
     let mut distinct: Vec<&str> = Vec::new();
     for project in projects.into_iter().flatten() {
-        if project.is_empty() || distinct.contains(&project) {
+        if project.trim().is_empty() || distinct.contains(&project) {
             continue;
         }
         distinct.push(project);
@@ -1259,6 +1261,36 @@ mod tests {
         assert_eq!(
             pick_cross_channel_project(picks.iter().copied()),
             CrossChannelProject::None
+        );
+    }
+
+    /// 跨渠道项目派生：纯空白 project_id 视同「没有绑定项目」（trim().is_empty()）→ None
+    #[test]
+    fn pick_cross_channel_project_whitespace_only_is_none() {
+        let picks = [Some(" "), Some("   "), Some("\t"), None];
+        assert_eq!(
+            pick_cross_channel_project(picks.iter().copied()),
+            CrossChannelProject::None
+        );
+    }
+
+    /// 跨渠道项目派生：["a", "  "] → 纯空白被滤 → Unique("a")（不再误判歧义）
+    #[test]
+    fn pick_cross_channel_project_whitespace_ignored_unique() {
+        let picks = [Some("a"), Some("  ")];
+        assert_eq!(
+            pick_cross_channel_project(picks.iter().copied()),
+            CrossChannelProject::Unique("a".to_string())
+        );
+    }
+
+    /// 跨渠道项目派生：["a", "  ", "b"] → 纯空白被滤 → Ambiguous[a, b]
+    #[test]
+    fn pick_cross_channel_project_whitespace_ignored_ambiguous() {
+        let picks = [Some("a"), Some("  "), Some("b")];
+        assert_eq!(
+            pick_cross_channel_project(picks.iter().copied()),
+            CrossChannelProject::Ambiguous(vec!["a".to_string(), "b".to_string()])
         );
     }
 }

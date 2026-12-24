@@ -193,7 +193,8 @@ impl MessageDomainImpl {
     /// 的专属渠道），投影则直接跳过。渠道未绑 Agent 视为通用渠道，维持原行为。
     ///
     /// 只认 `chat_type=group` 的绑定（项目语义是「群」，私聊会话不参与）。
-    /// 查询失败只 `log_info!`，继续尝试下一级目标，不阻断出站主流程。
+    /// 查询失败只 `log_warn!`，继续尝试下一级目标，不阻断出站主流程。
+    /// layer2 与 layer3 共用同一份按 `chat_id` 查到的绑定行（只查一次）。
     ///
     /// 1. `has_reply_source`：引用回复已由 `reply_target` 确定落点，不另选群；
     /// 2. `source_chat_id`（消息自带 / 沿消息链继承的群上下文）：按 `chat_id` 反查
@@ -218,14 +219,16 @@ impl MessageDomainImpl {
         if has_reply_source {
             return None;
         }
-        // 来源群优先：群聊协作由入站群上下文驱动，不再依赖手动绑项目。
-        // 同群多 app 各有一条会话绑定，按渠道归属挑出本 Agent 的 bot。
-        if let Some(chat_id) = source_chat_id.filter(|id| !id.is_empty()) {
-            // layer2（来源群）只按 chat_id + 本组织活跃渠道反查：出站消息没有
-            // tenant_key、channel_type 未知 → 两个维度传 None；org 维度用
-            // ctx.organization_id() 收窄到本组织（DAO 侧 JOIN 渠道表；测试 ctx 无
-            // organization_id 时为 None = 不过滤该维度）。
-            match self
+        // 按 chat_id 查会话绑定只查一次：layer2（来源群）与 L3（跨渠道项目派生）的
+        // 查询参数此前完全相同（channel_type=None、tenant_key=None、
+        // org=ctx.organization_id()），共用同一份 bindings。
+        // - source_chat_id 为 None / 空 → 两者都不查（保持原样）；
+        // - 查询 Err → 这里 log_warn 一次并当 None：layer2 不命中 → L3 不填 →
+        //   走下方 project_id 分支。旧实现在 L3 会再查一次「碰运气」，复用完这次
+        //   重试消失（明知的、可接受的收敛）。
+        let chat_id = source_chat_id.filter(|id| !id.is_empty());
+        let chat_bindings = match chat_id {
+            Some(chat_id) => match self
                 .message_channel_dal
                 .list_conversations_by_chat_id(
                     ctx.clone(),
@@ -236,94 +239,79 @@ impl MessageDomainImpl {
                 )
                 .await
             {
-                Ok(bindings) => {
-                    for target in bindings {
-                        if target.chat_type() != "group" || target.chat_id().is_empty() {
-                            continue;
-                        }
-                        let channel_id = target.channel_id();
-                        let channel = match self
-                            .message_channel_dal
-                            .get_channel(ctx.clone(), channel_id)
-                            .await
-                        {
-                            Ok(Some(channel)) => channel,
-                            _ => continue,
-                        };
-                        if channel.status() != ChannelStatus::Active
-                            || channel
-                                .agent_id()
-                                .is_some_and(|a| Some(a) != sender_agent_id)
-                        {
-                            continue;
-                        }
-                        return Some((channel_id.to_string(), target.chat_id().to_string()));
-                    }
-                }
+                Ok(bindings) => Some(bindings),
                 Err(e) => {
                     log_warn!(
                         ctx,
                         "resolve_outbound_group_target",
                         error = ?e,
-                        "查询来源群绑定失败，降级项目绑定群"
+                        "按 chat_id 查询会话绑定失败：来源群与跨渠道项目派生均不命中"
                     );
+                    None
                 }
+            },
+            None => None,
+        };
+        // 来源群优先：群聊协作由入站群上下文驱动，不再依赖手动绑项目。
+        // 同群多 app 各有一条会话绑定，按渠道归属挑出本 Agent 的 bot。
+        if let Some(bindings) = chat_bindings.as_deref() {
+            for target in bindings {
+                if target.chat_type() != "group" || target.chat_id().is_empty() {
+                    continue;
+                }
+                let channel_id = target.channel_id();
+                let channel = match self
+                    .message_channel_dal
+                    .get_channel(ctx.clone(), channel_id)
+                    .await
+                {
+                    Ok(Some(channel)) => channel,
+                    _ => continue,
+                };
+                if channel.status() != ChannelStatus::Active
+                    || channel
+                        .agent_id()
+                        .is_some_and(|a| Some(a) != sender_agent_id)
+                {
+                    continue;
+                }
+                return Some((channel_id.to_string(), target.chat_id().to_string()));
             }
         }
         // 跨渠道项目派生（读时派生，不回写）：消息/上下文没带 project_id 时，
-        // 用来源 chat_id 反查该群的全部绑定行——非空 project_id 去重后恰好 1 个才
-        // 采信；≥2 个不同 → 歧义放弃，0 个 / 查询失败 → 不填，沿用下方「无项目 →
-        // 降级私聊」。出站消息没有 tenant_key（传 None）、channel_type 未知（传 None），
-        // 靠 DAO 侧 JOIN 渠道表的 org_id + Active 约束收窄到本组织的活跃渠道。
+        // 用来源 chat_id 反查该群的全部绑定行（复用上方同一份 bindings，不再二次查询）
+        // ——非空 project_id 去重后恰好 1 个才采信；≥2 个不同 → 歧义放弃，0 个 /
+        // 查询失败 → 不填，沿用下方「无项目 → 降级私聊」。出站消息没有 tenant_key
+        // （传 None）、channel_type 未知（传 None），靠 DAO 侧 JOIN 渠道表的
+        // org_id + Active 约束收窄到本组织的活跃渠道。
         let project_id = match project_id.filter(|id| !id.is_empty()) {
             Some(id) => Some(id.to_string()),
             None => {
-                let chat_id = source_chat_id.filter(|id| !id.is_empty())?;
-                match self
-                    .message_channel_dal
-                    .list_conversations_by_chat_id(
-                        ctx.clone(),
-                        chat_id,
-                        None,
-                        None,
-                        ctx.organization_id().map(String::as_str),
-                    )
-                    .await
-                {
-                    Ok(bindings) => {
-                        match pick_cross_channel_project(bindings.iter().map(|b| b.project_id())) {
-                            CrossChannelProject::Unique(id) => {
-                                log_info!(
-                                    ctx,
-                                    "resolve_outbound_group_target",
-                                    "跨渠道项目派生采信: chat_id={} project_id={}",
-                                    chat_id,
-                                    id
-                                );
-                                Some(id)
-                            }
-                            CrossChannelProject::Ambiguous(candidates) => {
-                                log_warn!(
-                                    ctx,
-                                    "resolve_outbound_group_target",
-                                    "跨渠道项目派生歧义，不填: chat_id={} candidates={:?}",
-                                    chat_id,
-                                    candidates
-                                );
-                                None
-                            }
-                            CrossChannelProject::None => None,
-                        }
+                // chat_id 为空 → 无派生依据；chat_bindings 为 None（查询失败）→ 不填。
+                let chat_id = chat_id?;
+                let bindings = chat_bindings.as_deref()?;
+                match pick_cross_channel_project(bindings.iter().map(|b| b.project_id())) {
+                    CrossChannelProject::Unique(id) => {
+                        log_info!(
+                            ctx,
+                            "resolve_outbound_group_target",
+                            "跨渠道项目派生采信: chat_id={} project_id={}",
+                            chat_id,
+                            id
+                        );
+                        Some(id)
                     }
-                    Err(e) => {
+                    CrossChannelProject::Ambiguous(candidates) => {
                         log_warn!(
                             ctx,
                             "resolve_outbound_group_target",
-                            error = ?e,
-                            "跨渠道项目派生查询失败，不填"
+                            "跨渠道项目派生歧义，不填: chat_id={} candidates={:?}",
+                            chat_id,
+                            candidates
                         );
                         None
                     }
+                    CrossChannelProject::None => None,
                 }
             }
         };
