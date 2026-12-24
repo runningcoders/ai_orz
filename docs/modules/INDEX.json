@@ -3,7 +3,7 @@
   "schema": 1,
   "note": "机器可读知识库索引，由 `make wiki-index` 重建，请勿手工编辑。path 相对 docs/modules/；status 只从文档显式信号推导，未标注表示需人工确认。",
   "total": 688,
-  "total_bytes": 14620560,
+  "total_bytes": 14622833,
   "modules": [
     {
       "id": "00-总览与架构",
@@ -5001,7 +5001,7 @@
           "path": "11-前端应用/C-知识/消息与工作区页面.md",
           "name": "消息与工作区页面",
           "title": "消息与工作区页面",
-          "bytes": 29198
+          "bytes": 31471
         },
         {
           "tier": "C-知识",
