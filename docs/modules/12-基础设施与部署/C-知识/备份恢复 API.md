@@ -73,8 +73,8 @@ DAL --> FS["文件系统<br/>base_data_path/backups/*"]
   - 通过 BackupManager 暴露 create/list/delete/generate_restore_script
 - DAL（持久化与归档）
   - 基于文件系统实现 BackupDalFsImpl
-  - 使用 tar.gz 归档数据目录，排除 backups/ 与 logs/
-  - 使用 _index.json 维护备份元信息（版本号、时间戳、文件名、大小、MD5）
+  - 使用 tar.gz 归档数据目录，排除顶层 backups/ 与 logs/，以及 users/<任意>/Library 整棵（缓存大树）
+  - 使用 _index.json 维护备份元信息（版本号、时间戳、文件名、大小、MD5）；MD5 落 `.md5` sidecar 文件（rebuild_index 读它，不算全量 MD5）
   - 支持重建索引（防御性）
 
 章节来源
@@ -100,13 +100,17 @@ Note over C,F : 创建备份
 C->>R : POST /api/v1/system/backups
 R->>H : create_backup_handler
 H->>H : check_super_admin()
-H->>D : create_backup(ctx)
-D->>L : create_backup(ctx)
-L->>F : 读取 base_data_path, 写入 backups/*.tar.gz
-L->>F : 更新 _index.json
-L-->>D : BackupInfo
-D-->>H : BackupInfo
-H-->>C : 200 OK + BackupInfo
+H->>H : list_progress_by_type(BackupCreate) 有 Pending/Running → 409
+H->>H : registry().register(BackupCreateTask)
+H-->>C : 200 OK + TaskIdResponse{task_id}
+Note over C,F : 后台任务（spawn_blocking）
+H->>D : backup_manager().create_backup(ctx, progress)
+D->>L : create_backup(ctx, progress)
+L->>F : 读 base_data_path → 写 <file>.tmp → rename 成 *.tar.gz
+L->>F : 算 MD5 → 写 <file>.md5 sidecar → 原子写 _index.json
+L-->>D : BackupInfo（task.result）
+C->>R : GET /api/v1/system/tasks/{task_id}/progress
+R-->>C : TaskProgressSnapshot（3 步 + 已处理文件数 + result）
 Note over C,F : 获取恢复脚本
 C->>R : POST /api/v1/system/backups/{version}/restore
 R->>H : restore_backup_handler
@@ -144,18 +148,21 @@ H-->>C : 200 text/plain + 脚本
 - 方法：POST
 - URL：/api/v1/system/backups
 - 请求体：无业务字段（当前实现不接收参数）
-- 成功响应：200 OK，返回备份元信息对象
+- 成功响应：200 OK，返回 `TaskIdResponse { task_id }`（异步任务：tar+gzip 在后台任务里跑）
 - 失败响应：
   - 403 Forbidden：非 SuperAdmin
-  - 500 Internal：IO 或序列化异常
-  - 404 ResourceNotFound：若后续扩展中引用不存在资源
+  - 409 Conflict：已有 Pending / Running 的备份创建任务（task_type=backup_create），或备份/删除互斥锁被占用
+  - 500 Internal：注册任务失败
+- 进度查询：GET /api/v1/system/tasks/{task_id}/progress → TaskProgressSnapshot
+  - task_type=`backup_create`，total_steps=3（打包 → 算 MD5 → 写索引）
+  - step_message 追加「（已处理 N 个文件）」；result 为 BackupInfo JSON（Completed 时）
 
-响应体字段（BackupInfo）
+任务结果字段（BackupInfo，Completed 后出现在 snapshot.result）
 - version：u64，单调递增的版本号
 - timestamp：string，ISO8601 时间戳
 - file_name：string，归档文件名，形如 v{N}_YYYYMMDD_HHMMSS.tar.gz
 - size_bytes：u64，归档文件大小
-- md5：string，归档文件的 MD5（十六进制小写）
+- md5：string，归档文件的 MD5（十六进制小写，另有 `<file_name>.md5` sidecar）
 
 示例请求
 - 方法：POST
@@ -163,9 +170,15 @@ H-->>C : 200 text/plain + 脚本
 - 头部：Authorization: Bearer <token>
 - 主体：空
 
-示例响应
+示例响应（POST 返回任务 ID，轮询取结果）
 - 状态码：200
 - 主体：
+  {
+    "task_id": "1766000000000000001"
+  }
+
+轮询 GET /api/v1/system/tasks/{task_id}/progress 完成时：
+- status=Completed，result：
   {
     "version": 1,
     "timestamp": "2026-07-17T15:30:00+00:00",
@@ -288,10 +301,11 @@ DAL --> FS["文件系统"]
 - [src/service/dal/backup.rs:70-84](src/service/dal/backup.rs#L70-L84)
 
 ## 性能与容量建议
-- 归档范围：包含 base_data_path 下除 backups/ 与 logs/ 外的全部数据；大目录归档耗时与磁盘 I/O 成正比
-- 并发限制：避免同时触发多次创建备份，防止 IO 竞争导致超时或损坏
+- 归档范围：包含 base_data_path 下除顶层 backups/ 与 logs/ 以及 users/<任意>/Library 整棵以外的数据；大目录归档耗时与磁盘 I/O 成正比
+- 并发限制：BACKUP_OP_LOCK（tokio Mutex）create/delete 入口 try_lock，拿不到即 409；另有任务级互斥（Pending/Running 的 backup_create 任务存在 → 409）
+- 超时：AI_ORZ_BACKUP_TIMEOUT_SECS（默认 1800）；deadline 到点 → 任务 Failed，error 含 timeout
 - 存储规划：确保 backups/ 所在分区有足够空间；定期清理旧版本归档
-- 索引重建：当 _index.json 缺失或损坏时，系统会扫描 backups/ 重建索引，可能带来额外 IO
+- 索引重建：当 _index.json 缺失或损坏时，系统会扫描 backups/ 重建索引（md5 读 `.md5` sidecar，缺失为空串，不做全量 MD5）
 
 章节来源
 - [src/service/dal/backup.rs:100-152](src/service/dal/backup.rs#L100-L152)
@@ -301,6 +315,8 @@ DAL --> FS["文件系统"]
 ## 故障排查指南
 - 403 Forbidden：确认当前用户角色为 SuperAdmin；检查路由层与 handler 内权限校验
 - 404 ResourceNotFound：确认 version 存在且未被删除；检查 _index.json 是否完整
+- 409 Conflict：有备份任务在跑（等它完成）或备份/删除互斥锁被占用（稍后重试）
+- 任务 Failed：看 snapshot.error；超时调 AI_ORZ_BACKUP_TIMEOUT_SECS
 - 500 Internal：检查文件系统权限、磁盘空间、tar.gz 写入与 MD5 计算过程
 - 恢复脚本无效：确认已停止服务后再执行；核对 data_dir 与备份文件路径
 
