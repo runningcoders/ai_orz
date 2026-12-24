@@ -216,6 +216,7 @@ pub fn SystemTasks() -> Element {
                                                 "seed_save" => "Seed 导出",
                                                 "seed_load" => "Seed 导入",
                                                 "seed_apply_default" => "应用默认 Seed",
+                                                "backup_create" => "备份创建",
                                                 _ => t.task_type.as_str(),
                                             };
                                             let started_time = format_datetime_full(t.started_at);
