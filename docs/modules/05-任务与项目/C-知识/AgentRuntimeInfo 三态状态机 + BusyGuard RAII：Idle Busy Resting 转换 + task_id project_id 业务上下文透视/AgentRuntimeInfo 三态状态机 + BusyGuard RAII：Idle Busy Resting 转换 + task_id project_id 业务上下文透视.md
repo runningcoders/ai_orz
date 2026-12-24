@@ -96,6 +96,7 @@ Agent 运行时状态 = **纯内存全局单例**（`AgentRuntimeStateManager::g
 **回复锚点归属（`handlers/finance/message/mod.rs::auto_reply_to_id`）**：
 - 按 **run owner** 判定，不看 `focus`：① 显式 `reply_to_id` 优先；② 其次 `ctx.trigger_message_id()`（标准 run 由 `rebuild_context` 注入；反射 guidance worker 在 `pkg/reflex/host.rs::enqueue_guidance_impl` 按 `item.message_id` 写入本次 run 的 ctx；内部指令不写）；③ 兜底才扫通路槽，跳过 `reflex-review` / `reflex-guidance` 哨兵（`pkg::reflex::is_reflex_busy_sentinel`），焦点通路优先。
 - 双路并行时常规 run（消息 A）与反射 run（消息 B）各拿自己的 `trigger_message_id`，不会把回复挂到别人的消息线程上。
+- **门闩改认 run 执行者（2026-12-25）**：判据从 `caller_role() == Agent` 改为 **`ctx.agent_id()`（非空且非 system 哨兵 `is_system_sender`）**，状态槽 key 也用 `agent_id`（不再是 `caller_id_or_system()`）。⇒ 用户消息唤醒态（`caller_type=User/System`）调 `send_message` / `send_message_to_agent` 不传 `reply_to_id` 时也自动挂 `ctx.trigger_message_id()` 锚点（有话题进话题、没有话题走引用回复，`root_id` / `thread_id` / `chat_id` 沿原继承链）。双路不串线：`trigger 有值 → reply_anchor(trigger)`；无 trigger 且 `caller_role()==Agent` 仍扫 lane；其余不扫（`auto_reply_non_agent_caller_without_trigger_never_scans_lanes`）。
 
 **取消 / 撤回 / 反查按通路**：
 - `cancel_thinking(agent_id)` = 取消**焦点通路**（前端"当前看到的那条"）；`cancel_thinking_in(agent_id, lane)` 精确取消指定通路。
@@ -161,7 +162,7 @@ let _guard = BusyGuard::for_lane(agent_id.clone(), AgentRuntimeMode::Reflex);
 | [frontend/src/components/runtime_panel.rs](frontend/src/components/runtime_panel.rs) | 前端注意力面板 | 主路卡片（焦点通路状态/上下文三格/ThinkRuntimeCard/水位）+ 旁路 `LaneRow` 只读列表；取消只对主路；轮询 busy/有 think_runtime 3s，否则 30s |
 | [handlers/runtime_status.rs](src/handlers/hr/agent/runtime_status.rs) | 单 Agent 状态接口 | `runtime.get_runtime_status` → `runtime_dto::status_response` |
 | [handlers/runtime_list.rs](src/handlers/hr/agent/runtime_list.rs) | 列表接口 | `list_runtime_agents`（聚合口径过滤：state 任一通路忙即 busy、task/project 任一通路命中）+ 每项 `RuntimeStatusView`（顶层仍主路） |
-| [handlers/finance/message/mod.rs](src/handlers/finance/message/mod.rs) | 回复锚点归属 | `auto_reply_to_id`：显式 → `ctx.trigger_message_id()` → 兜底扫通路槽（跳过反射哨兵，焦点优先） |
+| [handlers/finance/message/mod.rs](src/handlers/finance/message/mod.rs) | 回复锚点归属 | `auto_reply_to_id`：显式 → `ctx.trigger_message_id()` → 兜底扫通路槽（跳过反射哨兵，焦点优先）；门闩认 `ctx.agent_id()`（2026-12-25 起，槽 key=agent_id） |
 | [legacy_settle/runner.rs](src/service/domain/runtime/legacy_settle/runner.rs) | 沉淀状态抢占 | `run_legacy_settle` 用 `try_set_resting`（already_resting 幂等放行）；抢不到跳过沉淀并标 `blocked` |
 | 【① Design 1】runtime_design.md | 状态机设计 | docs/modules/02-Agent运行时/A-设计/runtime_design.md |
 | 【① Design 2】thinking_task_policy_engine_design.md | 业务上下文字段归属决策 | docs/modules/02-Agent运行时/A-设计/thinking_task_policy_engine_design.md |

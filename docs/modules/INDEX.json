@@ -3,7 +3,7 @@
   "schema": 1,
   "note": "机器可读知识库索引，由 `make wiki-index` 重建，请勿手工编辑。path 相对 docs/modules/；status 只从文档显式信号推导，未标注表示需人工确认。",
   "total": 688,
-  "total_bytes": 14625298,
+  "total_bytes": 14628598,
   "modules": [
     {
       "id": "00-总览与架构",
@@ -1507,7 +1507,7 @@
           "path": "04-对话与消息/A-设计/lark_channel_integration_design.md",
           "name": "lark_channel_integration_design",
           "title": "飞书（Lark）渠道集成设计 —— 长连接协议对齐版",
-          "bytes": 11865,
+          "bytes": 12062,
           "status": "现行",
           "scope": [],
           "related": []
@@ -1895,7 +1895,7 @@
           "path": "04-对话与消息/C-知识/消息渠道管理.md",
           "name": "消息渠道管理",
           "title": "消息渠道管理（业务功能层）",
-          "bytes": 38050
+          "bytes": 40362
         },
         {
           "tier": "C-知识",
@@ -2276,7 +2276,7 @@
           "path": "05-任务与项目/C-知识/AgentRuntimeInfo 三态状态机 + BusyGuard RAII：Idle Busy Resting 转换 + task_id project_id 业务上下文透视/AgentRuntimeInfo 三态状态机 + BusyGuard RAII：Idle Busy Resting 转换 + task_id project_id 业务上下文透视.md",
           "name": "AgentRuntimeInfo 三态状态机 + BusyGuard RAII：Idle Busy Resting 转换 + task_id project_id 业务上下文透视",
           "title": "AgentRuntimeInfo 三态状态机 + BusyGuard RAII：Idle Busy Resting 转换 + task_id project_id 业务上下文透视",
-          "bytes": 27581
+          "bytes": 28372
         },
         {
           "tier": "C-知识",
