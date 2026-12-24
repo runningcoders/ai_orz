@@ -16,7 +16,7 @@ use common::error::Result;
 #[register_handler_tool(
     id = "send_message",
     name = "Send Chat Message",
-    description = "Send a chat message from the current agent to a human user (to_user_id MUST be a real user id, never another agent's id), optionally scoped with project_id, task_id, or reply_to_id to thread the reply. Returns the message_id. To message another AI agent use send_message_to_agent; to assign work to another agent use send_task_assignment_message.",
+    description = "Send a chat message from the current agent to a human user (to_user_id MUST be a real user id, never another agent's id), optionally scoped with project_id, task_id, or reply_to_id to thread the reply. Omitted project_id/task_id inherit the current call context automatically; pass them only to target a different project/task. Returns the message_id. To message another AI agent use send_message_to_agent; to assign work to another agent use send_task_assignment_message.",
     params = "common::api::SendMessageParams",
     neural,
     tags = "messaging"
@@ -36,9 +36,11 @@ pub async fn send_message(
         to_user_id: &params.to_user_id,
         content: &params.content,
         // 写路径归一化：默认会话哨兵折叠回 None（落库仍为 NULL），见
-        // `common::constants::message::DEFAULT_CONVERSATION_PROJECT_ID`
-        project_id: common::constants::message::normalize_project_id(params.project_id.as_deref()),
-        task_id: params.task_id.as_deref(),
+        // `common::constants::message::DEFAULT_CONVERSATION_PROJECT_ID`；
+        // 空串视同未填，交给投递域从 ctx 继承当前上下文。
+        project_id: common::constants::message::normalize_project_id(params.project_id.as_deref())
+            .filter(|s| !s.trim().is_empty()),
+        task_id: params.task_id.as_deref().filter(|s| !s.trim().is_empty()),
         reply_to_id: reply_to_id.as_deref(),
     };
 

@@ -141,8 +141,8 @@ impl MessageConsumer {
             return true;
         }
         // 路由唯一判据（见 `pkg::reflex::routes_to_reflex`）：全局静默（Resting）不出队；
-        // 焦点在反射且消息落在反射上下文内（无绑定归焦点接管）→ 交反射通路（道内单飞，
-        // 这里不再按 Busy 拦）；其余走常规通路，按常规通路自己的槽门禁（道内串行）。
+        // 焦点在反射且消息显式携带并匹配绑定上下文 → 交反射通路（道内单飞，这里不再
+        // 按 Busy 拦）；未声明或别的上下文走常规通路，按常规通路自己的槽门禁（道内串行）。
         if crate::pkg::reflex::routes_to_reflex(states, agent_id, project_id, task_id, binding) {
             return true;
         }
@@ -610,8 +610,8 @@ impl MessageConsumer {
 
         // ⚠️ 反射改道必须早于 try_set_busy：reflex 消息不进唤醒链，没有 BusyGuard 会清理；
         // 若先占 Busy 就永久卡住。
-        // 路由按「来源 + 上下文」：焦点在反射，且消息落在反射上下文内（或未绑定上下文的
-        // 游离消息归焦点接管）→ 反射通路快通道；其余上下文的消息 → 常规通路并行处理。
+        // 路由按「上下文」：焦点在反射且消息**显式携带并匹配**会话绑定上下文 → 反射
+        // 通路快通道；未声明上下文或别的上下文 → 常规通路并行处理（各管各的）。
         // 改道只送达触发信号、不翻终态：消息保持 Pending，等旁路真正消费时由
         // `handle_guidance` 置 `Processed`。
         {

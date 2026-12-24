@@ -9,7 +9,8 @@ use crate::components::hud::StatReadout;
 use crate::components::workspace_graph::WorkspaceView;
 use crate::hooks::use_workspace_data::WorkspaceData;
 use crate::utils::{in_project_context, is_from_me, request_scope};
-use common::api::MessageListItem;
+use common::api::{MessageListItem, TaskListItem};
+use common::enums::AssigneeType;
 
 /// Project 状态标签：转发公共映射，避免与 status.rs 各维护一份文案。
 pub fn project_status_label(status: i32) -> &'static str {
@@ -53,15 +54,106 @@ pub fn filter_active_class(current: &Option<String>, target: Option<&str>) -> &'
     if matches { "btn-active" } else { "" }
 }
 
+/// TaskDetail 视图的任务锚点状态（P0-6 三态化）。
+///
+/// 锚点由 `query_tasks` 异步回填（`workspace/mod.rs` 的锚点 effect）：
+/// - `Loading`：查询在途 → 禁发（发送按钮置灰 + placeholder「任务上下文加载中…」）
+/// - `Failed`：查询失败 → 禁发 + 重试（重发 `query_tasks`）
+/// - `Ready { .. }`：锚点已回填，且 `task_id` 与当前视图的 tid 匹配：
+///   - `project_id: Some(pid)` → 项目会话（收件人 = 项目 owner，现状 path）
+///   - `project_id: None` → **游离任务**：放行 task-only，收件人 = 任务负责人
+///
+/// 判据铁律：`Loading`（锚点尚未回填）**绝不可**当游离任务放行 ——
+/// 只有 `Ready` 且 `project_id: None` 才是游离任务。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum TaskAnchorState {
+    /// 锚点查询在途（默认态：未回填前一律按未就绪处理）
+    #[default]
+    Loading,
+    /// 锚点查询失败（可重试）
+    Failed,
+    /// 锚点已回填（`task_id` 与当前视图匹配才可用）
+    Ready {
+        task_id: String,
+        title: String,
+        project_id: Option<String>,
+        /// 任务负责人（`assignee_type == Agent` 时的 `assignee_id`；非 Agent 负责人为 None）
+        assignee_id: Option<String>,
+    },
+}
+
+impl TaskAnchorState {
+    /// 从 `query_tasks` 回填的 [`TaskListItem`] 构造 Ready 锚点。
+    ///
+    /// 收件人「谁负责就发给谁」→ 只认 Agent 负责人（`assignee_type == 1`）；
+    /// 用户负责人（`assignee_type == 0`）不是可发送对象，落 None。
+    pub fn ready_from_task(task: &TaskListItem) -> Self {
+        let assignee_id = (task.assignee_type == AssigneeType::Agent as i32
+            && !task.assignee_id.is_empty())
+        .then(|| task.assignee_id.clone());
+        TaskAnchorState::Ready {
+            task_id: task.id.clone(),
+            title: task.title.clone(),
+            project_id: task.project_id.clone(),
+            assignee_id,
+        }
+    }
+}
+
+/// TaskDetail 的锚点是否已就绪（`task_id` 必须与当前视图匹配；非 TaskDetail 视图恒 true）。
+pub fn task_anchor_ready(view: &WorkspaceView, anchor: &TaskAnchorState) -> bool {
+    match view {
+        WorkspaceView::TaskDetail(tid) => {
+            matches!(anchor, TaskAnchorState::Ready { task_id, .. } if task_id == tid)
+        }
+        _ => true,
+    }
+}
+
+/// TaskDetail 的发送闸门（锚点三态）：`Some(reason)` = 禁发 + placeholder 文案。
+///
+/// - `Loading`（锚点在途）→ 「任务上下文加载中…」
+/// - `Failed`（查询失败）→ 「任务上下文加载失败，无法发送」
+/// - `Ready` 但 `task_id` 不匹配（切任务过渡的旧锚点）→ 同 Loading 档
+/// - `Ready { project_id: None, assignee_id: None }`（游离任务但无 Agent 负责人）
+///   → 挡住：绝不发出「task-only + to_agent_id=None」的请求
+/// - 其余（`Ready` 且匹配）→ `None` 放行
+pub fn task_send_block_reason(
+    view: &WorkspaceView,
+    anchor: &TaskAnchorState,
+) -> Option<&'static str> {
+    let WorkspaceView::TaskDetail(tid) = view else {
+        return None;
+    };
+    match anchor {
+        TaskAnchorState::Loading => Some("任务上下文加载中…"),
+        TaskAnchorState::Failed => Some("任务上下文加载失败，无法发送"),
+        TaskAnchorState::Ready { task_id, .. } if task_id != tid => Some("任务上下文加载中…"),
+        TaskAnchorState::Ready {
+            project_id: None,
+            assignee_id: None,
+            ..
+        } => Some("任务无 Agent 负责人，无法发送"),
+        TaskAnchorState::Ready { .. } => None,
+    }
+}
+
 /// 根据视图计算对话上下文（project_id, task_id, to_agent_id）
 ///
-/// `task_anchor` 是 TaskDetail 专用的「(task_id, 标题, project_id)」锚点，由图数据
+/// `task_anchor` 是 TaskDetail 专用的三态锚点（`TaskAnchorState`），由图数据
 /// 异步加载后回填 —— 因为任务到项目的归属关系只有 `query_tasks` 拿得到，
 /// `WorkspaceData` 里没有。**必须用 task_id 校验**，否则切换任务时旧锚点会造成串台。
+///
+/// TaskDetail 的三种落点（P0-6）：
+/// - `Ready { project_id: Some(pid), .. }`：项目会话锚定到该任务 —— project_id 与收件人
+///   （项目 owner / PMO）都与 ProjectDetail 对齐，任务只体现在 task_id 与默认 @ 上
+/// - `Ready { project_id: None, .. }`：**游离任务** → task-only，收件人 = 任务负责人
+/// - `Loading` / `Failed` / 旧锚点不匹配：未就绪 → 不给上下文（调用方跳过消息加载，
+///   发送被 `task_send_block_reason` 闸门挡住）
 pub fn resolve_chat_context(
     view: &WorkspaceView,
     sidebar: &WorkspaceData,
-    task_anchor: Option<&(String, String, Option<String>)>,
+    task_anchor: &TaskAnchorState,
 ) -> (Option<String>, Option<String>, Option<String>) {
     match view {
         WorkspaceView::Global => (None, None, None),
@@ -74,23 +166,29 @@ pub fn resolve_chat_context(
             (Some(pid.clone()), None, to_agent_id)
         }
         WorkspaceView::AgentDetail(aid) => (None, None, Some(aid.clone())),
-        WorkspaceView::TaskDetail(tid) => {
-            // 任务视图 = 项目会话锚定到该任务：project_id 与收件人（项目 owner / PMO）
-            // 都与 ProjectDetail 对齐，任务只体现在 task_id 与默认 @ 上。
-            // 锚点未就绪时返回 None —— 调用方据此跳过消息加载，等锚点回填后重跑，
-            // 避免先拉一次全组织消息再被覆盖（会闪一下别的会话）。
-            let pid = task_anchor
-                .filter(|(anchor_tid, _, _)| anchor_tid == tid)
-                .and_then(|(_, _, pid)| pid.clone());
-            let to_agent_id = pid.as_deref().and_then(|pid| {
-                sidebar
+        WorkspaceView::TaskDetail(tid) => match task_anchor {
+            TaskAnchorState::Ready {
+                task_id,
+                project_id: Some(pid),
+                ..
+            } if task_id == tid => {
+                let to_agent_id = sidebar
                     .projects
                     .iter()
-                    .find(|p| p.id == pid)
-                    .and_then(|p| p.owner_agent_id.clone())
-            });
-            (pid, Some(tid.clone()), to_agent_id)
-        }
+                    .find(|p| &p.id == pid)
+                    .and_then(|p| p.owner_agent_id.clone());
+                (Some(pid.clone()), Some(tid.clone()), to_agent_id)
+            }
+            // 游离任务（锚点已回填且 pid=None）：task-only，收件人 = 任务负责人
+            TaskAnchorState::Ready {
+                task_id,
+                project_id: None,
+                assignee_id,
+                ..
+            } if task_id == tid => (None, Some(tid.clone()), assignee_id.clone()),
+            // Loading / Failed / 旧锚点不匹配 → 未就绪：不解析收件人
+            _ => (None, Some(tid.clone()), None),
+        },
     }
 }
 
@@ -216,6 +314,16 @@ pub fn reflex_target_from_query(query: &Option<String>) -> Option<String> {
         .as_deref()
         .and_then(|raw| raw.strip_prefix("reflex:"))
         .map(str::to_string)
+}
+
+/// 发送瞬间的「是否专注场景」判定（P0-3：由 `view` 路由 query 同步派生）。
+///
+/// 不再经 `focus_scene_agent` 信号（它由 `use_effect` 后置赋值 → 进专注第一帧可能仍
+/// 为 None，被判成「不在专注」而走 view_pid/view_tid 的无上下文分支）。
+/// 口径与旧判据一致：`reflex:` 入口，且对话对象（`aid`）就是该场景主体
+/// （席位聚焦到别的 Agent 时不算专注）。
+pub fn in_focus_scene_for_send(view_query: &Option<String>, aid: Option<&str>) -> bool {
+    reflex_target_from_query(view_query).is_some_and(|target| aid == Some(target.as_str()))
 }
 
 /// 入口场景：**由入口 URL 前缀唯一决定**，不从视图位置推断。
@@ -583,5 +691,191 @@ mod tests {
         ));
         // ⑥ 兜底：场景带主体但视图没有主体 → 不显示（不猜主体）
         assert!(!voice_panel_visible(EntryScene::Focus, Some("a1"), None));
+    }
+    // ── P0-6：TaskDetail 锚点三态 ──
+
+    fn project(id: &str, owner: Option<&str>) -> common::api::ProjectListItem {
+        common::api::ProjectListItem {
+            id: id.to_string(),
+            name: "项目".to_string(),
+            description: None,
+            status: 1,
+            kind: common::enums::ProjectKind::Normal,
+            priority: 0,
+            tags: Vec::new(),
+            root_user_id: "u1".to_string(),
+            owner_agent_id: owner.map(str::to_string),
+            created_at: 0,
+            updated_at: 0,
+        }
+    }
+
+    fn sidebar_with(projects: Vec<common::api::ProjectListItem>) -> WorkspaceData {
+        WorkspaceData {
+            projects,
+            agents: Vec::new(),
+        }
+    }
+
+    fn task_item(
+        id: &str,
+        project_id: Option<&str>,
+        assignee_type: i32,
+        assignee_id: &str,
+    ) -> TaskListItem {
+        TaskListItem {
+            id: id.to_string(),
+            title: "任务标题".to_string(),
+            description: None,
+            status: 1,
+            priority: 0,
+            tags: Vec::new(),
+            root_user_id: "u1".to_string(),
+            assignee_type,
+            assignee_id: assignee_id.to_string(),
+            project_id: project_id.map(str::to_string),
+            thinking_depth: 0,
+            progress: 0,
+            created_at: 0,
+            updated_at: 0,
+            dependencies: Vec::new(),
+        }
+    }
+
+    /// 断的是：Loading / Failed 期发送闸门必须挡（`Some`），且 `resolve_chat_context`
+    /// 不给收件人 —— 即「task-only + to_agent_id=None」的请求在结构上无从拼出。
+    #[test]
+    fn p0_6_loading_and_failed_block_send_and_resolve_no_recipient() {
+        let view = WorkspaceView::TaskDetail("t1".to_string());
+        let sidebar = sidebar_with(vec![project("p1", Some("owner1"))]);
+        for anchor in [TaskAnchorState::Loading, TaskAnchorState::Failed] {
+            assert!(
+                task_send_block_reason(&view, &anchor).is_some(),
+                "Loading / Failed 必须禁发: {anchor:?}"
+            );
+            let (pid, tid, aid) = resolve_chat_context(&view, &sidebar, &anchor);
+            assert_eq!(pid, None, "{anchor:?} 不得给出 project_id");
+            assert_eq!(tid, Some("t1".to_string()));
+            assert_eq!(aid, None, "{anchor:?} 不得解析出收件人（否则落前台）");
+        }
+        // 判据铁律：anchor 未回填（Loading）绝不可当游离任务放行
+        assert!(
+            !task_anchor_ready(&view, &TaskAnchorState::Loading),
+            "Loading 不是就绪态（铁律：anchor=None 绝不当游离任务放行）"
+        );
+    }
+
+    /// 断的是：游离任务（Ready 且 project_id=None）**放行** task-only，收件人 = 任务负责人；
+    /// payload 形状 = (None, Some(tid), Some(assignee))。
+    #[test]
+    fn p0_6_orphan_task_allows_task_only_send_to_assignee() {
+        let view = WorkspaceView::TaskDetail("t1".to_string());
+        let anchor = TaskAnchorState::ready_from_task(&task_item("t1", None, 1, "agent-owner"));
+        assert_eq!(
+            task_send_block_reason(&view, &anchor),
+            None,
+            "游离任务（有 Agent 负责人）必须放行"
+        );
+        let got = resolve_chat_context(&view, &sidebar_with(vec![]), &anchor);
+        assert_eq!(
+            got,
+            (
+                None,
+                Some("t1".to_string()),
+                Some("agent-owner".to_string())
+            ),
+            "游离任务：project_id=None、task_id=tid、to_agent_id=任务负责人"
+        );
+    }
+
+    /// 断的是：Release{pid:Some} 仍走 owner 派生（回归）；旧锚点 task_id 不匹配时
+    /// 不给收件人、不给 pid（防切任务串台）。
+    #[test]
+    fn p0_6_project_task_keeps_owner_derivation_and_stale_anchor_is_blocked() {
+        let view = WorkspaceView::TaskDetail("t1".to_string());
+        let anchor = TaskAnchorState::ready_from_task(&task_item("t1", Some("p1"), 1, "a-other"));
+        let sidebar = sidebar_with(vec![project("p1", Some("owner1"))]);
+        assert_eq!(task_send_block_reason(&view, &anchor), None);
+        assert_eq!(
+            resolve_chat_context(&view, &sidebar, &anchor),
+            (
+                Some("p1".to_string()),
+                Some("t1".to_string()),
+                Some("owner1".to_string())
+            ),
+            "Ready{{pid:Some}} 必须仍走项目 owner 派生（不取任务负责人）"
+        );
+
+        // 旧锚点（task_id 不匹配）：视同未就绪 → 禁发 + 不给收件人
+        let stale = TaskAnchorState::ready_from_task(&task_item("t9", Some("p1"), 1, "a-x"));
+        assert!(task_send_block_reason(&view, &stale).is_some());
+        assert_eq!(
+            resolve_chat_context(&view, &sidebar, &stale),
+            (None, Some("t1".to_string()), None)
+        );
+    }
+
+    /// 断的是：`ready_from_task` 只认 Agent 负责人（assignee_type=1）；用户负责人的
+    /// 游离任务没有可发送对象 → 必须被闸门挡住（绝不发出 to_agent_id=None 的请求）。
+    #[test]
+    fn p0_6_user_assignee_orphan_task_is_blocked() {
+        let view = WorkspaceView::TaskDetail("t1".to_string());
+        let anchor = TaskAnchorState::ready_from_task(&task_item("t1", None, 0, "user-1"));
+        assert_eq!(
+            task_send_block_reason(&view, &anchor),
+            Some("任务无 Agent 负责人，无法发送"),
+            "无 Agent 负责人的游离任务必须禁发"
+        );
+        assert_eq!(
+            resolve_chat_context(&view, &sidebar_with(vec![]), &anchor),
+            (None, Some("t1".to_string()), None)
+        );
+    }
+
+    /// 断的是：非 TaskDetail 视图不受锚点三态影响（私聊 / 项目页现状不回退）。
+    #[test]
+    fn p0_6_non_task_views_are_never_blocked_by_anchor() {
+        for view in [
+            WorkspaceView::Global,
+            WorkspaceView::ProjectDetail("p1".to_string()),
+            WorkspaceView::AgentDetail("a1".to_string()),
+        ] {
+            assert_eq!(
+                task_send_block_reason(&view, &TaskAnchorState::Loading),
+                None,
+                "非 TaskDetail 视图不得被任务锚点闸门挡住: {view:?}"
+            );
+            assert!(task_anchor_ready(&view, &TaskAnchorState::Loading));
+        }
+    }
+
+    // ── P0-3：专注场景判定同步派生 ──
+
+    /// 断的是：`in_focus_scene_for_send` 直接由 view query 派生 —— reflex:<id> 且
+    /// 对话对象就是该场景主体 → true（同一帧即得，不依赖 effect 轮次）。
+    #[test]
+    fn p0_3_focus_scene_is_derived_from_view_query_synchronously() {
+        let reflex = Some("reflex:a1".to_string());
+        assert!(in_focus_scene_for_send(&reflex, Some("a1")));
+        // 席位聚焦到别的 Agent：不是专注场景（口径与旧判据一致）
+        assert!(!in_focus_scene_for_send(&reflex, Some("a2")));
+        assert!(!in_focus_scene_for_send(&reflex, None));
+    }
+
+    /// 断的是：非 reflex view（agent:/project:/task:/缺省）→ false。
+    #[test]
+    fn p0_3_non_reflex_views_are_not_focus_scene() {
+        for q in [
+            Some("agent:a1".to_string()),
+            Some("project:p1".to_string()),
+            Some("task:t1".to_string()),
+            Some("call:a1".to_string()),
+            None,
+        ] {
+            assert!(
+                !in_focus_scene_for_send(&q, Some("a1")),
+                "非 reflex 视图不得判成专注场景: {q:?}"
+            );
+        }
     }
 }

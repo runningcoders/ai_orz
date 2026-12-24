@@ -266,6 +266,13 @@ pub struct AsrUpload {
     /// 「发出前必须成立的前提」**，合成一个构造期就能保证的事，比让调用方
     /// 记得多传一个参数可靠。
     pub agent_id: String,
+    /// **通话上下文** `(project_id, task_id)`：通话模式（`call:` 场景）下由
+    /// `/voice/call/start` 的响应回填，转写消息落在本次通话任务名下并注入反射通路。
+    ///
+    /// 后端 `AsrRequest.project_id / task_id` 是可选成对字段；半绑定（只传一侧）
+    /// 一律按未指定处理——这里在 [`with_call_context`](Self::with_call_context)
+    /// 时就收敛成 `None`，不把悬空的半绑定发出去。
+    pub call_context: Option<(String, String)>,
 }
 
 impl AsrUpload {
@@ -308,7 +315,18 @@ impl AsrUpload {
             format: ASR_FORMAT,
             bytes,
             agent_id,
+            call_context: None,
         })
+    }
+
+    /// 带上通话上下文（成对生效）：两侧都非空才记下，空白 / 缺一侧视同未指定。
+    pub fn with_call_context(mut self, project_id: &str, task_id: &str) -> Self {
+        let project_id = project_id.trim();
+        let task_id = task_id.trim();
+        if !project_id.is_empty() && !task_id.is_empty() {
+            self.call_context = Some((project_id.to_string(), task_id.to_string()));
+        }
+        self
     }
 }
 
@@ -334,14 +352,20 @@ impl AsrUpload {
 /// 传进来的只能是 [`AsrUpload`]——它保证「声明与字节一致」已经在构造期被验过。
 pub fn build_asr_request(upload: &AsrUpload) -> Value {
     let encoded = BASE64.encode(&upload.bytes);
-    serde_json::json!({
+    let mut body = serde_json::json!({
         "audio_base64": encoded,
         "declared_format": upload.format,
         "declared_mime": upload.mime,
         // 收件人：后端 `AsrRequest.agent_id` 必填（HTTP 路径上没有第二个来源）。
         // 只加这一个键——契约宽度由后端定，不许顺手加 `model` / `format` 之类。
         "agent_id": upload.agent_id,
-    })
+    });
+    // 通话上下文：仅当成对存在时追加（无上下文的老形状保持恰好四键）
+    if let (Some((project_id, task_id)), Some(obj)) = (&upload.call_context, body.as_object_mut()) {
+        obj.insert("project_id".to_string(), Value::String(project_id.clone()));
+        obj.insert("task_id".to_string(), Value::String(task_id.clone()));
+    }
+    body
 }
 
 /// ASR 定稿响应里前端**真正消费**的部分。
@@ -625,8 +649,12 @@ impl From<VoiceNetError> for AsrUploadError {
 pub fn prepare_asr_body(
     audio_bytes: Vec<u8>,
     agent_id: impl Into<String>,
+    call_context: Option<(&str, &str)>,
 ) -> Result<Value, VoiceNetError> {
-    let upload = AsrUpload::new(audio_bytes, agent_id)?;
+    let mut upload = AsrUpload::new(audio_bytes, agent_id)?;
+    if let Some((project_id, task_id)) = call_context {
+        upload = upload.with_call_context(project_id, task_id);
+    }
     Ok(build_asr_request(&upload))
 }
 
@@ -642,11 +670,12 @@ pub fn prepare_asr_body(
 pub async fn upload_asr(
     audio_bytes: Vec<u8>,
     agent_id: impl Into<String>,
+    call_context: Option<(&str, &str)>,
 ) -> Result<AsrTranscript, AsrUploadError> {
     // ①② 断言 + 构报文走**同一个纯函数接缝**：这样「收件人有没有真进报文」
     // 在 host 侧可被断言覆盖（理由见 [`prepare_asr_body`]）。
     // 任何一步失败都在发请求之前返回 ⇒ 一个字节都不发。
-    let body = prepare_asr_body(audio_bytes, agent_id)?;
+    let body = prepare_asr_body(audio_bytes, agent_id, call_context)?;
     // ③ 发出去（请求体不是本仓信封，响应用信封 ⇒ 手动拆 `data`）
     let raw = crate::api::api_post_json_raw(ASR_UPLOAD_PATH, &body)
         .await
@@ -1064,6 +1093,34 @@ mod tests {
         );
     }
 
+    /// 通话上下文：成对才追加 `project_id` / `task_id`，缺一侧 / 空白一律不带。
+    #[test]
+    fn f1_4_asr_request_carries_paired_call_context_only() {
+        let with_ctx = prepare_asr_body(webm_bytes(), TEST_AGENT, Some(("prj-1", "task-2")))
+            .expect("合法输入应构造成功");
+        assert_eq!(
+            with_ctx.get("project_id").and_then(Value::as_str),
+            Some("prj-1"),
+            "通话模式拨号成功后应回填 project_id"
+        );
+        assert_eq!(
+            with_ctx.get("task_id").and_then(Value::as_str),
+            Some("task-2"),
+            "通话模式拨号成功后应回填 task_id"
+        );
+
+        // 半绑定 / 空白：两侧都不出现（与后端 call_context 的成对口径一致）
+        for ctx in [Some(("prj-1", "")), Some(("", "task-2")), Some((" ", " "))] {
+            let body = prepare_asr_body(webm_bytes(), TEST_AGENT, ctx).expect("合法输入应构造成功");
+            let obj = body.as_object().expect("请求体必须是 JSON 对象");
+            assert!(
+                !obj.contains_key("project_id") && !obj.contains_key("task_id"),
+                "半绑定 / 空白上下文不得进报文（ctx={ctx:?}）"
+            );
+            assert_eq!(obj.len(), 4, "无上下文时顶层键仍恰好四个");
+        }
+    }
+
     // ───────────── F1-4 配套：响应解析 ─────────────
 
     /// 响应解析锁定 `data.text`（**不是**厂商的 `output.text`），并读出四个诊断字段。
@@ -1228,7 +1285,7 @@ mod tests {
             "000000006aae6de3bbb3f4d0",
             "agent-with-unicode-智能体",
         ] {
-            let body = prepare_asr_body(webm_bytes(), agent).expect("合法输入应构造成功");
+            let body = prepare_asr_body(webm_bytes(), agent, None).expect("合法输入应构造成功");
             assert_eq!(
                 body.get("agent_id").and_then(Value::as_str),
                 Some(agent),
@@ -1237,12 +1294,12 @@ mod tests {
         }
         // 反向：空收件人在接缝处就被拒，且**拿不到报文**（不是拿到一个空键的报文）
         assert_eq!(
-            prepare_asr_body(webm_bytes(), "").unwrap_err(),
+            prepare_asr_body(webm_bytes(), "", None).unwrap_err(),
             VoiceNetError::MissingAgentId,
             "空收件人必须在构造报文之前失败"
         );
         // 反向：容器错配同样拿不到报文（两个断言在同一接缝上，顺序无关紧要，都得拦）
-        assert!(prepare_asr_body(wav_bytes(), TEST_AGENT).is_err());
+        assert!(prepare_asr_body(wav_bytes(), TEST_AGENT, None).is_err());
     }
 
     /// F3-3：`message_id` / `injected` 解析 —— 带两字段

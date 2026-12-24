@@ -85,7 +85,7 @@ Agent 运行时状态 = **纯内存全局单例**（`AgentRuntimeStateManager::g
 
 **路由（按焦点 + 上下文绑定分发，不看单槽忙闲）**：
 - 判据单一实现：`pkg/reflex/routing.rs::routes_to_reflex(states, agent_id, project, task, binding)`；三个调用点（`MessageConsumer::can_dequeue_for`、`MessageConsumer::handle_agent_message`、`dal::message::reflex_shortcut_eligible`）共用，避免口径漂移（快捷路径额外要求 `binding.is_some()`）。
-- 判据 = 非全局静默（常规槽 ≠ Resting）且 `focus == Reflex` 且 `binding.accepts(project, task)`（`binding == None` 视为命中，游离消息归焦点通路）。
+- 判据 = 非全局静默（常规槽 ≠ Resting）且 `focus == Reflex` 且存在 `binding` 且 `binding.accepts(project, task)` — 消息必须**显式携带并两侧匹配**专注绑定上下文；未声明上下文或别的上下文都留在常规通路（两条通路各管各的，专注不做兜底）。
 
 | 消息 | 判据 | 落点 |
 |------|------|------|
@@ -149,7 +149,7 @@ let _guard = BusyGuard::for_lane(agent_id.clone(), AgentRuntimeMode::Reflex);
 | [pkg/agent_runtime_state.rs](src/pkg/agent_runtime_state.rs) | 全局单例 + 焦点/双槽 + 三态 | `AgentRuntimeInfo` / `ReflexRuntime` / `LaneSnapshot` / `RuntimeStatusView`；`*_in(agent_id, lane, ...)` 写入口；`try_set_busy_in`、`try_set_resting`；`enter_reflex`/`exit_reflex`；`lane_snapshot`/`focus_snapshot`/`runtime_status_view`；`find_busy_agent_by_message`；`cancel_thinking_in`；单元测试 ~1100 起 |
 | [runtime/busy_guard.rs](src/service/domain/runtime/busy_guard.rs) | RAII（按 lane 收尾）| `BusyGuard::new(agent_id)` = Standard；`BusyGuard::for_lane(agent_id, lane)`；Drop 调 `clear_think_runtime_in` + `set_idle_in` 对应 lane |
 | [runtime/lifecycle/reflex.rs](src/service/domain/runtime/lifecycle/reflex.rs) | 反射 run 接入 | `prepare` 循环等待 `try_set_busy_in(agent, Reflex, ...)`（200ms/600s 上限，超时 Conflict 中止）→ `BusyGuard::for_lane(agent, Reflex)` → `init_think_runtime_in(agent, run_id, Reflex)`；`finish` 释放 guard 与 think_runtime |
-| [pkg/reflex/routing.rs](src/pkg/reflex/routing.rs) | 消息路由判据单一实现 | `routes_to_reflex(states, agent_id, project, task, binding)`（Resting 拒 + focus==Reflex + binding.accepts；None 视为命中），被出队门禁/改道/快通道共用 |
+| [pkg/reflex/routing.rs](src/pkg/reflex/routing.rs) | 消息路由判据单一实现 | `routes_to_reflex(states, agent_id, project, task, binding)`（Resting 拒 + focus==Reflex + binding 存在 + 消息显式匹配绑定上下文；未声明/别的上下文留在常规通路），被出队门禁/改道/快通道共用 |
 | [pkg/reflex/mod.rs](src/pkg/reflex/mod.rs) | 哨兵常量 | `REFLEX_REVIEW_BUSY_ID` / `REFLEX_GUIDANCE_BUSY_ID` / `is_reflex_busy_sentinel(id)` |
 | [runtime/awakening.rs](src/service/domain/runtime/awakening.rs) | 挂载/清理入口 | `init_think_runtime(agent, trace_id)` → `init_think_runtime_in(agent, trace_id, Standard)`；新 `init_think_runtime_in(agent, trace_id, lane)` 写对应槽 think_runtime 与阈值 |
 | [runtime/think_round/nodes.rs](src/service/domain/runtime/think_round/nodes.rs) | 轮次上下文上报 | `lane_of_scene(scene)`；`record_context_length_in`；`context_threshold_for(agent, scene)` 读对应通路快照 |

@@ -760,6 +760,11 @@ async fn run_start_chain(
     // 同款处理，不是漏接线。
     #[cfg_attr(not(target_arch = "wasm32"), allow(unused_mut, unused_variables))]
     mut restart_policy: Signal<call::RecorderRestartPolicy>,
+    // P0-1 / F1：通话结束（WS 断线）时通知页面壳清掉 URL 的 `call:` 后缀。
+    on_call_ended: Option<EventHandler<()>>,
+    // P0-5：拨号在飞 × 离场收尾的共享判据（`Rc<RefCell<DialFlight>>`，组件卸载后
+    // 落地的 detached 任务仍持有同一份）
+    dial_flight: std::rc::Rc<std::cell::RefCell<call::DialFlight>>,
 ) -> StartOutcome {
     let created = match runtime::Player::new() {
         Ok(created) => created,
@@ -813,8 +818,52 @@ async fn run_start_chain(
     if dialer.write().begin_dial() {
         // 一进拨号就清徽标：否则会出现「状态是新通话、徽标还是已挂断」的双真相
         badge.write().sync_with(dialer.read().state());
-        match call::http_call_start(&upstream_agent).await {
+        // P0-5：拨号在飞登记（离场侧 use_drop / stop_all / hang_up 读得到）
+        dial_flight.borrow_mut().begin();
+        // P0-5：`/call/start` 的落地必须 detached —— 卸载会 drop 本链 future
+        // （dioxus `remove_scope` → `remove_task`），inline await 会把成功结果
+        // 一起丢掉 ⇒ 后端已 enter_reflex，前端却没人补 `/call/end`。
+        // 所以：请求 + 落地放在 `spawn_local` 里，结果用 oneshot 回传本链。
+        let (start_tx, start_rx) =
+            futures_channel::oneshot::channel::<Result<call::CallStartOk, call::CallError>>();
+        let flight_for_land = std::rc::Rc::clone(&dial_flight);
+        let agent_for_land = upstream_agent.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            let result = call::http_call_start(&agent_for_land).await;
+            let abandon_after_ok = match &result {
+                Ok(_) => flight_for_land.borrow_mut().land_ok(),
+                Err(_) => {
+                    flight_for_land.borrow_mut().land_err();
+                    false
+                }
+            };
+            if abandon_after_ok {
+                // 已离场：链已卸载（或即将退出）⇒ 由这里补发 /call/end，不残留 reflex
+                if let Err(e) = call::http_call_end(&agent_for_land).await {
+                    tracing::warn!(error = ?e, "拨号中离场后补发挂断失败");
+                }
+                return;
+            }
+            // 结果回传链路（链已卸载 → 发送失败，无副作用）
+            let _ = start_tx.send(result);
+        });
+        let start_result = match start_rx.await {
+            Ok(result) => result,
+            // P0-5：已离场放弃（落地方补发 /call/end 后直接返回，不回传结果）
+            Err(_) => {
+                (stop_all.borrow_mut())();
+                running.set(false);
+                return StartOutcome::DialFailed(call::DIAL_ABANDONED.to_string());
+            }
+        };
+        match start_result {
             Ok(ok) => {
+                // P0-5：已离场（离场方已补发 /call/end）⇒ 不进入 Connected
+                if !dial_flight.borrow_mut().claim_ok() {
+                    (stop_all.borrow_mut())();
+                    running.set(false);
+                    return StartOutcome::DialFailed(call::DIAL_ABANDONED.to_string());
+                }
                 dialer.write().complete_dial(Ok(ok));
                 badge.write().sync_with(dialer.read().state());
             }
@@ -879,6 +928,10 @@ async fn run_start_chain(
                     if let Err(e) = call::http_call_end(&agent).await {
                         tracing::warn!(error = ?e, "断线后通知后端结束通话失败");
                     }
+                    // P0-1 / F1：WS 断线 = 通话结束 → 通知页面壳清掉 URL 的 `call:` 后缀
+                    if let Some(on_call_ended) = on_call_ended {
+                        on_call_ended.call(());
+                    }
                 });
             }
             dc_ticker.set(true);
@@ -922,6 +975,12 @@ async fn run_start_chain(
     }
 
     // 上行分流：通话中音频**只**走 WS 二进制帧；没接通话时退回 HTTP ASR。
+    // 退回 HTTP 时也要带上本次通话的成对上下文（`/call/start` 已返回）：
+    // 通话模式下直到挂断/离场，语音消息都必须落通话任务，不能掉回默认对话。
+    let call_context_for_asr = dialer
+        .read()
+        .call_binding()
+        .map(|(p, t)| (p.to_string(), t.to_string()));
     if let Some(capture) = mic.write().as_mut() {
         let router_for_uplink = ws_router.read().clone();
         let mut notice_uplink = notice;
@@ -936,8 +995,10 @@ async fn run_start_chain(
             // 非通话：既有 HTTP ASR 路径保持可用（那条链路仍然是活的）
             let upstream_agent = agent_for_uplink.clone();
             let mut notice = notice_uplink;
+            let call_context = call_context_for_asr.clone();
             wasm_bindgen_futures::spawn_local(async move {
-                match crate::api::voice::upload_asr(bytes, upstream_agent).await {
+                let ctx = call_context.as_ref().map(|(p, t)| (p.as_str(), t.as_str()));
+                match crate::api::voice::upload_asr(bytes, upstream_agent, ctx).await {
                     Ok(transcript) => {
                         let text = transcript.text.trim().to_string();
                         if !text.is_empty() {
@@ -1057,6 +1118,9 @@ pub fn VoicePanel(
     /// 跳转到本次通话任务（`Some` 时面板显示「任务 xxx」并可点）。
     /// 由页面壳注入 `WorkspaceView::TaskDetail`，本组件不碰路由类型。
     on_navigate: Option<EventHandler<String>>,
+    /// 通话结束回调：挂断成功 / WS 断线（`http_call_end` 之后）/ 停止语音后调用一次。
+    /// 页面壳用它清掉 URL 的 `call:` 场景后缀（P0-1 / F1）——本组件不碰路由类型。
+    on_call_ended: Option<EventHandler<()>>,
     /// `true` = 嵌在左下角消息输入区（Call 场景，取代文字输入框）；
     /// `false` = 右上浮层（Focus 场景，保留文字输入）。
     /// 只决定外观容器，不碰通话逻辑——同一套状态机两种摆放。
@@ -1092,6 +1156,11 @@ pub fn VoicePanel(
     // 拨号器是纯决策 + 计数（`call::Dialer`），IO 在 spawn 里做；
     // WS 上行路由跨渲染持有（控制帧与音频帧都从它出去）。
     let dialer = use_signal(call::Dialer::new);
+    // P0-5：拨号在飞的共享判据（`Rc<RefCell<>>` 而不是 Signal —— 组件卸载后
+    // Signal 归 scope 所有会失效，而 detached 的 `http_call_start` 落地任务
+    // 还要继续持有它做「是否已离场放弃」的判定）。
+    let dial_flight =
+        use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(call::DialFlight::new())));
     // 上行路由：wasm 档用真 socket，host 档恒 `None`（NullSocket 永不建连）。
     // 两档**同一份类型**，代码路径不因 cfg 分裂。
     let ws_router = use_signal(|| Option::<std::rc::Rc<std::cell::RefCell<WsRouter>>>::None);
@@ -1119,8 +1188,17 @@ pub fn VoicePanel(
         let mut dialer = dialer;
         let mut ws = ws;
         let unmount_agent = agent_id.clone();
+        // P0-5：Dialing 期卸载 —— 拨号请求还在飞（`http_call_start` 的落地任务
+        // 是 detached 的，卸载后仍会跑完）；这里打「放弃」标，成功落地时由落地侧
+        // 补发 `/call/end`（失败落地不补，见 `DialFlight::land_err`）。
+        let dial_flight_unmount = std::rc::Rc::clone(&dial_flight);
         use_drop(move || {
-            if !dialer.write().begin_hang_up() {
+            // P0-5：Dialing 期卸载 → `abandon()` 打「放弃」标（Pending：等落地侧补发）；
+            // `Now` = 结果已成功落地但链路还没消费 → 现在就补发（与 Connected 的挂断
+            // 走同一个 spawn_local 出口）。
+            let abandoned_now =
+                dial_flight_unmount.borrow_mut().abandon() == call::DialAbandon::Now;
+            if !dialer.write().begin_hang_up() && !abandoned_now {
                 return;
             }
             ws.close();
@@ -1133,6 +1211,8 @@ pub fn VoicePanel(
     }
 
     let agent_id_for_hangup = agent_id.clone();
+    // P0-5：stop_all 闭包用同一份拨号在飞判据（`Rc` 克隆进闭包）
+    let dial_flight_for_stop = std::rc::Rc::clone(&dial_flight);
     let stop_all: std::rc::Rc<std::cell::RefCell<dyn FnMut()>> =
         std::rc::Rc::new(std::cell::RefCell::new(move || {
             // Signal 是 Copy：闭包里复制一份，不把外层变量整体 move 走，
@@ -1160,7 +1240,22 @@ pub fn VoicePanel(
                             tracing::warn!(error = ?e, "挂断请求失败");
                             e
                         }));
+                    // P0-1 / F1：停止语音 = 通话结束 → 通知页面壳清掉 URL 的 `call:` 后缀
+                    if let Some(on_call_ended) = on_call_ended {
+                        on_call_ended.call(());
+                    }
                 });
+            } else {
+                // P0-5：Dialing 期停止 —— 打「放弃」标，落地成功由落地侧补发 /call/end；
+                // `Now` = 结果已落地但链路未消费 → 这里立即补发（不新增 on_call_ended 调用）
+                if dial_flight_for_stop.borrow_mut().abandon() == call::DialAbandon::Now {
+                    let agent_for_abandon = agent_id_for_hangup.clone();
+                    wasm_bindgen_futures::spawn_local(async move {
+                        if let Err(e) = call::http_call_end(&agent_for_abandon).await {
+                            tracing::warn!(error = ?e, "取消拨号后补发挂断失败");
+                        }
+                    });
+                }
             }
             bus.write().stop_capture();
             // 显式停采集器：只 drop `MicCapture` 依赖 Drop 顺序，而 `MediaRecorder`
@@ -1216,6 +1311,7 @@ pub fn VoicePanel(
     let agent_for_start = agent_id.clone();
     let start_call = {
         let stop_all = std::rc::Rc::clone(&stop_all);
+        let dial_flight_for_start = std::rc::Rc::clone(&dial_flight);
         move |_| {
             // 启动中：吞掉重复点击（含授权弹窗期间的连点），不重入启动链。
             if *starting.read() {
@@ -1236,6 +1332,7 @@ pub fn VoicePanel(
             let ticker_stop = ticker_stop.read().clone();
             let panel_agent = agent_for_start.clone();
             let stop_all_for_start = std::rc::Rc::clone(&stop_all);
+            let dial_flight_chain = std::rc::Rc::clone(&dial_flight_for_start);
             // 新一轮开启前清掉上一轮的停止标志，否则循环一进来就退出
             ticker_stop.set(false);
             // 新通话的开关必须是默认全开 + 徽标清空：
@@ -1259,6 +1356,8 @@ pub fn VoicePanel(
                     badge,
                     stop_all_for_start,
                     restart_policy,
+                    on_call_ended,
+                    dial_flight_chain,
                 )
                 .await;
                 // 启动链结束即放行闸门（成功 / 失败都放行；成功态由 running 接管）。
@@ -1397,6 +1496,7 @@ pub fn VoicePanel(
     let controls_for_hangup = controls;
     let mut notice_for_hangup = notice;
     let agent_for_hangup = agent_id.clone();
+    let dial_flight_hangup = std::rc::Rc::clone(&dial_flight);
     let hang_up = move |_| {
         let should_send = dialer_for_hangup.write().begin_hang_up();
         let agent = agent_for_hangup.clone();
@@ -1438,10 +1538,34 @@ pub fn VoicePanel(
                         .mark_hang_up(format!("{msg}（本地已断开）"));
                 } else {
                     badge_after.write().mark_hang_up("已挂断");
+                    // P0-1 / F1：挂断成功 = 通话结束 → 通知页面壳清掉 URL 的 `call:` 后缀
+                    // （只改 URL、不 reload；本组件不碰路由类型）。
+                    if let Some(on_call_ended) = on_call_ended {
+                        on_call_ended.call(());
+                    }
                 }
             });
         } else {
-            notice_for_hangup.set(Some("当前不在通话中".to_string()));
+            match dial_flight_hangup.borrow_mut().abandon() {
+                // P0-5：Dialing 期挂断 —— 打「放弃」标；`call_start` 成功落地时由
+                // 落地侧补发 `/call/end`，失败/未回则不误发。
+                call::DialAbandon::Pending => {
+                    notice_for_hangup.set(Some("已取消拨号".to_string()));
+                }
+                // P0-5：结果已成功落地但链路未消费 → 现在就补发 /call/end
+                call::DialAbandon::Now => {
+                    let agent_for_abandon = agent_for_hangup.clone();
+                    wasm_bindgen_futures::spawn_local(async move {
+                        if let Err(e) = call::http_call_end(&agent_for_abandon).await {
+                            tracing::warn!(error = ?e, "取消拨号后补发挂断失败");
+                        }
+                    });
+                    notice_for_hangup.set(Some("已取消拨号".to_string()));
+                }
+                call::DialAbandon::None => {
+                    notice_for_hangup.set(Some("当前不在通话中".to_string()));
+                }
+            }
         }
     };
 
@@ -2007,6 +2131,97 @@ mod tests {
         assert!(
             close_at < http_at,
             "必须先断开 WS 再通知后端：否则后端关连触发的 onclose 会把主动离场误报成掉线"
+        );
+    }
+
+    /// P0-1 / F1：通话结束三出口（挂断成功 / WS 断线 / 停止语音）必须上报
+    /// `on_call_ended`（页面壳用它清掉 URL 的 `call:` 场景后缀）。
+    ///
+    /// 断的是「真的调用了，且在正确的分支/时序里」：三处都在 `http_call_end`
+    /// 之后（先通知后端结束通话，再清 URL），且挂断**失败**分支不调用
+    /// （失败走「本地已断开」徽标，不当作通话已结束）。
+    #[test]
+    fn call_ended_is_reported_on_three_exits() {
+        let src = include_str!("mod.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or("");
+
+        // ① 挂断成功分支：徽标写「已挂断」的同一分支里调用一次
+        let hang_at = prod
+            .find("badge_after.write().mark_hang_up(\"已挂断\");")
+            .expect("挂断成功分支必须写「已挂断」徽标");
+        let hang_block = prod
+            .get(hang_at..(hang_at + 500).min(prod.len()))
+            .unwrap_or(prod);
+        assert!(
+            hang_block.contains("on_call_ended.call(())"),
+            "挂断成功必须上报 on_call_ended（清 URL 的 call: 后缀）"
+        );
+        // 失败分支（「本地已断开」）不得调用
+        let fail_at = prod
+            .find(".mark_hang_up(format!(\"{msg}（本地已断开）\"));")
+            .expect("挂断失败分支必须保留「本地已断开」徽标");
+        let fail_block = prod
+            .get(fail_at..(fail_at + 300).min(prod.len()))
+            .unwrap_or(prod);
+        assert!(
+            !fail_block.contains("on_call_ended.call(())"),
+            "挂断失败不当作通话已结束，不得上报 on_call_ended（口径：成功分支）"
+        );
+
+        // ② WS 断线：http_call_end 之后调用（同一 spawn_local 里、之后）
+        let ws_at = prod
+            .find("断线后通知后端结束通话失败")
+            .expect("WS 断线收尾的 http_call_end 必须在场");
+        let ws_block = prod
+            .get(ws_at..(ws_at + 500).min(prod.len()))
+            .unwrap_or(prod);
+        assert!(
+            ws_block.contains("on_call_ended.call(())"),
+            "WS 断线（http_call_end 之后）必须上报 on_call_ended"
+        );
+
+        // ③ 停止语音（stop_all）：http_call_end 之后调用
+        let stop_at = prod
+            .find("let result = call::http_call_end(&agent_for_hangup).await;")
+            .expect("stop_all 的 http_call_end 必须在场");
+        let stop_block = prod
+            .get(stop_at..(stop_at + 600).min(prod.len()))
+            .unwrap_or(prod);
+        assert!(
+            stop_block.contains("on_call_ended.call(())"),
+            "stop_all 停止语音（http_call_end 之后）必须上报 on_call_ended"
+        );
+
+        // 三处合计恰好三次调用（不多不少——每一处都要起效）
+        assert_eq!(
+            prod.matches("on_call_ended.call(())").count(),
+            3,
+            "on_call_ended 必须恰好三处上报（挂断成功 / WS 断线 / stop_all）"
+        );
+    }
+
+    /// P0-1 / F1：`VoicePanel` 必须有 `on_call_ended` 这个可选 prop（页面壳才能注入），
+    /// 且经 `run_start_chain` 透传到 WS 断线回调（否则断线路径拿不到它）。
+    #[test]
+    fn voice_panel_exposes_on_call_ended_and_forwards_to_start_chain() {
+        let src = include_str!("mod.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or("");
+        assert!(
+            prod.contains("on_call_ended: Option<EventHandler<()>>,"),
+            "VoicePanel 必须暴露 on_call_ended prop"
+        );
+        assert!(
+            prod.contains("on_call_ended: Option<EventHandler<()>>,"),
+            "run_start_chain 必须接住 on_call_ended 并透传给 on_ws_close"
+        );
+        // 调用侧：start_call 的 run_start_chain(...) 实参里带 on_call_ended
+        let at = prod
+            .find("let outcome = run_start_chain(")
+            .expect("run_start_chain 的调用点必须在场");
+        let call_block = prod.get(at..(at + 1_200).min(prod.len())).unwrap_or(prod);
+        assert!(
+            call_block.contains("on_call_ended,"),
+            "start_call 必须把 on_call_ended 传给 run_start_chain"
         );
     }
 }

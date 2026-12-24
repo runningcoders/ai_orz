@@ -286,6 +286,134 @@ async fn test_send_without_project_and_task(pool: SqlitePool) {
     assert!(found.is_some());
 }
 
+/// 上下文继承判据：显式优先；缺侧只在同源一致时继承 ctx，不拼跨项目/任务组合。
+#[sqlx::test]
+async fn resolve_message_context_inherits_only_coherent_missing_side(pool: SqlitePool) {
+    let ctx = new_ctx("user-1", pool.clone())
+        .to_builder()
+        .project_id("p1")
+        .task_id("t1")
+        .build();
+    let pair =
+        |p: Option<&str>, t: Option<&str>| super::delivery::resolve_message_context(p, t, &ctx);
+
+    // 两侧都没填 → 整对继承 ctx
+    assert_eq!(pair(None, None), (Some("p1".into()), Some("t1".into())));
+    // 空串 / 空白等同未填，不阻断继承
+    assert_eq!(
+        pair(Some(""), Some("  ")),
+        (Some("p1".into()), Some("t1".into()))
+    );
+    // 同一项目缺 task → 继承 ctx.task
+    assert_eq!(
+        pair(Some("p1"), None),
+        (Some("p1".into()), Some("t1".into()))
+    );
+    // 换了项目缺 task → 不继承 ctx.task（避免 p2 挂到 t1）
+    assert_eq!(pair(Some("p2"), None), (Some("p2".into()), None));
+    // 同一任务缺 project → 继承 ctx.project
+    assert_eq!(
+        pair(None, Some("t1")),
+        (Some("p1".into()), Some("t1".into()))
+    );
+    // 换了任务缺 project → 不继承 ctx.project
+    assert_eq!(pair(None, Some("t2")), (None, Some("t2".into())));
+    // 两侧显式 → 原样保留，不被 ctx 覆盖
+    assert_eq!(
+        pair(Some("p2"), Some("t2")),
+        (Some("p2".into()), Some("t2".into()))
+    );
+    // 查询哨兵不落库：显式/ctx 的 `__default__` 都折叠回未填
+    let default_ctx = new_ctx("user-1", pool)
+        .to_builder()
+        .project_id(common::constants::message::DEFAULT_CONVERSATION_PROJECT_ID)
+        .build();
+    assert_eq!(
+        pair(Some("__default__"), None),
+        (Some("p1".into()), Some("t1".into())),
+        "显式哨兵折叠为未填，仍继承 ctx 上下文"
+    );
+    assert_eq!(
+        super::delivery::resolve_message_context(None, None, &default_ctx),
+        (None, None),
+        "ctx 里的哨兵绝不落库"
+    );
+}
+
+/// 发送工具参数未填上下文（None / 空串）→ 投递时继承当前调用 ctx 的上下文。
+#[sqlx::test]
+async fn test_send_tools_inherit_context_from_ctx_when_params_omitted(pool: SqlitePool) {
+    let (domain, base_ctx) = init_test_env(pool);
+    let ctx = base_ctx
+        .clone()
+        .to_builder()
+        .project_id("proj-ctx")
+        .task_id("task-ctx")
+        .build();
+
+    let to_agent = domain
+        .delivery()
+        .send_to_agent(
+            ctx.clone(),
+            SendToAgentCommand {
+                from_id: "user-1",
+                from_role: MessageRole::User,
+                to_agent_id: "agent-1",
+                content: "省略上下文",
+                project_id: None,
+                task_id: None,
+                reply_to_id: None,
+                external: Default::default(),
+                attachment_ids: None,
+                message_type: MessageType::Text,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(to_agent.po.project_id.as_deref(), Some("proj-ctx"));
+    assert_eq!(to_agent.po.task_id.as_deref(), Some("task-ctx"));
+
+    let to_user = domain
+        .delivery()
+        .send_to_user(
+            ctx.clone(),
+            SendToUserCommand {
+                from_agent_id: "agent-1",
+                to_user_id: "user-1",
+                content: "省略上下文回复",
+                project_id: None,
+                task_id: None,
+                reply_to_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(to_user.po.project_id.as_deref(), Some("proj-ctx"));
+    assert_eq!(to_user.po.task_id.as_deref(), Some("task-ctx"));
+
+    let assignment = domain
+        .delivery()
+        .send_task_assignment(
+            ctx,
+            SendTaskAssignmentCommand {
+                task_id: "task-assigned",
+                task_title: "派单",
+                task_description: None,
+                from_id: "agent-1",
+                from_role: MessageRole::Agent,
+                to_agent_id: "agent-2",
+                root_user_id: "user-1",
+                project_id: None,
+                reply_to_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(assignment.po.project_id.as_deref(), Some("proj-ctx"));
+    let payload: TaskAssignmentMessage = serde_json::from_str(&assignment.po.content).unwrap();
+    assert_eq!(payload.project_id.as_deref(), Some("proj-ctx"));
+}
+
 #[sqlx::test]
 async fn test_send_to_agent_with_attachments_composes_refs_into_one_message(pool: SqlitePool) {
     let (domain, ctx) = init_test_env(pool);

@@ -60,7 +60,7 @@ fn resolve_send_message_type(notify_only: bool, voice_message: bool) -> Result<M
 #[register_handler_tool(
     id = "send_message_to_agent",
     name = "Send Message to Agent",
-    description = "Send a text message to another AI agent, which will be awakened to process it; supports attachments and reply threading. If to_agent_id is omitted it resolves to the project's owner agent or the default receptionist agent. Returns message_id. For assigning tasks use send_task_assignment_message. To message a human user use send_message instead.",
+    description = "Send a text message to another AI agent, which will be awakened to process it; supports attachments and reply threading. If to_agent_id is omitted it resolves to the project's owner agent or the default receptionist agent. Omitted project_id/task_id fields inherit the current call context automatically; only pass them to target a different project/task. When both are omitted, a text @project/@task mention binds the target before falling back to the current context. Returns message_id. For assigning tasks use send_task_assignment_message. To message a human user use send_message instead.",
     params = "common::api::SendMessageToAgentParams",
     neural,
     tags = "collaboration"
@@ -77,11 +77,12 @@ pub async fn send_message_to_agent(
     let from_id = ctx.message_sender_id();
     let from_role = ctx.message_sender_role();
 
-    // 写路径归一化：默认会话哨兵（`__default__`）折叠回 None。否则它会被当成真实
-    // project id 送去查项目（直接 404），或原样落库污染 `messages.project_id`。
-    // 见 `common::constants::message::DEFAULT_CONVERSATION_PROJECT_ID`。
+    // 写路径归一化：默认会话哨兵（`__default__`）折叠回 None；空串视同未填。
+    // 未填时由投递域从 ctx 继承当前上下文（见 delivery.rs::resolve_message_context），
+    // 这里先留 None，@ 绑定逻辑据此判断是否「两字段都为空」。
     let normalized_project =
-        common::constants::message::normalize_project_id(params.project_id.as_deref());
+        common::constants::message::normalize_project_id(params.project_id.as_deref())
+            .filter(|id| !id.trim().is_empty());
 
     // 最终落库 / 路由用的上下文：owned String，方便 @ 绑定时填入新值。
     // task_id 同样把空串折叠回 None（模型经工具调用时可能传 ""），否则会被误判
@@ -90,7 +91,7 @@ pub async fn send_message_to_agent(
     let mut bound_task_id: Option<String> = params
         .task_id
         .as_deref()
-        .filter(|id| !id.is_empty())
+        .filter(|id| !id.trim().is_empty())
         .map(str::to_string);
 
     // @ 指定上下文：直接对话（工作台专注态 / 默认对话框）本身不带 project/task，

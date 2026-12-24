@@ -755,6 +755,117 @@ impl Dialer {
     }
 }
 
+// ──────────────────── P0-5：拨号在飞 × 离场收尾 ────────────────────
+
+/// 拨号中被离场放弃时的回传文案（P0-5）：落地任务补发 `/call/end` 后用它回传链路，
+/// 链路据此退出而不进入建 WS / 开采集。
+pub const DIAL_ABANDONED: &str = "已取消拨号";
+
+/// 离场时对「拨号在飞」的处置结果（P0-5）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DialAbandon {
+    /// 无事可做（没在拨号 / 已处理过）
+    None,
+    /// 拨号在飞：已打「放弃」标，`/call/start` 成功落地时由落地任务补发 `/call/end`
+    Pending,
+    /// 拨号结果已成功落地但链路还没消费：调用方**现在**补发 `/call/end`
+    Now,
+}
+
+/// 拨号在飞期间的共享判据（P0-5；`Rc<RefCell<DialFlight>>` 共享 —— 组件卸载后
+/// `Signal` 归 scope 所有会失效，而 detached 的落地任务必须还持有这份判据）。
+///
+/// 场景：`call:<id>` → `begin_dial` → await `/call/start` 期间离场 → 组件卸载。
+/// 卸载会 drop 掉启动链 future（dioxus `remove_scope` → `remove_task`），但
+/// `/call/start` 已在飞（落地任务本身是 detached 的 `spawn_local`）：若它成功，
+/// 后端已经 `enter_reflex` + 建了通话任务，前端若不补发 `/call/end`，就留下
+/// 「没人在听、还在自己跑」的残留 reflex。
+///
+/// 状态机（`begin → land_ok/land_err → claim_ok/consumed` 与 `abandon` 交错）：
+/// - `Dialing`：请求在飞、未离场
+/// - `AbandonedDialing`：请求在飞、已离场 → 落地侧 `land_ok` 返回 `true`（自己补发 `/call/end`）
+/// - `LandedOk`：成功落地、未离场 → 等链路 `claim_ok`
+/// - `AbandonedLandedOk`：成功落地、链路未消费时已离场 → `abandon` 返回 `Now`（离场方立即补发）
+///
+/// **失败落地 `land_err` 一律回 `Idle`**：通话没建立，不得误发 `/call/end`。
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct DialFlight {
+    state: DialFlightState,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+enum DialFlightState {
+    #[default]
+    Idle,
+    Dialing,
+    AbandonedDialing,
+    LandedOk,
+    AbandonedLandedOk,
+}
+
+impl DialFlight {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 拨号发起：标记「在飞」。每次 `begin_dial` 成功时调用。
+    pub fn begin(&mut self) {
+        self.state = DialFlightState::Dialing;
+    }
+
+    /// 离场收尾标记（use_drop / stop_all / hang_up 在 `Dialing` 期调用）。
+    pub fn abandon(&mut self) -> DialAbandon {
+        match self.state {
+            DialFlightState::Dialing => {
+                self.state = DialFlightState::AbandonedDialing;
+                DialAbandon::Pending
+            }
+            DialFlightState::LandedOk => {
+                self.state = DialFlightState::AbandonedLandedOk;
+                DialAbandon::Now
+            }
+            _ => DialAbandon::None,
+        }
+    }
+
+    /// `/call/start` 成功落地（落地任务调用）：返回 `true` ⇒ 这次通话已被离场放弃，
+    /// **落地任务自己**必须补发 `/call/end`（此时链路可能已经卸载，不能靠它）。
+    pub fn land_ok(&mut self) -> bool {
+        match self.state {
+            DialFlightState::AbandonedDialing => {
+                self.state = DialFlightState::Idle;
+                true
+            }
+            DialFlightState::Dialing => {
+                self.state = DialFlightState::LandedOk;
+                false
+            }
+            _ => false,
+        }
+    }
+
+    /// `/call/start` 失败落地（落地任务调用）：清状态，**不**补发 `/call/end`。
+    pub fn land_err(&mut self) {
+        self.state = DialFlightState::Idle;
+    }
+
+    /// 链路消费成功结果：返回 `true` = 正常继续（`complete_dial` → `Connected`）；
+    /// `false` = 已被离场放弃（离场方已补发 `/call/end`），链路**不得**进入 Connected。
+    pub fn claim_ok(&mut self) -> bool {
+        match self.state {
+            DialFlightState::LandedOk => {
+                self.state = DialFlightState::Idle;
+                true
+            }
+            DialFlightState::AbandonedLandedOk => {
+                self.state = DialFlightState::Idle;
+                false
+            }
+            _ => false,
+        }
+    }
+}
+
 // ═══════════════ 五期 C8：通话面板的三个纯逻辑件（host 可测） ═══════════════
 //
 // 三者的共同点：**都是展示层的状态迁移，都不是 IO**。所以它们放这里、
@@ -1723,6 +1834,61 @@ mod tests {
             CallError::Failed(message) => assert!(message.contains("500")),
             other => panic!("500 不该被判成冲突：{other:?}"),
         }
+    }
+
+    // ── P0-5：拨号中离场（Dialing 残留 reflex） ──
+
+    /// 断的是：Dialing 期间离场（abandon → Pending）后 `call_start` 成功回来 →
+    /// `land_ok` 必须返回 true（落地侧据此补发 `/call/end`），且每轮只补一次。
+    #[test]
+    fn p0_5_abandoned_dial_reports_call_end_after_start_succeeds() {
+        let mut flight = DialFlight::new();
+        flight.begin();
+        assert_eq!(
+            flight.abandon(),
+            DialAbandon::Pending,
+            "Dialing 期离场必须能打上放弃标记"
+        );
+        assert!(
+            flight.land_ok(),
+            "离场后 call_start 成功落地 ⇒ 必须补发 /call/end（否则残留 reflex）"
+        );
+        assert!(!flight.land_ok(), "同一轮只补发一次 /call/end");
+    }
+
+    /// 断的是：`call_start` 失败时**不误发** `/call/end`；未离场的正常拨号
+    /// 成功也不该被当成「要补挂断」；落地未消费时离场 → Now。
+    #[test]
+    fn p0_5_failed_or_normal_dial_never_triggers_call_end() {
+        let mut flight = DialFlight::new();
+        flight.begin();
+        assert_eq!(flight.abandon(), DialAbandon::Pending);
+        flight.land_err();
+        assert!(
+            !flight.land_ok(),
+            "拨号失败：通话没建立，不得补发 /call/end"
+        );
+        assert_eq!(flight.abandon(), DialAbandon::None, "失败后离场无事可做");
+
+        // 未离场：成功落地也不补发（由 complete_dial → Connected 接管）
+        flight.begin();
+        assert!(!flight.land_ok(), "未离场的正常拨号成功不得被当成要补挂断");
+        assert!(flight.claim_ok(), "未离场：链路可正常消费成功结果");
+        assert_eq!(flight.abandon(), DialAbandon::None, "消费后离场无事可做");
+
+        // 成功落地但链路还没消费时离场 → 离场方立即补发；链路此后不得进入 Connected
+        flight.begin();
+        assert!(!flight.land_ok());
+        assert_eq!(
+            flight.abandon(),
+            DialAbandon::Now,
+            "结果已成功落地但未消费：离场方现在就补发 /call/end"
+        );
+        assert!(!flight.claim_ok(), "已被放弃：链路不得进入 Connected");
+        assert_eq!(flight.abandon(), DialAbandon::None, "只补一次");
+
+        // Idle 期 abandon 是 no-op
+        assert_eq!(flight.abandon(), DialAbandon::None);
     }
 
     // ══════════════ 五期 C8：通话面板三个纯逻辑件 ══════════════

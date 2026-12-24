@@ -1,8 +1,8 @@
 //! Reflex 会话绑定的任务上下文（纯值对象，pkg 侧可持有）。
 //!
-//! 进入 reflex 模式时由 domain 分配 project_id / task_id 并注入宿主：当指导消息来自
-//! 默认对话（无项目/任务）时，这条会话用它兜底；项目/任务对话框里的消息则自带真实
-//! 上下文、优先使用。pkg 只搬运这些 id，不解释任务语义，也不反向依赖 domain / dal。
+//! 进入 reflex 模式时由 domain 分配 project_id / task_id 并注入宿主，作为专注通路自身的
+//! 上下文：专注通路只承接**显式携带并匹配该绑定**的消息；未声明上下文的消息留在常规
+//! 通路，不再由绑定兜底。pkg 只搬运这些 id，不解释任务语义，也不反向依赖 domain / dal。
 
 /// 一条 reflex 会话的项目 / 任务归属。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,9 +42,13 @@ impl ReflexContext {
 
     /// 消息是否属于本会话上下文（隔离判据，消费端与增量收件箱共用）。
     ///
-    /// ⚠️ 只挡「显式声明了别的 project/task」的消息：默认对话落库时这两个字段是
-    /// NULL，属于本会话的游离指导，由绑定兜底。未声明 ≠ 别的上下文。
+    /// 专注通路只处理专注上下文：消息必须**显式携带且两侧都匹配**绑定的
+    /// `project_id` / `task_id`。未声明（NULL / 空串）不再视为命中，交由常规通路处理
+    /// （两条通路各管各的）。
     pub fn accepts(&self, project_id: Option<&str>, task_id: Option<&str>) -> bool {
+        if self.project_id.is_empty() || self.task_id.is_empty() {
+            return false;
+        }
         Self::accepts_values(
             Some(&self.project_id),
             Some(&self.task_id),
@@ -54,6 +58,9 @@ impl ReflexContext {
     }
 
     /// 无绑定对象时的同款判据（增量收件箱从触发信号里拿期望值）。
+    ///
+    /// `expected` 缺失/空串表示调用方未声明期望上下文（不启用过滤）；一旦声明，消息侧
+    /// 必须显式携带同一个值才算命中。
     pub fn accepts_values(
         expected_project: Option<&str>,
         expected_task: Option<&str>,
@@ -61,7 +68,10 @@ impl ReflexContext {
         task_id: Option<&str>,
     ) -> bool {
         fn matches(expected: Option<&str>, actual: Option<&str>) -> bool {
-            expected.is_none_or(|e| e.is_empty() || actual.is_none_or(|a| a.is_empty() || a == e))
+            match expected.filter(|e| !e.is_empty()) {
+                None => true,
+                Some(e) => actual.is_some_and(|a| a == e),
+            }
         }
         matches(expected_project, project_id) && matches(expected_task, task_id)
     }

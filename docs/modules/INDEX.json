@@ -3,7 +3,7 @@
   "schema": 1,
   "note": "机器可读知识库索引，由 `make wiki-index` 重建，请勿手工编辑。path 相对 docs/modules/；status 只从文档显式信号推导，未标注表示需人工确认。",
   "total": 688,
-  "total_bytes": 14619692,
+  "total_bytes": 14622833,
   "modules": [
     {
       "id": "00-总览与架构",
@@ -1307,7 +1307,7 @@
           "path": "02-Agent运行时/C-知识/运行时领域.md",
           "name": "运行时领域",
           "title": "运行时领域",
-          "bytes": 62296
+          "bytes": 62350
         }
       ]
     },
@@ -1881,7 +1881,7 @@
           "path": "04-对话与消息/C-知识/消息处理核心.md",
           "name": "消息处理核心",
           "title": "消息处理核心",
-          "bytes": 21767
+          "bytes": 22386
         },
         {
           "tier": "C-知识",
@@ -2276,7 +2276,7 @@
           "path": "05-任务与项目/C-知识/AgentRuntimeInfo 三态状态机 + BusyGuard RAII：Idle Busy Resting 转换 + task_id project_id 业务上下文透视/AgentRuntimeInfo 三态状态机 + BusyGuard RAII：Idle Busy Resting 转换 + task_id project_id 业务上下文透视.md",
           "name": "AgentRuntimeInfo 三态状态机 + BusyGuard RAII：Idle Busy Resting 转换 + task_id project_id 业务上下文透视",
           "title": "AgentRuntimeInfo 三态状态机 + BusyGuard RAII：Idle Busy Resting 转换 + task_id project_id 业务上下文透视",
-          "bytes": 27386
+          "bytes": 27581
         },
         {
           "tier": "C-知识",
@@ -5001,7 +5001,7 @@
           "path": "11-前端应用/C-知识/消息与工作区页面.md",
           "name": "消息与工作区页面",
           "title": "消息与工作区页面",
-          "bytes": 29198
+          "bytes": 31471
         },
         {
           "tier": "C-知识",

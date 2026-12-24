@@ -57,6 +57,10 @@ pub fn ChatInputArea(
     focus_selector: Option<&'static str>,
     on_focus: Option<EventHandler<()>>,
     on_blur: Option<EventHandler<()>>,
+    /// 发送闸门（P0-6 任务锚点三态）：`Some(reason)` = 禁发（发送按钮置灰 +
+    /// placeholder 显示 `reason`，快捷键提交同样拦住）。其余场景为 `None`。
+    #[props(default)]
+    blocked_reason: Option<&'static str>,
 ) -> Element {
     let toast = use_toast();
     let mut input_text = input_text;
@@ -117,6 +121,10 @@ pub fn ChatInputArea(
     // 提交口也必须拦住，否则会绕过 disabled 把消息提前发出去
     let submit = Callback::new(move |_| {
         if (voice.recording)() || (voice.starting)() || (voice.uploading)() {
+            return;
+        }
+        // 发送闸门（P0-6）：锚点未就绪 / 游离任务无 Agent 负责人时，快捷键也不放行
+        if blocked_reason.is_some() {
             return;
         }
         if submit_menu() {
@@ -340,7 +348,10 @@ pub fn ChatInputArea(
                     id: input_id,
                     value: "{input_text}",
                     // 忙碌时只提示、不阻断：消息照常排队发送。
-                    placeholder: if agent_state.map(|s| s() != 0).unwrap_or(false) {
+                    // 发送闸门（P0-6）：锚点未就绪时优先显示禁用原因。
+                    placeholder: if let Some(reason) = blocked_reason {
+                        reason
+                    } else if agent_state.map(|s| s() != 0).unwrap_or(false) {
                         "对方正在思考中，你的消息会排队处理…"
                     } else {
                         "输入消息...（Alt+回车发送，@ 提及 Agent / 任务 / 项目）"
@@ -505,10 +516,41 @@ pub fn ChatInputArea(
                     disabled: (input_text().trim().is_empty() && pending_attachments().is_empty())
                         || (voice.recording)()
                         || (voice.starting)()
-                        || (voice.uploading)(),
+                        || (voice.uploading)()
+                        || blocked_reason.is_some(),
                     "发送"
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// P0-6 源码守卫：`blocked_reason` 发送闸门必须真的接进三个出口 ——
+    /// placeholder 显示原因 / 提交回调（快捷键）拦住 / 发送按钮置灰。
+    #[test]
+    fn blocked_reason_gates_placeholder_submit_and_send_button() {
+        let src = include_str!("input_area.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or("");
+        assert!(
+            prod.contains("blocked_reason: Option<&'static str>"),
+            "ChatInputArea 必须暴露 blocked_reason prop（P0-6 发送闸门）"
+        );
+        // ① placeholder：blocked_reason 优先于忙碌文案
+        assert!(
+            prod.contains("if let Some(reason) = blocked_reason {\n                        reason"),
+            "placeholder 必须优先显示 blocked_reason（「任务上下文加载中…」）"
+        );
+        // ② 提交回调：blocked 时快捷键提交直接 return
+        assert!(
+            prod.contains("if blocked_reason.is_some() {\n            return;"),
+            "提交回调（快捷键）必须被 blocked_reason 拦住"
+        );
+        // ③ 发送按钮：disabled 追加 blocked_reason.is_some()
+        assert!(
+            prod.contains("|| blocked_reason.is_some(),"),
+            "发送按钮 disabled 必须追加 blocked_reason.is_some()"
+        );
     }
 }

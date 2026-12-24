@@ -7,7 +7,7 @@
 > 覆盖三个层：`A-设计`（为什么）· `B-落地方案`（要去哪）· `C-知识`（是什么）。
 > 机器可读版见 `INDEX.json`；Agent 实现需求请从 `docs/AGENT_GUIDE.md` 进入。
 
-**合计 688 篇 / 14,619,692 B**，分布于 15 个模块。
+**合计 688 篇 / 14,622,833 B**，分布于 15 个模块。
 
 ## 模块概览
 
@@ -15,16 +15,16 @@
 |---|---:|---:|---:|---:|---:|
 | [00-总览与架构](#00-总览与架构) | 0 | 2 | 35 | 37 | 652,418 |
 | [01-组织与权限](#01-组织与权限) | 4 | 7 | 36 | 47 | 906,320 |
-| [02-Agent运行时](#02-agent运行时) | 13 | 18 | 19 | 50 | 1,372,209 |
+| [02-Agent运行时](#02-agent运行时) | 13 | 18 | 19 | 50 | 1,372,263 |
 | [03-记忆系统](#03-记忆系统) | 1 | 4 | 13 | 18 | 385,379 |
-| [04-对话与消息](#04-对话与消息) | 8 | 9 | 21 | 38 | 926,437 |
-| [05-任务与项目](#05-任务与项目) | 7 | 11 | 53 | 71 | 1,299,803 |
+| [04-对话与消息](#04-对话与消息) | 8 | 9 | 21 | 38 | 927,056 |
+| [05-任务与项目](#05-任务与项目) | 7 | 11 | 53 | 71 | 1,299,998 |
 | [06-工具与技能](#06-工具与技能) | 12 | 14 | 52 | 78 | 1,845,013 |
 | [07-外部Agent(A2A)](#07-外部agenta2a) | 3 | 3 | 20 | 26 | 515,641 |
 | [08-搜索](#08-搜索) | 5 | 10 | 21 | 36 | 855,632 |
 | [09-统计与监控](#09-统计与监控) | 3 | 6 | 8 | 17 | 299,745 |
 | [10-异步基建(AOP)](#10-异步基建aop) | 3 | 3 | 32 | 38 | 798,792 |
-| [11-前端应用](#11-前端应用) | 4 | 31 | 49 | 84 | 1,971,144 |
+| [11-前端应用](#11-前端应用) | 4 | 31 | 49 | 84 | 1,973,417 |
 | [12-基础设施与部署](#12-基础设施与部署) | 5 | 5 | 79 | 89 | 1,689,458 |
 | [13-数据模型](#13-数据模型) | 5 | 4 | 39 | 48 | 888,491 |
 | [14-测试](#14-测试) | 2 | 5 | 4 | 11 | 213,210 |
@@ -209,7 +209,7 @@
 | 16 | [策略引擎：Policy trait + PolicyGroup 嵌套组合 + policy_set! 宏声明式写法 + PolicyAction 动作上浮 + Shell 拦截层 + PolicyAction 动作上浮 + Shell 拦截层](<02-Agent运行时/C-知识/策略引擎：Policy trait + PolicyGroup 嵌套组合 + policy_set! 宏声明式写法 + PolicyAction 动作上浮 + Shell 拦截层/策略引擎：Policy trait + PolicyGroup 嵌套组合 + policy_set! 宏声明式写法 + PolicyAction 动作上浮 + Shell 拦截层.md>) | 17,139 |
 | 17 | [记忆系统管理](<02-Agent运行时/C-知识/记忆系统管理.md>) | 36,203 |
 | 18 | [运行时诊断工具注册为 Agent 可调用工具：runtime-status cancel-thinking runtime-list 三接口工具化](<02-Agent运行时/C-知识/运行时诊断工具注册为 Agent 可调用工具：runtime-status cancel-thinking runtime-list 三接口工具化/运行时诊断工具注册为 Agent 可调用工具：runtime-status cancel-thinking runtime-list 三接口工具化.md>) | 13,011 |
-| 19 | [运行时领域](<02-Agent运行时/C-知识/运行时领域.md>) | 62,296 |
+| 19 | [运行时领域](<02-Agent运行时/C-知识/运行时领域.md>) | 62,350 |
 
 ### 03-记忆系统
 
@@ -292,7 +292,7 @@
 | 11 | [微信 iLink 专属渠道闭环（wechat_dal + ilink_dao + inbound_state + 授权流程）](<04-对话与消息/C-知识/微信 iLink 专属渠道闭环：wechat_dal + ilink_dao + inbound_state + 授权流程/微信 iLink 专属渠道闭环：wechat_dal + ilink_dao + inbound_state + 授权流程.md>) | 23,805 |
 | 12 | [消息交互与SSE推送：MessageDomain双能力 + AgentLoopConsumer循环 + 多渠道出站5类](<04-对话与消息/C-知识/消息交互与SSE推送：MessageDomain双能力 + AgentLoopConsumer循环 + 多渠道出站5类/消息交互与SSE推送：MessageDomain双能力 + AgentLoopConsumer循环 + 多渠道出站5类.md>) | 47,004 |
 | 13 | [消息出站引用回复：thread_id 继承 + ReplyTarget 反查父消息 + 飞书 reply 端点 + 静默降级](<04-对话与消息/C-知识/消息出站引用回复：thread_id 继承 + ReplyTarget 反查父消息 + 飞书 reply 端点 + 静默降级/消息出站引用回复：thread_id 继承 + ReplyTarget 反查父消息 + 飞书 reply 端点 + 静默降级.md>) | 9,478 |
-| 14 | [消息处理核心](<04-对话与消息/C-知识/消息处理核心.md>) | 21,767 |
+| 14 | [消息处理核心](<04-对话与消息/C-知识/消息处理核心.md>) | 22,386 |
 | 15 | [消息渠道入站适配中台（MessageInboundAdapter + Registry + 生命周期）](<04-对话与消息/C-知识/消息渠道入站适配中台：MessageInboundAdapter trait + MessageAdapterRegistry 全局注册 + start_all stop_all 生命周期/消息渠道入站适配中台：MessageInboundAdapter trait + MessageAdapterRegistry 全局注册 + start_all stop_all 生命周期.md>) | 46,227 |
 | 16 | [消息渠道管理（业务功能层）](<04-对话与消息/C-知识/消息渠道管理.md>) | 38,050 |
 | 17 | [消息渠道适配器](<04-对话与消息/C-知识/消息渠道适配器.md>) | 33,875 |
@@ -341,7 +341,7 @@
 | 4 | [Agent 搜索与查询](<05-任务与项目/C-知识/Agent 搜索与查询.md>) | 13,604 |
 | 5 | [Agent 状态管理](<05-任务与项目/C-知识/Agent 状态管理.md>) | 18,494 |
 | 6 | [Agent 维度统计](<05-任务与项目/C-知识/Agent 维度统计.md>) | 16,573 |
-| 7 | [AgentRuntimeInfo 三态状态机 + BusyGuard RAII：Idle Busy Resting 转换 + task_id project_id 业务上下文透视](<05-任务与项目/C-知识/AgentRuntimeInfo 三态状态机 + BusyGuard RAII：Idle Busy Resting 转换 + task_id project_id 业务上下文透视/AgentRuntimeInfo 三态状态机 + BusyGuard RAII：Idle Busy Resting 转换 + task_id project_id 业务上下文透视.md>) | 27,386 |
+| 7 | [AgentRuntimeInfo 三态状态机 + BusyGuard RAII：Idle Busy Resting 转换 + task_id project_id 业务上下文透视](<05-任务与项目/C-知识/AgentRuntimeInfo 三态状态机 + BusyGuard RAII：Idle Busy Resting 转换 + task_id project_id 业务上下文透视/AgentRuntimeInfo 三态状态机 + BusyGuard RAII：Idle Busy Resting 转换 + task_id project_id 业务上下文透视.md>) | 27,581 |
 | 8 | [HTTP 请求工具 (http_fetch)](<05-任务与项目/C-知识/HTTP 请求工具 (http_fetch).md>) | 19,283 |
 | 9 | [ModelProvider 维度统计](<05-任务与项目/C-知识/ModelProvider 维度统计.md>) | 14,508 |
 | 10 | [Project 维度统计](<05-任务与项目/C-知识/Project 维度统计.md>) | 16,029 |
@@ -752,7 +752,7 @@
 | 30 | [文档中心](<11-前端应用/C-知识/文档中心.md>) | 12,629 |
 | 31 | [日志管理系统（前端 UI 层）](<11-前端应用/C-知识/日志管理系统.md>) | 17,970 |
 | 32 | [模型提供商管理（前端 UI 层）](<11-前端应用/C-知识/模型提供商管理.md>) | 27,788 |
-| 33 | [消息与工作区页面](<11-前端应用/C-知识/消息与工作区页面.md>) | 29,198 |
+| 33 | [消息与工作区页面](<11-前端应用/C-知识/消息与工作区页面.md>) | 31,471 |
 | 34 | [消息渠道管理（前端 UI 层）](<11-前端应用/C-知识/消息渠道管理.md>) | 17,001 |
 | 35 | [用户与组织页面](<11-前端应用/C-知识/用户与组织页面.md>) | 18,217 |
 | 36 | [种子数据管理（前端 UI 层）](<11-前端应用/C-知识/种子数据管理.md>) | 18,046 |

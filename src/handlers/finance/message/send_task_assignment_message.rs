@@ -18,7 +18,7 @@ use common::error::Result;
 #[register_handler_tool(
     id = "send_task_assignment_message",
     name = "Assign Task via Message",
-    description = "Send a structured task assignment message (task_id, task_title, optional task_description) to another agent. Returns immediately with the message_id; the receiving agent picks up the assignment at its next awakening. Use send_message_to_agent for plain conversation.",
+    description = "Send a structured task assignment message (task_id, task_title, optional task_description) to another agent. Returns immediately with the message_id; the receiving agent picks up the assignment at its next awakening. Omitted project_id inherits the current call context automatically; pass it only to target a different project. Use send_message_to_agent for plain conversation.",
     params = "common::api::SendTaskAssignmentMessageParams",
     neural,
     tags = "messaging,project_management"
@@ -57,8 +57,10 @@ pub async fn send_task_assignment_message(
         to_agent_id: &params.to_agent_id,
         root_user_id: &root_user_id,
         // 写路径归一化：默认会话哨兵折叠回 None（落库仍为 NULL），见
-        // `common::constants::message::DEFAULT_CONVERSATION_PROJECT_ID`
-        project_id: common::constants::message::normalize_project_id(params.project_id.as_deref()),
+        // `common::constants::message::DEFAULT_CONVERSATION_PROJECT_ID`；
+        // 空串视同未填，由投递域从 ctx 继承当前项目上下文。
+        project_id: common::constants::message::normalize_project_id(params.project_id.as_deref())
+            .filter(|s| !s.trim().is_empty()),
         // 派单是本轮入口消息的衍生消息，挂回原链而不是另起新链
         reply_to_id: (!trigger_message_id.is_empty()).then_some(trigger_message_id.as_str()),
     };

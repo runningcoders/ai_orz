@@ -49,13 +49,14 @@ fn reflex_ignores_busy_state() {
     let id = agent("reflex_busy");
     cleanup(&id);
     AgentRuntimeStateManager::global().set_busy(&id, "m1", None, None);
-    AgentRuntimeStateManager::global().enter_reflex(&id, None, None);
+    AgentRuntimeStateManager::global().enter_reflex(&id, Some("t1"), Some("p1"));
+    let binding = ReflexContext::new("p1", "t1", "u1");
     assert!(MessageConsumer::can_dequeue_for(
         &id,
-        None,
-        None,
+        Some("p1"),
+        Some("t1"),
         &AgentRuntimeStateManager::global(),
-        None,
+        Some(&binding),
     ));
     cleanup(&id);
 }
@@ -103,15 +104,24 @@ fn reflex_routes_foreign_context_to_standard_lane() {
 }
 
 #[test]
-fn reflex_allows_same_and_unspecified_context() {
+fn reflex_allows_explicit_same_context_only() {
     let id = agent("reflex_same");
     cleanup(&id);
     AgentRuntimeStateManager::global().enter_reflex(&id, None, None);
     let binding = ReflexContext::new("p1", "t1", "u1");
 
-    // 显式同上下文、NULL（游离消息由绑定兜底）、空串都放行。
-    for (project, task) in [(Some("p1"), Some("t1")), (None, None), (Some(""), Some(""))] {
-        assert!(MessageConsumer::can_dequeue_for(
+    // 常规通路在忙时：只有显式匹配专注上下文的才走反射通路放行
+    AgentRuntimeStateManager::global().set_busy(&id, "m-std", None, None);
+    assert!(MessageConsumer::can_dequeue_for(
+        &id,
+        Some("p1"),
+        Some("t1"),
+        &AgentRuntimeStateManager::global(),
+        Some(&binding),
+    ));
+    // 未声明 / 空串不再命中专注（留在常规通路），常规通路忙时按常规门禁暂缓
+    for (project, task) in [(None, None), (Some(""), Some(""))] {
+        assert!(!MessageConsumer::can_dequeue_for(
             &id,
             project,
             task,

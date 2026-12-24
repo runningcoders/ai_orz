@@ -1,9 +1,9 @@
 //! Reflex 会话的任务上下文绑定（与 `awakening` / `mode` 平级的一组 domain 实现）。
 //!
-//! 进入 reflex 模式时分配真实的 project/task 作为**兜底上下文**：产物表
+//! 进入 reflex 模式时分配真实的 project/task 作为**专注会话自身的上下文**：产物表
 //! `project_id NOT NULL`，默认对话的 `__default__` 只是查询哨兵，不能拿来归档；
 //! 所以这里为 (用户, Agent) 复用一个 Reflex 项目，并为每次会话建一个宿主任务。
-//! 前端项目/任务对话框带来的消息自带真实上下文、优先使用；只有游离消息才落回这里。
+//! 专注通路只处理显式携带并匹配这份上下文的消息，不为未声明上下文的消息兜底；
 //! 「玩某个游戏」等具体事情由旁路大脑在项目下再建任务。
 
 use common::constants::reflex::{REFLEX_PROJECT_TAG, reflex_project_name};

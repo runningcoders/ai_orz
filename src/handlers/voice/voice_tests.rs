@@ -1000,9 +1000,9 @@ async fn reset_global_state(agent_id: &str, had_session: bool) {
 /// 断言形态是**读库**（`messages_to` 前后计数 + `get_by_id` 逐字比对），
 /// 照 `reflex_audio_bridge_tests.rs` 的 W1 范式。
 ///
-/// ⚠️ 用 `to_id` 而不是 `project_id` 计数：裁定 4 明确语音消息**不带**
-/// project_id / task_id（按「默认对话的游离消息归本会话」处理），
-/// `list_by_project_id` 在本路径上恒为空，拿它断言「新增 1 条」会恒假绿。
+/// ⚠️ 用 `to_id` 而不是 `project_id` 计数：老调用方不带通话上下文 ⇒ 消息的两个
+/// 上下文字段为 NULL（留在常规通路），`list_by_project_id` 在本路径上恒为空，
+/// 拿它断言「新增 1 条」会恒假绿。
 #[sqlx::test]
 async fn b3_1_asr_success_lands_exactly_one_message(pool: SqlitePool) {
     crate::pkg::request_context_test_support::init_service_for_test();
@@ -1201,8 +1201,8 @@ async fn b3_3_reflex_mode_with_binding_injects(pool: SqlitePool) {
         common::enums::AgentRuntimeState::Resting,
         "前置：不能是 Resting"
     );
-    // 门 4：绑定一个 reflex 上下文（语音消息不带 project/task，门 5 靠
-    // `accepts(None, None) == true` 这一既有语义通过——裁定 4）
+    // 门 4：绑定一个 reflex 上下文；门 5 要求消息显式携带同一对上下文
+    // （下方 ASR 请求带 (proj-b3, task-b3)，未声明上下文不再命中专注）
     let host = crate::pkg::reflex::ReflexHost::global();
     let started = host.ensure_started_with(
         AGENT,
@@ -1228,17 +1228,19 @@ async fn b3_3_reflex_mode_with_binding_injects(pool: SqlitePool) {
         Some(bridge.as_ref()),
         ctx.clone(),
         &meta,
-        asr_request(Some(AGENT), "bytes"),
+        asr_request_with_context(Some(AGENT), "bytes", Some("proj-b3"), Some("task-b3")),
     )
     .await
     .expect("Reflex 路径不该失败");
 
     let after = messages_to(&ctx, AGENT).await;
     assert_eq!(after.len(), 1, "reflex 态同样要落库");
+    assert_eq!(after[0].project_id(), Some("proj-b3"));
+    assert_eq!(after[0].task_id(), Some("task-b3"));
     assert!(response.message_id.is_some());
     assert!(
         response.injected,
-        "B3-3：Reflex + 绑定齐备时 injected 必须为 true（否则判据恒假）"
+        "B3-3：Reflex + 绑定 + 显式匹配上下文时 injected 必须为 true（否则判据恒假）"
     );
 
     reset_global_state(AGENT, true).await;
@@ -1506,9 +1508,18 @@ async fn b3_7_dal_gate_truth_table_over_four_states() {
         }
         let expected = reflex && bind && !resting;
         assert_eq!(
-            crate::service::dal::message::reflex_shortcut_eligible(AGENT, None, None),
+            crate::service::dal::message::reflex_shortcut_eligible(
+                AGENT,
+                Some("proj-b3"),
+                Some("task-b3"),
+            ),
             expected,
-            "reflex={reflex} bind={bind} resting={resting}：五门判定与期望不符"
+            "reflex={reflex} bind={bind} resting={resting}：带匹配上下文的五门判定与期望不符"
+        );
+        // 未声明上下文的消息不进专注（留在常规通路），与状态组合无关
+        assert!(
+            !crate::service::dal::message::reflex_shortcut_eligible(AGENT, None, None),
+            "reflex={reflex} bind={bind} resting={resting}：无上下文不得注入专注"
         );
     }
 
@@ -1845,18 +1856,16 @@ async fn c4_4_switch_required_returns_conflict_and_changes_nothing(pool: SqliteP
 
 /// C4-5：`asr.rs` 两处 context 入参**逐位同源**
 ///
-/// # 判据构造（为什么这样能证伪）
+/// # 判据构造
 ///
-/// 让「注入判定」与「消息落库」在**不一致时给出不同结论**：
-/// 会话绑定在 `(proj-other, task-other)`，而请求体带 `(proj-call, task-call)`。
+/// 会话绑定在 `(proj-other, task-other)`，请求体带 `(proj-call, task-call)`：
 ///
 /// - 落库侧：消息必须落在 `proj-call/task-call`（可读库直证）。
-/// - 判定侧：`reflex_shortcut_eligible(agent, proj-call, task-call)` 对
-///   `binding.accepts` 判 `false` ⇒ `injected=false`。
+/// - 判定侧：显式上下文与当前绑定不匹配 ⇒ `injected=false`。
 ///
-/// 如果哪天有人把判定侧改回 `None, None`（两处不再同源），`accepts(None, None)`
-/// 恒为 `true` ⇒ `injected` 会变成 `true`，与「消息落在 proj-call」并存 ——
-/// 本条立刻变红。**这就是 C4-5 要钉的假绿。**
+/// 新精确判据下「未声明上下文」也不命中专注，因此本反例与正例
+/// （`c4_5_matching_context_injects`）配对：正例能抓判定侧误用 `None, None`。
+/// 本条钉住「不匹配上下文照常落库但不注入专注」。
 #[sqlx::test]
 async fn c4_5_delivery_and_eligible_share_the_same_context(pool: SqlitePool) {
     use crate::pkg::agent_runtime_state::AgentRuntimeStateManager;
@@ -1907,13 +1916,10 @@ async fn c4_5_delivery_and_eligible_share_the_same_context(pool: SqlitePool) {
         "C4-5：消息必须落在请求体给的任务上"
     );
 
-    // 判定侧：同一对值送给 eligible ⇒ 与当前绑定不匹配 ⇒ false
-    // （若判定侧漂成 None,None，这里会变成 true，本条红）
+    // 判定侧：同一对值送给 eligible ⇒ 与当前绑定不匹配 ⇒ false，留在常规通路
     assert!(
         !response.injected,
-        "C4-5：判定侧必须收到与落库侧同一对 (proj-call, task-call)——\
-         收到后 binding.accepts 判 false，injected 必须是 false；\
-         若为 true，说明判定侧拿到的是 (None, None)（两处已不同源）"
+        "C4-5：上下文与绑定不匹配时 injected 必须是 false（不得进专注会话）"
     );
 
     reset_global_state(AGENT, true).await;
@@ -1968,12 +1974,12 @@ async fn c4_5_matching_context_injects(pool: SqlitePool) {
     reset_global_state(AGENT, true).await;
 }
 
-/// C4-6：不传 project/task 的老调用方行为与今天**完全一致**
+/// C4-6：不传 project/task 的老调用方 ⇒ 消息落库为 NULL 上下文，但不进专注通路
 ///
-/// 显式回归断言：`project_id` / `task_id` 双 `None` ⇒ 消息落库但两个字段是 NULL
-/// （走进「默认对话的游离消息归本会话」），`injected` 仍按既有五门算。
+/// 显式回归断言：`project_id` / `task_id` 双 `None` ⇒ 消息照常落库、两字段为 NULL；
+/// 专注只处理显式匹配绑定的上下文，因此 `injected=false`（消息留在常规通路）。
 #[sqlx::test]
-async fn c4_6_legacy_caller_without_context_unchanged(pool: SqlitePool) {
+async fn c4_6_legacy_caller_without_context_stays_out_of_reflex(pool: SqlitePool) {
     use crate::pkg::agent_runtime_state::AgentRuntimeStateManager;
     use crate::pkg::reflex::{ReflexContext, ReflexHost};
 
@@ -1982,7 +1988,7 @@ async fn c4_6_legacy_caller_without_context_unchanged(pool: SqlitePool) {
     init_global_storage().await;
     const AGENT: &str = "agent-c4-6";
 
-    // 前置与 B3-3 分支二完全一致（Reflex + 绑定）⇒ 老口径下应注入成功
+    // 前置：Reflex + 绑定（但老调用方不带上下文，不得命中专注）
     let manager = AgentRuntimeStateManager::global();
     manager.remove(AGENT);
     assert!(manager.enter_reflex(AGENT, Some("task-legacy"), Some("proj-legacy")));
@@ -2018,8 +2024,8 @@ async fn c4_6_legacy_caller_without_context_unchanged(pool: SqlitePool) {
     );
     assert_eq!(landed[0].task_id(), None, "C4-6：不传就没有任务上下文");
     assert!(
-        response.injected,
-        "C4-6：`accepts(None, None) == true` 的既有语义必须保留（老路径照旧注入）"
+        !response.injected,
+        "C4-6：无上下文消息不得注入专注（留在常规通路），专注只处理显式匹配上下文"
     );
 
     reset_global_state(AGENT, true).await;
@@ -2027,9 +2033,8 @@ async fn c4_6_legacy_caller_without_context_unchanged(pool: SqlitePool) {
 
 /// C4-6 补：**半绑定按未指定处理**（只传 project、不传 task）
 ///
-/// 半绑定若被当成真上下文，消息会落到「有项目没任务」的悬空上下文里，
-/// 且 `binding.accepts(Some(p), None)` 与 `accepts(None, None)` 结论不同 ——
-/// 两条路都不该发生。判据：落库侧两个字段**同时**为 None。
+/// 半绑定若被当成真上下文，消息会落到「有项目没任务」的悬空上下文里（且也不匹配
+/// 完整绑定）；两条路都不该发生。判据：落库侧两个字段**同时**为 None 且不注入专注。
 #[sqlx::test]
 async fn c4_6_half_binding_is_treated_as_absent(pool: SqlitePool) {
     crate::pkg::request_context_test_support::init_service_for_test();

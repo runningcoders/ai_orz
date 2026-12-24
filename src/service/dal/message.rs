@@ -1133,7 +1133,7 @@ async fn publish_message_created(ctx: &RequestContext, message: &Message) {
 /// | 2 | `get_focus(agent_id) == Reflex` | 这个 Agent 的注意力焦点是不是在反射通路（主路） |
 /// | 3 | `get_state(agent_id) != Resting` | 沉淀（全局静默）期间任何通路都不接快通道 |
 /// | 4 | `ReflexHost::global().context(agent_id).is_some()` | 必须有绑定上下文 |
-/// | 5 | `binding.accepts(project_id, task_id)` | 消息须落在会话上下文内（否则走常规通路） |
+/// | 5 | `binding.accepts(project_id, task_id)` | 消息须**显式携带并两侧匹配**会话上下文（未声明或别的上下文走常规通路） |
 ///
 /// 门 2/3/5 的实际判定由 [`crate::pkg::reflex::routes_to_reflex`] 统一提供
 /// （与强队列出队门禁 `MessageConsumer::can_dequeue_for`、消费端改道
