@@ -3275,3 +3275,399 @@ async fn test_send_to_agent_auto_projects_source_group(pool: SqlitePool) {
         "send_to_agent 应自动投影到来源群（含工具主动发消息路径）"
     );
 }
+
+// ========== 跨渠道「群 ↔ 项目」读时派生（出站 L3）+ 项目绑群 for 循环 continue ==========
+
+/// 出站测试脚手架：建一个 Webhook 渠道（投递会失败，但 details 记录选中渠道）
+async fn cc_webhook_channel(
+    ctx: &RequestContext,
+    channel_id: &str,
+    org_id: &str,
+    user_id: &str,
+    agent_id: Option<&str>,
+) {
+    use crate::models::message_channel::{ChannelConfig, MessageChannel, MessageChannelPo};
+    use common::enums::message_channel::ChannelType;
+    let po = MessageChannelPo::new(
+        channel_id.to_string(),
+        org_id.to_string(),
+        user_id.to_string(),
+        agent_id.map(str::to_string),
+        ChannelType::Webhook,
+        channel_id.to_string(),
+        Some("https://example.com/webhook".to_string()),
+        None,
+        None,
+        ChannelConfig::default(),
+        user_id.to_string(),
+    );
+    crate::service::dal::message_channel::dal()
+        .create_channel(ctx.clone(), &MessageChannel::from_po(po))
+        .await
+        .unwrap();
+}
+
+/// 出站测试脚手架：落一条群会话绑定
+#[allow(clippy::too_many_arguments)]
+async fn cc_binding(
+    ctx: &RequestContext,
+    id: &str,
+    app_id: &str,
+    tenant_key: &str,
+    chat_id: &str,
+    channel_id: &str,
+    project_id: Option<&str>,
+    updated_at: i64,
+) {
+    use crate::models::message_channel_conversation::MessageChannelConversationPo;
+    use common::enums::message_channel::ChannelType;
+    let binding = MessageChannelConversationPo {
+        id: id.to_string(),
+        channel_type: ChannelType::Lark,
+        external_app_id: app_id.to_string(),
+        external_tenant_key: tenant_key.to_string(),
+        external_chat_id: chat_id.to_string(),
+        channel_id: channel_id.to_string(),
+        project_id: project_id.map(str::to_string),
+        chat_type: "group".to_string(),
+        display_name: None,
+        created_at: 1,
+        updated_at,
+    };
+    crate::service::dao::message_channel_conversation::dao()
+        .upsert(ctx.clone(), &binding)
+        .await
+        .unwrap();
+}
+
+/// T6 出站 L3：消息没带 project_id，来源 chat_id 的绑定里唯一 project P → 采信 P →
+/// 项目绑群命中本 Agent 的群渠道（来源群 layer2 不命中：该群绑定属于别的 Agent）
+#[sqlx::test]
+async fn test_deliver_message_cross_channel_project_fallback_routes_group(pool: SqlitePool) {
+    let (domain, ctx) = init_test_env(pool);
+    use crate::models::file::FileMeta;
+    use crate::models::message::Message;
+
+    let user_id = "cc6-user";
+    for (channel_id, agent_id) in [
+        ("cc6-foreign", Some("agent-other")),
+        ("cc6-own", Some("agent-A")),
+        ("cc6-generic", None),
+    ] {
+        cc_webhook_channel(&ctx, channel_id, "org-cc6", user_id, agent_id).await;
+    }
+
+    // 来源群 oc_cc6_source：唯一绑定属于别的 Agent（layer2 不命中），但它带着 project P
+    cc_binding(
+        &ctx,
+        "cc6-conv-source",
+        "cli_cc6_a",
+        "tenant_cc6",
+        "oc_cc6_source",
+        "cc6-foreign",
+        Some("proj-cc6"),
+        20,
+    )
+    .await;
+    // 项目 P 的目标群：绑定本 Agent 的渠道
+    cc_binding(
+        &ctx,
+        "cc6-conv-target",
+        "cli_cc6_b",
+        "tenant_cc6",
+        "oc_cc6_target",
+        "cc6-own",
+        Some("proj-cc6"),
+        10,
+    )
+    .await;
+
+    let mut message = Message::new_with_context(
+        "cc6-msg".to_string(),
+        None, // project_id 缺省 → 走跨渠道派生
+        None,
+        "agent-A".to_string(),
+        user_id.to_string(),
+        MessageRole::Agent,
+        MessageRole::User,
+        MessageType::Text,
+        "跨渠道派生到项目群".to_string(),
+        None,
+        FileMeta::default(),
+        None,
+        None,
+        None,
+        user_id.to_string(),
+    );
+    message.po.chat_id = Some("oc_cc6_source".to_string());
+
+    let result = domain
+        .delivery()
+        .deliver_message(
+            ctx.clone(),
+            DeliverMessageCommand {
+                message: &message,
+                user_id,
+                options: DeliveryOptions::default(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        result.total, 1,
+        "跨渠道派生 project 后应只投该项目绑定的本 Agent 群渠道"
+    );
+    assert_eq!(
+        result.details[0].channel_id, "cc6-own",
+        "派生 project 命中项目绑群 → 投本 Agent 的群渠道"
+    );
+}
+
+/// T7 项目绑群：首条候选渠道 Agent 不匹配 → 跳过继续找下一条（不再 first-match 放弃）
+#[sqlx::test]
+async fn test_deliver_message_project_group_skips_gate_mismatch_and_continues(pool: SqlitePool) {
+    let (domain, ctx) = init_test_env(pool);
+    use crate::models::file::FileMeta;
+    use crate::models::message::Message;
+
+    let user_id = "cc7-user";
+    for (channel_id, agent_id) in [
+        ("cc7-foreign", Some("agent-other")),
+        ("cc7-own", Some("agent-A")),
+        ("cc7-generic", None),
+    ] {
+        cc_webhook_channel(&ctx, channel_id, "org-cc7", user_id, agent_id).await;
+    }
+
+    // 同 project 两条群绑定：更新的那条属别的 Agent（排在前），匹配的排在后面
+    cc_binding(
+        &ctx,
+        "cc7-conv-foreign",
+        "cli_cc7_a",
+        "tenant_cc7",
+        "oc_cc7_a",
+        "cc7-foreign",
+        Some("proj-cc7"),
+        20,
+    )
+    .await;
+    cc_binding(
+        &ctx,
+        "cc7-conv-own",
+        "cli_cc7_b",
+        "tenant_cc7",
+        "oc_cc7_b",
+        "cc7-own",
+        Some("proj-cc7"),
+        10,
+    )
+    .await;
+
+    let message = Message::new_with_context(
+        "cc7-msg".to_string(),
+        Some("proj-cc7".to_string()),
+        None,
+        "agent-A".to_string(),
+        user_id.to_string(),
+        MessageRole::Agent,
+        MessageRole::User,
+        MessageType::Text,
+        "项目绑群跳过不匹配候选".to_string(),
+        None,
+        FileMeta::default(),
+        None,
+        None,
+        None,
+        user_id.to_string(),
+    );
+
+    let result = domain
+        .delivery()
+        .deliver_message(
+            ctx.clone(),
+            DeliverMessageCommand {
+                message: &message,
+                user_id,
+                options: DeliveryOptions::default(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        result.total, 1,
+        "首条候选 Agent 不匹配时应继续找下一条，不应整层放弃降级私聊"
+    );
+    assert_eq!(
+        result.details[0].channel_id, "cc7-own",
+        "应跳过 Agent 不匹配的候选并命中第二条匹配群"
+    );
+}
+
+/// T8 归属门闩不被跨渠道派生绕过：派生 project 的群渠道绑定别的 Agent → 不投
+#[sqlx::test]
+async fn test_deliver_message_cross_channel_fallback_never_bypasses_agent_gate(pool: SqlitePool) {
+    let (domain, ctx) = init_test_env(pool);
+    use crate::models::file::FileMeta;
+    use crate::models::message::Message;
+
+    // 收件人故意用无任何渠道的用户：主链路降级私聊也投不出（total=0 才是真「不投」）
+    let user_id = "cc8-nobody";
+    cc_webhook_channel(
+        &ctx,
+        "cc8-foreign",
+        "org-cc8",
+        "cc8-owner",
+        Some("agent-other"),
+    )
+    .await;
+
+    // 来源群的唯一绑定：带 project P，但渠道绑的是别的 Agent
+    cc_binding(
+        &ctx,
+        "cc8-conv-source",
+        "cli_cc8_a",
+        "tenant_cc8",
+        "oc_cc8_source",
+        "cc8-foreign",
+        Some("proj-cc8"),
+        10,
+    )
+    .await;
+
+    let mut message = Message::new_with_context(
+        "cc8-msg".to_string(),
+        None,
+        None,
+        "agent-A".to_string(),
+        user_id.to_string(),
+        MessageRole::Agent,
+        MessageRole::User,
+        MessageType::Text,
+        "派生 project 但不绕门闩".to_string(),
+        None,
+        FileMeta::default(),
+        None,
+        None,
+        None,
+        user_id.to_string(),
+    );
+    message.po.chat_id = Some("oc_cc8_source".to_string());
+
+    let result = domain
+        .delivery()
+        .deliver_message(
+            ctx.clone(),
+            DeliverMessageCommand {
+                message: &message,
+                user_id,
+                options: DeliveryOptions::default(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        result.total, 0,
+        "派生 project 的群渠道绑定别的 Agent → 不得群直发（门闩不被兜底绕过）"
+    );
+    assert!(result.details.is_empty());
+}
+
+/// T9 跨渠道派生歧义（两个不同 project）→ 不填 → 不落到任何群
+#[sqlx::test]
+async fn test_deliver_message_cross_channel_ambiguous_project_not_filled(pool: SqlitePool) {
+    let (domain, ctx) = init_test_env(pool);
+    use crate::models::file::FileMeta;
+    use crate::models::message::Message;
+
+    let user_id = "cc9-nobody";
+    for (channel_id, agent_id) in [
+        ("cc9-foreign", Some("agent-other")),
+        ("cc9-own-a", Some("agent-A")),
+        ("cc9-own-b", Some("agent-A")),
+    ] {
+        cc_webhook_channel(&ctx, channel_id, "org-cc9", "cc9-owner", agent_id).await;
+    }
+
+    // 来源群 oc_cc9_source 两条绑定（不同 app 过唯一索引）：各带不同 project
+    cc_binding(
+        &ctx,
+        "cc9-conv-src-a",
+        "cli_cc9_a",
+        "tenant_cc9",
+        "oc_cc9_source",
+        "cc9-foreign",
+        Some("proj-cc9-a"),
+        20,
+    )
+    .await;
+    cc_binding(
+        &ctx,
+        "cc9-conv-src-b",
+        "cli_cc9_b",
+        "tenant_cc9",
+        "oc_cc9_source",
+        "cc9-foreign",
+        Some("proj-cc9-b"),
+        10,
+    )
+    .await;
+    // 两个候选 project 各自都绑了本 Agent 的群（若歧义被误采信，就会落到其中一个群）
+    cc_binding(
+        &ctx,
+        "cc9-conv-target-a",
+        "cli_cc9_c",
+        "tenant_cc9",
+        "oc_cc9_target_a",
+        "cc9-own-a",
+        Some("proj-cc9-a"),
+        5,
+    )
+    .await;
+    cc_binding(
+        &ctx,
+        "cc9-conv-target-b",
+        "cli_cc9_d",
+        "tenant_cc9",
+        "oc_cc9_target_b",
+        "cc9-own-b",
+        Some("proj-cc9-b"),
+        4,
+    )
+    .await;
+
+    let mut message = Message::new_with_context(
+        "cc9-msg".to_string(),
+        None,
+        None,
+        "agent-A".to_string(),
+        user_id.to_string(),
+        MessageRole::Agent,
+        MessageRole::User,
+        MessageType::Text,
+        "派生歧义不填".to_string(),
+        None,
+        FileMeta::default(),
+        None,
+        None,
+        None,
+        user_id.to_string(),
+    );
+    message.po.chat_id = Some("oc_cc9_source".to_string());
+
+    let result = domain
+        .delivery()
+        .deliver_message(
+            ctx.clone(),
+            DeliverMessageCommand {
+                message: &message,
+                user_id,
+                options: DeliveryOptions::default(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        result.total, 0,
+        "派生歧义（两个不同 project）不应填任何项目 → 不落到任何群"
+    );
+}

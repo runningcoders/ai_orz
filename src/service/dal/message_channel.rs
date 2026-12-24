@@ -144,11 +144,18 @@ pub trait MessageChannelDal: Send + Sync {
         project_id: &str,
     ) -> Result<Vec<crate::models::message_channel_conversation::MessageChannelConversation>>;
 
-    /// 按外部会话键反查所有绑定渠道（来源群出站定位本 Agent 的 bot 渠道）
+    /// 按外部会话键反查所有绑定渠道（来源群出站定位本 Agent 的 bot 渠道 / 跨渠道项目派生）
+    ///
+    /// 维度参数与 DAO `query_by_chat_id` 同口径：`channel_type` / `tenant_key` /
+    /// `org_id` 均可选（`None` = 不过滤该维度）；DAO 内 JOIN 渠道表恒滤
+    /// `status = Active`。
     async fn list_conversations_by_chat_id(
         &self,
         ctx: RequestContext,
         chat_id: &str,
+        channel_type: Option<ChannelType>,
+        tenant_key: Option<&str>,
+        org_id: Option<&str>,
     ) -> Result<Vec<crate::models::message_channel_conversation::MessageChannelConversation>>;
 
     /// 设置渠道状态
@@ -365,8 +372,14 @@ impl MessageChannelDal for MessageChannelDalImpl {
         &self,
         ctx: RequestContext,
         chat_id: &str,
+        channel_type: Option<ChannelType>,
+        tenant_key: Option<&str>,
+        org_id: Option<&str>,
     ) -> Result<Vec<crate::models::message_channel_conversation::MessageChannelConversation>> {
-        let pos = self.conversation_dao.query_by_chat_id(ctx, chat_id).await?;
+        let pos = self
+            .conversation_dao
+            .query_by_chat_id(ctx, chat_id, channel_type, tenant_key, org_id)
+            .await?;
         Ok(pos
             .into_iter()
             .map(crate::models::message_channel_conversation::MessageChannelConversation::from_po)
@@ -996,6 +1009,44 @@ fn pick_receipt_emoji(emojis: &[String], key: &str) -> Option<String> {
     emojis.get(hash as usize % emojis.len()).cloned()
 }
 
+// ==================== 跨渠道「群 ↔ 项目」读时派生 ====================
+
+/// 跨渠道项目派生裁决结果（`pick_cross_channel_project` 的返回值）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CrossChannelProject {
+    /// 去重后恰好一个非空 project_id → 采信
+    Unique(String),
+    /// ≥2 个不同 project_id → 歧义（调用方 `log_warn!` 后放弃，不填）
+    Ambiguous(Vec<String>),
+    /// 没有任何非空 project_id → 不填
+    None,
+}
+
+/// 跨渠道「群 ↔ 项目」读时派生的唯一值裁决（纯函数，入站 / 出站共用同一份）
+///
+/// 口径（AMan 2026-12-24）：该 chat 的**全部绑定行**（不按 chat_type 过滤）里
+/// 非空 `project_id` 去重——恰好 1 个才采信；≥2 个不同即歧义放弃（候选去重排序后
+/// 随 `Ambiguous` 带回，由调用方留痕）；0 个不填。只读派生、不回写。
+pub fn pick_cross_channel_project<'a>(
+    projects: impl IntoIterator<Item = Option<&'a str>>,
+) -> CrossChannelProject {
+    let mut distinct: Vec<&str> = Vec::new();
+    for project in projects.into_iter().flatten() {
+        if project.is_empty() || distinct.contains(&project) {
+            continue;
+        }
+        distinct.push(project);
+    }
+    match distinct.len() {
+        0 => CrossChannelProject::None,
+        1 => CrossChannelProject::Unique(distinct[0].to_string()),
+        _ => {
+            distinct.sort_unstable();
+            CrossChannelProject::Ambiguous(distinct.into_iter().map(str::to_string).collect())
+        }
+    }
+}
+
 // ==================== 分发结果结构体 ====================
 
 /// 消息分发结果
@@ -1092,7 +1143,10 @@ pub struct ChannelDeliveryDetail {
 
 #[cfg(test)]
 mod tests {
-    use super::{ReplyTarget, pick_receipt_emoji, resolve_lark_reply};
+    use super::{
+        CrossChannelProject, ReplyTarget, pick_cross_channel_project, pick_receipt_emoji,
+        resolve_lark_reply,
+    };
 
     fn target(external_key: &str, thread_id: Option<&str>) -> ReplyTarget {
         ReplyTarget {
@@ -1176,5 +1230,35 @@ mod tests {
     #[test]
     fn pick_receipt_emoji_returns_none_for_empty_list() {
         assert!(pick_receipt_emoji(&[], "lark:om_abc").is_none());
+    }
+
+    /// 跨渠道项目派生：唯一非空 project_id → 采信（None / 空串忽略）
+    #[test]
+    fn pick_cross_channel_project_unique_is_adopted() {
+        let picks = [None, Some("proj-a"), Some(""), Some("proj-a")];
+        assert_eq!(
+            pick_cross_channel_project(picks.iter().copied()),
+            CrossChannelProject::Unique("proj-a".to_string())
+        );
+    }
+
+    /// 跨渠道项目派生：≥2 个不同 project_id → 歧义（候选去重并排序）
+    #[test]
+    fn pick_cross_channel_project_ambiguous_lists_distinct_sorted() {
+        let picks = [Some("proj-b"), Some("proj-a"), Some("proj-b"), None];
+        assert_eq!(
+            pick_cross_channel_project(picks.iter().copied()),
+            CrossChannelProject::Ambiguous(vec!["proj-a".to_string(), "proj-b".to_string()])
+        );
+    }
+
+    /// 跨渠道项目派生：没有任何非空 project_id → 不填
+    #[test]
+    fn pick_cross_channel_project_none_without_project() {
+        let picks = [None, Some(""), None];
+        assert_eq!(
+            pick_cross_channel_project(picks.iter().copied()),
+            CrossChannelProject::None
+        );
     }
 }

@@ -39,7 +39,9 @@ use crate::models::user_credential::UserCredentialPo;
 use crate::pkg::RequestContext;
 use crate::pkg::adapter::message::{MessageAdapterCallback, MessageInboundAdapter};
 use crate::pkg::adapter::{AdaptedAttachment, AdaptedMessage};
-use crate::service::dal::message_channel::MessageChannelDal;
+use crate::service::dal::message_channel::{
+    CrossChannelProject, MessageChannelDal, pick_cross_channel_project,
+};
 use crate::service::dao::lark::{LarkAppCredentials, LarkDao};
 use crate::service::dao::message_channel::MessageChannelQuery;
 use crate::service::dao::user_credential::UserCredentialDao;
@@ -763,7 +765,59 @@ impl LarkDalImpl {
             }
         }
         let binding_project = binding.and_then(|b| b.project_id);
-        let project_id = resolve_project_id(binding_project, channel.po.scope_project.clone());
+        let mut project_id = resolve_project_id(binding_project, channel.po.scope_project.clone());
+        // 跨渠道项目派生（L3）：本渠道（L1 会话绑定 / L2 渠道 scope_project）都没有
+        // 归属时，才看「同群其它渠道」的绑定——该 chat 的全部绑定行里非空 project_id
+        // 去重后恰好 1 个才采信；≥2 个不同 / 0 个 / 查询失败 → 不填（不阻断入站）。
+        // 维度：同 channel_type + 同租户 + 同组织（ctx 是 system 上下文没有组织，
+        // 用已解析渠道自带的 org_id）。只读派生、不回写 project_id。
+        if project_id.is_none() {
+            match self
+                .conversation_dao
+                .query_by_chat_id(
+                    ctx.clone(),
+                    chat_id,
+                    Some(ChannelType::Lark),
+                    Some(tenant_key),
+                    Some(&channel.po.org_id),
+                )
+                .await
+            {
+                Ok(bindings) => match pick_cross_channel_project(
+                    bindings.iter().map(|b| b.project_id.as_deref()),
+                ) {
+                    CrossChannelProject::Unique(id) => {
+                        log_info!(
+                            &ctx,
+                            "lark_adapt",
+                            "cross-channel project fallback adopted: chat_id={} project_id={}",
+                            chat_id,
+                            id
+                        );
+                        project_id = Some(id);
+                    }
+                    CrossChannelProject::Ambiguous(candidates) => {
+                        log_warn!(
+                            &ctx,
+                            "lark_adapt",
+                            "cross-channel project fallback skipped (ambiguous): chat_id={} candidates={:?}",
+                            chat_id,
+                            candidates
+                        );
+                    }
+                    CrossChannelProject::None => {}
+                },
+                Err(e) => {
+                    log_warn!(
+                        &ctx,
+                        "lark_adapt",
+                        "cross-channel project lookup failed (not filled): chat_id={} err={}",
+                        chat_id,
+                        e
+                    );
+                }
+            }
+        }
 
         Ok(Some(AdaptedMessage {
             from_id,

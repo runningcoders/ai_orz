@@ -991,3 +991,451 @@ async fn bind_bot_added_conversation_is_idempotent_and_never_overwrites(pool: Sq
         .expect("既有绑定仍在");
     assert_eq!(kept.channel_id, "lark-other-bound");
 }
+
+// ==================== 跨渠道「群 ↔ 项目」读时派生（入站 L3） ====================
+
+/// 会话绑定 PO 构造（跨渠道派生测试用：同 chat 多条绑定各配不同 app 过唯一索引）
+fn cross_channel_binding(
+    id: &str,
+    app_id: &str,
+    tenant_key: &str,
+    chat_id: &str,
+    channel_id: &str,
+    project_id: Option<&str>,
+    updated_at: i64,
+) -> crate::models::message_channel_conversation::MessageChannelConversationPo {
+    crate::models::message_channel_conversation::MessageChannelConversationPo {
+        id: id.to_string(),
+        channel_type: ChannelType::Lark,
+        external_app_id: app_id.to_string(),
+        external_tenant_key: tenant_key.to_string(),
+        external_chat_id: chat_id.to_string(),
+        channel_id: channel_id.to_string(),
+        project_id: project_id.map(str::to_string),
+        chat_type: "group".to_string(),
+        display_name: None,
+        created_at: 1,
+        updated_at,
+    }
+}
+
+/// 组一个 group 文本入站事件（tenant_key 固定 tenant_multi，与 text_event_json_in_chat 一致）
+fn group_text_event(
+    app_id: &str,
+    chat_id: &str,
+    message_id: &str,
+) -> crate::models::events::lark::LarkMessageEvent {
+    serde_json::from_str(&text_event_json_in_chat(
+        app_id,
+        "ou_sender",
+        message_id,
+        None,
+        chat_id,
+        "group",
+    ))
+    .unwrap()
+}
+
+/// T1 入站 L3：本渠道无 project，同群同租户其它渠道绑定唯一 project P → 采信 P
+#[sqlx::test]
+async fn adapt_lark_cross_channel_unique_project_adopted(pool: SqlitePool) {
+    let ctx = init_env(pool).await;
+    let base_dal = crate::service::dal::message_channel::dal();
+    let dal = stub_dal(Some("跨渠道测试群"));
+
+    seed_lark_user(&ctx, "user-a", "cli_app_a", "secret-a").await;
+    base_dal
+        .create_channel(
+            ctx.clone(),
+            &lark_channel("lark-a", "user-a", Some("cred-user-a"), None),
+        )
+        .await
+        .unwrap();
+    base_dal
+        .create_channel(ctx.clone(), &lark_channel("lark-b", "user-a", None, None))
+        .await
+        .unwrap();
+
+    let conv_dao = crate::service::dao::message_channel_conversation::new();
+    // 本渠道绑定（无 project）：本群消息经它入站 → 走 L3
+    conv_dao
+        .upsert(
+            ctx.clone(),
+            &cross_channel_binding(
+                "conv-local",
+                "cli_app_a",
+                "tenant_multi",
+                "oc_cross_1",
+                "lark-a",
+                None,
+                10,
+            ),
+        )
+        .await
+        .unwrap();
+    // 同群同租户、其它渠道的绑定：带 project P
+    conv_dao
+        .upsert(
+            ctx.clone(),
+            &cross_channel_binding(
+                "conv-other",
+                "cli_app_b",
+                "tenant_multi",
+                "oc_cross_1",
+                "lark-b",
+                Some("proj-P"),
+                20,
+            ),
+        )
+        .await
+        .unwrap();
+
+    let event = group_text_event("cli_app_a", "oc_cross_1", "om_cross_1");
+    let adapted = dal
+        .adapt_lark(ctx.clone(), "cli_app_a", &event)
+        .await
+        .unwrap()
+        .expect("跨渠道唯一 project 场景应放行");
+    assert_eq!(
+        adapted.project_id.as_deref(),
+        Some("proj-P"),
+        "同群同租户其它渠道的唯一 project 应被采信"
+    );
+}
+
+/// T2 入站 L3：同群两个不同 project → 歧义不填
+#[sqlx::test]
+async fn adapt_lark_cross_channel_ambiguous_project_not_filled(pool: SqlitePool) {
+    let ctx = init_env(pool).await;
+    let base_dal = crate::service::dal::message_channel::dal();
+    let dal = stub_dal(Some("跨渠道歧义群"));
+
+    seed_lark_user(&ctx, "user-a", "cli_app_a", "secret-a").await;
+    for (channel_id, cred) in [
+        ("lark-a", Some("cred-user-a")),
+        ("lark-b", None),
+        ("lark-c", None),
+    ] {
+        base_dal
+            .create_channel(ctx.clone(), &lark_channel(channel_id, "user-a", cred, None))
+            .await
+            .unwrap();
+    }
+
+    let conv_dao = crate::service::dao::message_channel_conversation::new();
+    conv_dao
+        .upsert(
+            ctx.clone(),
+            &cross_channel_binding(
+                "conv-local",
+                "cli_app_a",
+                "tenant_multi",
+                "oc_cross_2",
+                "lark-a",
+                None,
+                10,
+            ),
+        )
+        .await
+        .unwrap();
+    for (id, app, channel_id, project) in [
+        ("conv-p1", "cli_app_b", "lark-b", "proj-P1"),
+        ("conv-p2", "cli_app_c", "lark-c", "proj-P2"),
+    ] {
+        conv_dao
+            .upsert(
+                ctx.clone(),
+                &cross_channel_binding(
+                    id,
+                    app,
+                    "tenant_multi",
+                    "oc_cross_2",
+                    channel_id,
+                    Some(project),
+                    20,
+                ),
+            )
+            .await
+            .unwrap();
+    }
+
+    let event = group_text_event("cli_app_a", "oc_cross_2", "om_cross_2");
+    let adapted = dal
+        .adapt_lark(ctx.clone(), "cli_app_a", &event)
+        .await
+        .unwrap()
+        .expect("歧义场景仍应放行入站");
+    assert_eq!(adapted.project_id, None, "两个不同 project 应歧义不填");
+}
+
+/// T3 入站 L3：无其它绑定 / 其它绑定都不带 project → 不填
+#[sqlx::test]
+async fn adapt_lark_cross_channel_zero_project_not_filled(pool: SqlitePool) {
+    let ctx = init_env(pool).await;
+    let base_dal = crate::service::dal::message_channel::dal();
+    let dal = stub_dal(Some("跨渠道空项目群"));
+
+    seed_lark_user(&ctx, "user-a", "cli_app_a", "secret-a").await;
+    base_dal
+        .create_channel(
+            ctx.clone(),
+            &lark_channel("lark-a", "user-a", Some("cred-user-a"), None),
+        )
+        .await
+        .unwrap();
+    base_dal
+        .create_channel(ctx.clone(), &lark_channel("lark-b", "user-a", None, None))
+        .await
+        .unwrap();
+
+    let conv_dao = crate::service::dao::message_channel_conversation::new();
+    for (id, app, channel_id) in [
+        ("conv-local", "cli_app_a", "lark-a"),
+        ("conv-other", "cli_app_b", "lark-b"),
+    ] {
+        conv_dao
+            .upsert(
+                ctx.clone(),
+                &cross_channel_binding(id, app, "tenant_multi", "oc_cross_3", channel_id, None, 10),
+            )
+            .await
+            .unwrap();
+    }
+
+    let event = group_text_event("cli_app_a", "oc_cross_3", "om_cross_3");
+    let adapted = dal
+        .adapt_lark(ctx.clone(), "cli_app_a", &event)
+        .await
+        .unwrap()
+        .expect("无 project 场景仍应放行入站");
+    assert_eq!(adapted.project_id, None, "没有任何 project 时不应填");
+}
+
+/// T4 入站 L3：同 chat_id 的异租户 / 异组织 / 停用渠道绑定都不被借用
+#[sqlx::test]
+async fn adapt_lark_cross_channel_other_tenant_not_borrowed(pool: SqlitePool) {
+    let ctx = init_env(pool).await;
+    let base_dal = crate::service::dal::message_channel::dal();
+    let dal = stub_dal(Some("跨渠道隔离群"));
+
+    seed_lark_user(&ctx, "user-a", "cli_app_a", "secret-a").await;
+    base_dal
+        .create_channel(
+            ctx.clone(),
+            &lark_channel("lark-a", "user-a", Some("cred-user-a"), None),
+        )
+        .await
+        .unwrap();
+    base_dal
+        .create_channel(ctx.clone(), &lark_channel("lark-b", "user-a", None, None))
+        .await
+        .unwrap();
+    // 异组织渠道（org-2）
+    let mut org_other = lark_channel("lark-org-other", "user-a", None, None);
+    org_other.po.org_id = "org-2".to_string();
+    base_dal
+        .create_channel(ctx.clone(), &org_other)
+        .await
+        .unwrap();
+    // 停用渠道
+    base_dal
+        .create_channel(
+            ctx.clone(),
+            &lark_channel("lark-disabled", "user-a", None, None),
+        )
+        .await
+        .unwrap();
+    base_dal
+        .set_channel_status(ctx.clone(), "lark-disabled", ChannelStatus::Disabled)
+        .await
+        .unwrap();
+
+    let conv_dao = crate::service::dao::message_channel_conversation::new();
+    // (chat_id, 其它绑定的 id / app / tenant / channel)：三张 chat 各测一个隔离维度
+    for (chat_id, other_id, other_app, other_tenant, other_channel) in [
+        (
+            "oc_cross_t_tenant",
+            "conv-other-tenant",
+            "cli_other_t",
+            "tenant_other",
+            "lark-b",
+        ),
+        (
+            "oc_cross_t_org",
+            "conv-other-org",
+            "cli_other_o",
+            "tenant_multi",
+            "lark-org-other",
+        ),
+        (
+            "oc_cross_t_disabled",
+            "conv-other-disabled",
+            "cli_other_d",
+            "tenant_multi",
+            "lark-disabled",
+        ),
+    ] {
+        conv_dao
+            .upsert(
+                ctx.clone(),
+                &cross_channel_binding(
+                    &format!("local-{chat_id}"),
+                    "cli_app_a",
+                    "tenant_multi",
+                    chat_id,
+                    "lark-a",
+                    None,
+                    10,
+                ),
+            )
+            .await
+            .unwrap();
+        conv_dao
+            .upsert(
+                ctx.clone(),
+                &cross_channel_binding(
+                    other_id,
+                    other_app,
+                    other_tenant,
+                    chat_id,
+                    other_channel,
+                    Some("proj-leak"),
+                    20,
+                ),
+            )
+            .await
+            .unwrap();
+
+        let event = group_text_event("cli_app_a", chat_id, &format!("om_{chat_id}"));
+        let adapted = dal
+            .adapt_lark(ctx.clone(), "cli_app_a", &event)
+            .await
+            .unwrap()
+            .expect("隔离场景仍应放行入站");
+        assert_eq!(
+            adapted.project_id, None,
+            "异租户 / 异组织 / 停用渠道的绑定不应被采信: chat={chat_id}"
+        );
+    }
+}
+
+/// T5 入站 L1/L2 优先：本渠道绑定 P1 时即使跨渠道有 P2 → P1；
+/// 本渠道 scope_project 有值时 → scope 胜（L2 优先，不再查 L3）
+#[sqlx::test]
+async fn adapt_lark_local_binding_beats_cross_channel(pool: SqlitePool) {
+    let ctx = init_env(pool).await;
+    let base_dal = crate::service::dal::message_channel::dal();
+    let dal = stub_dal(Some("跨渠道优先群"));
+
+    seed_lark_user(&ctx, "user-a", "cli_app_a", "secret-a").await;
+    base_dal
+        .create_channel(
+            ctx.clone(),
+            &lark_channel("lark-a", "user-a", Some("cred-user-a"), None),
+        )
+        .await
+        .unwrap();
+    base_dal
+        .create_channel(ctx.clone(), &lark_channel("lark-b", "user-a", None, None))
+        .await
+        .unwrap();
+    let mut scope_channel = lark_channel("lark-scope", "user-a", None, None);
+    scope_channel.po.scope_project = Some("proj-scope".to_string());
+    base_dal
+        .create_channel(ctx.clone(), &scope_channel)
+        .await
+        .unwrap();
+
+    let conv_dao = crate::service::dao::message_channel_conversation::new();
+    // 场景 1：本渠道绑定 P1 + 跨渠道 P2 → P1
+    conv_dao
+        .upsert(
+            ctx.clone(),
+            &cross_channel_binding(
+                "conv-local-1",
+                "cli_app_a",
+                "tenant_multi",
+                "oc_local_1",
+                "lark-a",
+                Some("proj-P1"),
+                10,
+            ),
+        )
+        .await
+        .unwrap();
+    conv_dao
+        .upsert(
+            ctx.clone(),
+            &cross_channel_binding(
+                "conv-other-1",
+                "cli_other_1",
+                "tenant_multi",
+                "oc_local_1",
+                "lark-b",
+                Some("proj-P2"),
+                20,
+            ),
+        )
+        .await
+        .unwrap();
+    let adapted = dal
+        .adapt_lark(
+            ctx.clone(),
+            "cli_app_a",
+            &group_text_event("cli_app_a", "oc_local_1", "om_local_1"),
+        )
+        .await
+        .unwrap()
+        .expect("应放行");
+    assert_eq!(
+        adapted.project_id.as_deref(),
+        Some("proj-P1"),
+        "L1 本渠道绑定应优先于跨渠道 P2"
+    );
+
+    // 场景 2：本渠道（scope_project 有值）绑定无 project + 跨渠道 P2 → scope 胜
+    conv_dao
+        .upsert(
+            ctx.clone(),
+            &cross_channel_binding(
+                "conv-local-2",
+                "cli_app_a",
+                "tenant_multi",
+                "oc_local_2",
+                "lark-scope",
+                None,
+                10,
+            ),
+        )
+        .await
+        .unwrap();
+    conv_dao
+        .upsert(
+            ctx.clone(),
+            &cross_channel_binding(
+                "conv-other-2",
+                "cli_other_2",
+                "tenant_multi",
+                "oc_local_2",
+                "lark-b",
+                Some("proj-P2"),
+                20,
+            ),
+        )
+        .await
+        .unwrap();
+    let adapted = dal
+        .adapt_lark(
+            ctx.clone(),
+            "cli_app_a",
+            &group_text_event("cli_app_a", "oc_local_2", "om_local_2"),
+        )
+        .await
+        .unwrap()
+        .expect("应放行");
+    assert_eq!(
+        adapted.project_id.as_deref(),
+        Some("proj-scope"),
+        "L2 渠道 scope_project 应优先于跨渠道派生"
+    );
+}
