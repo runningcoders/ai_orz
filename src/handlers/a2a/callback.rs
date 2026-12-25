@@ -8,7 +8,7 @@ use common::error::Error;
 use serde_json::json;
 
 use crate::models::events::{
-    A2A_SYNCED_MSG_COUNT_PREFIX, extract_a2a_task_id, extract_text_from_parts,
+    A2A_SYNCED_MSG_COUNT_PREFIX, a2a_reply_anchor, extract_a2a_task_id, extract_text_from_parts,
     get_synced_msg_count, make_synced_msg_tag,
 };
 use crate::pkg::RequestContext;
@@ -102,7 +102,8 @@ pub async fn handle_a2a_callback(
                 content: &text,
                 project_id: local_task.po.project_id.as_deref(),
                 task_id: Some(&task_id),
-                reply_to_id: None,
+                // 同 a2a_poll：A2A 回投消息锚回本地任务行的 trigger_message_id
+                reply_to_id: a2a_reply_anchor(&local_task.po.trigger_message_id),
             };
 
             if let Err(e) = message_domain::domain()

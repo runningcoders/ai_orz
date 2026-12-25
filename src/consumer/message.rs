@@ -521,6 +521,11 @@ impl MessageConsumer {
     /// Agent 分支用 `AgentNotify`（知会/无需回复）而非 `Text`：本通知是"我已停止"
     /// 的终态播报，对方若按普通消息自动回发，会重新唤醒本 Agent → 再次命中
     /// max_depth → 再次通知，形成 A↔B 无限乒乓。
+    ///
+    /// `reply_to_id` 锚到**被处理的那条消息**（`message.po.id`）—— 它是这条通知
+    /// 唯一明确的来源（AMan 口径 5：有明确上下文来源就补齐）。若不设，通知落库
+    /// 成独立链根：用户在话题里看到的"已停止"播报会脱链，追不回原话题。
+    /// 三个字段独立判断：project / task 取自消息行的快照，reply 取消息自身 id。
     async fn notify_message_source(
         &self,
         ctx: &RequestContext,
@@ -543,7 +548,7 @@ impl MessageConsumer {
                         content,
                         project_id,
                         task_id,
-                        reply_to_id: None,
+                        reply_to_id: Some(message.po.id.as_str()),
                     },
                 )
                 .await
@@ -561,7 +566,7 @@ impl MessageConsumer {
                         content,
                         project_id,
                         task_id,
-                        reply_to_id: None,
+                        reply_to_id: Some(message.po.id.as_str()),
                         external: Default::default(),
                         attachment_ids: None,
                         message_type: MessageType::AgentNotify,
@@ -1743,7 +1748,9 @@ impl MessageConsumer {
                     content: &content,
                     project_id: message.po.project_id.as_deref(),
                     task_id: message.po.task_id.as_deref(),
-                    reply_to_id: None,
+                    // 失败通知是被处理消息的直接衍生：reply_to 锚到来源消息，
+                    // 与 notify_message_source / Peer 路径同一口径（有明确来源就补齐）
+                    reply_to_id: Some(message.po.id.as_str()),
                 },
             )
             .await?;
@@ -2580,3 +2587,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "message_notify_source_tests.rs"]
+mod notify_source_tests;
