@@ -26,6 +26,8 @@ pub struct MessageChannelConversationPo {
     pub chat_type: String,
     /// 群名/备注（入站自动同步群名；用户改过的非空值不被覆盖）
     pub display_name: Option<String>,
+    /// 绑定的用户 ID（NULL=未绑定；p2p 会话 ↔ 用户）
+    pub user_id: Option<String>,
     /// 创建时间（毫秒）
     pub created_at: i64,
     /// 更新时间（毫秒）
@@ -68,6 +70,11 @@ impl MessageChannelConversation {
     /// 群名/备注
     pub fn display_name(&self) -> Option<&str> {
         self.po.display_name.as_deref()
+    }
+
+    /// 绑定的用户 ID（NULL=未绑定）
+    pub fn user_id(&self) -> Option<&str> {
+        self.po.user_id.as_deref()
     }
 
     /// 渠道类型

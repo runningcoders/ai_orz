@@ -2284,6 +2284,7 @@ async fn test_deliver_projection_targets_bound_group_channel(pool: SqlitePool) {
         project_id: Some("proj-a".to_string()),
         chat_type: "group".to_string(),
         display_name: Some("项目A群".to_string()),
+        user_id: None,
         created_at: 1,
         updated_at: 1,
     };
@@ -2343,6 +2344,7 @@ async fn test_deliver_projection_ignores_p2p_binding(pool: SqlitePool) {
         project_id: Some("proj-p2p".to_string()),
         chat_type: "p2p".to_string(),
         display_name: None,
+        user_id: None,
         created_at: 1,
         updated_at: 1,
     };
@@ -2420,6 +2422,7 @@ async fn test_deliver_message_routes_to_bound_project_group(pool: SqlitePool) {
         project_id: Some("proj-route".to_string()),
         chat_type: "group".to_string(),
         display_name: None,
+        user_id: None,
         created_at: 1,
         updated_at: 1,
     };
@@ -2566,6 +2569,7 @@ async fn test_deliver_projection_skips_when_sender_is_not_bound_agent(pool: Sqli
         project_id: Some("proj-mismatch".to_string()),
         chat_type: "group".to_string(),
         display_name: None,
+        user_id: None,
         created_at: 1,
         updated_at: 1,
     };
@@ -2641,6 +2645,7 @@ async fn test_deliver_message_skips_group_when_sender_is_not_bound_agent(pool: S
         project_id: Some("proj-msg-mismatch".to_string()),
         chat_type: "group".to_string(),
         display_name: None,
+        user_id: None,
         created_at: 1,
         updated_at: 1,
     };
@@ -2725,6 +2730,7 @@ async fn test_deliver_projection_allows_when_sender_is_bound_agent(pool: SqliteP
         project_id: Some("proj-match".to_string()),
         chat_type: "group".to_string(),
         display_name: None,
+        user_id: None,
         created_at: 1,
         updated_at: 1,
     };
@@ -2801,6 +2807,7 @@ async fn test_deliver_message_routes_group_when_sender_is_bound_agent(pool: Sqli
         project_id: Some("proj-msg-match".to_string()),
         chat_type: "group".to_string(),
         display_name: None,
+        user_id: None,
         created_at: 1,
         updated_at: 1,
     };
@@ -2959,6 +2966,7 @@ async fn test_deliver_projection_prefers_source_group_over_project_binding(pool:
                 project_id: None,
                 chat_type: "group".to_string(),
                 display_name: None,
+                user_id: None,
                 created_at: 1,
                 updated_at,
             },
@@ -2979,6 +2987,7 @@ async fn test_deliver_projection_prefers_source_group_over_project_binding(pool:
             project_id: Some("proj-a".to_string()),
             chat_type: "group".to_string(),
             display_name: None,
+            user_id: None,
             created_at: 1,
             updated_at: 1,
         },
@@ -3119,6 +3128,7 @@ async fn test_deliver_message_prefers_source_group_for_user_reply(pool: SqlitePo
                 project_id: project_id.map(str::to_string),
                 chat_type: "group".to_string(),
                 display_name: None,
+                user_id: None,
                 created_at: 1,
                 updated_at,
             },
@@ -3205,6 +3215,7 @@ async fn test_send_to_agent_auto_projects_source_group(pool: SqlitePool) {
                 project_id: None,
                 chat_type: "group".to_string(),
                 display_name: None,
+                user_id: None,
                 created_at: 1,
                 updated_at: 1,
             },
@@ -3331,6 +3342,7 @@ async fn cc_binding(
         project_id: project_id.map(str::to_string),
         chat_type: "group".to_string(),
         display_name: None,
+        user_id: None,
         created_at: 1,
         updated_at,
     };
