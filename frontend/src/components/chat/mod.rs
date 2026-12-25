@@ -7,7 +7,7 @@
 //! - `MessageList`: 消息列表（含空状态 + typing 指示器）
 //! - `ChatSidePanel`: 聊天信息侧栏（项目模式：总览/任务/产物/Agent；默认对话：任务/产物/Agent，只读）；工具 / 思考收进 Agent 详情三段子 Tab（概览 ｜ 工具 ｜ 思考）
 //! - `ToolCallsTab`: 工具调用记录 Tab（call_id join 运行中进程，行头带发起 Agent 身份 chip）
-//! - `ThinkTracesTab`: 思考轨迹 Tab（pkg/think_trace 分页查询，Agent 详情页单 Agent / 对话页多 Agent 聚合）
+//! - `ThinkTracesTab`: 思考轨迹 Tab（pkg/think_trace 分页查询；2026-12-26 起只从 Agent 详情「思考」子 Tab 进入，按单 Agent 过滤）
 //! - `AgentTracePanel`: Agent 详情页轨迹面板（左侧 run 列表 + 右侧记忆段 / 轮次时间线主从联动）
 //! - `MemoryTraceDetail`: 单条记忆轨迹详情（input / output / metadata），面板与弹窗共用
 //! - `ThinkRoundsTimeline`: 思考轮次时间线（面板与思考轨迹 Tab 共用）
