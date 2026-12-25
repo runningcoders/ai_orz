@@ -66,6 +66,7 @@ pub async fn list_message_channel_conversations(
         chat_type: conversation.chat_type().to_string(),
         display_name: conversation.display_name().map(str::to_string),
         project_id: conversation.project_id().map(str::to_string),
+        user_id: conversation.user_id().map(str::to_string),
         created_at: conversation.created_at(),
         updated_at: conversation.updated_at(),
     }))

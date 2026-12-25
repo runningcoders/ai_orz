@@ -128,12 +128,13 @@ pub trait MessageChannelDal: Send + Sync {
         id: &str,
     ) -> Result<Option<crate::models::message_channel_conversation::MessageChannelConversation>>;
 
-    /// 更新会话绑定（项目归属 / 群备注）；归属校验由调用方 handler 保证
+    /// 更新会话绑定（项目归属 / 用户归属 / 群备注）；归属校验由调用方 handler 保证
     async fn update_conversation_binding(
         &self,
         ctx: RequestContext,
         conversation_id: &str,
         project_id: Option<&str>,
+        user_id: Option<&str>,
         display_name: Option<&str>,
     ) -> Result<()>;
 
@@ -336,13 +337,19 @@ impl MessageChannelDal for MessageChannelDalImpl {
         ctx: RequestContext,
         conversation_id: &str,
         project_id: Option<&str>,
+        user_id: Option<&str>,
         display_name: Option<&str>,
     ) -> Result<()> {
-        // project_id: Some = 绑定 / None = 不动（解绑由调用方传 Some("") 归一化）；
+        // project_id / user_id: Some = 绑定 / None = 不动（解绑由调用方传 Some("") 归一化）；
         // display_name: Some = 写入（含空串清空）/ None = 不动。
         if let Some(pid) = project_id {
             self.conversation_dao
                 .set_project(ctx.clone(), conversation_id, Some(pid))
+                .await?;
+        }
+        if let Some(uid) = user_id {
+            self.conversation_dao
+                .set_user(ctx.clone(), conversation_id, Some(uid))
                 .await?;
         }
         if let Some(name) = display_name {

@@ -476,6 +476,8 @@ pub struct MessageChannelConversationItem {
     pub display_name: Option<String>,
     /// 已绑定的项目 ID（NULL=未绑定）
     pub project_id: Option<String>,
+    /// 绑定的用户 ID（NULL=未绑定；p2p 会话 ↔ 用户）
+    pub user_id: Option<String>,
     /// 首次绑定时间（毫秒）
     pub created_at: i64,
     /// 最近一次绑定刷新时间（毫秒）
@@ -492,6 +494,8 @@ pub struct UpdateMessageChannelConversationRequest {
     pub conversation_id: String,
     /// 要绑定的项目 ID；`None` = 不改，空串 / `__clear__` = 解绑
     pub project_id: Option<String>,
+    /// 要绑定的用户 ID；`None` = 不改，空串 / `__clear__` = 解绑（仅 p2p 会话可绑）
+    pub user_id: Option<String>,
     /// 群显示名/备注；传 `None` 表示不改，`Some("")` 清空
     pub display_name: Option<String>,
 }

@@ -410,12 +410,13 @@ pub trait MessageChannelManage: Send + Sync {
         id: &str,
     ) -> Result<Option<crate::models::message_channel_conversation::MessageChannelConversation>>;
 
-    /// 更新会话绑定（项目归属 / 群备注）
+    /// 更新会话绑定（项目归属 / 用户归属 / 群备注）
     async fn update_conversation_binding(
         &self,
         ctx: RequestContext,
         conversation_id: &str,
         project_id: Option<&str>,
+        user_id: Option<&str>,
         display_name: Option<&str>,
     ) -> Result<()>;
 

@@ -13,6 +13,8 @@ pub mod update_message_channel_conversation;
 pub mod update_message_channel_status;
 
 #[cfg(test)]
+mod update_message_channel_conversation_test;
+#[cfg(test)]
 mod update_message_channel_test;
 
 mod response;
