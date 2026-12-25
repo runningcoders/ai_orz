@@ -309,6 +309,42 @@ impl MessageChannelConversationDao for MessageChannelConversationDaoSqliteImpl {
         Ok(items)
     }
 
+    async fn query_p2p_by_user(
+        &self,
+        ctx: RequestContext,
+        user_id: &str,
+        org_id: Option<&str>,
+    ) -> Result<Vec<MessageChannelConversationPo>> {
+        if user_id.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        // JOIN message_channels：绑定表没有 org 列（组织维度在渠道表上），且停用 /
+        // 删除渠道的绑定不应再参与出站定向（恒滤 status = 1 = Active）。
+        // 只取 p2p 会话行（群会话不参与「sender ↔ user 私聊直发」）。
+        let mut sql = String::from(
+            r#"
+            SELECT conv.id, conv.channel_type, conv.external_app_id, conv.external_tenant_key,
+                   conv.external_chat_id, conv.channel_id, conv.project_id, conv.user_id, conv.chat_type,
+                   conv.display_name, conv.created_at, conv.updated_at
+            FROM message_channel_conversations conv
+            JOIN message_channels c ON c.id = conv.channel_id
+            WHERE conv.user_id = ? AND conv.chat_type = 'p2p' AND c.status = 1
+            "#,
+        );
+        if org_id.is_some() {
+            sql.push_str(" AND c.org_id = ?");
+        }
+        sql.push_str(" ORDER BY conv.updated_at DESC, conv.id DESC");
+
+        let mut query = sqlx::query_as::<_, MessageChannelConversationPo>(&sql);
+        query = query.bind(user_id);
+        if let Some(org_id) = org_id {
+            query = query.bind(org_id);
+        }
+        let items = query.fetch_all(ctx.db_pool()).await?;
+        Ok(items)
+    }
+
     async fn set_project(
         &self,
         ctx: RequestContext,

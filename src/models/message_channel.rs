@@ -54,6 +54,11 @@ impl MessageChannel {
         self.po.channel_type
     }
 
+    /// 获取消息范围（项目 ID；`None` = 所有项目）
+    pub fn scope_project(&self) -> Option<&str> {
+        self.po.scope_project.as_deref()
+    }
+
     /// 获取渠道状态
     pub fn status(&self) -> ChannelStatus {
         self.po.status
