@@ -3803,10 +3803,11 @@ impl MessageChannelDal for SpyChannelDal {
         ctx: RequestContext,
         conversation_id: &str,
         project_id: Option<&str>,
+        user_id: Option<&str>,
         display_name: Option<&str>,
     ) -> Result<()> {
         self.inner
-            .update_conversation_binding(ctx, conversation_id, project_id, display_name)
+            .update_conversation_binding(ctx, conversation_id, project_id, user_id, display_name)
             .await
     }
 
