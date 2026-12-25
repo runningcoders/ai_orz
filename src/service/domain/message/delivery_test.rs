@@ -2844,7 +2844,8 @@ async fn test_deliver_message_routes_group_when_sender_is_bound_agent(pool: Sqli
 }
 
 /// 群聊触发的协作消息（A→B / B→A 均走 send_to_agent）：无 reply_to_id 时用
-/// ctx.trigger_message_id() 补群上下文，但不动 reply_to_id / root_id 的消息链语义。
+/// ctx.trigger_message_id() 继承链根与群上下文；`reply_to_id` 仍不设
+/// （链根归属 ≠ 回复关系——「有因就挂在因上」）。
 #[sqlx::test]
 async fn test_send_to_agent_inherits_group_context_from_trigger(pool: SqlitePool) {
     let (domain, ctx) = init_test_env(pool);
@@ -2902,8 +2903,289 @@ async fn test_send_to_agent_inherits_group_context_from_trigger(pool: SqlitePool
 
     assert_eq!(sent.po.chat_id.as_deref(), Some("oc_source_group"));
     assert_eq!(sent.po.thread_id.as_deref(), Some("om_thread_1"));
-    assert_eq!(sent.po.reply_to_id, None, "只补群上下文，不改消息链锚点");
+    assert_eq!(sent.po.reply_to_id, None, "不制造指向入口消息的回复关系");
+    assert_eq!(
+        sent.po.root_id.as_deref(),
+        Some("entry-group-msg"),
+        "无 reply_to 时链根继承 trigger 的 root（入口消息 root_id 为 None → 退到 trigger 自身）"
+    );
+}
+
+/// 落一条带链根 / 话题 / 群键的入口消息（trigger），供下述继承用例共用。
+async fn seed_trigger_message(
+    ctx: &RequestContext,
+    id: &str,
+    root_id: Option<&str>,
+    thread_id: Option<&str>,
+    chat_id: Option<&str>,
+) {
+    use crate::models::file::FileMeta;
+    use crate::models::message::{Message, MessagePo};
+    let mut po = MessagePo::new(
+        id.to_string(),
+        None,
+        None,
+        "user-1".to_string(),
+        "agent-1".to_string(),
+        MessageRole::User,
+        MessageRole::Agent,
+        MessageType::Text,
+        "入口消息".to_string(),
+        None,
+        FileMeta::default(),
+        None,
+        root_id.map(str::to_string),
+        None,
+        "user-1".to_string(),
+    );
+    po.thread_id = thread_id.map(str::to_string);
+    po.chat_id = chat_id.map(str::to_string);
+    crate::service::dal::message::dal()
+        .save_message(ctx.clone(), &Message::from_po(po))
+        .await
+        .expect("保存 trigger 消息");
+}
+
+/// 无 reply_to_id + 带 trigger：链根继承 trigger 的 root，且不因此造 reply_to_id。
+#[sqlx::test]
+async fn send_to_agent_no_reply_inherits_root_from_trigger(pool: SqlitePool) {
+    let (domain, ctx) = init_test_env(pool);
+    seed_trigger_message(
+        &ctx,
+        "msg-trigger-chain",
+        Some("root-chain-1"),
+        Some("omt_chain_1"),
+        Some("oc_chain_1"),
+    )
+    .await;
+
+    let trigger_ctx = ctx
+        .to_builder()
+        .trigger_message_id("msg-trigger-chain")
+        .build();
+    let sent = domain
+        .delivery()
+        .send_to_agent(
+            trigger_ctx,
+            SendToAgentCommand {
+                from_id: "agent-2",
+                from_role: MessageRole::Agent,
+                to_agent_id: "agent-1",
+                content: "B 帮补充一下",
+                project_id: None,
+                task_id: None,
+                reply_to_id: None,
+                external: Default::default(),
+                attachment_ids: None,
+                message_type: MessageType::Text,
+            },
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(sent.po.root_id.as_deref(), Some("root-chain-1"));
+    assert_eq!(
+        sent.po.reply_to_id, None,
+        "链根继承 trigger 不等于建 reply 关系——不设 reply_to_id"
+    );
+    assert_eq!(sent.po.thread_id.as_deref(), Some("omt_chain_1"));
+    assert_eq!(sent.po.chat_id.as_deref(), Some("oc_chain_1"));
+    assert_ne!(
+        sent.po.root_id.as_deref(),
+        Some(sent.po.id.as_str()),
+        "链根不是自身（不再另起新链）"
+    );
+}
+
+/// 无 reply_to_id 且无 trigger：维持原边界，消息自身为链根。
+#[sqlx::test]
+async fn send_to_agent_no_reply_no_trigger_root_is_self(pool: SqlitePool) {
+    let (domain, ctx) = init_test_env(pool);
+
+    let sent = domain
+        .delivery()
+        .send_to_agent(
+            ctx,
+            SendToAgentCommand {
+                from_id: "agent-2",
+                from_role: MessageRole::Agent,
+                to_agent_id: "agent-1",
+                content: "没有入口消息的协作消息",
+                project_id: None,
+                task_id: None,
+                reply_to_id: None,
+                external: Default::default(),
+                attachment_ids: None,
+                message_type: MessageType::Text,
+            },
+        )
+        .await
+        .unwrap();
+
     assert_eq!(sent.po.root_id.as_deref(), Some(sent.po.id.as_str()));
+    assert_eq!(sent.po.reply_to_id, None);
+}
+
+/// reply_to_id 指向父消息但父消息查不到：维持原边界（链根退回自身），
+/// 不拿 trigger 顶替。
+#[sqlx::test]
+async fn send_to_agent_missing_reply_parent_keeps_self_root(pool: SqlitePool) {
+    let (domain, ctx) = init_test_env(pool);
+    seed_trigger_message(
+        &ctx,
+        "msg-trigger-dangling",
+        Some("root-dangling"),
+        None,
+        None,
+    )
+    .await;
+
+    let trigger_ctx = ctx
+        .to_builder()
+        .trigger_message_id("msg-trigger-dangling")
+        .build();
+    let sent = domain
+        .delivery()
+        .send_to_agent(
+            trigger_ctx,
+            SendToAgentCommand {
+                from_id: "agent-2",
+                from_role: MessageRole::Agent,
+                to_agent_id: "agent-1",
+                content: "回复一条不存在的父消息",
+                project_id: None,
+                task_id: None,
+                reply_to_id: Some("msg-parent-missing"),
+                external: Default::default(),
+                attachment_ids: None,
+                message_type: MessageType::Text,
+            },
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(sent.po.root_id.as_deref(), Some(sent.po.id.as_str()));
+    assert_eq!(sent.po.reply_to_id.as_deref(), Some("msg-parent-missing"));
+}
+
+/// 派单（send_task_assignment）无 reply_to 时，从 trigger 继承链根 / 话题 / 群。
+#[sqlx::test]
+async fn send_task_assignment_inherits_thread_from_trigger(pool: SqlitePool) {
+    let (domain, ctx) = init_test_env(pool);
+    seed_trigger_message(
+        &ctx,
+        "msg-trigger-assign",
+        Some("root-assign-chain"),
+        Some("omt_assign_1"),
+        Some("oc_assign_1"),
+    )
+    .await;
+
+    let trigger_ctx = ctx
+        .to_builder()
+        .trigger_message_id("msg-trigger-assign")
+        .build();
+    let assigned = domain
+        .delivery()
+        .send_task_assignment(
+            trigger_ctx,
+            SendTaskAssignmentCommand {
+                task_id: "task-assign-trigger",
+                task_title: "派单测试任务",
+                task_description: None,
+                from_id: "agent-manager",
+                from_role: MessageRole::Agent,
+                to_agent_id: "agent-worker",
+                root_user_id: "user-owner",
+                project_id: Some("project-001"),
+                reply_to_id: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(assigned.po.root_id.as_deref(), Some("root-assign-chain"));
+    assert_eq!(assigned.po.thread_id.as_deref(), Some("omt_assign_1"));
+    assert_eq!(assigned.po.chat_id.as_deref(), Some("oc_assign_1"));
+    assert_eq!(assigned.po.reply_to_id, None);
+}
+
+/// 派单带 reply_to 且父消息存在：reply_to 优先（trigger 兜底不覆盖已继承的链根）。
+#[sqlx::test]
+async fn send_task_assignment_reply_to_parent_wins_over_trigger(pool: SqlitePool) {
+    let (domain, ctx) = init_test_env(pool);
+    seed_trigger_message(&ctx, "msg-trigger-2", Some("root-trigger-2"), None, None).await;
+    seed_trigger_message(&ctx, "msg-parent-2", Some("root-parent-2"), None, None).await;
+
+    let trigger_ctx = ctx.to_builder().trigger_message_id("msg-trigger-2").build();
+    let assigned = domain
+        .delivery()
+        .send_task_assignment(
+            trigger_ctx,
+            SendTaskAssignmentCommand {
+                task_id: "task-assign-parent",
+                task_title: "派单 parent 优先",
+                task_description: None,
+                from_id: "agent-manager",
+                from_role: MessageRole::Agent,
+                to_agent_id: "agent-worker",
+                root_user_id: "user-owner",
+                project_id: None,
+                reply_to_id: Some("msg-parent-2"),
+            },
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        assigned.po.root_id.as_deref(),
+        Some("root-parent-2"),
+        "reply_to 命中父消息时以父消息链根为准"
+    );
+    assert_eq!(assigned.po.reply_to_id.as_deref(), Some("msg-parent-2"));
+}
+
+/// 工具调用请求（Async manual）：无 reply_to 时链根 / 群上下文从 trigger 继承，
+/// 不再恒为自身（否则 ToolCallResult 与之后被唤醒的 Agent 的消息全部脱链）。
+#[sqlx::test]
+async fn send_tool_call_request_inherits_chain_from_trigger(pool: SqlitePool) {
+    let (domain, ctx) = init_test_env(pool);
+    seed_trigger_message(
+        &ctx,
+        "msg-trigger-tool",
+        Some("root-tool-chain"),
+        Some("omt_tool_1"),
+        Some("oc_tool_1"),
+    )
+    .await;
+
+    let trigger_ctx = ctx
+        .to_builder()
+        .trigger_message_id("msg-trigger-tool")
+        .build();
+    let request = domain
+        .delivery()
+        .send_tool_call_request(
+            trigger_ctx,
+            SendToolCallRequestCommand {
+                request_id: "tool-req-chain",
+                tool_id: "tool-mcp-weather",
+                tool_name: "weather_lookup",
+                from_agent_id: "agent-003",
+                to_executor_id: "system",
+                project_id: None,
+                task_id: None,
+                reply_to_id: None,
+                args: json!({ "city": "Beijing" }),
+            },
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(request.po.root_id.as_deref(), Some("root-tool-chain"));
+    assert_eq!(request.po.thread_id.as_deref(), Some("omt_tool_1"));
+    assert_eq!(request.po.chat_id.as_deref(), Some("oc_tool_1"));
+    assert_eq!(request.po.reply_to_id, None);
 }
 
 /// Agent→Agent 群投影：来源群优先于项目绑定群，且遵守渠道 Agent 归属门闩
