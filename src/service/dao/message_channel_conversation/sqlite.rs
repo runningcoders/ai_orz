@@ -262,22 +262,49 @@ impl MessageChannelConversationDao for MessageChannelConversationDaoSqliteImpl {
         &self,
         ctx: RequestContext,
         chat_id: &str,
+        channel_type: Option<ChannelType>,
+        tenant_key: Option<&str>,
+        org_id: Option<&str>,
     ) -> Result<Vec<MessageChannelConversationPo>> {
         if chat_id.trim().is_empty() {
             return Ok(Vec::new());
         }
-        let items = sqlx::query_as::<_, MessageChannelConversationPo>(
+        // JOIN message_channels：绑定表没有 org 列（组织维度在渠道表上），且停用 /
+        // 删除渠道的绑定不应再参与路由或跨渠道派生（恒滤 status = 1 = Active）。
+        // 维度参数给了才 AND 过滤（None = 该维度不过滤）。
+        let mut sql = String::from(
             r#"
-            SELECT id, channel_type, external_app_id, external_tenant_key,
-                   external_chat_id, channel_id, project_id, chat_type, display_name,
-                   created_at, updated_at
-            FROM message_channel_conversations WHERE external_chat_id = ?
-            ORDER BY updated_at DESC, id DESC
+            SELECT conv.id, conv.channel_type, conv.external_app_id, conv.external_tenant_key,
+                   conv.external_chat_id, conv.channel_id, conv.project_id, conv.chat_type,
+                   conv.display_name, conv.created_at, conv.updated_at
+            FROM message_channel_conversations conv
+            JOIN message_channels c ON c.id = conv.channel_id
+            WHERE conv.external_chat_id = ? AND c.status = 1
             "#,
-        )
-        .bind(chat_id)
-        .fetch_all(ctx.db_pool())
-        .await?;
+        );
+        if channel_type.is_some() {
+            sql.push_str(" AND conv.channel_type = ?");
+        }
+        if tenant_key.is_some() {
+            sql.push_str(" AND conv.external_tenant_key = ?");
+        }
+        if org_id.is_some() {
+            sql.push_str(" AND c.org_id = ?");
+        }
+        sql.push_str(" ORDER BY conv.updated_at DESC, conv.id DESC");
+
+        let mut query = sqlx::query_as::<_, MessageChannelConversationPo>(&sql);
+        query = query.bind(chat_id);
+        if let Some(channel_type) = channel_type {
+            query = query.bind(channel_type as i32);
+        }
+        if let Some(tenant_key) = tenant_key {
+            query = query.bind(tenant_key);
+        }
+        if let Some(org_id) = org_id {
+            query = query.bind(org_id);
+        }
+        let items = query.fetch_all(ctx.db_pool()).await?;
         Ok(items)
     }
 

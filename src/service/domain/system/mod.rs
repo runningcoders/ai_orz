@@ -3,7 +3,7 @@ use crate::models::events::ScheduleChangedEvent;
 use crate::pkg::RequestContext;
 use crate::pkg::aop;
 use crate::service::dal::backup as backup_dal;
-use crate::service::dal::backup::{BackupDal, BackupInfo};
+use crate::service::dal::backup::{BackupDal, BackupInfo, BackupProgress};
 use crate::service::dal::cron_trigger as cron_trigger_dal;
 use crate::service::dal::cron_trigger::CronTriggerDal;
 use crate::service::dal::log_query as log_query_dal;
@@ -245,7 +245,11 @@ pub trait CronManager: Send + Sync {
 
 #[async_trait::async_trait]
 pub trait BackupManager: Send + Sync {
-    async fn create_backup(&self, ctx: RequestContext) -> Result<BackupInfo>;
+    async fn create_backup(
+        &self,
+        ctx: RequestContext,
+        progress: &BackupProgress,
+    ) -> Result<BackupInfo>;
     async fn list_backups(&self, ctx: RequestContext) -> Result<Vec<BackupInfo>>;
     async fn delete_backup(&self, ctx: RequestContext, version: u64) -> Result<()>;
     async fn generate_restore_script(&self, ctx: RequestContext, version: u64) -> Result<String>;
@@ -580,8 +584,12 @@ impl CronManager for SystemDomainImpl {
 
 #[async_trait::async_trait]
 impl BackupManager for SystemDomainImpl {
-    async fn create_backup(&self, ctx: RequestContext) -> Result<BackupInfo> {
-        self.backup_dal.create_backup(ctx).await
+    async fn create_backup(
+        &self,
+        ctx: RequestContext,
+        progress: &BackupProgress,
+    ) -> Result<BackupInfo> {
+        self.backup_dal.create_backup(ctx, progress).await
     }
 
     async fn list_backups(&self, ctx: RequestContext) -> Result<Vec<BackupInfo>> {

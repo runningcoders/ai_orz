@@ -159,7 +159,7 @@ Handler-->>Client : "JSON/文本响应"
 ## 详细组件分析
 
 ### 备份恢复
-- 职责：提供备份创建、备份列表、恢复脚本生成；对创建/删除/恢复等高危操作进行 SuperAdmin 二次校验。
+- 职责：提供备份创建、备份列表、恢复脚本生成；对创建/删除/恢复等高危操作进行 SuperAdmin 二次校验。创建备份为异步任务（task_type=backup_create，返回 TaskIdResponse，进度经 GET /api/v1/system/tasks/{task_id}/progress 轮询）。
 - 权限：路由层要求 Admin/SuperAdmin；handler 内部 check_super_admin 再次限制为 SuperAdmin。
 - 存储：备份信息通过 DAL 返回，恢复脚本以 text/plain 返回供运维执行。
 
@@ -170,12 +170,13 @@ participant Handler as "create_backup_handler"
 participant Domain as "backup_manager"
 participant DAL as "DAL"
 Admin->>Handler : "POST /api/v1/system/backups"
-Handler->>Handler : "check_super_admin()"
-Handler->>Domain : "create_backup(ctx)"
-Domain->>DAL : "写入备份元数据/归档"
+Handler->>Handler : "check_super_admin() → 有活跃备份任务 → 409 → registry().register(BackupCreateTask)"
+Handler-->>Admin : "200 OK + TaskIdResponse{task_id}"
+Admin->>Handler : "GET /api/v1/system/tasks/{task_id}/progress（轮询）"
+Handler->>Domain : "（后台）create_backup(ctx, progress)"
+Domain->>DAL : "写入备份元数据/归档（spawn_blocking）"
 DAL-->>Domain : "BackupInfo"
-Domain-->>Handler : "BackupInfo"
-Handler-->>Admin : "200 OK + BackupInfo"
+Domain-->>Handler : "BackupInfo（task.result）"
 ```
 
 图表来源

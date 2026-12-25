@@ -84,11 +84,19 @@ pub trait MessageChannelConversationDao: Send + Sync {
         project_id: &str,
     ) -> Result<Vec<MessageChannelConversationPo>>;
 
-    /// 按外部会话键反查所有绑定渠道（同群多 app / 多 bot 各一条；来源群出站用）
+    /// 按外部会话键反查所有绑定渠道（同群多 app / 多 bot 各一条；来源群出站 / 跨渠道项目派生用）
+    ///
+    /// JOIN `message_channels` 恒滤 `status = Active`（停用 / 删除渠道的绑定不参与）；
+    /// `channel_type` / `tenant_key` / `org_id` 三个维度可选：给了才 AND 过滤，
+    /// `None` 表示该维度不过滤。绑定表没有 org 列——`org_id` 在渠道表上，靠 JOIN 的
+    /// `c.org_id` 显式过滤（同组织才能参与）。
     async fn query_by_chat_id(
         &self,
         ctx: RequestContext,
         chat_id: &str,
+        channel_type: Option<ChannelType>,
+        tenant_key: Option<&str>,
+        org_id: Option<&str>,
     ) -> Result<Vec<MessageChannelConversationPo>>;
 
     /// 设置/解除会话的项目归属（`None` = 解绑）

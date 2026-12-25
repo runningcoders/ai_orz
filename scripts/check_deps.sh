@@ -14,6 +14,7 @@
 #   protoc                | ✅  | -        | ✅      | ✅        (lancedb build script 需要)
 #   dx (dioxus-cli)       | ✅  | ✅       | -       | ✅
 #   wasm32-unknown-unknown| ✅  | ✅       | -       | ✅        (前端 WASM target)
+#   wasm-opt (binaryen)   | ✅  | ✅       | -       | ✅        (Dioxus.toml web.wasm_opt level=4，dx build 调用)
 #   node + npm            | ✅  | ✅       | -       | ✅        (build.rs 自动触发 tailwind 编译)
 #   frontend/node_modules | ✅  | ✅       | -       | ✅        (tailwindcss，build.rs 会自动 npm install)
 #
@@ -21,6 +22,8 @@
 #   ✅ wasm32 target    → rustup target add
 #   ✅ tailwindcss      → cd frontend && npm install
 #   ✅ dx               → cargo install dioxus-cli --locked（源码编译，耗时数分钟）
+#   ✅ wasm-opt (brew)  → brew install binaryen（有 brew 时自动）
+#   ✅ wasm-opt (npm)   → npm i -g wasm-opt（无 brew 有 npm 时自动）
 #   ✅ protoc (brew)    → brew install protobuf（有 brew 时自动）
 #   ⚠️ protoc (apt)     → 打印 sudo 命令，不代跑（需要 root）
 #   ⚠️ rustup / node    → 打印官方安装命令，不代跑（涉及系统级变更）
@@ -140,6 +143,28 @@ if needs_frontend; then
     fi
 fi
 
+# 4.5 wasm-opt（binaryen）—— frontend/Dioxus.toml [web.wasm_opt] level="4"，dx build 会调用
+if needs_frontend; then
+    if command -v wasm-opt >/dev/null 2>&1; then
+        record_ok "wasm-opt" "$(wasm-opt --version 2>/dev/null | head -1 || echo installed)"
+    else
+        # 安装途径：macOS brew / 任意平台 npm（wasm-opt 包带 CLI）/ Linux apt（binaryen 包）
+        if command -v brew >/dev/null 2>&1; then
+            record_missing "wasm-opt（binaryen）" "Dioxus.toml web.wasm_opt level=4 需要" \
+                "brew install binaryen" "binaryen-brew"
+        elif command -v npm >/dev/null 2>&1; then
+            record_missing "wasm-opt（binaryen）" "Dioxus.toml web.wasm_opt level=4 需要" \
+                "npm i -g wasm-opt" "binaryen-npm"
+        elif command -v apt-get >/dev/null 2>&1; then
+            record_missing "wasm-opt（binaryen）" "Dioxus.toml web.wasm_opt level=4 需要" \
+                "sudo apt-get install -y --no-install-recommends binaryen" "no"
+        else
+            record_missing "wasm-opt（binaryen）" "Dioxus.toml web.wasm_opt level=4 需要" \
+                "brew install binaryen（macOS）/ sudo apt-get install binaryen（Linux）/ npm i -g wasm-opt" "no"
+        fi
+    fi
+fi
+
 # 5. node + npm（build.rs 编译 Tailwind 时自动调用）
 if needs_frontend; then
     if command -v node >/dev/null 2>&1; then
@@ -216,6 +241,14 @@ if [ "$FIX" = "1" ]; then
             brew)
                 echo "→ brew install protobuf"
                 brew install protobuf && FIXED=$((FIXED + 1)) || echo "${RED}   失败，请手动执行: $install_cmd${NC}"
+                ;;
+            binaryen-brew)
+                echo "→ brew install binaryen"
+                brew install binaryen && FIXED=$((FIXED + 1)) || echo "${RED}   失败，请手动执行: $install_cmd${NC}"
+                ;;
+            binaryen-npm)
+                echo "→ npm i -g wasm-opt"
+                npm i -g wasm-opt && FIXED=$((FIXED + 1)) || echo "${RED}   失败，请手动执行: $install_cmd${NC}"
                 ;;
             *)
                 echo "→ 跳过 ${name}（无法安全自动安装，请手动执行上方命令）"

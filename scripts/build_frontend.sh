@@ -35,11 +35,14 @@ for docs_out in \
     fi
 done
 
-# dx build 在 wasm-opt 失败时仍会生成产物，忽略此错误
-dx build --release 2>&1 || true
-
-mkdir -p "$REPO_ROOT/dist"
-cp index.html "$REPO_ROOT/dist/"
+# dx build 的退出码不再用 `|| true` 吞掉：dx 失败（如 wasm-opt 挂）时可能没产出或产出残缺，
+# 静默沿用旧 dist / 复制出缺 index.html 的垃圾都比直接失败更坏 → 失败即 exit 1，不碰 dist
+DX_RC=0
+dx build --release 2>&1 || DX_RC=$?
+if [ "$DX_RC" -ne 0 ]; then
+    echo "❌ dx build 失败（退出码 ${DX_RC}），不写 dist" >&2
+    exit 1
+fi
 
 # 查找编译产物（dx 可能输出到 frontend/target 或 workspace 根 target，优先新构建产物，pkg 仅作最后回退）
 DX_OUTPUT_DIR=""
@@ -56,6 +59,14 @@ elif [ -d pkg ]; then
 fi
 
 if [ -n "$DX_OUTPUT_DIR" ]; then
+    # dx 报成功也可能留下残缺产物（缺 index.html）→ 视为构建失败，不落 dist
+    # （pkg 旧回退目录本就没有 index.html，入口是源码 index.html，豁免）
+    if [ "$DX_OUTPUT_DIR" != "pkg" ] && [ ! -f "$DX_OUTPUT_DIR/index.html" ]; then
+        echo "❌ dx 产物缺 index.html（${DX_OUTPUT_DIR}），不写 dist" >&2
+        exit 1
+    fi
+    mkdir -p "$REPO_ROOT/dist"
+    cp index.html "$REPO_ROOT/dist/"
     # 新版 dx 产出带 hash 的资源（assets/frontend-*.js 等）并在 index.html 中注入引用，
     # 因此除 pkg 回退路径外，直接整体复制 dx 输出目录（含注入后的 index.html 与 assets/）
     if [ "$DX_OUTPUT_DIR" != "pkg" ]; then

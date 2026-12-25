@@ -34,6 +34,8 @@ pub enum TaskType {
     SeedLoad,
     /// 应用默认 Seed
     SeedApplyDefault,
+    /// 创建数据备份
+    BackupCreate,
 }
 
 impl TaskType {
@@ -45,6 +47,7 @@ impl TaskType {
             Self::SeedSave => "seed_save",
             Self::SeedLoad => "seed_load",
             Self::SeedApplyDefault => "seed_apply_default",
+            Self::BackupCreate => "backup_create",
         }
     }
 }

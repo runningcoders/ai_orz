@@ -277,3 +277,166 @@ async fn test_set_chat_type_if_empty(pool: SqlitePool) {
         "p2p"
     );
 }
+
+// ==================== query_by_chat_id 维度隔离（JOIN message_channels） ====================
+
+/// 造一条渠道行（query_by_chat_id 的 JOIN / org / status 过滤依赖 message_channels）
+async fn seed_channel(
+    ctx: &RequestContext,
+    id: &str,
+    org_id: &str,
+    channel_type: ChannelType,
+    status: common::enums::ChannelStatus,
+) {
+    use crate::models::message_channel::{ChannelConfig, MessageChannelPo};
+    let mut po = MessageChannelPo::new(
+        id.to_string(),
+        org_id.to_string(),
+        "user-dim".to_string(),
+        None,
+        channel_type,
+        id.to_string(),
+        Some("https://example.com/webhook".to_string()),
+        None,
+        None,
+        ChannelConfig::default(),
+        "user-dim".to_string(),
+    );
+    po.status = status;
+    crate::service::dao::message_channel::new()
+        .insert(ctx.clone(), &po)
+        .await
+        .unwrap();
+}
+
+/// T10：同 chat_id 的绑定按 channel_type / tenant_key / org_id / 渠道 Active 四维隔离；
+/// 四维全匹配的绑定才命中。
+#[sqlx::test]
+async fn test_query_by_chat_id_dimension_isolation(pool: SqlitePool) {
+    let (dao, ctx) = init_test_env(pool);
+
+    // 渠道：ch-match(org-1 Lark) / ch-wechat(org-1 Wechat) / ch-org2(org-2 Lark) / ch-disabled(org-1 Lark, 停用)
+    seed_channel(
+        &ctx,
+        "ch-match",
+        "org-1",
+        ChannelType::Lark,
+        common::enums::ChannelStatus::Active,
+    )
+    .await;
+    seed_channel(
+        &ctx,
+        "ch-wechat",
+        "org-1",
+        ChannelType::Wechat,
+        common::enums::ChannelStatus::Active,
+    )
+    .await;
+    seed_channel(
+        &ctx,
+        "ch-org2",
+        "org-2",
+        ChannelType::Lark,
+        common::enums::ChannelStatus::Active,
+    )
+    .await;
+    seed_channel(
+        &ctx,
+        "ch-disabled",
+        "org-1",
+        ChannelType::Lark,
+        common::enums::ChannelStatus::Disabled,
+    )
+    .await;
+
+    let mut b_match = binding("b-match", "cli_a", TENANT, "oc_dim", "ch-match");
+    b_match.project_id = Some("proj-dim".to_string());
+    for b in [
+        b_match,
+        // 异租户（同 app / 同 chat / 同渠道）
+        binding(
+            "b-other-tenant",
+            "cli_a",
+            "tenant_other",
+            "oc_dim",
+            "ch-match",
+        ),
+        // 异 channel_type：Wechat 的会话绑定（同 app / tenant / chat）
+        {
+            let mut b = binding("b-other-type", "cli_a", TENANT, "oc_dim", "ch-wechat");
+            b.channel_type = ChannelType::Wechat;
+            b
+        },
+        // 异组织（绑定在 org-2 的渠道上）
+        binding("b-other-org", "cli_a2", TENANT, "oc_dim", "ch-org2"),
+        // 渠道停用
+        binding("b-disabled", "cli_a3", TENANT, "oc_dim", "ch-disabled"),
+    ] {
+        dao.upsert(ctx.clone(), &b).await.unwrap();
+    }
+
+    // 四维全匹配（Lark + tenant_a + org-1）→ 只命中匹配行
+    let hit = dao
+        .query_by_chat_id(
+            ctx.clone(),
+            "oc_dim",
+            Some(ChannelType::Lark),
+            Some(TENANT),
+            Some("org-1"),
+        )
+        .await
+        .unwrap();
+    let ids: Vec<&str> = hit.iter().map(|b| b.id.as_str()).collect();
+    assert_eq!(ids, vec!["b-match"], "四维全匹配应只命中匹配行: {ids:?}");
+
+    // 不带维度（None）→ 恒滤 Active：停用渠道的绑定被 JOIN 过滤，其余全返回
+    let all = dao
+        .query_by_chat_id(ctx.clone(), "oc_dim", None, None, None)
+        .await
+        .unwrap();
+    let mut ids: Vec<&str> = all.iter().map(|b| b.id.as_str()).collect();
+    ids.sort_unstable();
+    assert_eq!(
+        ids,
+        vec!["b-match", "b-other-org", "b-other-tenant", "b-other-type"],
+        "None 维度不过滤，但停用渠道的绑定恒被排除"
+    );
+    assert!(
+        all.iter().all(|b| b.id != "b-disabled"),
+        "渠道停用的绑定不得出现在结果里"
+    );
+
+    // 只给 channel_type → 异类型/停用被排除，跨租户与跨组织仍可见
+    let rows = dao
+        .query_by_chat_id(ctx.clone(), "oc_dim", Some(ChannelType::Lark), None, None)
+        .await
+        .unwrap();
+    let mut ids: Vec<&str> = rows.iter().map(|b| b.id.as_str()).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, vec!["b-match", "b-other-org", "b-other-tenant"]);
+
+    // 只给 tenant_key → 异租户/停用被排除
+    let rows = dao
+        .query_by_chat_id(ctx.clone(), "oc_dim", None, Some(TENANT), None)
+        .await
+        .unwrap();
+    let mut ids: Vec<&str> = rows.iter().map(|b| b.id.as_str()).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, vec!["b-match", "b-other-org", "b-other-type"]);
+
+    // 只给 org_id → 异组织/停用被排除
+    let rows = dao
+        .query_by_chat_id(ctx.clone(), "oc_dim", None, None, Some("org-1"))
+        .await
+        .unwrap();
+    let mut ids: Vec<&str> = rows.iter().map(|b| b.id.as_str()).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, vec!["b-match", "b-other-tenant", "b-other-type"]);
+
+    // 空 chat_id → 直接返回空，不做查询
+    let empty = dao
+        .query_by_chat_id(ctx.clone(), "   ", Some(ChannelType::Lark), None, None)
+        .await
+        .unwrap();
+    assert!(empty.is_empty());
+}

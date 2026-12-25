@@ -114,6 +114,6 @@ AI Orz 是一个 Agent 组织。多数 Agent 框架默认一件事：Agent 是�
 | [耳朵和嘴巴：语音不是输入框的附属品](./10-voice-organs.md) | 器官是绑定、音色是档位、听说是工具、语音是消息一等类型 | 怎么交流 |
 | [写入即上屏：转写回来之前，消息已经在屏上了](./11-write-is-onscreen.md) | 一条 SSE 通道两类 payload 靠判别位分流；revision 只当失效信号，事实源仍是附件详情 | 怎么交流 |
 | [听过的话不必再听：转写是缓存，description 要划区](./12-listen-once.md) | 转写是已经落库的事实：有缓存就不再听，重听只换转写段，资源行把全文摆到模型眼前 | 怎么交流 |
-| [项目有群：绑的是群，不是 bot](./13-project-group.md) | 项目绑的是群会话不是 bot：会话表加 `project_id` / `chat_type` / `display_name`，入站会话绑定优先、渠道兜底、身份按专属渠道 / 通用渠道两级归属；出站引用回复 → 来源群 → 项目绑群 → 私聊（群直发前过渠道 Agent 归属门闩）；Agent↔Agent 消息统一在 `send_to_agent` 里镜像进群、`external_key` 去重 | 怎么交流 |
+| [项目有群：绑的是群，不是 bot](./13-project-group.md) | 项目绑的是群会话不是 bot：会话表加 `project_id` / `chat_type` / `display_name`，入站会话绑定优先、渠道兜底、身份按专属渠道 / 通用渠道两级归属；出站引用回复 → 来源群 → 跨渠道唯一值派生 → 项目绑群 → 私聊（群直发前过渠道 Agent 归属门闩）；Agent↔Agent 消息统一在 `send_to_agent` 里镜像进群、`external_key` 去重 | 怎么交流 |
 
 想读图的话，`docs/diagrams/` 下有 20 张自包含的交互式专题图（[目录](../diagrams/README.md)）；每篇文章会指向它对应的那张。

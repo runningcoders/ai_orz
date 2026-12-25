@@ -35,6 +35,13 @@ source_files:
 
 # scripts/ 归置 + Makefile 统一入口 + 60+ 引用全量修正
 
+## §0 2026-12-25 追加：跨平台修复 3 项（二期 PR #39 追加批）
+
+1. **`scripts/clean_target.sh` · `file_mtime` 跨平台**：原 `stat -f %m` 先行 → 在 GNU coreutils 上 `-f` 是「看文件系统信息」，把 `File: "..."` 多行灌进 stdout，`$((now - last))` 在 `set -u` 下报 `File: unbound variable`（Linux 上 stale GC 整段失效）。改为先 `stat -c %Y` 后 `stat -f %m` 兜底；`throttled()` 读 `last` 后加纯数字护栏（`case "$last" in '' | *[!0-9]*) return 1 ;; esac`，非纯数字 → 不节流）。
+2. **`scripts/build_frontend.sh` · dx 失败不再静默**：去掉 `|| true`，dx 非零退出码 → 打印退出码 + `exit 1`（不写 dist）；dx 成功但产物目录缺 `index.html` → `exit 1`（`pkg` 旧回退目录豁免，它靠源码 `index.html` 占位）。
+3. **`scripts/check_deps.sh` · wasm-opt 预检**：needs_frontend 新增 #4.5 `wasm-opt`（binaryen，Dioxus.toml `web.wasm_opt` level=4 需要）；缺 → `record_missing` + `exit 1`（三路提示：brew → `brew install binaryen` / npm → `npm i -g wasm-opt` / apt → `sudo apt-get install -y binaryen`）；`--fix` 新增 `binaryen-brew` / `binaryen-npm` 两分支。
+   ⚠️ 阻断口径：`scripts/run.sh` preflight 调 `check_deps.sh` ⇒ **未装 wasm-opt 的机器 `./scripts/run.sh dev` / `ai_orz.sh doctor` / `make doctor` 会被拦住**（同 dx 现有口径）。
+
 ## §1 整体方案
 
 7395ce18（合并 415feca1/b38999ea 两次提交）落地构建脚本的**目录规范 + 入口统一 + 全仓引用修正**三件套：
