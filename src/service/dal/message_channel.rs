@@ -159,6 +159,18 @@ pub trait MessageChannelDal: Send + Sync {
         org_id: Option<&str>,
     ) -> Result<Vec<crate::models::message_channel_conversation::MessageChannelConversation>>;
 
+    /// 按绑定用户反查其 p2p 会话绑定（出站定向：sender ↔ user 私聊直发）
+    ///
+    /// 与 `list_conversations_by_chat_id` 同口径：DAO 内 JOIN 渠道表恒滤
+    /// `status = Active`；只取 `chat_type = 'p2p'` 的会话行。`org_id` 可选
+    /// （`None` = 不过滤该维度）。按 `updated_at DESC, id DESC` 排序。
+    async fn list_p2p_conversations_by_user(
+        &self,
+        ctx: RequestContext,
+        user_id: &str,
+        org_id: Option<&str>,
+    ) -> Result<Vec<crate::models::message_channel_conversation::MessageChannelConversation>>;
+
     /// 设置渠道状态
     async fn set_channel_status(
         &self,
@@ -386,6 +398,22 @@ impl MessageChannelDal for MessageChannelDalImpl {
         let pos = self
             .conversation_dao
             .query_by_chat_id(ctx, chat_id, channel_type, tenant_key, org_id)
+            .await?;
+        Ok(pos
+            .into_iter()
+            .map(crate::models::message_channel_conversation::MessageChannelConversation::from_po)
+            .collect())
+    }
+
+    async fn list_p2p_conversations_by_user(
+        &self,
+        ctx: RequestContext,
+        user_id: &str,
+        org_id: Option<&str>,
+    ) -> Result<Vec<crate::models::message_channel_conversation::MessageChannelConversation>> {
+        let pos = self
+            .conversation_dao
+            .query_p2p_by_user(ctx, user_id, org_id)
             .await?;
         Ok(pos
             .into_iter()
