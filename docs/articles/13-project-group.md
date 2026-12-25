@@ -53,7 +53,7 @@ let project_id = resolve_project_id(
 入站要回答两件事：这条消息该由哪个渠道接（路由），以及**以谁的身份**进站（`from_id`，它决定消息的 `root_user_id`，也就是 Agent 后面调工具时用谁的凭据）。
 
 - **路由**：会话绑定优先（应用 + 租户 + 会话 → 已绑的渠道）；没绑时候选是「发送者专属渠道」→「同 app 的通用渠道」。都找不到就丢弃。
-- **身份**：`(app_id, sender open_id)` 能命中专属渠道 → `from_id` 是这个渠道的归属者（就是这位飞书用户）；否则 `from_id` 回退到路由渠道的归属者（渠道创建者那个用户）。
+- **身份（三级，2026-12-26 起）**：① 该 `(app, 租户, chat_id)` 的**会话绑定行** `user_id` 非空 → 就用它（「私聊绑用户」：p2p 会话 ↔ 用户，会话优先覆盖）；② 否则 `(app_id, sender open_id)` 能命中专属渠道 → `from_id` 是这个渠道的归属者（就是这位飞书用户）；③ 否则 `from_id` 回退到路由渠道的归属者（渠道创建者那个用户）。
 - **专属渠道门禁**：路由落到的渠道配了 `lark_open_id` 且不等于 `sender_open_id` → 直接丢弃。配了 `lark_open_id` 的是**个人专属渠道**，只服务那一个飞书用户；没配的是**通用渠道**，任何发送者都能触发，以渠道归属者的身份入站。
 - 通用渠道的查找（`find_channel_by_app_id`）只取没配 `lark_open_id` 的渠道、跳过 `lark_listen_inbound = false` 的、按 `app_id` 隔离，默认凭证的渠道优先。只有专属渠道的 app 不为未绑定发送者兜底。
 
@@ -69,6 +69,22 @@ let project_id = resolve_project_id(
 | 父消息查询失败 | `None`（降级，不阻断入站） |
 
 只取直接父消息，不递归向上：父消息自己若有 task_id，也是从它的父消息继承来的。
+
+## 私聊绑用户：群对项目，私聊对人（2026-12-26）
+
+群绑项目解决的是「这个群属于哪个项目」；私聊绑用户解决的是「这个私聊到底是谁」——两者互为镜像，落在同一张会话表 `message_channel_conversations` 上，由 `chat_type` 分流：
+
+| chat_type | 可绑 | 列 | 校验 |
+|---|---|---|---|
+| `group` | 项目（`project_id`） | 原有 | 只 group 可绑项目（`project_id` 三态：`None` 不改 / 空串或 `__clear__` 解绑 / 值=绑定） |
+| `p2p` | 用户（`user_id`，2026-12-25 加的列 + `idx_mcc_user`） | 新增 | 只 p2p 可绑用户；user 须存在且同组织；与 `project_id` 互斥（二选一） |
+| 空串（历史未记录） | 不可绑 | — | 入站事件自愈成真实类型后才可绑 |
+
+- **入站身份三级**（见上一节）：会话绑了 user 就「会话优先（覆盖）」，优先于专属渠道与渠道归属者。所以 p2p 会话绑了谁，这条会话里来的消息就以谁的身份入站（`from_id` → `root_user_id` → Agent 的工具凭据身份）。
+- **只会影响 `from_id`**：不改 `to_agent_id`、去重键、路由、`is_group` 任何其它字段；未绑 user 的会话行为与改造前逐字段一致。专属渠道门禁（`lark_open_id` 不匹配即丢弃）在 `from_id` 之前判，绑 user 绕不过它。
+- **零回填**：`user_id` 列可空、历史行全 `NULL`（存量不做回填）。p2p 会话行只在首次入站 upsert 时才出现（没有群那种 bot 进群建档事件），要绑就先让对方向 bot 发一句。
+- **出站定向（无群目标时）**：`deliver_message` 在既无群目标（`group_target`）也无引用回复（`reply_target`）时，拿消息的 `user_id` 去查 `chat_type='p2p'` 的会话绑定（`query_p2p_by_user`，JOIN 渠道表恒滤 Active，按 `updated_at DESC` 取第一门通过者）；命中的 `(channel_id, chat_id)` 与群目标同形态直发（回写 outbound 副本的 `chat_id`，`deliver_to_channels` 只投那一个渠道）。**门闩**：`sender` 须是 Agent（`from_role == Agent`）、渠道 Active、`channel.agent_id == sender`、`scope_project` 与消息项目一致、`chat_id` 非空——任一不满足就跳过该候选；全部不满足 → 回落原来的私聊兜底（按 `user_id` 找全部活跃渠道）。
+- **UI**：渠道详情页会话表加「绑定用户」列（`user_id` → `list_users` 的 display_name，回退 username，未绑 / 查不到显示「—」）；p2p 行点「绑定」出用户下拉 + 一行提示（渠道配了专属飞书渠道时提示「绑定后此私聊会话将以绑定的用户身份入站（优先于专属渠道）」）；group 行仍是原来的「绑项目 / 改备注」。
 
 ## upsert 不许抹掉人绑的项目
 
@@ -104,6 +120,7 @@ DO UPDATE SET
 | 无引用回复 + 消息有来源群 `chat_id` | `Some(来源群里本 Agent 的活跃群渠道, chat_id)` | `deliver_to_channels` 只投那一个渠道 + 群 `chat_id` 直发，回原群 |
 | 无引用回复 + 无来源群 + 没带 `project_id`，但同群在别的渠道绑过一个项目 | 同「项目绑了群」那一行（派生出的 `project_id` 只是候选，仍走项目绑群 + 门闩） | 同上，直发绑定群 |
 | 无引用回复 + 无来源群 + 项目绑了群 | `Some(绑定记录的 channel_id, chat_id)` | 同上，直发绑定群 |
+| 都没有（且无引用回复、send to user 类消息）| 先试「私聊定向」：`user_id` 绑了 `chat_type='p2p'` 的会话、且 sender 名下的渠道过门闩 | 命中 → 该 p2p 会话的 `chat_id` + 该渠道直发；未命中 → 下一行 |
 | 都没有 | `None` | 原有全部活跃渠道（私聊兜底） |
 
 - 有引用回复绝不另选群，否则回复会被项目绑定拐去另一个群。
