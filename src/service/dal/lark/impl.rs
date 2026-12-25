@@ -189,9 +189,10 @@ impl LarkDalImpl {
     /// 1. 事件过滤：仅处理 P2P / 群聊的文本、图片或富文本消息
     /// 2. 解析消息内容：文本取 content JSON；图片取 `image_key` 并置 `[图片]` 占位；
     ///    富文本（`post`，图文混排）取标题 + 正文 + 全部 `image_key`
-    /// 3. 身份与路由：先按 app_id + sender open_id 匹配发送者专属渠道（命中则用其
-    ///    user_id 作为 from_id）；未命中则按会话绑定 / 同 app 兜底渠道路由，并用
-    ///    兜底渠道的 user_id（渠道归属者）作为 from_id
+    /// 3. 身份与路由（from_id 三级，优先级从高到低）：① 会话绑定行的 user_id
+    ///    （p2p 会话 ↔ 用户，「会话优先（覆盖）」）→ ② 按 app_id + sender open_id
+    ///    命中的发送者专属渠道 user_id → ③ 路由渠道的归属者（同 app 通用渠道兜底）；
+    ///    路由按会话绑定 / 专属渠道 / 同 app 兜底渠道（`resolve_inbound_from_id`）
     /// 4. 图片下载：按渠道凭证逐张下载资源字节，失败只丢该图、不阻断入站
     ///
     /// **不做 Agent 路由**：返回的 `AdaptedMessage.to_agent_id` 为 `None`，
