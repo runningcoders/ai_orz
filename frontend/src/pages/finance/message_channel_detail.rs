@@ -18,6 +18,7 @@ use crate::api::finance::{
 };
 use crate::api::hr::list_agents;
 use crate::api::lark_integration::get_lark_integration_status;
+use crate::api::organization::list_users;
 use crate::api::project::list_projects;
 use crate::api::wechat_integration::get_wechat_integration_status;
 use crate::components::confirm_dialog::ConfirmDialog;
@@ -30,7 +31,7 @@ use common::api::{
     CreateSlackChannelConfig, CreateWebhookChannelConfig, CreateWechatChannelConfig,
     EmailBotCredentialSnapshot, LarkCredentialSnapshot, LarkUserAuthSnapshot, ListAgentsRequest,
     ListProjectsRequest, ProjectListItem, UpdateMessageChannelRequest,
-    UpdateMessageChannelStatusRequest, WechatCredentialSnapshot,
+    UpdateMessageChannelStatusRequest, UserListItem, WechatCredentialSnapshot,
 };
 use common::enums::{ChannelStatus, ChannelType};
 
@@ -88,6 +89,8 @@ pub fn FinanceMessageChannelDetail(id: String) -> Element {
     let mut edit_conv_project = use_signal(String::new);
     let mut edit_conv_display_name = use_signal(String::new);
     let mut saving_conversation = use_signal(|| false);
+    // p2p 会话「绑定用户」编辑态：暂存的用户 ID（空串 = 解绑）
+    let mut edit_conv_user = use_signal(String::new);
 
     let mut toggling = use_signal(|| false);
     let mut testing = use_signal(|| false);
@@ -171,6 +174,16 @@ pub fn FinanceMessageChannelDetail(id: String) -> Element {
         spawn(async move {
             if let Ok(page) = list_projects(ListProjectsRequest::default()).await {
                 projects.set(page.items);
+            }
+        });
+    });
+
+    // ===== 用户下拉（p2p 会话「绑定用户」用；复用既有 list_users，一次拉完） =====
+    let mut users = use_signal(Vec::<UserListItem>::new);
+    use_effect(move || {
+        spawn(async move {
+            if let Ok(resp) = list_users().await {
+                users.set(resp.data);
             }
         });
     });
@@ -879,6 +892,11 @@ pub fn FinanceMessageChannelDetail(id: String) -> Element {
                                     // clone 出快照，避免 read guard 跨越含闭包的 rsx 树导致生命周期冲突
                                     {
                                     let conversations_snapshot = conversations_res.read().clone();
+                                    let users_list = users.read().clone();
+                                    // 渠道配了专属飞书渠道（lark open_id）：p2p 绑定用户会覆盖专属渠道入站身份
+                                    let has_exclusive_lark_channel = lark_cfg
+                                        .and_then(|l| l.open_id.as_deref())
+                                        .is_some_and(|s| !s.trim().is_empty());
                                     match conversations_snapshot.as_ref() {
                                         None => rsx! { div { class: "text-xs text-base-content/50", "加载中…" } },
                                         Some(Err(e)) => rsx! { div { class: "text-xs text-error", "加载失败：{e}" } },
@@ -902,6 +920,7 @@ pub fn FinanceMessageChannelDetail(id: String) -> Element {
                                                                     th { "类型" }
                                                                     th { "群名 / 备注" }
                                                                     th { "所属项目" }
+                                                                    th { "绑定用户" }
                                                                     th { "操作" }
                                                                 }
                                                             }
@@ -912,13 +931,19 @@ pub fn FinanceMessageChannelDetail(id: String) -> Element {
                                                                         // 闭包需要 'static：预 clone 行字段，避免捕获借自快照的 item
                                                                         let item_project = item.project_id.clone().unwrap_or_default();
                                                                         let item_display = item.display_name.clone().unwrap_or_default();
+                                                                        let item_user = item.user_id.clone().unwrap_or_default();
                                                                         let is_editing = editing_conversation_id()
                                                                             .as_deref() == Some(conv_id.as_str());
                                                                         let project_name = item.project_id.as_ref()
                                                                             .and_then(|pid| projects().iter().find(|p| p.id == *pid).map(|p| p.name.clone()))
                                                                             .unwrap_or_default();
-                                                                        // 项目语义是「群」：私聊 / 存量未知类型不可绑定（与后端校验同口径）
-                                                                        let can_bind = item.chat_type == "group";
+                                                                        // 项目语义是「群」（group-only）；用户语义是「私聊」（p2p-only）——
+                                                                        // 与后端校验同口径；存量未知类型两边都不可绑。
+                                                                        let can_bind_project = chat_type_allows_project_binding(&item.chat_type);
+                                                                        let can_bind_user = chat_type_allows_user_binding(&item.chat_type);
+                                                                        let can_bind = can_bind_project || can_bind_user;
+                                                                        let item_chat_type = item.chat_type.clone();
+                                                                        let user_name = bound_user_display(item.user_id.as_deref(), &users_list);
                                                                         // 类型标签统一走全站 HUD pill：群=主色、私聊=中性、未知=空心描边（待自愈）
                                                                         let (type_badge, type_label) = match item.chat_type.as_str() {
                                                                             "group" => ("badge hud-badge badge-sm badge-info", "群"),
@@ -938,11 +963,18 @@ pub fn FinanceMessageChannelDetail(id: String) -> Element {
                                                                                 td { class: "text-xs",
                                                                                     if project_name.is_empty() { "—" } else { "{project_name}" }
                                                                                 }
+                                                                                td { class: "text-xs", "{user_name}" }
                                                                                 td {
                                                                                     button {
                                                                                         class: "btn btn-xs hud-btn btn-ghost",
                                                                                         disabled: !can_bind,
-                                                                                        title: if can_bind { "绑定项目 / 改备注" } else { "仅群会话可绑定项目" },
+                                                                                        title: if can_bind_project {
+                                                                                            "绑定项目 / 改备注"
+                                                                                        } else if can_bind_user {
+                                                                                            "绑定用户"
+                                                                                        } else {
+                                                                                            "仅群会话可绑定项目、仅私聊会话可绑定用户"
+                                                                                        },
                                                                                         onclick: move |_| {
                                                                                             if !can_bind { return; }
                                                                                             let cid = conv_id.clone();
@@ -951,6 +983,7 @@ pub fn FinanceMessageChannelDetail(id: String) -> Element {
                                                                                             } else {
                                                                                                 edit_conv_project.set(item_project.clone());
                                                                                                 edit_conv_display_name.set(item_display.clone());
+                                                                                                edit_conv_user.set(item_user.clone());
                                                                                                 editing_conversation_id.set(Some(cid));
                                                                                             }
                                                                                         },
@@ -960,75 +993,116 @@ pub fn FinanceMessageChannelDetail(id: String) -> Element {
                                                                             }
                                                                             if is_editing {
                                                                                 tr { key: "{conv_id}-edit",
-                                                                                    td { colspan: "5",
+                                                                                    td { colspan: "6",
                                                                                         div { class: "flex flex-wrap items-center gap-2 py-1",
-                                                                                            select {
-                                                                                                class: "select select-xs select-bordered",
-                                                                                                value: "{edit_conv_project()}",
-                                                                                                onchange: move |e| edit_conv_project.set(e.value()),
-                                                                                                // 条件渲染的行内 select：value 早于 options 挂载会丢选中，
-                                                                                                // 浏览器回退到首项「不绑定」，导致显示与 signal 里的真实绑定不一致，
-                                                                                                // 保存时又按 signal 提交旧值 —— 必须给每个 option 显式 selected。
-                                                                                                {
-                                                                                                    let cur = edit_conv_project();
-                                                                                                    rsx! {
-                                                                                                        option { value: "", selected: cur.is_empty(), "不绑定（私聊）" }
-                                                                                                        for p in projects().iter() {
-                                                                                                            {
-                                                                                                                let pid = p.id.clone();
-                                                                                                                let pname = p.name.clone();
-                                                                                                                let is_cur = cur.as_str() == pid.as_str();
-                                                                                                                rsx! { option { key: "{pid}", value: "{pid}", selected: is_cur, "{pname}" } }
+                                                                                            if can_bind_user {
+                                                                                                // 私聊会话：只能绑用户（与后端 p2p-only 同口径）；project_id / display_name 传 None（不改）
+                                                                                                select {
+                                                                                                    class: "select select-xs select-bordered",
+                                                                                                    value: "{edit_conv_user()}",
+                                                                                                    onchange: move |e| edit_conv_user.set(e.value()),
+                                                                                                    // 条件渲染的行内 select：value 早于 options 挂载会丢选中，必须给每个 option 显式 selected
+                                                                                                    {
+                                                                                                        let cur = edit_conv_user();
+                                                                                                        rsx! {
+                                                                                                            option { value: "", selected: cur.is_empty(), "不绑定（解绑用户）" }
+                                                                                                            for u in users().iter() {
+                                                                                                                {
+                                                                                                                    let uid = u.user_id.clone();
+                                                                                                                    let uname = user_option_label(u);
+                                                                                                                    let is_cur = cur.as_str() == uid.as_str();
+                                                                                                                    rsx! { option { key: "{uid}", value: "{uid}", selected: is_cur, "{uname}" } }
+                                                                                                                }
                                                                                                             }
                                                                                                         }
                                                                                                     }
                                                                                                 }
-                                                                                            }
-                                                                                            input {
-                                                                                                class: "input input-xs input-bordered w-40",
-                                                                                                placeholder: "群备注（可选）",
-                                                                                                value: "{edit_conv_display_name()}",
-                                                                                                oninput: move |e| edit_conv_display_name.set(e.value()),
-                                                                                            }
-                                                                                            button {
-                                                                                                class: "btn btn-xs hud-btn btn-primary",
-                                                                                                disabled: saving_conversation(),
-                                                                                                onclick: {
-                                                                                                    let cid = conv_id.clone();
-                                                                                                    let channel_id = rid();
-                                                                                                    move |_| {
-                                                                                                        let cid = cid.clone();
-                                                                                                        let channel_id = channel_id.clone();
-                                                                                                        let pid = edit_conv_project();
-                                                                                                        let name = edit_conv_display_name();
-                                                                                                        saving_conversation.set(true);
-                                                                                                        spawn(async move {
-                                                                                                            let result = update_message_channel_conversation(
-                                                                                                                common::api::UpdateMessageChannelConversationRequest {
-                                                                                                                    id: channel_id,
-                                                                                                                    conversation_id: cid.clone(),
-                                                                                                                    project_id: Some(pid),
-                                                                                                                    display_name: Some(name),
-                                                                                                                },
-                                                                                                            ).await;
-                                                                                                            saving_conversation.set(false);
-                                                                                                            match result {
-                                                                                                                Ok(_) => {
-                                                                                                                    toast.success("会话绑定已保存");
-                                                                                                                    editing_conversation_id.set(None);
-                                                                                                                    conversation_refresh += 1;
-                                                                                                                }
-                                                                                                                Err(e) => toast.error(format!("保存失败: {}", e)),
-                                                                                                            }
-                                                                                                        });
+                                                                                                div { class: "text-xs text-base-content/50",
+                                                                                                    if has_exclusive_lark_channel {
+                                                                                                        "绑定后此私聊会话将以绑定的用户身份入站（优先于专属渠道）"
+                                                                                                    } else {
+                                                                                                        "私聊会话绑定用户后，该会话的消息按绑定的用户身份入站"
                                                                                                     }
-                                                                                                },
-                                                                                                "保存"
+                                                                                                }
+                                                                                            } else if can_bind_project {
+                                                                                                // 群会话：保持既有「绑项目 / 改备注」交互，user_id 传 None（不改）
+                                                                                                select {
+                                                                                                    class: "select select-xs select-bordered",
+                                                                                                    value: "{edit_conv_project()}",
+                                                                                                    onchange: move |e| edit_conv_project.set(e.value()),
+                                                                                                    // 条件渲染的行内 select：value 早于 options 挂载会丢选中，
+                                                                                                    // 浏览器回退到首项「不绑定」，导致显示与 signal 里的真实绑定不一致，
+                                                                                                    // 保存时又按 signal 提交旧值 —— 必须给每个 option 显式 selected。
+                                                                                                    {
+                                                                                                        let cur = edit_conv_project();
+                                                                                                        rsx! {
+                                                                                                            option { value: "", selected: cur.is_empty(), "不绑定（私聊）" }
+                                                                                                            for p in projects().iter() {
+                                                                                                                {
+                                                                                                                    let pid = p.id.clone();
+                                                                                                                    let pname = p.name.clone();
+                                                                                                                    let is_cur = cur.as_str() == pid.as_str();
+                                                                                                                    rsx! { option { key: "{pid}", value: "{pid}", selected: is_cur, "{pname}" } }
+                                                                                                                }
+                                                                                                            }
+                                                                                                        }
+                                                                                                    }
+                                                                                                }
+                                                                                                input {
+                                                                                                    class: "input input-xs input-bordered w-40",
+                                                                                                    placeholder: "群备注（可选）",
+                                                                                                    value: "{edit_conv_display_name()}",
+                                                                                                    oninput: move |e| edit_conv_display_name.set(e.value()),
+                                                                                                }
                                                                                             }
-                                                                                            button {
-                                                                                                class: "btn btn-xs hud-btn btn-ghost",
-                                                                                                onclick: move |_| editing_conversation_id.set(None),
-                                                                                                "取消"
+                                                                                            if can_bind {
+                                                                                                button {
+                                                                                                    class: "btn btn-xs hud-btn btn-primary",
+                                                                                                    disabled: saving_conversation(),
+                                                                                                    onclick: {
+                                                                                                        let cid = conv_id.clone();
+                                                                                                        let channel_id = rid();
+                                                                                                        let chat_type = item_chat_type.clone();
+                                                                                                        move |_| {
+                                                                                                            let cid = cid.clone();
+                                                                                                            let channel_id = channel_id.clone();
+                                                                                                            // 三态：只动本会话类型对应的字段，另一侧传 None（不改）
+                                                                                                            let (pid, uid, name) = conversation_bind_payload(
+                                                                                                                chat_type.as_str(),
+                                                                                                                edit_conv_project(),
+                                                                                                                edit_conv_display_name(),
+                                                                                                                edit_conv_user(),
+                                                                                                            );
+                                                                                                            saving_conversation.set(true);
+                                                                                                            spawn(async move {
+                                                                                                                let result = update_message_channel_conversation(
+                                                                                                                    common::api::UpdateMessageChannelConversationRequest {
+                                                                                                                        id: channel_id,
+                                                                                                                        conversation_id: cid.clone(),
+                                                                                                                        project_id: pid,
+                                                                                                                        user_id: uid,
+                                                                                                                        display_name: name,
+                                                                                                                    },
+                                                                                                                ).await;
+                                                                                                                saving_conversation.set(false);
+                                                                                                                match result {
+                                                                                                                    Ok(_) => {
+                                                                                                                        toast.success("会话绑定已保存");
+                                                                                                                        editing_conversation_id.set(None);
+                                                                                                                        conversation_refresh += 1;
+                                                                                                                    }
+                                                                                                                    Err(e) => toast.error(format!("保存失败: {}", e)),
+                                                                                                                }
+                                                                                                            });
+                                                                                                        }
+                                                                                                    },
+                                                                                                    "保存"
+                                                                                                }
+                                                                                                button {
+                                                                                                    class: "btn btn-xs hud-btn btn-ghost",
+                                                                                                    onclick: move |_| editing_conversation_id.set(None),
+                                                                                                    "取消"
+                                                                                                }
                                                                                             }
                                                                                         }
                                                                                     }
@@ -1442,5 +1516,149 @@ fn channel_status_badge(s: ChannelStatus) -> &'static str {
         ChannelStatus::Active => "badge hud-badge badge-success",
         ChannelStatus::Disabled => "badge hud-badge badge-neutral",
         ChannelStatus::Deleted => "badge hud-badge badge-error",
+    }
+}
+
+/// 会话绑定用户的可绑类型判据：只有私聊会话可绑用户（与后端 p2p-only 校验同口径）。
+fn chat_type_allows_user_binding(chat_type: &str) -> bool {
+    chat_type == "p2p"
+}
+
+/// 会话绑定项目的可绑类型判据：只有群会话可绑项目（与后端 group-only 校验同口径）。
+fn chat_type_allows_project_binding(chat_type: &str) -> bool {
+    chat_type == "group"
+}
+
+/// 用户下拉选项 / 绑定列的展示名：display_name 非空优先，否则 username（与全站目录同口径）。
+fn user_option_label(u: &UserListItem) -> String {
+    u.display_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| u.username.clone())
+}
+
+/// 会话表「绑定用户」列的展示名：user_id → list_users 的展示名；未绑定 / 查不到显示「—」。
+fn bound_user_display(user_id: Option<&str>, users: &[UserListItem]) -> String {
+    let Some(uid) = user_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return "—".to_string();
+    };
+    users
+        .iter()
+        .find(|u| u.user_id == uid)
+        .map(user_option_label)
+        .unwrap_or_else(|| "—".to_string())
+}
+
+/// 会话保存请求体的三态字段 `(project_id, user_id, display_name)`：
+/// - p2p：只动 user_id（`Some("")` = 解绑），project_id / display_name 传 `None`（不改）
+/// - group：只动 project_id / display_name，user_id 传 `None`（不改；group 不可绑用户）
+/// - 其他（chat_type 为空）：三项全 `None`（不提交任何绑定）
+fn conversation_bind_payload(
+    chat_type: &str,
+    selected_project: String,
+    selected_display_name: String,
+    selected_user: String,
+) -> (Option<String>, Option<String>, Option<String>) {
+    match chat_type {
+        "p2p" => (None, Some(selected_user), None),
+        "group" => (Some(selected_project), None, Some(selected_display_name)),
+        _ => (None, None, None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn user(id: &str, username: &str, display_name: Option<&str>) -> UserListItem {
+        UserListItem {
+            user_id: id.to_string(),
+            username: username.to_string(),
+            display_name: display_name.map(str::to_string),
+            email: None,
+            role: 0,
+            role_name: String::new(),
+            status: 1,
+            created_at: 0,
+        }
+    }
+
+    /// 断「绑定用户列不按 display_name 优先，或未绑 / 查不到时不显示 —」
+    #[test]
+    fn bound_user_display_prefers_display_name_and_falls_back() {
+        let users = vec![
+            user("u1", "alice", Some("爱丽丝")),
+            user("u2", "bob", None),
+            user("u3", "carol", Some("   ")),
+        ];
+        assert_eq!(bound_user_display(Some("u1"), &users), "爱丽丝");
+        assert_eq!(bound_user_display(Some("u2"), &users), "bob");
+        assert_eq!(bound_user_display(Some("u3"), &users), "carol");
+        assert_eq!(bound_user_display(Some("unknown"), &users), "—");
+        assert_eq!(bound_user_display(None, &users), "—");
+        assert_eq!(bound_user_display(Some(""), &users), "—");
+    }
+
+    /// 断「三态字段被另一类会话类型覆盖（p2p 动了 project/display_name，或 group 带了 user_id）」
+    #[test]
+    fn conversation_bind_payload_keeps_other_fields_untouched() {
+        assert_eq!(
+            conversation_bind_payload("p2p", "p".into(), "n".into(), "u1".into()),
+            (None, Some("u1".to_string()), None)
+        );
+        assert_eq!(
+            conversation_bind_payload("p2p", String::new(), String::new(), String::new()),
+            (None, Some(String::new()), None)
+        );
+        assert_eq!(
+            conversation_bind_payload("group", "p1".into(), "群备注".into(), "u1".into()),
+            (Some("p1".to_string()), None, Some("群备注".to_string()))
+        );
+        assert_eq!(
+            conversation_bind_payload("", "p1".into(), "n".into(), "u1".into()),
+            (None, None, None)
+        );
+    }
+
+    /// 断「私聊可绑项目 / 群可绑用户（与后端 p2p-only、group-only 校验同口径）」
+    #[test]
+    fn chat_type_binding_gates_match_backend_rules() {
+        assert!(chat_type_allows_user_binding("p2p"));
+        assert!(!chat_type_allows_user_binding("group"));
+        assert!(!chat_type_allows_user_binding(""));
+        assert!(chat_type_allows_project_binding("group"));
+        assert!(!chat_type_allows_project_binding("p2p"));
+        assert!(!chat_type_allows_project_binding(""));
+    }
+
+    /// 源码结构断言（include_str!，零运行时依赖）：
+    /// 断「会话表没有绑定用户列 / 请求体没带 user_id / p2p 下拉与提示文案被删回退」。
+    #[test]
+    fn conversation_table_has_bound_user_column_and_user_payload() {
+        let src = include_str!("message_channel_detail.rs");
+        let code = src.split("#[cfg(test)]").next().expect("code region");
+
+        assert!(code.contains("th { \"绑定用户\" }"));
+        assert!(
+            code.contains(
+                "let user_name = bound_user_display(item.user_id.as_deref(), &users_list);"
+            )
+        );
+        let idx = code
+            .find("UpdateMessageChannelConversationRequest {")
+            .expect("request literal");
+        // 去掉缩进再取字段窗口：rustfmt 深缩进下单行前缀很长，定长切片会截不到字段
+        let compact: String = code[idx..].chars().filter(|c| !c.is_whitespace()).collect();
+        let literal = &compact[..compact.find("},").expect("literal end")];
+        assert!(literal.contains("user_id"));
+        assert!(literal.contains("project_id"));
+        assert!(literal.contains("display_name"));
+        assert!(code.contains("if can_bind_user {"));
+        assert!(code.contains("for u in users().iter()"));
+        assert!(code.contains("私聊会话绑定用户后，该会话的消息按绑定的用户身份入站"));
+        assert!(code.contains("绑定后此私聊会话将以绑定的用户身份入站（优先于专属渠道）"));
+        assert!(code.contains("list_users().await"));
     }
 }
