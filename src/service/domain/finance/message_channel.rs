@@ -129,10 +129,11 @@ impl super::MessageChannelManage for FinanceDomainImpl {
         ctx: RequestContext,
         conversation_id: &str,
         project_id: Option<&str>,
+        user_id: Option<&str>,
         display_name: Option<&str>,
     ) -> Result<()> {
         self.message_channel_dal
-            .update_conversation_binding(ctx, conversation_id, project_id, display_name)
+            .update_conversation_binding(ctx, conversation_id, project_id, user_id, display_name)
             .await
     }
 
