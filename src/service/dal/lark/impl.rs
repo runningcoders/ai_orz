@@ -332,12 +332,12 @@ impl LarkDalImpl {
             return Ok(None);
         }
 
-        // 3. 身份解析 + 会话路由（两级归属）
+        // 3. 身份解析 + 会话路由（三级归属）
         //
-        // 身份：sender open_id 在 (app_id, open_id) 维度命中渠道 → 该渠道的 user_id
-        // 就是发送者（专属渠道）；未命中则说明发送者不是专属绑定用户，回退到路由渠道
-        // 的归属者（渠道创建者 / 所使用的飞书身份）。`from_id` 决定消息 root_user_id，
-        // 也就是 Agent 后续调用工具凭据所用的用户身份。
+        // 身份（三级，优先级从高到低）：① 会话绑定行的 user_id（p2p 会话 ↔ 用户，
+        // 「会话优先（覆盖）」）→ ② sender open_id 在 (app_id, open_id) 维度命中的
+        // 专属渠道 user_id → ③ 路由渠道的归属者（渠道创建者 / 所使用的飞书身份）。
+        // `from_id` 决定消息 root_user_id，也就是 Agent 后续调用工具凭据所用的用户身份。
         //
         // 路由：会话绑定优先（应用 + 租户 + 会话）；未绑定时优先用发送者专属渠道，
         // 否则取同 app 的通用渠道（未配 lark_open_id），成功后落库会话绑定。
@@ -413,11 +413,33 @@ impl LarkDalImpl {
             return Ok(None);
         }
 
-        let from_id = sender_channel
-            .as_ref()
-            .map(|c| c.user_id())
-            .unwrap_or_else(|| channel.user_id())
-            .to_string();
+        // 会话绑定前置查询：一份 binding 两用 —— from_id 的三级优先取会话绑定行的
+        // user_id（见 resolve_inbound_from_id），下方项目归属继续取它的 project_id。
+        // 首次入站时 bind_conversation 已在路由 fallback 分支付落库（user_id 为 NULL），
+        // 此处查得 user_id=NULL 的绑定行 → 与改造前等价；查不到 / 查询失败 → log_warn
+        // + 当无绑定（与现状一致）。
+        let binding = match self
+            .conversation_dao
+            .find_binding(ctx.clone(), ChannelType::Lark, app_id, tenant_key, chat_id)
+            .await
+        {
+            Ok(binding) => binding,
+            Err(e) => {
+                log_warn!(
+                    "lark conversation binding lookup failed (fallback to channel defaults): chat_id={} err={}",
+                    chat_id,
+                    e
+                );
+                None
+            }
+        };
+        // from_id 三级（优先级从高到低）：会话绑 user → 专属渠道 → 渠道归属者。
+        let from_id = resolve_inbound_from_id(
+            binding.as_ref().and_then(|b| b.user_id.as_deref()),
+            sender_channel.as_ref().map(|c| c.user_id()),
+            channel.user_id(),
+        )
+        .to_string();
 
         // 3.05 幂等查重（F20）：官方 3s 未 ACK 会重推、集群模式非广播（多实例随机
         // 分发），同一 message 可能到达两次。外部消息按接收者各落一份副本
@@ -729,21 +751,7 @@ impl LarkDalImpl {
         // 项目归属：会话绑定（项目↔群）优先，为空才回退渠道 scope_project。
         // 群会话一旦在配置里绑了项目，同群后续所有入站消息都归该项目；
         // 未绑项目的群/私聊仍走渠道原语义，行为与改造前一致。
-        let binding = match self
-            .conversation_dao
-            .find_binding(ctx.clone(), ChannelType::Lark, app_id, tenant_key, chat_id)
-            .await
-        {
-            Ok(binding) => binding,
-            Err(e) => {
-                log_warn!(
-                    "lark conversation project lookup failed (fallback to channel scope): chat_id={} err={}",
-                    chat_id,
-                    e
-                );
-                None
-            }
-        };
+        // （binding 已在 from_id 计算前查得，此处直接复用，一份 binding 两用）
         // 存量会话自愈：chat_type 列引入前绑定的会话类型为空串，靠本条入站事件的
         // 平台真实类型回填（不靠 chat_id 前缀猜——飞书 p2p 也是 oc_ 开头）。
         // 条件更新只在空值时写入，不覆盖已配置值；失败不影响消息处理。
@@ -1075,7 +1083,20 @@ fn resolve_project_id(
         .or_else(|| channel_scope.filter(|id| !id.is_empty()))
 }
 
-/// 群消息是否 @ 了本应用机器人（未配置 bot open_id 时无法判定，放行）
+/// 入站发送者身份（from_id）三级选择：会话绑 user → 专属渠道 → 渠道归属者。
+/// 空串视为无值。纯函数便于测试。
+fn resolve_inbound_from_id<'a>(
+    bound_user: Option<&'a str>,
+    exclusive_user: Option<&'a str>,
+    channel_owner: &'a str,
+) -> &'a str {
+    bound_user
+        .filter(|id| !id.is_empty())
+        .or_else(|| exclusive_user.filter(|id| !id.is_empty()))
+        .unwrap_or(channel_owner)
+}
+
+/// 群消息是否 @ 了本应用机器人（未配置 bot_open_id 时无法判定，放行）
 fn matches_bot_mention(event: &LarkMessageEvent, bot_open_id: &Option<String>) -> bool {
     let Some(bot_open_id) = bot_open_id.as_deref().filter(|s| !s.is_empty()) else {
         return true;
