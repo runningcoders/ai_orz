@@ -40,6 +40,7 @@ fn binding(
         project_id: None,
         chat_type: String::new(),
         display_name: None,
+        user_id: None,
         created_at: 1,
         updated_at: 1,
     }
@@ -220,6 +221,110 @@ async fn test_upsert_preserves_user_binding(pool: SqlitePool) {
     assert_eq!(found.project_id.as_deref(), Some("proj-x"));
     assert_eq!(found.display_name.as_deref(), Some("我改的备注"));
     assert_eq!(found.channel_id, "channel_1");
+}
+
+/// 核心不变量（user 版）：入站 upsert 不得抹掉用户绑定的 user_id
+#[sqlx::test]
+async fn test_upsert_does_not_overwrite_user_id(pool: SqlitePool) {
+    let (dao, ctx) = init_test_env(pool);
+    let mut b = binding("b1", "cli_app", TENANT, "oc_p2p", "channel_1");
+    b.chat_type = "p2p".to_string();
+    dao.upsert(ctx.clone(), &b).await.unwrap();
+
+    // 用户把这条 p2p 会话绑定到某系统用户（显式配置）
+    dao.set_user(ctx.clone(), "b1", Some("user-1"))
+        .await
+        .unwrap();
+
+    // 后续入站消息再次 upsert（模拟入站刷新，user_id 为 None）：绑定不应被覆盖
+    let mut refresh = binding("b2", "cli_app", TENANT, "oc_p2p", "channel_1");
+    refresh.chat_type = "p2p".to_string();
+    refresh.user_id = Some("someone-else".to_string());
+    dao.upsert(ctx.clone(), &refresh).await.unwrap();
+
+    let found = dao.find_by_id(ctx.clone(), "b1").await.unwrap().unwrap();
+    assert_eq!(
+        found.user_id.as_deref(),
+        Some("user-1"),
+        "入站 upsert 不得覆盖用户绑定的 user_id"
+    );
+}
+
+/// set_user：绑定 / 解绑（None 与空串都归一化为 NULL）
+#[sqlx::test]
+async fn test_set_user_bind_and_unbind(pool: SqlitePool) {
+    let (dao, ctx) = init_test_env(pool);
+    dao.upsert(
+        ctx.clone(),
+        &binding("b1", "cli_app", TENANT, "oc_p2p", "channel_1"),
+    )
+    .await
+    .unwrap();
+
+    // 绑定
+    dao.set_user(ctx.clone(), "b1", Some("user-1"))
+        .await
+        .unwrap();
+    let found = dao.find_by_id(ctx.clone(), "b1").await.unwrap().unwrap();
+    assert_eq!(found.user_id.as_deref(), Some("user-1"));
+
+    // None 解绑 → NULL
+    dao.set_user(ctx.clone(), "b1", None).await.unwrap();
+    let found = dao.find_by_id(ctx.clone(), "b1").await.unwrap().unwrap();
+    assert_eq!(found.user_id, None, "set_user(None) 应解绑为 NULL");
+
+    // 空串同样归一化为 NULL
+    dao.set_user(ctx.clone(), "b1", Some("user-1"))
+        .await
+        .unwrap();
+    dao.set_user(ctx.clone(), "b1", Some("")).await.unwrap();
+    let found = dao.find_by_id(ctx.clone(), "b1").await.unwrap().unwrap();
+    assert_eq!(found.user_id, None, "set_user(Some(\"\")) 应解绑为 NULL");
+}
+
+/// user_id 在 query_by_channel / find_binding / query_by_chat_id 三处 SELECT 都可见
+#[sqlx::test]
+async fn test_user_id_visible_in_selects(pool: SqlitePool) {
+    let (dao, ctx) = init_test_env(pool);
+    seed_channel(
+        &ctx,
+        "ch-p2p",
+        "org-1",
+        ChannelType::Lark,
+        common::enums::ChannelStatus::Active,
+    )
+    .await;
+
+    let mut b = binding("b1", "cli_app", TENANT, "oc_p2p", "ch-p2p");
+    b.chat_type = "p2p".to_string();
+    dao.upsert(ctx.clone(), &b).await.unwrap();
+    dao.set_user(ctx.clone(), "b1", Some("user-1"))
+        .await
+        .unwrap();
+
+    // 1) query_by_channel
+    let rows = dao
+        .query_by_channel(ctx.clone(), "ch-p2p", 10, 0)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].user_id.as_deref(), Some("user-1"));
+
+    // 2) find_binding
+    let bound = dao
+        .find_binding(ctx.clone(), ChannelType::Lark, "cli_app", TENANT, "oc_p2p")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(bound.user_id.as_deref(), Some("user-1"));
+
+    // 3) query_by_chat_id（JOIN message_channels，需 Active 渠道）
+    let found = dao
+        .query_by_chat_id(ctx.clone(), "oc_p2p", None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].user_id.as_deref(), Some("user-1"));
 }
 
 /// 解绑：set_project 传 None 归一化为 NULL

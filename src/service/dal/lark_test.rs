@@ -969,6 +969,7 @@ async fn bind_bot_added_conversation_is_idempotent_and_never_overwrites(pool: Sq
         project_id: None,
         chat_type: "group".to_string(),
         display_name: Some("已绑群".to_string()),
+        user_id: None,
         created_at: now,
         updated_at: now,
     };
@@ -1014,6 +1015,7 @@ fn cross_channel_binding(
         project_id: project_id.map(str::to_string),
         chat_type: "group".to_string(),
         display_name: None,
+        user_id: None,
         created_at: 1,
         updated_at,
     }

@@ -991,6 +991,7 @@ impl LarkDalImpl {
             project_id: None,
             chat_type: chat_type.to_string(),
             display_name,
+            user_id: None,
             created_at: now,
             updated_at: now,
         };

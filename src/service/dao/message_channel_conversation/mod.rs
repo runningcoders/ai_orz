@@ -107,6 +107,9 @@ pub trait MessageChannelConversationDao: Send + Sync {
         project_id: Option<&str>,
     ) -> Result<()>;
 
+    /// 设置/解除会话绑定的用户（`None` 或空串 = 解绑；p2p 会话 ↔ 用户）
+    async fn set_user(&self, ctx: RequestContext, id: &str, user_id: Option<&str>) -> Result<()>;
+
     /// 设置会话展示名（群名/备注；空串=清空，恢复自动同步）
     async fn set_display_name(
         &self,

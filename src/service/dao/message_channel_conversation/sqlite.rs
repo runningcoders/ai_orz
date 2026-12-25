@@ -20,16 +20,16 @@ impl MessageChannelConversationDao for MessageChannelConversationDaoSqliteImpl {
         binding: &MessageChannelConversationPo,
     ) -> Result<()> {
         // 运行时 SQL（无编译期宏）：新增列后无需重刷 sqlx 离线缓存。
-        // 冲突时只刷新渠道/会话类型/时间；project_id 完全由用户配置控制，
-        // display_name 已有非空值（用户备注或已同步群名）不被入站覆盖。
+        // 冲突时只刷新渠道/会话类型/时间；project_id / user_id 完全由用户配置控制
+        // （入站 upsert 永不覆盖），display_name 已有非空值（用户备注或已同步群名）不被入站覆盖。
         sqlx::query(
             r#"
             INSERT INTO message_channel_conversations (
                 id, channel_type, external_app_id, external_tenant_key,
-                external_chat_id, channel_id, project_id, chat_type, display_name,
+                external_chat_id, channel_id, project_id, user_id, chat_type, display_name,
                 created_at, updated_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(channel_type, external_app_id, external_tenant_key, external_chat_id)
             DO UPDATE SET
                 channel_id = excluded.channel_id,
@@ -50,6 +50,7 @@ impl MessageChannelConversationDao for MessageChannelConversationDaoSqliteImpl {
         .bind(&binding.external_chat_id)
         .bind(&binding.channel_id)
         .bind(&binding.project_id)
+        .bind(&binding.user_id)
         .bind(&binding.chat_type)
         .bind(&binding.display_name)
         .bind(binding.created_at)
@@ -98,7 +99,7 @@ impl MessageChannelConversationDao for MessageChannelConversationDaoSqliteImpl {
         let items = sqlx::query_as::<_, MessageChannelConversationPo>(
             r#"
             SELECT id, channel_type, external_app_id, external_tenant_key,
-                   external_chat_id, channel_id, project_id, chat_type, display_name,
+                   external_chat_id, channel_id, project_id, user_id, chat_type, display_name,
                    created_at, updated_at
             FROM message_channel_conversations
             WHERE channel_id = ?
@@ -132,7 +133,7 @@ impl MessageChannelConversationDao for MessageChannelConversationDaoSqliteImpl {
         let row = sqlx::query_as::<_, MessageChannelConversationPo>(
             r#"
             SELECT id, channel_type, external_app_id, external_tenant_key,
-                   external_chat_id, channel_id, project_id, chat_type, display_name,
+                   external_chat_id, channel_id, project_id, user_id, chat_type, display_name,
                    created_at, updated_at
             FROM message_channel_conversations WHERE id = ?
             "#,
@@ -154,7 +155,7 @@ impl MessageChannelConversationDao for MessageChannelConversationDaoSqliteImpl {
         let row = sqlx::query_as::<_, MessageChannelConversationPo>(
             r#"
             SELECT id, channel_type, external_app_id, external_tenant_key,
-                   external_chat_id, channel_id, project_id, chat_type, display_name,
+                   external_chat_id, channel_id, project_id, user_id, chat_type, display_name,
                    created_at, updated_at
             FROM message_channel_conversations
             WHERE channel_type = ? AND external_app_id = ?
@@ -189,7 +190,7 @@ impl MessageChannelConversationDao for MessageChannelConversationDaoSqliteImpl {
         };
         let sql = format!(
             r#"SELECT id, channel_type, external_app_id, external_tenant_key,
-                      external_chat_id, channel_id, project_id, chat_type, display_name,
+                      external_chat_id, channel_id, project_id, user_id, chat_type, display_name,
                       created_at, updated_at
                FROM message_channel_conversations
                WHERE channel_id IN ({placeholders}){type_clause}
@@ -246,7 +247,7 @@ impl MessageChannelConversationDao for MessageChannelConversationDaoSqliteImpl {
         let items = sqlx::query_as::<_, MessageChannelConversationPo>(
             r#"
             SELECT id, channel_type, external_app_id, external_tenant_key,
-                   external_chat_id, channel_id, project_id, chat_type, display_name,
+                   external_chat_id, channel_id, project_id, user_id, chat_type, display_name,
                    created_at, updated_at
             FROM message_channel_conversations WHERE project_id = ?
             ORDER BY updated_at DESC, id DESC
@@ -275,7 +276,7 @@ impl MessageChannelConversationDao for MessageChannelConversationDaoSqliteImpl {
         let mut sql = String::from(
             r#"
             SELECT conv.id, conv.channel_type, conv.external_app_id, conv.external_tenant_key,
-                   conv.external_chat_id, conv.channel_id, conv.project_id, conv.chat_type,
+                   conv.external_chat_id, conv.channel_id, conv.project_id, conv.user_id, conv.chat_type,
                    conv.display_name, conv.created_at, conv.updated_at
             FROM message_channel_conversations conv
             JOIN message_channels c ON c.id = conv.channel_id
@@ -318,6 +319,20 @@ impl MessageChannelConversationDao for MessageChannelConversationDaoSqliteImpl {
         let normalized = project_id.filter(|pid| !pid.is_empty());
         sqlx::query(
             "UPDATE message_channel_conversations SET project_id = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(normalized)
+        .bind(chrono::Utc::now().timestamp_millis())
+        .bind(id)
+        .execute(ctx.db_pool())
+        .await?;
+        Ok(())
+    }
+
+    async fn set_user(&self, ctx: RequestContext, id: &str, user_id: Option<&str>) -> Result<()> {
+        // 空串归一化为空值（解绑）
+        let normalized = user_id.filter(|uid| !uid.is_empty());
+        sqlx::query(
+            "UPDATE message_channel_conversations SET user_id = ?, updated_at = ? WHERE id = ?",
         )
         .bind(normalized)
         .bind(chrono::Utc::now().timestamp_millis())
