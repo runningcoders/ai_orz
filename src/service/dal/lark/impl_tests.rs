@@ -109,3 +109,49 @@ fn no_task_id_when_parent_has_none_or_empty() {
     assert_eq!(resolve_inherited_task_id(true, None), None);
     assert_eq!(resolve_inherited_task_id(true, Some("")), None);
 }
+
+// ===== 入站 from_id 三级（会话绑 user → 专属渠道 → 渠道归属者） =====
+
+/// 会话绑 user 有值 + 专属渠道也有 → 取会话绑定的 user
+#[test]
+fn from_id_bound_user_wins_over_exclusive_channel() {
+    assert_eq!(
+        resolve_inbound_from_id(Some("user-bound"), Some("user-exclusive"), "user-owner"),
+        "user-bound"
+    );
+}
+
+/// 会话绑 user 为空 → 回退专属渠道（= 改造前第一档）
+#[test]
+fn from_id_falls_back_to_exclusive_channel() {
+    assert_eq!(
+        resolve_inbound_from_id(None, Some("user-exclusive"), "user-owner"),
+        "user-exclusive"
+    );
+}
+
+/// 会话绑 user 与专属渠道都为空 → 回退渠道归属者（未绑会话零变化）
+#[test]
+fn from_id_falls_back_to_channel_owner() {
+    assert_eq!(
+        resolve_inbound_from_id(None, None, "user-owner"),
+        "user-owner"
+    );
+}
+
+/// 空串按无值处理（三级任意一档为空串都不入选）
+#[test]
+fn from_id_treats_empty_string_as_none() {
+    assert_eq!(
+        resolve_inbound_from_id(Some(""), Some("user-exclusive"), "user-owner"),
+        "user-exclusive"
+    );
+    assert_eq!(
+        resolve_inbound_from_id(Some(""), Some(""), "user-owner"),
+        "user-owner"
+    );
+    assert_eq!(
+        resolve_inbound_from_id(None, Some(""), "user-owner"),
+        "user-owner"
+    );
+}
