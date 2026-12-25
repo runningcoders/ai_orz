@@ -18,7 +18,7 @@ use common::error::Result;
 #[register_handler_tool(
     id = "send_task_assignment_message",
     name = "Assign Task via Message",
-    description = "Send a structured task assignment message (task_id, task_title, optional task_description) to another agent. Returns immediately with the message_id; the receiving agent picks up the assignment at its next awakening. Omitted project_id inherits the current call context automatically; pass it only to target a different project. Use send_message_to_agent for plain conversation.",
+    description = "Send a structured task assignment message (task_id, task_title, optional task_description) to another agent. Returns immediately with the message_id; the receiving agent picks up the assignment at its next awakening. Omitted project_id inherits the current call context automatically; pass it only to target a different project. Use send_message_to_agent for plain conversation. Context check before sending: whenever project_id / task_id is clearly determinable — explicitly present in the message text or arguments, directly inherited from the current call context for an instruction, reply, or follow-up about that same task or project, or an unambiguous sole candidate referred to as 'this task' / 'this project' — fill it in proactively; when it is vague, only mentioned in passing, or merely a guess, do not pass a guessed value.",
     params = "common::api::SendTaskAssignmentMessageParams",
     neural,
     tags = "messaging,project_management"
