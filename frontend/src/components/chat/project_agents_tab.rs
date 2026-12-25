@@ -49,8 +49,8 @@ const REFRESH_DEBOUNCE_MS: u64 = 2000;
 /// 置顶 Agent 已在任务集合中则去重不重复；两者皆无 → 空集合（触发列表空态）。
 ///
 /// 两种模式共用：项目模式置顶 Agent = 项目 owner；默认对话 = 前台接待。
-/// 侧栏的工具 / 思考 Tab 也复用同一份集合，保证「Agent 列表」与
-/// 「轨迹过滤范围」永远同源。
+/// Agent 详情里的工具 / 思考子 Tab 按**单个** agent_id 过滤（不再按这份集合聚合）——
+/// 集合仍是列表视图的成员来源。
 pub(crate) fn agent_ids_from_tasks(
     tasks: &[TaskListItem],
     pinned_agent_id: Option<&str>,
@@ -88,6 +88,10 @@ fn sort_project_agents(items: &mut [AgentListItem], pinned_agent_id: Option<&str
 /// - `agent_info`：chat 主链路轮询共享的 Agent 详情，详情子页优先消费（id 匹配零请求）
 /// - `agent_stats_tick`：Agent 统计刷新驱动（SSE + 手动 + 30s 周期叠加，透传 AgentInfoTab）
 /// - `all_agents`：true = 组织内全部 Agent（默认对话）；false = 置顶 Agent ∪ 任务 assignee
+/// - `project_id`：项目模式的项目 ID；默认对话传 None（透传详情页工具 / 思考子 Tab 的查询范围）
+/// - `without_project`：默认对话为 true —— 详情子 Tab 只看该 Agent 的游离记录
+/// - `live_refresh_tick`：工具 / 思考子 Tab 的刷新驱动（可见 tick + 6s 低频轮询节拍）
+/// - `agent_subview_live`：详情页子 Tab 的轮询闸门（由 AgentInfoTab 按子页置位，上层 6s 循环读）
 #[component]
 pub fn ProjectAgentsTab(
     pinned_agent_id: Option<String>,
@@ -98,6 +102,17 @@ pub fn ProjectAgentsTab(
     /// 是否展示组织内全部 Agent（默认对话）
     #[props(default)]
     all_agents: bool,
+    /// 项目 ID（默认对话无项目 → None）
+    #[props(default)]
+    project_id: Option<String>,
+    /// 仅查询未归属项目的记录（默认对话详情子 Tab）
+    #[props(default)]
+    without_project: bool,
+    /// 详情页工具 / 思考子 Tab 的刷新驱动（含低频轮询节拍）
+    #[props(default = 0)]
+    live_refresh_tick: u64,
+    /// 详情页子 Tab 的轮询闸门（AgentInfoTab 置位，ChatSidePanel 6s 循环消费）
+    agent_subview_live: Signal<bool>,
 ) -> Element {
     // 成员集合：项目对话 = 置顶 Agent ∪ 任务 assignee；默认对话 = 全部 Agent
     let member_ids = agent_ids_from_tasks(&tasks, pinned_agent_id.as_deref());
@@ -242,6 +257,10 @@ pub fn ProjectAgentsTab(
                     agent_id: detail_agent_id,
                     shared_info: agent_info,
                     refresh_tick: agent_stats_tick,
+                    project_id: project_id.clone(),
+                    without_project,
+                    live_refresh_tick,
+                    agent_subview_live,
                 }
             }
         };

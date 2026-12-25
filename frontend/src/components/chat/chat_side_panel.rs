@@ -1,16 +1,18 @@
 //! 聊天信息侧栏（ChatSidePanel）
 //!
 //! 沟通页面右侧可收起的信息面板，按对话模式动态组装 Tab：
-//! - 项目对话：总览 / 任务 / 产物 / Agent（项目内 Agent 列表）/ 工具 / 思考
-//! - 默认对话：任务 / 产物 / Agent（组织内全部 Agent）/ 工具 / 思考
+//! - 项目对话：总览 / 任务 / 产物 / Agent（项目内 Agent 列表）
+//! - 默认对话：任务 / 产物 / Agent（组织内全部 Agent）
+//!
+//! 「工具」「思考」不再占顶级 Tab：两者都必须以 Agent 为载体，已收进 Agent 详情页的
+//! 三段子 Tab（概览 ｜ 工具 ｜ 思考，见 [`AgentInfoTab`]）—— 点 Agent 列表的一行进详情，
+//! 工具 / 思考按该 agent_id 过滤，不再有跨 Agent 混看入口。
 //!
 //! 两种模式除「项目总览」外结构完全对齐：默认对话任务源换成游离任务
-//! （`project_id IS NULL`）；Agent Tab 展示组织内全部 Agent（前台接待恒在首位），
-//! 工具 / 思考 Tab 则聚合所有未归属项目的记录 —— 三者共用「无项目」口径，
-//! 默认对话因此能看到除项目对话以外的全部信息。
-//!
-//! 思考 Tab 展示 `pkg/think_trace` 落盘的运行时轨迹：项目模式按 project_id
-//! 跨 Agent 聚合，默认对话按 `without_project` 过滤全部游离轨迹（与工具调用 Tab 同源口径）。
+//! （`project_id IS NULL`）；Agent Tab 展示组织内全部 Agent（前台接待恒在首位）。
+//! 思考轨迹（`pkg/think_trace`）与工具调用记录在 Agent 详情子 Tab 里展示：
+//! 项目模式带 project_id（该 Agent 在本项目的记录），默认对话带 `without_project`
+//! （该 Agent 的游离记录）。
 //!
 //! 面板纯只读：数据加载复用现有项目/任务/产物/Agent API，
 //! 创建与编辑操作仍在跳转各自详情页完成。
@@ -25,17 +27,16 @@
 //! SSE 每来一条消息都会替一个看不见的面板重拉项目详情与任务列表。因此刷新分三层收紧：
 //!
 //! 1. 面板收起（`visible=false`）→ 冻结下发给各 Tab 的刷新计数，零请求；
-//! 2. Tab 维度 → 只有当前 Tab 真正消费的那份数据才刷新（见 [`tab_data_needs`]），
-//!    工具 / 思考 Tab 自取数，不再陪跑项目与任务请求；
+//! 2. Tab 维度 → 只有当前 Tab 真正消费的那份数据才刷新（见 [`tab_data_needs`]）；
 //! 3. Agent Tab 的子视图 → 点进某个 Agent 详情后，列表视图不在屏上就不再批量重取。
 //!
 //! 切 Tab 会为它消费的数据即时补刷一次（等同局部手动刷新），所以裁剪不会让用户
 //! 看到陈旧数据。
 //!
-//! 例外是**工具 / 思考**两个 Tab：它们的数据源（工具调用记录、`think_trace` JSONL）
-//! 变化不产生会话消息、没有 SSE 可等，只能拉。故给它们一条独立的低频轮询通道
-//! （`LIVE_REFRESH_SECS`，仅面板可见且正看这两个 Tab 时推进），近似实时地看到
-//! 新增工具调用与思考轮次。
+//! 例外是 Agent 详情里的**工具 / 思考**两个子 Tab：它们的数据源（工具调用记录、
+//! `think_trace` JSONL）变化不产生会话消息、没有 SSE 可等，只能拉。故保留一条
+//! 独立的低频轮询通道（`LIVE_REFRESH_SECS`），闸门是「面板可见 ∧ 正在看某 Agent
+//! 详情的工具 / 思考子页」（共享信号 `agent_subview_live`，由 Agent 详情子 Tab 置位）。
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -80,9 +81,9 @@ use common::models::{AgentStats, ModelCallStats};
 /// SSE 消息触发的防抖刷新等待时长（毫秒）
 const REFRESH_DEBOUNCE_MS: u64 = 2000;
 
-/// 工具 / 思考 Tab 的「接近实时」轮询周期（秒）
+/// Agent 详情「工具 / 思考」子 Tab 的「接近实时」轮询周期（秒）
 ///
-/// 这两个 Tab 的数据源（工具调用记录、`think_trace` JSONL）没有 SSE 推送，只能拉；
+/// 这两个子 Tab 的数据源（工具调用记录、`think_trace` JSONL）没有 SSE 推送，只能拉；
 /// 但也不必跟 chat 主链路的 3s 诊断轮询同频：一道思考通常十几秒才落一轮，
 /// 工具调用也只在真正调用时才有新行，取 6s（主链路两拍）已足够「接近实时」，
 /// 请求量仍是一个 Tab 每 6s 一次分页查询。叠加各 Tab 自带的 2s 防抖后实际约 8s 一刷。
@@ -144,15 +145,17 @@ struct TaskCardActions {
 
 /// 侧栏 Tab 序列（索引 ↔ 名称的唯一事实源）
 ///
-/// 渲染、刷新裁剪（[`tab_data_needs`]）、轮询判定（[`tab_needs_live_poll`]）都从
-/// 这里取名字，不再各自硬编码 0..5 —— 增删或重排 Tab 时不会静默错位
-/// （错位会让某个 Tab 白陪跑请求、或该轮询的没轮询到）。
+/// 渲染、刷新裁剪（[`tab_data_needs`]）都从这里取名字，不再各自硬编码 0..4 ——
+/// 增删或重排 Tab 时不会静默错位（错位会让某个 Tab 白陪跑请求）。
+///
+/// 「工具」「思考」不在顶级：两者必须以 Agent 为载体，已收进 Agent 详情页的
+/// 三段子 Tab（见 [`AGENT_SUBTABS`] 与 [`AgentInfoTab`]）。
 fn tab_names(is_project_mode: bool) -> &'static [&'static str] {
     if is_project_mode {
-        &["总览", "任务", "产物", "Agent", "工具", "思考"]
+        &["总览", "任务", "产物", "Agent"]
     } else {
         // 与项目模式同序，仅去掉「总览」（默认对话没有项目维度）
-        &["任务", "产物", "Agent", "工具", "思考"]
+        &["任务", "产物", "Agent"]
     }
 }
 
@@ -172,7 +175,6 @@ fn tab_name(is_project_mode: bool, tab: usize) -> Option<&'static str> {
 /// - 产物两者都用：项目级产物来自详情，任务级产物要按任务标题分组
 /// - 项目模式的 Agent 两者都用：owner 来自详情，成员集合由任务 assignee 推导
 /// - 默认对话的 Agent 只用任务列表：名单是全量 Agent，任务列表仅用于行内任务数
-/// - 工具 / 思考各自取数，不消费侧栏这两份数据
 ///
 /// ⚠️ 同名 Tab 在两种模式下消费的数据并不相同，两个分支都必须带 `is_project_mode`：
 /// - 产物：项目模式按任务标题分组，要两份；默认对话是硬编码空态「暂无产物」
@@ -189,16 +191,20 @@ fn tab_data_needs(is_project_mode: bool, tab: usize) -> (bool, bool) {
     }
 }
 
-/// 该 Tab 是否该跟「接近实时」轮询（工具 / 思考）
+/// Agent 详情页三段子 Tab 的序列（「概览 ｜ 工具 ｜ 思考」）
 ///
-/// 这两个 Tab 的内容变化不会推 SSE 消息（工具调用记录只在调用时写库，
-/// `think_trace` 是逐轮落盘的 JSONL），只能靠拉取才看得到新增，
-/// 因此给它们一条独立的周期通道；其余 Tab 的数据都有 SSE 消息或自身接口兜着。
+/// 子 Tab 索引状态由 [`AgentInfoTab`] 内部持有；名字表放这里与轮询闸门判据
+/// （[`agent_subview_needs_live_poll`]）共用 —— 同 [`tab_names`] 的思路：按名字判定，
+/// 不各自硬编码数字。
+const AGENT_SUBTABS: [&str; 3] = ["概览", "工具", "思考"];
+
+/// 该子 Tab 是否该跟「接近实时」轮询（工具 / 思考）
 ///
-/// 按 Tab 名判定：两种模式下工具 / 思考的索引并不相同（默认对话少了总览），
-/// 用名字就不用记两套数字。
-fn tab_needs_live_poll(is_project_mode: bool, tab: usize) -> bool {
-    matches!(tab_name(is_project_mode, tab), Some("工具" | "思考"))
+/// 这两个子 Tab 的内容变化不会推 SSE 消息（工具调用记录只在调用时写库，
+/// `think_trace` 是逐轮落盘的 JSONL），只能靠拉取才看得到新增；
+/// 「概览」的数据有 SSE 消息与 30s 统计节拍兜着，不需要这条通道。
+fn agent_subview_needs_live_poll(subview: usize) -> bool {
+    matches!(AGENT_SUBTABS.get(subview).copied(), Some("工具" | "思考"))
 }
 
 /// 将产物按归属拆分为两组：项目级（task_id=None）/ 任务级（task_id=Some）
@@ -283,6 +289,10 @@ pub fn ChatSidePanel(
     // 用计数而不是 bool 承载顶部 spinner，避免先完成的一方提前把它关掉
     let mut pending = use_signal(|| 0u32);
     let mut active_tab = use_signal(|| 0usize);
+    // Agent 详情子 Tab 的轮询闸门：正在看某 Agent 的「工具 / 思考」子页时为 true。
+    // 置位方 = Agent 详情（切子 Tab / 切 Agent / 卸载），消费方 = 下面那条 6s 循环。
+    // ⚠️ 侧栏收起时外层只是 `hidden`、组件仍挂着 —— 没有这道闸，收起时照样每 6s 发请求。
+    let agent_subview_live = use_signal(|| false);
     // 加载代际计数：按数据源分开。两份数据已能各自独立刷新，
     // 共用一代会让并发的两个请求互相把对方判为过期而丢弃
     let mut project_gen = use_signal(|| 0u64);
@@ -469,16 +479,19 @@ pub fn ChatSidePanel(
         }
     });
 
-    // 工具 / 思考 Tab 的接近实时轮询：只在「面板可见 且 正看这两个 Tab」时推进。
+    // Agent 详情「工具 / 思考」子 Tab 的接近实时轮询：只在「面板可见 且 正在看某
+    // Agent 详情的工具 / 思考子页」时推进（闸门 = 共享信号 `agent_subview_live`）。
     //
-    // 为什么不复用 SSE tick：这两个 Tab 的数据变化本就不产生会话消息（工具调用与思考
+    // 为什么不复用 SSE tick：这两个子 Tab 的数据变化本就不产生会话消息（工具调用与思考
     // 轮次都是旁路写库/写文件），SSE tick 永远等不到它们；也不复用 chat 主链路的 3s
-    // 循环 —— 那是给置底状态气泡用的，对这两份数据太浪费。故单起一条低频循环。
-    // 每拍醒来重判可见性与 Tab：切走 / 收起立刻停摆，切回来重新计时，不会因切走前
-    // 的那半拍马上触发一次。
+    // 循环 —— 那是给置底状态气泡用的，对这两份数据太浪费。故保留这一条低频循环。
+    // 撤掉顶级「工具 / 思考」Tab 后判据从「顶级 Tab ∈ {工具,思考}」变成「在 Agent 详情
+    // ∧ 子 Tab ∈ {工具,思考}」，由 Agent 详情子 Tab 置位闸门。
+    // 每拍醒来重判可见性与闸门：切走 / 收起 / 返回列表立刻停摆，切回来重新计时，
+    // 不会因切走前的那半拍马上触发一次。
     //
     // ⚠️ 这个 effect 只起**一个**循环：`use_effect` 的依赖在同步执行的闭包体里建立，
-    //    `spawn` 内异步读取的 `visible()` / `project_id()` / `active_tab()` 不进依赖表，
+    //    `spawn` 内异步读取的 `visible()` / `agent_subview_live()` 不进依赖表，
     //    因此 `live_tick.set` 不会反过来重跑本 effect 再 spawn 一个循环（否则每 6s 翻倍）。
     //    与 chat 页 3s 主轮询同写法，改这里前先确认 Dioxus 仍保持该语义。
     let mut live_tick = use_signal(|| 0u64);
@@ -486,7 +499,7 @@ pub fn ChatSidePanel(
         spawn(async move {
             loop {
                 gloo_timers::future::sleep(Duration::from_secs(LIVE_REFRESH_SECS)).await;
-                if visible() && tab_needs_live_poll(project_id().is_some(), active_tab()) {
+                if visible() && agent_subview_live() {
                     live_tick.set(live_tick() + 1);
                 }
             }
@@ -497,8 +510,8 @@ pub fn ChatSidePanel(
     // 切 Tab → 只补刷该 Tab 消费的那份数据；同一 Tab 内 tick 变化 → 防抖刷新它。
     //
     // 为什么要按 Tab 裁剪：SSE 每来一条消息都会推 tick，此前无论用户在看哪个 Tab
-    // 都要重拉「带 artifacts 的项目详情 + 项目任务列表」；而工具 / 思考 Tab 自己取数、
-    // 根本不消费这两份数据，任务 Tab 也只用任务列表。裁剪后不可见 Tab 零请求。
+    // 都要重拉「带 artifacts 的项目详情 + 项目任务列表」；而任务 Tab 也只用任务列表。
+    // 裁剪后不可见 Tab 零请求。
     use_effect(move || {
         // 面板收起：连 prev_* 一并不写回，让展开后按「首次可见 / 换过项目 / 换过 Tab」
         // 重新判定一次，该补的刷新在展开那一刻一次性完成 —— 收起的侧栏零请求零加载
@@ -588,9 +601,10 @@ pub fn ChatSidePanel(
     // Tab 序列取自 [`tab_names`] 唯一事实源，渲染与刷新判定不会各自漂移
     let tab_labels: Vec<&'static str> = tab_names(is_project_mode).to_vec();
 
-    // 工具调用 Tab 的刷新驱动：已按可见性冻结的 tick（SSE + 手动刷新）
+    // 各 Tab 的刷新驱动：已按可见性冻结的 tick（SSE + 手动刷新）
     let tool_tab_tick = tab_tick();
-    // 工具 / 思考 Tab 的实际刷新驱动：在可见 tick 之上叠加低频轮询节拍（仅这两个 Tab 在涨）
+    // Agent 详情「工具 / 思考」子 Tab 的刷新驱动：在可见 tick 之上叠加低频轮询节拍
+    // （仅闸门开着时在涨，见 `agent_subview_live`）
     let live_tab_tick = tool_tab_tick + live_tick();
     // Agent 统计 Tab 的刷新驱动：SSE tick + 手动刷新 + 30s 周期 tick（对齐后端统计落盘节奏）
     let agent_stats_tick = tool_tab_tick + stats_poll_tick;
@@ -634,38 +648,26 @@ pub fn ChatSidePanel(
             2 => artifacts_tab(project_data.as_ref(), &tasks_list, artifact_preview),
             // 项目内 Agent 列表（T3 需求①）：assignee 推导（复用面板已拉的
             // tasks_list，零额外项目请求）→ query_agents 批量详情；负责人置顶打标，
-            // 点击行进入单 Agent 详情子页（AgentInfoTab 原样复用）。
+            // 点击行进入单 Agent 详情子页 —— 详情页三段子 Tab「概览 ｜ 工具 ｜ 思考」，
+            // 工具 / 思考按该 agent_id 过滤（见 AgentInfoTab）。
             // 项目详情未就绪时先走加载态，避免拿不到 owner_id 时闪现无负责人徽标的列表。
             3 => match project_data.as_ref() {
                 Some(p) => rsx! {
                     ProjectAgentsTab {
                         pinned_agent_id: p.owner_agent_id.clone(),
                         tasks: tasks_list.clone(),
-                        // Agent Tab 走 SSE/手动 tick 即可：它有会话消息可等，
-                        // 不该吃工具 / 思考那条轮询通道（tab_needs_live_poll 已排除它，
-                        // 但这里若写 live_tab_tick，将来 Tab 序列一变就会连带被轮询）
+                        // 列表视图只需 SSE / 手动 tick（有会话消息可等）；
+                        // 工具 / 思考的低频轮询节拍走 live_refresh_tick，
+                        // 只由 Agent 详情里的工具 / 思考子 Tab 消费
                         refresh_tick: tool_tab_tick,
                         agent_info,
                         agent_stats_tick,
+                        project_id: pid_for_tab.clone(),
+                        live_refresh_tick: live_tab_tick,
+                        agent_subview_live,
                     }
                 },
                 None => loading_placeholder(),
-            },
-            4 => rsx! {
-                ToolCallsTab {
-                    project_id: pid_for_tab.clone(),
-                    agent_ids: None,
-                    refresh_tick: live_tab_tick,
-                }
-            },
-            // 思考轨迹：项目模式下按 project_id 跨 Agent 聚合（一行一个 run，
-            // 行头用 IdentityChip 标识发起 Agent），与工具调用 Tab 同源刷新
-            5 => rsx! {
-                ThinkTracesTab {
-                    project_id: pid_for_tab.clone(),
-                    agent_ids: None,
-                    refresh_tick: live_tab_tick,
-                }
             },
             _ => rsx! {},
         }
@@ -697,24 +699,11 @@ pub fn ChatSidePanel(
                     agent_info,
                     agent_stats_tick,
                     all_agents: true,
-                }
-            },
-            // 工具 / 思考：与「默认对话 = 无项目」对齐，展示全部游离记录
-            // （不再按 Agent 集合过滤 —— 那会把同 Agent 的项目内记录一并带出来）
-            3 => rsx! {
-                ToolCallsTab {
+                    // 默认对话 = 无项目：详情子 Tab 的工具 / 思考只看该 Agent 的游离记录
                     project_id: None,
-                    agent_ids: None,
                     without_project: true,
-                    refresh_tick: live_tab_tick,
-                }
-            },
-            4 => rsx! {
-                ThinkTracesTab {
-                    project_id: None,
-                    agent_ids: None,
-                    without_project: true,
-                    refresh_tick: live_tab_tick,
+                    live_refresh_tick: live_tab_tick,
+                    agent_subview_live,
                 }
             },
             _ => rsx! {},
@@ -1367,7 +1356,15 @@ fn ArtifactRow(artifact: ArtifactDetail, on_open: EventHandler<ArtifactDetail>) 
     }
 }
 
-/// Tab Agent（两种模式共用）：展示 Agent 详情。
+/// 单 Agent 详情（两种模式共用）：顶部三段子 Tab「概览 ｜ 工具 ｜ 思考」。
+///
+/// - 「概览」= 身份行 / 徽章 / 简介 / 快捷操作 / 运行统计 / 能力（原样保留）；
+/// - 「工具」= [`ToolCallsTab`]，按该 agent_id 过滤；
+/// - 「思考」= [`ThinkTracesTab`]，按该 agent_id 过滤；
+///
+/// ⚠️ 三段是子 Tab 切页，**不竖向拼接**（AMan 2026-12-26：竖拼太长没法看）。
+/// 子页状态 `subview: Signal<usize>` 由本组件持有，初值 0＝「概览」；切 Agent 由
+/// `agent_id` 变化 effect 重置回 0，返回列表再进 → 组件重挂载 → 初值即「概览」。
 ///
 /// 数据源优先级：chat 主链路轮询共享的 `shared_info`（id 匹配才消费，
 /// 随轮询实时刷新 runtime 徽章）> 组件自身懒加载兜底（面板独立使用 /
@@ -1376,12 +1373,38 @@ fn ArtifactRow(artifact: ArtifactDetail, on_open: EventHandler<ArtifactDetail>) 
 /// 运行统计（唤醒/Token/趋势）独立拉取：共享轮询请求不带 stats 参数
 /// （主链路高频轮询零额外开销），统计仅在 Tab 挂载时按需加载，
 /// 并随 `refresh_tick`（SSE/手动刷新）防抖刷新，机制与 ToolCallsTab 一致。
+///
+/// - `project_id` / `without_project`：透传给工具 / 思考子 Tab 的查询范围
+///   （项目模式 `Some(pid)` + false；默认对话 `None` + true —— 该 Agent 的游离记录）
+/// - `live_refresh_tick`：工具 / 思考子 Tab 的刷新驱动（可见 tick + 6s 低频轮询节拍）
+/// - `agent_subview_live`：轮询闸门共享信号。本组件在「子 Tab 切到工具 / 思考」时置
+///   true、切回概览或卸载时置 false —— 上层那条 6s 循环据此决定推不推 `live_tick`
 #[component]
 pub(crate) fn AgentInfoTab(
     agent_id: String,
     shared_info: Signal<Option<GetAgentResponse>>,
     refresh_tick: u64,
+    project_id: Option<String>,
+    /// 仅查询未归属项目的记录（默认对话的 Agent 详情）
+    #[props(default)]
+    without_project: bool,
+    /// 工具 / 思考子 Tab 的刷新驱动（含低频轮询节拍）
+    #[props(default = 0)]
+    live_refresh_tick: u64,
+    /// 轮询闸门共享信号（true = 正在看工具 / 思考子页，6s 循环才推进）
+    agent_subview_live: Signal<bool>,
 ) -> Element {
+    // 子页状态：0=概览 / 1=工具 / 2=思考（与 AGENT_SUBTABS 同序）。
+    // 放本组件：返回列表即卸载，再进来是全新初值；切 Agent 由下面的 agent_id effect 归零。
+    let mut subview = use_signal(|| 0usize);
+    // 切 Agent → 子页重置回「概览」（AMan 2026-12-26 口径②）。
+    // 返回列表再进来：AgentInfoTab 整体卸载重挂载，subview 取初值 0，无需额外处理；
+    // 这里兜住「不卸载、直接换 agent_id」的路径（use_effect 不订阅普通 prop，必须 use_reactive）。
+    use_effect(use_reactive(&agent_id, move |_aid: String| {
+        if *subview.peek() != 0 {
+            subview.set(0);
+        }
+    }));
     let mut agent = use_signal(|| None::<GetAgentResponse>);
     let mut failed = use_signal(|| false);
     // 共享数据已就绪且 id 匹配：跳过自身请求
@@ -1501,62 +1524,135 @@ pub(crate) fn AgentInfoTab(
         },
     ));
 
-    if failed() {
-        return empty_hint("Agent 信息加载失败");
-    }
-    // 共享数据优先（id 匹配），否则用自身懒加载结果
-    let shared = shared_info().as_ref().filter(|a| a.id == agent_id).cloned();
-    let Some(a) = shared.or_else(|| agent().clone()) else {
-        return loading_placeholder();
+    // 轮询闸门：子 Tab 是否停在「工具 / 思考」。effect 订阅 `subview`（切子页即重跑），
+    // 只在值真变时写回 `agent_subview_live`（Signal::set 无相等去重，防自触发）；
+    // 卸载时由 use_drop 兜底置 false（返回列表 / 切 Agent 重挂载 / 面板整块销毁）。
+    use_effect(move || {
+        let live = agent_subview_needs_live_poll(subview());
+        if *agent_subview_live.peek() != live {
+            agent_subview_live.set(live);
+        }
+    });
+    use_drop(move || {
+        if *agent_subview_live.peek() {
+            agent_subview_live.set(false);
+        }
+    });
+
+    // 三段子 Tab 切页（样式抄侧栏顶级 Tab 按钮：btn hud-btn btn-xs btn-primary | btn-ghost）。
+    // 用闭包而不是一次算好的 Element：工具 / 思考子页与概览页两个分支都要用（Element 不可 Copy）。
+    let subtab_bar = move || {
+        rsx! {
+            div { class: "flex flex-wrap gap-2",
+                for (i, label) in AGENT_SUBTABS.iter().enumerate() {
+                    button {
+                        key: "{label}",
+                        class: if subview() == i { "btn hud-btn btn-xs btn-primary" } else { "btn hud-btn btn-xs btn-ghost" },
+                        onclick: move |_| subview.set(i),
+                        "{label}"
+                    }
+                }
+            }
+        }
     };
-    let desc = a.description.clone().filter(|s| !s.is_empty());
-    let capabilities = a.capabilities.clone().unwrap_or_default();
-    let aid = a.id.clone();
-    let (agent_stats, model_call_stats, context_length, context_length_threshold) =
-        stats_pair().unwrap_or((None, None, None, None));
-    rsx! {
-        div { class: "space-y-4",
-            // 身份行 / 徽章行与头像信息气泡（AvatarBubble）共用同一实现，
-            // 避免两处展示逐字复制后静默漂移（见 components/agent_summary.rs）。
-            // 层次对齐飞书个人名片：身份 → 签名 → 横向快捷组 → 个人信息。
-            // 右上角只有「详情页」管理入口，专注模式等交互收在签名下方。
-            div { class: "flex items-start gap-2",
-                div { class: "flex-1 min-w-0",
-                    { agent_identity_row(&a, avatar_status_ring(a.status)) }
-                }
-                { agent_detail_link(&aid) }
+
+    // 工具 / 思考子页：按该 agent_id 过滤（项目模式带 project_id；默认对话 without_project）
+    let subview_content: Option<Element> = match subview() {
+        1 => Some(rsx! {
+            ToolCallsTab {
+                project_id: project_id.clone(),
+                agent_ids: Some(vec![agent_id.clone()]),
+                without_project,
+                refresh_tick: live_refresh_tick,
             }
-            { agent_badge_row(&a) }
-            if let Some(d) = desc {
-                div {
-                    label { class: "form-label", "简介" }
-                    MarkdownRenderer { content: d, compact: true }
-                }
+        }),
+        2 => Some(rsx! {
+            ThinkTracesTab {
+                project_id: project_id.clone(),
+                agent_ids: Some(vec![agent_id.clone()]),
+                without_project,
+                refresh_tick: live_refresh_tick,
             }
-            { agent_quick_actions(&aid) }
-            // 运行统计：首次加载完成后渲染（无数据时面板内给出提示）
-            if stats_loaded() {
-                AgentStatsPanelCompact {
-                    stats: agent_stats,
-                    model_call_stats,
-                    context_length,
-                    context_length_threshold,
-                    // 阈值缺失时面板需要给出「去配置」入口，指向本条消息所属 Agent 的供应商
-                    model_provider_id: a.model_provider_id.clone(),
-                    // 读数口径与上方请求窗口同源，避免被读成历史累计
-                    window_label: Some(format!("最近 {RUNTIME_WINDOW_MINUTES} 分钟")),
-                }
+        }),
+        _ => None,
+    };
+    if let Some(content) = subview_content {
+        return rsx! {
+            div { class: "space-y-3",
+                { subtab_bar() }
+                { content }
             }
-            if !capabilities.is_empty() {
-                div {
-                    label { class: "form-label", "能力" }
-                    div { class: "flex flex-wrap gap-1",
-                        for c in capabilities.iter() {
-                            span { key: "{c}", class: "{tag_chip()}", "{c}" }
+        };
+    }
+
+    // 概览子页：现有整段内容原样不动（失败 / 加载态只占用内容区，子 Tab 栏仍在，
+    // 加载中也允许直接切去「工具 / 思考」）
+    let overview: Element = if failed() {
+        empty_hint("Agent 信息加载失败")
+    } else {
+        // 共享数据优先（id 匹配），否则用自身懒加载结果
+        let shared = shared_info().as_ref().filter(|a| a.id == agent_id).cloned();
+        match shared.or_else(|| agent().clone()) {
+            None => loading_placeholder(),
+            Some(a) => {
+                let desc = a.description.clone().filter(|s| !s.is_empty());
+                let capabilities = a.capabilities.clone().unwrap_or_default();
+                let aid = a.id.clone();
+                let (agent_stats, model_call_stats, context_length, context_length_threshold) =
+                    stats_pair().unwrap_or((None, None, None, None));
+                rsx! {
+                    div { class: "space-y-4",
+                        // 身份行 / 徽章行与头像信息气泡（AvatarBubble）共用同一实现，
+                        // 避免两处展示逐字复制后静默漂移（见 components/agent_summary.rs）。
+                        // 层次对齐飞书个人名片：身份 → 签名 → 横向快捷组 → 个人信息。
+                        // 右上角只有「详情页」管理入口，专注模式等交互收在签名下方。
+                        div { class: "flex items-start gap-2",
+                            div { class: "flex-1 min-w-0",
+                                { agent_identity_row(&a, avatar_status_ring(a.status)) }
+                            }
+                            { agent_detail_link(&aid) }
+                        }
+                        { agent_badge_row(&a) }
+                        if let Some(d) = desc {
+                            div {
+                                label { class: "form-label", "简介" }
+                                MarkdownRenderer { content: d, compact: true }
+                            }
+                        }
+                        { agent_quick_actions(&aid) }
+                        // 运行统计：首次加载完成后渲染（无数据时面板内给出提示）
+                        if stats_loaded() {
+                            AgentStatsPanelCompact {
+                                stats: agent_stats,
+                                model_call_stats,
+                                context_length,
+                                context_length_threshold,
+                                // 阈值缺失时面板需要给出「去配置」入口，指向本条消息所属 Agent 的供应商
+                                model_provider_id: a.model_provider_id.clone(),
+                                // 读数口径与上方请求窗口同源，避免被读成历史累计
+                                window_label: Some(format!("最近 {RUNTIME_WINDOW_MINUTES} 分钟")),
+                            }
+                        }
+                        if !capabilities.is_empty() {
+                            div {
+                                label { class: "form-label", "能力" }
+                                div { class: "flex flex-wrap gap-1",
+                                    for c in capabilities.iter() {
+                                        span { key: "{c}", class: "{tag_chip()}", "{c}" }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
+        }
+    };
+
+    rsx! {
+        div { class: "space-y-3",
+            { subtab_bar() }
+            { overview }
         }
     }
 }
@@ -1568,40 +1664,46 @@ mod tests {
     use common::enums::FileType;
 
     #[test]
-    fn tab_needs_live_poll_only_tools_and_thinking() {
-        // 项目模式：总览/任务/产物/Agent 走 SSE 或自身接口；工具(4)/思考(5) 才需要低频轮询
-        assert!(!tab_needs_live_poll(true, 0));
-        assert!(!tab_needs_live_poll(true, 1));
-        assert!(!tab_needs_live_poll(true, 2));
-        assert!(!tab_needs_live_poll(true, 3));
-        assert!(tab_needs_live_poll(true, 4));
-        assert!(tab_needs_live_poll(true, 5));
-        // 默认对话与项目模式同序（少总览）：任务(0)/产物(1)/Agent(2)/工具(3)/思考(4)
-        assert!(!tab_needs_live_poll(false, 0));
-        assert!(!tab_needs_live_poll(false, 1));
-        assert!(!tab_needs_live_poll(false, 2));
-        assert!(tab_needs_live_poll(false, 3));
-        assert!(tab_needs_live_poll(false, 4));
-        // 越界索引不得被当成工具/思考（否则会凭空多一条轮询通道）
-        assert!(!tab_needs_live_poll(true, 6));
-        assert!(!tab_needs_live_poll(false, 5));
+    fn top_level_tabs_drop_tools_and_thinking() {
+        // 顶级 Tab 只剩 4（项目）/ 3（默认对话）：「工具」「思考」必须以 Agent 为载体，
+        // 已收进 Agent 详情页的三段子 Tab（AMan 2026-12-26 口径①）。
+        assert_eq!(tab_names(true), &["总览", "任务", "产物", "Agent"]);
+        assert_eq!(tab_names(false), &["任务", "产物", "Agent"]);
+        // 成对断言：旧顶级 Tab 名不得回流任何一档
+        for names in [tab_names(true), tab_names(false)] {
+            assert!(!names.contains(&"工具"), "工具不占顶级 Tab: {names:?}");
+            assert!(!names.contains(&"思考"), "思考不占顶级 Tab: {names:?}");
+        }
+    }
+
+    #[test]
+    fn agent_subview_needs_live_poll_only_tools_and_thinking() {
+        // 子 Tab 序：0=概览（有 SSE / 30s 统计节拍，不轮询）/ 1=工具 / 2=思考（无 SSE 可等）
+        assert_eq!(AGENT_SUBTABS, ["概览", "工具", "思考"]);
+        assert!(!agent_subview_needs_live_poll(0));
+        assert!(agent_subview_needs_live_poll(1));
+        assert!(agent_subview_needs_live_poll(2));
+        // 越界索引不得被当成工具 / 思考（否则会凭空多一条轮询通道）
+        assert!(!agent_subview_needs_live_poll(3));
+        assert!(!agent_subview_needs_live_poll(usize::MAX));
     }
 
     #[test]
     fn tab_data_needs_only_marks_consumers() {
-        // 项目模式：总览只要项目详情；任务只要任务列表；
-        // 产物 / Agent 两者都要；工具 / 思考都不需要（各自取数）
+        // 项目模式：总览(0) 只要项目详情；任务(1) 只要任务列表；
+        // 产物(2) / Agent(3) 两者都要
         assert_eq!(tab_data_needs(true, 0), (true, false));
         assert_eq!(tab_data_needs(true, 1), (false, true));
         assert_eq!(tab_data_needs(true, 2), (true, true));
         assert_eq!(tab_data_needs(true, 3), (true, true));
-        assert_eq!(tab_data_needs(true, 4), (false, false));
-        assert_eq!(tab_data_needs(true, 5), (false, false));
-        // 默认对话：任务 / Agent 都消费游离任务列表（Agent 的成员集合由 assignee 推导），
-        // 产物是空态占位，工具 / 思考各自取数
+        // 默认对话：任务(0) / Agent(2) 都消费游离任务列表（Agent 的成员集合由 assignee 推导），
+        // 产物(1) 是空态占位，一份都不拉
         assert_eq!(tab_data_needs(false, 0), (false, true));
         assert_eq!(tab_data_needs(false, 1), (false, false));
         assert_eq!(tab_data_needs(false, 2), (false, true));
+        // 已撤掉的顶级索引（原 4/5 与 3/4）与越界索引：不消费任何侧栏数据
+        assert_eq!(tab_data_needs(true, 4), (false, false));
+        assert_eq!(tab_data_needs(true, 5), (false, false));
         assert_eq!(tab_data_needs(false, 3), (false, false));
         assert_eq!(tab_data_needs(false, 4), (false, false));
     }
@@ -1611,7 +1713,7 @@ mod tests {
         // 判定函数按 Tab **名**取值，与渲染用的 tab_names 同源。
         // 这里遍历真实 Tab 序列逐个核对，且**不认识的名字直接 panic** ——
         // 增删或重命名 Tab 时，判定表必须同步更新，不能悄悄落进默认分支
-        // （默认是不消费 / 不轮询，看似安全，实则新 Tab 会一直拿不到刷新）。
+        // （默认是不消费，看似安全，实则新 Tab 会一直拿不到刷新）。
         for is_project_mode in [true, false] {
             for (index, name) in tab_names(is_project_mode).iter().enumerate() {
                 let needs = tab_data_needs(is_project_mode, index);
@@ -1638,22 +1740,45 @@ mod tests {
                             "{name}: 成员集合由任务 assignee 推导"
                         )
                     }
-                    "工具" | "思考" => {
-                        assert_eq!(needs, (false, false), "{name}: 自取数，不陪跑")
-                    }
                     other => panic!("新 Tab 名 {other} 未在 tab_data_needs 中显式判定"),
-                }
-
-                let live = tab_needs_live_poll(is_project_mode, index);
-                match *name {
-                    "工具" | "思考" => assert!(live, "{name}: 无 SSE 可等，必须轮询"),
-                    "总览" | "任务" | "产物" | "Agent" => {
-                        assert!(!live, "{name}: 有 SSE 或自身接口，不该轮询")
-                    }
-                    other => panic!("新 Tab 名 {other} 未在 tab_needs_live_poll 中显式判定"),
                 }
             }
         }
+    }
+
+    /// 结构守卫：Agent 详情三段子 Tab + 轮询闸门（源码字符串断言）。
+    /// 针串运行时拼接 —— include_str! 读到本文件自身，写死字面量会自匹配而失效。
+    #[test]
+    fn agent_detail_three_subtabs_and_live_poll_gate_anchors() {
+        let src = include_str!("chat_side_panel.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or_default()
+            .to_string();
+        // 三段子 Tab 序列 = 概览 / 工具 / 思考（唯一事实源）
+        let subtabs = "AGENT_SUBTABS: [&str; 3] = [\"概览\", \"工具\", \"思考\"]";
+        assert!(src.contains(subtabs), "三段子 Tab 序列应显式声明");
+        // 子页状态放在 AgentInfoTab 且默认 0 = 概览
+        assert!(src.contains("let mut subview = use_signal(|| 0usize);"));
+        // 切 Agent → 子页归零（use_reactive 显式依赖 agent_id）
+        assert!(src.contains("use_effect(use_reactive(&agent_id, move |_aid: String| {"));
+        // 工具 / 思考子 Tab 按该 agent_id 过滤
+        assert_eq!(
+            src.matches("agent_ids: Some(vec![agent_id.clone()]),")
+                .count(),
+            2,
+            "工具 / 思考两个子 Tab 都必须按单 agent 过滤"
+        );
+        // 6s 轮询闸门：visible ∧ 子 Tab ∈ {工具, 思考}
+        assert!(src.contains("if visible() && agent_subview_live() {"));
+        // 旧函数已删（不得留死代码）
+        let dead_fn = concat!("tab_needs_live", "_poll");
+        assert!(!src.contains(dead_fn), "顶级 Tab 轮询判据应已删除");
+        // 顶级渲染分发里不再有「工具 / 思考」两支
+        assert!(
+            !src.contains("agent_ids: None"),
+            "顶级不应再挂多 Agent 聚合的工具 / 思考"
+        );
     }
 
     fn test_artifact(id: &str, task_id: Option<&str>) -> ArtifactDetail {

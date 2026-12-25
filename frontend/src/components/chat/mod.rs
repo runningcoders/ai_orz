@@ -5,7 +5,7 @@
 //!   对话页与工作台专注态共用，仅尺寸、数据来源与能力开关不同
 //! - `ThreadChain`: 话题消息链（对话页话题浏览页 / 专注态话题层共用）
 //! - `MessageList`: 消息列表（含空状态 + typing 指示器）
-//! - `ChatSidePanel`: 聊天信息侧栏（项目模式：总览/任务/产物/Agent/工具/思考；默认对话：任务/产物/Agent/工具/思考，只读）
+//! - `ChatSidePanel`: 聊天信息侧栏（项目模式：总览/任务/产物/Agent；默认对话：任务/产物/Agent，只读）；工具 / 思考收进 Agent 详情三段子 Tab（概览 ｜ 工具 ｜ 思考）
 //! - `ToolCallsTab`: 工具调用记录 Tab（call_id join 运行中进程，行头带发起 Agent 身份 chip）
 //! - `ThinkTracesTab`: 思考轨迹 Tab（pkg/think_trace 分页查询，Agent 详情页单 Agent / 对话页多 Agent 聚合）
 //! - `AgentTracePanel`: Agent 详情页轨迹面板（左侧 run 列表 + 右侧记忆段 / 轮次时间线主从联动）
