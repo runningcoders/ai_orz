@@ -56,7 +56,7 @@
 | [ai-orz-ontology.html](./ai-orz-ontology.html) | 组件级 | 受控词表 TBox + 属性定义与门闩 + 骨架三元组 + 漂移与有效性治理（口径与现网 `get_ontology_drift_dashboard` / `get_property_effectiveness` 同源） | 读侧链路 / 写入门闩 / 治理面 | 00-总览与架构 |
 | [ai-orz-org-federation.html](./ai-orz-org-federation.html) | 组件级 | 多级组织 + UserRole 并查集继承 + JWT 双模式 + 身份凭证 + 配对码建联与跨组织签名 | 组织与角色 / 认证与凭证 / 联邦组网 | 01-组织与权限 |
 | [ai-orz-task-project.html](./ai-orz-task-project.html) | 组件级 | TaskStatus 六态（含 PendingReview=5）+ 验收闭环 + dependencies DAG（`DependencyReadiness` 单一口径：pending/stale 分箱，创建时未就绪不派发、就绪后按任务去重补发）+ execution_plan / result 增量 + Project 五字段注入 + `projects.kind` 项目类型字段（创建时定、更新接口不改，停滞巡检与专注工作区判据一律按 kind，不再靠名字前缀 / tag 猜）；入口先做承接 Agent 存在性校验（拒绝即零落库）；唤醒门闩判定外置成策略脚本（缺失或出错一律放行并告警）；看板/工作台落 `frontend/src/pages/workspace/`（三栏布局 + 固定席位场，`WorkspaceView` 四变体）| 任务状态机 / DAG 与唤醒 / 项目聚合 | 05-任务与项目 |
-| [ai-orz-messaging.html](./ai-orz-messaging.html) | 组件级 | 渠道入站归一化 → 路由策略（含回复仲裁与协作压力）→ 入站过滤（规则门 + 小脑相关性门，渠道无关）→ MessageDomain（builder / delivery）→ 出站媒体分类（MIME 单点判定 / 超限跳过）→ 附件字节流与正文引用 → DAL/DAO → SSE 与唤醒；读侧收窄一律下推 SQL（对话页左栏项目列表同口径：类型 + 状态过滤与分页全部下推，前端筛会让分页与总数失真）· 语音消息一等类型 Audio（必须且只能带 1 个音频附件 + 正文 1 条音频引用，不归一为 Mixed；入站不自动 ASR，平台自带转写是免费元数据；仅唯一附件是语音才按 Audio 提交）· **消息 SSE 增量更新**（`message_update` 判别位分流 → 按 `target_id` 递增 revision → 气泡重拉附件详情，写入即上屏；best-effort，轮询兜底）· 语音转写 `description` 划区（人工说明 + `[语音转写]` 段）+ `listen_audio` 缓存复用（`force` 才重听）+ 资源行注入转写全文（正文已含则只指路）· **项目 ↔ 群会话绑定 + 出站群目标优先级（来源群优先）+ 跨渠道唯一值派生**（`message_channel_conversations` 加 `project_id` / `chat_type` / `display_name` + `idx_mcc_project`；入站 upsert 的 DO UPDATE 不含 `project_id`、`display_name` 非空不被覆盖；入站「会话绑定优先、渠道 `scope_project` 兜底」+ 入站身份两级归属（`(app_id, open_id)` 命中专属渠道 → 渠道归属者为 `from_id`；未命中按同 app 通用渠道兜底；专属渠道拒非绑定发送者）；出站优先级：引用回复 → 来源群（`chat_id` 反查会话绑定挑本 Agent 活跃群渠道）→ 跨渠道唯一值派生（读时派生不回写）→ 项目绑群（逐候选 continue，agent 不匹配绝不选中）→ 私聊兜底，只认 `chat_type=group`；群直发前过**渠道 Agent 归属门闩**（渠道 `agent_id` 须等于产出方，不一致降级私聊 / 投影跳过，查渠道失败不放行）；Agent↔Agent 消息统一在 `send_to_agent` 内镜像进群（来源群优先，无群上下文不投影）；`PUT /message-channels/{id}/conversations` 归属校验 + 只群可绑项目 + 工具 tag 开放给 Agent） · **投递上下文继承 `resolve_message_context`（2026-12-24）**：未填继承调用 ctx、缺侧仅同项目/同任务才补齐、空串折叠 None、`__default__` 哨兵折叠（4 个调用点） · **机器人进群 `im.chat.member.bot.added_v1` → `lark.bot.added` → 群会话记录自动建档**（消费侧 `lark_bot_added`（Async·无 `notify_producer`）→ `bind_bot_added_conversation` 空 chat_id / 已有活绑定不覆盖 / 无渠道 → `Ok(false)`，否则 `bind_conversation(..., "group")` upsert） · **话题继承（2026-12-25）**：`auto_reply_to_id` 门闩认 `ctx.agent_id`（槽 key=agent_id）+ 双路不串线 → 用户消息唤醒态 `send_message` / `send_message_to_agent` 不传 `reply_to_id` 时自动挂 `ctx.trigger_message_id()` 锚点（有话题进话题、没有话题走引用回复） | 入站与路由 / 编排与投递 / 存储与唤醒 | 04-对话与消息 |
+| [ai-orz-messaging.html](./ai-orz-messaging.html) | 组件级 | 渠道入站归一化 → 路由策略（含回复仲裁与协作压力）→ 入站过滤（规则门 + 小脑相关性门，渠道无关）→ MessageDomain（builder / delivery）→ 出站媒体分类（MIME 单点判定 / 超限跳过）→ 附件字节流与正文引用 → DAL/DAO → SSE 与唤醒；读侧收窄一律下推 SQL（对话页左栏项目列表同口径：类型 + 状态过滤与分页全部下推，前端筛会让分页与总数失真）· 语音消息一等类型 Audio（必须且只能带 1 个音频附件 + 正文 1 条音频引用，不归一为 Mixed；入站不自动 ASR，平台自带转写是免费元数据；仅唯一附件是语音才按 Audio 提交）· **消息 SSE 增量更新**（`message_update` 判别位分流 → 按 `target_id` 递增 revision → 气泡重拉附件详情，写入即上屏；best-effort，轮询兜底）· 语音转写 `description` 划区（人工说明 + `[语音转写]` 段）+ `listen_audio` 缓存复用（`force` 才重听）+ 资源行注入转写全文（正文已含则只指路）· **项目 ↔ 群会话绑定 + 出站群目标优先级（来源群优先）+ 跨渠道唯一值派生**（`message_channel_conversations` 加 `project_id` / `chat_type` / `display_name` + `idx_mcc_project`；入站 upsert 的 DO UPDATE 不含 `project_id`、`display_name` 非空不被覆盖；入站「会话绑定优先、渠道 `scope_project` 兜底」+ 入站身份三级归属（① 会话绑定行 `user_id`（私聊绑用户，p2p 会话 ↔ 用户，会话优先覆盖）→ ② `(app_id, open_id)` 命中专属渠道 → 渠道归属者为 `from_id` → ③ 未命中按同 app 通用渠道兜底；专属渠道拒非绑定发送者）+ 私聊绑用户（`message_channel_conversations.user_id` + `idx_mcc_user`，可空零回填；p2p-only、与 `project_id` 互斥；前端会话表加「绑定用户」列 + p2p 用户下拉；出站无群目标无引用回复时按 `user_id` 定向 p2p 会话绑定直发，门闩 `channel.agent_id == sender`）；出站优先级：引用回复 → 来源群（`chat_id` 反查会话绑定挑本 Agent 活跃群渠道）→ 跨渠道唯一值派生（读时派生不回写）→ 项目绑群（逐候选 continue，agent 不匹配绝不选中）→ 私聊兜底，只认 `chat_type=group`；群直发前过**渠道 Agent 归属门闩**（渠道 `agent_id` 须等于产出方，不一致降级私聊 / 投影跳过，查渠道失败不放行）；Agent↔Agent 消息统一在 `send_to_agent` 内镜像进群（来源群优先，无群上下文不投影）；`PUT /message-channels/{id}/conversations` 归属校验 + 只群可绑项目 + 工具 tag 开放给 Agent） · **投递上下文继承 `resolve_message_context`（2026-12-24）**：未填继承调用 ctx、缺侧仅同项目/同任务才补齐、空串折叠 None、`__default__` 哨兵折叠（4 个调用点） · **机器人进群 `im.chat.member.bot.added_v1` → `lark.bot.added` → 群会话记录自动建档**（消费侧 `lark_bot_added`（Async·无 `notify_producer`）→ `bind_bot_added_conversation` 空 chat_id / 已有活绑定不覆盖 / 无渠道 → `Ok(false)`，否则 `bind_conversation(..., "group")` upsert） · **话题继承（2026-12-25）**：`auto_reply_to_id` 门闩认 `ctx.agent_id`（槽 key=agent_id）+ 双路不串线 → 用户消息唤醒态 `send_message` / `send_message_to_agent` 不传 `reply_to_id` 时自动挂 `ctx.trigger_message_id()` 锚点（有话题进话题、没有话题走引用回复） | 入站与路由 / 编排与投递 / 存储与唤醒 | 04-对话与消息 |
 | [ai-orz-a2a.html](./ai-orz-a2a.html) | 组件级 | Agent Card + JSON-RPC 四方法 + 协议映射与回调 + 30s 轮询兜底 + 联邦签名 | 协议入口 / 结果与兜底 / 联邦与长连接 | 07-外部Agent(A2A) |
 | [ai-orz-search.html](./ai-orz-search.html) | 组件级 | FTS5 全文 + 向量检索 + 图谱遍历三路召回 + 属性精确过滤 + `ids` 直取与 `include_retired` / `include_history` 受控出口 + 融合排序唯一入口与种子推荐双路径 | 工具入口 / 三路召回 / 存储面 | 08-搜索 |
 | [ai-orz-stats.html](./ai-orz-stats.html) | 组件级 | 业务事件 → AOP 同步消费 → 四类指标落库（含按时序桶的耗时统计）→ 采集器落 pkg/stats/runtime（全局单例，handler 直读）→ 监控 API 与看板 | 采集 / 聚合 / 读取与看板 | 09-统计与监控 |
@@ -2585,3 +2585,70 @@ frontend 几何：`properCrossings=0 / resolvedCrossovers=1 / maxBends=3 / route
 **未做人眼视觉复核**：以上结论全部来自自动几何度量与门禁 exit code。
 
 **既有腐坏登记（复测）**：20 张中 18 张 evidence `revision` 不在 `origin/main` 祖先链上（既有，非本批引入；只有 ontology / search 在链上 `46e93b03`）。本轮刷的 messaging `revision` 指到 `405f85d2`（本 PR 的 merge 提交，已 push）。未刷的 18 张 `dist_to_head`（`git rev-list --count <rev>..HEAD`，文档笔提交前实测）：a2a/org-federation/testing 27、infra/stats 16、memory 15、architecture 14、schedule/task-project 12、tool-context/tools 11、data-model 9、think-path 8、frontend/reflex/voice-call 5、aop 4、ontology/search 20。
+
+### 2026-12-26 增量同步（收口轮：私聊绑用户 + 出站 p2p 定向，1 张重渲染 messaging，revision → `9e512f59`）
+
+**判图基数**：`git diff --name-only e279e056..HEAD`（`origin/main` = `e279e056`）= **28 条路径**（8 笔：a60f2eff S1 数据面 → 8e2ef485 S2 入站 → c2ae7bc1 S3 入口 → a078e871 S5 出站定向 → b69f672e S4 前端 → 592a97fd 收口适配 mock → ce510f9e 文档笔 → 9e512f59 注释对齐）；本轮图纸笔后 PR 全量 = **30 条**（+ `docs/diagrams/README.md` + `docs/diagrams/ai-orz-messaging.html`，文档路径不命中文中他图节点）。与 20 张图 HTML `archify-source-evidence-data` 的 `nodes{}` 求交得 per-图 touched（下表）。**逐图重判全部 20 张、不继承上轮结论。**
+
+| 图 | touched | 命中节点 → 路径 | 档位 | 理由 |
+|---|---|---|---|---|
+| ai-orz-messaging.html | 1 | delivery←`src/service/domain/message/delivery.rs` | **真需刷** | 命中主语组件本人：delivery 加「出站 p2p 定向」一整层（`resolve_outbound_p2p_target` + 门闩 + group_target/reply_target 都空才尝试），且第 14 张卡「入站身份两级归属」口径被改为三级（新增会话绑定行 `user_id` 首级）——「私聊绑用户」是新机制（会话表 `user_id` 列 + p2p-only 绑 + 出站定身）⇒ 改卡 + 追加 1 条 + subtitle / deliver 视图 note 重写 + revision 前进 |
+| ai-orz-data-model.html | 0 | — | 不刷 | 本批有迁移但只给 `message_channel_conversations` 加一列（`user_id TEXT` 可空 + `idx_mcc_user`），该图 9 张表（图内固定九表）本就不含会话子表；与 12-20 加 `project_id` / `chat_type` / `display_name` 时不刷同判；revision `a4a3e46a` 距 HEAD 15 批 |
+| ai-orz-frontend.html | 0 | — | 不刷 | 本批前端只改 `pages/finance/message_channel_detail.rs`（会话表加「绑定用户」列 + p2p 用户下拉），不在该图 17 个 nodes 的路径集内；revision `395b32cb` 距 HEAD 11 批 |
+| ai-orz-a2a.html | 0 | — | 不刷 | A2A 协议面零改动；revision `b5eac4ee` 距 HEAD 33 批 |
+| ai-orz-aop.html | 0 | — | 不刷 | AOP 帧 / 消费者零改动；revision `02f038a0` 距 HEAD 10 批 |
+| ai-orz-architecture.html | 0 | — | 不刷 | 容器级总图：未新增 / 删除容器或主链路（「项目群投影」一句仍成立，p2p 定向口径细化在 messaging 图）；revision `5613feec` 距 HEAD 20 批 |
+| ai-orz-infra.html | 0 | — | 不刷 | 配置 / 打包零改动（迁移不是该图节点）；revision `40d57819` 距 HEAD 22 批 |
+| ai-orz-memory.html | 0 | — | 不刷 | 四层记忆 / JSONL 零改动；revision `241dc1a4` 距 HEAD 21 批 |
+| ai-orz-ontology.html | 0 | — | 不刷 | TBox / 词表零改动（图谱 ABox 沉淀不进图）；revision `46e93b03` 距 HEAD 26 批 |
+| ai-orz-org-federation.html | 0 | — | 不刷 | 组织 / 角色 / 联邦零改动；revision `b5eac4ee` 距 HEAD 33 批 |
+| ai-orz-reflex.html | 0 | — | 不刷 | 专注模式零改动；revision `395b32cb` 距 HEAD 11 批 |
+| ai-orz-schedule.html | 0 | — | 不刷 | cron / 触发零改动；revision `1c06dc76` 距 HEAD 18 批 |
+| ai-orz-search.html | 0 | — | 不刷 | 三路召回零改动；revision `46e93b03` 距 HEAD 26 批 |
+| ai-orz-stats.html | 0 | — | 不刷 | 指标采集零改动；revision `40d57819` 距 HEAD 22 批 |
+| ai-orz-task-project.html | 0 | — | 不刷 | 任务六态 / DAG / 验收 / 项目聚合零改动；revision `1c06dc76` 距 HEAD 18 批 |
+| ai-orz-testing.html | 0 | — | 不刷 | 新增测试（S1 3 / S2 5 / S3 7 / S5 8 / S4 4 等），五道门禁判据与 Makefile / check.sh 零改动；revision `b5eac4ee` 距 HEAD 33 批 |
+| ai-orz-think-path.html | 0 | — | 不刷 | 两阶段唤醒 / 七相位 / 三层预算零改动；revision `38d8ed4a` 距 HEAD 14 批 |
+| ai-orz-tool-context.html | 0 | — | 不刷 | 工具调用上下文身份注入链零改动；revision `de83de50` 距 HEAD 17 批 |
+| ai-orz-tools.html | 0 | — | 不刷 | 工具壳 / 凭据 / 授权零改动（S3 只改 `update_message_channel_conversation` 的 description 一句，非工具壳结构）；revision `de83de50` 距 HEAD 17 批 |
+| ai-orz-voice-call.html | 0 | — | 不刷 | 语音五官零改动；revision `395b32cb` 距 HEAD 11 批 |
+
+**改动明细（语义增量：第 14 卡 items 10 → 11 + subtitle / 视图 note，组件、连线、卡片数、视图数零变更）**
+- **messaging**（18 卡 / 19 组件 / 21 连线 / 3 视图不变）：
+  - `meta.subtitle`：入站段「入站身份两级归属（…专属渠道 / 通用渠道）」→「入站身份三级归属（① 会话绑定行 user_id（私聊绑用户，p2p 会话 ↔ 用户，会话优先覆盖）→ ② sender (app_id, open_id) 命中专属渠道 → ③ 未命中按同 app 通用渠道兜底；…）」+ 追加「私聊绑用户（message_channel_conversations.user_id + idx_mcc_user，可空零回填；p2p-only、与 project_id 互斥）+ 出站 p2p 定向（无群目标无引用回复时按 user_id 查 p2p 会话绑定直发，门闩 channel.agent_id == sender）」
+  - **第 14 张卡**（项目 ↔ 群会话绑定）：第 2 条「入站身份两级归属」重写为「入站身份三级归属（2026-12-26）…」；**新增 1 条**「私聊绑用户（2026-12-26，对称于群绑项目）：user_id 列 + idx_mcc_user / upsert DO UPDATE 不含 user_id / 入口 三态 + p2p-only + 互斥 + 同 org / 前端「绑定用户」列 + p2p 用户下拉 / 出站定向 resolve_outbound_p2p_target 与门闩 / sender 非 Agent 不进定向层」
+  - `deliver` 视图 note 改为「builder 构造消息、delivery 负责推送；附件引用随正文走，不再建旁路消息；出站群目标五层 + 无群目标时 p2p 定向（user_id 会话绑定直发）；Agent↔Agent Final 在 send_to_agent 内投影到群」（122 字符，≤140 上限）
+  - `meta.repository.revision` → `9e512f59ebabd065d23bbbbc920f01cb8a598808`
+
+**几何指标与基线逐项对照（新产物 vs 旧产物，逐项相等）**
+| 指标 | messaging 旧 → 新 |
+|---|---|
+| properCrossings | 0 → 0 |
+| maxBends | 2 → 2 |
+| routesOverSuggestedBends | 0 → 0 |
+| maxStretch | 1 → 1 |
+| minSegmentPx | 55 → 55 |
+| minInteriorSegmentPx | 157 → 157 |
+| ambiguousCorridors | 0 → 0 |
+| desktopReadabilityIssues | 0 → 0 |
+| minProjectedNodeTextPx | 6.2521008403361344 → 6.2521008403361344 |
+
+逐项相等 ⇒ 语义变更零几何代价。体积：894,826 → **896,613** B（sha256 前 16 位 `58cc4836de8a78ed`；旧 `11cfb099fa9226b1`）。
+
+**母本对齐（实测）**
+- r68 母本（`diagrams-sync-r68/messaging/candidate.json`）与 `HEAD:docs/diagrams/ai-orz-messaging.html` 逐字节一致（sha256 前 16 `11cfb099…`，894,826 B）⇒ 直接复制到 r70 改字段（r69 是 PR#40 的另一条线，未并入本分支）。新母本存 `diagrams-sync-r70/messaging/{candidate.json, candidate.orig.json, fin1.html, fin1/}`。
+
+**门禁（本地实测 exit code）**
+- `archify validate architecture <candidate.json> --repo-root` → ok=true（9 artifact checks；composition showcase: 0 errors, 0 warnings）
+- `archify finalize architecture <candidate.json> <fin1.html> --browser-check --out-dir diagrams-sync-r70/messaging/fin1 --repo-root` → ok=true / gates: validate pass · deliver pass · check pass · browser-check pass / diagnostics = 0
+- 装产物后 `archify check docs/diagrams/ai-orz-messaging.html --json` → ok=true（几何如上表）
+- `docs/diagrams/*.json` 收据实测 **0**
+- `./scripts/check.sh docs-lint` → 731 files, 0 violations；`python3 tools/wiki_index.py --check` → OK
+
+**入口三处已同步**：`docs/diagrams/README.md`（messaging 清单行 + 本节）、`docs/ARCHITECTURE.md`（messaging 导航行 + 图清单表行 → 三级归属）、`docs/index.html`（messaging 卡片 desc + 第 13 篇 li 的 desc）。
+
+**文章 / 知识文档同步**：第 13 篇《项目有群：绑的是群，不是 bot》入站身份节改三级 + 新增「私聊绑用户：群对项目，私聊对人」整节 + 出站表加 p2p 定向行；`docs/modules/04-对话与消息/C-知识/消息渠道管理.md` 入站身份改三级归属 + 新增「私聊绑用户」bullet + 前端 bullet 改写四列；`docs/ARCHITECTURE.md` / `docs/articles/README.md` / `docs/index.html` 两级→三级；`docs/modules/INDEX.{md,json}` 重生成。
+
+**未做人眼视觉复核**：以上结论全部来自自动几何度量与门禁 exit code。
+
+**既有腐坏登记（复测）**：20 张中 19 张未刷的 evidence `revision` 都不在本分支（距 HEAD 15~33 批，属既有，非本批引入），只有 ontology / search 在 origin/main 祖先链上（`46e93b03`）。本轮刷的 messaging `revision` 指到 `9e512f59`（本分支 HEAD 的注释对齐笔，push 后在远端）。未刷的 19 张 `dist_to_head`（`git rev-list --count <rev>..HEAD` 实测）：a2a/org-federation/testing 33、ontology/search 26、infra/stats 22、memory 21、architecture 20、schedule/task-project 18、tool-context/tools 17、data-model 15、think-path 14、frontend/reflex/voice-call 11、aop 10。
