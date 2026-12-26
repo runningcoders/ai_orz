@@ -2816,3 +2816,52 @@ frontend 几何：`properCrossings=0 / resolvedCrossovers=1 / maxBends=3 / route
 **未做人眼视觉复核**：以上结论全部来自自动几何度量与门禁 exit code。
 
 **既有腐坏登记（复测）**：20 张中 19 张未刷的 evidence `revision` 距 HEAD 8~31 批（既有，非本批引入）。未刷的 19 张 `dist_to_head`（`git rev-list --count <rev>..HEAD` 实测）：a2a/org-federation/testing 31、ontology/search 24、infra/stats 20、memory 19、architecture 18、schedule/task-project 16、tool-context/tools 15、data-model 13、frontend/reflex/voice-call 9、aop 8、messaging 4（本轮 touched=1 判机械适配）。本轮刷的 think-path `revision` 指到 `b30469e3`（已在远端 origin/dev/backend-msgctx4-inbox）。
+
+### 2026-12-26 增量同步（v3 复核笔：inbox 判据 A-3 档收紧为「同链 && 候选无 project_id」，1 张重渲染 think-path，revision → `5e3c94c7`）
+
+**判图基数**：`git diff --name-only origin/main...HEAD` = **19 条路径**（v2 收口后 433a800a → 文档笔 824ec041 → 本轮图纸笔；与 v2 同一集合：代码 + 测试 9 条 + docs 10 条）。与 20 张图 HTML `archify-source-evidence-data` 的 `nodes{}` 求交得 per-图 touched（下表）。**逐图重判全部 20 张、不继承上轮结论。**
+
+| 图 | touched | 命中节点 → 路径 | 档位 | 理由 |
+|---|---|---|---|---|
+| ai-orz-think-path.html | 1 | inbox ← `src/service/domain/runtime/inbox.rs` | **真需刷** | 命中主语组件 `inbox`（两层判据）且本批重写了它的第一层判据：v3 把 A-3 档由「只看同链、不做 project 过滤」收紧为 `same_chain && candidate.project_id.is_none()`（project 是群隔离维度），卡片 item 1「只看同链」已不成立 ⇒ 改文案；`inbox.rs` 650 → 655 行（v3 两次改码后实测）；revision → `5e3c94c7`。 |
+| ai-orz-messaging.html | 1 | dao ← `src/service/dao/message/mod.rs` | 机械适配 | `MessageQuery` 的 `chain_root` 槽（`AND (root_id = ? OR id = ?)`）是查询字段级扩展（v2 起打底）；v3 只改 inbox 判据与 `collect_with_dal` 取值，未动 `dao/message/mod.rs`、未改消息入站 / 投递 / 出站主链路 ⇒ 不刷（同 v2 判）。 |
+| 其余 18 张 | 0 | — | 不刷 | 本批语义增量只在 inbox 上下文判据 A-3 档（+ 哨兵回补），不触及其承载域：a2a（协议面零改）/ aop（帧 & 消费者零改）/ architecture（容器与主链路零改）/ data-model（无表形变更）/ frontend（前端零改）/ infra / memory / ontology / org-federation / reflex（未动 `reflex_inbox`）/ schedule / search / stats / task-project / testing（门禁判据零改）/ tool-context / tools / voice-call。 |
+
+**改动明细（语义增量；组件 / 连线 / 视图数零变更）**
+- **think-path**（16 卡不变 / 组件 17 / 连线 21 / 视图 4 不变）：
+  - 卡片「思考中接收新输入（inbox）· 两层判据：相关性 + 意图偏移」item 1：`同源 + 三档上下文（有 task 严格 / 同链同 project / 只看同链）才候选，是否相关交小脑多选判定` → `同源 + 三档上下文（有 task 严格 / 同链同 project / 同链且候选无 project）才候选，是否相关交小脑多选判定`
+  - 组件 `inbox` sublabel：`650 行 · 三挂点 poll · 两层判据` → `655 行 · 三挂点 poll · 两层判据`
+  - `meta.repository.revision` → `5e3c94c78e8775074db7e4a708cb16da23689ce2`（v3 代码笔 head，已在分支上）
+
+**几何指标与基线逐项对照（新产物 vs 旧产物，逐项相等）**
+| 指标 | think-path 旧 → 新 |
+|---|---|
+| properCrossings | 0 → 0 |
+| maxBends | 2 → 2 |
+| routesOverSuggestedBends | 0 → 0 |
+| maxStretch | 1 → 1 |
+| minSegmentPx | 60 → 60 |
+| minInteriorSegmentPx | 153 → 153 |
+| ambiguousCorridors | 0 → 0 |
+| desktopReadabilityIssues | 0 → 0 |
+| minProjectedNodeTextPx | 6.73 → 6.73 |
+
+逐项相等 ⇒ 文案 / 行数笔零几何代价。体积：878,422 → **878,436** B（sha256 前 16 位 `e8a2c84a74912776`；旧 `9a2b58ffbbca6f87`）。
+
+**母本对齐（实测）**
+- r72 母本 `fin1.html` 与入库产物 `HEAD:docs/diagrams/ai-orz-think-path.html` 逐字节 `cmp` 一致（IDENTICAL，sha256 前 16 `9a2b58ffbbca6f87`）⇒ 母本未落后；新母本 = r72 母本 + 3 字段改（卡片 item 1 / sublabel 行数 / revision），存 `diagrams-sync-r73/think-path/`。
+
+**门禁（本地实测 exit code）**
+- `archify validate architecture <candidate.json> --repo-root` → ok=true（9 artifact checks；composition showcase: 0 errors, 0 warnings）
+- `archify finalize architecture <candidate.json> <fin1.html> --browser-check --out-dir diagrams-sync-r73/think-path/fin1 --repo-root --json` → ok=true / gates: validate pass · deliver pass · check pass · browser-check pass
+- 装产物后 `archify check docs/diagrams/ai-orz-think-path.html --json` → ok=true（几何如上表）
+- `docs/diagrams/*.json` 收据实测 **0**
+- `./scripts/check.sh docs-lint` → 731 files, 0 violations；`python3 tools/wiki_index.py --check` → OK（688 篇 / 15 模块）
+
+**入口三处已同步**：`docs/diagrams/README.md`（think-path 清单行 + 本节）、`docs/ARCHITECTURE.md`（think-path 图清单表行 → 判据 v3 三档）、`docs/index.html`（think-path 卡片 desc → 判据 v3 三档）。
+
+**文章 / 知识文档同步（本轮文档笔 824ec041）**：`docs/modules/02-Agent运行时/A-设计/inbox_poll_and_intent_revision_design.md`（§2.1 条件表 + 「上下文判据 v2」表 → v3 + chain_root 段 SQL 粗筛改「三档统一发 project 等值，None → DEFAULT_CONVERSATION_PROJECT_ID 哨兵翻 IS NULL」+ 红线 4 + 正式走查 + 单测清单）；`docs/modules/02-Agent运行时/C-知识/运行时领域.md` 合并判据句；`docs/modules/02-Agent运行时/C-知识/Intent 感知两阶段唤醒…` 两行（inbox.rs 行 + 第 17 条红线）；`docs/articles/07-inbox.md`（代码行注释 + 三档段）；`docs/modules/INDEX.{md,json}` 重生成。
+
+**未做人眼视觉复核**：以上结论全部来自自动几何度量与门禁 exit code。
+
+**既有腐坏登记（复测）**：20 张中 19 张未刷的 evidence `revision` 距 HEAD 9~36 批（既有，非本批引入）。未刷的 19 张 `dist_to_head`（`git rev-list --count <rev>..HEAD` 实测）：a2a/org-federation/testing 36、ontology/search 29、infra/stats 25、memory 24、architecture 23、schedule/task-project 21、tool-context/tools 20、data-model 18、frontend/reflex/voice-call 14、aop 13、messaging 9（本轮 touched=1 判机械适配）。本轮刷的 think-path `revision` 指到 `5e3c94c7`（v3 代码笔 head，已在分支上）。
