@@ -2868,7 +2868,7 @@ frontend 几何：`properCrossings=0 / resolvedCrossovers=1 / maxBends=3 / route
 
 ### 2026-12-26 增量同步（A2A v1.0.1 升级：1 张重渲染 a2a，revision → `16805c01`）
 
-**判图基数**：`git diff --name-only origin/main...HEAD` = **52 条路径**（代码 25 条 + 文档 27 条 = 07-外部Agent(A2A) 模块 25 篇 + `docs/modules/INDEX.{md,json}` 2 篇）。与 20 张图 HTML `archify-source-evidence-data` 的 `nodes{}` 证据路径求交得 per-图 touched（下表，**按路径精确匹配**，非全文子串匹配）。**逐图重判全部 20 张、不继承上轮结论。**
+**判图基数**：`git diff --name-only origin/main...HEAD` = **52 条路径**（读审基数额，即 16805c01 相对 origin/main；代码 25 条 + 文档 27 条 = 07-外部Agent(A2A) 模块 25 篇 + `docs/modules/INDEX.{md,json}` 2 篇；此后图纸笔 + 入口笔再追加 3 条 doc 路径 + 图文件本身，PR 全量 56 条）。与 20 张图 HTML `archify-source-evidence-data` 的 `nodes{}` 证据路径求交得 per-图 touched（下表，**按路径精确匹配**，非全文子串匹配）。**逐图重判全部 20 张、不继承上轮结论。**
 
 | 图 | touched | 命中节点 → 路径 | 档位 | 理由 |
 |---|---|---|---|---|
