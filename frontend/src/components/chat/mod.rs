@@ -21,6 +21,7 @@
 //!   文本 / slash / @ 提及 / 附件 / 回复引用 / 忙碌提示 / 快捷键全在这一处，
 //!   场景差异只通过 props 传入
 
+pub mod agent_live_feed;
 pub mod agent_trace_panel;
 pub mod cancel_thinking_button;
 pub mod cerebellum_trace_table;
