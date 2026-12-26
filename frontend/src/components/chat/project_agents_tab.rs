@@ -367,6 +367,11 @@ pub fn ProjectAgentsTab(
                 if prev_feed_active() {
                     prev_feed_active.set(false);
                 }
+                // 断开 SSE（url 置空）后连接态归零：重新可见时由 on_open 重新置位，
+                // 避免残留的 true 让「未连上时 6s 兜底」在重连窗口内被误跳过
+                if *live_connected.peek() {
+                    live_connected.set(false);
+                }
                 return;
             }
             let scope_changed = prev_feed_scope() != key;
