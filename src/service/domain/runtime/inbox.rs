@@ -10,8 +10,10 @@
 //!   锚点有 `task_id` → 必须 `project_id` + `task_id` 双相等（同链不豁免）；
 //!   锚点无 `task_id` 但有 `project_id` → **同 root 链**且 `project_id` 相等
 //!   （同 project 但不同链 = 两条消息两个上下文，分开处理）；
-//!   锚点两维皆空 → 只看 root 链，不做 project 过滤（`root_id` 缺省或等于自身
-//!   时即以自身为链根）。不是「`None` 也是取值」的 Option 严格相等；
+//!   锚点两维皆空 → **同 root 链**且候选也**没有 `project_id`**（project 是群
+//!   隔离维度：同链里带 project 的候选不能进无 project 的锚点）；
+//!   `root_id` 缺省或等于自身时即以自身为链根。不是「`None` 也是取值」的
+//!   Option 严格相等；
 //! - `thread_id` 只作否决项：两端都有且不相等才拒绝；
 //! - 合并前提是同一发送者 + 兼容的 `message_type`（锚点仅 `Text`；候选允许
 //!   `Mixed`，它的正文附件引用会被合并进锚点的视觉输入，总张数仍受上限约束）。
@@ -56,7 +58,7 @@ pub struct InboxAnchor {
     /// 与 `task_id` / `root_id` 一起按 [`context_matches`] 分档判定：
     /// - 有 `task_id` 时严格 `project_id` + `task_id` 双相等（同链不豁免）；
     /// - 无 `task_id` 有 `project_id` 时：同链 + 同 project；
-    /// - 两维皆空时只看同链。
+    /// - 两维皆空时：同链 + 候选也必须没有 `project_id`。
     pub project_id: Option<String>,
     /// 任务上下文（`None` = 锚点未挂任务）
     ///
@@ -348,7 +350,9 @@ pub fn same_chain(anchor: &InboxAnchor, candidate: &Message) -> bool {
 /// - **A-1**：锚点无 `task_id` 但有 `project_id` → **同 root 链**且
 ///   `project_id` 相等（同 project 但不同链 = 两条消息两个上下文，分开处理）；
 ///   同链候选带不带 `task_id` 都收；
-/// - **A-3**：锚点两维皆空（无任何上下文）→ 只看 root 链，不做 project 过滤。
+/// - **A-3**：锚点两维皆空（无任何上下文）→ **同 root 链**且候选也**没有
+///   `project_id`**（project 是群隔离维度：同链里带 project 的候选不能进
+///   无 project 的锚点）。
 pub fn context_matches(anchor: &InboxAnchor, candidate: &Message) -> bool {
     let po = &candidate.po;
     if anchor.task_id.is_some() {
@@ -356,7 +360,7 @@ pub fn context_matches(anchor: &InboxAnchor, candidate: &Message) -> bool {
     } else if anchor.project_id.is_some() {
         same_chain(anchor, candidate) && po.project_id == anchor.project_id
     } else {
-        same_chain(anchor, candidate)
+        same_chain(anchor, candidate) && po.project_id.is_none()
     }
 }
 
@@ -514,22 +518,20 @@ pub(crate) async fn collect_with_dal(
         });
     }
     // 上下文 SQL 粗筛的取值（整个 collect 期间锚点不变）。
-    // 两档与 `context_matches` 同构：
-    // - 有 task ⇒ 原样 project + task 等值（`project_id` 为 None 时用默认会话
-    //   哨兵，SQL 翻 `IS NULL`），不加链条件；
-    // - 无 task ⇒ `project_id` = 锚点原值（None = 不过滤，**不**塞默认会话哨兵）
-    //   + 同链槽 `chain_root`（SQL 为 `AND (root_id = ? OR id = ?)`）。
-    //   task_id_is_null 在两档下都是 false —— 不再要求候选 task 为空。
-    let query_project_id = if anchor.task_id.is_some() {
-        Some(
-            anchor
-                .project_id
-                .clone()
-                .unwrap_or_else(|| DEFAULT_CONVERSATION_PROJECT_ID.to_string()),
-        )
-    } else {
-        anchor.project_id.clone()
-    };
+    // 三档与 `context_matches` 同构，**统一**发 project 等值：
+    // - 有 task ⇒ `project_id` 等值 + `task_id` 等值，不加链条件；
+    // - 无 task ⇒ 同链槽 `chain_root`（SQL 为 `AND (root_id = ? OR id = ?)`）；
+    // - 锚点 `project_id` 为 `None`（默认会话）时一律回退默认会话哨兵
+    //   `DEFAULT_CONVERSATION_PROJECT_ID`，SQL 翻 `AND project_id IS NULL`
+    //   —— 不能传 `None`（那等于「不过滤」，会把带 project 的同链候选放进来，
+    //   而 A-3 档要求候选也必须没有 project_id）。
+    //   task_id_is_null 在三档下都是 false —— 不再要求候选 task 为空。
+    let query_project_id = Some(
+        anchor
+            .project_id
+            .clone()
+            .unwrap_or_else(|| DEFAULT_CONVERSATION_PROJECT_ID.to_string()),
+    );
     let query_chain_root = anchor.task_id.is_none().then(|| chain_root(anchor));
     let mut injected: Vec<InjectedMessage> = Vec::new();
     let mut judged: Vec<String> = Vec::new();
@@ -555,16 +557,15 @@ pub(crate) async fn collect_with_dal(
             to_id: Some(anchor.agent_id.clone()),
             from_id: Some(anchor.from_id.clone()),
             from_role: Some(anchor.from_role),
-            // 有 task 严格档：project 等值（None → 默认会话哨兵，SQL 翻 IS NULL）；
-            // 无 task 档：project 原值（None = 不过滤）
+            // 三档统一发 project 等值：锚点 project 为 None 时已回退默认会话
+            // 哨兵（SQL 翻 IS NULL），不是「不过滤」。
             project_id: query_project_id.clone(),
             task_id: anchor.task_id.clone(),
-            // 两档都为 false：有 task 时 task_id 是 Some（等值）；
+            // 三档都为 false：有 task 时 task_id 是 Some（等值）；
             // 无 task 时不再要求候选 task 为空（同链候选带 task 也收）
             task_id_is_null: false,
             // 无 task 档：同链槽（SQL 只做粗筛，最终判据仍是 `accepts`）
             chain_root: query_chain_root.clone(),
-            file_type_is_null: true,
             // thread_id 只作否决项：SQL 侧放行 NULL 或同线程，
             // 避免其他线程的消息先占满 limit、把合法消息挤出本批
             thread_id_compatible: anchor.thread_id.clone(),

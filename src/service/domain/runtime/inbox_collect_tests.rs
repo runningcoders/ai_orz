@@ -341,9 +341,9 @@ async fn collect_filters_status_and_context(pool: SqlitePool) {
     assert_eq!(outcome.judged.len(), 3, "被过滤的候选不参与判定");
 }
 
-/// A-3 档：无 project 无 task ⇒ 只看同链（异 project 也收）
+/// A-3 档：无 project 无 task ⇒ 同链 **且候选无 project**（带 project 的拒）
 #[sqlx::test]
-async fn collect_no_context_accepts_same_chain_any_project(pool: SqlitePool) {
+async fn collect_no_context_requires_same_chain_and_no_project(pool: SqlitePool) {
     let ctx = init(pool);
     let tag = uuid::Uuid::now_v7().to_string();
     let a = anchor(&format!("anchor-{tag}"));
@@ -351,7 +351,7 @@ async fn collect_no_context_accepts_same_chain_any_project(pool: SqlitePool) {
         created_at: a.created_at,
         id: a.id.clone(),
     };
-    // 同链 + 无 project
+    // 同链 + 无 project ⇒ 收
     save(
         &ctx,
         &chained(
@@ -366,7 +366,7 @@ async fn collect_no_context_accepts_same_chain_any_project(pool: SqlitePool) {
         ),
     )
     .await;
-    // 同链 + 有 project（A-3 不做 project 过滤 ⇒ 仍收）
+    // 同链 + 有 project ⇒ 拒（project 是群隔离维度：A-3 也只收无 project 的）
     save(
         &ctx,
         &chained(
@@ -412,9 +412,10 @@ async fn collect_no_context_accepts_same_chain_any_project(pool: SqlitePool) {
 
     assert_eq!(
         outcome.injected.len(),
-        2,
-        "只看同链：异 project 也收，异链拒"
+        1,
+        "只收同链且无 project 的那一条：同链带 project 拒、异链拒"
     );
+    assert_eq!(outcome.judged.len(), 1, "被 SQL 粗筛过滤掉的不参与判定");
 }
 
 /// 带协议附件的 Mixed 消息与 Text 锚点同上下文时应被收集，且携带附件引用

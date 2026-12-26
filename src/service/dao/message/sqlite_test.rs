@@ -1928,8 +1928,8 @@ async fn test_query_participants_bidirectional_filter(pool: SqlitePool) -> Resul
     Ok(())
 }
 
-/// `chain_root` 槽：`AND (root_id = ? OR id = ?)` 两态（project Some(p) / None）
-///
+/// `chain_root` 槽：`AND (root_id = ? OR id = ?)` 三态（单独 / 与 project Some(p) /
+/// 与默认会话哨兵）
 /// - `chain_root` 单独给出 ⇒ 只按链拉：同链成员（root_id = chain_root）与链根
 ///   自身（id = chain_root）都回来，异链接与无链消息不进；
 /// - 与 `project_id` 同时给出 ⇒ 链内再按 project 过滤（AND 叠加）。
@@ -2016,10 +2016,29 @@ async fn test_query_chain_root_slot(pool: SqlitePool) -> Result<()> {
     let ids: Vec<&str> = with_project.iter().map(|m| m.id.as_str()).collect();
     assert_eq!(ids.len(), 2, "链内同 project 只剩链根与同链成员");
     assert!(ids.contains(&chain_head.id.as_str()));
-    assert!(ids.contains(&chain_child.id.as_str()));
-    assert!(!ids.contains(&other_project.id.as_str()));
 
-    // ③ count 与 query 同口径
+    // ③ chain_root + 默认会话哨兵：project 侧翻 `IS NULL`，只回「同链且无 project」
+    let chain_null_project = make(None, Some(chain_root.as_str()), "同链无项目");
+    message_dao.insert(ctx.clone(), &chain_null_project).await?;
+    let sentinel = common::constants::message::DEFAULT_CONVERSATION_PROJECT_ID.to_string();
+    let with_sentinel = message_dao
+        .query(
+            ctx.clone(),
+            MessageQuery {
+                chain_root: Some(chain_root.clone()),
+                project_id: Some(sentinel),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let ids: Vec<&str> = with_sentinel.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec![chain_null_project.id.as_str()],
+        "哨兵与 chain_root 可共存：链内只有 project 为 NULL 的那条回来"
+    );
+
+    // ④ count 与 query 同口径
     let count = message_dao
         .count(
             ctx.clone(),

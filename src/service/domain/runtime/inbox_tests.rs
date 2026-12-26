@@ -767,9 +767,9 @@ fn a1_no_task_project_requires_same_chain_and_same_project() {
     assert!(accepts(&a, &with_task));
 }
 
-/// A-3：两维皆空 ⇒ 只看同链，不做 project 过滤
+/// A-3：两维皆空 ⇒ 同链 + 候选也必须没有 project_id
 #[test]
-fn a3_no_context_chain_only_without_project_filter() {
+fn a3_no_context_requires_same_chain_and_no_project() {
     let a = anchor_with_root(None, None, Some("r"), "msg-anchor");
 
     let same = rooted(
@@ -820,7 +820,7 @@ fn a3_no_context_chain_only_without_project_filter() {
     );
     assert!(!accepts(&a, &no_root));
 
-    // 同链但 project 不同 ⇒ 仍收（不做 project 过滤）
+    // 同链但带 project ⇒ 拒（project 是群隔离维度，A-3 不看 project 的口径已收紧）
     let other_project = rooted(
         message(
             "m4",
@@ -836,7 +836,25 @@ fn a3_no_context_chain_only_without_project_filter() {
         ),
         "r",
     );
-    assert!(accepts(&a, &other_project));
+    assert!(!accepts(&a, &other_project));
+
+    // 同链 + 无 project + 带 task ⇒ 收（task 不算群隔离）
+    let with_task = rooted(
+        message(
+            "m5",
+            1001,
+            "sender-1",
+            MessageRole::User,
+            None,
+            Some("t1"),
+            None,
+            MessageType::Text,
+            None,
+            "同链带任务",
+        ),
+        "r",
+    );
+    assert!(accepts(&a, &with_task));
 }
 
 /// B-1：chain_root 取 root（root 非自身）
