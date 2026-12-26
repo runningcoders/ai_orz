@@ -8,9 +8,10 @@
 //!   （[`FeedEntry`] 的 title / subtitle / body / markdown）。
 //!
 //! ## 过滤表（R2，唯一一处）
-//! 只保留有意图的关键事件：思考返回（`agent.think.output`）与工具调用
-//! （`agent.tool.started` / `agent.tool.executed`）。流程类信息（生命周期 /
-//! 大脑 / 反射）与小脑决策一律剔除 —— 详见 [`FeedKind::kept`]。
+//! 保留的关键事件：思考返回（`agent.think.output`）、工具调用
+//! （`agent.tool.started` / `agent.tool.executed`）与小脑决策
+//! （`agent.cerebellum.decided`；F3 按 AMan 2026-12-26 的口径由剔除改判保留）。
+//! 流程类信息（生命周期 / 大脑 / 反射）仍一律剔除 —— 详见 [`FeedKind::kept`]。
 //!
 //! ## 数据来源（R1 v2）
 //! - 实时：聚合 SSE `GET /api/v1/hr/agents/live`（订阅即全量，payload 顶层必带
@@ -25,6 +26,7 @@ use std::collections::HashMap;
 
 use serde::Deserialize;
 
+use crate::components::chat::cerebellum_trace_table::{cerebellum_scene_label, degraded_label};
 use crate::utils::agent_runtime::scene_label;
 use crate::utils::time::format_duration;
 use common::api::{ThinkTraceListItem, ThinkTraceRoundDto, ToolCallEntryDetail, ToolCallStatusDto};
@@ -36,6 +38,8 @@ pub const MAX_FEED_ITEMS: usize = 10;
 const THINK_TITLE_MAX: usize = 72;
 /// 工具意图标题摘要长度（对齐 live_center apply_tool_started 的 brief(_, 80)）
 const TOOL_INTENT_TITLE_MAX: usize = 80;
+/// 小脑决策行标题长度（场景 + 首条结论拼起来一行，取与工具意图同档）
+const CEREBELLUM_TITLE_MAX: usize = 80;
 
 /// 事件类型 —— 与 live_center 的 `FeedKind` 同名同序（8 类全列，便于对齐过滤表）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,16 +55,17 @@ pub enum FeedKind {
 }
 
 impl FeedKind {
-    /// **过滤表（R2）唯一一处**：只保留有意图的关键事件 —— 思考返回 + 工具调用。
+    /// **过滤表（R2）唯一一处**：保留有意图的关键事件 —— 思考返回 + 工具调用 + 小脑决策。
     ///
     /// 剔除：Lifecycle（轮次开始 / 图生命周期）、Brain（大脑返回）、
-    /// reflex.*（反射抽样 / 变化 / 判定）、Cerebellum（小脑决策）。
+    /// reflex.*（反射抽样 / 变化 / 判定）。
+    ///
+    /// 小脑决策（Cerebellum）在 F2 曾是剔除项（内部路由判定帧）；F3 按 AMan
+    /// 2026-12-26 的口径改判**保留**（原话：把「小脑的那个事件」也下放下来）。
+    /// 其余剔项不动。
     pub fn kept(self) -> bool {
         match self {
-            FeedKind::Think | FeedKind::Tool => true,
-            // 小脑是内部路由判定帧，不算「有意图的行为」（AMan 点名只要思考返回 / 工具调用）。
-            // 如需一行可开：把下面这行改为 true 即可。
-            FeedKind::Cerebellum => false,
+            FeedKind::Think | FeedKind::Tool | FeedKind::Cerebellum => true,
             FeedKind::Lifecycle
             | FeedKind::Brain
             | FeedKind::ReflexSample
@@ -102,6 +107,8 @@ impl FeedKind {
         match self {
             FeedKind::Think => "text-primary",
             FeedKind::Tool => "text-accent",
+            // 小脑决策（F3 放行）：对齐 live_center 的 FeedKind::Cerebellum => "text-success"
+            FeedKind::Cerebellum => "text-success",
             _ => "text-base-content/45",
         }
     }
@@ -111,6 +118,8 @@ impl FeedKind {
         match self {
             FeedKind::Think => "bg-primary",
             FeedKind::Tool => "bg-accent",
+            // 小脑决策（F3 放行）：对齐 live_center 的 FeedKind::Cerebellum => "bg-success"
+            FeedKind::Cerebellum => "bg-success",
             _ => "bg-base-content/30",
         }
     }
@@ -141,7 +150,8 @@ fn wire_kind(value: &serde_json::Value) -> Option<FeedKind> {
 /// 一条可渲染的关键事件（摘要 + 四要素详情：title / subtitle / body / markdown）
 #[derive(Debug, Clone, PartialEq)]
 pub struct FeedEntry {
-    /// 合并键：同 key 的后续事件原地更新（think:{run_id}:{round} / tool:{call_id}）
+    /// 合并键：同 key 的后续事件原地更新（think:{run_id}:{round} / tool:{call_id}）；
+    /// 小脑决策每条独立（cerebellum:{event_id}，多条并列）
     pub key: String,
     pub kind: FeedKind,
     /// 主标题（列表行主文案）
@@ -196,6 +206,8 @@ pub fn parse_sse(value: &serde_json::Value) -> Option<FeedSignal> {
         "agent.think.output" => think_entry(value, at_ms)?,
         "agent.tool.started" => tool_started_entry(value, at_ms)?,
         "agent.tool.executed" => tool_executed_entry(value, at_ms)?,
+        // F3：小脑决策放行（kept 已改判保留）→ 补构造分支，否则过滤表放开也走不到
+        "agent.cerebellum.decided" => cerebellum_entry(value, at_ms)?,
         _ => return None,
     };
     Some(FeedSignal::Entry { agent_id, entry })
@@ -253,6 +265,128 @@ struct ToolEntryWire {
     status: Option<String>,
 }
 
+/// 小脑决策摘要（F3 放行）—— 字段对应 common::api::focus::CerebellumDecidedEvent
+/// 的出口投影（顶层已补 agent_id，`answers[].summary` 已脱敏）。
+#[derive(Debug, Deserialize, Default)]
+struct CerebellumWire {
+    #[serde(default)]
+    event_id: String,
+    #[serde(default)]
+    scenes: Vec<String>,
+    #[serde(default)]
+    outcome: String,
+    #[serde(default)]
+    degraded: Option<String>,
+    #[serde(default)]
+    latency_ms: u64,
+    #[serde(default)]
+    answers: Vec<CerebellumAnswerWire>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct CerebellumAnswerWire {
+    #[serde(default)]
+    qid: String,
+    #[serde(default)]
+    summary: String,
+}
+
+// ============================== SSE → FeedEntry ==============================
+
+fn cerebellum_entry(value: &serde_json::Value, at_ms: i64) -> Option<FeedEntry> {
+    let w: CerebellumWire = serde_json::from_value(value.clone()).ok()?;
+    // 场景 / 结论 / 各题摘要三样全空 = 空壳帧，不产行
+    if w.scenes.is_empty() && w.outcome.is_empty() && w.answers.is_empty() {
+        return None;
+    }
+    let scenes_text = w
+        .scenes
+        .iter()
+        .map(|s| cerebellum_scene_label(s))
+        .collect::<Vec<_>>()
+        .join("/");
+    let outcome_text = cerebellum_outcome_label(&w.outcome, w.degraded.as_deref());
+    let first_summary = w
+        .answers
+        .iter()
+        .map(|a| a.summary.trim())
+        .find(|s| !s.is_empty());
+    // 行内只显示 title（收起态 1 行 / 展开态每行），把「判了什么」放这里，
+    // 口径对齐 live_center apply_cerebellum：scenes · outcome · 首条 answer 摘要 · 耗时
+    let lead = match first_summary {
+        Some(summary) => summary.to_string(),
+        None => outcome_text.clone(),
+    };
+    let title = if scenes_text.is_empty() {
+        brief(&format!("小脑 · {lead}"), CEREBELLUM_TITLE_MAX)
+    } else {
+        brief(
+            &format!("小脑 · {scenes_text} · {lead}"),
+            CEREBELLUM_TITLE_MAX,
+        )
+    };
+    let subtitle = format!(
+        "{outcome_text} · {} 题 · {}",
+        w.answers.len(),
+        format_duration(w.latency_ms)
+    );
+    let mut body = String::new();
+    body.push_str(&format!(
+        "场景：{}\n",
+        if scenes_text.is_empty() {
+            "（未标注）"
+        } else {
+            scenes_text.as_str()
+        }
+    ));
+    body.push_str(&format!("结论：{outcome_text}\n"));
+    body.push_str(&format!("耗时：{}\n", format_duration(w.latency_ms)));
+    if !w.answers.is_empty() {
+        body.push_str("\n[各题结论]\n");
+        for a in &w.answers {
+            let qid = if a.qid.is_empty() {
+                "-"
+            } else {
+                a.qid.as_str()
+            };
+            let summary = if a.summary.trim().is_empty() {
+                "（空）"
+            } else {
+                a.summary.trim()
+            };
+            body.push_str(&format!("{qid}：{summary}\n"));
+        }
+    }
+    // 合并键 = cerebellum:{event_id}（TL 2026-12-26 裁定：多条并列，不累加计数）。
+    // 每条小脑决策是一次独立事件（event_id 唯一）；同 key 原地更新只用于同一事件的
+    // 多阶段（同轮 think 输出续写 / tool started→executed）。event_id 缺失时退
+    // cerebellum:{at_ms}，至少不让不同时刻的事件互相覆盖。
+    let key = if w.event_id.is_empty() {
+        format!("cerebellum:{at_ms}")
+    } else {
+        format!("cerebellum:{}", w.event_id)
+    };
+    Some(FeedEntry {
+        key,
+        kind: FeedKind::Cerebellum,
+        title,
+        subtitle,
+        body,
+        markdown: false,
+        at_ms,
+        call_id: None,
+        intent: None,
+    })
+}
+
+/// 小脑 outcome → 显示标签（`ok` = 正常出结论；其余是降级原因，词表复用留痕表）
+fn cerebellum_outcome_label(outcome: &str, degraded: Option<&str>) -> String {
+    if outcome.is_empty() || outcome == "ok" {
+        return "正常".to_string();
+    }
+    let reason = degraded.filter(|d| !d.is_empty()).unwrap_or(outcome);
+    format!("降级·{}", degraded_label(Some(reason)))
+}
 // ============================== SSE → FeedEntry ==============================
 
 fn think_entry(value: &serde_json::Value, at_ms: i64) -> Option<FeedEntry> {
@@ -629,14 +763,31 @@ mod tests {
         })
     }
 
+    fn cerebellum_event() -> serde_json::Value {
+        serde_json::json!({
+            "kind": "agent.cerebellum.decided",
+            "agent_id": "agt-1",
+            "event_id": "evt-1",
+            "scenes": ["entry_gate"],
+            "outcome": "ok",
+            "degraded": null,
+            "latency_ms": 180,
+            "answers": [{"qid": "route", "summary": "需完整思考"}],
+            "created_at": 1_700_000_002_000i64
+        })
+    }
+
     #[test]
-    fn filter_table_keeps_only_think_and_tool() {
+    fn filter_table_keeps_think_tool_and_cerebellum() {
         assert!(FeedKind::Think.kept());
         assert!(FeedKind::Tool.kept());
+        assert!(
+            FeedKind::Cerebellum.kept(),
+            "F3：小脑决策按 AMan 口径改判保留"
+        );
         for kind in [
             FeedKind::Lifecycle,
             FeedKind::Brain,
-            FeedKind::Cerebellum,
             FeedKind::ReflexSample,
             FeedKind::ReflexChange,
             FeedKind::ReflexDecision,
@@ -650,7 +801,6 @@ mod tests {
         let flow = [
             serde_json::json!({"kind":"agent.think.graph","agent_id":"agt-1","created_at":1}),
             serde_json::json!({"kind":"agent.think.round","agent_id":"agt-1","created_at":1}),
-            serde_json::json!({"kind":"agent.cerebellum.decided","agent_id":"agt-1"}),
             serde_json::json!({"kind":"agent.reflex.output","agent_id":"agt-1","output_kind":"reflex_sample"}),
             serde_json::json!({"kind":"agent.reflex.output","agent_id":"agt-1","output_kind":"signal_observed"}),
             serde_json::json!({"kind":"something.unknown","agent_id":"agt-1"}),
@@ -658,6 +808,76 @@ mod tests {
         for v in flow {
             assert_eq!(parse_sse(&v), None, "{v} 应被过滤");
         }
+    }
+
+    #[test]
+    fn parse_sse_cerebellum_decided_builds_entry() {
+        let Some(FeedSignal::Entry { agent_id, entry }) = parse_sse(&cerebellum_event()) else {
+            panic!("小脑决策应产出 Entry");
+        };
+        assert_eq!(agent_id, "agt-1");
+        assert_eq!(entry.kind, FeedKind::Cerebellum);
+        assert_eq!(entry.key, "cerebellum:evt-1");
+        assert_eq!(entry.subtitle, "正常 · 1 题 · 180ms");
+        assert!(entry.body.contains("场景：入口门"));
+        assert!(entry.body.contains("结论：正常"));
+        assert!(entry.body.contains("route：需完整思考"));
+        assert!(!entry.markdown);
+        assert_eq!(entry.at_ms, 1_700_000_002_000);
+    }
+
+    #[test]
+    fn cerebellum_degraded_uses_degraded_reason_label() {
+        let mut v = cerebellum_event();
+        v["outcome"] = serde_json::json!("timeout");
+        v["degraded"] = serde_json::json!("timeout");
+        v["answers"] = serde_json::json!([]);
+        let Some(FeedSignal::Entry { entry, .. }) = parse_sse(&v) else {
+            panic!("降级的小脑决策也应产出 Entry");
+        };
+        assert_eq!(entry.subtitle, "降级·超时 · 0 题 · 180ms");
+        assert_eq!(entry.title, "小脑 · 入口门 · 降级·超时");
+    }
+
+    #[test]
+    fn cerebellum_events_are_parallel_rows_by_event_id() {
+        let mut feeds = AgentFeeds::new();
+        for (event_id, summary) in [("evt-1", "需完整思考"), ("evt-2", "琐碎直回")] {
+            let mut v = cerebellum_event();
+            v["event_id"] = serde_json::json!(event_id);
+            v["answers"] = serde_json::json!([{"qid": "route", "summary": summary}]);
+            let Some(FeedSignal::Entry { agent_id, entry }) = parse_sse(&v) else {
+                panic!("小脑决策应产出 Entry");
+            };
+            push_entry(&mut feeds, &agent_id, entry);
+        }
+        let list = &feeds["agt-1"];
+        assert_eq!(list.len(), 2, "不同 event_id 应多条并列（TL 口径）");
+        assert_eq!(list[0].key, "cerebellum:evt-2", "最新在前");
+        assert_eq!(list[0].title, "小脑 · 入口门 · 琐碎直回");
+        assert_eq!(list[1].key, "cerebellum:evt-1");
+    }
+
+    #[test]
+    fn cerebellum_without_event_id_falls_back_to_at_ms_key() {
+        let mut v = cerebellum_event();
+        v.as_object_mut().unwrap().remove("event_id");
+        let Some(FeedSignal::Entry { entry, .. }) = parse_sse(&v) else {
+            panic!("小脑决策应产出 Entry");
+        };
+        assert_eq!(entry.key, "cerebellum:1700000002000");
+    }
+    #[test]
+    fn cerebellum_empty_frame_is_skipped() {
+        let v = serde_json::json!({
+            "kind": "agent.cerebellum.decided",
+            "agent_id": "agt-1",
+            "scenes": [],
+            "outcome": "",
+            "answers": [],
+            "created_at": 1
+        });
+        assert_eq!(parse_sse(&v), None);
     }
 
     #[test]

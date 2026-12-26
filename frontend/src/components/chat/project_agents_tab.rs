@@ -27,7 +27,7 @@
 //! 滚动区。数据来自一条聚合 SSE `GET /api/v1/hr/agents/live`（订阅即全量，按 payload
 //! 顶层 `agent_id` 分流到各 item 的本地流）；无回放 → 面板变可见 / 名单变化时先用
 //! query 补首屏，SSE 未连上走 query + 6s 节拍兜底（连上即停），收到 `focus.resync`
-//! 用 query 结果重置本地流 + 轻提示。过滤表（只留思考返回 + 工具调用）在
+//! 用 query 结果重置本地流 + 轻提示。过滤表（思考返回 + 工具调用 + 小脑决策）在
 //! `agent_live_feed::FeedKind::kept` 唯一一处。
 
 use std::collections::HashSet;
