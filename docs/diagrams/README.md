@@ -47,7 +47,7 @@
 | 文件 | 层级 | 讲什么 | 视图 | 对应知识库模块 |
 |---|---|---|---|---|
 | [ai-orz-architecture.html](./ai-orz-architecture.html) | 容器级总图 | 三级 workspace、四层单向调用、存储与外部系统、认知架构分层 | 主请求路径 / 异步与 Agent 运行时 / 持久化 | 00-总览与架构 |
-| [ai-orz-think-path.html](./ai-orz-think-path.html) | 组件级 | 两阶段唤醒 → 小脑决策点（summary_gate / chain_reply / memory_relevance / inbox 两层 / reflex_decision / thinking_strength；意图前置门与唤醒浅答门已于 2026-12-12 删除）→ 思考中注入新输入（两层判据：结构同上下文 + 小脑 Choice 多选相关性 → 再小脑 Pick 二选一判意图偏移 reinterpret/supplement；无时间窗、双向缓存、降级放行；循环分批 + token 预算总账）→ 三层预算循环（跨周期 RoundCollected 收集）→ 七相位图引擎 → 两段式落盘（增量 + 收尾，TraceFinishGuard 五条退出路径兜底 close 行）→ 前端时间线 → 专注浮层实时（RunObserver 骨架事件经 FocusLiveConsumer 出 SSE）；轨迹查询走 `.jsonl.idx` 旁车索引（索引过滤 + seek 命中行），返回契约为 PagedResult（items + total，total 取自索引命中数），作用域新增 `without_project` 无项目口径（带 ctx.project_id 时拒绝）；含思考强度判相对偏移、先验与兜底分离（awaken 主链改由意图识别直出 IntentAnalysis.thinking_intensity_offset，Reflex / Summary / Compact 仍走小脑）；小脑判定在每个出口写穿思考轨迹（七类出口、detail 承接场景上下文）| 一轮思考 / 两阶段唤醒 / 轨迹链路 / 认知分层 | 02-Agent运行时 |
+| [ai-orz-think-path.html](./ai-orz-think-path.html) | 组件级 | 两阶段唤醒 → 小脑决策点（summary_gate / chain_reply / memory_relevance / inbox 两层 / reflex_decision / thinking_strength；意图前置门与唤醒浅答门已于 2026-12-12 删除）→ 思考中注入新输入（两层判据：结构同上下文 v2 三档（有 task 严格 ｜ 无 task 有 project 同链+同 project ｜ 无 project 只看同链）+ 小脑 Choice 多选相关性 → 再小脑 Pick 二选一判意图偏移 reinterpret/supplement；无时间窗、双向缓存、降级放行；循环分批 + token 预算总账）→ 三层预算循环（跨周期 RoundCollected 收集）→ 七相位图引擎 → 两段式落盘（增量 + 收尾，TraceFinishGuard 五条退出路径兜底 close 行）→ 前端时间线 → 专注浮层实时（RunObserver 骨架事件经 FocusLiveConsumer 出 SSE）；轨迹查询走 `.jsonl.idx` 旁车索引（索引过滤 + seek 命中行），返回契约为 PagedResult（items + total，total 取自索引命中数），作用域新增 `without_project` 无项目口径（带 ctx.project_id 时拒绝）；含思考强度判相对偏移、先验与兜底分离（awaken 主链改由意图识别直出 IntentAnalysis.thinking_intensity_offset，Reflex / Summary / Compact 仍走小脑）；小脑判定在每个出口写穿思考轨迹（七类出口、detail 承接场景上下文）| 一轮思考 / 两阶段唤醒 / 轨迹链路 / 认知分层 | 02-Agent运行时 |
 | [ai-orz-tools.html](./ai-orz-tools.html) | 组件级 | CoreTool 三协议路由（Builtin / HTTP / MCP）+ **工具壳与子命令**（HTTP / MCP 收敛为「一个壳 + 一组 action」：模型只见 `{action, arguments}`；`help` 是基础指令、本地渲染、不落库、不依赖远端；壳级共享项不可被单个 action 覆盖；schema 为派生字段，写入口必重算；MCP 壳 id = `mcp.{server_id}`，sync 命名冲突整批不写、带别名重放）+ 工具级凭据契约与身份注入 + **动态注入模板**（HTTP `header_injections` / Shell `env_injections`，占位符只认 `{{match.<key>}}` / `{{args.<key>}}`，静态 headers 收窄为纯字面量，同源头冲突配置期全拒）+ 策略判定（脚本注册表：`policy_sets` / `rule_fragments` 双 `kind='script'`，进程级注册表，无静态兜底）与六态授权 + 技能包装配 | 三层调用 / 策略与授权 / 注册与装配 | 06-工具与技能 |
 | [ai-orz-tool-context.html](./ai-orz-tool-context.html) | 组件级 | 工具调用中的上下文（身份）数据流转：声明（`CredentialKind` 的 `UserInfo` / `AgentInfo` 两个非凭据变体 + `field` 白名单 + `binding` 四注入点）→ 解析（`is_identity` 二元分派 + 未命中按来源分叉）→ 注入（`check` 注入 + `base_env` 九键末位硬 insert）→ 使用（git 子进程 4 个 `GIT_*` / commit-msg hook）；另有**对局变量注入**：`{{match.<key>}}` 取 `RequestContext.match_vars`、`{{args.<key>}}` 取调用入参，**不进 base_env / 上下文载体**（Debug 脱敏），HTTP 缺变量跳过该头 / Shell 硬失败 | 四层主链路 / 失败语义分叉 / 注入与优先级 / 落点实证 | 06-工具与技能 |
 | [ai-orz-aop.html](./ai-orz-aop.html) | 组件级 | pkg/aop 六 Trait + Registry 单例 + 23 处注册（10 Sync + 11 Async + 2 走 trait 默认 Sync）+ 3 类 tick 生产者 + context_carrier 贯穿 | 一次事件流转 / 启动顺序 / 生产者与兜底 | 10-异步基建(AOP) |
@@ -2767,3 +2767,52 @@ frontend 几何：`properCrossings=0 / resolvedCrossovers=1 / maxBends=3 / route
 **未做人眼视觉复核**：以上结论全部来自自动几何度量与门禁 exit code。
 
 **既有腐坏登记（复测）**：20 张中 19 张未刷的 evidence `revision` 不在 `origin/main` 祖先链上（既有，非本批引入；只有 ontology / search 在链上 `46e93b03`）。本轮刷的 messaging `revision` 指到 `e02e2dab`（本轮 merge commit，push 后在远端）。未刷的 19 张 `dist_to_head`（`git rev-list --count <rev>..HEAD` 实测）：a2a/org-federation/testing 37、ontology/search 30、infra/stats 26、memory 25、architecture 24、schedule/task-project 22、tool-context/tools 21、data-model 19、think-path 18、frontend/reflex/voice-call 15、aop 14。
+
+### 2026-12-26 增量同步（收口轮：inbox 同上下文判据 v2 + 无上下文按 root 链拉取，1 张重渲染 think-path，revision → `b30469e3`）
+
+**判图基数**：`git diff --name-only main...HEAD` = **9 条路径**（全部为代码 + 测试），加本轮未提交 docs 改动 10 条 ⇒ PR 全量基数 = **19 条**（`main...HEAD` ∪ 未提交，去重 0 重叠）。与 20 张图 HTML `archify-source-evidence-data` 的 `nodes{}` 求交得 per-图 touched（下表）。**逐图重判全部 20 张、不继承上轮结论。**
+
+| 图 | touched | 命中节点 → 路径 | 档位 | 理由 |
+|---|---|---|---|---|
+| ai-orz-think-path.html | 1 | inbox ← `src/service/domain/runtime/inbox.rs` | **真需刷** | 命中主语组件 `inbox`（两层判据）且本批重写了它的第一层判据（`context_matches` 三档取代 `Option` 严格相等；`InboxAnchor` 加 `root_id`；`chain_root`/`same_chain`）；卡片「思考中接收新输入（inbox）」item 1「同源同任务同项目才候选」已不成立 ⇒ 改为 v2 三档；子标行数 547 → 650（`inbox.rs` 实测 650 行）；revision → `b30469e3`。 |
+| ai-orz-messaging.html | 1 | dao ← `src/service/dao/message/mod.rs` | 机械适配 | `MessageQuery` 新增 `chain_root` 槽（`AND (root_id = ? OR id = ?)`），是查询字段级扩展；该图 `dao` 节点只画「消息 DAO 落库」，未描述 inbox 判据，且本批未改消息入站 / 投递 / 出站主链路 ⇒ 不刷。 |
+| 其余 18 张 | 0 | — | 不刷 | 本批语义增量只在 inbox 上下文判据与 `MessageQuery` 槽，不触及其承载域：a2a（协议面零改）/ aop（帧 & 消费者零改）/ architecture（容器与主链路零改）/ data-model（只加查询槽、无表形变更）/ frontend（前端零改）/ infra / memory / ontology / org-federation / reflex（未动 `reflex_inbox`）/ schedule / search / stats / task-project / testing（门禁判据零改）/ tool-context / tools / voice-call。 |
+
+**改动明细（语义增量；组件 / 连线 / 视图数零变更）**
+- **think-path**（16 卡不变 / 组件 17 / 连线 21 / 视图 4 不变）：
+  - 卡片「思考中接收新输入（inbox）· 两层判据：相关性 + 意图偏移」item 1：`同源同任务同项目才候选…` → `同源 + 三档上下文（有 task 严格 / 同链同 project / 只看同链）才候选，是否相关交小脑多选判定`
+  - 组件 `inbox` sublabel：`547 行 · 三挂点 poll · 两层判据` → `650 行 · 三挂点 poll · 两层判据`
+  - `meta.repository.revision` → `b30469e300e391c7d9f845e7e29263324e686385`（后端代码笔，已推 origin/dev/backend-msgctx4-inbox）
+
+**几何指标与基线逐项对照（新产物 vs 旧产物，逐项相等）**
+| 指标 | think-path 旧 → 新 |
+|---|---|
+| properCrossings | 0 → 0 |
+| maxBends | 2 → 2 |
+| routesOverSuggestedBends | 0 → 0 |
+| maxStretch | 1 → 1 |
+| minSegmentPx | 60 → 60 |
+| minInteriorSegmentPx | 153 → 153 |
+| ambiguousCorridors | 0 → 0 |
+| desktopReadabilityIssues | 0 → 0 |
+| minProjectedNodeTextPx | 6.73 → 6.73 |
+
+逐项相等 ⇒ 文案/行数笔零几何代价。体积：878,366 → **878,422** B（sha256 前 16 位 `9a2b58ffbbca6f87`；旧 `6748ea74eda611ad`）。
+
+**母本对齐（实测）**
+- r64 母本 `fin1.html` 与入库产物逐字节 `cmp` 一致（IDENTICAL）⇒ 母本未落后；新母本 = r64 母本 + 3 字段改（卡片 item 1 / sublabel 行数 / revision），存 `diagrams-sync-r72/think-path/`。
+
+**门禁（本地实测 exit code）**
+- `archify validate architecture <candidate.json> --repo-root` → ok=true（9 artifact checks；composition showcase: 0 errors, 0 warnings）
+- `archify finalize architecture <candidate.json> <fin1.html> --browser-check --out-dir diagrams-sync-r72/think-path/fin1 --repo-root --json` → ok=true / gates: validate pass · deliver pass · check pass · browser-check pass / diagnostics = 0
+- 装产物后 `archify check docs/diagrams/ai-orz-think-path.html --json` → ok=true（几何如上表）
+- `docs/diagrams/*.json` 收据实测 **0**
+- `./scripts/check.sh docs-lint` → 731 files, 0 violations；`python3 tools/wiki_index.py --check` → OK（688 篇 / 15 模块）
+
+**入口三处已同步**：`docs/diagrams/README.md`（think-path 清单行 + 本节）、`docs/ARCHITECTURE.md`（think-path 图清单表行 → 判据 v2 三档）、`docs/index.html`（think-path 卡片 desc → 判据 v2 三档）。
+
+**文章 / 知识文档同步**：`docs/articles/07-inbox.md` 结构判据段改 v2（`context_matches` 三档 + `chain_root` + 同 project 异链=两个上下文）；`docs/modules/02-Agent运行时/A-设计/inbox_poll_and_intent_revision_design.md`（§2.1 条件表 + 「空值语义」表 → 「上下文判据 v2」表 + 红线 4 + 验收口径两行 + 单测清单 + 扩展模式 1 首句 + scope 加 `inbox.rs`）；`docs/modules/02-Agent运行时/C-知识/运行时领域.md` 合并判据句；`docs/modules/02-Agent运行时/C-知识/Intent 感知两阶段唤醒…` 两行（inbox.rs 行 + 第 17 条红线）；`docs/modules/INDEX.{md,json}` 重生成。
+
+**未做人眼视觉复核**：以上结论全部来自自动几何度量与门禁 exit code。
+
+**既有腐坏登记（复测）**：20 张中 19 张未刷的 evidence `revision` 距 HEAD 8~31 批（既有，非本批引入）。未刷的 19 张 `dist_to_head`（`git rev-list --count <rev>..HEAD` 实测）：a2a/org-federation/testing 31、ontology/search 24、infra/stats 20、memory 19、architecture 18、schedule/task-project 16、tool-context/tools 15、data-model 13、frontend/reflex/voice-call 9、aop 8、messaging 4（本轮 touched=1 判机械适配）。本轮刷的 think-path `revision` 指到 `b30469e3`（已在远端 origin/dev/backend-msgctx4-inbox）。
