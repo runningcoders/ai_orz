@@ -8,7 +8,7 @@ use super::blueprint::{
     MAX_LOOP_ROUNDS, declared_loops, derived_max_activations, legacy_awaken_blueprint,
 };
 use super::discover_node::MAX_DISCOVERY_ROUNDS;
-use super::nodes::{EXIT_MAX_ROUNDS, map_think_result, sample_results};
+use super::nodes::{EXIT_CANCELLED, EXIT_MAX_ROUNDS, map_think_result, sample_results};
 use super::poll_node::{NODE_POLL_EXIT, NODE_POLL_FRONT};
 use crate::pkg::think_path::ThinkPathBlueprint;
 use crate::service::domain::runtime::inbox::MAX_ABSORPTIONS_PER_WAKE;
@@ -297,6 +297,29 @@ fn consolidate_only_sees_exits_the_graph_can_deliver() {
     // 老 `awaken` 完全一致 —— 否则同一个退出原因会在看板上分裂成两个标签。
     assert_eq!(EXIT_MAX_ROUNDS, "MaxRoundsExceeded");
     assert_eq!(EXIT_MAX_ROUNDS.to_lowercase(), "maxroundsexceeded");
+}
+
+/// 取消终态出口：`ThinkLoopResult::Cancelled` → `EXIT_CANCELLED`（→ consolidate 走
+/// `finalize_abort(AbortKind::Cancelled)`）。
+///
+/// T1 的三条取消路径（轮首兜底 / LLM await 竞争 / 小脑 await 竞争）都汇到
+/// `ThinkLoopResult::Cancelled`，出口映射必须把三者一致地送到 `EXIT_CANCELLED`——
+/// 若落到普通失败出口，consumer 会把它当失败重投。
+#[test]
+fn cancelled_result_maps_to_exit_cancelled() {
+    let mapped = map_think_result(ThinkLoopResult::Cancelled {
+        messages: Vec::new(),
+        total_rounds: 2,
+    });
+    assert_eq!(
+        mapped.exit, EXIT_CANCELLED,
+        "Cancelled 结果必须映射到 EXIT_CANCELLED 出口（consolidate 凭它走 finalize_abort(Cancelled)）"
+    );
+    assert_eq!(
+        mapped.signal.tag(),
+        "cancelled",
+        "deliberate 产出信号必须是 cancelled（蓝图 deliberate→consolidate 的边由它命中）"
+    );
 }
 
 /// 唤醒级轮次记账：四个退出分支一律**原样透传绝对轮次**，不再做分支加减法

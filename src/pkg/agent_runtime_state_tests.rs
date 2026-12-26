@@ -868,3 +868,80 @@ fn list_runtime_agents_filters_by_aggregate_state_and_any_lane_context() {
         "焦点通路的锁定项目仍应命中过滤"
     );
 }
+
+// ==================== 取消原语：watch 通道（T1） ====================
+
+/// watch 通道：`cancel()` 之后订阅者立即看到 true（与 AtomicBool 快照读同源）
+#[test]
+fn cancel_watch_sees_cancel_after_cancel_call() {
+    let rt = AgentThinkRuntime::new("agent-watch".to_string(), "trace-watch".to_string());
+    let rx = rt.cancel_watch();
+    assert!(!*rx.borrow(), "初始未取消");
+    rt.cancel();
+    assert!(*rx.borrow(), "cancel() 之后 watch 订阅必须立刻看到取消信号");
+    assert!(rt.is_cancelled(), "AtomicBool 快照读同步翻转");
+}
+
+/// watch 通道：订阅晚于 cancel() 也不丢信号（send_replace 持久化当前值）
+#[test]
+fn cancel_watch_subscribe_after_cancel_still_sees_signal() {
+    let rt = AgentThinkRuntime::new("agent-watch".to_string(), "trace-watch".to_string());
+    rt.cancel();
+    let rx = rt.cancel_watch();
+    assert!(*rx.borrow(), "cancel 先于订阅也不得丢信号");
+}
+
+/// race_cancel：取消已置位 → 立刻返回 None（不等 future）
+#[tokio::test]
+async fn race_cancel_returns_none_when_already_cancelled() {
+    let rt = AgentThinkRuntime::new("agent-watch".to_string(), "trace-watch".to_string());
+    rt.cancel();
+    let mut rx = rt.cancel_watch();
+    let out = race_cancel(Some(&mut rx), std::future::pending::<u8>()).await;
+    assert!(
+        out.is_none(),
+        "已取消时 race_cancel 必须立刻返回 None，不等待 future"
+    );
+}
+
+/// race_cancel：未取消且 future 先完成 → 原样透传输出
+#[tokio::test]
+async fn race_cancel_returns_future_output_when_future_wins() {
+    let rt = AgentThinkRuntime::new("agent-watch".to_string(), "trace-watch".to_string());
+    let mut rx = rt.cancel_watch();
+    let out = race_cancel(Some(&mut rx), async { 41 + 1 }).await;
+    assert_eq!(out, Some(42));
+}
+
+/// race_cancel：取消在 await 中途广播 → 立刻打断挂起的 future
+#[tokio::test]
+async fn race_cancel_interrupts_pending_future_when_cancel_broadcast() {
+    let rt = Arc::new(AgentThinkRuntime::new(
+        "agent-watch".to_string(),
+        "trace-watch".to_string(),
+    ));
+    let mut rx = rt.cancel_watch();
+    let canceller = Arc::clone(&rt);
+    let canceller_task = tokio::spawn(async move {
+        // 稍后广播：确保 race_cancel 已进入等待
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        canceller.cancel();
+    });
+
+    let out = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        race_cancel(Some(&mut rx), std::future::pending::<u8>()),
+    )
+    .await
+    .expect("取消到达后 race_cancel 必须立即返回，不能等 pending future");
+    assert!(out.is_none());
+
+    canceller_task.await.expect("canceller task");
+}
+
+/// race_cancel：无信号源（cancel=None）退化为普通 await，行为与改造前一致
+#[tokio::test]
+async fn race_cancel_without_signal_source_awaits_future() {
+    let out = race_cancel(None, async { 7 }).await;
+    assert_eq!(out, Some(7));
+}

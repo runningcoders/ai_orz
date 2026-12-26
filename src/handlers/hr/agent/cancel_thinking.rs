@@ -6,7 +6,7 @@ use ai_orz_macros::{generate_http_handler, register_handler_tool};
 use common::api::{CancelThinkingRequest, CancelThinkingResponse};
 use common::error::Result;
 
-/// 取消 Agent 正在进行的思考（触发 cancel_flag，Agent 在当前轮次完成后退出）
+/// 取消 Agent 正在进行的思考（触发 cancel_flag + watch 信号，在飞 await 点立即被抢占）
 ///
 /// `neural` 必需（原先只挂 `collaboration`，而该 tag 从未进过任何 Agent 的
 /// `installed_tags` ⇒ 工具**不在任何 Agent 的工具面**里，是死工具）。
@@ -22,7 +22,7 @@ use common::error::Result;
 #[register_handler_tool(
     id = "cancel_thinking",
     name = "Cancel Agent Thinking",
-    description = "Ask an agent (by id) to stop its ongoing thinking round: a cancel signal is delivered and the agent exits after finishing the current round. Returns success=true plus a message, or success=false if the agent exists but is not currently thinking. An unknown agent id returns an error. Use it when an agent appears stuck in a long thinking loop, or when you want to interrupt your own current round. To instead invalidate a queued message so its receiver is never awakened, use recall_message.",
+    description = "Ask an agent (by id) to stop its ongoing thinking round: a cancel signal is delivered and in-flight awaits (LLM call / cerebellum decision) are preempted immediately, so the round exits without waiting for them to finish. Returns success=true plus a message, or success=false if the agent exists but is not currently thinking. An unknown agent id returns an error. Use it when an agent appears stuck in a long thinking loop, or when you want to interrupt your own current round. To instead invalidate a queued message so its receiver is never awakened, use recall_message.",
     params = "common::api::CancelThinkingRequest",
     neural,
     tags = "collaboration"
@@ -37,7 +37,7 @@ pub async fn cancel_thinking(
     Ok(match outcome {
         CancelOutcome::Cancelled => CancelThinkingResponse {
             success: true,
-            message: "已发送取消信号，Agent 将在当前轮次完成后退出思考".to_string(),
+            message: "已发送取消信号，Agent 将立即结束本轮思考".to_string(),
         },
         CancelOutcome::NotThinking => CancelThinkingResponse {
             success: false,

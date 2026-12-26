@@ -97,7 +97,7 @@ impl MessageDomainImpl {
                 agent_id = %agent_id,
                 cancelled = cancelled,
                 reason = reason.unwrap_or(""),
-                "撤回在飞消息：已发取消信号并标记 Recalled（取消在轮次边界生效）"
+                "撤回在飞消息：已发取消信号并标记 Recalled（在飞 await 点即时竞争）"
             );
 
             return Ok(RecallOutcome::RecalledInFlight {
