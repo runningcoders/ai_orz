@@ -14,11 +14,12 @@
 //! 流程类信息（生命周期 / 大脑 / 反射）仍一律剔除 —— 详见 [`FeedKind::kept`]。
 //!
 //! ## 数据来源（R1 v2）
-//! - 实时：聚合 SSE `GET /api/v1/hr/agents/live`（订阅即全量，payload 顶层必带
-//!   `agent_id`），[`parse_sse`] 解析 + 过滤后按 agent_id 分流；
-//! - 首屏 / 兜底 / resync：既有 query 接口（`query_think_traces` /
-//!   `query_tool_call_entries`，`agent_ids` 集合），[`snapshot_from_queries`]
-//!   把查询结果转成同构的 [`FeedEntry`] 快照。
+//! 只有一条：聚合 SSE `GET /api/v1/hr/agents/live`（订阅即全量，payload 顶层必带
+//! `agent_id`），[`parse_sse`] 解析 + 过滤后按 agent_id 分流。
+//!
+//! **无 query 兜底**（AMan 2026-12-26 拍板）：列表只展示**实时**行动，不做最近记录的
+//! 补屏 / 轮询兜底 —— 那些历史行为在 Agent 详情「工具 / 思考」子 Tab 里已经能看到。
+//! 聚合流 Lagged（`focus.resync`）时只清空本地已显示的流 + 轻提示，不查库。
 //!
 //! 本层全是纯函数 / 纯数据，可单测；SSE 生命周期与信号读写留在组件里。
 
@@ -29,7 +30,6 @@ use serde::Deserialize;
 use crate::components::chat::cerebellum_trace_table::{cerebellum_scene_label, degraded_label};
 use crate::utils::agent_runtime::scene_label;
 use crate::utils::time::format_duration;
-use common::api::{ThinkTraceListItem, ThinkTraceRoundDto, ToolCallEntryDetail, ToolCallStatusDto};
 
 /// 每个 Agent 的本地事件流上限（展开态 5~10 行）
 pub const MAX_FEED_ITEMS: usize = 10;
@@ -176,7 +176,7 @@ pub enum FeedSignal {
     /// 关键事件：按 agent_id 分流进对应 item 的本地流
     Entry { agent_id: String, entry: FeedEntry },
     /// 聚合流 Lagged（`{"kind":"focus.resync","skipped":N}`，payload 不带 agent_id）：
-    /// 按 R6 用 query 结果重置本地流 + 轻提示（不进 feed 行）
+    /// 由组件侧清空本地已显示的流 + 轻提示（不进 feed 行；无 query 兜底，不查库）
     Resync,
 }
 
@@ -546,126 +546,15 @@ fn tool_detail_body(
     body
 }
 
-// ============================== query → FeedEntry（首屏 / 兜底） ==============================
-
-/// 取该轮可读文本：推理摘要优先，空则退回助手文本
-fn round_text(round: &ThinkTraceRoundDto) -> String {
-    let reasoning = round.reasoning.join("\n");
-    if !reasoning.trim().is_empty() {
-        return reasoning;
-    }
-    round.assistant_text.clone().unwrap_or_default()
-}
-
-/// 思考轨迹（query）→ 该 Agent 的思考条目（取最后一轮有文本的轮次做摘要）
-pub fn think_entries_from_trace(item: &ThinkTraceListItem) -> Vec<FeedEntry> {
-    let Some(round) = item
-        .rounds
-        .iter()
-        .rev()
-        .find(|r| !round_text(r).trim().is_empty())
-    else {
-        return Vec::new();
-    };
-    let text = round_text(round);
-    let text = text.trim();
-    let round_no = round.round;
-    vec![FeedEntry {
-        key: format!("think:{}:{}", item.run_id, round_no),
-        kind: FeedKind::Think,
-        title: brief(text, THINK_TITLE_MAX),
-        subtitle: format!("第 {round_no} 轮思考 · {} 字", text.chars().count()),
-        body: format!(
-            "场景：{}\n轮次：第 {round_no} 轮\n\n{text}",
-            scene_label(&item.scene)
-        ),
-        markdown: true,
-        at_ms: item.created_at as i64,
-        call_id: None,
-        intent: None,
-    }]
-}
-
-/// 工具调用记录（query）→ 工具条目（与 SSE 的 tool:{call_id} 同 key，可直接去重）
-pub fn tool_entry_from_detail(e: &ToolCallEntryDetail) -> FeedEntry {
-    let failed = matches!(e.status, ToolCallStatusDto::Failed) || e.error.is_some();
-    let tail = result_tail(e.duration_ms, e.error.as_deref(), e.output.as_ref());
-    let title = if failed {
-        format!("失败 · {}", e.tool_name)
-    } else {
-        format!("完成 · {}", e.tool_name)
-    };
-    let body = tool_detail_body(
-        &e.call_id,
-        &e.tool_name,
-        e.duration_ms,
-        e.error.as_deref(),
-        &e.input,
-        e.output.as_ref(),
-    );
-    FeedEntry {
-        key: format!("tool:{}", e.call_id),
-        kind: FeedKind::Tool,
-        title,
-        subtitle: format!("{} · {tail}", e.tool_name),
-        body,
-        markdown: false,
-        at_ms: e.started_at as i64,
-        call_id: Some(e.call_id.clone()),
-        intent: None,
-    }
-}
-
 // ============================== 本地流状态（按 agent_id 分组） ==============================
 
 /// 每个 Agent 一份本地事件流（最新在前，≤ [`MAX_FEED_ITEMS`] 条）
 pub type AgentFeeds = HashMap<String, Vec<FeedEntry>>;
 
-/// query 结果（思考轨迹 + 工具调用）→ 按 agent_id 分组的快照
-///
-/// 每 Agent 按 at_ms 倒序保留最近 [`MAX_FEED_ITEMS`] 条。
-pub fn snapshot_from_queries(
-    think_traces: &[ThinkTraceListItem],
-    tool_entries: &[ToolCallEntryDetail],
-) -> AgentFeeds {
-    let mut feeds: AgentFeeds = HashMap::new();
-    for trace in think_traces {
-        for entry in think_entries_from_trace(trace) {
-            feeds.entry(trace.agent_id.clone()).or_default().push(entry);
-        }
-    }
-    for detail in tool_entries {
-        if let Some(agent_id) = detail.agent_id.as_deref() {
-            feeds
-                .entry(agent_id.to_string())
-                .or_default()
-                .push(tool_entry_from_detail(detail));
-        }
-    }
-    for list in feeds.values_mut() {
-        list.sort_by_key(|a| std::cmp::Reverse(a.at_ms));
-        list.truncate(MAX_FEED_ITEMS);
-    }
-    feeds
-}
-
 /// 并入一条事件（最新在前；同 key 原地更新并置顶；超上限丢最旧）
 pub fn push_entry(feeds: &mut AgentFeeds, agent_id: &str, entry: FeedEntry) {
     let list = feeds.entry(agent_id.to_string()).or_default();
     upsert_entry(list, entry);
-}
-
-/// 把快照并入现有流（首屏补屏 / 兜底轮询）：同 key 去重，每 Agent 仍 ≤ 上限
-pub fn merge_feeds(feeds: &mut AgentFeeds, snapshot: AgentFeeds) {
-    for (agent_id, entries) in snapshot {
-        for entry in entries {
-            push_entry(feeds, &agent_id, entry);
-        }
-    }
-    for list in feeds.values_mut() {
-        list.sort_by_key(|a| std::cmp::Reverse(a.at_ms));
-        list.truncate(MAX_FEED_ITEMS);
-    }
 }
 
 fn upsert_entry(list: &mut Vec<FeedEntry>, incoming: FeedEntry) {
@@ -967,47 +856,5 @@ mod tests {
         }
         assert_eq!(feeds["agt-1"].len(), 1);
         assert_eq!(feeds["agt-1"][0].title, "第二版");
-    }
-
-    #[test]
-    fn snapshot_groups_by_agent_and_merges() {
-        let trace = ThinkTraceListItem {
-            run_id: "run-9".to_string(),
-            agent_id: "agt-2".to_string(),
-            scene: "awaken".to_string(),
-            created_at: 500,
-            rounds: vec![ThinkTraceRoundDto {
-                round: 2,
-                reasoning: vec!["快照里的思考".to_string()],
-                ..Default::default()
-            }],
-            ..Default::default()
-        };
-        let detail = ToolCallEntryDetail {
-            call_id: "c9".to_string(),
-            tool_id: "t9".to_string(),
-            tool_name: "grep".to_string(),
-            agent_id: Some("agt-2".to_string()),
-            task_id: None,
-            project_id: None,
-            started_at: 600,
-            finished_at: 700,
-            duration_ms: 100,
-            input: serde_json::json!({"q": "x"}),
-            output: None,
-            error: None,
-            status: ToolCallStatusDto::Completed,
-            metadata: serde_json::Value::Null,
-        };
-        let snapshot = snapshot_from_queries(&[trace], &[detail]);
-        let list = &snapshot["agt-2"];
-        assert_eq!(list.len(), 2);
-        assert_eq!(list[0].key, "tool:c9", "按 at_ms 倒序：工具（600）在前");
-        assert_eq!(list[1].key, "think:run-9:2");
-
-        // 并入按 key 去重（重复快照不涨条数）
-        let mut feeds = snapshot.clone();
-        merge_feeds(&mut feeds, snapshot);
-        assert_eq!(feeds["agt-2"].len(), 2);
     }
 }

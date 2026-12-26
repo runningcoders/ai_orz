@@ -24,11 +24,12 @@
 //!
 //! ## 内嵌实时事件中心（F2）
 //! 每个 Agent item 带一行「最新关键事件」（收起态）+ 右侧「1+1」小按钮展开 ≤10 行
-//! 滚动区。数据来自一条聚合 SSE `GET /api/v1/hr/agents/live`（订阅即全量，按 payload
-//! 顶层 `agent_id` 分流到各 item 的本地流）；无回放 → 面板变可见 / 名单变化时先用
-//! query 补首屏，SSE 未连上走 query + 6s 节拍兜底（连上即停），收到 `focus.resync`
-//! 用 query 结果重置本地流 + 轻提示。过滤表（思考返回 + 工具调用 + 小脑决策）在
-//! `agent_live_feed::FeedKind::kept` 唯一一处。
+//! 滚动区。数据只来自一条聚合 SSE `GET /api/v1/hr/agents/live`（订阅即全量，按 payload
+//! 顶层 `agent_id` 分流到各 item 的本地流）；**无历史兜底**（历史行为去「工具 / 思考」
+//! 子 Tab 看）：进列表时事件流从空白开始，只显示订阅之后到达的实时事件，无事件时
+//! 事件行恒在、显示「暂无关键事件」占位。收到 `focus.resync`（聚合流 Lagged）时只
+//! 清空本地已显示的事件 + 轻提示，不查库（等新事件再来）。
+//! 过滤表（思考返回 + 工具调用 + 小脑决策）在 `agent_live_feed::FeedKind::kept` 唯一一处。
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -36,10 +37,9 @@ use std::time::Duration;
 use dioxus::prelude::*;
 use wasm_bindgen::JsCast;
 
-use crate::api::finance::query_tool_call_entries;
-use crate::api::hr::{list_agents, query_agents, query_think_traces};
+use crate::api::hr::{list_agents, query_agents};
 use crate::components::chat::agent_live_feed::{
-    AgentFeeds, FeedEntry, FeedSignal, merge_feeds, parse_sse, push_entry, snapshot_from_queries,
+    AgentFeeds, FeedEntry, FeedSignal, parse_sse, push_entry,
 };
 use crate::components::chat::chat_side_panel::{AgentInfoTab, loading_placeholder};
 use crate::components::markdown::MarkdownRenderer;
@@ -52,7 +52,7 @@ use crate::utils::time::{format_datetime_full, format_time_hm};
 use crate::utils::{avatar_initials, avatar_status_ring};
 use common::api::{
     AgentListItem, AgentQueryRequest, GetAgentResponse, ListAgentsRequest, PaginationParams,
-    QueryThinkTracesRequest, QueryToolCallEntriesRequest, TaskListItem,
+    TaskListItem,
 };
 
 /// Agent 详情批量查询上限（mention_picker CANDIDATE_LIMIT 同量级；项目任务有限不会触顶）
@@ -63,10 +63,6 @@ const REFRESH_DEBOUNCE_MS: u64 = 2000;
 
 /// 聚合实时事件通道（B1 后端：订阅即全量，payload 顶层必带 agent_id）
 const AGENT_LIVE_URL: &str = "/api/v1/hr/agents/live";
-
-/// 事件中心 query 补屏 / 兜底的取数上限（后端两个接口的硬上限都是 100）
-const EVENT_QUERY_LIMIT: usize = 100;
-
 /// 推导 Agent ID 成员集合：置顶 Agent 恒在队首 + 任务 assignee
 /// （assignee_type==1 去重，保持首次出现顺序，用户 assignee 不展示）。
 /// 置顶 Agent 已在任务集合中则去重不重复；两者皆无 → 空集合（触发列表空态）。
@@ -115,9 +111,7 @@ fn sort_project_agents(items: &mut [AgentListItem], pinned_agent_id: Option<&str
 /// - `without_project`：默认对话为 true —— 详情子 Tab 只看该 Agent 的游离记录
 /// - `live_refresh_tick`：工具 / 思考子 Tab 的刷新驱动（可见 tick + 6s 低频轮询节拍）
 /// - `agent_subview_live`：详情页子 Tab 的轮询闸门（由 AgentInfoTab 按子页置位，上层 6s 循环读）
-/// - `agent_list_live`：列表态事件中心的轮询闸门（本组件在列表态置位 / 卸载兜底）
-/// - `visible`：侧栏可见性（收起时断开聚合 SSE、停发 query）
-/// - `live_poll_tick`：6s 低频轮询节拍（SSE 未连上时的事件中心 query 兜底节拍）
+/// - `visible`：侧栏可见性（收起时断开聚合 SSE）
 #[component]
 pub fn ProjectAgentsTab(
     pinned_agent_id: Option<String>,
@@ -139,13 +133,8 @@ pub fn ProjectAgentsTab(
     live_refresh_tick: u64,
     /// 详情页子 Tab 的轮询闸门（AgentInfoTab 置位，ChatSidePanel 6s 循环消费）
     agent_subview_live: Signal<bool>,
-    /// 列表态事件中心的轮询闸门（本组件在列表态置位 / 进详情或卸载复位；ChatSidePanel 6s 循环消费）
-    agent_list_live: Signal<bool>,
     /// 侧栏可见性：面板收起（外层只是 hidden、组件仍挂着）时必须断开聚合 SSE
     visible: Signal<bool>,
-    /// 6s 低频轮询节拍（只在闸门开着时在涨）：SSE 未连上时用它做 query 兜底
-    #[props(default = 0)]
-    live_poll_tick: u64,
 ) -> Element {
     // 成员集合：项目对话 = 置顶 Agent ∪ 任务 assignee；默认对话 = 全部 Agent
     let member_ids = agent_ids_from_tasks(&tasks, pinned_agent_id.as_deref());
@@ -248,21 +237,18 @@ pub fn ProjectAgentsTab(
         },
     ));
 
-    // ---- 内嵌实时事件中心（F2）：一条聚合 SSE + query 补屏 / 兜底 ----
+    // ---- 内嵌实时事件中心（F2）：一条聚合 SSE，无历史兜底 ----
     //
     // 信道（R1 v2）：只在「面板可见 ∧ 列表态（未进详情）∧ 名单非空」时建 1 条聚合
     // SSE（use_event_source：url 变 / 置空即断开；全页面同一时刻只有这一条），
     // 事件按 payload 顶层 `agent_id` 分流到各 Agent 的本地流（≤ MAX_FEED_ITEMS 条）。
-    // 无回放 → 面板变可见 / 名单变化 / resync 时先用 query 补一次快照；SSE 未连上时
-    // 6s 节拍（live_poll_tick）走 query 兜底，连上即停（live_connected）。
+    //
+    // 无回放、也无 query 兜底（用户口径 2026-12-26）：列表只展示**实时**行动，进列表
+    // 从空白开始、只收订阅之后到达的事件（历史行为去「工具 / 思考」子 Tab 看）；
+    // 无事件时事件行恒在、显示「暂无关键事件」占位。`focus.resync`（聚合流 Lagged）
+    // 只清空本地已显示的事件 + 轻提示，不查库（等新事件再来）。
     let toast = use_toast();
     let mut feeds = use_signal(AgentFeeds::new);
-    let mut live_connected = use_signal(|| false);
-    // query 快照的代际计数：名单切走后迟到的旧请求直接丢弃，不能把旧快照盖回来
-    let mut feed_gen = use_signal(|| 0u64);
-    // resync 计数：聚合流 Lagged（focus.resync，不带 agent_id）时 +1，
-    // 驱动下面的 effect 用 query 结果重置本地流（R6：不是清成空白）
-    let resync_nonce = use_signal(|| 0u64);
 
     let sse_url = if visible() && view_agent().is_none() && !scope_empty {
         AGENT_LIVE_URL.to_string()
@@ -272,7 +258,6 @@ pub fn ProjectAgentsTab(
 
     let on_message = {
         let mut feeds = feeds;
-        let mut resync_nonce = resync_nonce;
         EventHandler::new(move |data: String| {
             let Ok(value) = serde_json::from_str::<serde_json::Value>(&data) else {
                 return;
@@ -283,69 +268,19 @@ pub fn ProjectAgentsTab(
                     push_entry(&mut guard, &agent_id, entry);
                 }
                 Some(FeedSignal::Resync) => {
-                    let next = resync_nonce.peek().wrapping_add(1);
-                    resync_nonce.set(next);
+                    // Lagged 丢事件后无法回补（无 query 兜底）：清空本地已显示的流 + 提示，
+                    // 让用户知道此前的行已被丢弃、等新事件到来
+                    feeds.set(AgentFeeds::new());
                     toast.info("实时事件流已重置");
                 }
                 None => {}
             }
         })
     };
-    use_event_source(
-        sse_url,
-        on_message,
-        EventSourceOptions {
-            on_open: Some(EventHandler::new(move |_| live_connected.set(true))),
-            on_error: Some(EventHandler::new(move |_| live_connected.set(false))),
-            on_create_error: Some(EventHandler::new(move |_| live_connected.set(false))),
-        },
-    );
+    use_event_source(sse_url, on_message, EventSourceOptions::default());
 
-    // query 补屏 / 兜底：两个既有 query 接口（agent_ids 集合，limit=100 客户端分组），
-    // 不扩 common 的接口 / 字段（R1 提醒二）。reset=true 用快照「重置」本地流（resync）。
-    let mut load_feed_snapshot = move |ids: Vec<String>, reset: bool| {
-        if ids.is_empty() {
-            return;
-        }
-        let my_gen = feed_gen() + 1;
-        feed_gen.set(my_gen);
-        let joined = ids.join(",");
-        spawn(async move {
-            let think_req = QueryThinkTracesRequest {
-                agent_ids: Some(joined.clone()),
-                pagination: PaginationParams {
-                    limit: Some(EVENT_QUERY_LIMIT),
-                    offset: None,
-                },
-                ..Default::default()
-            };
-            let tool_req = QueryToolCallEntriesRequest {
-                agent_ids: Some(joined),
-                limit: Some(EVENT_QUERY_LIMIT),
-                offset: None,
-                ..Default::default()
-            };
-            let (Ok(think), Ok(tools)) = (
-                query_think_traces(&think_req).await,
-                query_tool_call_entries(&tool_req).await,
-            ) else {
-                return;
-            };
-            // 代际校验：名单切走后迟到的旧请求丢弃（同 load_agents 口径）
-            if feed_gen() != my_gen {
-                return;
-            }
-            let snapshot = snapshot_from_queries(&think.items, &tools.items);
-            if reset {
-                feeds.set(snapshot);
-            } else {
-                let mut guard = feeds.write();
-                merge_feeds(&mut guard, snapshot);
-            }
-        });
-    };
-
-    // feed 作用域键：与 agents 列表同源（全量模式 = 组织内全部 Agent 的 id 集合）
+    // feed 作用域键：与 agents 列表同源（全量模式 = 组织内全部 Agent 的 id 集合）。
+    // 名单变了（项目切换 / 成员增减）→ 清空本地流，避免把旧名单的残帧挂在新名单上。
     let feed_scope_key = {
         let list = agents.read();
         let mut ids: Vec<&str> = list.iter().map(|a| a.id.as_str()).collect();
@@ -353,73 +288,12 @@ pub fn ProjectAgentsTab(
         ids.join(",")
     };
     let mut prev_feed_scope = use_signal(String::new);
-    let mut prev_feed_tick = use_signal(|| 0u64);
-    let mut prev_feed_nonce = use_signal(|| 0u64);
-    let mut prev_feed_active = use_signal(|| false);
-
-    use_effect(use_reactive(
-        (&feed_scope_key, &live_poll_tick),
-        move |(key, tick)| {
-            // 订阅：面板重新展开 / 从详情返回列表 / resync 兜底都要重新补一次快照
-            let active = visible() && view_agent().is_none() && !key.is_empty();
-            let nonce = resync_nonce();
-            if !active {
-                if prev_feed_active() {
-                    prev_feed_active.set(false);
-                }
-                // 断开 SSE（url 置空）后连接态归零：重新可见时由 on_open 重新置位，
-                // 避免残留的 true 让「未连上时 6s 兜底」在重连窗口内被误跳过
-                if *live_connected.peek() {
-                    live_connected.set(false);
-                }
-                return;
-            }
-            let scope_changed = prev_feed_scope() != key;
-            let nonce_changed = prev_feed_nonce() != nonce;
-            let tick_changed = prev_feed_tick() != tick;
-            let became_active = !prev_feed_active();
-            if became_active {
-                prev_feed_active.set(true);
-            }
-            if scope_changed {
-                prev_feed_scope.set(key.clone());
-            }
-            if nonce_changed {
-                prev_feed_nonce.set(nonce);
-            }
-            if tick_changed {
-                prev_feed_tick.set(tick);
-            }
-            let ids: Vec<String> = key.split(',').map(str::to_string).collect();
-            if scope_changed || nonce_changed {
-                // 名单切换：清掉旧名单的流后用 query 重置；resync：用 query 重置（不是清成空白）
-                if scope_changed {
-                    feeds.set(AgentFeeds::new());
-                }
-                load_feed_snapshot(ids, true);
-            } else if became_active {
-                // 面板重新可见 / 从详情返回列表：补一次首屏
-                load_feed_snapshot(ids, false);
-            } else if tick_changed && !live_connected() {
-                // 兜底：SSE 未连上 → 6s 节拍 query；连上即停
-                load_feed_snapshot(ids, false);
-            }
-        },
-    ));
-
-    // 列表态轮询闸门：另开独立 Signal（不与 AgentInfoTab 的 agent_subview_live 双写）。
-    // 置位 = 列表态（未进详情）∧ 侧栏可见 ∧ 名单非空；卸载时 use_drop 兜底复位。
     use_effect(use_reactive(&feed_scope_key, move |key: String| {
-        let live = visible() && view_agent().is_none() && !key.is_empty();
-        if *agent_list_live.peek() != live {
-            agent_list_live.set(live);
+        if prev_feed_scope() != key {
+            prev_feed_scope.set(key);
+            feeds.set(AgentFeeds::new());
         }
     }));
-    use_drop(move || {
-        if *agent_list_live.peek() {
-            agent_list_live.set(false);
-        }
-    });
 
     // ---- 渲染分支（全部 hook 已在上方完成，早退安全）----
 
@@ -530,6 +404,10 @@ pub fn ProjectAgentsTab(
 /// 小按钮展开 ≤10 行滚动区；点事件行弹详情小弹窗（title / subtitle / body / markdown
 /// 四要素，复用 [`Modal`] 的 top layer）。所有行内控件都双重阻断冒泡
 /// （click + keydown stop_propagation），否则会触发行级「打开详情」。
+///
+/// **块序（AMan 2026-12-26 反馈）**：任务数按钮展开的「负责任务」区紧跟按钮之下
+/// （= 卡片原底部），实时事件流是附加卡片、恒排在 item 最末
+/// （`头部 → 介绍+任务按钮 → 任务展开区 → 事件行 → 事件展开区`）。
 #[component]
 fn ProjectAgentRow(
     agent: AgentListItem,
@@ -606,8 +484,25 @@ fn ProjectAgentRow(
                     "任务 {task_total}"
                 }
             }
+            // 展开区：任务数按钮展开/收起的「1. 2. 3.」编号任务列表
+            // —— 恒排在事件流之上（点「任务 N」在卡片原底部展开，事件流是附加卡片、恒在最末）
+            if expanded() {
+                div { class: "project-agent-item-detail",
+                    div { class: "text-[11px] text-base-content/50", "负责任务（{task_total}）" }
+                    if task_titles.is_empty() {
+                        div { class: "text-xs text-base-content/40", "暂无任务" }
+                    } else {
+                        ol { class: "project-agent-item-tasks",
+                            for t in task_titles.iter() {
+                                li { key: "{t}", title: "{t}", "{t}" }
+                            }
+                        }
+                    }
+                }
+            }
             // ---- F2 内嵌实时事件中心：收起态 1 行（最新关键事件）+ 右侧「1+1」展开按钮 ----
-            // 行恒在（无事件时给占位文案，保证「打开列表页就能看到」的可见形态稳定）
+            // 行恒在（无事件时给占位文案，保证「打开列表页就能看到」的可见形态稳定）；
+            // 位置恒在 item 最末（任务展开区之上，见上）。
             div { class: "project-agent-item-event",
                 if let Some(item) = latest.clone() {
                     // 点事件行 → 详情小弹窗（双重阻断，不触发行级 on_open）
@@ -675,21 +570,6 @@ fn ProjectAgentRow(
                                         }
                                     }
                                 }
-                            }
-                        }
-                    }
-                }
-            }
-            // 展开区：任务数按钮展开/收起的「1. 2. 3.」编号任务列表
-            if expanded() {
-                div { class: "project-agent-item-detail",
-                    div { class: "text-[11px] text-base-content/50", "负责任务（{task_total}）" }
-                    if task_titles.is_empty() {
-                        div { class: "text-xs text-base-content/40", "暂无任务" }
-                    } else {
-                        ol { class: "project-agent-item-tasks",
-                            for t in task_titles.iter() {
-                                li { key: "{t}", title: "{t}", "{t}" }
                             }
                         }
                     }
@@ -838,5 +718,50 @@ mod tests {
         sort_project_agents(&mut items, None);
         assert_eq!(items[0].name, "Alpha");
         assert_eq!(items[1].name, "Beta");
+    }
+
+    /// 结构守卫（源码字符串断言，零运行时依赖）：
+    /// 1. 块序 = 任务展开区在事件流之上、事件流（收起行 + 展开列表）恒排 item 最末
+    ///    —— AMan 2026-12-26 反馈（此前任务展开被压到了卡片最底）；
+    /// 2. 事件中心无 query 兜底（`query_think_traces` / `query_tool_call_entries` /
+    ///    `snapshot_from_queries` / `merge_feeds` 不得回流）。
+    ///
+    /// 针串一律运行时拼接 / 在 `#[cfg(test)]` 切出的代码区上断言 —— `include_str!` 读到
+    /// 本文件自身，写死字面量会自匹配而失效。
+    #[test]
+    fn task_detail_sits_above_event_feed_and_no_query_fallback() {
+        let src = include_str!("project_agents_tab.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or_default();
+        let detail = src
+            .find("class: \"project-agent-item-detail\"")
+            .expect("任务展开区（project-agent-item-detail）应存在");
+        let event_row = src
+            .find("class: \"project-agent-item-event\"")
+            .expect("事件行（project-agent-item-event）应存在");
+        let event_list = src
+            .find("class: \"project-agent-item-event-list\"")
+            .expect("事件展开列表（project-agent-item-event-list）应存在");
+        assert!(
+            detail < event_row,
+            "任务展开区必须排在事件行之上（任务在卡片原底部、事件流是附加卡片）"
+        );
+        assert!(
+            event_row < event_list,
+            "事件展开列表应紧跟事件行、恒排 item 最末"
+        );
+
+        for dead in [
+            concat!("query_think", "_traces"),
+            concat!("query_tool_call", "_entries"),
+            concat!("snapshot_from", "_queries"),
+            concat!("merge", "_feeds"),
+        ] {
+            assert!(
+                !src.contains(dead),
+                "列表事件中心已删 query 兜底，不得回流：{dead}"
+            );
+        }
     }
 }
