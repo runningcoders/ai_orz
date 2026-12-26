@@ -25,8 +25,8 @@ use crate::store::toast::{ToastState, use_toast};
 use crate::utils::{
     MSG_AUDIO, MSG_IMAGE, MSG_MIXED, MSG_TASK_ASSIGNMENT, MSG_TEXT, MSG_TOOL_CALL_REQUEST,
     MSG_TOOL_CALL_RESULT, MSG_VIDEO, avatar_initials, bubble_tone, format_file_size,
-    format_message_time as format_time, is_attachment_message, normalize_markdown_type,
-    voice_message_view,
+    format_message_time as format_time, is_attachment_message, message_status_badge,
+    normalize_markdown_type, voice_message_view,
 };
 
 /// 被引用消息的预览信息（气泡引用块展示用）
@@ -188,6 +188,10 @@ pub fn RichMessageItem(
                 if let Some(html) = receiver_html {
                     span { class: "message-arrow", "→" }
                     span { class: "message-receiver", dangerous_inner_html: "{html}" }
+                }
+                // 「已取消」角标（status == 5）：消息照常展示（与撤回不展示相反），只在头部加标记
+                if let Some((badge_cls, badge_text)) = message_status_badge(msg.status) {
+                    span { class: "{badge_cls}", "{badge_text}" }
                 }
             }
             if is_system {

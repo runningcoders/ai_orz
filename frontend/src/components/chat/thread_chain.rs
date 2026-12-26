@@ -10,6 +10,7 @@ use super::message_bubble::ReplyPreview;
 use crate::components::collapsible_content::CollapsibleContent;
 use crate::components::markdown::MarkdownRenderer;
 use crate::store::directory::use_directory;
+use crate::utils::message::message_status_badge;
 use crate::utils::time::format_time_hm;
 
 #[component]
@@ -45,6 +46,13 @@ pub fn ThreadChain(
                         if *is_current {
                             span { class: "flex-shrink-0 rounded bg-primary/15 px-1 text-[9px] text-primary",
                                 "当前"
+                            }
+                        }
+                        // 「已取消」角标（status == 5）：话题链里同样照常展示 + 标记。
+                        // 话题链元信息行是 10px 紧凑排版，只借用文案、不套 badge 基底（会撑高行距）。
+                        if let Some((_badge_cls, badge_text)) = message_status_badge(msg.status) {
+                            span { class: "flex-shrink-0 rounded bg-base-content/10 px-1 text-[9px] text-base-content/70",
+                                "{badge_text}"
                             }
                         }
                     }

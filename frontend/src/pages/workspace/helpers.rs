@@ -878,4 +878,19 @@ mod tests {
             );
         }
     }
+
+    /// 断的是：已取消消息（status == 5）照常留在消息列表里 —— 上下文过滤
+    /// `filter_in_context` 不得按 status 删除它（与「撤回不展示」相反）。
+    #[test]
+    fn cancelled_message_stays_visible_in_context_filter() {
+        let mut cancelled = msg("a1", 1, "u1", 0);
+        cancelled.status = 5;
+        let kept = filter_in_context(vec![cancelled.clone()], None, None, "u1");
+        assert_eq!(kept.len(), 1, "status==5 的消息不得被列表过滤掉");
+        assert_eq!(kept[0].status, 5);
+        assert!(
+            message_in_context(&cancelled, None, Some("a1"), "u1"),
+            "已取消消息的上下文归属判定与其它状态一致"
+        );
+    }
 }
