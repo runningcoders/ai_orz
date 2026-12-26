@@ -1,5 +1,7 @@
 # A2A协议处理器
 
+> ⚠️ **协议版本**：本文方法名与发现端点已按 A2A v1.0.1 同步；文中 `0.3.0` / `v0.3.0` 及部分字段结构属旧版对照语境。现行协议唯一入口见 [A2A v1.0 协议现状](docs/modules/07-外部Agent(A2A)/C-知识/A2A v1.0 协议现状.md)。
+
 <cite>
 **本文引用的文件**
 - [src/handlers/a2a/mod.rs](src/handlers/a2a/mod.rs)
@@ -40,13 +42,13 @@ A2A 协议处理器位于 handlers/a2a 模块，采用“按功能拆分”的�
 ```mermaid
 graph TB
 Client["客户端"] --> Router["Axum 路由器<br/>src/router.rs"]
-Router --> Card["GET /.well-known/agent.json<br/>src/handlers/a2a/agent_card.rs"]
+Router --> Card["GET /.well-known/agent-card.json<br/>src/handlers/a2a/agent_card.rs"]
 Router --> RPC["POST /a2a<br/>JSON-RPC 入口<br/>src/handlers/a2a/jsonrpc.rs"]
 Router --> Subscribe["POST /a2a/subscribe<br/>SSE 流式<br/>src/handlers/a2a/send_subscribe.rs"]
 Router --> Callback["POST /a2a/callback/:task_id<br/>回调<br/>src/handlers/a2a/callback.rs"]
-RPC --> Send["tasks/send<br/>src/handlers/a2a/send_task.rs"]
-RPC --> Get["tasks/get<br/>src/handlers/a2a/get_task.rs"]
-RPC --> Cancel["tasks/cancel<br/>src/handlers/a2a/cancel_task.rs"]
+RPC --> Send["SendMessage<br/>src/handlers/a2a/send_task.rs"]
+RPC --> Get["GetTask<br/>src/handlers/a2a/get_task.rs"]
+RPC --> Cancel["CancelTask<br/>src/handlers/a2a/cancel_task.rs"]
 Send --> Mapper["实体映射<br/>src/handlers/a2a/mapper.rs"]
 Get --> Mapper
 Cancel --> Mapper
@@ -133,9 +135,9 @@ CheckEnabled --> |否| ErrDisabled["返回 METHOD_NOT_FOUND"]
 CheckEnabled --> |是| CheckVersion{"jsonrpc == '2.0'?"}
 CheckVersion --> |否| ErrVersion["返回 INVALID_REQUEST"]
 CheckVersion --> |是| Dispatch{"method 分发"}
-Dispatch --> |tasks/send| DoSend["dispatch_send -> send_task"]
-Dispatch --> |tasks/get| DoGet["dispatch_get -> get_task"]
-Dispatch --> |tasks/cancel| DoCancel["dispatch_cancel -> cancel_task"]
+Dispatch --> |SendMessage| DoSend["dispatch_send -> send_task"]
+Dispatch --> |GetTask| DoGet["dispatch_get -> get_task"]
+Dispatch --> |CancelTask| DoCancel["dispatch_cancel -> cancel_task"]
 Dispatch --> |其他| ErrMethod["返回 METHOD_NOT_FOUND"]
 DoSend --> OkSend["返回 result=A2aTask"]
 DoGet --> OkGet["返回 result=A2aTask"]
@@ -155,7 +157,7 @@ OkCancel --> End
 - [src/handlers/a2a/jsonrpc.rs:1-94](src/handlers/a2a/jsonrpc.rs#L1-L93)
 
 ### Agent 卡片发现
-- 端点：GET /.well-known/agent.json（公开，无需 JWT）。
+- 端点：GET /.well-known/agent-card.json（公开，无需 JWT）。
 - 内容：组织名称、描述、协议版本、端点 URL、能力声明（streaming/push_notifications）、技能列表、默认输入输出模式。
 - 用途：外部系统发现 A2A Server 能力与接入点。
 
@@ -163,7 +165,7 @@ OkCancel --> End
 - [src/handlers/a2a/agent_card.rs:1-37](src/handlers/a2a/agent_card.rs#L1-L36)
 - [common/src/api/a2a.rs:10-62](common/src/api/a2a.rs#L10-L62)
 
-### 任务发送（tasks/send）
+### 任务发送（SendMessage）
 - 流程要点：
   - 从 RequestContext 提取用户 ID。
   - 通过 hr_domain.resolve_agent 获取前台 Agent。
@@ -199,7 +201,7 @@ H-->>Client : A2aTask(working)
 章节来源
 - [src/handlers/a2a/send_task.rs:1-128](src/handlers/a2a/send_task.rs#L1-L128)
 
-### 任务查询（tasks/get）
+### 任务查询（GetTask）
 - 流程：根据 id 查询 Project → 列出 Messages → 列出 Artifacts → 构建 A2aTask。
 - 注意：session_id 不持久化，get 时不返回。
 
@@ -207,14 +209,14 @@ H-->>Client : A2aTask(working)
 - [src/handlers/a2a/get_task.rs:1-49](src/handlers/a2a/get_task.rs#L1-L48)
 - [src/handlers/a2a/mapper.rs:57-84](src/handlers/a2a/mapper.rs#L57-L84)
 
-### 任务取消（tasks/cancel）
+### 任务取消（CancelTask）
 - 流程：查询 Project → 归档（对应 canceled）→ 重新查询 → 列出 Messages/Artifacts → 构建 A2aTask。
 
 章节来源
 - [src/handlers/a2a/cancel_task.rs:1-55](src/handlers/a2a/cancel_task.rs#L1-L54)
 
-### SSE 流式提交（tasks/sendSubscribe）
-- 流程：同 tasks/send 创建 Project 与 Message，随后订阅用户 SSE 通道；当收到消息更新时，推送完整 A2aTask。
+### SSE 流式提交（SendStreamingMessage）
+- 流程：同 SendMessage 创建 Project 与 Message，随后订阅用户 SSE 通道；当收到消息更新时，推送完整 A2aTask。
 - 连接清理：监听 Ctrl+C 并在退出时注销 SSE 订阅。
 - 心跳：非匹配项目或错误时发送 ping keep-alive。
 
@@ -269,7 +271,7 @@ Log --> Out(["返回 ok"])
   - 单调递增的请求 ID。
   - 可选 Bearer Token 认证。
   - 统一错误包装与解析。
-  - 支持 tasks/send 调用并返回结果。
+  - 支持 SendMessage 调用并返回结果。
 
 章节来源
 - [src/service/dao/agent_runtime/a2a.rs:1-195](src/service/dao/agent_runtime/a2a.rs#L1-L195)
@@ -301,7 +303,7 @@ Handlers --> Events["models/events/a2a_task_update.rs"]
 - [src/handlers/a2a/mod.rs:1-28](src/handlers/a2a/mod.rs#L1-L27)
 
 ## 性能考量
-- 异步提交：tasks/send 立即返回 working，避免阻塞等待 Agent 执行，提升吞吐。
+- 异步提交：SendMessage 立即返回 working，避免阻塞等待 Agent 执行，提升吞吐。
 - SSE 推送：复用现有消息推送基础设施，减少重复实现与资源占用。
 - 幂等与去重：回调通过 a2a_synced_msgs 计数避免重复推送消息。
 - 序列化优化：mapper 集中转换，减少跨层对象拷贝与重复解析。
@@ -355,12 +357,12 @@ A2A 协议处理器以清晰的层次划分与严格的中间件顺序，实现�
 - [common/src/api/a2a.rs:147-265](common/src/api/a2a.rs#L147-L265)
 
 ### 握手流程与任务生命周期
-- 握手：客户端 GET /.well-known/agent.json 获取能力与端点。
+- 握手：客户端 GET /.well-known/agent-card.json 获取能力与端点。
 - 任务生命周期：
-  - 提交：tasks/send → working（立即返回）。
+  - 提交：SendMessage → working（立即返回）。
   - 执行：consumer 异步唤醒 Agent，产生消息与产物。
-  - 查询：tasks/get 轮询获取最新状态与消息。
-  - 取消：tasks/cancel → archived（canceled）。
+  - 查询：GetTask 轮询获取最新状态与消息。
+  - 取消：CancelTask → archived（canceled）。
   - 回调：远程 Agent 推送更新，增量同步消息并推进状态。
 
 章节来源

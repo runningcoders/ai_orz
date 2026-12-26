@@ -1,5 +1,7 @@
 # A2A 协议
 
+> ⚠️ **协议版本**：本文方法名与发现端点已按 A2A v1.0.1 同步；文中 `0.3.0` / `v0.3.0` 及部分字段结构属旧版对照语境。现行协议唯一入口见 [A2A v1.0 协议现状](docs/modules/07-外部Agent(A2A)/C-知识/A2A v1.0 协议现状.md)。
+
 <cite>
 **本文引用的文件**
 - [common/src/api/a2a.rs](common/src/api/a2a.rs)
@@ -32,10 +34,10 @@
 
 ## 简介
 本规范定义 ai_orz 作为 A2A Server 对外暴露的 Agent-to-Agent 协议能力，包括：
-- Agent 发现机制（/.well-known/agent.json）
+- Agent 发现机制（/.well-known/agent-card.json）
 - JSON-RPC 2.0 通信协议（POST /a2a）
-- 任务生命周期管理（tasks/send、tasks/get、tasks/cancel）
-- 实时通知机制（tasks/sendSubscribe SSE）
+- 任务生命周期管理（SendMessage、GetTask、CancelTask）
+- 实时通知机制（SendStreamingMessage SSE）
 - 回调机制（POST /a2a/callback/:task_id）
 - 消息格式、状态转换、错误处理与重试策略
 - 安全验证、身份认证与访问控制
@@ -102,10 +104,10 @@ R -.-> Cfg
 - Agent Card：公开组织级能力描述，无需认证。
 - JSON-RPC 入口：统一解析请求、校验版本、分发方法。
 - 任务操作：
-  - tasks/send：异步提交任务，立即返回 working。
-  - tasks/get：查询任务状态、消息与产物。
-  - tasks/cancel：取消任务并归档。
-- SSE 流式：tasks/sendSubscribe 建立 SSE 通道，推送完整 A2A Task。
+  - SendMessage：异步提交任务，立即返回 working。
+  - GetTask：查询任务状态、消息与产物。
+  - CancelTask：取消任务并归档。
+- SSE 流式：SendStreamingMessage 建立 SSE 通道，推送完整 A2A Task。
 - 回调：/a2a/callback/:task_id 接收外部 Agent 的状态更新与新消息。
 - 映射器：A2A 实体与内部实体的双向转换。
 
@@ -137,17 +139,17 @@ Client->>Router : POST /a2a (JSON-RPC)
 Router->>Auth : 验证 JWT
 Auth-->>Router : 通过/拒绝
 Router->>JR : 分发到 handle_jsonrpc
-alt tasks/send
+alt SendMessage
 JR->>HSend : 解析参数并调用
 HSend->>Svc : 创建 Project + Message
 Svc-->>HSend : 返回结果
 HSend-->>Client : 返回 working 状态的 A2aTask
-else tasks/get
+else GetTask
 JR->>HGet : 解析参数并调用
 HGet->>Svc : 查询 Project/Messages/Artifacts
 Svc-->>HGet : 返回数据
 HGet-->>Client : 返回 A2aTask
-else tasks/cancel
+else CancelTask
 JR->>HCanc : 解析参数并调用
 HCanc->>Svc : 归档 Project
 Svc-->>HCanc : 返回最新状态
@@ -164,7 +166,7 @@ end
 
 ## 详细组件分析
 
-### Agent 发现（/.well-known/agent.json）
+### Agent 发现（/.well-known/agent-card.json）
 - 公开 GET 端点，无需 JWT。
 - 返回组织级 AgentCard，包含 name、description、version、url、capabilities、skills、默认输入输出模式等。
 - capabilities.streaming 当前为 false；push_notifications 为 true。
@@ -177,9 +179,9 @@ end
 ### JSON-RPC 通信协议（POST /a2a）
 - 固定 jsonrpc 版本 "2.0"，未匹配版本返回 INVALID_REQUEST。
 - 支持方法：
-  - tasks/send：异步提交，立即返回 working。
-  - tasks/get：查询任务状态、消息、产物。
-  - tasks/cancel：取消任务并归档。
+  - SendMessage：异步提交，立即返回 working。
+  - GetTask：查询任务状态、消息、产物。
+  - CancelTask：取消任务并归档。
 - 未知方法返回 METHOD_NOT_FOUND。
 - 错误统一封装为 JsonRpcResponse.error。
 
@@ -187,7 +189,7 @@ end
 - [src/handlers/a2a/jsonrpc.rs:22-93](src/handlers/a2a/jsonrpc.rs#L22-L93)
 - [common/src/api/a2a.rs:64-145](common/src/api/a2a.rs#L64-L145)
 
-### 任务发送（tasks/send）
+### 任务发送（SendMessage）
 - 流程要点：
   - 从 RequestContext 提取用户上下文。
   - 使用 hr_domain().resolve_agent(ctx) 获取前台 Agent（不耦合 project）。
@@ -202,7 +204,7 @@ end
 - [src/handlers/a2a/send_task.rs:32-127](src/handlers/a2a/send_task.rs#L32-L127)
 - [docs/modules/07-外部Agent(A2A)/A-设计/a2a_server_design.md:361-387](docs/modules/07-外部Agent(A2A)/A-设计/a2a_server_design.md#L361-L387)
 
-### 任务查询（tasks/get）
+### 任务查询（GetTask）
 - 根据 id 查询 Project，再查询 Messages 与 Artifacts。
 - 通过 mapper.build_a2a_task 转换为 A2aTask。
 
@@ -210,7 +212,7 @@ end
 - [src/handlers/a2a/get_task.rs:18-48](src/handlers/a2a/get_task.rs#L18-L48)
 - [src/handlers/a2a/mapper.rs:57-84](src/handlers/a2a/mapper.rs#L57-L84)
 
-### 任务取消（tasks/cancel）
+### 任务取消（CancelTask）
 - 查询 Project 确保存在。
 - 归档 Project（对应 A2A canceled）。
 - 重新查询并构建 A2aTask 返回。
@@ -218,8 +220,8 @@ end
 **章节来源**
 - [src/handlers/a2a/cancel_task.rs:18-53](src/handlers/a2a/cancel_task.rs#L18-L53)
 
-### 实时通知（tasks/sendSubscribe SSE）
-- 创建 Project + Message（同 tasks/send）。
+### 实时通知（SendStreamingMessage SSE）
+- 创建 Project + Message（同 SendMessage）。
 - 订阅用户 SSE 通道（复用 message_push 机制）。
 - 每次收到消息更新时推送完整 A2A Task（当前仅 messages，artifacts 为空）。
 - 连接关闭或进程退出时自动清理订阅。
@@ -297,7 +299,7 @@ R --> CFG["config.rs"]
 - [common/src/config.rs:21-59](common/src/config.rs#L21-L59)
 
 ## 性能与可靠性
-- 异步提交：tasks/send 立即返回 working，唤醒由 consumer 异步闭环，避免阻塞。
+- 异步提交：SendMessage 立即返回 working，唤醒由 consumer 异步闭环，避免阻塞。
 - SSE 推送：复用 message_push 广播通道，同用户多订阅共享同一通道。
 - 回调幂等：终态任务跳过；消息去重基于 a2a_synced_msgs 计数。
 - 轮询兜底：外部 Remote Agent 场景下，每 30 秒轮询一次，天然支持重试。
@@ -315,7 +317,7 @@ R --> CFG["config.rs"]
   - 检查 a2a_server.enabled 是否为 true。
   - 确认携带有效 JWT 令牌。
 - 未知方法错误：
-  - 检查 method 字段是否支持（tasks/send、tasks/get、tasks/cancel）。
+  - 检查 method 字段是否支持（SendMessage、GetTask、CancelTask）。
 - 任务不存在：
   - 检查传入的 id 是否正确。
 - 回调失败：
@@ -337,7 +339,7 @@ R --> CFG["config.rs"]
 ## 附录：协议交互示例
 
 ### Agent 发现
-- 请求：GET /.well-known/agent.json
+- 请求：GET /.well-known/agent-card.json
 - 响应：AgentCard（name、description、version、url、capabilities、skills、default_input_modes、default_output_modes）
 
 **章节来源**
@@ -353,8 +355,8 @@ R --> CFG["config.rs"]
 - [src/handlers/a2a/jsonrpc.rs:22-44](src/handlers/a2a/jsonrpc.rs#L22-L44)
 - [src/router.rs:27-38](src/router.rs#L27-L38)
 
-### 任务执行（tasks/send）
-- 请求体：JsonRpcRequest{method:"tasks/send", params: SendTaskParams}
+### 任务执行（SendMessage）
+- 请求体：JsonRpcRequest{method:"SendMessage", params: A2aSendMessageParams}
 - 行为：创建 Project + Message，立即返回 working 状态的 A2aTask。
 - 可选：notification_url 用于 PushNotifications。
 
@@ -363,8 +365,8 @@ R --> CFG["config.rs"]
 - [src/handlers/a2a/send_task.rs:32-127](src/handlers/a2a/send_task.rs#L32-L127)
 - [common/src/api/a2a.rs:269-288](common/src/api/a2a.rs#L269-L288)
 
-### 状态更新（tasks/get）
-- 请求体：JsonRpcRequest{method:"tasks/get", params: GetTaskParams}
+### 状态更新（GetTask）
+- 请求体：JsonRpcRequest{method:"GetTask", params: GetTaskParams}
 - 行为：查询 Project/Messages/Artifacts，返回 A2aTask。
 
 **章节来源**
@@ -372,8 +374,8 @@ R --> CFG["config.rs"]
 - [src/handlers/a2a/get_task.rs:18-48](src/handlers/a2a/get_task.rs#L18-L48)
 - [common/src/api/a2a.rs:290-298](common/src/api/a2a.rs#L290-L298)
 
-### 取消操作（tasks/cancel）
-- 请求体：JsonRpcRequest{method:"tasks/cancel", params: CancelTaskParams}
+### 取消操作（CancelTask）
+- 请求体：JsonRpcRequest{method:"CancelTask", params: CancelTaskParams}
 - 行为：归档 Project，返回 canceled 状态的 A2aTask。
 
 **章节来源**
@@ -381,7 +383,7 @@ R --> CFG["config.rs"]
 - [src/handlers/a2a/cancel_task.rs:18-53](src/handlers/a2a/cancel_task.rs#L18-L53)
 - [common/src/api/a2a.rs:300-305](common/src/api/a2a.rs#L300-L305)
 
-### 实时通知（tasks/sendSubscribe）
+### 实时通知（SendStreamingMessage）
 - 请求：POST /a2a/subscribe（JSON-RPC 风格参数，但走 SSE）
 - 行为：创建任务后建立 SSE 通道，推送完整 A2aTask。
 

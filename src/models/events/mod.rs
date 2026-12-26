@@ -27,8 +27,9 @@ pub mod wechat;
 
 pub use a2a_poll::A2aPollRequestedEvent;
 pub use a2a_task_update::{
-    A2A_SYNCED_MSG_COUNT_PREFIX, A2A_TASK_ID_TAG_PREFIX, a2a_reply_anchor, extract_a2a_task_id,
-    extract_text_from_parts, get_synced_msg_count, make_a2a_task_tag, make_synced_msg_tag,
+    A2A_CONTEXT_ID_TAG_PREFIX, A2A_SYNCED_MSG_COUNT_PREFIX, A2A_TASK_ID_TAG_PREFIX,
+    a2a_reply_anchor, extract_a2a_context_id, extract_a2a_task_id, extract_text_from_parts,
+    get_synced_msg_count, make_a2a_context_tag, make_a2a_task_tag, make_synced_msg_tag,
 };
 pub use agent_loop::AgentLoopEvent;
 pub use agent_settle::AgentSettleEvent;

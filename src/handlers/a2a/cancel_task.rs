@@ -1,4 +1,4 @@
-//! tasks/cancel — 取消任务
+//! CancelTask (A2A v1.0) — 取消任务
 //!
 //! 流程：
 //! 1. 查询 project

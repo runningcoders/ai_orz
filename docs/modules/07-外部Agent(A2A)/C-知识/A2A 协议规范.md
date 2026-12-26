@@ -1,5 +1,7 @@
 # A2A 协议规范
 
+> ⚠️ **协议版本**：本文方法名与发现端点已按 A2A v1.0.1 同步；文中 `0.3.0` / `v0.3.0` 及部分字段结构属旧版对照语境。现行协议唯一入口见 [A2A v1.0 协议现状](docs/modules/07-外部Agent(A2A)/C-知识/A2A v1.0 协议现状.md)。
+
 <cite>
 **本文引用的文件**
 - [common/src/api/a2a.rs](common/src/api/a2a.rs)
@@ -29,7 +31,7 @@
 10. [附录：接口定义与数据模型](#附录接口定义与数据模型)
 
 ## 简介
-本规范基于仓库中已实现的 A2A Server，定义对外暴露的 JSON-RPC 2.0 协议能力。A2A Server 通过 HTTP POST /a2a 提供 tasks/send、tasks/get、tasks/cancel 等方法；可选支持 tasks/sendSubscribe（SSE 流式）。任务在内部映射为 Project，消息映射为 Message，产物映射为 Artifact。认证沿用系统 JWT，Agent 路由通过 HrDomain::resolve_agent 统一兜底。
+本规范基于仓库中已实现的 A2A Server，定义对外暴露的 JSON-RPC 2.0 协议能力。A2A Server 通过 HTTP POST /a2a 提供 SendMessage、GetTask、CancelTask 等方法；可选支持 SendStreamingMessage（SSE 流式）。任务在内部映射为 Project，消息映射为 Message，产物映射为 Artifact。认证沿用系统 JWT，Agent 路由通过 HrDomain::resolve_agent 统一兜底。
 
 ## 项目结构
 A2A 协议相关代码集中在 handlers/a2a 模块，协议类型定义在 common/api/a2a，配置在 common/config，错误码在 common/error/code。
@@ -39,13 +41,13 @@ graph TB
 subgraph "HTTP 层"
 R["路由注册"]
 J["JSON-RPC 入口<br/>POST /a2a"]
-W["Agent Card<br/>GET /.well-known/agent.json"]
+W["Agent Card<br/>GET /.well-known/agent-card.json"]
 end
 subgraph "处理层"
-S["tasks/send"]
-G["tasks/get"]
-C["tasks/cancel"]
-SS["tasks/sendSubscribe (SSE)"]
+S["SendMessage"]
+G["GetTask"]
+C["CancelTask"]
+SS["SendStreamingMessage (SSE)"]
 M["mapper: 实体转换"]
 end
 subgraph "领域与数据"
@@ -89,10 +91,10 @@ C --> ART
 - JSON-RPC 2.0 请求/响应与错误对象：定义于 common/api/a2a，包含标准错误码常量。
 - Agent Card：组织级能力描述，公开端点无需认证。
 - 方法处理器：
-  - tasks/send：异步提交任务，立即返回 working。
-  - tasks/get：查询任务状态、消息与产物。
-  - tasks/cancel：归档任务并返回 canceled 状态。
-  - tasks/sendSubscribe（可选）：SSE 推送完整 A2A Task 更新。
+  - SendMessage：异步提交任务，立即返回 working。
+  - GetTask：查询任务状态、消息与产物。
+  - CancelTask：归档任务并返回 canceled 状态。
+  - SendStreamingMessage（可选）：SSE 推送完整 A2A Task 更新。
 - 实体映射器：将内部 ProjectStatus/Message/Artifact 转换为 A2A 协议类型。
 - 配置开关：A2aServerConfig.enabled 控制是否启用 A2A Server。
 
@@ -114,14 +116,14 @@ sequenceDiagram
 participant Client as "客户端"
 participant Router as "路由"
 participant JR as "JSON-RPC 入口"
-participant Send as "tasks/send"
+participant Send as "SendMessage"
 participant HR as "HrDomain : : resolve_agent"
 participant PM as "ProjectManage"
 participant Msg as "MessageDelivery"
 participant Mapper as "mapper"
 Client->>Router : POST /a2a {jsonrpc, method, params}
 Router->>JR : 提取 RequestContext + 解析请求
-JR->>Send : 分发到 tasks/send
+JR->>Send : 分发到 SendMessage
 Send->>HR : resolve_agent(ctx)
 HR-->>Send : Agent
 Send->>PM : create(project_name, owner_agent_id, ...)
@@ -153,7 +155,7 @@ Send-->>Client : {result : A2aTask}
 
 ### 支持的 RPC 方法与语义
 
-#### tasks/send（异步提交）
+#### SendMessage（异步提交）
 - 认证：JWT（复用系统中间件），缺少用户上下文返回无效请求。
 - 流程：
   1) resolve_agent(ctx) 获取前台 Agent；
@@ -166,7 +168,7 @@ Send-->>Client : {result : A2aTask}
 
 ```mermaid
 flowchart TD
-Start(["接收 tasks/send"]) --> Auth{"JWT 有效?"}
+Start(["接收 SendMessage"]) --> Auth{"JWT 有效?"}
 Auth --> |否| Err1["返回无效请求"]
 Auth --> |是| Agent["resolve_agent(ctx)"]
 Agent --> Found{"找到 Agent?"}
@@ -187,22 +189,22 @@ BuildTask --> Return(["返回 A2aTask"])
 章节来源
 - [src/handlers/a2a/send_task.rs:32-127](src/handlers/a2a/send_task.rs#L32-L127)
 
-#### tasks/get（轮询查询）
+#### GetTask（轮询查询）
 - 根据 task_id（即 project_id）查询 Project、Messages、Artifacts，并转换为 A2aTask 返回。
 - 不存在时返回 not_found。
 
 章节来源
 - [src/handlers/a2a/get_task.rs:18-48](src/handlers/a2a/get_task.rs#L18-L48)
 
-#### tasks/cancel（取消任务）
+#### CancelTask（取消任务）
 - 查询 Project 存在后归档（对应 A2A canceled），再读取最新状态与消息/产物，返回 A2aTask。
 - 不存在时返回 not_found。
 
 章节来源
 - [src/handlers/a2a/cancel_task.rs:18-53](src/handlers/a2a/cancel_task.rs#L18-L53)
 
-#### tasks/sendSubscribe（SSE 流式，可选）
-- 同 tasks/send 创建 Project 与消息，随后订阅用户 SSE channel，按项目过滤推送完整 A2A Task 事件。
+#### SendStreamingMessage（SSE 流式，可选）
+- 同 SendMessage 创建 Project 与消息，随后订阅用户 SSE channel，按项目过滤推送完整 A2A Task 事件。
 - 当前仅推送消息，artifacts 为空数组；后续可接入统一事件系统。
 
 章节来源
@@ -214,7 +216,7 @@ BuildTask --> Return(["返回 A2aTask"])
 - A2aTaskStatus：state、timestamp、message。
 - A2aTaskState：submitted、working、input_required、completed、failed、canceled。
 - A2aMessage：role（"user"/"agent"）、parts、message_id、task_id。
-- A2aMessagePart：text、file、data。
+- A2aPart：text、file、data。
 - A2aFilePart：name、mime_type、bytes、uri。
 - A2aArtifact：artifact_id、name、parts。
 
@@ -229,19 +231,19 @@ BuildTask --> Return(["返回 A2aTask"])
   - Archived → Canceled
   - Deleted → Failed
 - 事件流转：
-  - tasks/send 立即返回 Working；
+  - SendMessage 立即返回 Working；
   - consumer 消费消息并唤醒 Agent，产出回复消息；
-  - 客户端通过 tasks/get 轮询或 subscribe 接收更新；
-  - tasks/cancel 将任务归档为 Canceled。
+  - 客户端通过 GetTask 轮询或 subscribe 接收更新；
+  - CancelTask 将任务归档为 Canceled。
 
 ```mermaid
 stateDiagram-v2
-[*] --> Submitted : "tasks/send"
+[*] --> Submitted : "SendMessage"
 Submitted --> Working : "项目启动/消息入队"
 Working --> Completed : "Agent 完成"
 Working --> InputRequired : "需要用户输入"
 Working --> Failed : "执行失败"
-Working --> Canceled : "tasks/cancel"
+Working --> Canceled : "CancelTask"
 InputRequired --> Working : "补充输入"
 Completed --> [*]
 Failed --> [*]
@@ -278,7 +280,7 @@ Canceled --> [*]
   - 状态映射保持稳定，新增内部状态需显式映射。
 - 扩展点：
   - AgentCard.skills 可扩展技能列表；
-  - A2aMessagePart 支持 text/file/data 三种部分；
+  - A2aPart 支持 text/file/data 三种部分；
   - 可通过 notification_url 实现 PushNotifications；
   - 未来可接入统一事件系统以推送 artifacts/task 变更。
 
@@ -322,8 +324,8 @@ CT --> ART
 - [tests/integration/a2a_flow_test.rs:105-134](tests/integration/a2a_flow_test.rs#L105-L134)
 
 ## 性能与扩展性
-- 异步提交：tasks/send 不阻塞等待 Agent 回复，降低请求延迟。
-- SSE 推送：tasks/sendSubscribe 复用现有 message_push 广播通道，减少轮询开销。
+- 异步提交：SendMessage 不阻塞等待 Agent 回复，降低请求延迟。
+- SSE 推送：SendStreamingMessage 复用现有 message_push 广播通道，减少轮询开销。
 - 批量与降级：向量存储与全文检索采用多后端策略，不影响 A2A 协议层。
 - 扩展建议：
   - 将 artifact/task 运行时变更纳入统一事件系统，提升推送粒度；
@@ -347,19 +349,19 @@ CT --> ART
 - [tests/integration/a2a_flow_test.rs:9-63](tests/integration/a2a_flow_test.rs#L9-L63)
 
 ## 结论
-本规范定义了 A2A Server 的 JSON-RPC 2.0 接口、任务状态机、错误码与扩展机制。实现严格遵循分层架构，Handler 层负责协议适配与分发，Domain 层承载业务逻辑，DAL/DAO 负责持久化。通过 tasks/send/get/cancel 与可选的 SSE 推送，满足外部 A2A Client 对前台 Agent 的异步协作需求。
+本规范定义了 A2A Server 的 JSON-RPC 2.0 接口、任务状态机、错误码与扩展机制。实现严格遵循分层架构，Handler 层负责协议适配与分发，Domain 层承载业务逻辑，DAL/DAO 负责持久化。通过 SendMessage/get/cancel 与可选的 SSE 推送，满足外部 A2A Client 对前台 Agent 的异步协作需求。
 
 [本节为总结，不直接分析具体文件]
 
 ## 附录：接口定义与数据模型
 
 ### 端点与方法
-- GET /.well-known/agent.json：公开，返回组织级 AgentCard。
+- GET /.well-known/agent-card.json：公开，返回组织级 AgentCard。
 - POST /a2a：JSON-RPC 2.0，受 JWT 保护。
-  - tasks/send：异步提交任务，返回 working。
-  - tasks/get：查询任务状态、消息与产物。
-  - tasks/cancel：取消任务，返回 canceled。
-  - tasks/sendSubscribe（可选）：SSE 推送任务更新。
+  - SendMessage：异步提交任务，返回 working。
+  - GetTask：查询任务状态、消息与产物。
+  - CancelTask：取消任务，返回 canceled。
+  - SendStreamingMessage（可选）：SSE 推送任务更新。
 
 章节来源
 - [src/handlers/a2a/agent_card.rs:13-35](src/handlers/a2a/agent_card.rs#L13-L35)

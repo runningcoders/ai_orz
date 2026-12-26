@@ -97,7 +97,15 @@ pub fn create_router(frontend_dist_dir: &str, config: Arc<AppConfig>) -> Router 
         // Protected routes - require valid JWT token
         .nest("/api/v1", protected_routes(config.clone()))
         // A2A Protocol routes
-        // Agent Card: 公开发现端点（无需 JWT，只需 RequestContext）
+        // Agent Card: A2A v1.0 公开发现端点（无需 JWT，只需 RequestContext）
+        // 规范路径 /.well-known/agent-card.json；保留 /.well-known/agent.json 别名兼容旧客户端
+        .route(
+            common::api::a2a::AGENT_CARD_PATH,
+            get(handlers::a2a::agent_card::get_agent_card).layer(axum::middleware::from_fn({
+                let config = config_for_card.clone();
+                move |req, next| request_context_middleware(config.clone(), req, next)
+            })),
+        )
         .route(
             "/.well-known/agent.json",
             get(handlers::a2a::agent_card::get_agent_card).layer(axum::middleware::from_fn(

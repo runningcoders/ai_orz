@@ -8,7 +8,7 @@
 //! **Async 模式**：publish 发生在 WS 读循环，Sync 会阻塞整条连接。
 
 use async_trait::async_trait;
-use common::api::a2a::SendTaskParams;
+use common::api::a2a::A2aSendMessageParams;
 use common::enums::CallerType;
 use common::error::{Error, Result};
 use serde_json::json;
@@ -82,7 +82,8 @@ impl Consumer for FederationInboundTaskConsumer {
             .build();
 
         // 反序列化命令参数；失败直接回错误响应（对端 pending 立刻失败，不悬挂）
-        let params: SendTaskParams = match serde_json::from_value(event.frame.payload.clone()) {
+        let params: A2aSendMessageParams = match serde_json::from_value(event.frame.payload.clone())
+        {
             Ok(p) => p,
             Err(e) => {
                 self.reply_error(

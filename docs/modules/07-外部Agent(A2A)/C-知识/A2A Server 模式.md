@@ -1,5 +1,7 @@
 # A2A Server 模式
 
+> ⚠️ **协议版本**：本文方法名与发现端点已按 A2A v1.0.1 同步；文中 `0.3.0` / `v0.3.0` 及部分字段结构属旧版对照语境。现行协议唯一入口见 [A2A v1.0 协议现状](docs/modules/07-外部Agent(A2A)/C-知识/A2A v1.0 协议现状.md)。
+
 <cite>
 **本文引用的文件**
 - [common/src/api/a2a.rs](common/src/api/a2a.rs)
@@ -51,13 +53,13 @@ A2A Server 能力集中在 handlers/a2a 模块，协议实体定义在 common/sr
 ```mermaid
 graph TB
 Client["外部 A2A 客户端"] --> Router["Axum 路由器<br/>src/router.rs"]
-Router --> Card["GET /.well-known/agent.json<br/>agent_card.rs"]
+Router --> Card["GET /.well-known/agent-card.json<br/>agent_card.rs"]
 Router --> JsonRpc["POST /a2a<br/>jsonrpc.rs"]
 Router --> Subscribe["POST /a2a/subscribe<br/>send_subscribe.rs"]
 Router --> Callback["POST /a2a/callback/{task_id}<br/>callback.rs"]
-JsonRpc --> Send["tasks/send<br/>send_task.rs"]
-JsonRpc --> Get["tasks/get<br/>get_task.rs"]
-JsonRpc --> Cancel["tasks/cancel<br/>cancel_task.rs"]
+JsonRpc --> Send["SendMessage<br/>send_task.rs"]
+JsonRpc --> Get["GetTask<br/>get_task.rs"]
+JsonRpc --> Cancel["CancelTask<br/>cancel_task.rs"]
 Send --> Mapper["mapper.rs"]
 Get --> Mapper
 Cancel --> Mapper
@@ -87,12 +89,12 @@ Cancel --> Project
 
 ## 核心组件
 - 协议实体：AgentCard、JsonRpcRequest/Response、A2aTask/A2aMessage/A2aArtifact 等，定义于 common/src/api/a2a.rs。
-- 发现端点：GET /.well-known/agent.json，公开返回组织级能力描述。
+- 发现端点：GET /.well-known/agent-card.json，公开返回组织级能力描述。
 - JSON-RPC 入口：POST /a2a，校验版本与方法分发。
 - 任务处理：
-  - tasks/send：异步提交，创建 project + message，立即返回 working；唤醒由 consumer 异步闭环。
-  - tasks/get：查询 project + messages + artifacts，映射为 A2aTask。
-  - tasks/cancel：归档 project，返回 canceled 状态。
+  - SendMessage：异步提交，创建 project + message，立即返回 working；唤醒由 consumer 异步闭环。
+  - GetTask：查询 project + messages + artifacts，映射为 A2aTask。
+  - CancelTask：归档 project，返回 canceled 状态。
 - SSE 流式：POST /a2a/subscribe，复用现有 message_push 广播通道，按项目推送完整 A2aTask。
 - 回调：POST /a2a/callback/{task_id}，接收远程 Agent 的任务更新并同步到本地任务与消息。
 - 映射层：mapper.rs 负责 A2A ↔ ai_orz 实体转换，domain 层不感知 A2A。
@@ -114,7 +116,7 @@ sequenceDiagram
 participant C as "客户端"
 participant R as "Axum 路由器"
 participant J as "JSON-RPC 入口<br/>jsonrpc.rs"
-participant S as "tasks/send<br/>send_task.rs"
+participant S as "SendMessage<br/>send_task.rs"
 participant D as "Domain(DAL/DAO)"
 participant M as "消息投递/消费者"
 C->>R : POST /a2a (JSON-RPC)
@@ -125,7 +127,7 @@ S->>D : resolve_agent() → create project → start
 S->>D : send_to_agent() → 入队 event_queue
 S-->>C : 返回 working 状态的 A2aTask
 Note over M,D : Consumer 异步唤醒 Agent，回复消息
-C->>R : GET /a2a (tasks/get)
+C->>R : GET /a2a (GetTask)
 R->>J : 分发 get
 J->>D : 查询 project/messages/artifacts
 D-->>J : 内部实体
@@ -141,7 +143,7 @@ J-->>C : 映射为 A2aTask
 ## 详细组件分析
 
 ### 发现机制：agent.json
-- 端点：GET /.well-known/agent.json（无需认证）
+- 端点：GET /.well-known/agent-card.json（无需认证）
 - 行为：返回组织级 AgentCard，包含 name/description/version/url/capabilities/skills/default_input_modes/default_output_modes
 - 能力声明：streaming/push_notifications；当前实现 streaming=false，push_notifications=true
 - 技能列表：组织级对外能力（如“对话协作”），不暴露具体内部 Agent
@@ -155,9 +157,9 @@ J-->>C : 映射为 A2aTask
 - 端点：POST /a2a（JWT 保护）
 - 校验：jsonrpc 版本必须为 "2.0"
 - 方法：
-  - tasks/send：异步提交任务
-  - tasks/get：查询任务
-  - tasks/cancel：取消任务
+  - SendMessage：异步提交任务
+  - GetTask：查询任务
+  - CancelTask：取消任务
 - 未知方法返回 METHOD_NOT_FOUND
 
 ```mermaid
@@ -165,9 +167,9 @@ flowchart TD
 Start(["收到 JSON-RPC 请求"]) --> Ver{"版本=2.0?"}
 Ver -- 否 --> ErrV["返回 INVALID_REQUEST"]
 Ver -- 是 --> Method{"method"}
-Method --> |tasks/send| DoSend["dispatch_send → send_task"]
-Method --> |tasks/get| DoGet["dispatch_get → get_task"]
-Method --> |tasks/cancel| DoCancel["dispatch_cancel → cancel_task"]
+Method --> |SendMessage| DoSend["dispatch_send → send_task"]
+Method --> |GetTask| DoGet["dispatch_get → get_task"]
+Method --> |CancelTask| DoCancel["dispatch_cancel → cancel_task"]
 Method --> |其他| ErrM["返回 METHOD_NOT_FOUND"]
 DoSend --> Resp["封装 success/error 响应"]
 DoGet --> Resp
@@ -180,7 +182,7 @@ DoCancel --> Resp
 章节来源
 - [src/handlers/a2a/jsonrpc.rs:21-94](src/handlers/a2a/jsonrpc.rs#L21-L93)
 
-### 任务生命周期：tasks/send
+### 任务生命周期：SendMessage
 - 流程要点：
   - 从 RequestContext 提取用户身份
   - 通过 HrDomain.resolve_agent 获取前台 Agent（agent 与 project 解耦）
@@ -212,7 +214,7 @@ H-->>Client : 返回 working 的 A2aTask
 章节来源
 - [src/handlers/a2a/send_task.rs:31-128](src/handlers/a2a/send_task.rs#L31-L128)
 
-### 任务查询：tasks/get
+### 任务查询：GetTask
 - 根据 task_id（= project_id）查询 project
 - 查询关联 messages 与 artifacts
 - 使用 mapper.build_a2a_task 转换为 A2aTask 返回
@@ -221,7 +223,7 @@ H-->>Client : 返回 working 的 A2aTask
 - [src/handlers/a2a/get_task.rs:17-49](src/handlers/a2a/get_task.rs#L17-L48)
 - [src/handlers/a2a/mapper.rs:57-84](src/handlers/a2a/mapper.rs#L57-L84)
 
-### 任务取消：tasks/cancel
+### 任务取消：CancelTask
 - 查询 project（确保存在）
 - 归档 project（对应 A2A canceled）
 - 重新查询最新状态，组装 messages + artifacts
@@ -230,10 +232,10 @@ H-->>Client : 返回 working 的 A2aTask
 章节来源
 - [src/handlers/a2a/cancel_task.rs:17-55](src/handlers/a2a/cancel_task.rs#L17-L54)
 
-### SSE 流式推送：tasks/sendSubscribe
+### SSE 流式推送：SendStreamingMessage
 - 端点：POST /a2a/subscribe（JWT 保护）
 - 流程：
-  - 创建 project + message（同 tasks/send）
+  - 创建 project + message（同 SendMessage）
   - 订阅用户的 SSE channel（复用 message_push 机制）
   - 返回 SSE 流：每次收到消息更新时推送完整 A2aTask
 - 注意：当前仅推送 messages，artifacts 暂为空；后续可纳入统一事件系统
@@ -296,7 +298,7 @@ H2 -.-> Cfg
 - [common/src/config.rs:22-59](common/src/config.rs#L22-L59)
 
 ## 性能与可靠性
-- 异步处理：tasks/send 立即返回 working，唤醒由 consumer 异步闭环，避免阻塞请求线程
+- 异步处理：SendMessage 立即返回 working，唤醒由 consumer 异步闭环，避免阻塞请求线程
 - SSE 推送：复用 message_push 广播通道，减少额外基础设施成本
 - 幂等与去重：回调中通过标签记录已同步消息数，避免重复推送
 - 错误处理：JSON-RPC 统一错误码（PARSE_ERROR/INVALID_REQUEST/METHOD_NOT_FOUND/INVALID_PARAMS/INTERNAL_ERROR）
@@ -308,7 +310,7 @@ H2 -.-> Cfg
 - 无法发现 agent.json：确认路由挂载与公开中间件是否正确；检查 AppConfig.a2a_server.enabled 是否影响（当前实现未在此端点做开关判断）
 - JSON-RPC 报错：
   - 版本错误：检查 jsonrpc 字段是否为 "2.0"
-  - 方法未找到：确认 method 为 tasks/send/get/cancel
+  - 方法未找到：确认 method 为 SendMessage/get/cancel
   - 参数无效：检查 params 结构与类型
 - 任务未推进：检查 consumer 是否正常消费 event_queue；查看消息投递与唤醒链路
 - SSE 无推送：确认 subscribe 成功并建立连接；检查消息投递是否触发 SSE 推送；核对 project_id 过滤
@@ -329,14 +331,14 @@ A2A Server 以最小侵入方式将 ai_orz 暴露为标准 A2A 协议服务：�
 - a2a_server.enabled：是否启用 A2A Server
 - a2a_server.protocol_version：协议版本（如 "0.3.0"）
 - a2a_server.endpoint：JSON-RPC 端点路径（如 "/a2a"）
-- a2a_server.card_path：Agent Card 路径（如 "/.well-known/agent.json"）
+- a2a_server.card_path：Agent Card 路径（如 "/.well-known/agent-card.json"）
 
 章节来源
 - [common/src/config.rs:22-59](common/src/config.rs#L22-L59)
 - [docs/modules/07-外部Agent(A2A)/A-设计/a2a_server_design.md:421-433](docs/modules/07-外部Agent(A2A)/A-设计/a2a_server_design.md#L421-L433)
 
 ### 端点清单
-- GET /.well-known/agent.json：公开，无需认证
+- GET /.well-known/agent-card.json：公开，无需认证
 - POST /a2a：JWT 保护，JSON-RPC 2.0
 - POST /a2a/subscribe：JWT 保护，SSE 流式
 - POST /a2a/callback/{task_id}：公开，外部 Agent 回调
@@ -348,8 +350,8 @@ A2A Server 以最小侵入方式将 ai_orz 暴露为标准 A2A 协议服务：�
 - 启用 A2A Server：设置 a2a_server.enabled=true
 - 配置前端/客户端：
   - 拉取 agent.json 获取 capabilities 与 endpoint
-  - 使用 JWT 调用 POST /a2a 发起 tasks/send
-  - 轮询 tasks/get 或订阅 tasks/sendSubscribe 获取实时进展
+  - 使用 JWT 调用 POST /a2a 发起 SendMessage
+  - 轮询 GetTask 或订阅 SendStreamingMessage 获取实时进展
   - 可选：提供 notification_url 启用 PushNotifications
 - 安全加固建议：
   - 网关层限流：对 /a2a 与 /a2a/subscribe 实施速率限制

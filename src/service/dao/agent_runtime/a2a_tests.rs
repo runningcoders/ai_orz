@@ -13,15 +13,17 @@ use serde_json::json;
 fn test_extract_text_from_task_result_simple() {
     let result = json!({
         "id": "task-1",
-        "status": {"state": "completed", "timestamp": "2024-01-01T00:00:00Z"},
-        "messages": [
+        "status": {"state": "TASK_STATE_COMPLETED", "timestamp": "2024-01-01T00:00:00Z"},
+        "history": [
             {
-                "role": "user",
-                "parts": [{"type": "text", "text": "Hello"}]
+                "messageId": "m1",
+                "role": "ROLE_USER",
+                "parts": [{"text": "Hello"}]
             },
             {
-                "role": "agent",
-                "parts": [{"type": "text", "text": "Hello world"}]
+                "messageId": "m2",
+                "role": "ROLE_AGENT",
+                "parts": [{"text": "Hello world"}]
             }
         ]
     });
@@ -36,14 +38,12 @@ fn test_extract_text_from_task_result_simple() {
 fn test_extract_text_from_task_result_multiple_parts() {
     let result = json!({
         "id": "task-1",
-        "status": {"state": "completed", "timestamp": "2024-01-01T00:00:00Z"},
-        "messages": [
+        "status": {"state": "TASK_STATE_COMPLETED", "timestamp": "2024-01-01T00:00:00Z"},
+        "history": [
             {
-                "role": "assistant",
-                "parts": [
-                    {"type": "text", "text": "Line 1"},
-                    {"type": "text", "text": "Line 2"}
-                ]
+                "messageId": "m1",
+                "role": "ROLE_AGENT",
+                "parts": [{"text": "Line 1"}, {"text": "Line 2"}]
             }
         ]
     });
@@ -58,15 +58,17 @@ fn test_extract_text_from_task_result_multiple_parts() {
 fn test_extract_text_from_task_result_multiple_messages() {
     let result = json!({
         "id": "task-1",
-        "status": {"state": "completed", "timestamp": "2024-01-01T00:00:00Z"},
-        "messages": [
+        "status": {"state": "TASK_STATE_COMPLETED", "timestamp": "2024-01-01T00:00:00Z"},
+        "history": [
             {
-                "role": "assistant",
-                "parts": [{"type": "text", "text": "Part 1"}]
+                "messageId": "m1",
+                "role": "ROLE_AGENT",
+                "parts": [{"text": "Part 1"}]
             },
             {
-                "role": "agent",
-                "parts": [{"type": "text", "text": "Part 2"}]
+                "messageId": "m2",
+                "role": "ROLE_AGENT",
+                "parts": [{"text": "Part 2"}]
             }
         ]
     });
@@ -78,16 +80,35 @@ fn test_extract_text_from_task_result_multiple_messages() {
 }
 
 #[test]
+fn test_extract_text_from_task_result_artifacts() {
+    let result = json!({
+        "id": "task-1",
+        "status": {"state": "TASK_STATE_COMPLETED", "timestamp": "2024-01-01T00:00:00Z"},
+        "artifacts": [
+            {
+                "artifactId": "a1",
+                "parts": [{"text": "Artifact 1"}, {"text": "Artifact 2"}]
+            }
+        ],
+        "history": []
+    });
+
+    assert_eq!(
+        extract_text_from_task_result(&result),
+        Some("Artifact 1\nArtifact 2".to_string())
+    );
+}
+
+#[test]
 fn test_extract_text_from_task_result_no_text_parts() {
     let result = json!({
         "id": "task-1",
-        "status": {"state": "completed", "timestamp": "2024-01-01T00:00:00Z"},
-        "messages": [
+        "status": {"state": "TASK_STATE_COMPLETED", "timestamp": "2024-01-01T00:00:00Z"},
+        "history": [
             {
-                "role": "assistant",
-                "parts": [
-                    {"type": "file", "file": {"name": "test.txt"}}
-                ]
+                "messageId": "m1",
+                "role": "ROLE_AGENT",
+                "parts": [{"raw": "dGVzdA==", "filename": "test.txt"}]
             }
         ]
     });
@@ -99,8 +120,8 @@ fn test_extract_text_from_task_result_no_text_parts() {
 fn test_extract_text_from_task_result_empty_messages() {
     let result = json!({
         "id": "task-1",
-        "status": {"state": "working", "timestamp": "2024-01-01T00:00:00Z"},
-        "messages": []
+        "status": {"state": "TASK_STATE_WORKING", "timestamp": "2024-01-01T00:00:00Z"},
+        "history": []
     });
 
     assert_eq!(extract_text_from_task_result(&result), None);
@@ -113,33 +134,34 @@ fn test_extract_text_from_task_result_no_messages_field() {
 
 #[test]
 fn test_json_rpc_request_serialization() {
-    let params = SendTaskParams {
-        id: "task-1".to_string(),
-        message: common::api::a2a::A2aMessage {
-            role: "user".to_string(),
-            parts: vec![A2aMessagePart::Text {
-                text: "hello".to_string(),
-            }],
-            message_id: None,
-            task_id: Some("task-1".to_string()),
+    let params = A2aSendMessageParams {
+        message: A2aMessage {
+            message_id: "task-1".to_string(),
+            role: A2aMessageRole::User,
+            parts: vec![A2aPart::text("hello")],
+            context_id: None,
+            task_id: None,
+            metadata: None,
+            extensions: vec![],
+            reference_task_ids: vec![],
         },
-        session_id: None,
+        configuration: None,
         metadata: None,
-        notification_url: None,
+        tenant: None,
     };
 
     let request = JsonRpcRequest {
         jsonrpc: "2.0".to_string(),
-        method: "tasks/send".to_string(),
+        method: methods::SEND_MESSAGE.to_string(),
         params: serde_json::to_value(&params).unwrap(),
         id: Value::Number(42.into()),
     };
 
     let json_val = serde_json::to_value(&request).unwrap();
     assert_eq!(json_val["jsonrpc"], "2.0");
-    assert_eq!(json_val["method"], "tasks/send");
-    assert_eq!(json_val["params"]["id"], "task-1");
-    assert_eq!(json_val["params"]["message"]["role"], "user");
+    assert_eq!(json_val["method"], "SendMessage");
+    assert_eq!(json_val["params"]["message"]["messageId"], "task-1");
+    assert_eq!(json_val["params"]["message"]["role"], "ROLE_USER");
     assert_eq!(json_val["id"], 42);
 }
 
@@ -149,8 +171,8 @@ fn test_json_rpc_response_deserialization_result() {
         "jsonrpc": "2.0",
         "result": {
             "id": "task-1",
-            "status": {"state": "working", "timestamp": "2024-01-01T00:00:00Z"},
-            "messages": []
+            "status": {"state": "TASK_STATE_WORKING", "timestamp": "2024-01-01T00:00:00Z"},
+            "history": []
         },
         "id": 1
     });
@@ -182,6 +204,42 @@ fn test_next_request_id() {
     let id2 = next_request_id();
     assert!(id1.is_number());
     assert_ne!(id1, id2);
+}
+
+#[test]
+fn test_parse_send_message_result_wrapped_task_and_message() {
+    let wrapped_task = json!({
+        "task": {
+            "id": "t1",
+            "status": {"state": "TASK_STATE_COMPLETED"},
+            "artifacts": [{"artifactId": "a1", "parts": [{"text": "done"}]}],
+            "history": []
+        }
+    });
+    let (text, task) = parse_send_message_result(&wrapped_task);
+    assert_eq!(text.as_deref(), Some("done"));
+    assert_eq!(task.map(|t| t.id), Some("t1".to_string()));
+
+    let wrapped_message = json!({
+        "message": {
+            "messageId": "m1",
+            "role": "ROLE_AGENT",
+            "parts": [{"text": "direct answer"}]
+        }
+    });
+    let (text, task) = parse_send_message_result(&wrapped_message);
+    assert_eq!(text.as_deref(), Some("direct answer"));
+    assert!(task.is_none());
+
+    // 兼容非标准裸 Task 响应
+    let bare_task = json!({
+        "id": "t2",
+        "status": {"state": "TASK_STATE_WORKING"},
+        "history": []
+    });
+    let (text, task) = parse_send_message_result(&bare_task);
+    assert_eq!(text, None);
+    assert_eq!(task.map(|t| t.id), Some("t2".to_string()));
 }
 
 // ==================== 联邦调用（P4）====================
@@ -252,15 +310,17 @@ fn federated_config(endpoint: String, deadline: u64, poll_ms: u64) -> FederatedC
 
 #[tokio::test]
 async fn test_federated_call_sync_completion() {
-    // 同步型对端：send 即返回 completed + agent 文本
+    // 同步型对端：SendMessage 即返回 completed + agent 文本
     let (endpoint, recorded) = spawn_stub_a2a_server(Arc::new(|_req| {
         json!({
-            "id": "t1",
-            "status": {"state": "completed", "timestamp": "2026-01-01T00:00:00Z"},
-            "messages": [
-                {"role": "user", "parts": [{"type": "text", "text": "hi"}]},
-                {"role": "agent", "parts": [{"type": "text", "text": "pong"}]}
-            ]
+            "task": {
+                "id": "t1",
+                "status": {"state": "TASK_STATE_COMPLETED", "timestamp": "2026-01-01T00:00:00Z"},
+                "history": [
+                    {"messageId": "m1", "role": "ROLE_USER", "parts": [{"text": "hi"}]},
+                    {"messageId": "m2", "role": "ROLE_AGENT", "parts": [{"text": "pong"}]}
+                ]
+            }
         })
     }))
     .await;
@@ -273,7 +333,7 @@ async fn test_federated_call_sync_completion() {
     assert_eq!(reply, "pong");
 
     let rec = recorded.lock().unwrap();
-    assert_eq!(rec.len(), 1, "同步型对端不应产生 tasks/get");
+    assert_eq!(rec.len(), 1, "同步型对端不应产生 GetTask");
     let (key_id, decl) = &rec[0];
     assert!(
         key_id
@@ -290,20 +350,22 @@ async fn test_federated_call_sync_completion() {
 
 #[tokio::test]
 async fn test_federated_call_send_then_poll() {
-    // 异步型对端（ai_orz 节点行为）：send → working，get → completed
+    // 异步型对端（ai_orz 节点行为）：SendMessage → working，GetTask → completed
     let (endpoint, recorded) = spawn_stub_a2a_server(Arc::new(|req| {
-        if req["method"] == "tasks/send" {
+        if req["method"] == methods::SEND_MESSAGE {
             json!({
-                "id": "t1",
-                "status": {"state": "working", "timestamp": "2026-01-01T00:00:00Z"},
-                "messages": []
+                "task": {
+                    "id": "t1",
+                    "status": {"state": "TASK_STATE_WORKING", "timestamp": "2026-01-01T00:00:00Z"},
+                    "history": []
+                }
             })
         } else {
             json!({
                 "id": "t1",
-                "status": {"state": "completed", "timestamp": "2026-01-01T00:00:01Z"},
-                "messages": [
-                    {"role": "agent", "parts": [{"type": "text", "text": "echo-back"}]}
+                "status": {"state": "TASK_STATE_COMPLETED", "timestamp": "2026-01-01T00:00:01Z"},
+                "history": [
+                    {"messageId": "m1", "role": "ROLE_AGENT", "parts": [{"text": "echo-back"}]}
                 ]
             })
         }
@@ -317,7 +379,7 @@ async fn test_federated_call_send_then_poll() {
             .unwrap();
     assert_eq!(reply, "echo-back");
     let rec = recorded.lock().unwrap();
-    assert_eq!(rec.len(), 2, "send + 一次 get");
+    assert_eq!(rec.len(), 2, "SendMessage + 一次 GetTask");
     // 轮询请求也必须携带声明头与签名头（对端日志全程带 org 维度，全程 fail-closed 验签）
     assert!(rec.iter().all(|(key_id, decl)| {
         key_id.is_some()
@@ -330,9 +392,11 @@ async fn test_federated_call_send_then_poll() {
 async fn test_federated_call_failed_state() {
     let (endpoint, _rec) = spawn_stub_a2a_server(Arc::new(|_req| {
         json!({
-            "id": "t1",
-            "status": {"state": "failed", "timestamp": "2026-01-01T00:00:00Z"},
-            "messages": []
+            "task": {
+                "id": "t1",
+                "status": {"state": "TASK_STATE_FAILED", "timestamp": "2026-01-01T00:00:00Z"},
+                "history": []
+            }
         })
     }))
     .await;
@@ -347,17 +411,19 @@ async fn test_federated_call_failed_state() {
 async fn test_federated_call_timeout() {
     // 对端永远 working：应超时返回错误而不是无限挂起
     let (endpoint, _rec) = spawn_stub_a2a_server(Arc::new(|req| {
-        if req["method"] == "tasks/send" {
+        if req["method"] == methods::SEND_MESSAGE {
             json!({
-                "id": "t1",
-                "status": {"state": "working", "timestamp": "2026-01-01T00:00:00Z"},
-                "messages": []
+                "task": {
+                    "id": "t1",
+                    "status": {"state": "TASK_STATE_WORKING", "timestamp": "2026-01-01T00:00:00Z"},
+                    "history": []
+                }
             })
         } else {
             json!({
                 "id": "t1",
-                "status": {"state": "working", "timestamp": "2026-01-01T00:00:01Z"},
-                "messages": []
+                "status": {"state": "TASK_STATE_WORKING", "timestamp": "2026-01-01T00:00:01Z"},
+                "history": []
             })
         }
     }))

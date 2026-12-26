@@ -1,7 +1,7 @@
 //! mapper 单元测试
 
 use super::mapper::*;
-use common::api::a2a::{A2aMessage, A2aMessagePart, A2aTaskState};
+use common::api::a2a::{A2aMessage, A2aMessageRole, A2aPart, A2aTaskState};
 use common::enums::{MessageRole, MessageType, ProjectStatus};
 
 use crate::models::file::FileMeta;
@@ -31,52 +31,37 @@ fn project_status_archived_maps_to_canceled() {
     assert!(matches!(state, A2aTaskState::Canceled));
 }
 
+fn make_a2a_message(parts: Vec<A2aPart>) -> A2aMessage {
+    A2aMessage {
+        message_id: "msg-1".to_string(),
+        role: A2aMessageRole::User,
+        parts,
+        context_id: None,
+        task_id: None,
+        metadata: None,
+        extensions: vec![],
+        reference_task_ids: vec![],
+    }
+}
+
 #[test]
 fn extract_text_from_single_text_part() {
-    let msg = A2aMessage {
-        role: "user".to_string(),
-        parts: vec![A2aMessagePart::Text {
-            text: "你好".to_string(),
-        }],
-        message_id: None,
-        task_id: None,
-    };
+    let msg = make_a2a_message(vec![A2aPart::text("你好")]);
     assert_eq!(extract_text_from_a2a_message(&msg), "你好");
 }
 
 #[test]
 fn extract_text_from_multiple_text_parts() {
-    let msg = A2aMessage {
-        role: "user".to_string(),
-        parts: vec![
-            A2aMessagePart::Text {
-                text: "第一行".to_string(),
-            },
-            A2aMessagePart::Text {
-                text: "第二行".to_string(),
-            },
-        ],
-        message_id: None,
-        task_id: None,
-    };
+    let msg = make_a2a_message(vec![A2aPart::text("第一行"), A2aPart::text("第二行")]);
     assert_eq!(extract_text_from_a2a_message(&msg), "第一行\n第二行");
 }
 
 #[test]
 fn extract_text_ignores_non_text_parts() {
-    let msg = A2aMessage {
-        role: "user".to_string(),
-        parts: vec![
-            A2aMessagePart::Text {
-                text: "文本".to_string(),
-            },
-            A2aMessagePart::Data {
-                data: serde_json::json!({"key": "value"}),
-            },
-        ],
-        message_id: None,
-        task_id: None,
-    };
+    let msg = make_a2a_message(vec![
+        A2aPart::text("文本"),
+        A2aPart::data(serde_json::json!({"key": "value"})),
+    ]);
     assert_eq!(extract_text_from_a2a_message(&msg), "文本");
 }
 
@@ -105,7 +90,7 @@ fn make_test_message(from_role: MessageRole, content: &str) -> Message {
 fn user_message_maps_to_user_role() {
     let msg = make_test_message(MessageRole::User, "用户消息");
     let a2a_msg = message_to_a2a(&msg, "task-1");
-    assert_eq!(a2a_msg.role, "user");
+    assert_eq!(a2a_msg.role, A2aMessageRole::User);
     assert_eq!(a2a_msg.task_id, Some("task-1".to_string()));
 }
 
@@ -113,7 +98,7 @@ fn user_message_maps_to_user_role() {
 fn agent_message_maps_to_agent_role() {
     let msg = make_test_message(MessageRole::Agent, "Agent 回复");
     let a2a_msg = message_to_a2a(&msg, "task-1");
-    assert_eq!(a2a_msg.role, "agent");
+    assert_eq!(a2a_msg.role, A2aMessageRole::Agent);
 }
 
 #[test]
@@ -127,12 +112,12 @@ fn build_a2a_task_assembles_correctly() {
         ProjectStatus::Completed,
         &messages,
         &[],
-        Some("session-1".to_string()),
+        Some("context-1".to_string()),
     );
     assert_eq!(task.id, "project-1");
-    assert_eq!(task.session_id, Some("session-1".to_string()));
+    assert_eq!(task.context_id, Some("context-1".to_string()));
     assert!(matches!(task.status.state, A2aTaskState::Completed));
-    assert_eq!(task.messages.len(), 2);
-    assert_eq!(task.messages[0].role, "user");
-    assert_eq!(task.messages[1].role, "agent");
+    assert_eq!(task.history.len(), 2);
+    assert_eq!(task.history[0].role, A2aMessageRole::User);
+    assert_eq!(task.history[1].role, A2aMessageRole::Agent);
 }

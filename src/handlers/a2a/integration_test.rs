@@ -1,6 +1,6 @@
 //! A2A Server 集成测试
 //!
-//! 测试完整流程：tasks/send → tasks/get → tasks/cancel
+//! 测试完整流程：SendMessage → GetTask → CancelTask
 
 use crate::pkg::request_context_test_support::{init_service_for_test, new_test_ctx};
 use common::api::AgentMatchCriteria;
@@ -67,6 +67,7 @@ async fn test_tasks_get_returns_not_found_for_nonexistent(pool: SqlitePool) {
         GetTaskParams {
             id: "nonexistent".to_string(),
             history_length: None,
+            metadata: None,
         },
     )
     .await;
@@ -82,6 +83,7 @@ async fn test_tasks_cancel_nonexistent_returns_error(pool: SqlitePool) {
         ctx,
         CancelTaskParams {
             id: "nonexistent".to_string(),
+            metadata: None,
         },
     )
     .await;
