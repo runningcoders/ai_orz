@@ -293,6 +293,10 @@ pub fn ChatSidePanel(
     // 置位方 = Agent 详情（切子 Tab / 切 Agent / 卸载），消费方 = 下面那条 6s 循环。
     // ⚠️ 侧栏收起时外层只是 `hidden`、组件仍挂着 —— 没有这道闸，收起时照样每 6s 发请求。
     let agent_subview_live = use_signal(|| false);
+    // 列表态事件中心的轮询闸门（F2）：Agent 列表在屏 / 侧栏可见时为 true。
+    // 与 agent_subview_live 分开（防双写）：置位方是 ProjectAgentsTab（列表态 ∧ visible），
+    // 消费方仍是下面那条 6s 循环 —— A 层 6s 只驱动「SSE 未连上时的 query 兜底节拍」。
+    let agent_list_live = use_signal(|| false);
     // 加载代际计数：按数据源分开。两份数据已能各自独立刷新，
     // 共用一代会让并发的两个请求互相把对方判为过期而丢弃
     let mut project_gen = use_signal(|| 0u64);
@@ -487,6 +491,8 @@ pub fn ChatSidePanel(
     // 循环 —— 那是给置底状态气泡用的，对这两份数据太浪费。故保留这一条低频循环。
     // 撤掉顶级「工具 / 思考」Tab 后判据从「顶级 Tab ∈ {工具,思考}」变成「在 Agent 详情
     // ∧ 子 Tab ∈ {工具,思考}」，由 Agent 详情子 Tab 置位闸门。
+    // F2 起闸门再并上 `agent_list_live`（Agent 列表在屏）：那份 6s 节拍给列表 item 的
+    // 实时事件中心做 query 兜底（SSE 未连上时用，连上即停）；两 Signal 各司其职不双写。
     // 每拍醒来重判可见性与闸门：切走 / 收起 / 返回列表立刻停摆，切回来重新计时，
     // 不会因切走前的那半拍马上触发一次。
     //
@@ -499,7 +505,7 @@ pub fn ChatSidePanel(
         spawn(async move {
             loop {
                 gloo_timers::future::sleep(Duration::from_secs(LIVE_REFRESH_SECS)).await;
-                if visible() && agent_subview_live() {
+                if visible() && (agent_subview_live() || agent_list_live()) {
                     live_tick.set(live_tick() + 1);
                 }
             }
@@ -665,6 +671,9 @@ pub fn ChatSidePanel(
                         project_id: pid_for_tab.clone(),
                         live_refresh_tick: live_tab_tick,
                         agent_subview_live,
+                        agent_list_live,
+                        visible,
+                        live_poll_tick: live_tick(),
                     }
                 },
                 None => loading_placeholder(),
@@ -704,6 +713,9 @@ pub fn ChatSidePanel(
                     without_project: true,
                     live_refresh_tick: live_tab_tick,
                     agent_subview_live,
+                    agent_list_live,
+                    visible,
+                    live_poll_tick: live_tick(),
                 }
             },
             _ => rsx! {},
@@ -1769,8 +1781,8 @@ mod tests {
             2,
             "工具 / 思考两个子 Tab 都必须按单 agent 过滤"
         );
-        // 6s 轮询闸门：visible ∧ 子 Tab ∈ {工具, 思考}
-        assert!(src.contains("if visible() && agent_subview_live() {"));
+        // 6s 轮询闸门：visible ∧（子 Tab ∈ {工具, 思考} ∨ 列表态事件中心兜底）
+        assert!(src.contains("if visible() && (agent_subview_live() || agent_list_live()) {"));
         // 旧函数已删（不得留死代码）
         let dead_fn = concat!("tab_needs_live", "_poll");
         assert!(!src.contains(dead_fn), "顶级 Tab 轮询判据应已删除");

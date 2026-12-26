@@ -21,6 +21,14 @@
 //! Loading（详情未就绪）→ Empty / Ready(list) ⇄ Detail(agent_id)。
 //! list / detail 是同一 Tab 内的两个视图态（面板内切换，不走路由）；
 //! Detail 原样复用 [`AgentInfoTab`]，返回列表时保留选中高亮。
+//!
+//! ## 内嵌实时事件中心（F2）
+//! 每个 Agent item 带一行「最新关键事件」（收起态）+ 右侧「1+1」小按钮展开 ≤10 行
+//! 滚动区。数据来自一条聚合 SSE `GET /api/v1/hr/agents/live`（订阅即全量，按 payload
+//! 顶层 `agent_id` 分流到各 item 的本地流）；无回放 → 面板变可见 / 名单变化时先用
+//! query 补首屏，SSE 未连上走 query + 6s 节拍兜底（连上即停），收到 `focus.resync`
+//! 用 query 结果重置本地流 + 轻提示。过滤表（只留思考返回 + 工具调用）在
+//! `agent_live_feed::FeedKind::kept` 唯一一处。
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -28,14 +36,23 @@ use std::time::Duration;
 use dioxus::prelude::*;
 use wasm_bindgen::JsCast;
 
-use crate::api::hr::{list_agents, query_agents};
+use crate::api::finance::query_tool_call_entries;
+use crate::api::hr::{list_agents, query_agents, query_think_traces};
+use crate::components::chat::agent_live_feed::{
+    AgentFeeds, FeedEntry, FeedSignal, merge_feeds, parse_sse, push_entry, snapshot_from_queries,
+};
 use crate::components::chat::chat_side_panel::{AgentInfoTab, loading_placeholder};
+use crate::components::markdown::MarkdownRenderer;
+use crate::components::modal::Modal;
 use crate::components::runtime_badge::runtime_badge_i32;
+use crate::hooks::{EventSourceOptions, use_event_source};
+use crate::store::toast::use_toast;
 use crate::utils::status::short_id;
+use crate::utils::time::{format_datetime_full, format_time_hm};
 use crate::utils::{avatar_initials, avatar_status_ring};
 use common::api::{
     AgentListItem, AgentQueryRequest, GetAgentResponse, ListAgentsRequest, PaginationParams,
-    TaskListItem,
+    QueryThinkTracesRequest, QueryToolCallEntriesRequest, TaskListItem,
 };
 
 /// Agent 详情批量查询上限（mention_picker CANDIDATE_LIMIT 同量级；项目任务有限不会触顶）
@@ -43,6 +60,12 @@ const AGENT_QUERY_LIMIT: usize = 50;
 
 /// 防抖刷新等待时长（毫秒），与 ChatSidePanel 保持一致
 const REFRESH_DEBOUNCE_MS: u64 = 2000;
+
+/// 聚合实时事件通道（B1 后端：订阅即全量，payload 顶层必带 agent_id）
+const AGENT_LIVE_URL: &str = "/api/v1/hr/agents/live";
+
+/// 事件中心 query 补屏 / 兜底的取数上限（后端两个接口的硬上限都是 100）
+const EVENT_QUERY_LIMIT: usize = 100;
 
 /// 推导 Agent ID 成员集合：置顶 Agent 恒在队首 + 任务 assignee
 /// （assignee_type==1 去重，保持首次出现顺序，用户 assignee 不展示）。
@@ -92,6 +115,9 @@ fn sort_project_agents(items: &mut [AgentListItem], pinned_agent_id: Option<&str
 /// - `without_project`：默认对话为 true —— 详情子 Tab 只看该 Agent 的游离记录
 /// - `live_refresh_tick`：工具 / 思考子 Tab 的刷新驱动（可见 tick + 6s 低频轮询节拍）
 /// - `agent_subview_live`：详情页子 Tab 的轮询闸门（由 AgentInfoTab 按子页置位，上层 6s 循环读）
+/// - `agent_list_live`：列表态事件中心的轮询闸门（本组件在列表态置位 / 卸载兜底）
+/// - `visible`：侧栏可见性（收起时断开聚合 SSE、停发 query）
+/// - `live_poll_tick`：6s 低频轮询节拍（SSE 未连上时的事件中心 query 兜底节拍）
 #[component]
 pub fn ProjectAgentsTab(
     pinned_agent_id: Option<String>,
@@ -113,6 +139,13 @@ pub fn ProjectAgentsTab(
     live_refresh_tick: u64,
     /// 详情页子 Tab 的轮询闸门（AgentInfoTab 置位，ChatSidePanel 6s 循环消费）
     agent_subview_live: Signal<bool>,
+    /// 列表态事件中心的轮询闸门（本组件在列表态置位 / 进详情或卸载复位；ChatSidePanel 6s 循环消费）
+    agent_list_live: Signal<bool>,
+    /// 侧栏可见性：面板收起（外层只是 hidden、组件仍挂着）时必须断开聚合 SSE
+    visible: Signal<bool>,
+    /// 6s 低频轮询节拍（只在闸门开着时在涨）：SSE 未连上时用它做 query 兜底
+    #[props(default = 0)]
+    live_poll_tick: u64,
 ) -> Element {
     // 成员集合：项目对话 = 置顶 Agent ∪ 任务 assignee；默认对话 = 全部 Agent
     let member_ids = agent_ids_from_tasks(&tasks, pinned_agent_id.as_deref());
@@ -215,6 +248,179 @@ pub fn ProjectAgentsTab(
         },
     ));
 
+    // ---- 内嵌实时事件中心（F2）：一条聚合 SSE + query 补屏 / 兜底 ----
+    //
+    // 信道（R1 v2）：只在「面板可见 ∧ 列表态（未进详情）∧ 名单非空」时建 1 条聚合
+    // SSE（use_event_source：url 变 / 置空即断开；全页面同一时刻只有这一条），
+    // 事件按 payload 顶层 `agent_id` 分流到各 Agent 的本地流（≤ MAX_FEED_ITEMS 条）。
+    // 无回放 → 面板变可见 / 名单变化 / resync 时先用 query 补一次快照；SSE 未连上时
+    // 6s 节拍（live_poll_tick）走 query 兜底，连上即停（live_connected）。
+    let toast = use_toast();
+    let mut feeds = use_signal(AgentFeeds::new);
+    let mut live_connected = use_signal(|| false);
+    // query 快照的代际计数：名单切走后迟到的旧请求直接丢弃，不能把旧快照盖回来
+    let mut feed_gen = use_signal(|| 0u64);
+    // resync 计数：聚合流 Lagged（focus.resync，不带 agent_id）时 +1，
+    // 驱动下面的 effect 用 query 结果重置本地流（R6：不是清成空白）
+    let resync_nonce = use_signal(|| 0u64);
+
+    let sse_url = if visible() && view_agent().is_none() && !scope_empty {
+        AGENT_LIVE_URL.to_string()
+    } else {
+        String::new()
+    };
+
+    let on_message = {
+        let mut feeds = feeds;
+        let mut resync_nonce = resync_nonce;
+        EventHandler::new(move |data: String| {
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(&data) else {
+                return;
+            };
+            match parse_sse(&value) {
+                Some(FeedSignal::Entry { agent_id, entry }) => {
+                    let mut guard = feeds.write();
+                    push_entry(&mut guard, &agent_id, entry);
+                }
+                Some(FeedSignal::Resync) => {
+                    let next = resync_nonce.peek().wrapping_add(1);
+                    resync_nonce.set(next);
+                    toast.info("实时事件流已重置");
+                }
+                None => {}
+            }
+        })
+    };
+    use_event_source(
+        sse_url,
+        on_message,
+        EventSourceOptions {
+            on_open: Some(EventHandler::new(move |_| live_connected.set(true))),
+            on_error: Some(EventHandler::new(move |_| live_connected.set(false))),
+            on_create_error: Some(EventHandler::new(move |_| live_connected.set(false))),
+        },
+    );
+
+    // query 补屏 / 兜底：两个既有 query 接口（agent_ids 集合，limit=100 客户端分组），
+    // 不扩 common 的接口 / 字段（R1 提醒二）。reset=true 用快照「重置」本地流（resync）。
+    let mut load_feed_snapshot = move |ids: Vec<String>, reset: bool| {
+        if ids.is_empty() {
+            return;
+        }
+        let my_gen = feed_gen() + 1;
+        feed_gen.set(my_gen);
+        let joined = ids.join(",");
+        spawn(async move {
+            let think_req = QueryThinkTracesRequest {
+                agent_ids: Some(joined.clone()),
+                pagination: PaginationParams {
+                    limit: Some(EVENT_QUERY_LIMIT),
+                    offset: None,
+                },
+                ..Default::default()
+            };
+            let tool_req = QueryToolCallEntriesRequest {
+                agent_ids: Some(joined),
+                limit: Some(EVENT_QUERY_LIMIT),
+                offset: None,
+                ..Default::default()
+            };
+            let (Ok(think), Ok(tools)) = (
+                query_think_traces(&think_req).await,
+                query_tool_call_entries(&tool_req).await,
+            ) else {
+                return;
+            };
+            // 代际校验：名单切走后迟到的旧请求丢弃（同 load_agents 口径）
+            if feed_gen() != my_gen {
+                return;
+            }
+            let snapshot = snapshot_from_queries(&think.items, &tools.items);
+            if reset {
+                feeds.set(snapshot);
+            } else {
+                let mut guard = feeds.write();
+                merge_feeds(&mut guard, snapshot);
+            }
+        });
+    };
+
+    // feed 作用域键：与 agents 列表同源（全量模式 = 组织内全部 Agent 的 id 集合）
+    let feed_scope_key = {
+        let list = agents.read();
+        let mut ids: Vec<&str> = list.iter().map(|a| a.id.as_str()).collect();
+        ids.sort_unstable();
+        ids.join(",")
+    };
+    let mut prev_feed_scope = use_signal(String::new);
+    let mut prev_feed_tick = use_signal(|| 0u64);
+    let mut prev_feed_nonce = use_signal(|| 0u64);
+    let mut prev_feed_active = use_signal(|| false);
+
+    use_effect(use_reactive(
+        (&feed_scope_key, &live_poll_tick),
+        move |(key, tick)| {
+            // 订阅：面板重新展开 / 从详情返回列表 / resync 兜底都要重新补一次快照
+            let active = visible() && view_agent().is_none() && !key.is_empty();
+            let nonce = resync_nonce();
+            if !active {
+                if prev_feed_active() {
+                    prev_feed_active.set(false);
+                }
+                // 断开 SSE（url 置空）后连接态归零：重新可见时由 on_open 重新置位，
+                // 避免残留的 true 让「未连上时 6s 兜底」在重连窗口内被误跳过
+                if *live_connected.peek() {
+                    live_connected.set(false);
+                }
+                return;
+            }
+            let scope_changed = prev_feed_scope() != key;
+            let nonce_changed = prev_feed_nonce() != nonce;
+            let tick_changed = prev_feed_tick() != tick;
+            let became_active = !prev_feed_active();
+            if became_active {
+                prev_feed_active.set(true);
+            }
+            if scope_changed {
+                prev_feed_scope.set(key.clone());
+            }
+            if nonce_changed {
+                prev_feed_nonce.set(nonce);
+            }
+            if tick_changed {
+                prev_feed_tick.set(tick);
+            }
+            let ids: Vec<String> = key.split(',').map(str::to_string).collect();
+            if scope_changed || nonce_changed {
+                // 名单切换：清掉旧名单的流后用 query 重置；resync：用 query 重置（不是清成空白）
+                if scope_changed {
+                    feeds.set(AgentFeeds::new());
+                }
+                load_feed_snapshot(ids, true);
+            } else if became_active {
+                // 面板重新可见 / 从详情返回列表：补一次首屏
+                load_feed_snapshot(ids, false);
+            } else if tick_changed && !live_connected() {
+                // 兜底：SSE 未连上 → 6s 节拍 query；连上即停
+                load_feed_snapshot(ids, false);
+            }
+        },
+    ));
+
+    // 列表态轮询闸门：另开独立 Signal（不与 AgentInfoTab 的 agent_subview_live 双写）。
+    // 置位 = 列表态（未进详情）∧ 侧栏可见 ∧ 名单非空；卸载时 use_drop 兜底复位。
+    use_effect(use_reactive(&feed_scope_key, move |key: String| {
+        let live = visible() && view_agent().is_none() && !key.is_empty();
+        if *agent_list_live.peek() != live {
+            agent_list_live.set(live);
+        }
+    }));
+    use_drop(move || {
+        if *agent_list_live.peek() {
+            agent_list_live.set(false);
+        }
+    });
+
     // ---- 渲染分支（全部 hook 已在上方完成，早退安全）----
 
     if failed() {
@@ -290,11 +496,13 @@ pub fn ProjectAgentsTab(
                         .filter(|t| t.assignee_type == 1 && t.assignee_id == a.id)
                         .map(|t| t.title.clone())
                         .collect();
+                    let entries: Vec<FeedEntry> = feeds.read().get(&a.id).cloned().unwrap_or_default();
                     rsx! {
                         ProjectAgentRow {
                             key: "{aid_open}",
                             agent: a,
                             task_titles,
+                            entries,
                             selected: is_selected,
                             on_open: move |_| {
                                 view_agent.set(Some(aid_open.clone()));
@@ -317,10 +525,16 @@ pub fn ProjectAgentsTab(
 /// （两块完整切分，不受左侧文本截断影响）；点按钮在行底展开/收起
 /// 「1. 2. 3.」编号任务列表；Agent 行之间以加深细分隔线区分（input.css）。
 /// hover / 选中 / focus 态由 `.project-agent-item` 及其修饰类提供（input.css）。
+///
+/// F2 内嵌实时事件中心：介绍下方恒有一行「最新关键事件」（收起态），右侧「1+1」
+/// 小按钮展开 ≤10 行滚动区；点事件行弹详情小弹窗（title / subtitle / body / markdown
+/// 四要素，复用 [`Modal`] 的 top layer）。所有行内控件都双重阻断冒泡
+/// （click + keydown stop_propagation），否则会触发行级「打开详情」。
 #[component]
 fn ProjectAgentRow(
     agent: AgentListItem,
     task_titles: Vec<String>,
+    entries: Vec<FeedEntry>,
     selected: bool,
     on_open: Callback,
 ) -> Element {
@@ -333,6 +547,10 @@ fn ProjectAgentRow(
     let ring = avatar_status_ring(agent.status);
     // 展开态：行内独立（项目切换行重建自动复位，无需父级清理）
     let mut expanded = use_signal(|| false);
+    // 事件中心展开态：同样行内独立（收起态 1 行，展开态 ≤10 行滚动区）
+    let mut events_expanded = use_signal(|| false);
+    // 点击事件 → 详情小弹窗的目标（None = 关闭）
+    let mut detail = use_signal(|| Option::<FeedEntry>::None);
     // 介绍：固定两行截断展示，hover 原生 tooltip 看全文；空介绍回退「暂无介绍」（零额外请求）
     let desc_text = agent
         .description
@@ -340,6 +558,7 @@ fn ProjectAgentRow(
         .filter(|d| !d.trim().is_empty())
         .unwrap_or_else(|| "暂无介绍".to_string());
     let task_total = task_titles.len();
+    let latest: Option<FeedEntry> = entries.first().cloned();
     // 运行时状态徽标统一走 runtime_badge（utils::agent_runtime 单一事实源）
     rsx! {
         div {
@@ -387,6 +606,80 @@ fn ProjectAgentRow(
                     "任务 {task_total}"
                 }
             }
+            // ---- F2 内嵌实时事件中心：收起态 1 行（最新关键事件）+ 右侧「1+1」展开按钮 ----
+            // 行恒在（无事件时给占位文案，保证「打开列表页就能看到」的可见形态稳定）
+            div { class: "project-agent-item-event",
+                if let Some(item) = latest.clone() {
+                    // 点事件行 → 详情小弹窗（双重阻断，不触发行级 on_open）
+                    button {
+                        class: "project-agent-item-event-line",
+                        title: "{item.title}",
+                        onclick: {
+                            let item = item.clone();
+                            move |evt: MouseEvent| {
+                                evt.stop_propagation();
+                                detail.set(Some(item.clone()));
+                            }
+                        },
+                        onkeydown: move |evt: KeyboardEvent| evt.stop_propagation(),
+                        span { class: "project-agent-item-event-dot {item.kind.dot()}" }
+                        span { class: "project-agent-item-event-glyph {item.kind.tone()}",
+                            "{item.kind.glyph()}"
+                        }
+                        span { class: "project-agent-item-event-title", "{item.title}" }
+                        span { class: "project-agent-item-event-time",
+                            "{format_time_hm(item.at_ms)}"
+                        }
+                    }
+                } else {
+                    span { class: "project-agent-item-event-empty", "暂无关键事件" }
+                }
+                // 「1+1」小下拉按钮：点击展开 / 收起完整事件流（≤10 行滚动区）
+                button {
+                    class: "project-agent-item-events-btn",
+                    title: if events_expanded() { "点击收起实时事件" } else { "点击展开实时事件" },
+                    onclick: move |evt: MouseEvent| {
+                        evt.stop_propagation();
+                        events_expanded.set(!events_expanded());
+                    },
+                    onkeydown: move |evt: KeyboardEvent| evt.stop_propagation(),
+                    if events_expanded() { "收起" } else { "1+1" }
+                }
+            }
+            // 事件中心展开态：≤10 行完整形态，滚动可见，可再收起
+            if events_expanded() {
+                div { class: "project-agent-item-event-list",
+                    if entries.is_empty() {
+                        div { class: "text-xs text-base-content/40", "暂无关键事件" }
+                    } else {
+                        for item in entries.iter() {
+                            {
+                                let item_clone = item.clone();
+                                rsx! {
+                                    button {
+                                        key: "{item.key}",
+                                        class: "project-agent-item-event-row",
+                                        title: "{item.title}",
+                                        onclick: move |evt: MouseEvent| {
+                                            evt.stop_propagation();
+                                            detail.set(Some(item_clone.clone()));
+                                        },
+                                        onkeydown: move |evt: KeyboardEvent| evt.stop_propagation(),
+                                        span { class: "project-agent-item-event-dot {item.kind.dot()}" }
+                                        span { class: "project-agent-item-event-glyph {item.kind.tone()}",
+                                            "{item.kind.glyph()}"
+                                        }
+                                        span { class: "project-agent-item-event-title", "{item.title}" }
+                                        span { class: "project-agent-item-event-time",
+                                            "{format_time_hm(item.at_ms)}"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             // 展开区：任务数按钮展开/收起的「1. 2. 3.」编号任务列表
             if expanded() {
                 div { class: "project-agent-item-detail",
@@ -397,6 +690,41 @@ fn ProjectAgentRow(
                         ol { class: "project-agent-item-tasks",
                             for t in task_titles.iter() {
                                 li { key: "{t}", title: "{t}", "{t}" }
+                            }
+                        }
+                    }
+                }
+            }
+            // 详情小弹窗：top layer（原生 dialog.showModal），四要素 title / subtitle / body / markdown。
+            // ⚠️ 弹窗是行级 div 的 DOM 后代：点击遮罩 / 键盘事件会沿虚拟树冒泡到行级
+            // onclick / onkeydown（触发行级「打开详情」），故外层包一层 stop_propagation。
+            if let Some(item) = detail() {
+                div {
+                    onclick: move |evt: MouseEvent| evt.stop_propagation(),
+                    onkeydown: move |evt: KeyboardEvent| evt.stop_propagation(),
+                    Modal {
+                        show: true,
+                        title: item.title.clone(),
+                        on_close: move |_| detail.set(None),
+                        width_class: Some("max-w-2xl".to_string()),
+                        div { class: "space-y-2",
+                            div { class: "flex items-center gap-2 text-xs text-base-content/60",
+                                span { class: "{item.kind.tone()}", "{item.kind.glyph()} {item.kind.label()}" }
+                                if !item.subtitle.is_empty() {
+                                    span { class: "truncate", "{item.subtitle}" }
+                                }
+                                span { class: "ml-auto font-mono text-[11px] text-base-content/50",
+                                    "{format_datetime_full(item.at_ms)}"
+                                }
+                            }
+                            if item.markdown {
+                                div { class: "max-h-[60vh] overflow-y-auto rounded-md border border-base-content/10 bg-base-200/40 p-3",
+                                    MarkdownRenderer { content: item.body.clone(), compact: true }
+                                }
+                            } else {
+                                pre { class: "max-h-[60vh] overflow-y-auto whitespace-pre-wrap break-all rounded-md border border-base-content/10 bg-base-200/40 p-3 font-mono text-[11px] leading-relaxed text-base-content/70",
+                                    "{item.body}"
+                                }
                             }
                         }
                     }
