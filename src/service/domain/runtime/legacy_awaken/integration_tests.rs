@@ -525,6 +525,8 @@ async fn poll_front_absorbs_same_sender_and_appends_without_cerebellum(pool: Sql
     let mut injected = make_message("我再补充一个问题");
     injected.po.to_id = deps.agent.po.id.clone();
     injected.po.created_at = deps.message.po.created_at + 1;
+    // v2：无 project/task 时「同上下文」= 同链（锚点 root 缺省 ⇒ 以锚点为链根）
+    injected.po.root_id = Some(deps.message.po.id.clone());
     crate::service::dal::message::dal()
         .save_message(ctx, &injected)
         .await
@@ -574,6 +576,8 @@ async fn poll_exit_supplements_direct_and_drops_stale_answer_without_brain(pool:
     let mut injected = make_message("补充：请再展开讲讲");
     injected.po.to_id = deps.agent.po.id.clone();
     injected.po.created_at = deps.message.po.created_at + 1;
+    // v2：无 project/task 时「同上下文」= 同链（锚点 root 缺省 ⇒ 以锚点为链根）
+    injected.po.root_id = Some(deps.message.po.id.clone());
     crate::service::dal::message::dal()
         .save_message(ctx.clone(), &injected)
         .await
@@ -1416,6 +1420,8 @@ async fn poll_front_reinterpret_rewinds_intent_with_brain(pool: SqlitePool) {
     let mut injected = make_message("换个方向，别做原来那个了");
     injected.po.to_id = deps.agent.po.id.clone();
     injected.po.created_at = deps.message.po.created_at + 1;
+    // v2：无 project/task 时「同上下文」= 同链（锚点 root 缺省 ⇒ 以锚点为链根）
+    injected.po.root_id = Some(deps.message.po.id.clone());
     crate::service::dal::message::dal()
         .save_message(ctx, &injected)
         .await
@@ -1463,6 +1469,8 @@ async fn poll_exit_reinterpret_rewinds_intent(pool: SqlitePool) {
     let mut injected = make_message("换方向：请重新梳理需求");
     injected.po.to_id = deps.agent.po.id.clone();
     injected.po.created_at = deps.message.po.created_at + 1;
+    // v2：无 project/task 时「同上下文」= 同链（锚点 root 缺省 ⇒ 以锚点为链根）
+    injected.po.root_id = Some(deps.message.po.id.clone());
     crate::service::dal::message::dal()
         .save_message(ctx.clone(), &injected)
         .await

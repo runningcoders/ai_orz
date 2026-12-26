@@ -17,6 +17,7 @@ fn anchor() -> InboxAnchor {
         from_role: MessageRole::User,
         project_id: None,
         task_id: None,
+        root_id: None,
         thread_id: None,
         message_type: MessageType::Text,
         created_at: 1000,

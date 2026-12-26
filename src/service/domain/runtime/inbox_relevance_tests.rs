@@ -15,6 +15,7 @@ fn anchor(content: &str) -> InboxAnchor {
         from_role: common::enums::MessageRole::User,
         project_id: None,
         task_id: None,
+        root_id: None,
         thread_id: None,
         message_type: common::enums::MessageType::Text,
         created_at: 1_000,
