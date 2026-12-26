@@ -1287,6 +1287,41 @@ mod prior_message_selection {
         );
     }
 
+    /// 被取消的前序消息在渲染时带〔用户已取消〕行首标记；未取消的不带。
+    /// 两个选择出口（会话 / 链）共用同一标记出口。
+    #[test]
+    fn cancelled_prior_items_carry_marker_and_plain_ones_do_not() {
+        let anchor = po("anchor", 100);
+        let mut cancelled = po("cancelled", 95);
+        cancelled.status = MessageStatus::Cancelled;
+        let plain = po("m0", 90);
+
+        // 入参是 DESC 顺序（最新在前）：cancelled(95) → plain(90)，输出为时间正序
+        let desc = vec![cancelled.clone(), plain.clone()];
+        let (conv_items, _) = select_conversation_items(desc, &anchor, 6);
+        assert_eq!(conv_items.len(), 2);
+        assert!(
+            !conv_items[0].starts_with(crate::models::prompt_builder::CANCELLED_PRIOR_MARKER),
+            "普通条目不得带标记：{}",
+            conv_items[0]
+        );
+        assert!(
+            conv_items[1].starts_with(crate::models::prompt_builder::CANCELLED_PRIOR_MARKER),
+            "被取消条目必须以标记开头：{}",
+            conv_items[1]
+        );
+
+        // 链出口：链头若是取消消息同样打标（链头原本不会被 Recalled 过滤掉的同款约束）
+        let mut head = po("root", 0);
+        head.status = MessageStatus::Cancelled;
+        let items = select_thread_items_with_keep(Some(head), vec![cancelled], &anchor, 2);
+        assert!(
+            items[0].starts_with(crate::models::prompt_builder::CANCELLED_PRIOR_MARKER),
+            "链头被取消也要带标记：{}",
+            items[0]
+        );
+    }
+
     /// 链分支按显式 limit 保留链头 + N-1 条，不写死反射的 6 条。
     #[test]
     fn chain_branch_respects_explicit_limit() {

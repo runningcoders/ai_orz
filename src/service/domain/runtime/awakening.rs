@@ -1117,6 +1117,31 @@ fn apply_prior_identity_filters(
     query.participants = Some(participants);
 }
 
+/// 前序消息条目的 Prompt 渲染：被取消的消息在行首加〔用户已取消〕标记
+///
+/// Prompt 里没有 status 字段 ⇒ 不打标记 Agent 认不出哪条已被用户叫停。
+/// 标记与渲染侧的「已取消消息」引导共用 `CANCELLED_PRIOR_MARKER` 一个常量：
+/// 渲染侧据此判断本轮要不要拼引导（`push_prior_messages`）。
+fn prior_item_prompt(m: &crate::models::message::MessagePo) -> String {
+    mark_if_cancelled(m.status, m.to_prompt())
+}
+
+/// 给被取消消息的 Prompt 文本加行首标记（前序消息区块的两个渲染出口共用）
+///
+/// 两个出口：正常唤醒的 `select_*`（`to_prompt` 全文块）与反射上下文的
+/// `recent_messages`（`to_context_line` 轻量行）—— 同一语义只收敛在这一处。
+pub(crate) fn mark_if_cancelled(status: common::enums::MessageStatus, text: String) -> String {
+    if status == common::enums::MessageStatus::Cancelled && !text.trim().is_empty() {
+        format!(
+            "{}\n{}",
+            crate::models::prompt_builder::CANCELLED_PRIOR_MARKER,
+            text
+        )
+    } else {
+        text
+    }
+}
+
 /// 纯函数：从倒序会话窗口选出时间正序的前序消息，并给出最早一条的时间戳。
 fn select_conversation_items(
     recent_desc: Vec<crate::models::message::MessagePo>,
@@ -1143,7 +1168,7 @@ fn select_conversation_items(
         if oldest_ts_ms.is_none() {
             oldest_ts_ms = Some(m.created_at);
         }
-        items.push(m.to_prompt());
+        items.push(prior_item_prompt(&m));
     }
     (items, oldest_ts_ms)
 }
@@ -1173,11 +1198,11 @@ fn select_thread_items_with_keep(
         head.filter(|h| h.id != anchor.id && h.status != common::enums::MessageStatus::Recalled)
     {
         seen.insert(head.id.clone());
-        items.push(head.to_prompt());
+        items.push(prior_item_prompt(&head));
     }
     for m in recent {
         if seen.insert(m.id.clone()) {
-            items.push(m.to_prompt());
+            items.push(prior_item_prompt(&m));
         }
     }
     items
