@@ -729,6 +729,10 @@ fn hr_routes() -> Router {
             "/agents/{id}/runtime-status",
             get(handlers::hr::agent::runtime_status_handler),
         )
+        // 聚合实时事件通道（SSE）：订阅即全量 —— 一条连接收所有 Agent 的 focus_live
+        // 事件（前端按 payload 顶层 agent_id 分流）。静态段必须排在 `/agents/{id}`
+        // 系列参数路由之前（同 runtime-list / think-traces 家族）。
+        .route("/agents/live", get(handlers::hr::agent::live_all_handler))
         // 专注浮层实时思考图（SSE）：运行时事件流，不落消息库
         .route("/agents/{id}/live", get(handlers::hr::agent::live_handler))
         .route(
@@ -1494,4 +1498,156 @@ fn system_routes() -> Router {
             "/processes/{pid}/kill",
             post(handlers::system::process::shell_kill::shell_kill_handler),
         )
+}
+
+#[cfg(test)]
+mod agent_live_route_tests {
+    use super::*;
+    use crate::pkg::RequestContext;
+    use crate::pkg::focus_live;
+    use futures_util::StreamExt;
+    use std::time::Duration;
+    use tower::ServiceExt;
+
+    /// hr_routes + RequestContext Extension（生产链路由中间件注入，这里直接 layer 一份）
+    async fn live_route_app() -> Router {
+        crate::pkg::storage::test_support::init_for_test().await;
+        hr_routes().layer(axum::Extension(RequestContext::new_system()))
+    }
+
+    async fn next_sse_chunk(resp: axum::response::Response) -> String {
+        let mut body = resp.into_body().into_data_stream();
+        let chunk = tokio::time::timeout(Duration::from_secs(5), body.next())
+            .await
+            .expect("SSE 首帧超时")
+            .expect("SSE 流不应结束")
+            .expect("读取 SSE 帧失败");
+        String::from_utf8_lossy(&chunk).to_string()
+    }
+
+    #[tokio::test]
+    async fn agents_live_hits_aggregate_handler_not_param_route() {
+        let _guard = focus_live::all_channel_test_lock().lock().await;
+        focus_live::reset_all_channel_for_test();
+        let app = live_route_app().await;
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/agents/live")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(resp.status(), StatusCode::OK);
+        let content_type = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            content_type.starts_with("text/event-stream"),
+            "/agents/live 必须命中聚合 SSE handler，不能被 /agents/{{id}} 参数路由抢走: {content_type}"
+        );
+    }
+
+    #[tokio::test]
+    async fn agents_live_streams_event_published_to_aggregate_channel() {
+        let _guard = focus_live::all_channel_test_lock().lock().await;
+        focus_live::reset_all_channel_for_test();
+        let app = live_route_app().await;
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/agents/live")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let payload = r#"{"agent_id":"agent-a","kind":"think.output"}"#;
+        focus_live::publish_all(payload.to_string());
+
+        let chunk = next_sse_chunk(resp).await;
+        assert!(chunk.contains("data: "), "SSE 帧应带 data 前缀: {chunk}");
+        assert!(
+            chunk.contains(payload),
+            "连上聚合通道后应收到发布到 focus_live 的事件原样 JSON: {chunk}"
+        );
+    }
+
+    #[tokio::test]
+    async fn agents_live_emits_focus_resync_when_lagged() {
+        let _guard = focus_live::all_channel_test_lock().lock().await;
+        focus_live::reset_all_channel_for_test();
+        let app = live_route_app().await;
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/agents/live")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // 灌满聚合缓冲（2048）+2 → 未读订阅者必然 Lagged
+        for i in 0..2050 {
+            focus_live::publish_all(format!(r#"{{"agent_id":"agent-a","n":{i}}}"#));
+        }
+
+        let chunk = next_sse_chunk(resp).await;
+        let line = chunk
+            .lines()
+            .find(|l| l.starts_with("data: "))
+            .unwrap_or_else(|| panic!("Lagged 应下发 focus.resync 帧: {chunk}"));
+        let resync: serde_json::Value =
+            serde_json::from_str(line.trim_start_matches("data: ")).unwrap();
+        assert_eq!(resync["kind"], "focus.resync");
+        assert!(resync["skipped"].as_u64().unwrap() >= 1);
+        assert!(
+            resync.get("agent_id").is_none(),
+            "resync 不带 agent_id（与 per-agent 同形）: {resync}"
+        );
+    }
+
+    #[tokio::test]
+    async fn per_agent_live_route_still_serves_its_own_channel() {
+        let _guard = focus_live::all_channel_test_lock().lock().await;
+        let app = live_route_app().await;
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/agents/agent-per-route/live")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let content_type = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        assert!(content_type.starts_with("text/event-stream"));
+
+        focus_live::publish(
+            "agent-per-route",
+            r#"{"agent_id":"agent-per-route","kind":"think"}"#.to_string(),
+        );
+        let chunk = next_sse_chunk(resp).await;
+        assert!(chunk.contains("agent-per-route"));
+    }
 }
