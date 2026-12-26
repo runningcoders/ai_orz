@@ -7,7 +7,12 @@
 //!   （默认对话 = 当前任务出现过的 Agent）。
 //!
 //! 行头渲染思考场景徽章 + 发起 Agent 身份 chip，点击展开节点 occurrence
-//! 序列与选路记录（展开即用，不二次请求）。场景筛选与分页在前端驱动。
+//! 序列与选路记录（展开即用，不二次请求）。分页在前端驱动。
+//!
+//! 场景**不提供筛选**：进入本组件的作用域已按 Agent 过滤（Agent 详情子 Tab 传
+//! `agent_ids=Some(vec![agent_id])`），场景分类维度随之删掉（AMan 2026-12-26 口径③）。
+//! 行内 `scene_label(&scene)` 徽标是**单条记录的属性**（这条是唤醒 / 沉淀 / 总结），
+//! 不是筛选维度 —— 保留。
 
 use std::time::Duration;
 
@@ -147,7 +152,6 @@ pub fn ThinkTracesTab(
     let mut entries = use_signal(Vec::<ThinkTraceListItem>::new);
     let mut total = use_signal(|| 0usize);
     let mut offset = use_signal(|| 0usize);
-    let mut scene_filter = use_signal(|| None::<String>);
     let mut loading = use_signal(|| false);
     let mut loaded = use_signal(|| false);
     // 加载代际计数：防抖窗口内被更新的请求直接丢弃
@@ -162,7 +166,6 @@ pub fn ThinkTracesTab(
 
     let mut load = move |pid: Option<String>,
                          aids: Option<Vec<String>>,
-                         scene: Option<String>,
                          page_offset: usize,
                          debounce: bool| {
         if pid.is_none() && aids.as_ref().is_none_or(|ids| ids.is_empty()) && !without_project {
@@ -183,7 +186,6 @@ pub fn ThinkTracesTab(
                 // 多 Agent 走逗号分隔的单键值（GET query 不支持重复键）
                 agent_ids: aids.map(|ids| ids.join(",")),
                 without_project: without_project.then_some(true),
-                scene,
                 pagination: PaginationParams {
                     limit: Some(PAGE_SIZE),
                     offset: Some(page_offset),
@@ -234,11 +236,10 @@ pub fn ThinkTracesTab(
             }
             if scope_changed {
                 offset.set(0);
-                scene_filter.set(None);
                 expanded_key.set(None);
-                load(pid, aids, None, 0, false);
+                load(pid, aids, 0, false);
             } else if tick_changed {
-                load(pid, aids, scene_filter(), offset(), true);
+                load(pid, aids, offset(), true);
             }
         },
     ));
@@ -252,17 +253,14 @@ pub fn ThinkTracesTab(
     let list = entries.read().clone();
     let total_now = total();
     let offset_now = offset();
-    let scene_now = scene_filter();
     let (start_no, end_no) = page_bounds(offset_now, list.len(), total_now);
     let page_no = offset_now / PAGE_SIZE + 1;
     let has_prev = offset_now > 0;
     let has_next = offset_now + list.len() < total_now;
 
-    // 头部手动刷新 / 筛选 / 分页按钮需要各自捕获作用域副本
+    // 头部手动刷新 / 分页按钮需要各自捕获作用域副本
     let pid_refresh = project_id.clone();
     let aids_refresh = agent_ids.clone();
-    let pid_scene = project_id.clone();
-    let aids_scene = agent_ids.clone();
     let pid_prev = project_id.clone();
     let aids_prev = agent_ids.clone();
     let pid_next = project_id.clone();
@@ -282,44 +280,10 @@ pub fn ThinkTracesTab(
                     onclick: move |_| load(
                         pid_refresh.clone(),
                         aids_refresh.clone(),
-                        scene_filter(),
                         offset(),
                         false,
                     ),
                     "⟳"
-                }
-            }
-
-            // 场景筛选行
-            div { class: "flex flex-wrap gap-1",
-                for (label, value) in [
-                    ("全部", None),
-                    ("唤醒", Some("awaken")),
-                    ("沉淀", Some("settle")),
-                    ("总结", Some("summary")),
-                    ("压缩", Some("compact")),
-                    ("意图", Some("intent-analyze")),
-                ] {
-                    {
-                        let selected = scene_now.as_deref() == value;
-                        let pid = pid_scene.clone();
-                        let aids = aids_scene.clone();
-                        let value = value.map(|v| v.to_string());
-                        rsx! {
-                            button {
-                                key: "{label}",
-                                class: if selected { "btn hud-btn btn-xs btn-primary" } else { "btn hud-btn btn-xs btn-ghost" },
-                                onclick: move |_| {
-                                    let next = value.clone();
-                                    scene_filter.set(next.clone());
-                                    offset.set(0);
-                                    expanded_key.set(None);
-                                    load(pid.clone(), aids.clone(), next, 0, false);
-                                },
-                                "{label}"
-                            }
-                        }
-                    }
                 }
             }
 
@@ -488,7 +452,7 @@ pub fn ThinkTracesTab(
                                 let next = offset().saturating_sub(PAGE_SIZE);
                                 offset.set(next);
                                 expanded_key.set(None);
-                                load(pid_prev.clone(), aids_prev.clone(), scene_filter(), next, false);
+                                load(pid_prev.clone(), aids_prev.clone(), next, false);
                             },
                             "上一页"
                         }
@@ -499,7 +463,7 @@ pub fn ThinkTracesTab(
                                 let next = offset() + PAGE_SIZE;
                                 offset.set(next);
                                 expanded_key.set(None);
-                                load(pid_next.clone(), aids_next.clone(), scene_filter(), next, false);
+                                load(pid_next.clone(), aids_next.clone(), next, false);
                             },
                             "下一页"
                         }
@@ -545,6 +509,37 @@ mod tests {
                 ("game_action_interact".to_string(), 3)
             ],
             "按命中降序；同数按 binding key 升序，Top N 截断"
+        );
+    }
+
+    /// 结构守卫：场景筛选行已删（按 Agent 过滤后场景分类维度不再需要），
+    /// 但**行内** scene 徽标保留（单条记录的属性，不是筛选维度）。
+    #[test]
+    fn scene_filter_row_removed_inline_scene_badge_kept() {
+        let src = include_str!("think_traces_tab.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or_default()
+            .to_string();
+        let filter_sig = concat!("scene_", "filter");
+        assert!(!src.contains(filter_sig), "场景筛选 signal 应已删除");
+        // 旧筛选行的六个选项按钮（唤醒 / 沉淀 / 总结 / 压缩 / 意图 + 全部）整行消失
+        for label in [
+            "\"全部\"",
+            "\"唤醒\"",
+            "\"沉淀\"",
+            "\"总结\"",
+            "\"压缩\"",
+            "\"意图\"",
+        ] {
+            assert!(!src.contains(label), "筛选行按钮 {label} 应已删除");
+        }
+        // 查询请求固定不带 scene：scene 字段整行不再赋值（common DTO 不动）
+        assert!(!src.contains("scene,"), "load() 不应再带 scene 入参");
+        // 行内 scene 徽标保留（带引号的插值串 + 徽标 class，防被文档注释里的同名散文假命中）
+        assert!(
+            src.contains("\"{scene_label(&scene)}\"") && src.contains("badge orz-tag badge-sm"),
+            "行内 scene 徽标不得丢失"
         );
     }
 

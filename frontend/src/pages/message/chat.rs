@@ -535,7 +535,7 @@ pub fn MessageChat(project: Option<String>) -> Element {
     // 问题二：会话未读角标（仅 Text 消息计入；默认对话计入；持久化走组件层 ai_orz:unread_badges）
     let mut unread_badges = use_signal(local_store::load_unread_badges);
     // 统计周期刷新计数器：由下方 3s 轮询循环每 10 拍（30s，对齐后端统计落盘节奏）递增一次，
-    // 单独成信号以便只命中 Agent 统计 Tab，不牵动项目总览/工具 Tab 的事件驱动语义。
+    // 单独成信号以便只命中 Agent 统计 Tab，不牵动项目总览等 Tab 的事件驱动语义。
     let mut stats_poll_tick = use_signal(|| 0u64);
 
     // 当前会话目标 Agent 的**唯一**解析入口：项目会话 = 项目 owner；默认对话 = 前台 Agent。
