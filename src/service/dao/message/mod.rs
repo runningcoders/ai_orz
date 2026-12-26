@@ -52,7 +52,19 @@ pub struct MessageQuery {
     /// 用于按会话拉取上下文：群聊判定、会话详情等场景。
     pub chat_id: Option<String>,
     /// 按消息链根 ID 查询（一次拉取整条消息链）
+    ///
+    /// 语义是 `root_id = ?`（严格等于）。若要一并把「链根消息自身」也拉回来
+    /// （它的 `root_id` 往往指向自己或为空），用 [`chain_root`](Self::chain_root)。
     pub root_id: Option<String>,
+    /// 按消息链根拉取**整条链**：`AND (root_id = ? OR id = ?)`
+    ///
+    /// 与 [`root_id`](Self::root_id) 的分工：`root_id` 只匹配 `root_id = ?`，
+    /// 而链首消息的 `root_id` 常指向自身（或为 NULL），会被漏掉；本槽把
+    /// 「链根消息自身」这一支也带上，一次拉齐整条链。
+    ///
+    /// 只做粗筛（SQL 更宽），最终判据仍由领域层 `inbox::accepts` 精筛。
+    /// 与 `project_id` / `task_id` 等字段是 AND 叠加关系（调用方按需一起填）。
+    pub chain_root: Option<String>,
     /// 按接收方角色查询（如 Agent/User/System）
     pub to_role: Option<MessageRole>,
     /// 按消息类型查询
