@@ -54,7 +54,7 @@ pub struct ListMessagesRequest {
     #[param(source = "query")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limit: Option<usize>,
-    /// 按处理状态过滤（0=已撤回 / 1=待处理 / 2=处理中 / 3=处理完成 / 4=处理失败）
+    /// 按处理状态过滤（0=已撤回 / 1=待处理 / 2=处理中 / 3=处理完成 / 4=处理失败 / 5=已取消）
     ///
     /// 不传 = 不过滤（默认排除已撤回）。传 `1`（Pending）可精确拉出「尚未处理」的消息
     /// —— 它同时覆盖「排队中」与「正在处理」：`Processing` 无写入路径，在飞消息在库中
@@ -240,7 +240,7 @@ pub struct ToolCallMessagePayload {
 /// 语义边界（与工具描述同源，避免模型误承诺）：
 /// - 只对**未处理（`Pending`）**的消息有效；正在处理（in-flight）的消息会**尽力取消**
 ///   （轮次边界生效，不保证立即停止当前 LLM 调用）。
-/// - 已处理 / 已失败的消息撤回是 **no-op**（`outcome = not_recallable`，不算错误）。
+/// - 已处理 / 已失败 / 已取消的消息撤回是 **no-op**（`outcome = not_recallable`，不算错误）。
 /// - 撤回是「阻止后续消费」，**不是时间倒流**：不消除该消息对已读上下文的影响，且不可撤销。
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 pub struct RecallMessageRequest {
@@ -256,7 +256,7 @@ pub struct RecallMessageRequest {
 /// 幂等语义统一放在 `outcome` **字段**里，不靠错误码区分（撤回已/不可撤回的消息不算失败）：
 /// - `recalled`：本次成功撤回（未处理 → 标撤回；在飞 → 已发出取消信号）
 /// - `already_recalled`：此前已撤回（幂等成功，不报 error）
-/// - `not_recallable`：消息已处理 / 已失败，撤回无意义（no-op，不报 error）
+/// - `not_recallable`：消息已处理 / 已失败 / 已取消，撤回无意义（no-op，不报 error）
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct RecallMessageResponse {
     /// 本次是否产生了实际效果（`outcome = recalled` 时为 true；其余为 false 但请求仍算成功）

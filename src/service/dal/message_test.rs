@@ -1184,3 +1184,70 @@ async fn test_producer_has_no_kind_filter_by_design(pool: SqlitePool) {
     // ack 不写状态：仍是 Processing，由业务路径负责翻终态
     assert_eq!(found.po.status, MessageStatus::Processing);
 }
+
+/// **取消终态**：`Cancelled` 与 `Recalled` 同为「不可复活终态」——
+/// `find_by_id_with_recalled` 必须能读到它（否则消费入口守卫读到 None 会误判「消息不存在」→
+/// 上抛 → nack 重投 8 次）；`on_failed(Retry)` 不得把它写回 `Pending`。
+///
+/// 这两条都是 T3 引入 `Cancelled` 后必须人工补的静默失效点：
+/// 前者是「显式列全部状态」的枚举清单（漏一个 ⇒ 读不到该状态的消息），
+/// 后者是 `on_failed` 的 Retry 守卫（漏一个 ⇒ 取消被重投复活、用户刚喊停又跑一轮）。
+#[sqlx::test]
+async fn test_find_by_id_with_recalled_sees_cancelled_message(pool: SqlitePool) {
+    let (dal, ctx, message_id) = seed_message(pool, MessageStatus::Cancelled).await;
+
+    let found = dal
+        .find_by_id_with_recalled(ctx.clone(), &message_id)
+        .await
+        .unwrap()
+        .expect("不过滤终态的读路径必须能读到已取消的消息");
+    assert_eq!(found.po.status, MessageStatus::Cancelled);
+}
+
+/// **取消终态**：`on_failed(Retry)` 不得把 `Cancelled` 写回 `Pending`
+/// （否则下一次重投 / 启动恢复会把它复活 —— 用户刚喊停又跑一轮）
+#[sqlx::test]
+async fn test_producer_on_failed_keeps_cancelled_when_retried(pool: SqlitePool) {
+    let (dal, ctx, message_id) = seed_message(pool, MessageStatus::Cancelled).await;
+
+    dal.on_failed(
+        &ctx,
+        &envelope(&message_id),
+        "db timeout",
+        RetryDecision::Retry,
+        1,
+    )
+    .await
+    .unwrap();
+
+    let found = dal
+        .find_by_id_with_recalled(ctx, &message_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        found.po.status,
+        MessageStatus::Cancelled,
+        "重投收尾不得撤销取消"
+    );
+}
+
+/// **取消终态**：`on_started` 不得把 `Cancelled` 覆盖成 `Processing`
+/// （取消后事件仍排在队列里，框架回调 `on_started` 时必须被终态守卫挡下）
+#[sqlx::test]
+async fn test_producer_on_started_skips_cancelled(pool: SqlitePool) {
+    let (dal, ctx, message_id) = seed_message(pool, MessageStatus::Cancelled).await;
+
+    dal.on_started(&ctx, &envelope(&message_id)).await.unwrap();
+
+    let found = dal
+        .find_by_id_with_recalled(ctx, &message_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        found.po.status,
+        MessageStatus::Cancelled,
+        "on_started 不得覆盖取消终态"
+    );
+}

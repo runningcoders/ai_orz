@@ -502,6 +502,7 @@ impl MessageDal for MessageDalImpl {
                         MessageStatus::Processing,
                         MessageStatus::Processed,
                         MessageStatus::Failed,
+                        MessageStatus::Cancelled,
                     ]),
                     limit: Some(1),
                     ..Default::default()
@@ -902,26 +903,37 @@ impl MessageDalImpl {
         event.get("event_id").and_then(|v| v.as_str())
     }
 
-    /// 撤回终态守卫：`Recalled` 是**终态**，两条收尾写入都不得覆盖它
+    /// 收尾守卫：已 `Recalled` / `Cancelled` 的消息**不得被复活**
     ///
-    /// 撤回（`MessageStatus::Recalled`）与「消费完成」是两种互斥的结局：
-    /// 消息被撤回后，它的事件仍会在队列里走完（Phase 1 不动物理队列），
-    /// 出队时被消费者跳过 → `ack` → 框架回调 `on_consumed`。若不加守卫，
-    /// `on_consumed` 会把 `Recalled` 抹成 `Processed`，**撤回痕迹消失**
-    /// （前端徽章退回「已处理」）；`on_failed` 的 `Retry` 分支同理会把
-    /// `Recalled` 写回 `Pending`，等于「撤回被重投撤销」。
+    /// 这两条状态是「不可复活终态」（`is_terminal()` 里除了 `Processed` 的那两个 ——
+    /// `Processed` 可被重投覆盖回 `Pending` 是既有行为，见 `test_producer_on_failed_*`）：
     ///
-    /// 读-判-写之间理论上存在与「撤回写入」交错的窗口，但撤回是低频人工/工具动作，
+    /// | 结局 | 被覆盖的后果 |
+    /// |---|---|
+    /// | `Recalled`（撤回） | 撤回痕迹消失（徽章退回「已处理」）；`on_failed(Retry)` 把它写回 `Pending` ⇒ 重投复活 ⇒ **撤回被静默撤销** |
+    /// | `Cancelled`（用户取消） | 「已取消」痕迹被抹成 `Processed` / 写回 `Pending` ⇒ 用户刚喊停又跑一轮 |
+    ///
+    /// 消息被撤回/取消后，它的事件仍会在队列里走完（Phase 1 不动物理队列）：
+    /// 出队时被消费者跳过 → `ack` → 框架回调 `on_consumed`；若走错路还会回调
+    /// `on_failed(Retry)`。所以两条收尾路径都要过这道守卫。
+    ///
+    /// 返回命中的状态（`None` = 不是这两种终态，可以继续写）。
+    ///
+    /// 读-判-写之间理论上存在与「撤回/取消写入」交错的窗口，但两者都是低频动作，
     /// 且窗口内两侧都只会把状态推向各自的终态，实践中不构成问题；若要严格消除，
-    /// 需在 DAO 层加 `WHERE status != 0` 的条件更新（本期不做，YAGNI）。
-    async fn is_recalled(&self, ctx: &RequestContext, message_id: &str) -> Result<bool> {
+    /// 需在 DAO 层加条件更新（本期不做，YAGNI）。
+    async fn non_revivable_terminal_status(
+        &self,
+        ctx: &RequestContext,
+        message_id: &str,
+    ) -> Result<Option<MessageStatus>> {
         Ok(self
             .message_dao
             .query(
                 ctx.clone(),
                 MessageQuery {
                     id: Some(message_id.to_string()),
-                    status_in: Some(vec![MessageStatus::Recalled]),
+                    status_in: Some(vec![MessageStatus::Recalled, MessageStatus::Cancelled]),
                     limit: Some(1),
                     ..Default::default()
                 },
@@ -929,7 +941,7 @@ impl MessageDalImpl {
             .await?
             .into_iter()
             .next()
-            .is_some())
+            .map(|po| po.status))
     }
 }
 
@@ -972,7 +984,8 @@ impl Producer for MessageDalImpl {
         };
 
         // 终态守卫（第三条必经路径）：`update_status` 是无条件的 UPDATE，
-        // 若不挡，`Recalled`（撤回竞态）与 `Processed`（重投撞车）会被覆盖掉。
+        // 若不挡，`Recalled`（撤回竞态）/ `Processed`（重投撞车）/ `Cancelled`
+        // （用户取消后事件仍排在队列里）会被覆盖成 `Processing`。
         // 项目里 `on_consumed` / `on_failed` 已各守一道，这里是第三个写入点。
         let Some(message) = self
             .find_by_id_with_recalled(ctx.clone(), message_id)
@@ -1054,7 +1067,7 @@ impl Producer for MessageDalImpl {
         if decision == RetryDecision::Discard {
             if let Some(message_id) = Self::message_id_of(event) {
                 // 非终态才落 `Failed`：覆盖 Pending / Processing（on_started 写库失败时
-                // 仍是 Pending），已 Recalled / Processed 的不覆盖。
+                // 仍是 Pending），已 Recalled / Processed / Cancelled 的不覆盖。
                 if let Some(message) = self
                     .find_by_id_with_recalled(ctx.clone(), message_id)
                     .await?
@@ -1066,16 +1079,17 @@ impl Producer for MessageDalImpl {
             }
             return Ok(());
         }
-
         if let Some(message_id) = Self::message_id_of(event) {
-            // 撤回是终态：`Retry` 分支不得把已 `Recalled` 的消息写回 `Pending`
-            // （否则下一次启动恢复 / 重投会把它复活，撤回被静默撤销，见 `is_recalled`）
-            if self.is_recalled(ctx, message_id).await? {
+            // 终态守卫：`Retry` 分支不得把已 `Recalled` / `Cancelled` 的消息写回 `Pending`
+            // （否则下一次启动恢复 / 重投会把它复活 —— 撤回被静默撤销、取消被撤销后
+            // 再唤醒一轮）。两者同为 `is_terminal()` 里的「不可复活」终态。
+            if let Some(status) = self.non_revivable_terminal_status(ctx, message_id).await? {
                 log_info!(
                     ctx,
-                    "message_recalled",
+                    "message_terminal",
                     message_id = %message_id,
-                    "消息已撤回，跳过 on_failed 的 Pending 写回"
+                    status = ?status,
+                    "消息已终态（Recalled/Cancelled），跳过 on_failed 的 Pending 写回"
                 );
                 return Ok(());
             }
