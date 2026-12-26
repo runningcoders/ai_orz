@@ -25,6 +25,7 @@ fn anchor(id: &str) -> InboxAnchor {
         from_role: MessageRole::User,
         project_id: None,
         task_id: None,
+        root_id: None,
         thread_id: None,
         message_type: MessageType::Text,
         created_at: 1000,
@@ -81,6 +82,17 @@ async fn save(ctx: &crate::pkg::RequestContext, msg: &Message) {
         .expect("save message");
 }
 
+/// 把候选消息挂到锚点所在的那条链上（v2：无 task 时同上下文 = 同链 + 同 project）
+fn chained(mut msg: Message, anchor: &InboxAnchor) -> Message {
+    msg.po.root_id = Some(chain_root(anchor));
+    msg
+}
+
+/// 把候选消息挂到指定的另一条链（用于「异链」反例）
+fn rooted(mut msg: Message, root_id: &str) -> Message {
+    msg.po.root_id = Some(root_id.to_string());
+    msg
+}
 /// 25 条 Pending 跨 3 批（10 + 10 + 5）全部处理，不留到下一条唤醒
 #[sqlx::test]
 async fn collect_processes_all_batches(pool: SqlitePool) {
@@ -94,12 +106,15 @@ async fn collect_processes_all_batches(pool: SqlitePool) {
     for i in 0..25 {
         save(
             &ctx,
-            &make_msg(
-                &format!("{tag}-m{i:02}"),
-                1001 + i as i64,
-                "补充内容",
-                None,
-                MessageStatus::Pending,
+            &chained(
+                make_msg(
+                    &format!("{tag}-m{i:02}"),
+                    1001 + i as i64,
+                    "补充内容",
+                    None,
+                    MessageStatus::Pending,
+                ),
+                &a,
             ),
         )
         .await;
@@ -140,12 +155,15 @@ async fn collect_budget_accumulates_across_batches(pool: SqlitePool) {
     for i in 0..25 {
         save(
             &ctx,
-            &make_msg(
-                &format!("{tag}-m{i:02}"),
-                1001 + i as i64,
-                &content,
-                None,
-                MessageStatus::Pending,
+            &chained(
+                make_msg(
+                    &format!("{tag}-m{i:02}"),
+                    1001 + i as i64,
+                    &content,
+                    None,
+                    MessageStatus::Pending,
+                ),
+                &a,
             ),
         )
         .await;
@@ -195,12 +213,15 @@ async fn collect_excludes_judged_ids(pool: SqlitePool) {
     for i in 0..15 {
         save(
             &ctx,
-            &make_msg(
-                &format!("{tag}-m{i:02}"),
-                1001 + i as i64,
-                "补充内容",
-                None,
-                MessageStatus::Pending,
+            &chained(
+                make_msg(
+                    &format!("{tag}-m{i:02}"),
+                    1001 + i as i64,
+                    "补充内容",
+                    None,
+                    MessageStatus::Pending,
+                ),
+                &a,
             ),
         )
         .await;
@@ -224,12 +245,16 @@ async fn collect_excludes_judged_ids(pool: SqlitePool) {
     assert_eq!(outcome.judged.len(), 5, "judged 只含本轮新判定的候选");
 }
 
-/// 每批都强制 `status = Pending` 与同上下文过滤：Processed 与异项目消息不进
+/// 每批都强制 `status = Pending` 与 v2 同上下文过滤：
+/// 同链 + 同 project 收；同 project 但异链拒；同链但异 project 拒；Processed 拒
 #[sqlx::test]
 async fn collect_filters_status_and_context(pool: SqlitePool) {
     let ctx = init(pool);
     let tag = uuid::Uuid::now_v7().to_string();
-    let a = anchor(&format!("anchor-{tag}"));
+    let mut a = anchor(&format!("anchor-{tag}"));
+    // A-1 档：有 project、无 task ⇒ 同链 + 同 project
+    a.project_id = Some("p-ctx".to_string());
+    a.root_id = None; // root 缺省 ⇒ chain_root = a.id（锚点自身为链根）
     let cursor = InboxCursor {
         created_at: a.created_at,
         id: a.id.clone(),
@@ -237,35 +262,60 @@ async fn collect_filters_status_and_context(pool: SqlitePool) {
     for i in 0..3 {
         save(
             &ctx,
-            &make_msg(
-                &format!("{tag}-m{i:02}"),
-                1001 + i as i64,
-                "补充内容",
-                None,
-                MessageStatus::Pending,
+            &chained(
+                make_msg(
+                    &format!("{tag}-m{i:02}"),
+                    1001 + i as i64,
+                    "补充内容",
+                    Some("p-ctx"),
+                    MessageStatus::Pending,
+                ),
+                &a,
             ),
         )
         .await;
     }
     save(
         &ctx,
-        &make_msg(
-            &format!("{tag}-done"),
-            1010,
-            "补充内容",
-            None,
-            MessageStatus::Processed,
+        &chained(
+            make_msg(
+                &format!("{tag}-done"),
+                1010,
+                "补充内容",
+                Some("p-ctx"),
+                MessageStatus::Processed,
+            ),
+            &a,
         ),
     )
     .await;
+    // 同 project 但异链（root 指向别人）⇒ 拒
     save(
         &ctx,
-        &make_msg(
-            &format!("{tag}-other-project"),
-            1011,
-            "补充内容",
-            Some("other-project"),
-            MessageStatus::Pending,
+        &rooted(
+            make_msg(
+                &format!("{tag}-other-chain"),
+                1011,
+                "补充内容",
+                Some("p-ctx"),
+                MessageStatus::Pending,
+            ),
+            "someone-else-chain",
+        ),
+    )
+    .await;
+    // 同链但异 project ⇒ 拒
+    save(
+        &ctx,
+        &chained(
+            make_msg(
+                &format!("{tag}-other-project"),
+                1012,
+                "补充内容",
+                Some("other-project"),
+                MessageStatus::Pending,
+            ),
+            &a,
         ),
     )
     .await;
@@ -286,11 +336,135 @@ async fn collect_filters_status_and_context(pool: SqlitePool) {
     assert_eq!(
         outcome.injected.len(),
         3,
-        "只有 Pending 且同上下文的 3 条进"
+        "只有 Pending + 同链 + 同 project 的 3 条进"
     );
     assert_eq!(outcome.judged.len(), 3, "被过滤的候选不参与判定");
 }
 
+/// A-3 档：无 project 无 task ⇒ 同链 **且候选无 project**（带 project 的拒）
+#[sqlx::test]
+async fn collect_no_context_requires_same_chain_and_no_project(pool: SqlitePool) {
+    let ctx = init(pool);
+    let tag = uuid::Uuid::now_v7().to_string();
+    let a = anchor(&format!("anchor-{tag}"));
+    let cursor = InboxCursor {
+        created_at: a.created_at,
+        id: a.id.clone(),
+    };
+    // 同链 + 无 project ⇒ 收
+    save(
+        &ctx,
+        &chained(
+            make_msg(
+                &format!("{tag}-none"),
+                1001,
+                "补充内容",
+                None,
+                MessageStatus::Pending,
+            ),
+            &a,
+        ),
+    )
+    .await;
+    // 同链 + 有 project ⇒ 拒（project 是群隔离维度：A-3 也只收无 project 的）
+    save(
+        &ctx,
+        &chained(
+            make_msg(
+                &format!("{tag}-p1"),
+                1002,
+                "补充内容",
+                Some("p-any"),
+                MessageStatus::Pending,
+            ),
+            &a,
+        ),
+    )
+    .await;
+    // 异链（无 project）⇒ 拒
+    save(
+        &ctx,
+        &rooted(
+            make_msg(
+                &format!("{tag}-other-chain"),
+                1003,
+                "补充内容",
+                None,
+                MessageStatus::Pending,
+            ),
+            "other-root",
+        ),
+    )
+    .await;
+
+    let outcome = collect(
+        &ctx,
+        &a,
+        &cursor,
+        &BTreeSet::new(),
+        &judge_ctx(&a.agent_id),
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("collect");
+
+    assert_eq!(
+        outcome.injected.len(),
+        1,
+        "只收同链且无 project 的那一条：同链带 project 拒、异链拒"
+    );
+    assert_eq!(outcome.judged.len(), 1, "被 SQL 粗筛过滤掉的不参与判定");
+}
+
+/// SQL 粗筛的 `file_type IS NULL` 守卫：带附件的候选不进 SQL 结果，
+/// 既不注入也不被记入 judged（否则会白占一批 10 条的扫描窗口被判一次）。
+#[sqlx::test]
+async fn collect_sql_filters_out_attachment_candidates(pool: SqlitePool) {
+    let ctx = init(pool);
+    let tag = uuid::Uuid::now_v7().to_string();
+    let a = anchor(&format!("anchor-{tag}"));
+    let cursor = InboxCursor {
+        created_at: a.created_at,
+        id: a.id.clone(),
+    };
+    // 同链 + 同源 + Text + 无 project（其它条件全满足），唯一不合规项是 file_type
+    let mut attachment_msg = chained(
+        make_msg(
+            &format!("{tag}-img"),
+            1001,
+            "看这张图",
+            None,
+            MessageStatus::Pending,
+        ),
+        &a,
+    );
+    attachment_msg.po.file_type = Some(common::enums::FileType::Image);
+    save(&ctx, &attachment_msg).await;
+
+    let outcome = collect(
+        &ctx,
+        &a,
+        &cursor,
+        &BTreeSet::new(),
+        &judge_ctx(&a.agent_id),
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("collect");
+
+    assert!(
+        outcome.injected.is_empty(),
+        "带附件的候选不得注入（accepts 的 file_type.is_none() 兜住）"
+    );
+    assert!(
+        outcome.judged.is_empty(),
+        "带附件的候选不应进入判定：SQL 侧 file_type_is_null 缺了就会在这里变红"
+    );
+}
 /// 带协议附件的 Mixed 消息与 Text 锚点同上下文时应被收集，且携带附件引用
 #[sqlx::test]
 async fn collect_carries_attachment_refs_from_mixed_messages(pool: SqlitePool) {
@@ -301,12 +475,15 @@ async fn collect_carries_attachment_refs_from_mixed_messages(pool: SqlitePool) {
         created_at: a.created_at,
         id: a.id.clone(),
     };
-    let mut mixed = make_msg(
-        &format!("{tag}-mixed"),
-        1001,
-        "再看 [这张图](attachment:att-1)",
-        None,
-        MessageStatus::Pending,
+    let mut mixed = chained(
+        make_msg(
+            &format!("{tag}-mixed"),
+            1001,
+            "再看 [这张图](attachment:att-1)",
+            None,
+            MessageStatus::Pending,
+        ),
+        &a,
     );
     mixed.po.message_type = MessageType::Mixed;
     save(&ctx, &mixed).await;
@@ -347,12 +524,15 @@ async fn collect_stops_at_batch_boundary_when_budget_exceeded(pool: SqlitePool) 
     for i in 0..25 {
         save(
             &ctx,
-            &make_msg(
-                &format!("{tag}-m{i:02}"),
-                1001 + i as i64,
-                &content,
-                None,
-                MessageStatus::Pending,
+            &chained(
+                make_msg(
+                    &format!("{tag}-m{i:02}"),
+                    1001 + i as i64,
+                    &content,
+                    None,
+                    MessageStatus::Pending,
+                ),
+                &a,
             ),
         )
         .await;
@@ -404,12 +584,15 @@ async fn collect_honours_reduced_remaining_budget_from_earlier_poll(pool: Sqlite
     for i in 0..5 {
         save(
             &ctx,
-            &make_msg(
-                &format!("{tag}-m{i:02}"),
-                1001 + i as i64,
-                &content,
-                None,
-                MessageStatus::Pending,
+            &chained(
+                make_msg(
+                    &format!("{tag}-m{i:02}"),
+                    1001 + i as i64,
+                    &content,
+                    None,
+                    MessageStatus::Pending,
+                ),
+                &a,
             ),
         )
         .await;

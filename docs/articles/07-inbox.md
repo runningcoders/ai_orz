@@ -18,8 +18,7 @@ Agent 在思考中途收到消息时，要做的也是这两件事的区分：**
 po.to_id == anchor.agent_id
   && po.from_id == anchor.from_id       // 同一发送者
   && po.from_role == anchor.from_role
-  && po.project_id == anchor.project_id  // Option 相等：None 也是一种取值
-  && po.task_id == anchor.task_id
+  && context_matches(anchor, message)    // 三档：有 task 严格 / 同链同 project / 同链且候选无 project
   && message_type_allows(anchor.message_type, po.message_type, ...)
   && po.file_type.is_none()
   && thread_allows(anchor.thread_id, po.thread_id)
@@ -27,7 +26,8 @@ po.to_id == anchor.agent_id
 
 几个看起来像边角的决定：
 
-- **`project_id` / `task_id` 用 `Option` 相等，不是「空值跳过过滤」**。`None`（默认会话）也是一种上下文，不该被当成通配符。否则一个人在默认对话里说的话会混进某个任务的思考里。
+- **上下文分三档（2026-12-26 判据 v3）**：锚点有 `task_id` → `project_id` + `task_id` 双相等（同链也不豁免）；无 `task_id` 但有 `project_id` → **同一条消息链**（`chain_root(anchor)` 算出的链根）且同 project；两维皆空 → 同链 **且候选也没有 `project_id`**（project 是「群」的隔离维度，同链上带 project 的候选不能进无 project 的锚点；候选带 task 仍收）。旧口径「`project_id` / `task_id` 用 `Option` 相等，`None` 也是取值」已退役——同 project 下的消息可能带着不同的隐藏上下文，所以要「先拉同消息链、再按 project 过滤」。
+- **没有 root 就把自己当链根**：`chain_root(anchor) = anchor.root_id.filter(|r| r != anchor.id).unwrap_or(anchor.id)`。用户在一条无链消息上直接追加新消息时，那条新消息的 `root_id` 指向锚点，靠这一支才不漏。
 - **`thread_id` 只作否决项**：两边都有且不相等才拒；一边没有就放行。
 - **锚点只收 `Text`**；候选的 `Mixed` 只有在「正文里确实带附件引用」时才兼容。没有附件引用的 Mixed 是另一种协议类型，不能并进来。
 - **同一发送者**才算候选。别人插话？结构判据直接把它挡在外面（不是不礼貌，是这一轮说的是同一件事）。
@@ -87,7 +87,7 @@ token 预算的份额是 5%（`INBOX_BATCH_BP = 500`，@200K ⇒ 10_000 token）
 - 没配置小脑 / 调用失败 / 返回不完整 → 全放行并**同样写缓存**（按「已判定为相关」写）。
 - 权重缺失 / 哨兵缺失 → 该候选按相关处理。
 
-理由写得很实在：结构判据已经筛过同源 / 同任务 / 同项目 / 同线程这一轮；筛不出更细的语义分辨时才放行，既不重复问小脑，也不重复把同一批消息拼进后续轮次。
+理由写得很实在：结构判据已经筛过同源 / 同上下文三档（含同链）/ 同线程这一轮；筛不出更细的语义分辨时才放行，既不重复问小脑，也不重复把同一批消息拼进后续轮次。
 
 **每一次判定都留痕**，写穿到思考轨迹：谁被判相关、谁被判不相关、`reason`、以及是否降级（`fallback=all_related`）。不写它，事后只能靠「有没有 poll 注入日志」反推小脑结论，分不开「判不相关」与「结构过滤没捞到」。
 
@@ -104,3 +104,4 @@ token 预算的份额是 5%（`INBOX_BATCH_BP = 500`，@200K ⇒ 10_000 token）
 - **只看同一发送者**。这很保守：同事 B 在你和同事 A 讨论的中途补一句相关的话，你听不到（它会成为另一条独立的唤醒）。这是一个明确的取舍，不是遗漏。
 - **判据是概率，不是对错**。小脑可能判错；错判的后果就是「把不相干的话塞进了这一轮」或「把该并进来的新输入拆到了下一轮」。两者都不致命，但会消耗 token 或延迟。
 - **3 次吸收上限**意味着一轮里被连续追发的第 4 条消息会落在外面。这是有意的，无限吸收等于这一轮永不结束。
+- **同 project 不同链 = 两个上下文**。判据 v2 之后，同一项目下但不在同一条消息链上的两条消息会各自唤醒（「两条消息、两个上下文，分开处理」），不再因为 project 相同就并进同一轮。

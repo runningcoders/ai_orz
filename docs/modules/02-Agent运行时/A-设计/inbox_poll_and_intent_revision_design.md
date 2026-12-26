@@ -5,6 +5,7 @@ name: inbox_poll_and_intent_revision_design
 title: 思考循环中的新输入收集与意图回退设计（可中断唤醒）
 status: 现行
 scope:
+- src/service/domain/runtime/inbox.rs
 - src/service/domain/runtime/legacy_awaken/blueprint.rs
 - src/service/domain/runtime/legacy_awaken/intent_node.rs
 - src/service/domain/runtime/legacy_awaken/nodes.rs
@@ -68,7 +69,7 @@ related:
 |---|---|---|
 | `to_id` | 当前 Agent | 队列门闩已保证同一 Agent 串行 |
 | `from_id` / `from_role` | 与锚点一致 | **不限 User**：同一发送者的连续发言都可合并，Agent / System 同理 |
-| `project_id` / `task_id` | 与锚点**相等（含 None）** | 业务上下文不同即串味；无项目 / 无任务同样是一种上下文，不能用「跳过空值」代替相等 |
+| `project_id` / `task_id` / 链根 | 三档判据 `context_matches`（2026-12-26 v3） | 有 `task_id` → project+task 双相等（**同链不豁免**）；无 `task_id` 有 `project_id` → **同链**且同 project；两维皆空 → **同链**且候选也**没有 `project_id`**（project 是群隔离维度）。旧口径「`project_id`/`task_id` 的 Option 相等（含 None）」已废止 |
 | `status` | `Pending` | 只捞还没人领的 |
 | `message_type` | 锚点仅 `Text`；候选同类型，或 `Mixed` 且正文带附件引用 | `ToolCall*` / `Confirm*` / 各类通知 / 旁路附件消息不合并；`Mixed` 的图片合并进锚点视觉输入（2026-11-28） |
 | `thread_id` | **只作否决项** | 两端都有且不相等 → 拒绝；任一端缺失 → 不据此否决 |
@@ -85,15 +86,15 @@ related:
 
 游标由轮次状态持有：`after_created_at` + `after_id`（同秒并列时的稳定 tie-break）。每吸收一批就前移，保证同一条消息在一轮唤醒内只被吸收一次。
 
-**空值语义（必须显式处理）**：`project_id` / `task_id` 的匹配是 `Option` 相等，不是「空值就不过滤」。锚点为 `None` 时只吸收同样为 `None` 的消息（SQL 用 `IS NULL`），锚点为 `Some(x)` 时要求 `= x`。要覆盖三种上下文：
+**上下文判据 v3（2026-12-26 再改判，取代旧「空值语义」表）**：同上下文由 `inbox::context_matches(anchor, candidate)` 分三档判定（AMan 2026-12-26 口径：同 project 下消息可带不同隐藏上下文，要「先拉同消息链 → 再按 project 过滤」；同日复核纠正 v2：**project 是「群」的隔离维度**，无 project 的锚点不能把同链上带 project 的候选收进来 —— 否则等于两个 project 进了一条消息；task 不受此限，一次处理两个 task 尚可）：
 
-| 上下文 | 锚点取值 | 匹配要求 |
+| 上下文 | 锚点取值 | 匹配要求（`context_matches`） |
 |---|---|---|
-| 默认对话（无项目、无任务） | 两者皆 `None` | 候选消息的 `project_id`、`task_id` 也必须皆 `None` |
-| 有项目、未挂任务 | `project_id = Some(x)`、`task_id = None` | 要求同项目且 `task_id IS NULL` |
-| 项目 + 任务 | 两者皆 `Some` | 要求两端都相等 |
+| 有任务 | `task_id = Some(t)` | `candidate.project_id == anchor.project_id && candidate.task_id == Some(t)`（严格；**同链不豁免**） |
+| 有项目、未挂任务 | `project_id = Some(x)`、`task_id = None` | `same_chain(anchor, candidate) && candidate.project_id == Some(x)`；同链候选带不带 `task_id` 都收；同 project 但不同链 ⇒ 拒 |
+| 无任何上下文 | `project_id` / `task_id` 皆 `None` | `same_chain(anchor, candidate) && candidate.project_id.is_none()`：**同链且候选也必须没有 `project_id`**；同链候选带 `task_id` 仍收（task 不算群隔离）；同链但带 `project_id` ⇒ 拒 |
 
-若对空值直接跳过过滤条件，会把另一话题下挂在任务上的消息吸进本轮——这是「想支持空值」与「想少写条件」最容易混淆的地方。
+`chain_root(anchor) = anchor.root_id.filter(|r| r != anchor.id).unwrap_or(anchor.id)`：有 root 用 root（B-1）；`root_id` 缺省或等于自身时以锚点自身为链根去试拉（B-2，用户在锚点上追加消息让它成为新链的 root）；`same_chain(anchor, candidate) = candidate.root_id == Some(chain_root) || candidate.id == chain_root`。SQL 侧同口径粗筛：**三档统一发 project 等值过滤** —— `anchor.project_id` 为 `None`（默认会话）时回退默认会话哨兵 `DEFAULT_CONVERSATION_PROJECT_ID`（SQL 翻 `AND project_id IS NULL`），**不能传 `None`**（那等于不过滤，会把带 project 的同链候选放进来，与 A-3 档冲突）；无 task 档另加 `MessageQuery.chain_root`（`AND (root_id = ? OR id = ?)`）与 `file_type_is_null`（`AND file_type IS NULL`）；有 task 档原样走 `project_id` + `task_id` 等值；`task_id_is_null` 三档恒为 false。最终判定仍由 `accepts` 的 `context_matches` 精筛。
 
 **收集不等于预占**：收集器只读，不改消息状态。消息的 `Processed` 由唤醒收尾统一提交（见 §2.4），这样中途失败也不会丢。
 
@@ -209,7 +210,7 @@ RoundState.injected_ids
 1. **禁止插 index 0**：任何「有新输入」「路由提示」都只能尾插。插头会让 System 前缀整体后移，跨唤醒缓存归零。
 2. **禁止越过 `deliberate` 回退意图**：已在执行阶段时不回退，只做尾插转向。
 3. **禁止预占消息状态**：收集阶段只读，`Processed` 只在唤醒成功后提交。
-4. **禁止跨来源合并**：`from_id` / `from_role` / `project_id` / `task_id` 任一不同即不合并；`None` 也是一种取值，必须同为 `None`。`thread_id` 仅作否决项——两端都有且不同才拒绝，缺失不算冲突。不同话题的消息留在队列，等本次唤醒结束后独立处理。
+4. **禁止跨来源合并**：`from_id` / `from_role` 任一不同即不合并（同一条消息链上同一个人发给本 Agent 的才算）。上下文维度按 §2.1 的三档 `context_matches` 判：有 `task_id` 时 project+task 双相等；无 `task_id` 时要求**同链**且同 project；两维皆空时同链还不够，**候选也不能带 `project_id`**（project 是群隔离维度）。`thread_id` 仅作否决项——两端都有且不同才拒绝，缺失不算冲突。不同话题的消息留在队列，等本次唤醒结束后独立处理。
 5. **禁止复用终态字段**：`direct_answer` / `need_clarification` / `retrieved_context` 不得原样带进修订结论。
 6. **禁止重置预算**：回退不得清空 `Budget`，轮次/token/墙钟继续累计。
 7. **场景开关**：仅 `awaken` 启用三处挂点；`intent` 单轮与 `settle` / `summary` 场景关闭，避免无意义查库与被无关消息打扰。
@@ -249,8 +250,8 @@ RoundState.injected_ids
 | 场景 | 期望 |
 |---|---|
 | 无新输入 | Prompt 与改造前逐字节一致，查库不改变任何状态 |
-| 默认对话（无项目、无任务）连发 2 条 | 正常吸收，空值不跳过过滤、不误吸其它话题 |
-| 有项目但未挂任务时连发 | 正常吸收，`task_id IS NULL` 语义正确 |
+| 默认对话（无项目、无任务）连发 2 条 | 同链且无 project 才吸收；同链带 project 拒（v3）；异链不误吸 |
+| 有项目但未挂任务时连发 | 同链 + 同 project 才吸收；同 project 异链拒（v2） |
 | Agent 忙碌时前端发送 | 消息正常入队；置底「正在思考中…」与 placeholder 提示保留 |
 | 首轮前到达 2 条同源消息 | 一次唤醒吸收两条，只回复一次 |
 | 直答判定后、发送前到达新约束 | 不发送旧直答，回意图修订 |
@@ -261,7 +262,7 @@ RoundState.injected_ids
 
 ### 5.3 单测清单
 
-- 收集器判据（来源 / 项目 / 任务 / 类型 / 游标 / 上限，含三种空值上下文）；
+- 收集器判据（来源 / 上下文三档 `context_matches`（有 task 严格、同链+同 project、同链+候选无 project）/ 类型 / 游标 / 上限）与 `chain_root` / `same_chain`；
 - 同源不限角色：Agent / System 连续文本可合并；
 - 跨类型不合并（`Text + AgentNotify`、`ToolCallResult`）；
 - `thread_id` 两端冲突不合并、缺失不否决；
@@ -273,7 +274,7 @@ RoundState.injected_ids
 
 ## 六、扩展模式
 
-1. **小脑语义判据（已实现）**：结构判据（同源 / 同项目 / 同任务 / 同线程 / 同类型）先筛出同上下文候选，再交给 `domain/runtime/inbox_relevance` 做语义判断——全部候选作为一次 `Choice` 多选选项（附「都不相关」哨兵），权重过阈值且高于哨兵的才合并；单条候选退化为判断题。判据入口 `rank_related` 从参数注入 `BrainDal`（生产包装 `rank_related_with_default_dao` 注入默认单例，测试注入 mock 覆盖全部降级路径）；Brain 由节点从 Agent 携带的实例优先取得（Agent 绑定自己的小脑时自动跟随），不另开「默认小脑」旁路。权重缺失与哨兵缺失同为答案不完整，统一 fail-open 放行。判定结果按 `(anchor_id, message_id, 现场语义指纹)` 双向缓存（`runtime.inbox_relevance`）；指纹只取任务 / 项目 / 输入理解三类稳定摘要，**不取**每轮都变的「消息条数 / 最近动作」，否则缓存永不命中，而任务上下文真变了会自然生成新键。小脑未装配 / 配额耗尽 / 失败 / 无答案时 fail-open，整批按「已判定为相关」写缓存并注入。已判定 ID 随唤醒级 `InboxState.judged_ids` 下推给下一批 SQL 排除；拉取注入时**不立刻改消息状态**，注入成功的消息在唤醒成功后才由消费侧批量置 `Processed`（取消/失败保持 Pending），判定缓存与排除列表负责唤醒过程中的防重，状态提交负责跨唤醒防重。不设时间窗：同上下文补充消息隔多久都参与判断。**循环分批**：每次 `collect` 以 `INBOX_SCAN_LIMIT = 10` 为一批，小脑判定后把相关消息追加进同一份结果，再用本轮新判定的 ID 扩展 `exclude_ids` 拉下一批，直到 SQL 取不满一批（DB 已无更多 `Pending` 候选）或 token 预算触顶；预算跨批累加（同一份「思考空间占比」，不在每批重置），因此 20+ 条待处理消息能在一次唤醒内全部判完、而不是只吃前 10 条。每批判定结果都进双向缓存，后续批次只追加新候选、复用已判定的缓存，不重复调用小脑。收集器与挂点拓扑不变——三处挂点（`poll_front` / `poll_exit` / `poll_round`）共用这一份分批逻辑与同一套过滤条件。
+1. **小脑语义判据（已实现）**：结构判据（同源 / 三档上下文 `context_matches`（含同链）/ 同线程 / 同类型）先筛出同上下文候选，再交给 `domain/runtime/inbox_relevance` 做语义判断——全部候选作为一次 `Choice` 多选选项（附「都不相关」哨兵），权重过阈值且高于哨兵的才合并；单条候选退化为判断题。判据入口 `rank_related` 从参数注入 `BrainDal`（生产包装 `rank_related_with_default_dao` 注入默认单例，测试注入 mock 覆盖全部降级路径）；Brain 由节点从 Agent 携带的实例优先取得（Agent 绑定自己的小脑时自动跟随），不另开「默认小脑」旁路。权重缺失与哨兵缺失同为答案不完整，统一 fail-open 放行。判定结果按 `(anchor_id, message_id, 现场语义指纹)` 双向缓存（`runtime.inbox_relevance`）；指纹只取任务 / 项目 / 输入理解三类稳定摘要，**不取**每轮都变的「消息条数 / 最近动作」，否则缓存永不命中，而任务上下文真变了会自然生成新键。小脑未装配 / 配额耗尽 / 失败 / 无答案时 fail-open，整批按「已判定为相关」写缓存并注入。已判定 ID 随唤醒级 `InboxState.judged_ids` 下推给下一批 SQL 排除；拉取注入时**不立刻改消息状态**，注入成功的消息在唤醒成功后才由消费侧批量置 `Processed`（取消/失败保持 Pending），判定缓存与排除列表负责唤醒过程中的防重，状态提交负责跨唤醒防重。不设时间窗：同上下文补充消息隔多久都参与判断。**循环分批**：每次 `collect` 以 `INBOX_SCAN_LIMIT = 10` 为一批，小脑判定后把相关消息追加进同一份结果，再用本轮新判定的 ID 扩展 `exclude_ids` 拉下一批，直到 SQL 取不满一批（DB 已无更多 `Pending` 候选）或 token 预算触顶；预算跨批累加（同一份「思考空间占比」，不在每批重置），因此 20+ 条待处理消息能在一次唤醒内全部判完、而不是只吃前 10 条。每批判定结果都进双向缓存，后续批次只追加新候选、复用已判定的缓存，不重复调用小脑。收集器与挂点拓扑不变——三处挂点（`poll_front` / `poll_exit` / `poll_round`）共用这一份分批逻辑与同一套过滤条件。
 2. **前置批量合并统一**：唤醒开始前的批处理与 `poll_front` 共用同一收集器，区别只是「合并进 `current_message`」还是「作为修订输入」。两者不要各写一套判据。
 3. **群聊多用户**：当前限制同 `from_id`。放开时需要在收集结果里携带来源人，Prompt 中按发送者分段标注。
 4. **工具执行中途注入**：在 dispatch 节点内按工具边界检查新输入，可进一步缩短转向延迟；与轮边界语义相同，只是粒度更细。
