@@ -531,6 +531,8 @@ impl MessageDelivery for MessageDomainImpl {
         // root_id 仍为 None 但不影响新消息分组）
         // 同一次父消息查询顺带继承话题 ID 与群会话 ID：入站话题/群消息的 thread_id/
         // chat_id 由 `cmd` 直接带入；链式回复（无事件字段）回退继承父消息。
+        // 无 reply_to_id 但 ctx 带 trigger_message_id 时，链根 / 群上下文从本轮入口
+        // 消息继承（见 resolve_chain_and_group_context）。
         let (chain_root_id, inherited_thread_id, inherited_chat_id) = self
             .resolve_chain_and_group_context(&ctx, cmd.reply_to_id, &root_msg_id)
             .await;
@@ -730,7 +732,8 @@ impl MessageDelivery for MessageDomainImpl {
 
         // 查一次父消息，同时继承消息链根（root_id）、话题 ID（thread_id）与
         // 群会话 ID（chat_id）：
-        // - root_id：父消息的 root_id 作为链根；父消息缺失/无 reply_to_id → 自身为链根
+        // - root_id：父消息的 root_id 作为链根；无 reply_to_id 时从 trigger 继承，
+        //   父消息缺失且无 trigger → 自身为链根
         // - thread_id：父消息话题 ID（渠道入站话题消息才有），供出站话题内回复
         // - chat_id：父消息群会话 ID（渠道入站群消息才有），供出站按群直发
         // fallback：若父消息 root_id 为 None（历史遗留数据），用父消息 ID 作为链根
@@ -783,6 +786,14 @@ impl MessageDelivery for MessageDomainImpl {
         let id = generate_id();
         let (project_id, task_id) = resolve_message_context(cmd.project_id, cmd.task_id, &ctx);
 
+        // 链根与群上下文：与 send_to_agent / send_to_user 同口径——有 reply_to 继承父
+        // 消息，没有时从本轮入口消息（ctx.trigger_message_id）继承链根。此前 root_id
+        // 恒为自身，Async 工具调用落成一条独立新链，回执（ToolCallResult）与之后被
+        // 唤醒的 Agent 发出的消息全部跟着脱链。
+        let (chain_root_id, inherited_thread_id, inherited_chat_id) = self
+            .resolve_chain_and_group_context(&ctx, cmd.reply_to_id, &id)
+            .await;
+
         let mut payload = ToolCallMessage::new_request(
             cmd.request_id.to_string(),
             cmd.tool_id.to_string(),
@@ -817,12 +828,15 @@ impl MessageDelivery for MessageDomainImpl {
             None,
             Default::default(),
             payload.reply_to_id.clone(),
-            Some(id), // root_id
+            Some(chain_root_id), // root_id：沿 reply_to / trigger 继承（不再恒为自身）
             ctx.organization_id().cloned(),
             payload.from_id.clone(),
         );
         // 工具调用是 Agent 的内部动作：归属仍是它正在服务的用户。
         po.root_user_id = ctx.user_id().cloned().unwrap_or_default();
+        // 话题 / 群会话沿父消息或入口消息继承（与 root_id 同一份来源）
+        po.thread_id = inherited_thread_id;
+        po.chat_id = inherited_chat_id;
 
         let message = Message::from_po(po);
         let ctx = enrich_ctx!(&ctx, &message);
@@ -930,8 +944,11 @@ impl MessageDelivery for MessageDomainImpl {
         // 同处一条链。旧实现 reply_to_id=None + root_id=自身，等于每次派单都
         // 另起新链，链路信息在落库那一刻就断了。
         // 父消息查不到 / 无锚点（系统触发、存量任务）时退回自身为链根，
-        // 与 send_to_agent / send_to_user 的 fallback 口径一致。
-        let (chain_root_id, inherited_thread_id, inherited_chat_id) = match cmd.reply_to_id {
+        // 再退一步用本轮入口消息（ctx.trigger_message_id）兜底继承链根与群上下文，
+        // 与 send_to_agent / send_to_user / send_tool_call_request 的 fallback 口径一致。
+        let (mut chain_root_id, mut inherited_thread_id, mut inherited_chat_id) = match cmd
+            .reply_to_id
+        {
             Some(parent_id) => match self.message_dal.find_by_id(ctx.clone(), parent_id).await {
                 Ok(Some(parent)) => (
                     parent.po.root_id.unwrap_or_else(|| parent_id.to_string()),
@@ -964,6 +981,32 @@ impl MessageDelivery for MessageDomainImpl {
             },
             None => (id.clone(), None, None),
         };
+
+        // trigger 兜底（与 resolve_chain_and_group_context 同口径）：reply_to 缺失、
+        // 或父消息查不到继承不到链根时，从本轮入口消息继承链根；thread_id / chat_id
+        // 缺失时同样用它补齐（「有因就挂在因上」——派单不再另起新链）。
+        let trigger_id = ctx
+            .trigger_message_id()
+            .map(String::as_str)
+            .filter(|t| cmd.reply_to_id != Some(*t) && *t != id.as_str());
+        if let Some(trigger_id) = trigger_id
+            && (chain_root_id == id || inherited_thread_id.is_none() || inherited_chat_id.is_none())
+            && let Ok(Some(parent)) = self.message_dal.find_by_id(ctx.clone(), trigger_id).await
+        {
+            if chain_root_id == id {
+                chain_root_id = parent
+                    .po
+                    .root_id
+                    .clone()
+                    .unwrap_or_else(|| trigger_id.to_string());
+            }
+            if inherited_thread_id.is_none() {
+                inherited_thread_id = parent.po.thread_id;
+            }
+            if inherited_chat_id.is_none() {
+                inherited_chat_id = parent.po.chat_id;
+            }
+        }
 
         let mut po = MessagePo::new(
             id.clone(),
@@ -1177,21 +1220,26 @@ fn sender_root_user_id(ctx: &RequestContext, from_role: MessageRole, from_id: &s
 }
 
 impl MessageDomainImpl {
-    /// 落库前一次性定死链根与群上下文（`send_to_agent` / `send_to_user_with_type` 共用）：
+    /// 落库前一次性定死链根与群上下文（`send_to_agent` / `send_to_user_with_type` /
+    /// `send_tool_call_request` 共用）：
     /// 1. 有 `reply_to_id` → 查父消息继承 `root_id` / `thread_id` / `chat_id`；
-    /// 2. 仍缺 `thread_id` / `chat_id` → 用 `ctx.trigger_message_id()` 补查本次唤醒的
-    ///    入口消息（协作消息常无 `reply_to_id`，群归属不能因此丢掉）；
-    /// 3. 都没有 → 当前消息自身为链根。
+    /// 2. 没有 `reply_to_id` → 用 `ctx.trigger_message_id()` 查本次唤醒的入口消息，
+    ///    继承**链根**与群上下文（「有因就挂在因上」：协作转发 / 框架主动发消息这类
+    ///    无 reply 锚点的衍生消息照旧归到本轮入口消息所在的链，不再各自另起新链）；
+    /// 3. 仍缺 `thread_id` / `chat_id`（有 `reply_to_id` 但父消息没带）→ 同样用
+    ///    `ctx.trigger_message_id()` 补齐，且 `reply_to_id != trigger` 防重复计算；
+    /// 4. 都没有 → 当前消息自身为链根。
     ///
-    /// 刻意不改 `root_id` 与 `reply_to_id` 的消息链语义：群归属只为「把回复投回原群」，
-    /// 不制造一条指向入口消息的回复关系。
+    /// 只继承链根与群上下文，**不**因此设 `reply_to_id`：链根归属与「回复关系」是
+    /// 两回事，不制造一条指向入口消息的回复关系。`reply_to_id` 存在但父消息查不到时
+    /// 维持原边界（链根退回自身，不拿 trigger 顶替）。
     async fn resolve_chain_and_group_context(
         &self,
         ctx: &RequestContext,
         reply_to_id: Option<&str>,
         own_id: &str,
     ) -> (String, Option<String>, Option<String>) {
-        let (root_id, mut thread_id, mut chat_id) = match reply_to_id {
+        let (mut root_id, mut thread_id, mut chat_id) = match reply_to_id {
             Some(parent_id) => match self.message_dal.find_by_id(ctx.clone(), parent_id).await {
                 Ok(Some(parent)) => (
                     parent.po.root_id.unwrap_or_else(|| parent_id.to_string()),
@@ -1202,11 +1250,21 @@ impl MessageDomainImpl {
             },
             None => (own_id.to_string(), None, None),
         };
-        if (thread_id.is_none() || chat_id.is_none())
+        // 无 reply 锚点时链根也从 trigger 继承；有 reply 锚点时只补缺失的群上下文
+        let inherit_root = reply_to_id.is_none();
+        if (inherit_root || thread_id.is_none() || chat_id.is_none())
             && let Some(trigger_id) = ctx.trigger_message_id()
             && reply_to_id != Some(trigger_id.as_str())
+            && trigger_id.as_str() != own_id
             && let Ok(Some(parent)) = self.message_dal.find_by_id(ctx.clone(), trigger_id).await
         {
+            if inherit_root {
+                root_id = parent
+                    .po
+                    .root_id
+                    .clone()
+                    .unwrap_or_else(|| trigger_id.to_string());
+            }
             if thread_id.is_none() {
                 thread_id = parent.po.thread_id;
             }
