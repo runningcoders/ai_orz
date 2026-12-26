@@ -8,6 +8,8 @@ scope: []
 related: []
 ---
 
+> ⚠️ **历史蓝图**：本文记录 v0.3.0 时期实现，现行协议以 [A2A v1.0 协议现状](docs/modules/07-外部Agent(A2A)/C-知识/A2A v1.0 协议现状.md) 为准。
+
 # A2A Server 实施计划
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [x]`) syntax for tracking.

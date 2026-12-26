@@ -12,6 +12,7 @@
 //! —— 这正是生产者可以「只认领、不等结果」的前提（上一轮未完成时下一轮排队等待）。
 
 use async_trait::async_trait;
+use common::api::a2a::{A2aMessageRole, A2aTaskState};
 use common::enums::{AssigneeType, CallerType, EventTopic, TaskStatus};
 use common::error::{Error, Result};
 
@@ -164,9 +165,9 @@ async fn poll_agent(ctx: RequestContext, agent_id: &str) -> Result<()> {
 
         let already_synced = get_synced_msg_count(&tags);
         let agent_messages: Vec<_> = remote_task
-            .messages
+            .history
             .iter()
-            .filter(|msg| msg.role == "agent" || msg.role == "assistant")
+            .filter(|msg| msg.role == A2aMessageRole::Agent)
             .collect();
         let total_agent_msgs = agent_messages.len();
         let mut new_sent = 0usize;
@@ -246,12 +247,15 @@ async fn poll_agent(ctx: RequestContext, agent_id: &str) -> Result<()> {
 
         let mut local_task = task.clone();
         let target_status = match remote_task.status.state {
-            common::api::a2a::A2aTaskState::Completed => Some(TaskStatus::Completed),
-            common::api::a2a::A2aTaskState::Failed => Some(TaskStatus::Cancelled),
-            common::api::a2a::A2aTaskState::Canceled => Some(TaskStatus::Cancelled),
-            common::api::a2a::A2aTaskState::Working
-            | common::api::a2a::A2aTaskState::Submitted
-            | common::api::a2a::A2aTaskState::InputRequired => {
+            A2aTaskState::Completed => Some(TaskStatus::Completed),
+            A2aTaskState::Failed | A2aTaskState::Canceled | A2aTaskState::Rejected => {
+                Some(TaskStatus::Cancelled)
+            }
+            A2aTaskState::Working
+            | A2aTaskState::Submitted
+            | A2aTaskState::InputRequired
+            | A2aTaskState::AuthRequired
+            | A2aTaskState::Unspecified => {
                 if local_task.po.status == TaskStatus::Pending {
                     Some(TaskStatus::InProgress)
                 } else {

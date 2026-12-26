@@ -915,36 +915,42 @@ impl MessageChannelDalImpl {
             .list_by_project_id(ctx, project_id, None)
             .await?;
 
-        let a2a_messages = message_pos
+        let context_id = crate::models::events::extract_a2a_context_id(&project_po.get_tags());
+        let a2a_history = message_pos
             .into_iter()
             .map(|po| {
                 let role = match po.from_role {
-                    common::enums::MessageRole::User => "user".to_string(),
-                    common::enums::MessageRole::Agent => "agent".to_string(),
-                    common::enums::MessageRole::System => "system".to_string(),
+                    common::enums::MessageRole::User => common::api::a2a::A2aMessageRole::User,
+                    common::enums::MessageRole::Agent | common::enums::MessageRole::System => {
+                        common::api::a2a::A2aMessageRole::Agent
+                    }
                 };
                 common::api::a2a::A2aMessage {
+                    message_id: po.id.clone(),
                     role,
-                    parts: vec![common::api::a2a::A2aMessagePart::Text {
-                        text: po.content.clone(),
-                    }],
-                    message_id: Some(po.id.clone()),
+                    parts: vec![common::api::a2a::A2aPart::text(po.content.clone())],
+                    context_id: context_id.clone(),
                     task_id: Some(project_id.to_string()),
+                    metadata: None,
+                    extensions: vec![],
+                    reference_task_ids: vec![],
                 }
             })
             .collect::<Vec<_>>();
 
         Ok(common::api::a2a::A2aTask {
             id: project_id.to_string(),
-            session_id: None,
+            context_id,
             status: common::api::a2a::A2aTaskStatus {
                 state: map_project_status_to_a2a(project_po.status),
-                timestamp: chrono::Utc::now().to_rfc3339(),
+                timestamp: Some(
+                    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                ),
                 message: None,
             },
-            messages: a2a_messages,
             artifacts: vec![],
-            metadata: serde_json::Value::Object(Default::default()),
+            history: a2a_history,
+            metadata: None,
         })
     }
 

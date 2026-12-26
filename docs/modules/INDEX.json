@@ -2,8 +2,8 @@
   "generated_by": "tools/wiki_index.py",
   "schema": 1,
   "note": "机器可读知识库索引，由 `make wiki-index` 重建，请勿手工编辑。path 相对 docs/modules/；status 只从文档显式信号推导，未标注表示需人工确认。",
-  "total": 688,
-  "total_bytes": 14647833,
+  "total": 689,
+  "total_bytes": 14660022,
   "modules": [
     {
       "id": "00-总览与架构",
@@ -3287,9 +3287,9 @@
       "counts": {
         "A-设计": 3,
         "B-落地方案": 3,
-        "C-知识": 20
+        "C-知识": 21
       },
-      "total": 26,
+      "total": 27,
       "docs": [
         {
           "tier": "A-设计",
@@ -3326,7 +3326,7 @@
           "path": "07-外部Agent(A2A)/B-落地方案/A2A Server 实施计划（执行蓝图）.md",
           "name": "A2A Server 实施计划（执行蓝图）",
           "title": "A2A Server 实施计划",
-          "bytes": 86590,
+          "bytes": 86772,
           "status": "已完成",
           "scope": [],
           "related": []
@@ -3336,7 +3336,7 @@
           "path": "07-外部Agent(A2A)/B-落地方案/A2A 异步回调与轮询 Producer 实现计划（执行蓝图）.md",
           "name": "A2A 异步回调与轮询 Producer 实现计划（执行蓝图）",
           "title": "A2A 异步回调与轮询 Producer 实现计划",
-          "bytes": 31197,
+          "bytes": 31379,
           "status": "已完成",
           "scope": [],
           "related": []
@@ -3346,7 +3346,7 @@
           "path": "07-外部Agent(A2A)/B-落地方案/A2A外部Agent集成.md",
           "name": "A2A外部Agent集成",
           "title": "A2A 外部 Agent 集成（CLI 子进程 + 通用远程）",
-          "bytes": 21067,
+          "bytes": 21249,
           "status": "已完成",
           "scope": [],
           "related": []
@@ -3356,140 +3356,147 @@
           "path": "07-外部Agent(A2A)/C-知识/A2A Client 模式.md",
           "name": "A2A Client 模式",
           "title": "A2A Client 模式",
-          "bytes": 19118
+          "bytes": 19361
         },
         {
           "tier": "C-知识",
           "path": "07-外部Agent(A2A)/C-知识/A2A Server Handler 层：JSON-RPC 方法路由 + 公开无鉴权路由 + notification_url 回调渠道自动创建/A2A Server Handler 层：JSON-RPC 方法路由 + 公开无鉴权路由 + notification_url 回调渠道自动创建.md",
           "name": "A2A Server Handler 层：JSON-RPC 方法路由 + 公开无鉴权路由 + notification_url 回调渠道自动创建",
           "title": "A2A Server Handler 层：JSON-RPC 方法路由 + 公开无鉴权路由 + notification_url 回调渠道自动创建",
-          "bytes": 10700
+          "bytes": 10988
         },
         {
           "tier": "C-知识",
           "path": "07-外部Agent(A2A)/C-知识/A2A Server 模式.md",
           "name": "A2A Server 模式",
           "title": "A2A Server 模式",
-          "bytes": 16873
+          "bytes": 17166
+        },
+        {
+          "tier": "C-知识",
+          "path": "07-外部Agent(A2A)/C-知识/A2A v1.0 协议现状.md",
+          "name": "A2A v1.0 协议现状",
+          "title": "A2A v1.0 协议现状（C-知识）",
+          "bytes": 5940
         },
         {
           "tier": "C-知识",
           "path": "07-外部Agent(A2A)/C-知识/A2A 协议.md",
           "name": "A2A 协议",
           "title": "A2A 协议",
-          "bytes": 17064
+          "bytes": 17347
         },
         {
           "tier": "C-知识",
           "path": "07-外部Agent(A2A)/C-知识/A2A 协议支持.md",
           "name": "A2A 协议支持",
           "title": "A2A 协议支持",
-          "bytes": 19536
+          "bytes": 19843
         },
         {
           "tier": "C-知识",
           "path": "07-外部Agent(A2A)/C-知识/A2A 协议规范.md",
           "name": "A2A 协议规范",
           "title": "A2A 协议规范",
-          "bytes": 15553
+          "bytes": 15822
         },
         {
           "tier": "C-知识",
           "path": "07-外部Agent(A2A)/C-知识/A2A 集成指南.md",
           "name": "A2A 集成指南",
           "title": "A2A 集成指南",
-          "bytes": 15638
+          "bytes": 15941
         },
         {
           "tier": "C-知识",
           "path": "07-外部Agent(A2A)/C-知识/A2A协议处理器.md",
           "name": "A2A协议处理器",
           "title": "A2A协议处理器",
-          "bytes": 19684
+          "bytes": 19971
         },
         {
           "tier": "C-知识",
           "path": "07-外部Agent(A2A)/C-知识/Agent 发现机制.md",
           "name": "Agent 发现机制",
           "title": "Agent 发现机制",
-          "bytes": 16144
+          "bytes": 16474
         },
         {
           "tier": "C-知识",
           "path": "07-外部Agent(A2A)/C-知识/Agent卡片发现.md",
           "name": "Agent卡片发现",
           "title": "Agent卡片发现",
-          "bytes": 14279
+          "bytes": 14604
         },
         {
           "tier": "C-知识",
           "path": "07-外部Agent(A2A)/C-知识/JSON-RPC 通信协议.md",
           "name": "JSON-RPC 通信协议",
           "title": "JSON-RPC 通信协议",
-          "bytes": 19586
+          "bytes": 19841
         },
         {
           "tier": "C-知识",
           "path": "07-外部Agent(A2A)/C-知识/JSON-RPC核心.md",
           "name": "JSON-RPC核心",
           "title": "JSON-RPC核心",
-          "bytes": 17948
+          "bytes": 18218
         },
         {
           "tier": "C-知识",
           "path": "07-外部Agent(A2A)/C-知识/任务创建.md",
           "name": "任务创建",
           "title": "任务创建",
-          "bytes": 14418
+          "bytes": 14737
         },
         {
           "tier": "C-知识",
           "path": "07-外部Agent(A2A)/C-知识/任务取消.md",
           "name": "任务取消",
           "title": "任务取消",
-          "bytes": 13855
+          "bytes": 14121
         },
         {
           "tier": "C-知识",
           "path": "07-外部Agent(A2A)/C-知识/任务查询.md",
           "name": "任务查询",
           "title": "任务查询",
-          "bytes": 14884
+          "bytes": 15141
         },
         {
           "tier": "C-知识",
           "path": "07-外部Agent(A2A)/C-知识/任务生命周期.md",
           "name": "任务生命周期",
           "title": "任务生命周期",
-          "bytes": 16027
+          "bytes": 16311
         },
         {
           "tier": "C-知识",
           "path": "07-外部Agent(A2A)/C-知识/任务管理.md",
           "name": "任务管理",
           "title": "任务管理",
-          "bytes": 14816
+          "bytes": 15105
         },
         {
           "tier": "C-知识",
           "path": "07-外部Agent(A2A)/C-知识/回调机制.md",
           "name": "回调机制",
           "title": "回调机制",
-          "bytes": 16195
+          "bytes": 16481
         },
         {
           "tier": "C-知识",
           "path": "07-外部Agent(A2A)/C-知识/回调系统.md",
           "name": "回调系统",
           "title": "回调系统",
-          "bytes": 16503
+          "bytes": 16788
         },
         {
           "tier": "C-知识",
           "path": "07-外部Agent(A2A)/C-知识/核心模块/处理器层/A2A协议处理器/任务管理.md",
           "name": "任务管理",
           "title": "任务管理（代码落地层）",
-          "bytes": 19172
+          "bytes": 19436
         }
       ]
     },

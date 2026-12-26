@@ -5,7 +5,7 @@
 
 use super::A2aCallbackDao;
 use crate::pkg::RequestContext;
-use common::api::a2a::A2aTask;
+use common::api::a2a::{A2aTask, StreamResponse};
 use common::error::err;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -57,8 +57,15 @@ impl A2aCallbackDao for A2aCallbackDaoHttpImpl {
         webhook_url: &str,
         task: &A2aTask,
     ) -> std::result::Result<(), common::error::Error> {
-        let body = serde_json::to_string(task)
-            .map_err(|e| err!(Internal, "序列化 A2A Task 失败: {}", e))?;
+        // A2A v1.0：推送通知载荷为 StreamResponse（含 Task 快照）
+        let payload = StreamResponse {
+            task: Some(task.clone()),
+            message: None,
+            status_update: None,
+            artifact_update: None,
+        };
+        let body = serde_json::to_string(&payload)
+            .map_err(|e| err!(Internal, "序列化 A2A StreamResponse 失败: {}", e))?;
 
         let resp = self
             .http

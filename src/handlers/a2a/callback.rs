@@ -1,8 +1,12 @@
+//! A2A v1.0 Push Notification 回调处理
+//!
+//! 入站载荷为 StreamResponse（`{"task": {...}}`），兼容裸 Task 快照。
+
 use axum::Json;
 use axum::extract::Path;
 use axum::http::HeaderMap;
 use axum::response::IntoResponse;
-use common::api::a2a::A2aTask;
+use common::api::a2a::{A2aCallbackPayload, A2aMessageRole, A2aTaskState};
 use common::enums::{CallerType, TaskStatus};
 use common::error::Error;
 use serde_json::json;
@@ -19,10 +23,9 @@ pub async fn handle_a2a_callback(
     axum::Extension(ctx): axum::Extension<RequestContext>,
     Path(task_id): Path<String>,
     headers: HeaderMap,
-    Json(task): Json<A2aTask>,
+    Json(payload): Json<A2aCallbackPayload>,
 ) -> common::error::Result<impl IntoResponse> {
-    // 任务令牌鉴权（S2）：tasks/send 时本端自签发的短期令牌由对端原样带回
-    // （Bearer），本端用自己公钥验证——零状态、单任务作用域，fail-closed。
+    // 任务令牌鉴权：SendMessage 时本端自签发的短期令牌由对端原样带回（Bearer）
     let token = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -34,6 +37,10 @@ pub async fn handle_a2a_callback(
         .organization_manage()
         .verify_callback_task_token(ctx.clone(), token, &task_id)
         .await?;
+
+    let Some(task) = payload.into_task() else {
+        return Err(Error::bad_request("A2A 回调载荷缺少 task 快照"));
+    };
 
     let Some(mut local_task) = project_domain::domain()
         .task_manage()
@@ -70,7 +77,6 @@ pub async fn handle_a2a_callback(
     let agent_id = local_task.po.assignee_id.clone();
 
     let mut task_ctx_builder = RequestContext::builder();
-    // A2A callback 由远程系统触发，caller_type = System
     task_ctx_builder = task_ctx_builder.caller_type(CallerType::System);
     task_ctx_builder = task_ctx_builder.agent_id(agent_id.clone());
     task_ctx_builder = task_ctx_builder.task_id(task_id.clone());
@@ -81,9 +87,9 @@ pub async fn handle_a2a_callback(
 
     let already_synced = get_synced_msg_count(&tags);
     let agent_messages: Vec<_> = task
-        .messages
+        .history
         .iter()
-        .filter(|msg| msg.role == "agent" || msg.role == "assistant")
+        .filter(|msg| msg.role == A2aMessageRole::Agent)
         .collect();
     let total_agent_msgs = agent_messages.len();
     let mut new_sent = 0usize;
@@ -102,7 +108,6 @@ pub async fn handle_a2a_callback(
                 content: &text,
                 project_id: local_task.po.project_id.as_deref(),
                 task_id: Some(&task_id),
-                // 同 a2a_poll：A2A 回投消息锚回本地任务行的 trigger_message_id
                 reply_to_id: a2a_reply_anchor(&local_task.po.trigger_message_id),
             };
 
@@ -161,12 +166,15 @@ pub async fn handle_a2a_callback(
     }
 
     let target_status = match task.status.state {
-        common::api::a2a::A2aTaskState::Completed => Some(TaskStatus::Completed),
-        common::api::a2a::A2aTaskState::Failed => Some(TaskStatus::Cancelled),
-        common::api::a2a::A2aTaskState::Canceled => Some(TaskStatus::Cancelled),
-        common::api::a2a::A2aTaskState::Working
-        | common::api::a2a::A2aTaskState::Submitted
-        | common::api::a2a::A2aTaskState::InputRequired => {
+        A2aTaskState::Completed => Some(TaskStatus::Completed),
+        A2aTaskState::Failed | A2aTaskState::Canceled | A2aTaskState::Rejected => {
+            Some(TaskStatus::Cancelled)
+        }
+        A2aTaskState::Working
+        | A2aTaskState::Submitted
+        | A2aTaskState::InputRequired
+        | A2aTaskState::AuthRequired
+        | A2aTaskState::Unspecified => {
             if local_task.po.status == TaskStatus::Pending {
                 Some(TaskStatus::InProgress)
             } else {

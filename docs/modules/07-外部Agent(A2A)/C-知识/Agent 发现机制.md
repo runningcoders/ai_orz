@@ -1,5 +1,7 @@
 # Agent 发现机制
 
+> ⚠️ **协议版本**：本文方法名与发现端点已按 A2A v1.0.1 同步；文中 `0.3.0` / `v0.3.0` 及部分字段结构属旧版对照语境。现行协议唯一入口见 [A2A v1.0 协议现状](docs/modules/07-外部Agent(A2A)/C-知识/A2A v1.0 协议现状.md)。
+
 <cite>
 **本文引用的文件**
 - [src/handlers/a2a/agent_card.rs](src/handlers/a2a/agent_card.rs)
@@ -26,12 +28,12 @@
 10. [附录：示例与集成片段](#附录示例与集成片段)
 
 ## 简介
-本文件聚焦 A2A 协议的 Agent 发现机制，围绕公开端点 GET /.well-known/agent.json 的作用、响应格式（Agent Card）、能力声明、技能描述、默认输入输出模式等字段进行完整说明；并基于代码实现梳理 Agent 注册流程、动态发现与版本管理机制，给出验证规则、安全考虑与最佳实践，最后提供端到端集成要点与常见问题排查方法。
+本文件聚焦 A2A 协议的 Agent 发现机制，围绕公开端点 GET /.well-known/agent-card.json 的作用、响应格式（Agent Card）、能力声明、技能描述、默认输入输出模式等字段进行完整说明；并基于代码实现梳理 Agent 注册流程、动态发现与版本管理机制，给出验证规则、安全考虑与最佳实践，最后提供端到端集成要点与常见问题排查方法。
 
 ## 项目结构
 A2A 发现机制由路由层、Handler 层、协议类型定义与配置共同构成：
 - 路由层：在应用启动时注册公开发现端点与受保护的 JSON-RPC 端点。
-- Handler 层：/.well-known/agent.json 返回组织级 Agent Card；/a2a 处理 JSON-RPC 请求。
+- Handler 层：/.well-known/agent-card.json 返回组织级 Agent Card；/a2a 处理 JSON-RPC 请求。
 - 协议类型：common 模块中定义 A2A 协议实体（AgentCard、Capabilities、Skill、Task、Message 等）。
 - 配置：A2aServerConfig 控制是否启用、协议版本、JSON-RPC 端点路径与 Agent Card 路径。
 
@@ -58,7 +60,7 @@ RPC --> Send["任务提交<br/>src/handlers/a2a/send_task.rs"]
 - [common/src/config.rs:510-549](common/src/config.rs#L510-L549)
 
 ## 核心组件
-- Agent Card 端点：GET /.well-known/agent.json，公开访问，无需 JWT，返回组织级能力描述。
+- Agent Card 端点：GET /.well-known/agent-card.json，公开访问，无需 JWT，返回组织级能力描述。
 - Agent Card 数据结构：包含 name、description、version、url、capabilities、skills、default_input_modes、default_output_modes。
 - 能力声明：streaming（SSE 流式）与 push_notifications（推送通知）布尔标志。
 - 技能描述：id、name、description、tags 的 AgentSkill 列表。
@@ -79,7 +81,7 @@ participant R as "路由层<br/>src/router.rs"
 participant H as "Agent Card 处理器<br/>agent_card.rs"
 participant T as "协议类型<br/>common/src/api/a2a.rs"
 participant G as "全局配置<br/>common/src/config.rs"
-C->>R : GET /.well-known/agent.json
+C->>R : GET /.well-known/agent-card.json
 R->>H : 调用 get_agent_card()
 H->>G : 读取 a2a_server.* 配置
 H->>T : 构造 AgentCard / Capabilities / Skill
@@ -95,7 +97,7 @@ H-->>C : 返回 JSON Agent Card
 ## 详细组件分析
 
 ### Agent Card 端点与响应格式
-- 端点：GET /.well-known/agent.json
+- 端点：GET /.well-known/agent-card.json
 - 认证：公开，无需 JWT，仅需 RequestContext 中间件注入上下文。
 - 响应体：AgentCard 对象，包含：
   - name：组织名称
@@ -141,7 +143,7 @@ AgentCard --> AgentSkill : "包含多个"
 - [common/src/api/a2a.rs:10-62](common/src/api/a2a.rs#L10-L62)
 
 ### 路由与中间件
-- 路由注册：在 create_router 中注册 /.well-known/agent.json 与 /a2a、/a2a/subscribe、/a2a/callback/{task_id}。
+- 路由注册：在 create_router 中注册 /.well-known/agent-card.json 与 /a2a、/a2a/subscribe、/a2a/callback/{task_id}。
 - 中间件顺序：
   - Agent Card：仅 request_context_middleware，无需 JWT。
   - JSON-RPC：先 jwt_auth_middleware，再 request_context_middleware。
@@ -151,7 +153,7 @@ AgentCard --> AgentSkill : "包含多个"
 ```mermaid
 flowchart TD
 Start(["请求进入"]) --> Route{"路径匹配"}
-Route -->|"/.well-known/agent.json"| Card["get_agent_card()<br/>仅 RequestContext"]
+Route -->|"/.well-known/agent-card.json"| Card["get_agent_card()<br/>仅 RequestContext"]
 Route -->|"/a2a"| RPC["handle_jsonrpc()<br/>JWT + RequestContext"]
 Route -->|"/a2a/subscribe"| Sub["send_subscribe()<br/>JWT + RequestContext"]
 Route -->|"/a2a/callback/{task_id}"| CB["callback()<br/>仅 RequestContext"]
@@ -168,7 +170,7 @@ CB --> End
 - [src/router.rs:21-59](src/router.rs#L21-L59)
 
 ### JSON-RPC 入口与方法分发
-- POST /a2a：接收 JSON-RPC 2.0 请求，校验 jsonrpc 版本，按 method 分发到 tasks/send、tasks/get、tasks/cancel。
+- POST /a2a：接收 JSON-RPC 2.0 请求，校验 jsonrpc 版本，按 method 分发到 SendMessage、GetTask、CancelTask。
 - 错误处理：未启用 A2A Server、不支持版本、方法不存在均返回标准错误码。
 - 成功响应：将业务结果序列化为 Value 并包装为 JsonRpcResponse.success。
 
@@ -180,12 +182,12 @@ participant S as "任务提交<br/>send_task.rs"
 participant T as "协议类型<br/>common/src/api/a2a.rs"
 C->>J : POST /a2a (JSON-RPC)
 J->>J : 校验 enabled 与 jsonrpc 版本
-alt method = "tasks/send"
+alt method = "SendMessage"
 J->>S : dispatch_send(ctx, params)
 S-->>J : A2aTask
-else method = "tasks/get"
+else method = "GetTask"
 J->>J : dispatch_get(ctx, params)
-else method = "tasks/cancel"
+else method = "CancelTask"
 J->>J : dispatch_cancel(ctx, params)
 end
 J-->>C : JsonRpcResponse.success/error
@@ -200,7 +202,7 @@ J-->>C : JsonRpcResponse.success/error
 - [src/handlers/a2a/jsonrpc.rs:22-94](src/handlers/a2a/jsonrpc.rs#L22-L93)
 - [src/handlers/a2a/send_task.rs:31-128](src/handlers/a2a/send_task.rs#L31-L128)
 
-### 任务提交流程（tasks/send）
+### 任务提交流程（SendMessage）
 - 步骤：
   1. 从 RequestContext 提取用户 ID。
   2. 通过 hr_domain().resolve_agent(ctx) 获取前台 Agent（handler 层显式组合 agent 与 project 两个维度）。
@@ -212,7 +214,7 @@ J-->>C : JsonRpcResponse.success/error
 
 ```mermaid
 flowchart TD
-A["接收 tasks/send"] --> B["解析参数并校验用户上下文"]
+A["接收 SendMessage"] --> B["解析参数并校验用户上下文"]
 B --> C["resolve_agent(ctx) 获取前台 Agent"]
 C --> D["创建 Project绑定 owner_agent_id"]
 D --> E["启动项目InProgress"]
@@ -235,7 +237,7 @@ I --> J
   - protocol_version 来自 A2aServerConfig，默认 "0.3.0"。
   - JSON-RPC 入口强制要求 jsonrpc 版本为 "2.0"，否则返回 INVALID_REQUEST。
 - 动态发现：
-  - Agent Card 路径 card_path 默认 "/.well-known/agent.json"。
+  - Agent Card 路径 card_path 默认 "/.well-known/agent-card.json"。
   - 客户端可通过该路径拉取组织级能力描述，无需认证。
   - 能力字段 streaming/push_notifications 指示服务端支持特性。
 
@@ -246,7 +248,7 @@ I --> J
 
 ### 安全考虑与最佳实践
 - 认证策略：
-  - Agent Card 公开，便于外部系统发现；但敏感操作（如 tasks/send）必须通过 JWT 保护。
+  - Agent Card 公开，便于外部系统发现；但敏感操作（如 SendMessage）必须通过 JWT 保护。
   - 回调端点公开，用于外部 Agent 推送更新；需在 handler 内做必要校验（例如 task_id 合法性）。
 - 最小暴露原则：
   - Agent Card 仅暴露组织级能力，不列出具体内部 Agent，避免信息泄露。
@@ -255,7 +257,7 @@ I --> J
   - 使用 HTTPS 保护所有 A2A 端点，尤其是 JSON-RPC 与回调。
 - 输入校验：
   - JSON-RPC 参数严格反序列化，非法参数返回 INVALID_PARAMS。
-  - tasks/send 要求有效的 user 上下文与可用的前台 Agent。
+  - SendMessage 要求有效的 user 上下文与可用的前台 Agent。
 
 章节来源
 - [src/router.rs:21-59](src/router.rs#L21-L59)
@@ -298,17 +300,17 @@ Send --> Types
 
 ## 性能与可用性
 - Agent Card 为静态响应，无数据库查询，延迟极低。
-- JSON-RPC 入口对 tasks/send 采用异步模型：立即返回 working 状态，由 consumer 异步唤醒 Agent，提升吞吐与响应速度。
+- JSON-RPC 入口对 SendMessage 采用异步模型：立即返回 working 状态，由 consumer 异步唤醒 Agent，提升吞吐与响应速度。
 - 推送通知（push_notifications）可结合 notification_url 减少轮询开销。
 - 建议：
   - 在高并发场景下，确保 consumer 并发度与队列容量合理配置。
-  - 对 tasks/get 实施分页或历史长度限制，避免大消息集传输。
+  - 对 GetTask 实施分页或历史长度限制，避免大消息集传输。
 
 [本节为通用指导，不直接分析具体文件]
 
 ## 故障排查指南
 - 无法获取 Agent Card：
-  - 检查路由是否正确注册（/.well-known/agent.json）。
+  - 检查路由是否正确注册（/.well-known/agent-card.json）。
   - 确认服务已启动且端口可达。
   - 验证响应包含 capabilities、name、version、skills 等必需字段。
 - JSON-RPC 不可用：
@@ -316,7 +318,7 @@ Send --> Types
   - 确认请求携带有效 JWT。
   - 校验 jsonrpc 版本是否为 "2.0"。
   - 查看错误码：METHOD_NOT_FOUND、INVALID_REQUEST、INTERNAL_ERROR。
-- tasks/send 失败：
+- SendMessage 失败：
   - 确认存在可用的前台 Agent（Onboarded 状态）。
   - 检查用户上下文是否有效。
   - 查看 Project 创建与消息入队日志。
@@ -332,22 +334,22 @@ Send --> Types
 - [src/handlers/a2a/send_task.rs:31-128](src/handlers/a2a/send_task.rs#L31-L128)
 
 ## 结论
-本项目实现了符合 A2A 规范的 Agent 发现机制：通过公开端点 /.well-known/agent.json 暴露组织级能力描述，结合 JSON-RPC 2.0 提供任务提交、查询与取消能力。Agent Card 的结构清晰、能力声明明确，配合配置开关与路由中间件，既保证了安全性又提升了可扩展性。推荐在生产环境中启用 HTTPS、严格校验输入、合理配置 consumer 并发与推送通道，以获得稳定高效的跨 Agent 协作体验。
+本项目实现了符合 A2A 规范的 Agent 发现机制：通过公开端点 /.well-known/agent-card.json 暴露组织级能力描述，结合 JSON-RPC 2.0 提供任务提交、查询与取消能力。Agent Card 的结构清晰、能力声明明确，配合配置开关与路由中间件，既保证了安全性又提升了可扩展性。推荐在生产环境中启用 HTTPS、严格校验输入、合理配置 consumer 并发与推送通道，以获得稳定高效的跨 Agent 协作体验。
 
 [本节为总结，不直接分析具体文件]
 
 ## 附录：示例与集成片段
 - 发现端点：
-  - 请求：GET /.well-known/agent.json
+  - 请求：GET /.well-known/agent-card.json
   - 响应：AgentCard JSON，包含 name、version、url、capabilities、skills、default_input_modes、default_output_modes。
 - 任务提交：
-  - 请求：POST /a2a，JSON-RPC 2.0，method="tasks/send"，params 包含 id、message、session_id、metadata、notification_url。
+  - 请求：POST /a2a，JSON-RPC 2.0，method="SendMessage"，params 包含 id、message、session_id、metadata、notification_url。
   - 响应：JsonRpcResponse.success(result=A2aTask)。
 - 任务查询：
-  - 请求：POST /a2a，method="tasks/get"，params 包含 id、history_length。
+  - 请求：POST /a2a，method="GetTask"，params 包含 id、history_length。
   - 响应：JsonRpcResponse.success(result=A2aTask)。
 - 任务取消：
-  - 请求：POST /a2a，method="tasks/cancel"，params 包含 id。
+  - 请求：POST /a2a，method="CancelTask"，params 包含 id。
   - 响应：JsonRpcResponse.success(result=A2aTask)。
 
 章节来源

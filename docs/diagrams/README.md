@@ -57,7 +57,7 @@
 | [ai-orz-org-federation.html](./ai-orz-org-federation.html) | 组件级 | 多级组织 + UserRole 并查集继承 + JWT 双模式 + 身份凭证 + 配对码建联与跨组织签名 | 组织与角色 / 认证与凭证 / 联邦组网 | 01-组织与权限 |
 | [ai-orz-task-project.html](./ai-orz-task-project.html) | 组件级 | TaskStatus 六态（含 PendingReview=5）+ 验收闭环 + dependencies DAG（`DependencyReadiness` 单一口径：pending/stale 分箱，创建时未就绪不派发、就绪后按任务去重补发）+ execution_plan / result 增量 + Project 五字段注入 + `projects.kind` 项目类型字段（创建时定、更新接口不改，停滞巡检与专注工作区判据一律按 kind，不再靠名字前缀 / tag 猜）；入口先做承接 Agent 存在性校验（拒绝即零落库）；唤醒门闩判定外置成策略脚本（缺失或出错一律放行并告警）；看板/工作台落 `frontend/src/pages/workspace/`（三栏布局 + 固定席位场，`WorkspaceView` 四变体）| 任务状态机 / DAG 与唤醒 / 项目聚合 | 05-任务与项目 |
 | [ai-orz-messaging.html](./ai-orz-messaging.html) | 组件级 | 渠道入站归一化 → 路由策略（含回复仲裁与协作压力）→ 入站过滤（规则门 + 小脑相关性门，渠道无关）→ MessageDomain（builder / delivery）→ 出站媒体分类（MIME 单点判定 / 超限跳过）→ 附件字节流与正文引用 → DAL/DAO → SSE 与唤醒；读侧收窄一律下推 SQL（对话页左栏项目列表同口径：类型 + 状态过滤与分页全部下推，前端筛会让分页与总数失真）· 语音消息一等类型 Audio（必须且只能带 1 个音频附件 + 正文 1 条音频引用，不归一为 Mixed；入站不自动 ASR，平台自带转写是免费元数据；仅唯一附件是语音才按 Audio 提交）· **消息 SSE 增量更新**（`message_update` 判别位分流 → 按 `target_id` 递增 revision → 气泡重拉附件详情，写入即上屏；best-effort，轮询兜底）· 语音转写 `description` 划区（人工说明 + `[语音转写]` 段）+ `listen_audio` 缓存复用（`force` 才重听）+ 资源行注入转写全文（正文已含则只指路）· **项目 ↔ 群会话绑定 + 出站群目标优先级（来源群优先）+ 跨渠道唯一值派生**（`message_channel_conversations` 加 `project_id` / `chat_type` / `display_name` + `idx_mcc_project`；入站 upsert 的 DO UPDATE 不含 `project_id`、`display_name` 非空不被覆盖；入站「会话绑定优先、渠道 `scope_project` 兜底」+ 入站身份三级归属（① 会话绑定行 `user_id`（私聊绑用户，p2p 会话 ↔ 用户，会话优先覆盖）→ ② `(app_id, open_id)` 命中专属渠道 → 渠道归属者为 `from_id` → ③ 未命中按同 app 通用渠道兜底；专属渠道拒非绑定发送者）+ 私聊绑用户（`message_channel_conversations.user_id` + `idx_mcc_user`，可空零回填；p2p-only、与 `project_id` 互斥；前端会话表加「绑定用户」列 + p2p 用户下拉；出站无群目标无引用回复时按 `user_id` 定向 p2p 会话绑定直发，门闩 `channel.agent_id == sender`）；出站优先级：引用回复 → 来源群（`chat_id` 反查会话绑定挑本 Agent 活跃群渠道）→ 跨渠道唯一值派生（读时派生不回写）→ 项目绑群（逐候选 continue，agent 不匹配绝不选中）→ 私聊兜底，只认 `chat_type=group`；群直发前过**渠道 Agent 归属门闩**（渠道 `agent_id` 须等于产出方，不一致降级私聊 / 投影跳过，查渠道失败不放行）；Agent↔Agent 消息统一在 `send_to_agent` 内镜像进群（来源群优先，无群上下文不投影）；`PUT /message-channels/{id}/conversations` 归属校验 + 只群可绑项目 + 工具 tag 开放给 Agent） · **投递上下文继承 `resolve_message_context`（2026-12-24）**：未填继承调用 ctx、缺侧仅同项目/同任务才补齐、空串折叠 None、`__default__` 哨兵折叠（4 个调用点） · **机器人进群 `im.chat.member.bot.added_v1` → `lark.bot.added` → 群会话记录自动建档**（消费侧 `lark_bot_added`（Async·无 `notify_producer`）→ `bind_bot_added_conversation` 空 chat_id / 已有活绑定不覆盖 / 无渠道 → `Ok(false)`，否则 `bind_conversation(..., "group")` upsert） · **话题继承（2026-12-25）**：`auto_reply_to_id` 门闩认 `ctx.agent_id`（槽 key=agent_id）+ 双路不串线 → 用户消息唤醒态 `send_message` / `send_message_to_agent` 不传 `reply_to_id` 时自动挂 `ctx.trigger_message_id()` 锚点（有话题进话题、没有话题走引用回复） · **消息上下文三期（2026-12-26）**：链根 trigger 继承（`resolve_chain_and_group_context` 在 `reply_to_id` 为空时从 `ctx.trigger_message_id()` 继承 `root_id` / `thread_id` / `chat_id`，不设 `reply_to_id`；`send_to_agent` / `send_to_user_with_type` / `send_tool_call_request` 三路共用，`send_task_assignment` 同补，`handle_tool_call_request` 显式锚 trigger）+ 知会 / 框架直发补 `reply_to_id` 锚（`notify_message_source` 两分支 + `notify_agent_failure` → `message.po.id`；A2A 回投 → `task.trigger_message_id`，空串→None 按头消息）+ 发消息工具 description / 《协作沟通》技能 / 提示词 §2 补「project_id / task_id 有明确上下文就补齐」 | 入站与路由 / 编排与投递 / 存储与唤醒 | 04-对话与消息 |
-| [ai-orz-a2a.html](./ai-orz-a2a.html) | 组件级 | Agent Card + JSON-RPC 四方法 + 协议映射与回调 + 30s 轮询兜底 + 联邦签名 | 协议入口 / 结果与兜底 / 联邦与长连接 | 07-外部Agent(A2A) |
+| [ai-orz-a2a.html](./ai-orz-a2a.html) | 组件级 | **A2A v1.0.1**：Agent Card（`/.well-known/agent-card.json`，`supportedInterfaces[]`）+ JSON-RPC 四方法（`SendMessage` / `GetTask` / `CancelTask` / `SendStreamingMessage`）+ 协议映射与回调 + 30s 轮询兜底 + 联邦签名 | 协议入口 / 结果与兜底 / 联邦与长连接 | 07-外部Agent(A2A) |
 | [ai-orz-search.html](./ai-orz-search.html) | 组件级 | FTS5 全文 + 向量检索 + 图谱遍历三路召回 + 属性精确过滤 + `ids` 直取与 `include_retired` / `include_history` 受控出口 + 融合排序唯一入口与种子推荐双路径 | 工具入口 / 三路召回 / 存储面 | 08-搜索 |
 | [ai-orz-stats.html](./ai-orz-stats.html) | 组件级 | 业务事件 → AOP 同步消费 → 四类指标落库（含按时序桶的耗时统计）→ 采集器落 pkg/stats/runtime（全局单例，handler 直读）→ 监控 API 与看板 | 采集 / 聚合 / 读取与看板 | 09-统计与监控 |
 | [ai-orz-schedule.html](./ai-orz-schedule.html) | 组件级 | `cron_triggers` 四组顶层参数（When 时间规则三选一 / Who 三字段分工 / What action 列优先回落 payload / How behavior 三值静态决定消费语义） → `common/schedule/` 纯计算（`cron` > `interval` > `run_at` 优先级 · occurrence 展开 · `MAX_SCAN_STEPS=100_000`） → `CronDispatchQueue` 事件驱动派发（`schedule.changed` 即时入队 · 1s tick · 60s 兜底扫 DB · 版本两道防线）→ Scheduler Consumer 租约领取后三分派（SyncMaintenance / AsyncNotify / AsyncAgentWakeup）→ 时刻型按 `fired_at` / Interval 按 `finished_at` 推进 → `TriggerExecEvent` 按「一次 attempt」落 DuckDB `trigger_exec_events`（success / skipped / failed 都记，与 `cron_triggers.total_runs` 配额游标是两张账） → 管理端列表（状态过滤与分页下沉数据端、筛选变更自动重查）与详情页（编辑区按需展开） | 配置写入 / 触发与留痕 / 管理端回读 | 05-任务与项目 |
@@ -2865,3 +2865,66 @@ frontend 几何：`properCrossings=0 / resolvedCrossovers=1 / maxBends=3 / route
 **未做人眼视觉复核**：以上结论全部来自自动几何度量与门禁 exit code。
 
 **既有腐坏登记（复测）**：20 张中 19 张未刷的 evidence `revision` 距 HEAD 9~36 批（既有，非本批引入）。未刷的 19 张 `dist_to_head`（`git rev-list --count <rev>..HEAD` 实测）：a2a/org-federation/testing 36、ontology/search 29、infra/stats 25、memory 24、architecture 23、schedule/task-project 21、tool-context/tools 20、data-model 18、frontend/reflex/voice-call 14、aop 13、messaging 9（本轮 touched=1 判机械适配）。本轮刷的 think-path `revision` 指到 `5e3c94c7`（v3 代码笔 head，已在分支上）。
+
+### 2026-12-26 增量同步（A2A v1.0.1 升级：1 张重渲染 a2a，revision → `16805c01`）
+
+**判图基数**：`git diff --name-only origin/main...HEAD` = **52 条路径**（读审基数额，即 16805c01 相对 origin/main；代码 25 条 + 文档 27 条 = 07-外部Agent(A2A) 模块 25 篇 + `docs/modules/INDEX.{md,json}` 2 篇；此后图纸笔 + 入口笔再追加 3 条 doc 路径 + 图文件本身，PR 全量 56 条）。与 20 张图 HTML `archify-source-evidence-data` 的 `nodes{}` 证据路径求交得 per-图 touched（下表，**按路径精确匹配**，非全文子串匹配）。**逐图重判全部 20 张、不继承上轮结论。**
+
+| 图 | touched | 命中节点 → 路径 | 档位 | 理由 |
+|---|---|---|---|---|
+| ai-orz-a2a.html | 9 | jsonrpc ← `src/handlers/a2a/jsonrpc.rs`；card ← `src/handlers/a2a/agent_card.rs`；mapper ← `src/handlers/a2a/mapper.rs`；send ← `src/handlers/a2a/send_task.rs`；sub ← `src/handlers/a2a/send_subscribe.rs`；cancel ← `src/handlers/a2a/cancel_task.rs`；callback ← `src/handlers/a2a/callback.rs`；consumer ← `src/consumer/a2a_poll.rs`；fedtask ← `src/consumer/federation_inbound_task.rs` | **真需刷** | 9/16 个组件全部被本批重写：方法名改 PascalCase（SendMessage / GetTask / CancelTask / SendStreamingMessage）、Agent Card 换 `supportedInterfaces[]` 与 `/.well-known/agent-card.json`、`A2aTask` → `history` + `contextId`、`A2aPart` 合并成单一结构、枚举全部 SCREAMING_SNAKE_CASE、SendMessage 响应变成 `A2aSendMessageResponse` 包装 ⇒ 旧卡「send / get / cancel / subscribe 四类」已不成立。 |
+| ai-orz-architecture.html | 1 | a2a / api / users ← `src/router.rs` | 机械适配 | `router.rs` 只新增一条 `AGENT_CARD_PATH` 路由（`/.well-known/agent-card.json`）+ 两行注释；A2A 公开路由的「四方法 / 三端点」结构未变，旧别名 `/.well-known/agent.json` 保留 ⇒ 抽象层描述仍成立，不刷。 |
+| ai-orz-frontend.html | 1 | backend ← `src/router.rs` | 机械适配 | 同上，后端路由多一条 alias，前端零改。 |
+| ai-orz-infra.html | 1 | cfg ← `common/src/config.rs` | 机械适配 | 改的只是两个默认值（`a2a_protocol_version` → `"1.0"`、`a2a_card_path` → `"/.well-known/agent-card.json"`），配置项形状不变 ⇒ 不刷。 |
+| ai-orz-org-federation.html | 1 | handlers ← `src/router.rs` | 机械适配 | 联邦侧走 `/a2a` 的签名鉴权中间件未动（`a2a_auth_middleware` 原样），新增的只是 Agent Card 路由 ⇒ 不刷。 |
+| ai-orz-task-project.html | 1 | api ← `src/router.rs` | 机械适配 | 同上，与任务/项目域语义无关。 |
+| ai-orz-testing.html | 1 | e2e ← `src/handlers/a2a/integration_test.rs` | 机械适配 | 测试文件的断言文案（`supportedInterfaces` / `protocolVersion`）与 DTO 构造同步，门禁判据与覆盖面未变 ⇒ 不刷。 |
+| ai-orz-voice-call.html | 1 | route ← `src/router.rs` | 机械适配 | 同上（路由表多一条 alias），语音域零改。 |
+| 其余 12 张 | 0 | — | 不刷 | 本批只改 A2A 协议面与 07 模块文档，不触及其承载域：aop / data-model（无表形变更）/ memory / messaging / ontology / reflex / schedule / search / stats / think-path（inbox 判据未动）/ tool-context / tools。 |
+
+**改动明细（语义增量；组件 16 / 连线 15 / 视图数不变，卡片 ×4 → ×5）**
+- **a2a**：
+  - `meta.subtitle` → `A2A v1.0.1：Agent Card 发现（/.well-known/agent-card.json）→ JSON-RPC 任务协议（SendMessage / GetTask / CancelTask / SendStreamingMessage）→ 协议映射与回调 → 出站轮询兜底 → 联邦签名`
+  - `meta.repository.revision` → `16805c012768cef86d5ffe5d0bd305179f7676ae`（A2A 升级笔 head）
+  - 组件 sublabel / label 改：`jsonrpc` sublabel `tasks/send · get · cancel` → `SendMessage · GetTask · CancelTask`；`card` sublabel `能力声明` → `能力声明 · supportedInterfaces`；`send` label `tasks/send` → `SendMessage`、sublabel `同步 / 订阅` → `异步提交`；`sub` label `sendSubscribe` → `SendStreamingMessage`；`cancel` label `tasks/cancel` → `CancelTask`
+  - 连线 label 改：jsonrpc→send `tasks/send` → `SendMessage`；jsonrpc→get `tasks/get` → `GetTask`；jsonrpc→cancel `tasks/cancel` → `CancelTask`
+  - 卡片 0 · item 0：`方法面只有 send / get / cancel / subscribe 四类` → `方法面是 PascalCase 的 SendMessage / GetTask / CancelTask / SendStreamingMessage`
+  - **新增第 5 张卡**（dot=rose）「v1.0 是一次破坏性换皮：字段、枚举、响应包装全改」5 条 items（Part 单一结构无 kind / 枚举 SCREAMING_SNAKE_CASE + Task.messages → history + contextId / SendMessage result 是 `A2aSendMessageResponse` / `A2A-Version: 1.0` 协商 + `-32001~-32009` 错误码 / Agent Card 改 `supportedInterfaces[]`，旧 `agent.json` 留别名）
+  - `meta.views[0].note` → `一个 JSON-RPC 端点承载 SendMessage / GetTask / CancelTask / GetExtendedAgentCard，Agent Card 负责能力声明`
+
+**几何指标与基线逐项对照（新产物 vs 旧产物，逐项相等）**
+| 指标 | a2a 旧 → 新 |
+|---|---|
+| properCrossings | 0 → 0 |
+| resolvedCrossovers | 0 → 0 |
+| ambiguousCorridors | 0 → 0 |
+| arrowheadCollisions | 0 → 0 |
+| maxBends | 2 → 2 |
+| routesOverSuggestedBends | 0 → 0 |
+| maxStretch | 1 → 1 |
+| routesOverSuggestedStretch | 0 → 0 |
+| minSegmentPx | 24 → 24 |
+| minInteriorSegmentPx | 153 → 153 |
+| desktopReadabilityIssues | 0 → 0 |
+| minProjectedNodeTextPx | 7.5 → 7.5 |
+| minLabelRouteClearance | 26.8 → 26.8 |
+
+逐项相等 ⇒ 换皮文案 + 拉长卡片零几何代价。体积：859,275 → **860,384** B（sha256 前 16 位 `596a8ccc49b00b10`；旧 `3d04a81f20a161b3`）。
+
+**母本对齐（实测）**
+- 母本源 = `diagrams-sync-r28/a2a/candidate.json`，与入库产物逐节点 HTML 矩形比对 differing=0 ⇒ 母本未落后；新母本（16 组件 / 15 连线 / 5 卡）存 `diagrams-sync-r74/a2a/`（`candidate.orig.json` 原样留底 + `candidate.json`）。产物证据 `nodes{}` 16 个、rev=`16805c01`、`tasks/send` 计数 0、`SendMessage` 16 / `SendStreamingMessage` 7 / `agent-card.json` 2。
+
+**门禁（本地实测 exit code）**
+- `archify validate architecture <candidate.json> --repo-root` → ok=true（9 artifact checks）
+- `archify finalize architecture <candidate.json> <fin1.html> --browser-check --out-dir diagrams-sync-r74/a2a/fin1 --repo-root --json` → ok=true / gates: validate pass · deliver pass · check pass · browser-check pass，diagnostics 0
+- 装产物后 `archify check docs/diagrams/ai-orz-a2a.html --json` → ok=true（几何如上表）
+- `docs/diagrams/*.json` 收据实测 **0**
+- `./scripts/check.sh docs-lint` → 732 files, 0 violations；`python3 tools/wiki_index.py --check` → OK（689 篇 / 15 模块）
+
+**入口三处已同步**：`docs/diagrams/README.md`（a2a 清单行 + 本节）、`docs/ARCHITECTURE.md`（两行：导航行 + 图清单表行 → A2A v1.0.1 四方法）、`docs/index.html`（A2A 卡片 desc → v1.0.1 + `agent-card.json`；另把「688 篇」改「689 篇」以对齐本分支 wiki_index）。
+
+**未做人眼视觉复核**：以上结论全部来自自动几何度量与门禁 exit code。
+
+**既有腐坏登记（复测，HEAD `790db756` 口径）**：20 张中 18 张的 evidence `revision` 不在 origin/main 祖先链（既有，非本批引入；仅 ontology / search 在 main）。未刷的 19 张 `dist_to_head`（`git rev-list --count <rev>..HEAD` 实测）：a2a 2（本批已刷）、aop 9、architecture 19、data-model 14、frontend 10、infra 21、memory 20、messaging 5、ontology 25、org-federation 32、reflex 10、schedule 17、search 25、stats 21、task-project 17、testing 32、think-path 3、tool-context 16、tools 16、voice-call 10。
+
+**本批未扫的文档腐坏面（如实登记）**：07 模块之外仍有 23 篇 docs 文档残着 v0.3.0 旧词（`tasks/send` / `tasks/get` / `tasks/cancel` / `sendSubscribe` / `.well-known/agent.json` / `0.3.0`），多集中在 13-数据模型 API 参考、01-组织与权限 联邦鉴权、04-对话与消息 实时推送；本批只同步 07 模块 25 篇 + INDEX，未越界改其它模块文档。

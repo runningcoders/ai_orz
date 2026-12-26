@@ -137,12 +137,12 @@ fn send_task_rpc() -> serde_json::Value {
     serde_json::json!({
         "jsonrpc": "2.0",
         "id": "1",
-        "method": "tasks/send",
+        "method": "SendMessage",
         "params": {
-            "id": format!("client-task-{}", Uuid::now_v7()),
             "message": {
-                "role": "user",
-                "parts": [{"type": "text", "text": "跨组织你好"}]
+                "messageId": format!("client-msg-{}", Uuid::now_v7()),
+                "role": "ROLE_USER",
+                "parts": [{"text": "跨组织你好"}]
             }
         }
     })
@@ -185,9 +185,10 @@ async fn test_federation_call_with_declaration_creates_task(pool: SqlitePool) {
     );
     let task_id = body
         .get("result")
-        .and_then(|r| r.get("id"))
+        .and_then(|r| r.get("task"))
+        .and_then(|t| t.get("id"))
         .and_then(|v| v.as_str())
-        .expect("tasks/send should return result.id")
+        .expect("SendMessage should return result.task.id")
         .to_string();
 
     // ctx 注入断言：created_by = B 侧接待用户（P6 接待用户映射；声明不再决定内部身份）
@@ -238,7 +239,8 @@ async fn test_federation_call_without_declaration_uses_reception_user(pool: Sqli
     assert_eq!(status, StatusCode::OK, "body: {}", body);
     let task_id = body
         .get("result")
-        .and_then(|r| r.get("id"))
+        .and_then(|r| r.get("task"))
+        .and_then(|t| t.get("id"))
         .and_then(|v| v.as_str())
         .expect("result.id")
         .to_string();

@@ -862,7 +862,7 @@ impl Default for A2aServerConfig {
 }
 
 fn default_a2a_protocol_version() -> String {
-    "0.3.0".to_string()
+    "1.0".to_string()
 }
 
 fn default_a2a_endpoint() -> String {
@@ -870,7 +870,7 @@ fn default_a2a_endpoint() -> String {
 }
 
 fn default_a2a_card_path() -> String {
-    "/.well-known/agent.json".to_string()
+    "/.well-known/agent-card.json".to_string()
 }
 
 // ==================== 工具配置结构体（存于 `ToolPo.config`，前后端共享 SSOT） ====================

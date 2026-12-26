@@ -1,5 +1,7 @@
 # Agent卡片发现
 
+> ⚠️ **协议版本**：本文方法名与发现端点已按 A2A v1.0.1 同步；文中 `0.3.0` / `v0.3.0` 及部分字段结构属旧版对照语境。现行协议唯一入口见 [A2A v1.0 协议现状](docs/modules/07-外部Agent(A2A)/C-知识/A2A v1.0 协议现状.md)。
+
 <cite>
 **本文引用的文件**
 - [src/handlers/a2a/agent_card.rs](src/handlers/a2a/agent_card.rs)
@@ -30,7 +32,7 @@
 - 说明HTTP端点设计、请求响应格式与错误处理策略
 - 文档化Agent能力描述、支持的协议版本、通信约束与服务发现机制
 - 说明Agent卡片注册流程、动态更新机制与缓存策略（基于当前实现）
-- 提供完整的API调用示例，包括GET /.well-known/agent.json的响应解析与客户端集成指南
+- 提供完整的API调用示例，包括GET /.well-known/agent-card.json的响应解析与客户端集成指南
 - 给出Agent卡片的验证规则、安全考虑与性能优化建议
 
 ## 项目结构
@@ -38,7 +40,7 @@ Agent卡片发现由“路由层 + Handler + 共享类型 + 配置”构成，�
 
 ```mermaid
 graph TB
-Client["客户端"] --> Router["Axum 路由器<br/>/.well-known/agent.json"]
+Client["客户端"] --> Router["Axum 路由器<br/>/.well-known/agent-card.json"]
 Router --> Handler["Agent Card Handler<br/>get_agent_card()"]
 Handler --> Config["应用配置<br/>A2aServerConfig"]
 Handler --> Types["A2A 共享类型<br/>AgentCard / AgentCapabilities / AgentSkill"]
@@ -79,7 +81,7 @@ participant R as "Axum 路由器"
 participant H as "Agent Card Handler"
 participant CFG as "应用配置"
 participant T as "A2A 共享类型"
-C->>R : GET /.well-known/agent.json
+C->>R : GET /.well-known/agent-card.json
 R->>H : 调用 get_agent_card()
 H->>CFG : 读取 A2aServerConfig
 H->>T : 构造 AgentCard / AgentCapabilities / AgentSkill
@@ -110,7 +112,7 @@ H-->>C : JSON 响应 (200 OK)
 - [common/src/api/a2a.rs:16-62](common/src/api/a2a.rs#L16-L62)
 
 ### HTTP端点设计与请求响应
-- 端点：GET /.well-known/agent.json
+- 端点：GET /.well-known/agent-card.json
 - 认证：无需JWT，公开可访问
 - 中间件：仅使用request_context_middleware注入日志上下文
 - 响应：200 OK，Content-Type为application/json，Body为AgentCard序列化结果
@@ -132,7 +134,7 @@ H-->>C : JSON 响应 (200 OK)
 ### 通信约束与服务发现机制
 - 传输协议：JSON-RPC 2.0 over HTTP POST（后续方法调用），卡片发现为独立GET端点。
 - 认证：卡片发现无需认证；JSON-RPC端点需要JWT。
-- 服务发现：通过/.well-known/agent.json获取统一入口与能力描述，再根据url字段调用具体方法。
+- 服务发现：通过/.well-known/agent-card.json获取统一入口与能力描述，再根据url字段调用具体方法。
 
 章节来源
 - [src/router.rs:21-38](src/router.rs#L21-L38)
@@ -157,7 +159,7 @@ H-->>C : JSON 响应 (200 OK)
 - [common/src/config.rs:510-549](common/src/config.rs#L510-L549)
 
 ### API调用示例与客户端集成指南
-- 请求：GET {base_url}/.well-known/agent.json
+- 请求：GET {base_url}/.well-known/agent-card.json
 - 响应体字段：
   - name：组织名称
   - description：可选描述
@@ -201,7 +203,7 @@ H-->>C : JSON 响应 (200 OK)
 
 ## 依赖关系分析
 Agent卡片发现依赖以下组件：
-- Axum路由：将/.well-known/agent.json映射到Handler
+- Axum路由：将/.well-known/agent-card.json映射到Handler
 - Handler：读取配置并构造响应
 - 共享类型：AgentCard、AgentCapabilities、AgentSkill
 - 配置：A2aServerConfig提供协议版本与端点
@@ -279,7 +281,7 @@ AgentCard --> AgentSkill : "包含多个"
 图表来源
 - [common/src/api/a2a.rs:16-62](common/src/api/a2a.rs#L16-L62)
 
-### 序列图：GET /.well-known/agent.json 调用流程
+### 序列图：GET /.well-known/agent-card.json 调用流程
 ```mermaid
 sequenceDiagram
 participant Client as "客户端"
@@ -287,7 +289,7 @@ participant Router as "Axum 路由器"
 participant Handler as "Agent Card Handler"
 participant Config as "A2aServerConfig"
 participant Types as "A2A 类型"
-Client->>Router : GET /.well-known/agent.json
+Client->>Router : GET /.well-known/agent-card.json
 Router->>Handler : 调用 get_agent_card()
 Handler->>Config : 读取 protocol_version / endpoint
 Handler->>Types : 构造 AgentCard / AgentCapabilities / AgentSkill

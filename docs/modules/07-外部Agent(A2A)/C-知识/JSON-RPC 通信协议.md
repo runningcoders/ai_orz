@@ -1,5 +1,7 @@
 # JSON-RPC 通信协议
 
+> ⚠️ **协议版本**：本文方法名与发现端点已按 A2A v1.0.1 同步；文中 `0.3.0` / `v0.3.0` 及部分字段结构属旧版对照语境。现行协议唯一入口见 [A2A v1.0 协议现状](docs/modules/07-外部Agent(A2A)/C-知识/A2A v1.0 协议现状.md)。
+
 <cite>
 **本文引用的文件**
 - [jsonrpc.rs](src/handlers/a2a/jsonrpc.rs)
@@ -46,9 +48,9 @@ Router --> JWT["JWT 认证中间件"]
 JWT --> RCtx["RequestContext 中间件"]
 RCtx --> Handler["JSON-RPC 入口<br/>handle_jsonrpc"]
 Handler --> Dispatch{"按 method 分发"}
-Dispatch --> Send["tasks/send<br/>send_task"]
-Dispatch --> Get["tasks/get<br/>get_task"]
-Dispatch --> Cancel["tasks/cancel<br/>cancel_task"]
+Dispatch --> Send["SendMessage<br/>send_task"]
+Dispatch --> Get["GetTask<br/>get_task"]
+Dispatch --> Cancel["CancelTask<br/>cancel_task"]
 Send --> Mapper["mapper 转换"]
 Get --> Mapper
 Cancel --> Mapper
@@ -72,12 +74,12 @@ Domain --> DB["SQLite"]
 ## 核心组件
 - JSON-RPC 入口与分发：负责解析请求体、校验版本、按 method 分发到具体处理器，并将结果或错误封装为 JSON-RPC 响应。
 - 任务处理器：
-  - tasks/send：创建项目（Task）、启动项目、发送消息至 Agent、可选创建回调渠道，立即返回 working 状态。
-  - tasks/get：根据 task_id 查询项目、消息、产物，转换为 A2aTask 返回。
-  - tasks/cancel：归档项目（对应 canceled），再查询最新状态与数据返回。
+  - SendMessage：创建项目（Task）、启动项目、发送消息至 Agent、可选创建回调渠道，立即返回 working 状态。
+  - GetTask：根据 task_id 查询项目、消息、产物，转换为 A2aTask 返回。
+  - CancelTask：归档项目（对应 canceled），再查询最新状态与数据返回。
 - 消息映射器：将内部 Message/Artifact/ProjectStatus 与 A2A 协议实体进行转换，包括角色映射、文本提取、状态映射等。
 - 协议类型与错误码：在 common/src/api/a2a.rs 中统一定义 JSON-RPC 请求/响应、错误码、Task/Message/Artifact 等结构。
-- 路由与中间件：/a2a 端点受 JWT 保护，/a2a/subscribe SSE 流式端点同样受 JWT 保护；/.well-known/agent.json 公开发现端点；/a2a/callback/{task_id} 公开回调端点。
+- 路由与中间件：/a2a 端点受 JWT 保护，/a2a/subscribe SSE 流式端点同样受 JWT 保护；/.well-known/agent-card.json 公开发现端点；/a2a/callback/{task_id} 公开回调端点。
 
 章节来源
 - [a2a.rs:64-145](common/src/api/a2a.rs#L64-L145)
@@ -128,7 +130,7 @@ H-->>C : JsonRpcResponse{result}
 
 ### JSON-RPC 入口与分发
 - 入口函数接收 RequestContext 与 JSON-RPC 请求体，检查 A2A Server 是否启用与版本是否为 "2.0"。
-- 按 method 分发到 tasks/send、tasks/get、tasks/cancel；未知方法返回 METHOD_NOT_FOUND。
+- 按 method 分发到 SendMessage、GetTask、CancelTask；未知方法返回 METHOD_NOT_FOUND。
 - 成功时封装 result，失败时封装 error，错误信息来自 Error 的 Display 输出。
 
 ```mermaid
@@ -138,9 +140,9 @@ CheckEnabled --> |否| ErrDisabled["返回 METHOD_NOT_FOUND"]
 CheckEnabled --> |是| CheckVersion{"jsonrpc == '2.0'?"}
 CheckVersion --> |否| ErrInvalid["返回 INVALID_REQUEST"]
 CheckVersion --> |是| Dispatch{"method 匹配?"}
-Dispatch --> |tasks/send| DoSend["dispatch_send(ctx, params)"]
-Dispatch --> |tasks/get| doGet["dispatch_get(ctx, params)"]
-Dispatch --> |tasks/cancel| doCancel["dispatch_cancel(ctx, params)"]
+Dispatch --> |SendMessage| DoSend["dispatch_send(ctx, params)"]
+Dispatch --> |GetTask| doGet["dispatch_get(ctx, params)"]
+Dispatch --> |CancelTask| doCancel["dispatch_cancel(ctx, params)"]
 Dispatch --> |其他| ErrNotFound["返回 METHOD_NOT_FOUND"]
 DoSend --> WrapOk["封装 success(result)"]
 doGet --> WrapOk
@@ -157,7 +159,7 @@ WrapOk --> End
 章节来源
 - [jsonrpc.rs:1-75](src/handlers/a2a/jsonrpc.rs#L1-L75)
 
-### 任务提交（tasks/send）
+### 任务提交（SendMessage）
 - 从 RequestContext 获取用户 ID，校验上下文。
 - 通过 hr_domain().resolve_agent(ctx) 查找前台 Agent，绑定到项目。
 - 创建项目（Task），名称截取前 50 字符避免过长；启动项目至 InProgress。
@@ -196,7 +198,7 @@ S-->>H : A2aTask(working)
 章节来源
 - [send_task.rs:1-128](src/handlers/a2a/send_task.rs#L1-L128)
 
-### 任务查询（tasks/get）
+### 任务查询（GetTask）
 - 根据 task_id 查询项目，不存在则返回 not_found。
 - 查询关联 messages 与 artifacts。
 - 使用 build_a2a_task 组装 A2aTask，session_id 不持久化，get 时不返回。
@@ -228,7 +230,7 @@ G-->>H : A2aTask
 章节来源
 - [get_task.rs:1-49](src/handlers/a2a/get_task.rs#L1-L48)
 
-### 任务取消（tasks/cancel）
+### 任务取消（CancelTask）
 - 查询项目确保存在。
 - 归档项目（对应 A2A canceled 状态）。
 - 重新查询项目获取最新状态，再查询 messages + artifacts。
@@ -291,14 +293,14 @@ class A2aTask {
 }
 class A2aMessage {
 +role : String
-+parts : Vec<A2aMessagePart>
++parts : Vec<A2aPart>
 +message_id : Option<String>
 +task_id : Option<String>
 }
 class A2aArtifact {
 +artifact_id : String
 +name : String
-+parts : Vec<A2aMessagePart>
++parts : Vec<A2aPart>
 }
 Mapper --> A2aTask : "构建"
 Mapper --> A2aMessage : "转换"
@@ -318,14 +320,14 @@ Mapper --> A2aArtifact : "转换"
 - A2A Task：id、session_id、status、messages、artifacts、metadata。
 - A2A Message：role、parts、message_id、task_id。
 - A2A Artifact：artifact_id、name、parts。
-- 方法参数：SendTaskParams（id、message、session_id、metadata、notification_url）、GetTaskParams（id、history_length）、CancelTaskParams（id）。
+- 方法参数：A2aSendMessageParams（id、message、session_id、metadata、notification_url）、GetTaskParams（id、history_length）、CancelTaskParams（id）。
 
 章节来源
 - [a2a.rs:64-145](common/src/api/a2a.rs#L64-L145)
 - [a2a.rs:147-306](common/src/api/a2a.rs#L147-L305)
 
 ### 路由与中间件
-- /.well-known/agent.json：公开发现端点，仅需要 RequestContext。
+- /.well-known/agent-card.json：公开发现端点，仅需要 RequestContext。
 - /a2a：JSON-RPC 入口，POST，需 JWT 认证与 RequestContext。
 - /a2a/subscribe：SSE 流式端点，POST，需 JWT 认证与 RequestContext。
 - /a2a/callback/{task_id}：公开回调端点，POST，仅需 RequestContext。
@@ -362,8 +364,8 @@ Router["router.rs"] --> Handler
 - [cancel_task.rs:1-55](src/handlers/a2a/cancel_task.rs#L1-L54)
 
 ## 性能考虑
-- 异步提交：tasks/send 立即返回 working 状态，不阻塞等待 Agent 回复，降低请求延迟。
-- 轮询优化：客户端通过 tasks/get 轮询任务状态，可结合 history_length 限制历史消息长度，减少响应体积。
+- 异步提交：SendMessage 立即返回 working 状态，不阻塞等待 Agent 回复，降低请求延迟。
+- 轮询优化：客户端通过 GetTask 轮询任务状态，可结合 history_length 限制历史消息长度，减少响应体积。
 - 回调推送：当提供 notification_url 时，服务端通过 A2aCallback 渠道推送任务更新，减少轮询开销。
 - 资源隔离：每个任务对应一个项目，消息与产物按项目隔离，便于分页与索引。
 - 配置开关：通过 a2a_server.enabled 控制入口启用，便于灰度发布与降级。
@@ -373,7 +375,7 @@ Router["router.rs"] --> Handler
 ## 故障排除指南
 - 未启用 A2A Server：返回 METHOD_NOT_FOUND，检查配置 a2a_server.enabled。
 - 无效 JSON-RPC 版本：返回 INVALID_REQUEST，确保 jsonrpc 字段为 "2.0"。
-- 方法未找到：返回 METHOD_NOT_FOUND，确认 method 为 tasks/send、tasks/get、tasks/cancel。
+- 方法未找到：返回 METHOD_NOT_FOUND，确认 method 为 SendMessage、GetTask、CancelTask。
 - 参数无效：返回 INVALID_PARAMS，检查 params 结构与必填字段。
 - 内部错误：返回 INTERNAL_ERROR，查看错误日志与堆栈。
 - 任务不存在：get/cancel 返回 not_found，确认 task_id 正确且已创建。
@@ -392,10 +394,10 @@ A2A JSON-RPC 通信层以标准化协议与清晰的分层架构实现了外部 
 
 ## 附录：RPC 调用示例与最佳实践
 
-### 同步调用模式（tasks/get）
+### 同步调用模式（GetTask）
 - 目的：查询任务状态与历史消息。
 - 步骤：
-  1. 准备 JSON-RPC 请求：{jsonrpc:"2.0", id:<任意>, method:"tasks/get", params:{id:"<task_id>", history_length:<可选>}}。
+  1. 准备 JSON-RPC 请求：{jsonrpc:"2.0", id:<任意>, method:"GetTask", params:{id:"<task_id>", history_length:<可选>}}。
   2. 携带有效 JWT 头，POST 到 /a2a。
   3. 解析响应，若 result 存在则获取 A2aTask；若 error 存在则根据 code 处理。
 - 最佳实践：合理设置 history_length，避免过大响应；轮询间隔建议指数退避。
@@ -404,23 +406,23 @@ A2A JSON-RPC 通信层以标准化协议与清晰的分层架构实现了外部 
 - [a2a.rs:290-298](common/src/api/a2a.rs#L290-L298)
 - [get_task.rs:17-48](src/handlers/a2a/get_task.rs#L17-L48)
 
-### 异步调用模式（tasks/send）
+### 异步调用模式（SendMessage）
 - 目的：提交任务并立即获得 working 状态，后续通过轮询或回调获取结果。
 - 步骤：
-  1. 准备 JSON-RPC 请求：{jsonrpc:"2.0", id:<任意>, method:"tasks/send", params:{id:"<client_task_id>", message:{role:"user", parts:[{type:"text", text:"<内容>"}]}, session_id:<可选>, metadata:<可选>, notification_url:<可选>}}。
+  1. 准备 JSON-RPC 请求：{jsonrpc:"2.0", id:<任意>, method:"SendMessage", params:{id:"<client_task_id>", message:{role:"user", parts:[{type:"text", text:"<内容>"}]}, session_id:<可选>, metadata:<可选>, notification_url:<可选>}}。
   2. 携带有效 JWT 头，POST 到 /a2a。
   3. 解析响应，若 result 存在则获取 A2aTask(working)；若 error 存在则处理。
-  4. 若提供 notification_url，服务端会推送任务更新；否则通过 tasks/get 轮询。
+  4. 若提供 notification_url，服务端会推送任务更新；否则通过 GetTask 轮询。
 - 最佳实践：session_id 用于多轮对话关联；notification_url 提升实时性；content 截断避免过长项目名称。
 
 章节来源
 - [a2a.rs:269-288](common/src/api/a2a.rs#L269-L288)
 - [send_task.rs:31-127](src/handlers/a2a/send_task.rs#L31-L127)
 
-### 取消任务（tasks/cancel）
+### 取消任务（CancelTask）
 - 目的：将任务标记为 canceled。
 - 步骤：
-  1. 准备 JSON-RPC 请求：{jsonrpc:"2.0", id:<任意>, method:"tasks/cancel", params:{id:"<task_id>"}}。
+  1. 准备 JSON-RPC 请求：{jsonrpc:"2.0", id:<任意>, method:"CancelTask", params:{id:"<task_id>"}}。
   2. 携带有效 JWT 头，POST 到 /a2a。
   3. 解析响应，若 result 存在则获取 A2aTask(canceled)；若 error 存在则处理。
 - 最佳实践：确保任务处于可取消状态；取消后仍可查询历史消息。

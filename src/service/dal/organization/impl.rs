@@ -13,7 +13,7 @@ use crate::service::dao::agent_runtime::a2a::{
 use crate::service::dao::organization::{OrganizationDao, OrganizationQuery, PeerOrgUpsert};
 use crate::service::dao::organization_link::ws;
 use common::api::OrganizationConfig;
-use common::api::a2a::{A2aMessage, A2aMessagePart, SendTaskParams};
+use common::api::a2a::{A2aMessage, A2aMessageRole, A2aPart, A2aSendMessageParams};
 use common::error::Result;
 use std::sync::Arc;
 
@@ -260,19 +260,20 @@ impl OrganizationDalImpl {
 
         // 与 HTTP 路径完全相同的参数形状（对端 consumer 反序列化同一 DTO）
         let task_id = common::id::A2aTaskId::generate().to_string();
-        let params = SendTaskParams {
-            id: task_id.clone(),
+        let params = A2aSendMessageParams {
             message: A2aMessage {
-                role: "user".to_string(),
-                parts: vec![A2aMessagePart::Text {
-                    text: prompt.to_string(),
-                }],
-                message_id: None,
-                task_id: Some(task_id),
+                message_id: task_id.clone(),
+                role: A2aMessageRole::User,
+                parts: vec![A2aPart::text(prompt)],
+                context_id: None,
+                task_id: None,
+                metadata: None,
+                extensions: vec![],
+                reference_task_ids: vec![],
             },
-            session_id: None,
+            configuration: None,
             metadata: None,
-            notification_url: None,
+            tenant: None,
         };
         let payload = match serde_json::to_value(&params) {
             Ok(v) => v,

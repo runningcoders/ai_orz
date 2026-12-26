@@ -1,14 +1,13 @@
-//! A2A (Agent-to-Agent) Protocol Runtime DAO
+//! A2A (Agent-to-Agent) v1.0 Protocol Runtime DAO
 //!
-//! 通过 HTTP JSON-RPC 2.0 调用支持 A2A 协议的远程 Agent。
-//! 遵循 Google A2A 协议规范（https://github.com/google/A2A）。
-//!
-//! 核心方法：tasks/send - 发送任务给远程 Agent 并等待结果
+//! 通过 HTTP JSON-RPC 2.0 调用支持 A2A v1.0 的远程 Agent。
+//! 核心方法：SendMessage（发送任务并等待结果）、GetTask（拉取任务状态）。
 
 use async_trait::async_trait;
 use common::api::a2a::{
-    A2aMessagePart, A2aTask, A2aTaskState, GetTaskParams, JsonRpcRequest, JsonRpcResponse,
-    SendTaskParams,
+    A2aMessage, A2aMessageRole, A2aPart, A2aSendMessageParams, A2aSendMessageResponse, A2aTask,
+    A2aTaskState, GetTaskParams, HEADER_A2A_VERSION, JsonRpcRequest, JsonRpcResponse,
+    PROTOCOL_VERSION, methods,
 };
 use common::error::{Result, err};
 use reqwest::Client;
@@ -53,7 +52,7 @@ pub struct FederatedCallConfig {
     pub caller_declaration: Option<String>,
     /// send + poll 全程总预算（秒），超时返回错误
     pub deadline_secs: u64,
-    /// tasks/get 轮询间隔（毫秒）
+    /// GetTask 轮询间隔（毫秒）
     pub poll_interval_ms: u64,
 }
 
@@ -66,7 +65,6 @@ pub struct A2aRuntimeDao {
 
 impl A2aRuntimeDao {
     pub fn new(config: A2aRuntimeConfig) -> Self {
-        // 此前失败时回退 `Client::new()`（无超时）——构建失败一律快速失败，绝不降级为裸客户端
         let http = crate::pkg::http::presets::with_timeout(Some(std::time::Duration::from_secs(
             config.timeout_secs,
         )))
@@ -75,7 +73,7 @@ impl A2aRuntimeDao {
         Self { config, http }
     }
 
-    /// 调用 tasks/get 获取远程任务状态
+    /// 调用 GetTask 获取远程任务状态
     pub async fn fetch_task(&self, remote_task_id: &str) -> Result<A2aTask> {
         fetch_a2a_task(
             &self.http,
@@ -86,8 +84,6 @@ impl A2aRuntimeDao {
         .await
     }
 }
-
-// ==================== Implementation ====================
 
 #[async_trait]
 impl AgentRuntimeDao for A2aRuntimeDao {
@@ -103,7 +99,7 @@ impl AgentRuntimeDao for A2aRuntimeDao {
     }
 }
 
-/// 通用 A2A JSON-RPC 调用
+/// 通用 A2A v1.0 JSON-RPC 调用
 ///
 /// `auth_token`：第三方 A2A 服务端的 Bearer 凭证（可选）；
 /// `federation_signing_key`：本端联邦私钥（可选，提供则携带每请求 Ed25519 签名头，
@@ -136,7 +132,8 @@ async fn call_a2a_jsonrpc(
 
     let mut req_builder = http
         .post(endpoint)
-        .header("Content-Type", "application/json");
+        .header("Content-Type", "application/json")
+        .header(HEADER_A2A_VERSION, PROTOCOL_VERSION);
 
     if let Some(signing_key) = federation_signing_key {
         let path = crate::pkg::url_util::path_and_query(endpoint).ok_or_else(|| {
@@ -160,11 +157,11 @@ async fn call_a2a_jsonrpc(
             )
             .header(
                 common::constants::http_header::FEDERATION_NONCE,
-                &signed.nonce,
+                signed.nonce,
             )
             .header(
                 common::constants::http_header::FEDERATION_SIGNATURE,
-                &signed.signature,
+                signed.signature,
             );
     }
     if let Some(token) = auth_token {
@@ -214,7 +211,27 @@ async fn call_a2a_jsonrpc(
     Ok(rpc_response.result.unwrap_or_default())
 }
 
-/// 执行 A2A tasks/send 调用
+/// 构造 v1.0 SendMessage 参数
+fn build_send_message_params(prompt: &str, metadata: Option<Value>) -> A2aSendMessageParams {
+    let message = A2aMessage {
+        message_id: common::id::A2aTaskId::generate().to_string(),
+        role: A2aMessageRole::User,
+        parts: vec![A2aPart::text(prompt)],
+        context_id: None,
+        task_id: None,
+        metadata: None,
+        extensions: vec![],
+        reference_task_ids: vec![],
+    };
+    A2aSendMessageParams {
+        message,
+        configuration: None,
+        metadata,
+        tenant: None,
+    }
+}
+
+/// 执行 A2A SendMessage 调用
 pub async fn execute_a2a_send(
     http: &Client,
     agent_id: &str,
@@ -222,25 +239,7 @@ pub async fn execute_a2a_send(
     auth_token: &Option<String>,
     prompt: &str,
 ) -> Result<String> {
-    let task_id = common::id::A2aTaskId::generate().to_string();
-
-    let message = common::api::a2a::A2aMessage {
-        role: "user".to_string(),
-        parts: vec![A2aMessagePart::Text {
-            text: prompt.to_string(),
-        }],
-        message_id: None,
-        task_id: Some(task_id.clone()),
-    };
-
-    let params = SendTaskParams {
-        id: task_id,
-        message,
-        session_id: None,
-        metadata: None,
-        notification_url: None,
-    };
-
+    let params = build_send_message_params(prompt, None);
     let params_value = serde_json::to_value(&params).map_err(|e| {
         err!(
             Internal,
@@ -257,13 +256,14 @@ pub async fn execute_a2a_send(
         auth_token,
         None,
         None,
-        "tasks/send",
+        methods::SEND_MESSAGE,
         params_value,
         &context,
     )
     .await?;
 
-    extract_text_from_task_result(&result).ok_or_else(|| {
+    let (text, _) = parse_send_message_result(&result);
+    text.ok_or_else(|| {
         err!(
             Internal,
             "Agent {}: A2A response has no text content: {}",
@@ -273,7 +273,7 @@ pub async fn execute_a2a_send(
     })
 }
 
-/// 执行 A2A tasks/get 调用，获取远程任务状态
+/// 执行 A2A GetTask 调用，获取远程任务状态
 pub async fn fetch_a2a_task(
     http: &Client,
     endpoint: &str,
@@ -283,6 +283,7 @@ pub async fn fetch_a2a_task(
     let params = GetTaskParams {
         id: remote_task_id.to_string(),
         history_length: None,
+        metadata: None,
     };
 
     let params_value = serde_json::to_value(&params).map_err(|e| {
@@ -301,7 +302,7 @@ pub async fn fetch_a2a_task(
         auth_token,
         None,
         None,
-        "tasks/get",
+        methods::GET_TASK,
         params_value,
         &context,
     )
@@ -317,17 +318,14 @@ pub async fn fetch_a2a_task(
     })
 }
 
-/// 跨组织联邦 Agent 调用（P4）：tasks/send → 轮询 tasks/get 直到终态
+/// 跨组织联邦 Agent 调用（P4）：SendMessage → 轮询 GetTask 直到终态
 ///
 /// 与 [`execute_a2a_send`] 的区别：
 /// - 每请求携带本端 Ed25519 签名头（S2 联邦鉴权，对端 fail-closed 验签）
 /// - 携带 `X-Federation-Caller` 声明头（R3 计量：对端日志带 org 维度）
-/// - `tasks/send` 时用本端私钥**自签发短期任务令牌**随 payload 下发
-///   （metadata.federation_callback_token；对端回调本端时作为 Bearer 带回，
-///   本端用自己公钥验证——零状态、单任务作用域，见方案 §2.4）
-/// - ai_orz 节点的 `tasks/send` 是异步提交（返回 working、无 assistant 文本），
-///   需轮询 `tasks/get` 直到 Completed/Failed/Canceled；若 send 响应已带文本
-///   且终态（同步型对端），首次检查即返回，不发多余的 get
+/// - SendMessage 时用本端私钥**自签发短期任务令牌**随 payload 下发
+/// - ai_orz 节点的 SendMessage 是异步提交（返回 working、无 assistant 文本），
+///   需轮询 GetTask 直到终态；若 send 响应已带文本且终态，首次检查即返回
 pub async fn execute_federated_agent_call(
     http: &Client,
     agent_id: &str,
@@ -336,18 +334,15 @@ pub async fn execute_federated_agent_call(
 ) -> Result<String> {
     use crate::pkg::crypto::task_token::{TaskTokenClaims, issue_task_token};
 
-    let task_id = common::id::A2aTaskId::generate().to_string();
-
     // 本端 DID（key_id 由签名推导；任务令牌 iss 与之同源）
     let local_did = crate::pkg::crypto::did::did_from_signing_key(&config.signing_key)?;
 
-    // 自签发任务令牌：exp 对齐任务超时 + 余量（安全来自单任务作用域而非短 TTL）
     let task_token = issue_task_token(
         &config.signing_key,
         &TaskTokenClaims {
             iss: local_did,
             aud: config.peer_did.clone(),
-            task_id: task_id.clone(),
+            task_id: String::new(),
             exp: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs() as i64)
@@ -357,23 +352,10 @@ pub async fn execute_federated_agent_call(
         },
     )?;
 
-    let message = common::api::a2a::A2aMessage {
-        role: "user".to_string(),
-        parts: vec![A2aMessagePart::Text {
-            text: prompt.to_string(),
-        }],
-        message_id: None,
-        task_id: Some(task_id.clone()),
-    };
-
-    let params = SendTaskParams {
-        id: task_id,
-        message,
-        session_id: None,
-        metadata: Some(serde_json::json!({ "federation_callback_token": task_token })),
-        notification_url: None,
-    };
-
+    let params = build_send_message_params(
+        prompt,
+        Some(serde_json::json!({ "federation_callback_token": task_token })),
+    );
     let params_value = serde_json::to_value(&params).map_err(|e| {
         err!(
             Internal,
@@ -392,20 +374,30 @@ pub async fn execute_federated_agent_call(
     let deadline =
         tokio::time::Instant::now() + std::time::Duration::from_secs(config.deadline_secs);
 
-    let mut task: A2aTask = {
-        let result = call_a2a_jsonrpc(
-            http,
-            &config.endpoint,
-            &None,
-            Some(&config.signing_key),
-            extra_header,
-            "tasks/send",
-            params_value,
-            &context,
-        )
-        .await?;
-        serde_json::from_value(result)
-            .map_err(|e| err!(Internal, "{}: failed to parse A2aTask: {}", context, e))?
+    let first_result = call_a2a_jsonrpc(
+        http,
+        &config.endpoint,
+        &None,
+        Some(&config.signing_key),
+        extra_header,
+        methods::SEND_MESSAGE,
+        params_value,
+        &context,
+    )
+    .await?;
+
+    // 同步型对端直接返回终态 Task 或 Message
+    let (direct_text, mut task) = parse_send_message_result(&first_result);
+    if let Some(text) = direct_text {
+        return Ok(text);
+    }
+    let Some(mut task) = task.take() else {
+        return Err(err!(
+            Internal,
+            "{}: failed to parse A2aSendMessageResponse: {}",
+            context,
+            first_result
+        ));
     };
 
     loop {
@@ -422,7 +414,7 @@ pub async fn execute_federated_agent_call(
                     )
                 });
             }
-            A2aTaskState::Failed | A2aTaskState::Canceled => {
+            A2aTaskState::Failed | A2aTaskState::Canceled | A2aTaskState::Rejected => {
                 return Err(err!(
                     Internal,
                     "Agent {}: federated task ended with state {:?}",
@@ -430,14 +422,15 @@ pub async fn execute_federated_agent_call(
                     task.status.state
                 ));
             }
-            A2aTaskState::InputRequired => {
+            A2aTaskState::InputRequired | A2aTaskState::AuthRequired => {
                 return Err(err!(
                     Internal,
-                    "Agent {}: federated task requires input, interactive flow not supported",
-                    agent_id
+                    "Agent {}: federated task requires interaction ({:?})",
+                    agent_id,
+                    task.status.state
                 ));
             }
-            A2aTaskState::Submitted | A2aTaskState::Working => {}
+            A2aTaskState::Submitted | A2aTaskState::Working | A2aTaskState::Unspecified => {}
         }
 
         if tokio::time::Instant::now() >= deadline {
@@ -453,6 +446,7 @@ pub async fn execute_federated_agent_call(
         let get_params = GetTaskParams {
             id: task.id.clone(),
             history_length: None,
+            metadata: None,
         };
         let result = call_a2a_jsonrpc(
             http,
@@ -460,7 +454,7 @@ pub async fn execute_federated_agent_call(
             &None,
             Some(&config.signing_key),
             extra_header,
-            "tasks/get",
+            methods::GET_TASK,
             serde_json::to_value(&get_params).unwrap_or_default(),
             &context,
         )
@@ -470,33 +464,67 @@ pub async fn execute_federated_agent_call(
     }
 }
 
-/// 从 A2A tasks/send 结果中提取文本内容
+/// 从 A2A v1.0 Task 结果中提取文本内容
 ///
-/// A2A 协议的 tasks/send 返回 Task 对象，包含 messages 数组，
-/// 每个 message 有 parts 数组，每个 part 可能是 text 类型。
-/// 我们提取所有 assistant role 的 text part 内容并拼接。
+/// v1.0 规定任务结果以 Artifact 交付；兼容把结果放在 ROLE_AGENT 历史消息中的实现。
 pub(crate) fn extract_text_from_task_result(result: &Value) -> Option<String> {
-    let task: common::api::a2a::A2aTask = serde_json::from_value(result.clone()).ok()?;
-
-    let mut texts = Vec::new();
-
-    for msg in &task.messages {
-        if msg.role != "assistant" && msg.role != "agent" {
-            continue;
-        }
-        for part in &msg.parts {
-            if let A2aMessagePart::Text { text } = part {
-                texts.push(text.clone());
-            }
-        }
-    }
-
+    let task: A2aTask = serde_json::from_value(result.clone()).ok()?;
+    let mut texts: Vec<&str> = task
+        .artifacts
+        .iter()
+        .flat_map(|a| a.parts.iter().filter_map(A2aPart::as_text))
+        .collect();
     if texts.is_empty() {
-        None
-    } else {
-        Some(texts.join("\n"))
+        texts = task
+            .history
+            .iter()
+            .filter(|m| m.role == A2aMessageRole::Agent)
+            .flat_map(|m| m.parts.iter().filter_map(A2aPart::as_text))
+            .collect();
     }
+    (!texts.is_empty()).then(|| texts.join("\n"))
 }
+
+/// 从 SendMessage 的 result 提取文本与 Task（供后续 GetTask 轮询）
+///
+/// 规范 result 为 A2aSendMessageResponse（`{"task": ...}` 或 `{"message": ...}`）；
+/// 同时兼容非标准裸 Task / 裸 Message 响应。
+fn parse_send_message_result(result: &Value) -> (Option<String>, Option<A2aTask>) {
+    if let Ok(resp) = serde_json::from_value::<A2aSendMessageResponse>(result.clone())
+        && (resp.task.is_some() || resp.message.is_some())
+    {
+        if let Some(task) = resp.task {
+            let text = serde_json::to_value(&task)
+                .ok()
+                .and_then(|v| extract_text_from_task_result(&v));
+            return (text, Some(task));
+        }
+        if let Some(msg) = resp.message {
+            let text = extract_text_from_message(&msg);
+            return ((!text.is_empty()).then_some(text), None);
+        }
+    }
+    if let Ok(task) = serde_json::from_value::<A2aTask>(result.clone()) {
+        let text = serde_json::to_value(&task)
+            .ok()
+            .and_then(|v| extract_text_from_task_result(&v));
+        return (text, Some(task));
+    }
+    if let Ok(msg) = serde_json::from_value::<A2aMessage>(result.clone()) {
+        let text = extract_text_from_message(&msg);
+        return ((!text.is_empty()).then_some(text), None);
+    }
+    (None, None)
+}
+
+fn extract_text_from_message(msg: &A2aMessage) -> String {
+    msg.parts
+        .iter()
+        .filter_map(A2aPart::as_text)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[cfg(test)]
 #[path = "a2a_tests.rs"]
 mod tests;

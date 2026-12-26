@@ -6,7 +6,7 @@
 >
 > 本文件自动生成：改内容请改源文件后跑 `make wiki-index`。
 
-本模块共 26 篇：A 设计 3 · B 落地方案 3 · C 知识 20。
+本模块共 27 篇：A 设计 3 · B 落地方案 3 · C 知识 21。
 
 ## A 设计（design）
 
@@ -25,6 +25,7 @@
 - [A2A Client 模式](<C-知识/A2A Client 模式.md>)
 - [A2A Server Handler 层：JSON-RPC 方法路由 + 公开无鉴权路由 + notification_url 回调渠道自动创建](<C-知识/A2A Server Handler 层：JSON-RPC 方法路由 + 公开无鉴权路由 + notification_url 回调渠道自动创建/A2A Server Handler 层：JSON-RPC 方法路由 + 公开无鉴权路由 + notification_url 回调渠道自动创建.md>)
 - [A2A Server 模式](<C-知识/A2A Server 模式.md>)
+- [A2A v1.0 协议现状（C-知识）](<C-知识/A2A v1.0 协议现状.md>)
 - [A2A 协议](<C-知识/A2A 协议.md>)
 - [A2A 协议支持](<C-知识/A2A 协议支持.md>)
 - [A2A 协议规范](<C-知识/A2A 协议规范.md>)

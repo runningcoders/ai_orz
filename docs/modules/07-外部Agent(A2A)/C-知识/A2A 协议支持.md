@@ -1,5 +1,7 @@
 # A2A 协议支持
 
+> ⚠️ **协议版本**：本文方法名与发现端点已按 A2A v1.0.1 同步；文中 `0.3.0` / `v0.3.0` 及部分字段结构属旧版对照语境。现行协议唯一入口见 [A2A v1.0 协议现状](docs/modules/07-外部Agent(A2A)/C-知识/A2A v1.0 协议现状.md)。
+
 <cite>
 **本文引用的文件**
 - [common/src/api/a2a.rs](common/src/api/a2a.rs)
@@ -44,11 +46,11 @@ A2A 相关代码按“适配器层（Handler/Producer）→ Domain → DAL → D
 graph TB
 subgraph "适配器层"
 H_JSON["jsonrpc.rs<br/>POST /a2a"]
-H_SEND["send_task.rs<br/>tasks/send"]
-H_GET["get_task.rs<br/>tasks/get"]
-H_CANCEL["cancel_task.rs<br/>tasks/cancel"]
-H_SUB["send_subscribe.rs<br/>tasks/sendSubscribe"]
-H_CARD["agent_card.rs<br/>/.well-known/agent.json"]
+H_SEND["send_task.rs<br/>SendMessage"]
+H_GET["get_task.rs<br/>GetTask"]
+H_CANCEL["cancel_task.rs<br/>CancelTask"]
+H_SUB["send_subscribe.rs<br/>SendStreamingMessage"]
+H_CARD["agent_card.rs<br/>/.well-known/agent-card.json"]
 H_CB["callback.rs<br/>POST /a2a/callback/:task_id"]
 P_POLL["a2a_polling.rs<br/>每30秒轮询"]
 end
@@ -94,10 +96,10 @@ P_POLL --> D_PRJ
 
 ## 核心组件
 - 协议类型定义：common/src/api/a2a.rs 定义了 AgentCard、JsonRpcRequest/Response、Task/Message/Artifact、方法参数等共享类型。
-- JSON-RPC 路由：src/handlers/a2a/jsonrpc.rs 负责解析请求、校验版本、分发 tasks/send、tasks/get、tasks/cancel。
+- JSON-RPC 路由：src/handlers/a2a/jsonrpc.rs 负责解析请求、校验版本、分发 SendMessage、GetTask、CancelTask。
 - 任务提交与查询：send_task.rs、get_task.rs、cancel_task.rs 分别实现创建任务、查询任务、取消任务。
 - 流式响应：send_subscribe.rs 提供 SSE 流式推送，复用现有 message_push 基础设施。
-- 能力发现：agent_card.rs 公开 /.well-known/agent.json。
+- 能力发现：agent_card.rs 公开 /.well-known/agent-card.json。
 - 回调与轮询：callback.rs 接收外部 Agent 推送；a2a_polling.rs 作为兜底轮询。
 - 映射器：mapper.rs 完成 A2A ↔ ai_orz 实体的双向转换。
 - 配置：common/src/config.rs 提供 a2a_server 开关与协议版本等配置。
@@ -158,7 +160,7 @@ J-->>C : JsonRpcResponse(result=A2aTask)
 - [src/handlers/a2a/jsonrpc.rs:22-75](src/handlers/a2a/jsonrpc.rs#L22-L75)
 - [src/router.rs:21-38](src/router.rs#L21-L38)
 
-### 任务提交（tasks/send）
+### 任务提交（SendMessage）
 - 流程：
   1) 从 RequestContext 提取用户身份。
   2) 调用 hr::domain().resolve_agent(ctx) 选择前台 Agent。
@@ -185,7 +187,7 @@ SendMsg --> Return["返回 working A2aTask"]
 章节来源
 - [src/handlers/a2a/send_task.rs:32-127](src/handlers/a2a/send_task.rs#L32-L127)
 
-### 任务查询（tasks/get）
+### 任务查询（GetTask）
 - 流程：
   1) 根据 task_id 查询 Project。
   2) 查询关联 Message 列表。
@@ -196,7 +198,7 @@ SendMsg --> Return["返回 working A2aTask"]
 - [src/handlers/a2a/get_task.rs:18-48](src/handlers/a2a/get_task.rs#L18-L48)
 - [src/handlers/a2a/mapper.rs:57-84](src/handlers/a2a/mapper.rs#L57-L84)
 
-### 任务取消（tasks/cancel）
+### 任务取消（CancelTask）
 - 流程：
   1) 校验任务存在。
   2) 归档 Project（对应 A2A canceled）。
@@ -205,7 +207,7 @@ SendMsg --> Return["返回 working A2aTask"]
 章节来源
 - [src/handlers/a2a/cancel_task.rs:18-54](src/handlers/a2a/cancel_task.rs#L18-L54)
 
-### 流式提交（tasks/sendSubscribe）
+### 流式提交（SendStreamingMessage）
 - 功能：创建 Project + Message 后订阅用户 SSE，每次消息更新推送完整 A2aTask。
 - 关键点：复用 message_push 广播通道；连接关闭时自动注销。
 
@@ -214,7 +216,7 @@ SendMsg --> Return["返回 working A2aTask"]
 - [src/handlers/a2a/send_subscribe.rs:184-211](src/handlers/a2a/send_subscribe.rs#L184-L211)
 
 ### 能力发现（Agent Card）
-- 端点：GET /.well-known/agent.json（公开，无需认证）。
+- 端点：GET /.well-known/agent-card.json（公开，无需认证）。
 - 内容：组织级能力描述、协议版本、能力声明、默认输入输出模式等。
 
 章节来源
@@ -279,7 +281,7 @@ CB-->>Ext : {ok : true}
   - 构造 JsonRpcRequest（单调递增 id）。
   - 支持可选 Bearer Token。
   - 统一错误包装与解析。
-- 用途：当本地 Agent 类型为 Remote 时，通过该 DAO 发起 tasks/send/fetch 等调用。
+- 用途：当本地 Agent 类型为 Remote 时，通过该 DAO 发起 SendMessage/fetch 等调用。
 
 章节来源
 - [src/service/dao/agent_runtime/a2a.rs:86-135](src/service/dao/agent_runtime/a2a.rs#L86-L135)
@@ -320,8 +322,8 @@ POLL["producer/a2a_polling.rs"] --> DAO["service/dao/agent_runtime/a2a.rs"]
 - [src/service/dao/agent_runtime/a2a.rs:86-135](src/service/dao/agent_runtime/a2a.rs#L86-L135)
 
 ## 性能与可靠性
-- 异步处理：tasks/send 立即返回 working，唤醒由 consumer 异步闭环，降低请求延迟。
-- 流式推送：tasks/sendSubscribe 复用 SSE 广播通道，减少轮询开销。
+- 异步处理：SendMessage 立即返回 working，唤醒由 consumer 异步闭环，降低请求延迟。
+- 流式推送：SendStreamingMessage 复用 SSE 广播通道，减少轮询开销。
 - 幂等性：回调与轮询均支持幂等处理，避免重复推送导致的副作用。
 - 去重机制：通过 a2a_synced_msgs:N 记录已同步消息数量，保证增量同步。
 - 超时与重试：A2aRuntimeDao 支持超时配置；轮询每 30 秒执行，天然具备重试能力。
@@ -337,7 +339,7 @@ POLL["producer/a2a_polling.rs"] --> DAO["service/dao/agent_runtime/a2a.rs"]
   - -32602 参数无效：params 解析失败。
   - -32603 内部错误：handler/DAL/DAO 异常。
 - 认证问题：
-  - /a2a 需要有效 JWT；/.well-known/agent.json 无需认证。
+  - /a2a 需要有效 JWT；/.well-known/agent-card.json 无需认证。
 - 任务不存在：
   - get/cancel 返回 not_found，请确认 task_id 正确。
 - 回调失败：
@@ -358,7 +360,7 @@ A2A 协议支持在本项目中实现了完整的 Server 与 Client 能力：Ser
 ## 附录：API 端点文档
 
 ### 公共端点
-- GET /.well-known/agent.json
+- GET /.well-known/agent-card.json
   - 说明：组织级能力发现，无需认证。
   - 响应：AgentCard（name/description/version/url/capabilities/skills/default_input_modes/default_output_modes）。
 
@@ -368,7 +370,7 @@ A2A 协议支持在本项目中实现了完整的 Server 与 Client 能力：Ser
 
 ### 受保护端点（JWT）
 - POST /a2a
-  - 说明：JSON-RPC 2.0 入口，支持 tasks/send、tasks/get、tasks/cancel。
+  - 说明：JSON-RPC 2.0 入口，支持 SendMessage、GetTask、CancelTask。
   - 请求体：JsonRpcRequest（jsonrpc/method/id/params）。
   - 响应：JsonRpcResponse（result/error）。
 
@@ -378,7 +380,7 @@ A2A 协议支持在本项目中实现了完整的 Server 与 Client 能力：Ser
 
 - POST /a2a/subscribe
   - 说明：SSE 流式提交任务，返回任务实时更新的 A2aTask。
-  - 请求体：SendTaskParams。
+  - 请求体：A2aSendMessageParams。
   - 事件：task（完整 A2aTask）、error、ping。
 
 章节来源
@@ -386,8 +388,8 @@ A2A 协议支持在本项目中实现了完整的 Server 与 Client 能力：Ser
 - [common/src/api/a2a.rs:269-288](common/src/api/a2a.rs#L269-L288)
 
 ### JSON-RPC 方法
-- tasks/send
-  - 参数：SendTaskParams（id/message/session_id/metadata/notification_url）。
+- SendMessage
+  - 参数：A2aSendMessageParams（id/message/session_id/metadata/notification_url）。
   - 行为：创建 Project + Message，立即返回 working 状态。
   - 注意：唤醒由 consumer 异步完成。
 
@@ -395,7 +397,7 @@ A2A 协议支持在本项目中实现了完整的 Server 与 Client 能力：Ser
 - [src/handlers/a2a/send_task.rs:32-127](src/handlers/a2a/send_task.rs#L32-L127)
 - [common/src/api/a2a.rs:269-288](common/src/api/a2a.rs#L269-L288)
 
-- tasks/get
+- GetTask
   - 参数：GetTaskParams（id/history_length）。
   - 行为：查询 Project + Messages + Artifacts，构建 A2aTask。
 
@@ -403,7 +405,7 @@ A2A 协议支持在本项目中实现了完整的 Server 与 Client 能力：Ser
 - [src/handlers/a2a/get_task.rs:18-48](src/handlers/a2a/get_task.rs#L18-L48)
 - [common/src/api/a2a.rs:290-298](common/src/api/a2a.rs#L290-L298)
 
-- tasks/cancel
+- CancelTask
   - 参数：CancelTaskParams（id）。
   - 行为：归档 Project，返回 canceled 状态。
 
