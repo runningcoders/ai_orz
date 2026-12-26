@@ -521,6 +521,11 @@ impl MessageConsumer {
     /// Agent 分支用 `AgentNotify`（知会/无需回复）而非 `Text`：本通知是"我已停止"
     /// 的终态播报，对方若按普通消息自动回发，会重新唤醒本 Agent → 再次命中
     /// max_depth → 再次通知，形成 A↔B 无限乒乓。
+    ///
+    /// `reply_to_id` 锚到**被处理的那条消息**（`message.po.id`）—— 它是这条通知
+    /// 唯一明确的来源（AMan 口径 5：有明确上下文来源就补齐）。若不设，通知落库
+    /// 成独立链根：用户在话题里看到的"已停止"播报会脱链，追不回原话题。
+    /// 三个字段独立判断：project / task 取自消息行的快照，reply 取消息自身 id。
     async fn notify_message_source(
         &self,
         ctx: &RequestContext,
@@ -543,7 +548,7 @@ impl MessageConsumer {
                         content,
                         project_id,
                         task_id,
-                        reply_to_id: None,
+                        reply_to_id: Some(message.po.id.as_str()),
                     },
                 )
                 .await
@@ -561,7 +566,7 @@ impl MessageConsumer {
                         content,
                         project_id,
                         task_id,
-                        reply_to_id: None,
+                        reply_to_id: Some(message.po.id.as_str()),
                         external: Default::default(),
                         attachment_ids: None,
                         message_type: MessageType::AgentNotify,
@@ -1743,7 +1748,9 @@ impl MessageConsumer {
                     content: &content,
                     project_id: message.po.project_id.as_deref(),
                     task_id: message.po.task_id.as_deref(),
-                    reply_to_id: None,
+                    // 失败通知是被处理消息的直接衍生：reply_to 锚到来源消息，
+                    // 与 notify_message_source / Peer 路径同一口径（有明确来源就补齐）
+                    reply_to_id: Some(message.po.id.as_str()),
                 },
             )
             .await?;
@@ -2145,40 +2152,8 @@ impl MessageConsumer {
         message: &Message,
     ) -> Result<()> {
         let tool_call = parse_tool_call_request(message)?;
+        let ctx = tool_call_request_ctx(ctx, message, &tool_call);
         let args = tool_call.args.unwrap_or(Value::Null);
-
-        // 以框架还原的 ctx 为基底（保留 log_id 等链路标识），再叠加 ToolCallMessage 显式携带的字段
-        let mut builder = ctx.to_builder();
-        builder = builder.agent_id(tool_call.from_id.clone());
-        // ToolCallRequest 一定由 Agent 发起（to_role=System）
-        builder = builder.caller_type(CallerType::Agent);
-        if let Some(project_id) = &tool_call.project_id {
-            builder = builder.project_id(project_id.clone());
-        }
-        if let Some(task_id) = &tool_call.task_id {
-            builder = builder.task_id(task_id.clone());
-        }
-        if let Some(org_id) = &message.po.organization_id {
-            builder = builder.organization_id(org_id.clone());
-        }
-        // 修复：从 ToolCallMessage 回填 ctx 字段，与同步路径保持一致
-        // 之前 from_role=Agent 时 user_id 永远不会被设置，
-        // log_id 重新生成与触发轮次断链，model_provider_id / model_name 全部丢失
-        if let Some(log_id) = &tool_call.from_log_id {
-            builder = builder.log_id(log_id.clone());
-        }
-        if let Some(user_id) = &tool_call.from_user_id {
-            builder = builder.user_id(user_id.clone());
-        } else if message.from_role() == MessageRole::User {
-            builder = builder.user_id(message.po.from_id.clone());
-        }
-        if let Some(model_provider_id) = &tool_call.from_model_provider_id {
-            builder = builder.model_provider_id(model_provider_id.clone());
-        }
-        if let Some(model_name) = &tool_call.from_model_name {
-            builder = builder.model_name(model_name.clone());
-        }
-        let ctx = builder.build();
 
         let execution = self
             .runtime_domain
@@ -2335,6 +2310,54 @@ fn tool_error_message(err: &Error) -> String {
     err.msg.clone()
 }
 
+/// ToolCallRequest 消费侧的 context 组装（从 handle_tool_call_request 抽出，便于单测）
+///
+/// 以框架还原的 `ctx` 为基底（保留 log_id 等链路标识），再叠加 ToolCallMessage 显式
+/// 携带的字段。⚠️ 这条路径由 `handle_system_message` 进来，**没有** `rebuild_context`
+/// （:2089 那次 rebuild 属于 `handle_user_message`），而 `ContextCarrier` 不携带
+/// `trigger_message_id` —— 所以基底 `ctx.trigger_message_id()` 恒为 None。
+/// 这里把 trigger 显式锚到本条 ToolCallRequest 自身：它已按
+/// `resolve_chain_and_group_context` 落了自己的 root（无 reply 时继承发起轮入口消息的
+/// root），manual 执行期间衍生出的消息由此挂回同一条链。
+fn tool_call_request_ctx(
+    ctx: &RequestContext,
+    message: &Message,
+    tool_call: &ToolCallMessage,
+) -> RequestContext {
+    let mut builder = ctx.to_builder();
+    builder = builder.trigger_message_id(message.po.id.clone());
+    builder = builder.agent_id(tool_call.from_id.clone());
+    // ToolCallRequest 一定由 Agent 发起（to_role=System）
+    builder = builder.caller_type(CallerType::Agent);
+    if let Some(project_id) = &tool_call.project_id {
+        builder = builder.project_id(project_id.clone());
+    }
+    if let Some(task_id) = &tool_call.task_id {
+        builder = builder.task_id(task_id.clone());
+    }
+    if let Some(org_id) = &message.po.organization_id {
+        builder = builder.organization_id(org_id.clone());
+    }
+    // 修复：从 ToolCallMessage 回填 ctx 字段，与同步路径保持一致
+    // 之前 from_role=Agent 时 user_id 永远不会被设置，
+    // log_id 重新生成与触发轮次断链，model_provider_id / model_name 全部丢失
+    if let Some(log_id) = &tool_call.from_log_id {
+        builder = builder.log_id(log_id.clone());
+    }
+    if let Some(user_id) = &tool_call.from_user_id {
+        builder = builder.user_id(user_id.clone());
+    } else if message.from_role() == MessageRole::User {
+        builder = builder.user_id(message.po.from_id.clone());
+    }
+    if let Some(model_provider_id) = &tool_call.from_model_provider_id {
+        builder = builder.model_provider_id(model_provider_id.clone());
+    }
+    if let Some(model_name) = &tool_call.from_model_name {
+        builder = builder.model_name(model_name.clone());
+    }
+    builder.build()
+}
+
 /// 任务级唤醒门闩（任务终态 / 前置依赖 / 唤醒预算）是否适用于这条消息
 ///
 /// 只有「派给某个 Agent 去执行的活」才受这些判据约束。其余类型必须能落地：
@@ -2378,6 +2401,9 @@ fn resolve_profile_user_id(
 #[cfg(test)]
 #[path = "message_can_dequeue_tests.rs"]
 mod can_dequeue_tests;
+#[cfg(test)]
+#[path = "message_tool_call_ctx_tests.rs"]
+mod tool_call_ctx_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2561,3 +2587,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "message_notify_source_tests.rs"]
+mod notify_source_tests;

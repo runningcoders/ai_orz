@@ -16,7 +16,7 @@ use common::enums::{AssigneeType, CallerType, EventTopic, TaskStatus};
 use common::error::{Error, Result};
 
 use crate::models::events::{
-    A2A_SYNCED_MSG_COUNT_PREFIX, A2aPollRequestedEvent, extract_a2a_task_id,
+    A2A_SYNCED_MSG_COUNT_PREFIX, A2aPollRequestedEvent, a2a_reply_anchor, extract_a2a_task_id,
     extract_text_from_parts, get_synced_msg_count, make_synced_msg_tag,
 };
 use crate::pkg::RequestContext;
@@ -185,7 +185,9 @@ async fn poll_agent(ctx: RequestContext, agent_id: &str) -> Result<()> {
                     content: &text,
                     project_id: task.po.project_id.as_deref(),
                     task_id: Some(&task.po.id),
-                    reply_to_id: None,
+                    // 回投消息源自本地任务 → 锚回任务行的 trigger_message_id
+                    // （空串 = 无来源，按头消息）。project / task 同取自 task 行，同源才继承。
+                    reply_to_id: a2a_reply_anchor(&task.po.trigger_message_id),
                 };
 
                 if let Err(e) = message_domain::domain()

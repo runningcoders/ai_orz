@@ -16,7 +16,7 @@ use common::error::Result;
 #[register_handler_tool(
     id = "send_message",
     name = "Send Chat Message",
-    description = "Send a chat message from the current agent to a human user (to_user_id MUST be a real user id, never another agent's id), optionally scoped with project_id, task_id, or reply_to_id to thread the reply. Omitted project_id/task_id inherit the current call context automatically; pass them only to target a different project/task. Returns the message_id. To message another AI agent use send_message_to_agent; to assign work to another agent use send_task_assignment_message.",
+    description = "Send a chat message from the current agent to a human user (to_user_id MUST be a real user id, never another agent's id), optionally scoped with project_id, task_id, or reply_to_id to thread the reply. Omitted project_id/task_id inherit the current call context automatically; pass them only to target a different project/task. Returns the message_id. To message another AI agent use send_message_to_agent; to assign work to another agent use send_task_assignment_message. Context check before sending: whenever project_id / task_id is clearly determinable — explicitly present in the message text or arguments, directly inherited from the current call context for an instruction, reply, or follow-up about that same task or project, or an unambiguous sole candidate referred to as 'this task' / 'this project' — fill it in proactively; when it is vague, only mentioned in passing, or merely a guess, do not pass a guessed value.",
     params = "common::api::SendMessageParams",
     neural,
     tags = "messaging"

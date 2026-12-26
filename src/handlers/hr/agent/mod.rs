@@ -63,7 +63,7 @@ pub use install_tool_pack::install_tool_pack_handler;
 pub use list_agents::list_agents_handler;
 pub use list_installed_skill_packs::list_installed_skill_packs_handler;
 pub use list_installed_tool_packs::list_installed_tool_packs_handler;
-pub use live::live_handler;
+pub use live::{live_all_handler, live_handler};
 pub use onboard_agent::onboard_agent_handler;
 pub use query_agents::query_agents_handler;
 pub use query_memory::query_memory_handler;

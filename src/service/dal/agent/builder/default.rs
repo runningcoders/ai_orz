@@ -935,7 +935,19 @@ impl crate::models::prompt_builder::PromptBuilder for DefaultPromptBuilder {
             "     用 send_message_to_agent 并置 notify_only=true，对方处理后不会把结果回发给你\n",
         );
         s.push_str("   - ❌ 严禁：用 send_message 询问用户澄清/决策 → 必须走 Final 文本，否则不会等待用户回复\n");
-        s.push_str("   - ❌ 有足够信息能直接给出简单答复时，直接 Final 文本——不要为了发一句话而调用 send_message\n\n");
+        s.push_str("   - ❌ 有足够信息能直接给出简单答复时，直接 Final 文本——不要为了发一句话而调用 send_message\n");
+        s.push_str(
+            "   - ⚠️ 上下文兜底补齐：主动发消息时，凡有明确上下文就补齐 project_id / task_id——\n",
+        );
+        s.push_str("     (a) 正文或参数里显式出现 project_id / task_id / 任务标题 / 项目名；\n");
+        s.push_str("     (b) 当前 ctx 已带 task_id / project_id，且这条消息就是对该任务 / 项目的直接指示、答复或追问\n");
+        s.push_str("         （承接同一语境，省略即自动继承）；\n");
+        s.push_str("     (c) 正文说「这个任务 / 这个项目」，且当前上下文只有一个无歧义候选。\n");
+        s.push_str("     不补（判不准宁可不补）：无实体的模糊指代、跨项目 / 跨任务顺带提及、仅凭「可能相关」的猜测、\n");
+        s.push_str(
+            "     泛化通知无法确定归属。project_id 可从 ctx 继承（低风险），task_id 需强证据——\n",
+        );
+        s.push_str("     错挂 task_id 会被「task_id 相等」这道 inbox 硬门槛卷进任务轮、污染上下文且难撤回。\n\n");
 
         s.push_str("§3. 闲聊/简单消息也要检索联想（不是豁免，是换个目的）：\n");
         s.push_str(
