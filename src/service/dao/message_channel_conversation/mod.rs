@@ -99,6 +99,18 @@ pub trait MessageChannelConversationDao: Send + Sync {
         org_id: Option<&str>,
     ) -> Result<Vec<MessageChannelConversationPo>>;
 
+    /// 按绑定用户反查其 p2p 会话绑定（出站定向：sender ↔ user 私聊直发）
+    ///
+    /// JOIN `message_channels` 恒滤 `status = Active`（停用 / 删除渠道的绑定不参与）；
+    /// 只取 `chat_type = 'p2p'` 的会话行（群会话不参与私聊定向）。`org_id` 可选：给了
+    /// 才 AND 过滤 `c.org_id`（`None` = 不过滤该维度）。按 `updated_at DESC, id DESC` 排序。
+    async fn query_p2p_by_user(
+        &self,
+        ctx: RequestContext,
+        user_id: &str,
+        org_id: Option<&str>,
+    ) -> Result<Vec<MessageChannelConversationPo>>;
+
     /// 设置/解除会话的项目归属（`None` = 解绑）
     async fn set_project(
         &self,
@@ -106,6 +118,9 @@ pub trait MessageChannelConversationDao: Send + Sync {
         id: &str,
         project_id: Option<&str>,
     ) -> Result<()>;
+
+    /// 设置/解除会话绑定的用户（`None` 或空串 = 解绑；p2p 会话 ↔ 用户）
+    async fn set_user(&self, ctx: RequestContext, id: &str, user_id: Option<&str>) -> Result<()>;
 
     /// 设置会话展示名（群名/备注；空串=清空，恢复自动同步）
     async fn set_display_name(

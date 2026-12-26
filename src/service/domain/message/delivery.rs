@@ -394,6 +394,123 @@ impl MessageDomainImpl {
         None
     }
 
+    /// 出站私聊定向（S5）：sender ↔ user 的 P2P 会话绑定直发
+    ///
+    /// 只在主链路「无群目标 + 无引用回复」时被调用（见 `deliver_message`）：有群目标
+    /// 必须仍走群、有引用回复已定落点，都不另选目标。命中返回 `(channel_id, chat_id)`
+    /// —— 与群目标同形态，交给 `deliver_external_channels` 回写 outbound 的 `chat_id`
+    /// 后走 `deliver_to_channels` 单渠道直发；未命中返回 `None`，主链路回落
+    /// `deliver_message` 原私聊兜底。
+    ///
+    /// 绑定载体是会话行（`message_channel_conversations.user_id` + `chat_type='p2p'`），
+    /// 不是 `config.lark_open_id`：定向结果取那条 p2p 会话的 `external_chat_id`。
+    ///
+    /// 门闩（照 `resolve_outbound_group_target` 同款，绝不借别人 bot 发言）：
+    /// - `sender_agent_id` 为 `None`（from_role 非 Agent）→ 不进定向层，直接 `None`；
+    /// - `channel.status() != Active` → 跳过；`get_channel` 查不到 / 查询失败 →
+    ///   跳过（fail-closed）；
+    /// - `channel.agent_id() != Some(sender_agent_id)` → 跳过；
+    /// - `channel.scope_project()` 非空且不等于消息 `project_id`（同 `deliver_message`
+    ///   的 scope 过滤口径）→ 跳过，不放宽渠道放行；
+    /// - `chat_id` 为空 → 跳过。
+    ///
+    /// 候选按 `updated_at DESC, id DESC`（DAO 侧排序）逐条过门闩，取第一条通过的。
+    async fn resolve_outbound_p2p_target(
+        &self,
+        ctx: RequestContext,
+        target_user_id: &str,
+        message_project_id: Option<&str>,
+        sender_agent_id: Option<&str>,
+    ) -> Option<(String, String)> {
+        let sender = sender_agent_id?;
+        let bindings = match self
+            .message_channel_dal
+            .list_p2p_conversations_by_user(
+                ctx.clone(),
+                target_user_id,
+                ctx.organization_id().map(String::as_str),
+            )
+            .await
+        {
+            Ok(bindings) => bindings,
+            Err(e) => {
+                log_warn!(
+                    ctx,
+                    "resolve_outbound_p2p_target",
+                    error = ?e,
+                    "按 user_id 查询 p2p 会话绑定失败，出站定向回落私聊兜底"
+                );
+                return None;
+            }
+        };
+        for target in bindings {
+            if target.chat_type() != "p2p" || target.chat_id().is_empty() {
+                continue;
+            }
+            let channel_id = target.channel_id().to_string();
+            let channel = match self
+                .message_channel_dal
+                .get_channel(ctx.clone(), &channel_id)
+                .await
+            {
+                Ok(Some(channel)) => channel,
+                Ok(None) => {
+                    log_warn!(
+                        ctx,
+                        "resolve_outbound_p2p_target",
+                        "p2p 会话渠道 {} 已不存在，跳过该候选",
+                        channel_id
+                    );
+                    continue;
+                }
+                Err(e) => {
+                    log_warn!(
+                        ctx,
+                        "resolve_outbound_p2p_target",
+                        error = ?e,
+                        "查询 p2p 会话渠道失败，跳过该候选，不借专属渠道放行"
+                    );
+                    continue;
+                }
+            };
+            if channel.status() != ChannelStatus::Active {
+                log_info!(
+                    ctx,
+                    "resolve_outbound_p2p_target",
+                    "p2p 会话渠道 {} 已停用，跳过该候选",
+                    channel_id
+                );
+                continue;
+            }
+            if channel.agent_id() != Some(sender) {
+                log_warn!(
+                    ctx,
+                    "resolve_outbound_p2p_target",
+                    "p2p 会话渠道绑定 Agent 与消息产出方不一致，跳过该候选: channel={} bound={:?} sender={}",
+                    channel_id,
+                    channel.agent_id(),
+                    sender
+                );
+                continue;
+            }
+            let scope_ok = match channel.scope_project() {
+                Some(scope_project) => message_project_id == Some(scope_project),
+                None => true,
+            };
+            if !scope_ok {
+                log_info!(
+                    ctx,
+                    "resolve_outbound_p2p_target",
+                    "p2p 会话渠道 {} 的 scope_project 与消息项目不匹配，跳过该候选",
+                    channel_id
+                );
+                continue;
+            }
+            return Some((channel_id, target.chat_id().to_string()));
+        }
+        None
+    }
+
     /// 收件人「角色 ⟷ ID」一致性门闩
     ///
     /// 背景：`to_role` 由本模块**硬编码**（`send_to_user` 恒 `User`、`send_to_agent` 恒
@@ -1058,25 +1175,45 @@ impl MessageDelivery for MessageDomainImpl {
         let reply_target = self.resolve_reply_target(&ctx, cmd.message).await?;
 
         // 出站目标优先级：引用回复（reply_target 已在上方解析）→ 消息来源群
-        // （chat_id 自带/沿链继承，定向本 Agent 的群渠道）→ 项目绑定群 → 私聊兜底。
+        // （chat_id 自带/沿链继承，定向本 Agent 的群渠道）→ 项目绑定群 →
+        // sender↔user 的 P2P 会话绑定定向（S5，仅无群目标且无引用回复时）→ 私聊兜底。
         // 有引用回复时不另选群，避免覆盖飞书原消息上下文。
+        let sender_agent_id = (cmd.message.po.from_role == MessageRole::Agent)
+            .then_some(cmd.message.po.from_id.as_str());
         let group_target = self
             .resolve_outbound_group_target(
                 ctx.clone(),
                 cmd.message.po.chat_id.as_deref(),
                 cmd.message.po.project_id.as_deref(),
                 reply_target.is_some(),
-                (cmd.message.po.from_role == MessageRole::Agent)
-                    .then_some(cmd.message.po.from_id.as_str()),
+                sender_agent_id,
             )
             .await;
+
+        // 出站私聊定向（S5）：有群目标不抢（仍走群）；有引用回复已定落点（不另选目标）。
+        // 只在「无群目标 + 无引用回复」时尝试 sender ↔ user 的 P2P 会话绑定直发：
+        // 命中 → 与 group_target 同一「定向目标」形态 (channel_id, chat_id) 走单渠道直发；
+        // 未命中 → None → 回落 deliver_message 原私聊兜底。
+        let target = match group_target {
+            Some(group_target) => Some(group_target),
+            None if reply_target.is_none() => {
+                self.resolve_outbound_p2p_target(
+                    ctx.clone(),
+                    cmd.user_id,
+                    cmd.message.po.project_id.as_deref(),
+                    sender_agent_id,
+                )
+                .await
+            }
+            None => None,
+        };
 
         let channel_result = if cmd.options.channels {
             self.deliver_external_channels(
                 &ctx,
                 cmd.message,
                 Some(cmd.user_id),
-                group_target,
+                target,
                 reply_target,
             )
             .await?
@@ -1302,16 +1439,17 @@ impl MessageDomainImpl {
     /// 外部渠道投递的唯一执行口：正文降级、附件提取与目标渠道分发。
     /// 主链路与 Agent→Agent 群投影共用，避免两处逻辑漂移。
     ///
-    /// - `group_target = Some((channel_id, chat_id))`：定向该群渠道直发，出站副本的
-    ///   `chat_id` 指向绑定群；`reply_target` 存在时渠道 DAO 走引用回复端点并忽略它。
-    /// - `group_target = None`：按用户全部活跃渠道分发（仅主链路调用；群投影无群目标
+    /// - `target = Some((channel_id, chat_id))`：**定向目标**直发（群目标与 sender↔user
+    ///   的 P2P 定向共用同一形态）——只投该渠道，出站副本的 `chat_id` 指向该会话；
+    ///   `reply_target` 存在时渠道 DAO 走引用回复端点并忽略它。
+    /// - `target = None`：按用户全部活跃渠道分发（仅主链路调用；群投影无群目标
     ///   时提前返回，绝不退化成私聊）。此时 `user_id` 必为 `Some`，否则报错防呆。
     async fn deliver_external_channels(
         &self,
         ctx: &RequestContext,
         message: &Message,
         user_id: Option<&str>,
-        group_target: Option<(String, String)>,
+        target: Option<(String, String)>,
         reply_target: Option<ReplyTarget>,
     ) -> Result<crate::service::dal::message_channel::DeliveryResult> {
         // 外部渠道出站降级（批2）：协议引用（[文本](attachment:id) 等）在
@@ -1362,12 +1500,12 @@ impl MessageDomainImpl {
         // 降级零改动（无协议引用，幂等）→ 原消息分发；有改动或需改写目标群 →
         // 局部副本，仅作用于本次渠道分发，库内消息保持协议原文（SSE 站内同原文）。
         let outbound_message;
-        let outbound = if degraded != message.content() || group_target.is_some() {
+        let outbound = if degraded != message.content() || target.is_some() {
             let mut po = message.po.clone();
             if degraded != message.content() {
                 po.content = degraded;
             }
-            if let Some((_, chat_id)) = &group_target {
+            if let Some((_, chat_id)) = &target {
                 po.chat_id = Some(chat_id.clone());
             }
             outbound_message = Message::from_po(po);
@@ -1375,9 +1513,10 @@ impl MessageDomainImpl {
         } else {
             message
         };
-        match (group_target, user_id) {
+        match (target, user_id) {
             (Some((channel_id, _)), _) => {
-                // 定向群渠道：只投绑定记录里的那一个 bot 渠道（当初入站命中的渠道），
+                // 定向渠道（群目标 / sender↔user 的 P2P 定向共用）：只投定向目标里的
+                // 那一个 bot 渠道（群＝当初入站命中的渠道；P2P＝p2p 会话绑定的渠道），
                 // 避免按用户全部渠道广播——否则微信等渠道会拿到飞书 chat_id 误用。
                 self.message_channel_dal
                     .deliver_to_channels(

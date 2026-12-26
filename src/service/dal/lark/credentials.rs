@@ -55,7 +55,7 @@ pub trait LarkCredentialDal: Send + Sync {
 
     /// 按 app_id 定位兜底渠道（发送者 open_id 未绑定时的通用渠道）
     ///
-    /// 与 `find_channel_by_lark_identity` 配合构成两级身份解析：先按
+    /// 与 `find_channel_by_lark_identity` 配合构成专属 / 通用两级渠道匹配（from_id 三级归属的第 ②③ 级）：先按
     /// `(app_id, sender_open_id)` 找到发送者专属渠道；未命中时按本方法取该
     /// 应用的通用渠道（未配置 `lark_open_id`），用渠道归属者（`user_id`）作为
     /// `from_id`。专属渠道不参与兜底，避免绕过 `adapt_lark` 的 open_id 门禁。

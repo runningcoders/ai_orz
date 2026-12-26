@@ -11,6 +11,9 @@ use crate::service::domain::message::{
     SendToAgentCommand, SendToUserCommand, SendToolCallRequestCommand, SendToolCallResultCommand,
     ToolCallExecutionOutcome, ToolCallTraceRef,
 };
+use crate::service::domain::message::{
+    DeliveryResult, MessageChannelDal, ReceiptKind, ReceiptTarget, ReplyTarget,
+};
 use common::enums::{MessageRole, MessageStatus, MessageType};
 use common::error::Result;
 use serde_json::json;
@@ -116,6 +119,18 @@ fn new_ctx(user_id: &str, pool: sqlx::SqlitePool) -> RequestContext {
 
 /// 初始化测试环境（每个测试新建独立实例，保证测试隔离）
 fn init_test_env(pool: SqlitePool) -> (Arc<dyn MessageDomain>, RequestContext) {
+    // 幂等初始化：必须先于 channels dal 构造（new() 内会取 lark::dao() 等 OnceLock 单例）
+    crate::pkg::request_context_test_support::init_service_for_test();
+    let message_channel_dal =
+        crate::service::dal::message_channel::new(crate::service::dao::message_channel::new());
+    init_test_env_with_channel_dal(pool, message_channel_dal)
+}
+
+/// 同 `init_test_env`，但渠道 DAL 由调用方注入（S5 出站定向观测桩用）
+fn init_test_env_with_channel_dal(
+    pool: SqlitePool,
+    message_channel_dal: Arc<dyn MessageChannelDal>,
+) -> (Arc<dyn MessageDomain>, RequestContext) {
     // 统一业务层初始化（幂等）：config + ToolCallLogger + dao/dal/domain init_all，
     // 覆盖 message_channel DAL 依赖链（渠道/a2a_callback/user/user_credential/project/message）
     crate::pkg::request_context_test_support::init_service_for_test();
@@ -136,8 +151,6 @@ fn init_test_env(pool: SqlitePool) -> (Arc<dyn MessageDomain>, RequestContext) {
         model_provider_dao,
         crate::service::dao::organization::dao(),
     );
-    let message_channel_dao = crate::service::dao::message_channel::new();
-    let message_channel_dal = crate::service::dal::message_channel::new(message_channel_dao);
     let message_push_dal = crate::service::dal::message_push::dal();
     // 注入 Attachment DAL（测试中如果用不到附件，可保持真实 DAL 即可，因为它只会在 attachment_ids 非空时调用）
     let attachment_dal = crate::service::dal::attachment::dal();
@@ -2284,6 +2297,7 @@ async fn test_deliver_projection_targets_bound_group_channel(pool: SqlitePool) {
         project_id: Some("proj-a".to_string()),
         chat_type: "group".to_string(),
         display_name: Some("项目A群".to_string()),
+        user_id: None,
         created_at: 1,
         updated_at: 1,
     };
@@ -2343,6 +2357,7 @@ async fn test_deliver_projection_ignores_p2p_binding(pool: SqlitePool) {
         project_id: Some("proj-p2p".to_string()),
         chat_type: "p2p".to_string(),
         display_name: None,
+        user_id: None,
         created_at: 1,
         updated_at: 1,
     };
@@ -2420,6 +2435,7 @@ async fn test_deliver_message_routes_to_bound_project_group(pool: SqlitePool) {
         project_id: Some("proj-route".to_string()),
         chat_type: "group".to_string(),
         display_name: None,
+        user_id: None,
         created_at: 1,
         updated_at: 1,
     };
@@ -2566,6 +2582,7 @@ async fn test_deliver_projection_skips_when_sender_is_not_bound_agent(pool: Sqli
         project_id: Some("proj-mismatch".to_string()),
         chat_type: "group".to_string(),
         display_name: None,
+        user_id: None,
         created_at: 1,
         updated_at: 1,
     };
@@ -2641,6 +2658,7 @@ async fn test_deliver_message_skips_group_when_sender_is_not_bound_agent(pool: S
         project_id: Some("proj-msg-mismatch".to_string()),
         chat_type: "group".to_string(),
         display_name: None,
+        user_id: None,
         created_at: 1,
         updated_at: 1,
     };
@@ -2725,6 +2743,7 @@ async fn test_deliver_projection_allows_when_sender_is_bound_agent(pool: SqliteP
         project_id: Some("proj-match".to_string()),
         chat_type: "group".to_string(),
         display_name: None,
+        user_id: None,
         created_at: 1,
         updated_at: 1,
     };
@@ -2801,6 +2820,7 @@ async fn test_deliver_message_routes_group_when_sender_is_bound_agent(pool: Sqli
         project_id: Some("proj-msg-match".to_string()),
         chat_type: "group".to_string(),
         display_name: None,
+        user_id: None,
         created_at: 1,
         updated_at: 1,
     };
@@ -3241,6 +3261,7 @@ async fn test_deliver_projection_prefers_source_group_over_project_binding(pool:
                 project_id: None,
                 chat_type: "group".to_string(),
                 display_name: None,
+                user_id: None,
                 created_at: 1,
                 updated_at,
             },
@@ -3261,6 +3282,7 @@ async fn test_deliver_projection_prefers_source_group_over_project_binding(pool:
             project_id: Some("proj-a".to_string()),
             chat_type: "group".to_string(),
             display_name: None,
+            user_id: None,
             created_at: 1,
             updated_at: 1,
         },
@@ -3401,6 +3423,7 @@ async fn test_deliver_message_prefers_source_group_for_user_reply(pool: SqlitePo
                 project_id: project_id.map(str::to_string),
                 chat_type: "group".to_string(),
                 display_name: None,
+                user_id: None,
                 created_at: 1,
                 updated_at,
             },
@@ -3487,6 +3510,7 @@ async fn test_send_to_agent_auto_projects_source_group(pool: SqlitePool) {
                 project_id: None,
                 chat_type: "group".to_string(),
                 display_name: None,
+                user_id: None,
                 created_at: 1,
                 updated_at: 1,
             },
@@ -3613,6 +3637,7 @@ async fn cc_binding(
         project_id: project_id.map(str::to_string),
         chat_type: "group".to_string(),
         display_name: None,
+        user_id: None,
         created_at: 1,
         updated_at,
     };
@@ -3951,5 +3976,783 @@ async fn test_deliver_message_cross_channel_ambiguous_project_not_filled(pool: S
     assert_eq!(
         result.total, 0,
         "派生歧义（两个不同 project）不应填任何项目 → 不落到任何群"
+    );
+}
+
+// ========== S5 出站定向：sender ↔ user 的 P2P 会话绑定直发 ==========
+
+/// S5 观测桩记录的一次出站派发
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum OutboundCall {
+    /// 定向直发（群目标 / P2P 定向共用）：(channel_ids, outbound 的 chat_id)
+    ToChannels {
+        channel_ids: Vec<String>,
+        chat_id: Option<String>,
+    },
+    /// 私聊兜底：按 user 全量渠道投放（deliver_message）
+    ToUser {
+        user_id: String,
+        chat_id: Option<String>,
+    },
+}
+
+/// S5 观测桩：包一层真实渠道 DAL，记录 deliver_to_channels / deliver_message 的入参
+///
+/// 出站定向的关键断言是「outbound 副本的 chat_id 是否回写成绑定会话的 chat_id」——
+/// 该副本只在调用入参里可见（库内消息不改），所以必须在这里把入参记下来。
+struct SpyChannelDal {
+    inner: Arc<dyn MessageChannelDal>,
+    calls: Arc<std::sync::Mutex<Vec<OutboundCall>>>,
+    /// 进入 p2p 定向层的次数（list_p2p_conversations_by_user 被调用一次 +1）
+    p2p_queries: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl MessageChannelDal for SpyChannelDal {
+    async fn create_channel(
+        &self,
+        ctx: RequestContext,
+        channel: &crate::models::message_channel::MessageChannel,
+    ) -> Result<()> {
+        self.inner.create_channel(ctx, channel).await
+    }
+
+    async fn update_channel(
+        &self,
+        ctx: RequestContext,
+        channel: &crate::models::message_channel::MessageChannel,
+    ) -> Result<()> {
+        self.inner.update_channel(ctx, channel).await
+    }
+
+    async fn delete_channel(&self, ctx: RequestContext, channel_id: &str) -> Result<()> {
+        self.inner.delete_channel(ctx, channel_id).await
+    }
+
+    async fn get_channel(
+        &self,
+        ctx: RequestContext,
+        channel_id: &str,
+    ) -> Result<Option<crate::models::message_channel::MessageChannel>> {
+        self.inner.get_channel(ctx, channel_id).await
+    }
+
+    async fn list_user_channels(
+        &self,
+        ctx: RequestContext,
+        user_id: &str,
+        only_enabled: bool,
+    ) -> Result<Vec<crate::models::message_channel::MessageChannel>> {
+        self.inner
+            .list_user_channels(ctx, user_id, only_enabled)
+            .await
+    }
+
+    async fn query_channels(
+        &self,
+        ctx: RequestContext,
+        query: crate::service::dao::message_channel::MessageChannelQuery,
+    ) -> Result<common::api::PagedResult<crate::models::message_channel::MessageChannel>> {
+        self.inner.query_channels(ctx, query).await
+    }
+
+    async fn list_channel_conversations(
+        &self,
+        ctx: RequestContext,
+        channel_id: &str,
+        pagination: common::api::PaginationParams,
+    ) -> Result<
+        common::api::PagedResult<
+            crate::models::message_channel_conversation::MessageChannelConversation,
+        >,
+    > {
+        self.inner
+            .list_channel_conversations(ctx, channel_id, pagination)
+            .await
+    }
+
+    async fn find_conversation_by_id(
+        &self,
+        ctx: RequestContext,
+        id: &str,
+    ) -> Result<Option<crate::models::message_channel_conversation::MessageChannelConversation>>
+    {
+        self.inner.find_conversation_by_id(ctx, id).await
+    }
+
+    async fn update_conversation_binding(
+        &self,
+        ctx: RequestContext,
+        conversation_id: &str,
+        project_id: Option<&str>,
+        user_id: Option<&str>,
+        display_name: Option<&str>,
+    ) -> Result<()> {
+        self.inner
+            .update_conversation_binding(ctx, conversation_id, project_id, user_id, display_name)
+            .await
+    }
+
+    async fn list_project_group_conversations(
+        &self,
+        ctx: RequestContext,
+        project_id: &str,
+    ) -> Result<Vec<crate::models::message_channel_conversation::MessageChannelConversation>> {
+        self.inner
+            .list_project_group_conversations(ctx, project_id)
+            .await
+    }
+
+    async fn list_conversations_by_chat_id(
+        &self,
+        ctx: RequestContext,
+        chat_id: &str,
+        channel_type: Option<common::enums::ChannelType>,
+        tenant_key: Option<&str>,
+        org_id: Option<&str>,
+    ) -> Result<Vec<crate::models::message_channel_conversation::MessageChannelConversation>> {
+        self.inner
+            .list_conversations_by_chat_id(ctx, chat_id, channel_type, tenant_key, org_id)
+            .await
+    }
+
+    async fn list_p2p_conversations_by_user(
+        &self,
+        ctx: RequestContext,
+        user_id: &str,
+        org_id: Option<&str>,
+    ) -> Result<Vec<crate::models::message_channel_conversation::MessageChannelConversation>> {
+        self.p2p_queries
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner
+            .list_p2p_conversations_by_user(ctx, user_id, org_id)
+            .await
+    }
+
+    async fn set_channel_status(
+        &self,
+        ctx: RequestContext,
+        channel_id: &str,
+        status: common::enums::ChannelStatus,
+    ) -> Result<()> {
+        self.inner.set_channel_status(ctx, channel_id, status).await
+    }
+
+    async fn test_channel(&self, ctx: RequestContext, channel_id: &str) -> Result<()> {
+        self.inner.test_channel(ctx, channel_id).await
+    }
+
+    async fn deliver_message(
+        &self,
+        ctx: RequestContext,
+        message: &Message,
+        user_id: &str,
+        reply_target: Option<ReplyTarget>,
+        attachments: &[crate::models::outbound_media::OutboundAttachment],
+    ) -> Result<DeliveryResult> {
+        self.calls.lock().unwrap().push(OutboundCall::ToUser {
+            user_id: user_id.to_string(),
+            chat_id: message.po.chat_id.clone(),
+        });
+        self.inner
+            .deliver_message(ctx, message, user_id, reply_target, attachments)
+            .await
+    }
+
+    async fn deliver_to_channels(
+        &self,
+        ctx: RequestContext,
+        message: &Message,
+        channel_ids: &[String],
+        reply_target: Option<ReplyTarget>,
+        attachments: &[crate::models::outbound_media::OutboundAttachment],
+    ) -> Result<DeliveryResult> {
+        self.calls.lock().unwrap().push(OutboundCall::ToChannels {
+            channel_ids: channel_ids.to_vec(),
+            chat_id: message.po.chat_id.clone(),
+        });
+        self.inner
+            .deliver_to_channels(ctx, message, channel_ids, reply_target, attachments)
+            .await
+    }
+
+    async fn send_receipt(
+        &self,
+        ctx: RequestContext,
+        channel_id: &str,
+        kind: ReceiptKind,
+        target: ReceiptTarget,
+    ) -> Result<()> {
+        self.inner.send_receipt(ctx, channel_id, kind, target).await
+    }
+}
+
+/// S5 观测桩的返回值：出站调用记录（`calls`）+ p2p 定向层查询计数（`p2p_queries`）
+type SpyCallLog = Arc<std::sync::Mutex<Vec<OutboundCall>>>;
+type SpyP2pQueryCounter = Arc<std::sync::atomic::AtomicUsize>;
+
+/// 初始化测试环境（渠道 DAL 换成 S5 观测桩）：返回 (domain, ctx, 出站调用记录, p2p 查询计数)
+fn init_test_env_with_spy(
+    pool: SqlitePool,
+) -> (
+    Arc<dyn MessageDomain>,
+    RequestContext,
+    SpyCallLog,
+    SpyP2pQueryCounter,
+) {
+    crate::pkg::request_context_test_support::init_service_for_test();
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let p2p_queries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let inner =
+        crate::service::dal::message_channel::new(crate::service::dao::message_channel::new());
+    let spy: Arc<dyn MessageChannelDal> = Arc::new(SpyChannelDal {
+        inner,
+        calls: calls.clone(),
+        p2p_queries: p2p_queries.clone(),
+    });
+    let (domain, ctx) = init_test_env_with_channel_dal(pool, spy);
+    (domain, ctx, calls, p2p_queries)
+}
+
+fn p2p_query_count(counter: &Arc<std::sync::atomic::AtomicUsize>) -> usize {
+    counter.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+fn take_calls(calls: &Arc<std::sync::Mutex<Vec<OutboundCall>>>) -> Vec<OutboundCall> {
+    calls.lock().unwrap().clone()
+}
+
+/// S5 出站定向脚手架：落一条 p2p 会话绑定（chat_type = "p2p"，绑到 user）
+async fn s5_p2p_binding(
+    ctx: &RequestContext,
+    id: &str,
+    chat_id: &str,
+    channel_id: &str,
+    user_id: &str,
+    updated_at: i64,
+) {
+    use crate::models::message_channel_conversation::MessageChannelConversationPo;
+    use common::enums::message_channel::ChannelType;
+    let binding = MessageChannelConversationPo {
+        id: id.to_string(),
+        channel_type: ChannelType::Lark,
+        external_app_id: "cli_s5".to_string(),
+        external_tenant_key: "tenant_s5".to_string(),
+        external_chat_id: chat_id.to_string(),
+        channel_id: channel_id.to_string(),
+        project_id: None,
+        chat_type: "p2p".to_string(),
+        display_name: None,
+        user_id: Some(user_id.to_string()),
+        created_at: 1,
+        updated_at,
+    };
+    crate::service::dao::message_channel_conversation::dao()
+        .upsert(ctx.clone(), &binding)
+        .await
+        .unwrap();
+}
+
+/// S5 出站定向脚手架：建一个可指定 scope_project 的 Webhook 渠道
+async fn s5_scoped_webhook_channel(
+    ctx: &RequestContext,
+    channel_id: &str,
+    user_id: &str,
+    agent_id: Option<&str>,
+    scope_project: Option<&str>,
+) {
+    use crate::models::message_channel::{ChannelConfig, MessageChannel, MessageChannelPo};
+    use common::enums::message_channel::ChannelType;
+    let mut po = MessageChannelPo::new(
+        channel_id.to_string(),
+        "org-s5".to_string(),
+        user_id.to_string(),
+        agent_id.map(str::to_string),
+        ChannelType::Webhook,
+        channel_id.to_string(),
+        Some("https://example.com/webhook".to_string()),
+        None,
+        None,
+        ChannelConfig::default(),
+        user_id.to_string(),
+    );
+    po.scope_project = scope_project.map(str::to_string);
+    crate::service::dal::message_channel::dal()
+        .create_channel(ctx.clone(), &MessageChannel::from_po(po))
+        .await
+        .unwrap();
+}
+
+/// T1：from_role=Agent + 该 sender 渠道下有 user 的 p2p 绑定 → 定向到该 channel/chat_id
+#[sqlx::test]
+async fn outbound_p2p_target_matches_sender_bound_p2p(pool: SqlitePool) {
+    let (domain, ctx, calls, p2p_queries) = init_test_env_with_spy(pool);
+    use crate::models::file::FileMeta;
+
+    let user_id = "s5p2p-user";
+    cc_webhook_channel(&ctx, "s5p2p-own", "org-s5p2p", user_id, Some("agent-A")).await;
+    cc_webhook_channel(&ctx, "s5p2p-generic", "org-s5p2p", user_id, None).await;
+    s5_p2p_binding(
+        &ctx,
+        "s5p2p-conv",
+        "oc_s5p2p_chat",
+        "s5p2p-own",
+        user_id,
+        10,
+    )
+    .await;
+
+    let message = Message::new_with_context(
+        "s5p2p-msg".to_string(),
+        None,
+        None,
+        "agent-A".to_string(),
+        user_id.to_string(),
+        MessageRole::Agent,
+        MessageRole::User,
+        MessageType::Text,
+        "p2p 定向直发".to_string(),
+        None,
+        FileMeta::default(),
+        None,
+        None,
+        None,
+        user_id.to_string(),
+    );
+
+    let result = domain
+        .delivery()
+        .deliver_message(
+            ctx.clone(),
+            DeliverMessageCommand {
+                message: &message,
+                user_id,
+                options: DeliveryOptions::default(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.total, 1, "p2p 定向只投绑定会话的那一个渠道");
+    assert_eq!(
+        p2p_query_count(&p2p_queries),
+        1,
+        "Agent sender → 进入 p2p 定向层并查询绑定"
+    );
+    assert_eq!(result.details[0].channel_id, "s5p2p-own");
+    let calls = take_calls(&calls);
+    assert_eq!(calls.len(), 1, "只应发生一次渠道派发");
+    match &calls[0] {
+        OutboundCall::ToChannels {
+            channel_ids,
+            chat_id,
+        } => {
+            assert_eq!(channel_ids.len(), 1);
+            assert_eq!(channel_ids[0], "s5p2p-own");
+            assert_eq!(
+                chat_id.as_deref(),
+                Some("oc_s5p2p_chat"),
+                "outbound 副本 chat_id 应回写为绑定 p2p 会话的 chat_id"
+            );
+        }
+        other => panic!("应走定向直发（deliver_to_channels），实际: {:?}", other),
+    }
+}
+
+/// T2：没有 p2p 绑定 → 回落 deliver_message 原兜底（行为同今天）
+#[sqlx::test]
+async fn outbound_p2p_target_falls_back_when_no_binding(pool: SqlitePool) {
+    let (domain, ctx, calls, _p2p_queries) = init_test_env_with_spy(pool);
+    use crate::models::file::FileMeta;
+
+    let user_id = "s5fb-user";
+    cc_webhook_channel(&ctx, "s5fb-own", "org-s5fb", user_id, Some("agent-A")).await;
+    cc_webhook_channel(&ctx, "s5fb-generic", "org-s5fb", user_id, None).await;
+
+    let message = Message::new_with_context(
+        "s5fb-msg".to_string(),
+        None,
+        None,
+        "agent-A".to_string(),
+        user_id.to_string(),
+        MessageRole::Agent,
+        MessageRole::User,
+        MessageType::Text,
+        "无 p2p 绑定".to_string(),
+        None,
+        FileMeta::default(),
+        None,
+        None,
+        None,
+        user_id.to_string(),
+    );
+
+    let result = domain
+        .delivery()
+        .deliver_message(
+            ctx.clone(),
+            DeliverMessageCommand {
+                message: &message,
+                user_id,
+                options: DeliveryOptions::default(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.total, 2, "无绑定 → 回落 deliver_message 全渠道兜底");
+    let calls = take_calls(&calls);
+    assert_eq!(calls.len(), 1);
+    match &calls[0] {
+        OutboundCall::ToUser {
+            user_id: called_user,
+            chat_id,
+        } => {
+            assert_eq!(called_user, user_id);
+            assert_eq!(chat_id.as_deref(), None, "兜底路径不应改写 chat_id");
+        }
+        other => panic!("应回落 deliver_message 兜底，实际: {:?}", other),
+    }
+}
+
+/// T3：from_role=User（sender 不是 Agent）→ 不进定向层，直接走原兜底
+#[sqlx::test]
+async fn outbound_p2p_target_skipped_without_agent_sender(pool: SqlitePool) {
+    let (domain, ctx, calls, p2p_queries) = init_test_env_with_spy(pool);
+    use crate::models::file::FileMeta;
+
+    let user_id = "s5na-user";
+    cc_webhook_channel(&ctx, "s5na-own", "org-s5na", user_id, Some("agent-A")).await;
+    cc_webhook_channel(&ctx, "s5na-generic", "org-s5na", user_id, None).await;
+    // p2p 绑定存在（渠道绑 agent-A），但消息不是 Agent 产出的 → 不得进定向层
+    s5_p2p_binding(&ctx, "s5na-conv", "oc_s5na_chat", "s5na-own", user_id, 10).await;
+
+    let message = Message::new_with_context(
+        "s5na-msg".to_string(),
+        None,
+        None,
+        user_id.to_string(),
+        user_id.to_string(),
+        MessageRole::User,
+        MessageRole::User,
+        MessageType::Text,
+        "用户发的消息".to_string(),
+        None,
+        FileMeta::default(),
+        None,
+        None,
+        None,
+        user_id.to_string(),
+    );
+
+    let result = domain
+        .delivery()
+        .deliver_message(
+            ctx.clone(),
+            DeliverMessageCommand {
+                message: &message,
+                user_id,
+                options: DeliveryOptions::default(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        result.total, 1,
+        "from_role=User → 不进定向层，回落兜底（专属渠道被 agent 门闩挡掉）"
+    );
+    assert_eq!(result.details[0].channel_id, "s5na-generic");
+    let calls = take_calls(&calls);
+    assert!(
+        matches!(calls.as_slice(), [OutboundCall::ToUser { .. }]),
+        "无 Agent sender 不应触发 p2p 定向: {:?}",
+        calls
+    );
+    assert_eq!(
+        p2p_query_count(&p2p_queries),
+        0,
+        "from_role=User → 不进 p2p 定向层（不应发起 query_p2p_by_user 查询）"
+    );
+}
+
+/// T4：p2p 会话渠道绑定的是别的 Agent → 门闩跳过、回落兜底
+#[sqlx::test]
+async fn outbound_p2p_target_skips_other_agent_channel(pool: SqlitePool) {
+    let (domain, ctx, calls, _p2p_queries) = init_test_env_with_spy(pool);
+    use crate::models::file::FileMeta;
+
+    let user_id = "s5oa-user";
+    cc_webhook_channel(&ctx, "s5oa-other", "org-s5oa", user_id, Some("agent-other")).await;
+    cc_webhook_channel(&ctx, "s5oa-generic", "org-s5oa", user_id, None).await;
+    s5_p2p_binding(&ctx, "s5oa-conv", "oc_s5oa_chat", "s5oa-other", user_id, 10).await;
+
+    let message = Message::new_with_context(
+        "s5oa-msg".to_string(),
+        None,
+        None,
+        "agent-A".to_string(),
+        user_id.to_string(),
+        MessageRole::Agent,
+        MessageRole::User,
+        MessageType::Text,
+        "不能借别人 bot".to_string(),
+        None,
+        FileMeta::default(),
+        None,
+        None,
+        None,
+        user_id.to_string(),
+    );
+
+    let result = domain
+        .delivery()
+        .deliver_message(
+            ctx.clone(),
+            DeliverMessageCommand {
+                message: &message,
+                user_id,
+                options: DeliveryOptions::default(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        result.total, 1,
+        "别的 Agent 的 p2p 渠道不得被借用 → 回落兜底，只投通用渠道"
+    );
+    assert_eq!(result.details[0].channel_id, "s5oa-generic");
+    let calls = take_calls(&calls);
+    assert!(
+        matches!(calls.as_slice(), [OutboundCall::ToUser { .. }]),
+        "门闩不放行应回落 deliver_message: {:?}",
+        calls
+    );
+}
+
+/// T5：有群目标时不走 p2p 定向（群优先，不抢）
+#[sqlx::test]
+async fn outbound_p2p_target_group_target_wins(pool: SqlitePool) {
+    let (domain, ctx, calls, _p2p_queries) = init_test_env_with_spy(pool);
+    use crate::models::file::FileMeta;
+
+    let user_id = "s5gw-user";
+    cc_webhook_channel(&ctx, "s5gw-group-ch", "org-s5gw", user_id, Some("agent-A")).await;
+    cc_webhook_channel(&ctx, "s5gw-p2p-ch", "org-s5gw", user_id, Some("agent-A")).await;
+    // 来源群：本 Agent 的群渠道
+    cc_binding(
+        &ctx,
+        "s5gw-gconv",
+        "cli_s5gw",
+        "tenant_s5gw",
+        "oc_s5gw_group",
+        "s5gw-group-ch",
+        None,
+        10,
+    )
+    .await;
+    // 同用户还有一条更新的 p2p 绑定（有群目标时不得被它抢走）
+    s5_p2p_binding(
+        &ctx,
+        "s5gw-pconv",
+        "oc_s5gw_p2p",
+        "s5gw-p2p-ch",
+        user_id,
+        99,
+    )
+    .await;
+
+    let mut message = Message::new_with_context(
+        "s5gw-msg".to_string(),
+        None,
+        None,
+        "agent-A".to_string(),
+        user_id.to_string(),
+        MessageRole::Agent,
+        MessageRole::User,
+        MessageType::Text,
+        "群上下文优先".to_string(),
+        None,
+        FileMeta::default(),
+        None,
+        None,
+        None,
+        user_id.to_string(),
+    );
+    message.po.chat_id = Some("oc_s5gw_group".to_string());
+
+    let result = domain
+        .delivery()
+        .deliver_message(
+            ctx.clone(),
+            DeliverMessageCommand {
+                message: &message,
+                user_id,
+                options: DeliveryOptions::default(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.total, 1, "有群目标时仍走群（不抢）");
+    assert_eq!(result.details[0].channel_id, "s5gw-group-ch");
+    let calls = take_calls(&calls);
+    assert_eq!(calls.len(), 1);
+    match &calls[0] {
+        OutboundCall::ToChannels {
+            channel_ids,
+            chat_id,
+        } => {
+            assert_eq!(channel_ids.len(), 1);
+            assert_eq!(channel_ids[0], "s5gw-group-ch");
+            assert_eq!(
+                chat_id.as_deref(),
+                Some("oc_s5gw_group"),
+                "群目标的 chat_id 不得被 p2p 绑定覆盖"
+            );
+        }
+        other => panic!("应走群目标定向，实际: {:?}", other),
+    }
+}
+
+/// T6：p2p 渠道 scope_project 与消息项目不匹配 → 跳过该候选，不放宽渠道放行
+#[sqlx::test]
+async fn outbound_p2p_target_skips_scope_project_mismatch(pool: SqlitePool) {
+    let (domain, ctx, calls, _p2p_queries) = init_test_env_with_spy(pool);
+    use crate::models::file::FileMeta;
+
+    let user_id = "s5sp-user";
+    s5_scoped_webhook_channel(
+        &ctx,
+        "s5sp-scoped",
+        user_id,
+        Some("agent-A"),
+        Some("proj-s5sp-other"),
+    )
+    .await;
+    s5_scoped_webhook_channel(&ctx, "s5sp-generic", user_id, None, None).await;
+    s5_p2p_binding(
+        &ctx,
+        "s5sp-conv",
+        "oc_s5sp_chat",
+        "s5sp-scoped",
+        user_id,
+        10,
+    )
+    .await;
+
+    let message = Message::new_with_context(
+        "s5sp-msg".to_string(),
+        Some("proj-s5sp".to_string()),
+        None,
+        "agent-A".to_string(),
+        user_id.to_string(),
+        MessageRole::Agent,
+        MessageRole::User,
+        MessageType::Text,
+        "scope 不匹配".to_string(),
+        None,
+        FileMeta::default(),
+        None,
+        None,
+        None,
+        user_id.to_string(),
+    );
+
+    let result = domain
+        .delivery()
+        .deliver_message(
+            ctx.clone(),
+            DeliverMessageCommand {
+                message: &message,
+                user_id,
+                options: DeliveryOptions::default(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        result.total, 1,
+        "scope_project 不匹配的 p2p 渠道不得被定向放行 → 回落兜底"
+    );
+    assert_eq!(result.details[0].channel_id, "s5sp-generic");
+    let calls = take_calls(&calls);
+    assert!(
+        matches!(calls.as_slice(), [OutboundCall::ToUser { .. }]),
+        "scope 不匹配不应走定向直发: {:?}",
+        calls
+    );
+}
+
+/// T7：有引用回复（reply_target 已解析）→ 已定落点，不走 p2p 定向
+#[sqlx::test]
+async fn outbound_p2p_target_skipped_when_reply_target_present(pool: SqlitePool) {
+    let (domain, ctx, calls, _p2p_queries) = init_test_env_with_spy(pool);
+    use crate::models::file::FileMeta;
+
+    let user_id = "s5rp-user";
+    cc_webhook_channel(&ctx, "s5rp-own", "org-s5rp", user_id, Some("agent-A")).await;
+    s5_p2p_binding(&ctx, "s5rp-conv", "oc_s5rp_chat", "s5rp-own", user_id, 10).await;
+
+    // 父消息带外部键 → resolve_reply_target 产出 Some
+    let mut parent = Message::new_with_context(
+        "s5rp-parent".to_string(),
+        None,
+        None,
+        user_id.to_string(),
+        "agent-A".to_string(),
+        MessageRole::User,
+        MessageRole::Agent,
+        MessageType::Text,
+        "父消息".to_string(),
+        None,
+        FileMeta::default(),
+        None,
+        None,
+        None,
+        user_id.to_string(),
+    );
+    parent.po.external_key = Some("lark:om_s5rp_parent".to_string());
+    crate::service::dal::message::dal()
+        .save_message(ctx.clone(), &parent)
+        .await
+        .unwrap();
+
+    let message = Message::new_with_context(
+        "s5rp-msg".to_string(),
+        None,
+        None,
+        "agent-A".to_string(),
+        user_id.to_string(),
+        MessageRole::Agent,
+        MessageRole::User,
+        MessageType::Text,
+        "引用回复".to_string(),
+        None,
+        FileMeta::default(),
+        Some("s5rp-parent".to_string()),
+        None,
+        None,
+        user_id.to_string(),
+    );
+
+    let result = domain
+        .delivery()
+        .deliver_message(
+            ctx.clone(),
+            DeliverMessageCommand {
+                message: &message,
+                user_id,
+                options: DeliveryOptions::default(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        result.total, 1,
+        "有 reply_target → 不走 p2p 定向，回落私聊兜底"
+    );
+    assert_eq!(result.details[0].channel_id, "s5rp-own");
+    let calls = take_calls(&calls);
+    assert!(
+        matches!(calls.as_slice(), [OutboundCall::ToUser { .. }]),
+        "有引用回复不应走 p2p 定向: {:?}",
+        calls
     );
 }

@@ -128,12 +128,13 @@ pub trait MessageChannelDal: Send + Sync {
         id: &str,
     ) -> Result<Option<crate::models::message_channel_conversation::MessageChannelConversation>>;
 
-    /// 更新会话绑定（项目归属 / 群备注）；归属校验由调用方 handler 保证
+    /// 更新会话绑定（项目归属 / 用户归属 / 群备注）；归属校验由调用方 handler 保证
     async fn update_conversation_binding(
         &self,
         ctx: RequestContext,
         conversation_id: &str,
         project_id: Option<&str>,
+        user_id: Option<&str>,
         display_name: Option<&str>,
     ) -> Result<()>;
 
@@ -155,6 +156,18 @@ pub trait MessageChannelDal: Send + Sync {
         chat_id: &str,
         channel_type: Option<ChannelType>,
         tenant_key: Option<&str>,
+        org_id: Option<&str>,
+    ) -> Result<Vec<crate::models::message_channel_conversation::MessageChannelConversation>>;
+
+    /// 按绑定用户反查其 p2p 会话绑定（出站定向：sender ↔ user 私聊直发）
+    ///
+    /// 与 `list_conversations_by_chat_id` 同口径：DAO 内 JOIN 渠道表恒滤
+    /// `status = Active`；只取 `chat_type = 'p2p'` 的会话行。`org_id` 可选
+    /// （`None` = 不过滤该维度）。按 `updated_at DESC, id DESC` 排序。
+    async fn list_p2p_conversations_by_user(
+        &self,
+        ctx: RequestContext,
+        user_id: &str,
         org_id: Option<&str>,
     ) -> Result<Vec<crate::models::message_channel_conversation::MessageChannelConversation>>;
 
@@ -336,13 +349,19 @@ impl MessageChannelDal for MessageChannelDalImpl {
         ctx: RequestContext,
         conversation_id: &str,
         project_id: Option<&str>,
+        user_id: Option<&str>,
         display_name: Option<&str>,
     ) -> Result<()> {
-        // project_id: Some = 绑定 / None = 不动（解绑由调用方传 Some("") 归一化）；
+        // project_id / user_id: Some = 绑定 / None = 不动（解绑由调用方传 Some("") 归一化）；
         // display_name: Some = 写入（含空串清空）/ None = 不动。
         if let Some(pid) = project_id {
             self.conversation_dao
                 .set_project(ctx.clone(), conversation_id, Some(pid))
+                .await?;
+        }
+        if let Some(uid) = user_id {
+            self.conversation_dao
+                .set_user(ctx.clone(), conversation_id, Some(uid))
                 .await?;
         }
         if let Some(name) = display_name {
@@ -379,6 +398,22 @@ impl MessageChannelDal for MessageChannelDalImpl {
         let pos = self
             .conversation_dao
             .query_by_chat_id(ctx, chat_id, channel_type, tenant_key, org_id)
+            .await?;
+        Ok(pos
+            .into_iter()
+            .map(crate::models::message_channel_conversation::MessageChannelConversation::from_po)
+            .collect())
+    }
+
+    async fn list_p2p_conversations_by_user(
+        &self,
+        ctx: RequestContext,
+        user_id: &str,
+        org_id: Option<&str>,
+    ) -> Result<Vec<crate::models::message_channel_conversation::MessageChannelConversation>> {
+        let pos = self
+            .conversation_dao
+            .query_p2p_by_user(ctx, user_id, org_id)
             .await?;
         Ok(pos
             .into_iter()

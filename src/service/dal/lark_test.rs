@@ -969,6 +969,7 @@ async fn bind_bot_added_conversation_is_idempotent_and_never_overwrites(pool: Sq
         project_id: None,
         chat_type: "group".to_string(),
         display_name: Some("已绑群".to_string()),
+        user_id: None,
         created_at: now,
         updated_at: now,
     };
@@ -1014,6 +1015,7 @@ fn cross_channel_binding(
         project_id: project_id.map(str::to_string),
         chat_type: "group".to_string(),
         display_name: None,
+        user_id: None,
         created_at: 1,
         updated_at,
     }
@@ -1437,5 +1439,315 @@ async fn adapt_lark_local_binding_beats_cross_channel(pool: SqlitePool) {
         adapted.project_id.as_deref(),
         Some("proj-scope"),
         "L2 渠道 scope_project 应优先于跨渠道派生"
+    );
+}
+
+// ==================== 入站 from_id 三级（会话绑 user → 专属渠道 → 渠道归属者） ====================
+
+/// 组一条带 user_id 的会话绑定（「会话绑 user」场景；chat_type 固定 p2p）
+fn user_bound_binding(
+    id: &str,
+    app_id: &str,
+    tenant_key: &str,
+    chat_id: &str,
+    channel_id: &str,
+    user_id: Option<&str>,
+) -> crate::models::message_channel_conversation::MessageChannelConversationPo {
+    crate::models::message_channel_conversation::MessageChannelConversationPo {
+        id: id.to_string(),
+        channel_type: ChannelType::Lark,
+        external_app_id: app_id.to_string(),
+        external_tenant_key: tenant_key.to_string(),
+        external_chat_id: chat_id.to_string(),
+        channel_id: channel_id.to_string(),
+        project_id: None,
+        chat_type: "p2p".to_string(),
+        display_name: None,
+        user_id: user_id.map(str::to_string),
+        created_at: 1,
+        updated_at: 10,
+    }
+}
+
+/// 绑了 user 的会话优先：会话绑定 user_id 有值 + 发送者另有专属渠道 → from_id 取绑定 user
+#[sqlx::test]
+async fn adapt_lark_from_id_bound_user_wins_over_exclusive_channel(pool: SqlitePool) {
+    let ctx = init_env(pool).await;
+    let base_dal = crate::service::dal::message_channel::dal();
+    let dal = test_dal();
+
+    seed_lark_user(&ctx, "user-owner", "cli_app_a", "secret-a").await;
+    seed_lark_user(&ctx, "user-alice", "cli_app_a", "secret-a").await;
+
+    let general = lark_channel_with_agent(
+        "lark-general",
+        "user-owner",
+        Some("agent-general"),
+        Some("cred-user-owner"),
+        None,
+    );
+    let personal = lark_channel_with_agent(
+        "lark-personal",
+        "user-alice",
+        Some("agent-alice"),
+        Some("cred-user-alice"),
+        Some("ou_alice"),
+    );
+    base_dal
+        .create_channel(ctx.clone(), &general)
+        .await
+        .unwrap();
+    base_dal
+        .create_channel(ctx.clone(), &personal)
+        .await
+        .unwrap();
+
+    let conv_dao = crate::service::dao::message_channel_conversation::new();
+    conv_dao
+        .upsert(
+            ctx.clone(),
+            &user_bound_binding(
+                "conv-bound-1",
+                "cli_app_a",
+                "tenant_multi",
+                "oc_p2p_bound_1",
+                "lark-general",
+                Some("user-bound"),
+            ),
+        )
+        .await
+        .unwrap();
+
+    let event: crate::models::events::lark::LarkMessageEvent =
+        serde_json::from_str(&text_event_json_in_chat(
+            "cli_app_a",
+            "ou_alice",
+            "om_bound_1",
+            None,
+            "oc_p2p_bound_1",
+            "p2p",
+        ))
+        .unwrap();
+    let adapted = dal
+        .adapt_lark(ctx.clone(), "cli_app_a", &event)
+        .await
+        .unwrap()
+        .expect("绑了 user 的会话应放行");
+    assert_eq!(
+        adapted.from_id, "user-bound",
+        "会话绑 user 应优先于专属渠道"
+    );
+    assert_eq!(
+        adapted.to_agent_id.as_deref(),
+        Some("agent-general"),
+        "路由仍按会话绑定的渠道"
+    );
+    assert_eq!(adapted.from_role, common::enums::MessageRole::User);
+}
+
+/// 会话未绑 user → 回退专属渠道（= 改造前第一档）
+#[sqlx::test]
+async fn adapt_lark_from_id_falls_back_to_exclusive_channel(pool: SqlitePool) {
+    let ctx = init_env(pool).await;
+    let base_dal = crate::service::dal::message_channel::dal();
+    let dal = test_dal();
+
+    seed_lark_user(&ctx, "user-owner", "cli_app_a", "secret-a").await;
+    seed_lark_user(&ctx, "user-alice", "cli_app_a", "secret-a").await;
+
+    let general = lark_channel_with_agent(
+        "lark-general",
+        "user-owner",
+        Some("agent-general"),
+        Some("cred-user-owner"),
+        None,
+    );
+    let personal = lark_channel_with_agent(
+        "lark-personal",
+        "user-alice",
+        Some("agent-alice"),
+        Some("cred-user-alice"),
+        Some("ou_alice"),
+    );
+    base_dal
+        .create_channel(ctx.clone(), &general)
+        .await
+        .unwrap();
+    base_dal
+        .create_channel(ctx.clone(), &personal)
+        .await
+        .unwrap();
+
+    let conv_dao = crate::service::dao::message_channel_conversation::new();
+    conv_dao
+        .upsert(
+            ctx.clone(),
+            &user_bound_binding(
+                "conv-unbound-2",
+                "cli_app_a",
+                "tenant_multi",
+                "oc_p2p_2",
+                "lark-general",
+                None,
+            ),
+        )
+        .await
+        .unwrap();
+
+    let event: crate::models::events::lark::LarkMessageEvent =
+        serde_json::from_str(&text_event_json_in_chat(
+            "cli_app_a",
+            "ou_alice",
+            "om_bound_2",
+            None,
+            "oc_p2p_2",
+            "p2p",
+        ))
+        .unwrap();
+    let adapted = dal
+        .adapt_lark(ctx.clone(), "cli_app_a", &event)
+        .await
+        .unwrap()
+        .expect("专属用户消息应放行");
+    assert_eq!(
+        adapted.from_id, "user-alice",
+        "会话未绑 user 时应回退专属渠道 user_id"
+    );
+}
+
+/// 会话未绑 user 且无专属渠道 → 回退渠道归属者（未绑会话逐字段零变化）
+#[sqlx::test]
+async fn adapt_lark_from_id_falls_back_to_channel_owner(pool: SqlitePool) {
+    let ctx = init_env(pool).await;
+    let base_dal = crate::service::dal::message_channel::dal();
+    let dal = test_dal();
+
+    seed_lark_user(&ctx, "user-owner", "cli_app_a", "secret-a").await;
+
+    let general = lark_channel_with_agent(
+        "lark-general",
+        "user-owner",
+        Some("agent-general"),
+        Some("cred-user-owner"),
+        None,
+    );
+    base_dal
+        .create_channel(ctx.clone(), &general)
+        .await
+        .unwrap();
+
+    let conv_dao = crate::service::dao::message_channel_conversation::new();
+    conv_dao
+        .upsert(
+            ctx.clone(),
+            &user_bound_binding(
+                "conv-unbound-3",
+                "cli_app_a",
+                "tenant_multi",
+                "oc_p2p_3",
+                "lark-general",
+                None,
+            ),
+        )
+        .await
+        .unwrap();
+
+    let event: crate::models::events::lark::LarkMessageEvent =
+        serde_json::from_str(&text_event_json_in_chat(
+            "cli_app_a",
+            "ou_unknown",
+            "om_bound_3",
+            None,
+            "oc_p2p_3",
+            "p2p",
+        ))
+        .unwrap();
+    let adapted = dal
+        .adapt_lark(ctx.clone(), "cli_app_a", &event)
+        .await
+        .unwrap()
+        .expect("通用渠道应放行未绑定发送者");
+    assert_eq!(
+        adapted.from_id, "user-owner",
+        "会话未绑 user 且无专属渠道时应回退渠道归属者"
+    );
+    assert_eq!(adapted.to_agent_id.as_deref(), Some("agent-general"));
+}
+
+/// 专属渠道门禁不受绑 user 影响：会话绑了 user，但发送者不是专属渠道绑定者 → 仍丢弃（Ok(None)）
+#[sqlx::test]
+async fn adapt_lark_exclusive_channel_gate_still_rejects_bound_user(pool: SqlitePool) {
+    let ctx = init_env(pool).await;
+    let base_dal = crate::service::dal::message_channel::dal();
+    let dal = test_dal();
+
+    seed_lark_user(&ctx, "user-alice", "cli_app_a", "secret-a").await;
+
+    let personal = lark_channel_with_agent(
+        "lark-personal",
+        "user-alice",
+        Some("agent-alice"),
+        Some("cred-user-alice"),
+        Some("ou_alice"),
+    );
+    base_dal
+        .create_channel(ctx.clone(), &personal)
+        .await
+        .unwrap();
+
+    let conv_dao = crate::service::dao::message_channel_conversation::new();
+    conv_dao
+        .upsert(
+            ctx.clone(),
+            &user_bound_binding(
+                "conv-bound-4",
+                "cli_app_a",
+                "tenant_multi",
+                "oc_p2p_4",
+                "lark-personal",
+                Some("user-bound"),
+            ),
+        )
+        .await
+        .unwrap();
+
+    // 1) 非绑定发送者：门禁先拦（在 from_id 计算之前）→ 即使会话绑了 user 也丢弃
+    let event_other: crate::models::events::lark::LarkMessageEvent =
+        serde_json::from_str(&text_event_json_in_chat(
+            "cli_app_a",
+            "ou_mallory",
+            "om_bound_4a",
+            None,
+            "oc_p2p_4",
+            "p2p",
+        ))
+        .unwrap();
+    assert!(
+        dal.adapt_lark(ctx.clone(), "cli_app_a", &event_other)
+            .await
+            .unwrap()
+            .is_none(),
+        "专属渠道门禁应丢弃非绑定发送者（绑 user 不能绕过）"
+    );
+
+    // 2) 绑定发送者：放行，且 from_id 取会话绑定的 user（绑 user 优先于专属渠道）
+    let event_owner: crate::models::events::lark::LarkMessageEvent =
+        serde_json::from_str(&text_event_json_in_chat(
+            "cli_app_a",
+            "ou_alice",
+            "om_bound_4b",
+            None,
+            "oc_p2p_4",
+            "p2p",
+        ))
+        .unwrap();
+    let adapted = dal
+        .adapt_lark(ctx.clone(), "cli_app_a", &event_owner)
+        .await
+        .unwrap()
+        .expect("专属渠道绑定者应放行");
+    assert_eq!(
+        adapted.from_id, "user-bound",
+        "绑 user 应优先于专属渠道的 user_id"
     );
 }
