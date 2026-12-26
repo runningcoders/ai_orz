@@ -69,7 +69,7 @@ related:
 |---|---|---|
 | `to_id` | 当前 Agent | 队列门闩已保证同一 Agent 串行 |
 | `from_id` / `from_role` | 与锚点一致 | **不限 User**：同一发送者的连续发言都可合并，Agent / System 同理 |
-| `project_id` / `task_id` / 链根 | 三档判据 `context_matches`（2026-12-26 v2） | 有 `task_id` → project+task 双相等（**同链不豁免**）；无 `task_id` 有 `project_id` → **同链**且同 project；两维皆空 → 只看同链（不做 project 过滤）。旧口径「`project_id`/`task_id` 的 Option 相等（含 None）」已废止 |
+| `project_id` / `task_id` / 链根 | 三档判据 `context_matches`（2026-12-26 v3） | 有 `task_id` → project+task 双相等（**同链不豁免**）；无 `task_id` 有 `project_id` → **同链**且同 project；两维皆空 → **同链**且候选也**没有 `project_id`**（project 是群隔离维度）。旧口径「`project_id`/`task_id` 的 Option 相等（含 None）」已废止 |
 | `status` | `Pending` | 只捞还没人领的 |
 | `message_type` | 锚点仅 `Text`；候选同类型，或 `Mixed` 且正文带附件引用 | `ToolCall*` / `Confirm*` / 各类通知 / 旁路附件消息不合并；`Mixed` 的图片合并进锚点视觉输入（2026-11-28） |
 | `thread_id` | **只作否决项** | 两端都有且不相等 → 拒绝；任一端缺失 → 不据此否决 |
@@ -86,15 +86,15 @@ related:
 
 游标由轮次状态持有：`after_created_at` + `after_id`（同秒并列时的稳定 tie-break）。每吸收一批就前移，保证同一条消息在一轮唤醒内只被吸收一次。
 
-**上下文判据 v2（2026-12-26 改判，取代旧「空值语义」表）**：同上下文由 `inbox::context_matches(anchor, candidate)` 分三档判定（AMan 2026-12-26 口径：同 project 下消息可带不同隐藏上下文，要「先拉同消息链 → 再按 project 过滤」）：
+**上下文判据 v3（2026-12-26 再改判，取代旧「空值语义」表）**：同上下文由 `inbox::context_matches(anchor, candidate)` 分三档判定（AMan 2026-12-26 口径：同 project 下消息可带不同隐藏上下文，要「先拉同消息链 → 再按 project 过滤」；同日复核纠正 v2：**project 是「群」的隔离维度**，无 project 的锚点不能把同链上带 project 的候选收进来 —— 否则等于两个 project 进了一条消息；task 不受此限，一次处理两个 task 尚可）：
 
 | 上下文 | 锚点取值 | 匹配要求（`context_matches`） |
 |---|---|---|
 | 有任务 | `task_id = Some(t)` | `candidate.project_id == anchor.project_id && candidate.task_id == Some(t)`（严格；**同链不豁免**） |
 | 有项目、未挂任务 | `project_id = Some(x)`、`task_id = None` | `same_chain(anchor, candidate) && candidate.project_id == Some(x)`；同链候选带不带 `task_id` 都收；同 project 但不同链 ⇒ 拒 |
-| 无任何上下文 | `project_id` / `task_id` 皆 `None` | 只看 `same_chain(anchor, candidate)`，**不做 project 过滤** |
+| 无任何上下文 | `project_id` / `task_id` 皆 `None` | `same_chain(anchor, candidate) && candidate.project_id.is_none()`：**同链且候选也必须没有 `project_id`**；同链候选带 `task_id` 仍收（task 不算群隔离）；同链但带 `project_id` ⇒ 拒 |
 
-`chain_root(anchor) = anchor.root_id.filter(|r| r != anchor.id).unwrap_or(anchor.id)`：有 root 用 root（B-1）；`root_id` 缺省或等于自身时以锚点自身为链根去试拉（B-2，用户在锚点上追加消息让它成为新链的 root）；`same_chain(anchor, candidate) = candidate.root_id == Some(chain_root) || candidate.id == chain_root`。SQL 侧同口径粗筛：无 task 档用 `MessageQuery.chain_root`（`AND (root_id = ? OR id = ?)`），`project_id` 为 `None` 时**不过滤**（不再塞 `__default__` 哨兵）；有 task 档原样走 `project_id` + `task_id` 等值。最终判定仍由 `accepts` 的 `context_matches` 精筛。
+`chain_root(anchor) = anchor.root_id.filter(|r| r != anchor.id).unwrap_or(anchor.id)`：有 root 用 root（B-1）；`root_id` 缺省或等于自身时以锚点自身为链根去试拉（B-2，用户在锚点上追加消息让它成为新链的 root）；`same_chain(anchor, candidate) = candidate.root_id == Some(chain_root) || candidate.id == chain_root`。SQL 侧同口径粗筛：**三档统一发 project 等值过滤** —— `anchor.project_id` 为 `None`（默认会话）时回退默认会话哨兵 `DEFAULT_CONVERSATION_PROJECT_ID`（SQL 翻 `AND project_id IS NULL`），**不能传 `None`**（那等于不过滤，会把带 project 的同链候选放进来，与 A-3 档冲突）；无 task 档另加 `MessageQuery.chain_root`（`AND (root_id = ? OR id = ?)`）与 `file_type_is_null`（`AND file_type IS NULL`）；有 task 档原样走 `project_id` + `task_id` 等值；`task_id_is_null` 三档恒为 false。最终判定仍由 `accepts` 的 `context_matches` 精筛。
 
 **收集不等于预占**：收集器只读，不改消息状态。消息的 `Processed` 由唤醒收尾统一提交（见 §2.4），这样中途失败也不会丢。
 
@@ -210,7 +210,7 @@ RoundState.injected_ids
 1. **禁止插 index 0**：任何「有新输入」「路由提示」都只能尾插。插头会让 System 前缀整体后移，跨唤醒缓存归零。
 2. **禁止越过 `deliberate` 回退意图**：已在执行阶段时不回退，只做尾插转向。
 3. **禁止预占消息状态**：收集阶段只读，`Processed` 只在唤醒成功后提交。
-4. **禁止跨来源合并**：`from_id` / `from_role` 任一不同即不合并（同一条消息链上同一个人发给本 Agent 的才算）。上下文维度按 §2.1 的三档 `context_matches` 判：有 `task_id` 时 project+task 双相等；无 `task_id` 时要求**同链**且同 project（无 project 则只看同链）。`thread_id` 仅作否决项——两端都有且不同才拒绝，缺失不算冲突。不同话题的消息留在队列，等本次唤醒结束后独立处理。
+4. **禁止跨来源合并**：`from_id` / `from_role` 任一不同即不合并（同一条消息链上同一个人发给本 Agent 的才算）。上下文维度按 §2.1 的三档 `context_matches` 判：有 `task_id` 时 project+task 双相等；无 `task_id` 时要求**同链**且同 project；两维皆空时同链还不够，**候选也不能带 `project_id`**（project 是群隔离维度）。`thread_id` 仅作否决项——两端都有且不同才拒绝，缺失不算冲突。不同话题的消息留在队列，等本次唤醒结束后独立处理。
 5. **禁止复用终态字段**：`direct_answer` / `need_clarification` / `retrieved_context` 不得原样带进修订结论。
 6. **禁止重置预算**：回退不得清空 `Budget`，轮次/token/墙钟继续累计。
 7. **场景开关**：仅 `awaken` 启用三处挂点；`intent` 单轮与 `settle` / `summary` 场景关闭，避免无意义查库与被无关消息打扰。
@@ -250,7 +250,7 @@ RoundState.injected_ids
 | 场景 | 期望 |
 |---|---|
 | 无新输入 | Prompt 与改造前逐字节一致，查库不改变任何状态 |
-| 默认对话（无项目、无任务）连发 2 条 | 同链才吸收；异链不误吸（v2：无上下文不做 project 过滤、只看同链） |
+| 默认对话（无项目、无任务）连发 2 条 | 同链且无 project 才吸收；同链带 project 拒（v3）；异链不误吸 |
 | 有项目但未挂任务时连发 | 同链 + 同 project 才吸收；同 project 异链拒（v2） |
 | Agent 忙碌时前端发送 | 消息正常入队；置底「正在思考中…」与 placeholder 提示保留 |
 | 首轮前到达 2 条同源消息 | 一次唤醒吸收两条，只回复一次 |
@@ -262,7 +262,7 @@ RoundState.injected_ids
 
 ### 5.3 单测清单
 
-- 收集器判据（来源 / 上下文三档 `context_matches`（有 task 严格、同链+同 project、只看同链）/ 类型 / 游标 / 上限）与 `chain_root` / `same_chain`；
+- 收集器判据（来源 / 上下文三档 `context_matches`（有 task 严格、同链+同 project、同链+候选无 project）/ 类型 / 游标 / 上限）与 `chain_root` / `same_chain`；
 - 同源不限角色：Agent / System 连续文本可合并；
 - 跨类型不合并（`Text + AgentNotify`、`ToolCallResult`）；
 - `thread_id` 两端冲突不合并、缺失不否决；

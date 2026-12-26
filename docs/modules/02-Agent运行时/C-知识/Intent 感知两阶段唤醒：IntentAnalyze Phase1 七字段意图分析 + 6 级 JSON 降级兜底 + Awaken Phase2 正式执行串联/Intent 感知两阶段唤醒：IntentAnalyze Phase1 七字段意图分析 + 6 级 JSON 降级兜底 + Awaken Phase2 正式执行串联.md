@@ -83,7 +83,7 @@ source_files:
 | [运行时领域 Wiki 长文](docs/modules/02-Agent运行时/C-知识/运行时领域.md) | 人类百科 | §5 两阶段唤醒流程详细说明 §8 故障排查 |
 | [cortex_types.rs DeltaToolCall index 消歧](src/models/cortex_types.rs) (2026-09 增量) | LLM 流式 tool_call index 多路 fragment 消歧 | DeltaToolCall.index 改 Option；新增 `resolve_tool_call_index` 方法合并多路 fragment 的 index 消除歧义 |
 | [handler_adapter check_stream_end](src/pkg/tool_registry/handler_adapter/mod.rs) (2026-09 增量) | 流式终止校验 | `check_stream_end` 无 `[DONE]` 或 `finish_reason=length` 一律判截断；empty tool arguments 独立错误路径 |
-| [inbox.rs 统一收集器](src/service/domain/runtime/inbox.rs) (2026-12-26 判据 v2) | 新输入合并判据 / 游标 / 批量预算 | `context_matches` 三档（有 `task_id` ⇒ project+task 双相等；无 `task_id` 有 `project_id` ⇒ 同链 `chain_root`/`same_chain` + 同 project；两维皆空 ⇒ 只看同链）；`from_id + from_role` 相同；`thread_id` 仅否决；锚点 Text + 候选 Text/带附件 `Mixed`；每批 ≤10 条循环分批、无时间窗、不设条数上限，只受 token 预算（上下文 5%，唤醒级总账跨挂点扣减）约束 |
+| [inbox.rs 统一收集器](src/service/domain/runtime/inbox.rs) (2026-12-26 判据 v3) | 新输入合并判据 / 游标 / 批量预算 | `context_matches` 三档（有 `task_id` ⇒ project+task 双相等；无 `task_id` 有 `project_id` ⇒ 同链 `chain_root`/`same_chain` + 同 project；两维皆空 ⇒ 同链 + 候选无 `project_id`）；`from_id + from_role` 相同；`thread_id` 仅否决；锚点 Text + 候选 Text/带附件 `Mixed`；每批 ≤10 条循环分批、无时间窗、不设条数上限，只受 token 预算（上下文 5%，唤醒级总账跨挂点扣减）约束 |
 | [poll_node.rs 三处挂点](src/service/domain/runtime/legacy_awaken/poll_node.rs#L31-L242) (2026-11-02 增量) | 意图回退 / 尾插转向 / 落地前检查 | `poll_front` / `poll_exit`（轮级 `poll_round`）；回退 ≤2 次、转向 ≤3 次；出口信号 `exit_done` 必须唯一 |
 | [inbox_poll_and_intent_revision_design.md](docs/modules/02-Agent运行时/A-设计/inbox_poll_and_intent_revision_design.md) | 为什么 / 决策表 | 合并判据、意图增量修订、状态提交、预算护栏 |
 
@@ -169,7 +169,7 @@ source_files:
 
 | # | 红线 | 验证方式 | 代码锚点 |
 |---|------|---------|---------|
-| 17 | **上下文过滤三档 `context_matches`（2026-12-26 v2）**：有 `task_id` ⇒ project+task 双相等（同链不豁免）；无 `task_id` 有 `project_id` ⇒ 同链 + 同 project；两维皆空 ⇒ 只看同链（不做 project 过滤）。旧「`Option` 严格相等（None 也是取值）」已被取代 | inbox 单测覆盖三档 + `chain_root`/`same_chain` 正反例 | [inbox.rs](src/service/domain/runtime/inbox.rs) `context_matches` |
+| 17 | **上下文过滤三档 `context_matches`（2026-12-26 v3）**：有 `task_id` ⇒ project+task 双相等（同链不豁免）；无 `task_id` 有 `project_id` ⇒ 同链 + 同 project；两维皆空 ⇒ 同链 + 候选也无 `project_id`（project 是群隔离维度）。旧「`Option` 严格相等（None 也是取值）」已被取代 | inbox 单测覆盖三档 + `chain_root`/`same_chain` 正反例 | [inbox.rs](src/service/domain/runtime/inbox.rs) `context_matches` |
 | 18 | **合并只要求同发送者（`from_id` + `from_role`）**，不限于 User；`thread_id` 只作否决项（两端都有且不等才拒绝），不能当必要条件 | inbox 单测：非 User 同发送者可合并；单端 thread 缺失不拒绝 | [inbox.rs#L245-L257](src/service/domain/runtime/inbox.rs#L245-L257) |
 | 19 | **意图增量修订必须重算终态字段**：`direct_answer` / `need_clarification` / `retrieved_context` 针对旧消息，一有新输入即失效；只允许复用 `intent_type / confidence / key_terms / resolutions / summary` | 修订 Prompt 渲染在 `current_message` 之后；失败降级清空终态字段 | [default.rs#L1645-L1668](src/service/dal/agent/builder/default.rs#L1645-L1668) |
 | 20 | **收集只读、成功才提交**：唤醒失败时吸收的消息必须保持 `Pending`，不得在收集阶段提前置 `Processed` | consumer 只在 awaken 成功后遍历 `injected_ids` 批量更新 | [consumer/message.rs](src/consumer/message.rs) |

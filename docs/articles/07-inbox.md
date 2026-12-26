@@ -18,7 +18,7 @@ Agent 在思考中途收到消息时，要做的也是这两件事的区分：**
 po.to_id == anchor.agent_id
   && po.from_id == anchor.from_id       // 同一发送者
   && po.from_role == anchor.from_role
-  && context_matches(anchor, message)    // 三档：有 task 严格 / 同链同 project / 只看同链
+  && context_matches(anchor, message)    // 三档：有 task 严格 / 同链同 project / 同链且候选无 project
   && message_type_allows(anchor.message_type, po.message_type, ...)
   && po.file_type.is_none()
   && thread_allows(anchor.thread_id, po.thread_id)
@@ -26,7 +26,7 @@ po.to_id == anchor.agent_id
 
 几个看起来像边角的决定：
 
-- **上下文分三档（2026-12-26 判据 v2）**：锚点有 `task_id` → `project_id` + `task_id` 双相等（同链也不豁免）；无 `task_id` 但有 `project_id` → **同一条消息链**（`chain_root(anchor)` 算出的链根）且同 project；两维皆空 → 只看同链，不做 project 过滤。旧口径「`project_id` / `task_id` 用 `Option` 相等，`None` 也是取值」已退役——同 project 下的消息可能带着不同的隐藏上下文，所以要「先拉同消息链、再按 project 过滤」。
+- **上下文分三档（2026-12-26 判据 v3）**：锚点有 `task_id` → `project_id` + `task_id` 双相等（同链也不豁免）；无 `task_id` 但有 `project_id` → **同一条消息链**（`chain_root(anchor)` 算出的链根）且同 project；两维皆空 → 同链 **且候选也没有 `project_id`**（project 是「群」的隔离维度，同链上带 project 的候选不能进无 project 的锚点；候选带 task 仍收）。旧口径「`project_id` / `task_id` 用 `Option` 相等，`None` 也是取值」已退役——同 project 下的消息可能带着不同的隐藏上下文，所以要「先拉同消息链、再按 project 过滤」。
 - **没有 root 就把自己当链根**：`chain_root(anchor) = anchor.root_id.filter(|r| r != anchor.id).unwrap_or(anchor.id)`。用户在一条无链消息上直接追加新消息时，那条新消息的 `root_id` 指向锚点，靠这一支才不漏。
 - **`thread_id` 只作否决项**：两边都有且不相等才拒；一边没有就放行。
 - **锚点只收 `Text`**；候选的 `Mixed` 只有在「正文里确实带附件引用」时才兼容。没有附件引用的 Mixed 是另一种协议类型，不能并进来。
