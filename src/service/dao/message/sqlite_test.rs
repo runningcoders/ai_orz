@@ -2016,6 +2016,14 @@ async fn test_query_chain_root_slot(pool: SqlitePool) -> Result<()> {
     let ids: Vec<&str> = with_project.iter().map(|m| m.id.as_str()).collect();
     assert_eq!(ids.len(), 2, "链内同 project 只剩链根与同链成员");
     assert!(ids.contains(&chain_head.id.as_str()));
+    assert!(
+        ids.contains(&chain_child.id.as_str()),
+        "链内同 project 的同链成员必须被带回来"
+    );
+    assert!(
+        !ids.contains(&other_project.id.as_str()),
+        "同链但异 project 的候选必须被 project 过滤掉"
+    );
 
     // ③ chain_root + 默认会话哨兵：project 侧翻 `IS NULL`，只回「同链且无 project」
     let chain_null_project = make(None, Some(chain_root.as_str()), "同链无项目");

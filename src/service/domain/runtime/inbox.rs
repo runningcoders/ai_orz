@@ -566,6 +566,10 @@ pub(crate) async fn collect_with_dal(
             task_id_is_null: false,
             // 无 task 档：同链槽（SQL 只做粗筛，最终判据仍是 `accepts`）
             chain_root: query_chain_root.clone(),
+            // 带附件（`file_type` 非空）的候选不参与本批吸收：`accepts` 有
+            // `po.file_type.is_none()` 兜底，SQL 侧同步发 `AND file_type IS NULL`
+            // —— 不让它们在 SQL 层就混进来占判定窗口 / 记入 judged。
+            file_type_is_null: true,
             // thread_id 只作否决项：SQL 侧放行 NULL 或同线程，
             // 避免其他线程的消息先占满 limit、把合法消息挤出本批
             thread_id_compatible: anchor.thread_id.clone(),

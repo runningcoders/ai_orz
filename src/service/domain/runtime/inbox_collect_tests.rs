@@ -418,6 +418,53 @@ async fn collect_no_context_requires_same_chain_and_no_project(pool: SqlitePool)
     assert_eq!(outcome.judged.len(), 1, "被 SQL 粗筛过滤掉的不参与判定");
 }
 
+/// SQL 粗筛的 `file_type IS NULL` 守卫：带附件的候选不进 SQL 结果，
+/// 既不注入也不被记入 judged（否则会白占一批 10 条的扫描窗口被判一次）。
+#[sqlx::test]
+async fn collect_sql_filters_out_attachment_candidates(pool: SqlitePool) {
+    let ctx = init(pool);
+    let tag = uuid::Uuid::now_v7().to_string();
+    let a = anchor(&format!("anchor-{tag}"));
+    let cursor = InboxCursor {
+        created_at: a.created_at,
+        id: a.id.clone(),
+    };
+    // 同链 + 同源 + Text + 无 project（其它条件全满足），唯一不合规项是 file_type
+    let mut attachment_msg = chained(
+        make_msg(
+            &format!("{tag}-img"),
+            1001,
+            "看这张图",
+            None,
+            MessageStatus::Pending,
+        ),
+        &a,
+    );
+    attachment_msg.po.file_type = Some(common::enums::FileType::Image);
+    save(&ctx, &attachment_msg).await;
+
+    let outcome = collect(
+        &ctx,
+        &a,
+        &cursor,
+        &BTreeSet::new(),
+        &judge_ctx(&a.agent_id),
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("collect");
+
+    assert!(
+        outcome.injected.is_empty(),
+        "带附件的候选不得注入（accepts 的 file_type.is_none() 兜住）"
+    );
+    assert!(
+        outcome.judged.is_empty(),
+        "带附件的候选不应进入判定：SQL 侧 file_type_is_null 缺了就会在这里变红"
+    );
+}
 /// 带协议附件的 Mixed 消息与 Text 锚点同上下文时应被收集，且携带附件引用
 #[sqlx::test]
 async fn collect_carries_attachment_refs_from_mixed_messages(pool: SqlitePool) {
