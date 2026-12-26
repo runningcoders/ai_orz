@@ -1927,3 +1927,110 @@ async fn test_query_participants_bidirectional_filter(pool: SqlitePool) -> Resul
 
     Ok(())
 }
+
+/// `chain_root` 槽：`AND (root_id = ? OR id = ?)` 两态（project Some(p) / None）
+///
+/// - `chain_root` 单独给出 ⇒ 只按链拉：同链成员（root_id = chain_root）与链根
+///   自身（id = chain_root）都回来，异链接与无链消息不进；
+/// - 与 `project_id` 同时给出 ⇒ 链内再按 project 过滤（AND 叠加）。
+#[sqlx::test(migrations = "./migrations")]
+async fn test_query_chain_root_slot(pool: SqlitePool) -> Result<()> {
+    let (message_dao, ctx) = init_test_env(pool);
+
+    let make = |project_id: Option<&str>, root_id: Option<&str>, content: &str| {
+        MessagePo::new(
+            Uuid::now_v7().to_string(),
+            project_id.map(str::to_string),
+            None,
+            "u1".to_string(),
+            "a1".to_string(),
+            MessageRole::User,
+            MessageRole::Agent,
+            MessageType::Text,
+            content.to_string(),
+            None,
+            FileMeta::default(),
+            None,
+            root_id.map(str::to_string),
+            None,
+            "test-user".to_string(),
+        )
+    };
+
+    // 链根消息自身（root_id 缺省）→ 以它的 id 作为 chain_root
+    let chain_head = make(Some("p1"), None, "链根");
+    let chain_root = chain_head.id.clone();
+    // 同链成员：root_id 指向链根
+    let chain_child = make(Some("p1"), Some(chain_root.as_str()), "同链");
+    // 异链（root 指向别人）
+    let other_chain = make(Some("p1"), Some("other-root"), "异链");
+    // 同链但异 project
+    let other_project = make(Some("p2"), Some(chain_root.as_str()), "异项目");
+    let no_chain = make(None, None, "无链");
+
+    for m in [
+        &chain_head,
+        &chain_child,
+        &other_chain,
+        &other_project,
+        &no_chain,
+    ] {
+        message_dao.insert(ctx.clone(), m).await?;
+    }
+
+    // ① chain_root 单独：同链 + 链根自身（异链 / 无链不进）
+    let only_chain = message_dao
+        .query(
+            ctx.clone(),
+            MessageQuery {
+                chain_root: Some(chain_root.clone()),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let ids: Vec<&str> = only_chain.iter().map(|m| m.id.as_str()).collect();
+    assert!(
+        ids.contains(&chain_head.id.as_str()) && ids.contains(&chain_child.id.as_str()),
+        "链根自身（id = chain_root 或 root_id 为空）必须被 (root_id = ? OR id = ?) 带回来"
+    );
+    assert!(!ids.contains(&other_chain.id.as_str()), "异链不得进入");
+    assert!(!ids.contains(&no_chain.id.as_str()), "无链消息不得进入");
+    // 上面 chain_head 的 root_id 是 None（不是 chain_root），只能靠 id = chain_root 命中
+    assert_eq!(
+        ids.len(),
+        3,
+        "链根自身 + 同链成员 + 同链异项目（无 project 过滤）"
+    );
+
+    // ② chain_root + project_id：链内再按 project 过滤
+    let with_project = message_dao
+        .query(
+            ctx.clone(),
+            MessageQuery {
+                chain_root: Some(chain_root.clone()),
+                project_id: Some("p1".to_string()),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let ids: Vec<&str> = with_project.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(ids.len(), 2, "链内同 project 只剩链根与同链成员");
+    assert!(ids.contains(&chain_head.id.as_str()));
+    assert!(ids.contains(&chain_child.id.as_str()));
+    assert!(!ids.contains(&other_project.id.as_str()));
+
+    // ③ count 与 query 同口径
+    let count = message_dao
+        .count(
+            ctx.clone(),
+            MessageQuery {
+                chain_root: Some(chain_root),
+                project_id: Some("p1".to_string()),
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert_eq!(count, 2, "count 必须与 query 同口径");
+
+    Ok(())
+}

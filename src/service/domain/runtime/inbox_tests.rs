@@ -24,6 +24,7 @@ fn anchor(
         from_role,
         project_id: project_id.map(str::to_string),
         task_id: task_id.map(str::to_string),
+        root_id: None,
         thread_id: thread_id.map(str::to_string),
         message_type,
         created_at: 1000,
@@ -80,12 +81,41 @@ fn default_cursor() -> InboxCursor {
         id: "msg-anchor".to_string(),
     }
 }
+/// 把候选消息的 `root_id` 置为指定值（v2 同链判据用）
+fn rooted(mut message: Message, root_id: &str) -> Message {
+    message.po.root_id = Some(root_id.to_string());
+    message
+}
 
+/// 把候选消息挂到默认锚点（id = `msg-anchor`）的同一条链上
+fn in_anchor_chain(message: Message) -> Message {
+    rooted(message, "msg-anchor")
+}
+
+/// 带 `root_id` 的锚点（v2 同链判据用）
+fn anchor_with_root(
+    project_id: Option<&str>,
+    task_id: Option<&str>,
+    root_id: Option<&str>,
+    id: &str,
+) -> InboxAnchor {
+    let mut anchor = anchor(
+        MessageRole::User,
+        project_id,
+        task_id,
+        None,
+        MessageType::Text,
+    );
+    anchor.root_id = root_id.map(str::to_string);
+    anchor.id = id.to_string();
+    anchor
+}
 #[test]
 fn option_equality_covers_all_contexts() {
-    // 默认对话：project/task 皆 None，只吸收同样为 None 的消息
+    // 默认对话：project/task 皆 None —— 只收「同链」的消息
+    // （无链可依：root 缺省且 id 不是锚点自身 ⇒ 拒，v2 由「收」翻为「拒」）
     let a = anchor(MessageRole::User, None, None, None, MessageType::Text);
-    assert!(accepts(
+    assert!(!accepts(
         &a,
         &message(
             "m1",
@@ -116,9 +146,10 @@ fn option_equality_covers_all_contexts() {
         )
     ));
 
-    // 有项目、未挂任务：任务必须仍为 None
+    // 有项目、未挂任务：同链 + 同 project 才收
+    // —— m3 是「同 project 但不同链」：v2 由「收」翻为「拒」
     let b = anchor(MessageRole::User, Some("p1"), None, None, MessageType::Text);
-    assert!(accepts(
+    assert!(!accepts(
         &b,
         &message(
             "m3",
@@ -148,13 +179,31 @@ fn option_equality_covers_all_contexts() {
             "串任务"
         )
     ));
+
+    // 对照正例：同链 + 同 project ⇒ 收
+    let same_chain = rooted(
+        message(
+            "m5",
+            1001,
+            "sender-1",
+            MessageRole::User,
+            Some("p1"),
+            None,
+            None,
+            MessageType::Text,
+            None,
+            "同链补充",
+        ),
+        "msg-anchor",
+    );
+    assert!(accepts(&b, &same_chain));
 }
 
 #[test]
 fn same_sender_any_role_can_merge() {
     for role in [MessageRole::User, MessageRole::Agent, MessageRole::System] {
         let a = anchor(role, None, None, None, MessageType::Text);
-        let m = message(
+        let m = in_anchor_chain(message(
             "m1",
             1001,
             "sender-1",
@@ -165,7 +214,7 @@ fn same_sender_any_role_can_merge() {
             MessageType::Text,
             None,
             "补充",
-        );
+        ));
         assert!(accepts(&a, &m), "同发送者同角色应允许合并: {role:?}");
     }
     // 发送角色不同即拒绝（即使 from_id 相同）
@@ -194,7 +243,7 @@ fn thread_id_is_veto_only() {
         Some("thread-a"),
         MessageType::Text,
     );
-    let same = message(
+    let same = in_anchor_chain(message(
         "m1",
         1001,
         "sender-1",
@@ -205,8 +254,8 @@ fn thread_id_is_veto_only() {
         MessageType::Text,
         None,
         "同话题",
-    );
-    let other = message(
+    ));
+    let other = in_anchor_chain(message(
         "m2",
         1001,
         "sender-1",
@@ -217,8 +266,8 @@ fn thread_id_is_veto_only() {
         MessageType::Text,
         None,
         "异话题",
-    );
-    let missing = message(
+    ));
+    let missing = in_anchor_chain(message(
         "m3",
         1001,
         "sender-1",
@@ -229,7 +278,7 @@ fn thread_id_is_veto_only() {
         MessageType::Text,
         None,
         "无话题",
-    );
+    ));
     assert!(accepts(&a, &same));
     assert!(!accepts(&a, &other));
     assert!(accepts(&a, &missing), "任一端缺失不否决");
@@ -238,7 +287,7 @@ fn thread_id_is_veto_only() {
 #[test]
 fn whitelist_rejects_non_text_and_attachments() {
     let a = anchor(MessageRole::User, None, None, None, MessageType::Text);
-    let tool_call = message(
+    let tool_call = in_anchor_chain(message(
         "m1",
         1001,
         "sender-1",
@@ -249,8 +298,8 @@ fn whitelist_rejects_non_text_and_attachments() {
         MessageType::ToolCallRequest,
         None,
         "tool",
-    );
-    let attachment = message(
+    ));
+    let attachment = in_anchor_chain(message(
         "m2",
         1001,
         "sender-1",
@@ -261,7 +310,7 @@ fn whitelist_rejects_non_text_and_attachments() {
         MessageType::Text,
         Some(FileType::Image),
         "pic",
-    );
+    ));
     assert!(!accepts(&a, &tool_call));
     assert!(!accepts(&a, &attachment));
 }
@@ -301,7 +350,7 @@ fn cursor_uses_id_tie_break_and_limits() {
 
     let rows: Vec<Message> = (0..7)
         .map(|i| {
-            message(
+            in_anchor_chain(message(
                 &format!("m{i}"),
                 1001 + i,
                 "sender-1",
@@ -312,7 +361,7 @@ fn cursor_uses_id_tie_break_and_limits() {
                 MessageType::Text,
                 None,
                 &"x".repeat(100),
-            )
+            ))
         })
         .collect();
     let batch = take_batch(&a, &cursor, rows);
@@ -326,7 +375,7 @@ fn take_batch_keeps_every_accepted_message_without_item_budget_check() {
     let a = anchor(MessageRole::User, None, None, None, MessageType::Text);
     let cursor = default_cursor();
     let rows = vec![
-        message(
+        in_anchor_chain(message(
             "m1",
             1001,
             "sender-1",
@@ -337,9 +386,9 @@ fn take_batch_keeps_every_accepted_message_without_item_budget_check() {
             MessageType::Text,
             None,
             &"x".repeat(1500),
-        ),
+        )),
         // 超长条不再逐条判定预算：判定相关的消息整批放行
-        message(
+        in_anchor_chain(message(
             "m2",
             1002,
             "sender-1",
@@ -350,8 +399,8 @@ fn take_batch_keeps_every_accepted_message_without_item_budget_check() {
             MessageType::Text,
             None,
             &"y".repeat(2500),
-        ),
-        message(
+        )),
+        in_anchor_chain(message(
             "m3",
             1003,
             "sender-1",
@@ -362,7 +411,7 @@ fn take_batch_keeps_every_accepted_message_without_item_budget_check() {
             MessageType::Text,
             None,
             &"z".repeat(400),
-        ),
+        )),
     ];
     // 批次内不按条截断：三条全收，是否超阈值由 collect 在批末判断。
     let batch = take_batch(&a, &cursor, rows);
@@ -386,7 +435,7 @@ fn take_batch_keeps_every_accepted_message_without_item_budget_check() {
 fn unknown_token_budget_keeps_every_message() {
     let a = anchor(MessageRole::User, None, None, None, MessageType::Text);
     let cursor = default_cursor();
-    let rows = vec![message(
+    let rows = vec![in_anchor_chain(message(
         "big",
         1001,
         "sender-1",
@@ -397,7 +446,7 @@ fn unknown_token_budget_keeps_every_message() {
         MessageType::Text,
         None,
         &"x".repeat(100_000),
-    )];
+    ))];
     let batch = take_batch(&a, &cursor, rows);
     assert_eq!(batch.len(), 1, "不得因体量跳过");
 }
@@ -449,7 +498,7 @@ fn judged_ids_accumulate_deduped() {
 #[test]
 fn accepts_mixed_only_with_attachment_refs() {
     let a = anchor(MessageRole::User, None, None, None, MessageType::Text);
-    let with_ref = message(
+    let with_ref = in_anchor_chain(message(
         "m-mixed",
         1001,
         "sender-1",
@@ -460,8 +509,8 @@ fn accepts_mixed_only_with_attachment_refs() {
         MessageType::Mixed,
         None,
         "再看 [这张图](attachment:att-1)",
-    );
-    let bare_mixed = message(
+    ));
+    let bare_mixed = in_anchor_chain(message(
         "m-bare",
         1001,
         "sender-1",
@@ -472,7 +521,7 @@ fn accepts_mixed_only_with_attachment_refs() {
         MessageType::Mixed,
         None,
         "另一种协议类型",
-    );
+    ));
     assert!(accepts(&a, &with_ref));
     assert!(!accepts(&a, &bare_mixed));
 }
@@ -547,4 +596,435 @@ fn budget_ledger_spends_actual_usage_and_keeps_unlimited() {
         Some(0),
         "归零后继续扣减不得再往下走"
     );
+}
+
+/// A-2：锚点有 task 时严格同 project 同 task —— 同链不豁免
+#[test]
+fn a2_task_context_stays_strict_and_chain_does_not_exempt() {
+    let a = anchor(
+        MessageRole::User,
+        Some("p1"),
+        Some("t1"),
+        None,
+        MessageType::Text,
+    );
+    // 同 project 同 task ⇒ 收
+    let ok = message(
+        "m-ok",
+        1001,
+        "sender-1",
+        MessageRole::User,
+        Some("p1"),
+        Some("t1"),
+        None,
+        MessageType::Text,
+        None,
+        "同任务补充",
+    );
+    assert!(accepts(&a, &ok));
+
+    // 同 project 但候选无 task ⇒ 拒
+    let no_task = message(
+        "m-no-task",
+        1001,
+        "sender-1",
+        MessageRole::User,
+        Some("p1"),
+        None,
+        None,
+        MessageType::Text,
+        None,
+        "没挂任务",
+    );
+    assert!(!accepts(&a, &no_task));
+
+    // 同 project 但不同 task ⇒ 拒
+    let other_task = message(
+        "m-t2",
+        1001,
+        "sender-1",
+        MessageRole::User,
+        Some("p1"),
+        Some("t2"),
+        None,
+        MessageType::Text,
+        None,
+        "别的任务",
+    );
+    assert!(!accepts(&a, &other_task));
+
+    // 同链（root 指向链根）但 task 不同 ⇒ 仍拒（同链不豁免）
+    let same_chain_t2 = rooted(
+        message(
+            "m-chain-t2",
+            1001,
+            "sender-1",
+            MessageRole::User,
+            Some("p1"),
+            Some("t2"),
+            None,
+            MessageType::Text,
+            None,
+            "同链别的任务",
+        ),
+        "chain-root-x",
+    );
+    let mut a_with_root = a.clone();
+    a_with_root.root_id = Some("chain-root-x".to_string());
+    assert!(!accepts(&a_with_root, &same_chain_t2));
+}
+
+/// A-1：无 task 有 project ⇒ 同链 + 同 project（同 project 异链不收）
+#[test]
+fn a1_no_task_project_requires_same_chain_and_same_project() {
+    let a = anchor_with_root(Some("p1"), None, Some("r"), "msg-anchor");
+
+    // 同链 + 同 project ⇒ 收
+    let ok = rooted(
+        message(
+            "m1",
+            1001,
+            "sender-1",
+            MessageRole::User,
+            Some("p1"),
+            None,
+            None,
+            MessageType::Text,
+            None,
+            "同链同项目",
+        ),
+        "r",
+    );
+    assert!(accepts(&a, &ok));
+
+    // 同 project 但无 root（不同链）⇒ 拒
+    let no_root = message(
+        "m2",
+        1001,
+        "sender-1",
+        MessageRole::User,
+        Some("p1"),
+        None,
+        None,
+        MessageType::Text,
+        None,
+        "同项目却无链",
+    );
+    assert!(!accepts(&a, &no_root));
+
+    // 同 project 但 root 是别人（不同链）⇒ 拒
+    let other_root = rooted(
+        message(
+            "m3",
+            1001,
+            "sender-1",
+            MessageRole::User,
+            Some("p1"),
+            None,
+            None,
+            MessageType::Text,
+            None,
+            "同项目异链",
+        ),
+        "other",
+    );
+    assert!(!accepts(&a, &other_root));
+
+    // 同链但 project 不同 ⇒ 拒
+    let other_project = rooted(
+        message(
+            "m4",
+            1001,
+            "sender-1",
+            MessageRole::User,
+            Some("q"),
+            None,
+            None,
+            MessageType::Text,
+            None,
+            "同链异项目",
+        ),
+        "r",
+    );
+    assert!(!accepts(&a, &other_project));
+
+    // 同链 + 同 project，即使候选带 task ⇒ 收（不再要求候选 task 为空）
+    let with_task = rooted(
+        message(
+            "m5",
+            1001,
+            "sender-1",
+            MessageRole::User,
+            Some("p1"),
+            Some("t1"),
+            None,
+            MessageType::Text,
+            None,
+            "同链带任务",
+        ),
+        "r",
+    );
+    assert!(accepts(&a, &with_task));
+}
+
+/// A-3：两维皆空 ⇒ 只看同链，不做 project 过滤
+#[test]
+fn a3_no_context_chain_only_without_project_filter() {
+    let a = anchor_with_root(None, None, Some("r"), "msg-anchor");
+
+    let same = rooted(
+        message(
+            "m1",
+            1001,
+            "sender-1",
+            MessageRole::User,
+            None,
+            None,
+            None,
+            MessageType::Text,
+            None,
+            "同链",
+        ),
+        "r",
+    );
+    assert!(accepts(&a, &same));
+
+    let other = rooted(
+        message(
+            "m2",
+            1001,
+            "sender-1",
+            MessageRole::User,
+            None,
+            None,
+            None,
+            MessageType::Text,
+            None,
+            "异链",
+        ),
+        "other",
+    );
+    assert!(!accepts(&a, &other));
+
+    let no_root = message(
+        "m3",
+        1001,
+        "sender-1",
+        MessageRole::User,
+        None,
+        None,
+        None,
+        MessageType::Text,
+        None,
+        "无链",
+    );
+    assert!(!accepts(&a, &no_root));
+
+    // 同链但 project 不同 ⇒ 仍收（不做 project 过滤）
+    let other_project = rooted(
+        message(
+            "m4",
+            1001,
+            "sender-1",
+            MessageRole::User,
+            Some("q"),
+            None,
+            None,
+            MessageType::Text,
+            None,
+            "同链异项目",
+        ),
+        "r",
+    );
+    assert!(accepts(&a, &other_project));
+}
+
+/// B-1：chain_root 取 root（root 非自身）
+#[test]
+fn chain_root_resolves_to_root_when_present() {
+    let a = anchor_with_root(Some("p1"), None, Some("r-root"), "msg-anchor");
+    assert_eq!(chain_root(&a), "r-root");
+}
+
+/// B-2：root 缺省 ⇒ chain_root = anchor.id；候选 root 指向锚点自身即同链
+#[test]
+fn b2_missing_root_falls_back_to_anchor_self() {
+    let a = anchor_with_root(Some("p1"), None, None, "msg-anchor");
+    assert_eq!(chain_root(&a), "msg-anchor");
+
+    // 候选 root 指向锚点 id ⇒ 收
+    let child = rooted(
+        message(
+            "m1",
+            1001,
+            "sender-1",
+            MessageRole::User,
+            Some("p1"),
+            None,
+            None,
+            MessageType::Text,
+            None,
+            "追到锚点上",
+        ),
+        "msg-anchor",
+    );
+    assert!(accepts(&a, &child));
+
+    // 候选 root 指向别人 ⇒ 拒
+    let stranger = rooted(
+        message(
+            "m2",
+            1001,
+            "sender-1",
+            MessageRole::User,
+            Some("p1"),
+            None,
+            None,
+            MessageType::Text,
+            None,
+            "别的链",
+        ),
+        "someone-else",
+    );
+    assert!(!accepts(&a, &stranger));
+
+    // from_id 不同 ⇒ 拒（同源门槛）
+    let foreign = rooted(
+        message(
+            "m3",
+            1001,
+            "sender-2",
+            MessageRole::User,
+            Some("p1"),
+            None,
+            None,
+            MessageType::Text,
+            None,
+            "另一个人",
+        ),
+        "msg-anchor",
+    );
+    assert!(!accepts(&a, &foreign));
+}
+
+/// B-2'：root_id == self ⇒ 与缺省等价（chain_root 仍是 anchor.id）
+#[test]
+fn b2prime_root_pointing_to_self_behaves_like_missing_root() {
+    let a = anchor_with_root(Some("p1"), None, Some("msg-anchor"), "msg-anchor");
+    assert_eq!(chain_root(&a), "msg-anchor");
+
+    let child = rooted(
+        message(
+            "m1",
+            1001,
+            "sender-1",
+            MessageRole::User,
+            Some("p1"),
+            None,
+            None,
+            MessageType::Text,
+            None,
+            "追到锚点上",
+        ),
+        "msg-anchor",
+    );
+    assert!(accepts(&a, &child));
+
+    let stranger = rooted(
+        message(
+            "m2",
+            1001,
+            "sender-1",
+            MessageRole::User,
+            Some("p1"),
+            None,
+            None,
+            MessageType::Text,
+            None,
+            "别的链",
+        ),
+        "someone-else",
+    );
+    assert!(!accepts(&a, &stranger));
+}
+
+/// B-3：三维皆空 ⇒ 拒（没有链可依）
+#[test]
+fn b3_all_contexts_missing_rejects() {
+    let a = anchor_with_root(None, None, None, "msg-anchor");
+    let no_chain = message(
+        "m1",
+        1001,
+        "sender-1",
+        MessageRole::User,
+        None,
+        None,
+        None,
+        MessageType::Text,
+        None,
+        "无链无上下文",
+    );
+    assert!(!accepts(&a, &no_chain));
+}
+
+/// 误收边界：from_id / to_id / thread 三门任一不符即拒
+#[test]
+fn misaccept_boundaries_from_to_thread() {
+    let a = anchor_with_root(Some("p1"), None, Some("r"), "msg-anchor");
+
+    let wrong_from = rooted(
+        message(
+            "m1",
+            1001,
+            "sender-2",
+            MessageRole::User,
+            Some("p1"),
+            None,
+            None,
+            MessageType::Text,
+            None,
+            "另一个发送者",
+        ),
+        "r",
+    );
+    assert!(!accepts(&a, &wrong_from));
+
+    // to_id 非本 agent（message() 的 to_id 固定 agent-1，此处手工改成别人）
+    let mut wrong_to = rooted(
+        message(
+            "m2",
+            1001,
+            "sender-1",
+            MessageRole::User,
+            Some("p1"),
+            None,
+            None,
+            MessageType::Text,
+            None,
+            "发给别人",
+        ),
+        "r",
+    );
+    wrong_to.po.to_id = "agent-2".to_string();
+    assert!(!accepts(&a, &wrong_to));
+
+    // thread 两端都有且不等 ⇒ 拒
+    let mut a_thread = a.clone();
+    a_thread.thread_id = Some("thread-a".to_string());
+    let other_thread = rooted(
+        message(
+            "m3",
+            1001,
+            "sender-1",
+            MessageRole::User,
+            Some("p1"),
+            None,
+            Some("thread-b"),
+            MessageType::Text,
+            None,
+            "别的线程",
+        ),
+        "r",
+    );
+    assert!(!accepts(&a_thread, &other_thread));
 }

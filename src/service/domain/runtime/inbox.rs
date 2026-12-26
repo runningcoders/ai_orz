@@ -6,8 +6,12 @@
 //!
 //! 关键约束：
 //! - 收集只读，不改消息状态；`Processed` 由唤醒成功后统一提交；
-//! - `project_id` / `task_id` 是 `Option` **相等**比较（`None` 也是取值），
-//!   不能用「空值跳过过滤」；
+//! - 上下文判据（`accepts` 的 `context_matches`）分三档：
+//!   锚点有 `task_id` → 必须 `project_id` + `task_id` 双相等（同链不豁免）；
+//!   锚点无 `task_id` 但有 `project_id` → **同 root 链**且 `project_id` 相等
+//!   （同 project 但不同链 = 两条消息两个上下文，分开处理）；
+//!   锚点两维皆空 → 只看 root 链，不做 project 过滤（`root_id` 缺省或等于自身
+//!   时即以自身为链根）。不是「`None` 也是取值」的 Option 严格相等；
 //! - `thread_id` 只作否决项：两端都有且不相等才拒绝；
 //! - 合并前提是同一发送者 + 兼容的 `message_type`（锚点仅 `Text`；候选允许
 //!   `Mixed`，它的正文附件引用会被合并进锚点的视觉输入，总张数仍受上限约束）。
@@ -47,10 +51,22 @@ pub struct InboxAnchor {
     pub from_id: String,
     /// 发送方角色
     pub from_role: MessageRole,
-    /// 项目上下文（`None` 表示默认会话，必须同为 `None`）
+    /// 项目上下文（`None` = 锚点无项目上下文）
+    ///
+    /// 与 `task_id` / `root_id` 一起按 [`context_matches`] 分档判定：
+    /// - 有 `task_id` 时严格 `project_id` + `task_id` 双相等（同链不豁免）；
+    /// - 无 `task_id` 有 `project_id` 时：同链 + 同 project；
+    /// - 两维皆空时只看同链。
     pub project_id: Option<String>,
-    /// 任务上下文（`None` 表示未挂任务，必须同为 `None`）
+    /// 任务上下文（`None` = 锚点未挂任务）
+    ///
+    /// `Some` 时必须 `project_id` + `task_id` 双相等（**同链不豁免**）；
+    /// `None` 时按同链 + project 过滤（见 [`context_matches`]）。
     pub task_id: Option<String>,
+    /// 消息链根（`messages.root_id` 原值；`None` 或等于自身时以自身为链根）
+    ///
+    /// 仅用于 `same_chain` / `chain_root`，不是否决项。
+    pub root_id: Option<String>,
     /// 话题键（仅作否决项）
     pub thread_id: Option<String>,
     /// 消息类型（v1 仅 `Text` 允许合并）
@@ -74,6 +90,7 @@ impl InboxAnchor {
             from_role: message.po.from_role,
             project_id: message.po.project_id.clone(),
             task_id: message.po.task_id.clone(),
+            root_id: message.po.root_id.clone(),
             thread_id: message.po.thread_id.clone(),
             message_type: message.po.message_type,
             created_at: message.po.created_at,
@@ -301,6 +318,48 @@ impl InboxState {
     }
 }
 
+/// 锚点所在消息链的链根
+///
+/// - 有 `root_id` 且不是锚点自身 → 用该 root（B-1）；
+/// - `root_id` 为 `None`，或 `root_id == anchor.id`（链首消息 root 指向自身的
+///   常见形态）→ 以锚点自身为链根去试拉（B-2：用户可能直接在锚点上追加
+///   新消息，让它成为一条新链的 root）。
+pub fn chain_root(anchor: &InboxAnchor) -> String {
+    anchor
+        .root_id
+        .clone()
+        .filter(|root| root != &anchor.id)
+        .unwrap_or_else(|| anchor.id.clone())
+}
+
+/// 候选是否与锚点同处一条消息链
+///
+/// 链中成员的 `root_id` 等于链根；链根本身是「第一条消息」（`id == 链根`），
+/// 两条都算同链。
+pub fn same_chain(anchor: &InboxAnchor, candidate: &Message) -> bool {
+    let root = chain_root(anchor);
+    candidate.po.root_id.as_deref() == Some(root.as_str()) || candidate.po.id == root
+}
+
+/// 上下文匹配判据（`accepts` 的上下文项）：按锚点上下文分三档
+///
+/// - **A-2**：锚点有 `task_id` → 必须 `project_id` + `task_id` 双相等（严格；
+///   **同链不豁免**）；
+/// - **A-1**：锚点无 `task_id` 但有 `project_id` → **同 root 链**且
+///   `project_id` 相等（同 project 但不同链 = 两条消息两个上下文，分开处理）；
+///   同链候选带不带 `task_id` 都收；
+/// - **A-3**：锚点两维皆空（无任何上下文）→ 只看 root 链，不做 project 过滤。
+pub fn context_matches(anchor: &InboxAnchor, candidate: &Message) -> bool {
+    let po = &candidate.po;
+    if anchor.task_id.is_some() {
+        po.project_id == anchor.project_id && po.task_id == anchor.task_id
+    } else if anchor.project_id.is_some() {
+        same_chain(anchor, candidate) && po.project_id == anchor.project_id
+    } else {
+        same_chain(anchor, candidate)
+    }
+}
+
 /// 判断候选消息是否允许与锚点合并
 ///
 /// SQL 已过滤大部分条件，这里保留完整判据用于防御与单测覆盖。
@@ -309,8 +368,7 @@ pub fn accepts(anchor: &InboxAnchor, message: &Message) -> bool {
     po.to_id == anchor.agent_id
         && po.from_id == anchor.from_id
         && po.from_role == anchor.from_role
-        && po.project_id == anchor.project_id
-        && po.task_id == anchor.task_id
+        && context_matches(anchor, message)
         && message_type_allows(
             anchor.message_type,
             po.message_type,
@@ -455,12 +513,24 @@ pub(crate) async fn collect_with_dal(
             used_tokens: 0,
         });
     }
-
-    let project_id = anchor
-        .project_id
-        .clone()
-        .unwrap_or_else(|| DEFAULT_CONVERSATION_PROJECT_ID.to_string());
-
+    // 上下文 SQL 粗筛的取值（整个 collect 期间锚点不变）。
+    // 两档与 `context_matches` 同构：
+    // - 有 task ⇒ 原样 project + task 等值（`project_id` 为 None 时用默认会话
+    //   哨兵，SQL 翻 `IS NULL`），不加链条件；
+    // - 无 task ⇒ `project_id` = 锚点原值（None = 不过滤，**不**塞默认会话哨兵）
+    //   + 同链槽 `chain_root`（SQL 为 `AND (root_id = ? OR id = ?)`）。
+    //   task_id_is_null 在两档下都是 false —— 不再要求候选 task 为空。
+    let query_project_id = if anchor.task_id.is_some() {
+        Some(
+            anchor
+                .project_id
+                .clone()
+                .unwrap_or_else(|| DEFAULT_CONVERSATION_PROJECT_ID.to_string()),
+        )
+    } else {
+        anchor.project_id.clone()
+    };
+    let query_chain_root = anchor.task_id.is_none().then(|| chain_root(anchor));
     let mut injected: Vec<InjectedMessage> = Vec::new();
     let mut judged: Vec<String> = Vec::new();
     // 本唤醒内已判定集合：初始为调用方传入的历史，循环内逐批累加，
@@ -485,10 +555,15 @@ pub(crate) async fn collect_with_dal(
             to_id: Some(anchor.agent_id.clone()),
             from_id: Some(anchor.from_id.clone()),
             from_role: Some(anchor.from_role),
-            // None → 哨兵值，SQL 侧翻译为 `IS NULL`
-            project_id: Some(project_id.clone()),
+            // 有 task 严格档：project 等值（None → 默认会话哨兵，SQL 翻 IS NULL）；
+            // 无 task 档：project 原值（None = 不过滤）
+            project_id: query_project_id.clone(),
             task_id: anchor.task_id.clone(),
-            task_id_is_null: anchor.task_id.is_none(),
+            // 两档都为 false：有 task 时 task_id 是 Some（等值）；
+            // 无 task 时不再要求候选 task 为空（同链候选带 task 也收）
+            task_id_is_null: false,
+            // 无 task 档：同链槽（SQL 只做粗筛，最终判据仍是 `accepts`）
+            chain_root: query_chain_root.clone(),
             file_type_is_null: true,
             // thread_id 只作否决项：SQL 侧放行 NULL 或同线程，
             // 避免其他线程的消息先占满 limit、把合法消息挤出本批

@@ -700,6 +700,15 @@ fn push_query_filters<'args>(
     if let Some(project_id) = &query.project_id {
         push_project_filter(builder, "project_id", project_id);
     }
+    // 消息链根槽：`AND (root_id = ? OR id = ?)`（链根消息自身 root_id 常指向自己或为空）
+    if let Some(chain_root) = &query.chain_root {
+        builder
+            .push(" AND (root_id = ")
+            .push_bind(chain_root.clone())
+            .push(" OR id = ")
+            .push_bind(chain_root.clone())
+            .push(")");
+    }
     // 批量项目去重：一次 IN 查询替代逐项目查询（N+1 → 1）。
     // 空 vec 与现有 IN 语义一致：跳过该条件（视为不过滤）。
     if let Some(project_ids) = &query.project_ids
