@@ -74,12 +74,22 @@ impl Consumer for FocusLiveConsumer {
             return Ok(());
         };
 
+        // 聚合流是 N 个 Agent 混流，前端必须按顶层 `agent_id` 分流：走 `/entry/agent_id`
+        // 兜底的那些事件顶层没有该字段 —— 序列化前补一次（已有顶层值则不覆盖）。
+        if event.get("agent_id").and_then(Value::as_str).is_none()
+            && let Some(obj) = event.as_object_mut()
+        {
+            obj.insert("agent_id".to_string(), Value::String(agent_id.clone()));
+        }
+
         sanitize_for_client(&mut event);
 
         // 已是 JSON：直接序列化一次字符串转发，避免反复解析 / 重排字段
         let json = serde_json::to_string(&event)
             .map_err(|e| common::error::Error::internal(format!("focus live serialize: {e}")))?;
-        crate::pkg::focus_live::publish(&agent_id, json);
+        crate::pkg::focus_live::publish(&agent_id, json.clone());
+        // 聚合通道（订阅即全量）：同一份已脱敏 JSON 再落一路；不在此处按 kind 过滤
+        crate::pkg::focus_live::publish_all(json);
         Ok(())
     }
 }
@@ -145,5 +155,93 @@ fn redact_text_field(slot: Option<&mut Value>) {
     };
     if let Cow::Owned(redacted) = common::redaction::redact_text(text) {
         *value = Value::String(redacted);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 走 `/entry/agent_id` 兜底的事件：顶层没有 `agent_id`
+    fn tool_entry_event() -> Value {
+        serde_json::json!({
+            "kind": "tool.executed",
+            "organization_id": "org-1",
+            "user_id": "user-1",
+            "model_provider_id": "mp-1",
+            "model_name": "model-1",
+            "entry": {
+                "agent_id": "agent-fallback-live-all-test",
+                "metadata": { "caller_location": "src/x.rs:1" },
+                "input": { "q": "hi" },
+            },
+        })
+    }
+
+    #[tokio::test]
+    async fn on_event_backfills_top_level_agent_id_for_aggregate_stream() {
+        let _guard = crate::pkg::focus_live::all_channel_test_lock().lock().await;
+        crate::pkg::storage::test_support::init_for_test().await;
+        crate::pkg::focus_live::reset_all_channel_for_test();
+
+        let mut aggregate_rx = crate::pkg::focus_live::subscribe_all();
+        let mut per_agent_rx = crate::pkg::focus_live::subscribe("agent-fallback-live-all-test");
+
+        FocusLiveConsumer::new()
+            .on_event(RequestContext::new_system(), tool_entry_event())
+            .await
+            .expect("on_event 不应失败");
+
+        let aggregate_payload = aggregate_rx.try_recv().expect("聚合通道应收到事件");
+        let aggregate: Value =
+            serde_json::from_str(&aggregate_payload).expect("payload 应是合法 JSON");
+        assert_eq!(
+            aggregate["agent_id"], "agent-fallback-live-all-test",
+            "聚合流每条 payload 顶层必有 agent_id（/entry/agent_id 兜底场景已补齐）"
+        );
+        // 脱敏未被绕开：复用同一份 sanitize_for_client 的输出
+        assert!(aggregate.get("organization_id").is_none());
+        assert!(aggregate.get("user_id").is_none());
+        assert!(aggregate.get("model_provider_id").is_none());
+        assert!(aggregate.get("model_name").is_none());
+        assert!(aggregate.pointer("/entry/metadata").is_none());
+        // 双写：per-agent 通道收到同一份字符串
+        assert_eq!(
+            per_agent_rx.try_recv().expect("per-agent 通道应收到事件"),
+            aggregate_payload
+        );
+    }
+
+    #[tokio::test]
+    async fn on_event_keeps_existing_top_level_agent_id() {
+        let _guard = crate::pkg::focus_live::all_channel_test_lock().lock().await;
+        crate::pkg::storage::test_support::init_for_test().await;
+        crate::pkg::focus_live::reset_all_channel_for_test();
+
+        let mut aggregate_rx = crate::pkg::focus_live::subscribe_all();
+        let mut per_agent_rx = crate::pkg::focus_live::subscribe("agent-top-live-all-test");
+
+        let event = serde_json::json!({
+            "agent_id": "agent-top-live-all-test",
+            "kind": "think.output",
+            "content": "hello",
+            "entry": { "agent_id": "entry-agent-other" },
+        });
+        FocusLiveConsumer::new()
+            .on_event(RequestContext::new_system(), event)
+            .await
+            .expect("on_event 不应失败");
+
+        let aggregate_payload = aggregate_rx.try_recv().expect("聚合通道应收到事件");
+        let aggregate: Value =
+            serde_json::from_str(&aggregate_payload).expect("payload 应是合法 JSON");
+        assert_eq!(
+            aggregate["agent_id"], "agent-top-live-all-test",
+            "已有顶层 agent_id 不应被覆盖"
+        );
+        assert_eq!(
+            per_agent_rx.try_recv().expect("per-agent 通道应收到事件"),
+            aggregate_payload
+        );
     }
 }
