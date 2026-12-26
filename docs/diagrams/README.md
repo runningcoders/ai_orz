@@ -2719,3 +2719,51 @@ frontend 几何：`properCrossings=0 / resolvedCrossovers=1 / maxBends=3 / route
 **未做人眼视觉复核**：以上结论全部来自自动几何度量与门禁 exit code。
 
 **既有腐坏登记（复测）**：20 张中 19 张未刷的 evidence `revision` 都不在本分支（距 HEAD 15~33 批，属既有，非本批引入），只有 ontology / search 在 origin/main 祖先链上（`46e93b03`）。本轮刷的 messaging `revision` 指到 `9e512f59`（本分支 HEAD 的注释对齐笔，push 后在远端）。未刷的 19 张 `dist_to_head`（`git rev-list --count <rev>..HEAD` 实测）：a2a/org-federation/testing 33、ontology/search 26、infra/stats 22、memory 21、architecture 20、schedule/task-project 18、tool-context/tools 17、data-model 15、think-path 14、frontend/reflex/voice-call 11、aop 10。
+
+### 2026-12-26 解冲突轮（merge origin/main 并集：messaging 重渲染为并集 19 卡，revision → `e02e2dab`）
+
+**判图基数**：`git diff --name-only origin/main...HEAD` = **30 条路径**（与并集前同口径，30 条 = PR #42 全量）；本轮 git 笔 = merge commit `e02e2dab`（把 `origin/main` = `acd55066`「消息上下文三期 (#40)」并入 `dev/backend-p2puser-closure`，8 个冲突文件按**并集**解：`docs/ARCHITECTURE.md`×2 块、`docs/articles/README.md`、`docs/diagrams/README.md`×3 块、`docs/diagrams/ai-orz-messaging.html`×2 块、`docs/index.html`、`docs/modules/04-对话与消息/C-知识/消息渠道管理.md`、`docs/modules/INDEX.{json,md}`（wiki-index 重生成，不手工消解））。与 20 张图 HTML `archify-source-evidence-data` 的 `nodes{}` 求交得 per-图 touched（下表）。**逐图重判全部 20 张、不继承上轮结论。**
+
+| 图 | touched | 命中节点 → 路径 | 档位 | 理由 |
+|---|---|---|---|---|
+| ai-orz-messaging.html | 1 | delivery←`src/service/domain/message/delivery.rs` | **真需刷** | 两线并集：把 PR #40 的「消息上下文三期」卡（第 19 张）+ 三期 subtitle 段并入本分支已交付的「三级归属 + 私聊绑用户 + 出站 p2p 定向」版（18 卡）⇒ 并集 19 卡；`deliver` 视图 note 合并两线（139 字符 ≤140）；revision 归一到 merge commit `e02e2dab`。 |
+| 其余 19 张 | 0 | — | 不刷 | 本批 merge 的语义增量只在消息域（#40 = 链根 trigger 继承 / 知会·框架直发 reply_to 锚 / 发消息工具上下文兜底；#42 = 私聊绑用户 + 三级归属 + 出站 p2p 定向），不触及其承载域：a2a（协议面零改）/ aop（帧 & 消费者注册零改）/ architecture（容器与主链路零改）/ data-model（#42 是加列迁移，非表形级重写，且 12-20 起该图九表本就不含会话子表）/ frontend（#42 前端只改渠道详情页会话表，不在该图 nodes 集内）/ infra（打包配置零改）/ memory / ontology / org-federation / reflex / schedule / search / stats / task-project / testing（五道门禁判据零改）/ think-path / tool-context / tools / voice-call（零改）。revision 距 HEAD 14~37 批（见腐坏登记） |
+
+**改动明细（语义增量 = 两线并集；组件 / 连线 / 视图数零变更）**
+- **messaging**（18 → **19 卡**，+1；组件 19 / 连线 21 / 视图 3 不变）：
+  - 基线 = r70（18 卡：三级归属 + 第 14 卡 items 10→11 私聊绑用户 + deliver note 122 字）
+  - `meta.subtitle` = r70 subtitle + r69 的「· 消息上下文三期（2026-12-26）：…」段（两线段都保留）
+  - **新增第 19 张卡**（取自 r69）：「消息上下文三期：链根 trigger 继承 + 知会/框架直发 reply_to 锚（2026-12-26 新增）」6 条
+  - `deliver` 视图 note 合并两线（139 字符，≤140）：「builder 构造消息、delivery 推送；出站群目标五层 + 无群目标时 p2p 定向（user_id 会话绑定直发）；无 reply_to 时链根从 trigger 继承；知会/直发补 reply_to 锚；Agent↔Agent 在 send_to_agent 投影」
+  - `meta.repository.revision` → `e02e2dab18d50f71a7ba2e73ef2d618eb3a14ae0`（本轮 merge commit，已存在）
+
+**几何指标与基线逐项对照（新产物 vs 旧产物，逐项相等）**
+| 指标 | messaging 旧 → 新 |
+|---|---|
+| properCrossings | 0 → 0 |
+| maxBends | 2 → 2 |
+| routesOverSuggestedBends | 0 → 0 |
+| maxStretch | 1 → 1 |
+| minSegmentPx | 55 → 55 |
+| minInteriorSegmentPx | 157 → 157 |
+| ambiguousCorridors | 0 → 0 |
+| desktopReadabilityIssues | 0 → 0 |
+| minProjectedNodeTextPx | 6.2521008403361344 → 6.2521008403361344 |
+
+逐项相等 ⇒ 并集零几何代价（组件坐标 / 连线逐项沿用 r70 基）。体积：894,826 → **900,563** B（sha256 前 16 位 `d78148d7dacd10a3`；旧 `11cfb099fa9226b1`）。
+
+**母本对齐（实测）**
+- r71 母本 = r70 为基 + r69 第 19 卡 + r69 三期 subtitle 段 + note 合并（两线差集逐字段核对：components / connections 逐项相等）。新母本存 `diagrams-sync-r71/messaging/{candidate.json, candidate.orig.json, fin1.html, fin1/, fin2.html, fin2/}`。
+
+**门禁（本地实测 exit code）**
+- `archify validate architecture <candidate.json> --repo-root` → ok=true（9 artifact checks；composition showcase: 0 errors, 0 warnings）
+- `archify finalize architecture <candidate.json> <fin1.html> --browser-check --out-dir diagrams-sync-r71/messaging/fin1 --repo-root --json` → ok=true / gates: validate pass · deliver pass · check pass · browser-check pass / diagnostics = 0（fin1 与 fin2 同 sha）
+- 装产物后 `archify check docs/diagrams/ai-orz-messaging.html --json` → ok=true（几何如上表）
+- `docs/diagrams/*.json` 收据实测 **0**
+- `./scripts/check.sh docs-lint` → 731 files, 0 violations；`python3 tools/wiki_index.py --check` → OK（688 篇 / 15 模块）
+
+**入口三处已同步**（随 merge 解冲突一并落）：`docs/diagrams/README.md`（messaging 清单行并集 + 本节）、`docs/ARCHITECTURE.md`（导航行 + 图清单表行）、`docs/index.html`（messaging 卡片 desc）。另：`docs/modules/04-对话与消息/C-知识/消息渠道管理.md` 两条线 5 条 bullet 并集（HEAD 私聊绑用户 + 三级归属；main 链根 trigger 继承 / 知会·框架直发 / 发消息工具上下文兜底）。
+
+**未做人眼视觉复核**：以上结论全部来自自动几何度量与门禁 exit code。
+
+**既有腐坏登记（复测）**：20 张中 19 张未刷的 evidence `revision` 不在 `origin/main` 祖先链上（既有，非本批引入；只有 ontology / search 在链上 `46e93b03`）。本轮刷的 messaging `revision` 指到 `e02e2dab`（本轮 merge commit，push 后在远端）。未刷的 19 张 `dist_to_head`（`git rev-list --count <rev>..HEAD` 实测）：a2a/org-federation/testing 37、ontology/search 30、infra/stats 26、memory 25、architecture 24、schedule/task-project 22、tool-context/tools 21、data-model 19、think-path 18、frontend/reflex/voice-call 15、aop 14。
