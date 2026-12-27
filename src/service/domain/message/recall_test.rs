@@ -271,3 +271,34 @@ async fn test_recall_processed_message_is_noop(pool: SqlitePool) {
         "no-op 分支不得改动状态"
     );
 }
+
+/// 已取消（`Cancelled`）的消息撤回是 **no-op**（`not_recallable`），不得报 error
+///
+/// `Cancelled` 是终态：它已经是「照常展示」的结局，撤回（= 不展示）没有意义，
+/// 且不得被撤回改写成 `Recalled`（那会把取消痕迹抹成撤回）。与 `Processed` 同桶。
+#[sqlx::test]
+async fn test_recall_cancelled_message_is_noop(pool: SqlitePool) {
+    let (domain, ctx) = init_test_env(pool);
+    let message_id = seed_incoming_message(&domain, &ctx, "admin", MessageRole::User).await;
+
+    crate::service::dal::message::dal()
+        .update_status(ctx.clone(), &message_id, MessageStatus::Cancelled)
+        .await
+        .unwrap();
+
+    let outcome = domain
+        .recall_message(ctx.clone(), &message_id, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome,
+        RecallOutcome::NotRecallable {
+            status: MessageStatus::Cancelled
+        }
+    );
+    assert_eq!(
+        raw_status(&ctx, &message_id).await,
+        Some(MessageStatus::Cancelled),
+        "no-op 分支不得把已取消改写成已撤回"
+    );
+}

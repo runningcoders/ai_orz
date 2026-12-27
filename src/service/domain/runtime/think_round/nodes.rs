@@ -11,7 +11,7 @@ use super::deps::RoundDeps;
 use super::state::{OutputKind, RoundState, pending_tool_trace, tool_result_preview};
 use crate::models::cortex_types::{ChatMessage, ThinkResult};
 use crate::models::events::ThinkRoundEvent;
-use crate::pkg::agent_runtime_state::AgentRuntimeStateManager;
+use crate::pkg::agent_runtime_state::{AgentRuntimeStateManager, race_cancel};
 use crate::pkg::request_context::RequestContext;
 use crate::pkg::think_path::{
     ActivationBudget, NodeId, NodeOutcome, NodeSignal, PhaseId, ThinkBus, ThinkNode,
@@ -197,9 +197,27 @@ async fn run_poll_round(deps: &Arc<RoundDeps>) -> Result<NodeOutcome> {
     // 优先用 Agent 携带的 Brain（日后绑定自己的小脑时链路自动跟随）；
     // Agent 尚未装配时退回本轮已唤醒的 Brain，二者通常同源。
     let brain = deps.agent.brain.as_ref().unwrap_or(&deps.brain);
-    let outcome = runtime
-        .inbox_collect(&deps.ctx, &judge_ctx, Some(brain))
-        .await?;
+    // 小脑判定 await（inbox 收集内部会调 dal.decide）同样与取消竞争：
+    // 取消赢 → 与轮首 / LLM await 同一出口（ThinkLoopResult::Cancelled → SIGNAL_CANCELLED）。
+    // 注意：取消只抢占「等待」，不中断已经派出去的调用（工具执行归 T2）。
+    let mut cancel_watch = deps.think_runtime.as_ref().map(|tr| tr.cancel_watch());
+    let collect_fut = runtime.inbox_collect(&deps.ctx, &judge_ctx, Some(brain));
+    let Some(collected) = race_cancel(cancel_watch.as_mut(), collect_fut).await else {
+        log_info!(
+            &deps.ctx,
+            "think_loop",
+            "cancel signal won during inbox collect await at round={}, exiting loop",
+            deps.wake_rounds(rounds_started)
+        );
+        let mut state = lock(&deps.state)?;
+        let messages = std::mem::take(&mut state.messages);
+        state.result = Some(ThinkLoopResult::Cancelled {
+            messages,
+            total_rounds: deps.wake_round_index(rounds_started),
+        });
+        return Ok(NodeSignal::Yield(SIGNAL_CANCELLED.to_string()).into());
+    };
+    let outcome = collected?;
 
     // 先回写本批已判定 ID + 扣减实际用量：即便本批没有可注入消息，也要让下批
     // 扫描窗口后移。被拒的候选不会被游标越过，不回写就会每批重扫同一批头部、
@@ -471,19 +489,37 @@ async fn run_think(deps: &Arc<RoundDeps>) -> Result<NodeOutcome> {
     // （如按上下文长度/重试次数收敛强度），只需在这里产出不同的参数。
     let round_call_options = d.call_options.clone();
     let round_start = std::time::Instant::now();
+    // 取消信号订阅（watch 通道）：本轮 LLM await 与 取消 竞争 —— 取消赢立即退出，
+    // 不再等本轮模型调用跑完（旧口径「轮次边界才生效」已废除）。
+    // think_runtime 为 None（无信号源）时 race_cancel 退化为直接 await，行为不变。
+    let mut cancel_watch = d.think_runtime.as_ref().map(|tr| tr.cancel_watch());
     let result = loop {
-        match d
-            .domain
-            .brain_dal()
-            .think(
-                ctx.clone(),
-                &d.brain,
-                &messages,
-                &d.tool_descriptors,
-                &round_call_options,
-            )
-            .await
-        {
+        let think_fut = d.domain.brain_dal().think(
+            ctx.clone(),
+            &d.brain,
+            &messages,
+            &d.tool_descriptors,
+            &round_call_options,
+        );
+        let raced = race_cancel(cancel_watch.as_mut(), think_fut).await;
+        let Some(call_result) = raced else {
+            // 取消赢（biased：两路同时就绪时取消优先）→ 走 ThinkLoopResult::Cancelled
+            // 链路，**不得**做成普通 Err —— 否则 consumer:1028 会把本轮当失败 nack 重投。
+            log_info!(
+                &ctx,
+                "think_loop",
+                "cancel signal won during LLM await at round={}, exiting loop",
+                d.wake_rounds(round)
+            );
+            let mut state = lock(&d.state)?;
+            state.llm_consecutive_errors = llm_consecutive_errors;
+            state.result = Some(ThinkLoopResult::Cancelled {
+                messages,
+                total_rounds: d.wake_rounds(round),
+            });
+            return Ok(NodeSignal::Yield(SIGNAL_CANCELLED.to_string()).into());
+        };
+        match call_result {
             Ok(result) => {
                 llm_consecutive_errors = 0;
                 break result;
@@ -720,6 +756,28 @@ fn reflex_tool_ctx(ctx: &RequestContext, scene: ThinkingScene) -> RequestContext
     ctx.to_builder().match_vars(artifact.match_vars).build()
 }
 
+/// dispatch 的取消出口：回填轨迹 → `ThinkLoopResult::Cancelled` → `SIGNAL_CANCELLED`
+///
+/// 调用前 `messages` / `trace_tool_calls` 已从 `RoundState` 取出（dispatch 开头
+/// `std::mem::take`）；这里把它们原样带回结果。`total_rounds` 取 `wake_rounds(round)`
+/// （1 基 · 已开始轮次数），与 run_think 的 LLM-await 取消分支同口径。
+fn dispatch_cancelled(
+    d: &Arc<RoundDeps>,
+    messages: Vec<ChatMessage>,
+    trace_tool_calls: Vec<crate::service::domain::runtime::think_trace::ThinkTraceToolCall>,
+    round: usize,
+) -> Result<NodeOutcome> {
+    let mut state = lock(&d.state)?;
+    if let Some(trace_round) = state.trace_rounds.last_mut() {
+        trace_round.tool_calls = trace_tool_calls;
+    }
+    state.result = Some(ThinkLoopResult::Cancelled {
+        messages,
+        total_rounds: d.wake_rounds(round),
+    });
+    Ok(NodeSignal::Yield(SIGNAL_CANCELLED.to_string()).into())
+}
+
 /// 执行本轮工具调用，并完成进度快照 / 事件 / 疲劳提示 / 运行时快照
 async fn run_dispatch(deps: &Arc<RoundDeps>) -> Result<NodeOutcome> {
     let d = deps;
@@ -766,6 +824,12 @@ async fn run_dispatch(deps: &Arc<RoundDeps>) -> Result<NodeOutcome> {
     let tc_count = pending_tool_calls.len();
     // 进度快照统计的是「尝试过哪些工具」：执行失败与工具不存在同样要计入
     let mut round_tool_names: Vec<String> = Vec::with_capacity(tc_count);
+
+    // 取消信号订阅（watch 通道）：每个工具的 await 与「取消」竞争 —— 取消赢立即
+    // 退出，不再等工具返回（**不 kill 进程**：shell_exec 没有 kill_on_drop，drop 掉
+    // future 只是放弃等待，子进程继续跑）。think_runtime 为 None（无信号源）时
+    // race_cancel 退化为直接 await，行为不变。
+    let mut cancel_watch = d.think_runtime.as_ref().map(|tr| tr.cancel_watch());
 
     for (trace_idx, tc) in pending_tool_calls.into_iter().enumerate() {
         // 沉淀/压缩场景：拦截对 settle_memory 的递归调用。
@@ -861,17 +925,84 @@ async fn run_dispatch(deps: &Arc<RoundDeps>) -> Result<NodeOutcome> {
                     );
                     continue;
                 }
+                // 取消信号已到（上一工具返回后 / 两工具之间）：本轮剩余工具不再发起。
+                // 轮首检查（run_think 开头）只在每轮起点生效，同一轮里的第二个工具
+                // 要靠这里兜住 —— 取消后不再产生新的工具副作用。
+                if d.think_runtime.as_ref().is_some_and(|tr| tr.is_cancelled()) {
+                    log_info!(
+                        &ctx,
+                        "think_loop",
+                        "cancel signal detected before tool={} at round={}, skipping remaining tools",
+                        tc.name,
+                        d.wake_rounds(round)
+                    );
+                    return dispatch_cancelled(d, messages, trace_tool_calls, round);
+                }
                 let tool_ctx = reflex_tool_ctx(&ctx, d.scene);
-                let call_result = match tool.po.control_mode {
-                    common::enums::tool::ControlMode::Auto => {
-                        d.domain.call_tool(tool_ctx, tool, tc.arguments).await
-                    }
-                    common::enums::tool::ControlMode::Manual => {
-                        d.domain
-                            .dispatch_manual_tool(tool_ctx, tool, tc.arguments)
-                            .await
+                // 预分配 call_id：in-flight 行动槽必须在进入 await **之前** 就能写出
+                // call_id（取消时按它精确过滤进程 registry —— shell_exec 的进程条目
+                // 用的就是 ctx.tool_call_id()）。`tool_call_id_preallocated` 标记让
+                // DAO 跳过「业务指定 call_id」的幂等查重（全新 UUID 必不命中，
+                // 查一次只是白扫 sidecar 索引）。
+                let call_id = common::new_id!(ToolCall);
+                let tool_ctx = tool_ctx
+                    .to_builder()
+                    .tool_call_id(call_id.clone())
+                    .tool_call_id_preallocated(true)
+                    .build();
+                // 进 await 前写 in-flight 行动槽：record_round 在整轮 dispatch 完才写，
+                // 中途取消读不到「当前行动」，只能提前写。
+                if let Some(tr) = d.think_runtime.as_ref() {
+                    tr.set_in_flight(crate::pkg::agent_runtime_state::InFlightAction {
+                        call_id: call_id.clone(),
+                        tool_name: tc.name.clone(),
+                        args_preview: super::state::tool_arguments_preview(&tc.arguments),
+                        started_at: common::constants::utils::current_timestamp_ms() as u64,
+                    });
+                }
+                let call_future = async {
+                    match tool.po.control_mode {
+                        common::enums::tool::ControlMode::Auto => {
+                            d.domain.call_tool(tool_ctx, tool, tc.arguments).await
+                        }
+                        common::enums::tool::ControlMode::Manual => {
+                            d.domain
+                                .dispatch_manual_tool(tool_ctx, tool, tc.arguments)
+                                .await
+                        }
                     }
                 };
+                let raced = race_cancel(cancel_watch.as_mut(), call_future).await;
+                let Some(call_result) = raced else {
+                    // 取消赢（biased：两路同时就绪时取消优先）→ **不 kill 进程**：
+                    // shell_exec 没有 kill_on_drop，drop 掉 future 只是放弃等待，
+                    // 子进程继续跑（registry 仍 Running，shell_status / shell_kill
+                    // 可用；退出后由 refresh 探活补 mark_exited）。in-flight 槽**不清**：
+                    // 留给 consolidate 的取消提示消息读。
+                    log_info!(
+                        &ctx,
+                        "think_loop",
+                        "cancel signal won during tool await at round={}, tool={} (call_id={}), exiting loop without killing process",
+                        d.wake_rounds(round),
+                        tc.name,
+                        call_id
+                    );
+                    mark_trace_tool(
+                        &mut trace_tool_calls,
+                        trace_idx,
+                        Some(call_id.clone()),
+                        "cancelled",
+                        Some(
+                            "已取消：未等待该工具返回；进程未终止（可用 shell_status / shell_kill 管理）"
+                                .to_string(),
+                        ),
+                    );
+                    return dispatch_cancelled(d, messages, trace_tool_calls, round);
+                };
+                // 工具已返回：清 in-flight 槽（按 call_id 条件清，只清自己那条）
+                if let Some(tr) = d.think_runtime.as_ref() {
+                    tr.clear_in_flight(&call_id);
+                }
                 match call_result {
                     Ok(result) => {
                         // call_id 是 think trace → tool_tracing 的关联键

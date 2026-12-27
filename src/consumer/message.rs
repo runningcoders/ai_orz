@@ -289,20 +289,25 @@ impl MessageConsumer {
             return Ok(());
         }
 
-        // 幂等守卫：已处理完成的消息不再唤醒 Agent。
+        // 终态守卫：已到终态的消息不再唤醒 Agent。
         //
         // 存在的必要：消息状态是**权威的待办记录**，同一 message_id 的事件可能被
         // 投递多次 —— ① AOP nack 重投；② `scheduler::handle_pending_notification_redelivery`
         // 对「滞留 Pending」的跟进类通知做定时补投（老事件可能仍在队列里等门闩）。
         // 没有这道守卫，补投会变成「同一通知唤醒 Owner 两次」，正文里的
         // 「请先核对是否已处理」根本来不及起作用。
-        if message.po.status == MessageStatus::Processed {
+        //
+        // 判据用 `is_terminal()` 而非只认 `Processed`：`Cancelled`（用户取消唤醒）
+        // 同样是终态 —— 取消后重开靠**用户新消息**，不是靠这条已经收场的消息被重投
+        // 再唤醒一次。（`Recalled` 已被上面那条专用守卫提前拦掉，这里不会再进来。）
+        if message.po.status.is_terminal() {
             log_debug!(
                 &ctx,
                 "message_idempotent",
                 message_id = %message.po.id,
+                status = ?message.po.status,
                 agent_id = %message.po.to_id,
-                "消息已处理完成（status=Processed），重复投递跳过唤醒"
+                "消息已到终态（status=Cancelled/Processed），重复投递跳过唤醒"
             );
             return Ok(());
         }
@@ -1079,43 +1084,14 @@ impl MessageConsumer {
             agent_id,
             awaken_result.trace_ids
         );
-
-        // 本轮唤醒真正跑完：触发消息 + 吸收的补充消息一起置 Processed。
-        // 取消的唤醒不提交，保持未消费让它们各自触发后续唤醒。
-        if awaken_result.cancelled {
-            log_info!(
-                &ctx,
-                "handle_agent_message",
-                "wake cancelled, message stays unprocessed: absorbed={}",
-                awaken_result.injected_ids.len()
-            );
-        } else {
-            let mut processed_ids = awaken_result.injected_ids.clone();
-            processed_ids.push(message.po.id.clone());
-            match self
-                .message_domain
-                .management()
-                .update_status_batch(ctx.clone(), &processed_ids, MessageStatus::Processed)
-                .await
-            {
-                Ok(updated) => log_info!(
-                    &ctx,
-                    "handle_agent_message",
-                    "wake completed, messages committed: updated={}, total={}",
-                    updated,
-                    processed_ids.len()
-                ),
-                // 整批失败时全部保持原状态：后续会各自作为独立唤醒处理，
-                // 未提交成功也不会丢消息，幂等守卫会跳过已处理的消息。
-                Err(e) => log_warn!(
-                    &ctx,
-                    "handle_agent_message",
-                    "唤醒完成消息批量置 Processed 失败: count={}, error={}",
-                    processed_ids.len(),
-                    e
-                ),
-            }
-        }
+        // 本轮唤醒结束：触发消息 + 吸收的补充消息一起落终态。
+        self.commit_wake_outcome(
+            &ctx,
+            &message.po.id,
+            awaken_result.cancelled,
+            &awaken_result.injected_ids,
+        )
+        .await;
 
         // =============== 关键：Framework 主动把 Final 文本转为"对等回复" ===============
         //
@@ -1593,6 +1569,58 @@ impl MessageConsumer {
         }
 
         Ok(())
+    }
+
+    /// 唤醒结束后的状态提交：触发消息 + 本轮吸收的补充消息一起落终态
+    ///
+    /// - 正常跑完 → `Processed`
+    /// - 用户取消 → `Cancelled`（终态·照常展示；≠ `Recalled` 的「不展示、不再处理」）
+    ///
+    /// ⚠️ 取消**不再**「保持 Pending」：那等于「用户刚喊停，这批消息马上被各自的事件
+    /// 再唤醒一轮」——取消变成「过一会儿照样跑」。取消后要重开，靠用户发**新消息**。
+    ///
+    /// 两条路径共用同一次 `update_status_batch`（同语义收敛到一处，避免两处漂移）。
+    /// 写库失败不阻塞（只记 warn）：整批保持原状态、不丢消息 —— 未提交成功的
+    /// 会被各自事件再唤醒一次，消费入口的终态守卫会跳过已到终态的消息。
+    async fn commit_wake_outcome(
+        &self,
+        ctx: &RequestContext,
+        anchor_message_id: &str,
+        cancelled: bool,
+        injected_ids: &[String],
+    ) {
+        let committed_status = if cancelled {
+            MessageStatus::Cancelled
+        } else {
+            MessageStatus::Processed
+        };
+        let mut committed_ids = injected_ids.to_vec();
+        committed_ids.push(anchor_message_id.to_string());
+        match self
+            .message_domain
+            .management()
+            .update_status_batch(ctx.clone(), &committed_ids, committed_status)
+            .await
+        {
+            Ok(updated) => log_info!(
+                ctx,
+                "handle_agent_message",
+                "wake finished, messages committed: status={:?}, updated={}, total={}, cancelled={}",
+                committed_status,
+                updated,
+                committed_ids.len(),
+                cancelled
+            ),
+            // 已知残留：取消路径上「已取消」痕迹可能因这一次写库失败而缺失（只记 warn，不阻塞）。
+            Err(e) => log_warn!(
+                ctx,
+                "handle_agent_message",
+                "唤醒结束消息批量置 {:?} 失败: count={}, error={}",
+                committed_status,
+                committed_ids.len(),
+                e
+            ),
+        }
     }
 
     /// 组装唤醒门闩的判定输入（事实收敛点：策略侧零查库）
@@ -2397,6 +2425,10 @@ fn resolve_profile_user_id(
         .filter(|id| !id.is_empty())
         .map(|id| id.to_string())
 }
+
+#[cfg(test)]
+#[path = "message_cancel_status_tests.rs"]
+mod cancel_status_tests;
 
 #[cfg(test)]
 #[path = "message_can_dequeue_tests.rs"]

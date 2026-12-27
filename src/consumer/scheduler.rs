@@ -804,7 +804,8 @@ impl CronTriggerConsumer {
     ///   而 `TaskAssignment` 有 `dispatch_ready_successors` 这个更精确的补发方。
     ///
     /// 重投复用 `MessageDal::republish_created`（与首次投递共用事件构造点），
-    /// 消费侧还有 `status == Processed` 幂等守卫兜底，故即便队列判重漏掉也安全。
+    /// 消费侧还有终态幂等守卫兜底（`is_terminal()`：`Processed` / `Recalled` / `Cancelled`），
+    /// 故即便队列判重漏掉也安全。
     async fn handle_pending_notification_redelivery(&self) -> Result<ExecOutcome> {
         use crate::service::domain::message::domain as message_domain;
 

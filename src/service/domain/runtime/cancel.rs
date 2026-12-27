@@ -1,9 +1,12 @@
 //! Runtime Cancel Thinking - 取消思考编排
 //!
-//! 「取消思考」是**信号语义**：向目标 Agent 的思考运行时翻 `cancel_flag`，使其在
-//! **当前轮次边界**退出（不抢占正在进行的 LLM 调用）。它与消息域的「撤回」
-//! （**状态语义**，`messages.status = Recalled`）正交：撤回决定「这条消息还要不要
-//! 处理」，本工具决定「现在这一轮停不停」。撤回一条**在飞**消息时，内部就是用本原语。
+//! 「取消思考」是**信号语义**：向目标 Agent 的思考运行时翻 `cancel_flag` 并广播
+//! watch 取消信号，使**在飞的 await 点立即被抢占**（`select!` 竞争：大脑 think、
+//! 小脑判定）——取消不再等到轮次边界才生效；轮首的 `is_cancelled()` 检查与
+//! `user_cancel` 策略保留作幂等兜底（两条路汇到同一 `ThinkLoopResult::Cancelled`）。
+//! 它与消息域的「撤回」（**状态语义**，`messages.status = Recalled`）正交：撤回决定
+//! 「这条消息还要不要处理」，本工具决定「现在这一轮停不停」。撤回一条**在飞**消息时，
+//! 内部就是用本原语。
 //!
 //! 权限取向：本工具**刻意只做存在性校验、不设关系门**，与既有跨 Agent 工具
 //! （`send_message_to_agent` / `send_task_assignment_message`）保持一致——Agent 工具面
@@ -32,7 +35,7 @@ use common::error::{Result, err};
 /// 操作失败而反复重试。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CancelOutcome {
-    /// 目标 Agent 正在思考，取消信号已投递（在当前轮次边界生效）
+    /// 目标 Agent 正在思考，取消信号已投递（在飞的 await 点会被立即抢占）
     Cancelled,
     /// 目标 Agent 存在，但当前未在思考 → 幂等 no-op，**不是错误**
     NotThinking,
@@ -63,8 +66,9 @@ impl RuntimeDomainImpl {
             return Err(err!(NotFound, "Agent {} 不存在", agent_id));
         }
 
-        // ② 投递取消信号：内存标志，**轮次边界**生效 —— 不抢占正在进行的 LLM 调用，
-        //    因此不要向用户承诺「已经立刻停住了」。
+        // ② 投递取消信号：`cancel()` 同步翻 AtomicBool（快照读）并广播 watch ——
+        //    在飞的 LLM / 小脑 await 由 `select!` 竞争立即抢占（`race_cancel`）。
+        //    注意：被抢占用的是「我们不再等它」，已派出去的工具调用不会被中断（T2 口径）。
         let cancelled = AgentRuntimeStateManager::global().cancel_thinking(agent_id);
 
         log_info!(
@@ -72,7 +76,7 @@ impl RuntimeDomainImpl {
             "cancel_thinking",
             agent_id = %agent_id,
             cancelled = cancelled,
-            "取消思考信号已投递（在轮次边界生效）"
+            "取消思考信号已投递（在飞 await 点即时竞争，取消赢则走 Cancelled 终态）"
         );
 
         Ok(if cancelled {

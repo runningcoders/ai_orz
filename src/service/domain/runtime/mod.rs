@@ -61,8 +61,9 @@ pub trait RuntimeDomain: Send + Sync + Debug {
 
     /// 取消 Agent 思考（Domain 单点：存在性校验 + 信号投递）
     ///
-    /// 返回 `Cancelled` 表示取消信号已投递（在**当前轮次边界**生效，不抢占进行中的
-    /// LLM 调用）；`NotThinking` 表示目标存在但当前未在思考（幂等 no-op，**不是错误**）；
+    /// 返回 `Cancelled` 表示取消信号已投递（watch 通道即时唤醒等待中的 await 点：
+    /// 大脑 think / 小脑判定由 `select!` 竞争抢占，轮首检查与 `user_cancel` 策略兜底）；
+    /// `NotThinking` 表示目标存在但当前未在思考（幂等 no-op，**不是错误**）；
     /// 目标 Agent 不存在时返回 `NotFound`。
     ///
     /// ⚠️ 校验必须在这一层做，而不是散在 handler / 工具适配层：REST 入口与神经工具
@@ -590,7 +591,7 @@ pub(crate) trait RuntimeIntent: Send + Sync {
         options: &types::ThinkingOptions,
         trace_id: &str,
         extra: intent_analyze::IntentPhaseInput<'_>,
-    ) -> Result<types::IntentAnalysis>;
+    ) -> Result<intent_analyze::IntentOutcome>;
 }
 
 /// 中止收尾 trait
@@ -620,6 +621,8 @@ pub mod busy_guard;
 // cancel 需要 pub：`CancelOutcome` 由 Adapter（`handlers/hr/agent/cancel_thinking.rs`）
 // 映射为 `CancelThinkingResponse`，暴露方式与消息域 `RecallOutcome` 对齐
 pub mod cancel;
+// 取消提示消息：consolidate 的 EXIT_CANCELLED 分支用它拼文案 + 发 Agent→User 消息
+pub(crate) mod cancel_notice;
 // 思考图观测者：pkg 引擎 → AOP 事件的唯一桥接点（供三条 runner 复用）
 pub(crate) mod focus_graph;
 // ── run 级句柄家族：图前由调用方构造、图内写、图后读（所有权显式，非进程级表）──
@@ -1134,7 +1137,8 @@ pub struct AwakeningResult {
     pub collected: RoundCollected,
     /// 是否因用户取消而结束
     ///
-    /// 取消语义下，本轮吸收的补充消息**不算被处理过**：消费者不提交
-    /// `Processed`，让它们各自触发后续唤醒，避免用户的补充被静默吞掉。
+    /// 取消语义下，本轮吸收的补充消息**不再保持 Pending**：由消费者在收尾时
+    /// 连同触发消息一起置 `MessageStatus::Cancelled`（终态·照常展示）。取消后
+    /// 要重开，靠**用户发新消息**；不再靠「消息还挂着 Pending 被各自事件再唤醒」。
     pub cancelled: bool,
 }

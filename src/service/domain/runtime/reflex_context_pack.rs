@@ -160,7 +160,7 @@ impl RuntimeDomainImpl {
             pack.recent_messages = messages
                 .into_iter()
                 .rev() // 倒序取、正序渲染
-                .map(|m| m.to_context_line())
+                .map(|m| super::awakening::mark_if_cancelled(m.status(), m.to_context_line()))
                 .filter(|line| !line.trim().is_empty())
                 .collect();
         }

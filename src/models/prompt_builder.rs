@@ -50,6 +50,14 @@ pub enum PriorMessageScope {
     Conversation,
 }
 
+/// 被取消消息在【前序消息】区块里的行首标记
+///
+/// 被取消的消息照常进入前序消息（终态、照常展示），但 Prompt 里没有 status 字段
+/// —— 只能靠这个前缀让 Agent 辨认「这条已被用户叫停、不再处理」。
+/// 取数侧（`awakening.rs` 的 `select_*`）据此打标，渲染侧（`default.rs` 的
+/// 【前序消息】区块头）据此决定是否拼「已取消消息」引导，两侧共用同一常量。
+pub const CANCELLED_PRIOR_MARKER: &str = "〔用户已取消〕";
+
 /// 把同一次场景编排的所有上下文收在一个值对象里，既避免 trait 方法参数膨胀，
 /// 也让新增上下文块时调用方与实现方的改动集中在一处。字段均为借用，不拥有数据。
 #[derive(Debug, Clone, Default)]

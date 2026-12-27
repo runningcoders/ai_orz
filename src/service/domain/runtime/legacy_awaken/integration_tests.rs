@@ -38,6 +38,7 @@ use crate::pkg::think_path::{ContextKey, LoadDepth, NodeSignal, ThinkBus, ThinkN
 use crate::service::dal::brain::{BrainDal, DecisionOutcome};
 use crate::service::domain::runtime::compaction::CompactOutcome;
 use crate::service::domain::runtime::inbox_intent_shift::QUESTION_ID;
+use crate::service::domain::runtime::intent_analyze::IntentOutcome;
 use crate::service::domain::runtime::types::{IntentAnalysis, ThinkLoopResult, ThinkingOptions};
 use async_trait::async_trait;
 use common::api::cerebellum::CerebellumUsage;
@@ -61,6 +62,8 @@ struct ScriptedBackend {
     intents: Mutex<VecDeque<IntentAnalysis>>,
     /// analyze_intent 直接报错（意图降级路径）；队列与它互斥使用
     fail_intent: AtomicBool,
+    /// analyze_intent 返回「取消」（T5：取消不是失败，不降级）；与队列互斥使用
+    cancelled_intent: AtomicBool,
     /// 每次 think() 收到的 (max_rounds, start_round)：锁「周期满额重启」口径
     pub think_round_inputs: Mutex<Vec<(usize, usize)>>,
     pub think_calls: AtomicUsize,
@@ -108,6 +111,7 @@ impl ScriptedBackend {
             discovers: Mutex::new(VecDeque::new()),
             intents: Mutex::new(VecDeque::new()),
             fail_intent: AtomicBool::new(false),
+            cancelled_intent: AtomicBool::new(false),
             think_round_inputs: Mutex::new(Vec::new()),
             think_calls: AtomicUsize::new(0),
             compact_calls: AtomicUsize::new(0),
@@ -141,6 +145,12 @@ impl ScriptedBackend {
     /// 让 analyze_intent 报错：意图降级路径（intent 节点写空意图继续走）
     fn with_failing_intent(self: Arc<Self>) -> Arc<Self> {
         self.fail_intent.store(true, Ordering::SeqCst);
+        self
+    }
+
+    /// 让 analyze_intent 返回「取消」（T5：取消不是失败，不降级、走取消出口）
+    fn with_cancelled_intent(self: Arc<Self>) -> Arc<Self> {
+        self.cancelled_intent.store(true, Ordering::SeqCst);
         self
     }
 }
@@ -188,11 +198,15 @@ impl ThinkBackend for ScriptedBackend {
         &self,
         _deps: &AwakenDeps,
         _input: IntentInput,
-    ) -> Result<IntentAnalysis> {
+    ) -> Result<IntentOutcome> {
         self.intent_calls.fetch_add(1, Ordering::SeqCst);
         // 意图降级路径：Err 由 intent 节点兜成空意图继续走
         if self.fail_intent.load(Ordering::SeqCst) {
             return Err(err!(Internal, "scripted intent failure"));
+        }
+        // 取消路径（T5）：不是 Err，走 IntentOutcome::Cancelled → intent_node 取消出口
+        if self.cancelled_intent.load(Ordering::SeqCst) {
+            return Ok(IntentOutcome::Cancelled { total_rounds: 0 });
         }
         // 队列空 → 默认空意图（key_terms 为空 → retrieve 短路），照既有用例口径；
         // 需要真意图（retrieve 真正查库）的用例用 with_intents 编排
@@ -201,7 +215,7 @@ impl ThinkBackend for ScriptedBackend {
             .lock()
             .map(|mut q| q.pop_front())
             .unwrap_or_else(|poisoned| poisoned.into_inner().pop_front());
-        Ok(front.unwrap_or_default())
+        Ok(IntentOutcome::Analysis(front.unwrap_or_default()))
     }
 
     async fn discover(&self, _deps: &AwakenDeps, _input: DiscoverInput) -> Result<String> {
@@ -334,6 +348,16 @@ fn make_deps_with_options(
     backend: Arc<dyn ThinkBackend>,
     options: ThinkingOptions,
 ) -> Arc<AwakenDeps> {
+    make_deps_with_options_and_shadow(ctx, backend, options, true)
+}
+
+/// 同 [`make_deps_with_options`]，但可指定影子开关（TurnArchive 只在非影子路径 spawn）
+fn make_deps_with_options_and_shadow(
+    ctx: crate::pkg::request_context::RequestContext,
+    backend: Arc<dyn ThinkBackend>,
+    options: ThinkingOptions,
+    shadow: bool,
+) -> Arc<AwakenDeps> {
     let agent = make_agent(&format!("agent-{}", uuid::Uuid::now_v7()));
     let trace = MemoryTrace::new(
         agent.po.id.clone(),
@@ -351,7 +375,7 @@ fn make_deps_with_options(
         message: make_message("帮我看下这个任务"),
         options,
         trace,
-        shadow: true, // shadow：集成测试不应产生落库副作用
+        shadow,
     };
     build_deps_with_backend(backend, input)
 }
@@ -888,7 +912,7 @@ impl ThinkBackend for FailingBackend {
         &self,
         _deps: &AwakenDeps,
         _input: IntentInput,
-    ) -> Result<IntentAnalysis> {
+    ) -> Result<IntentOutcome> {
         Err(err!(Internal, "intent analyze boom"))
     }
 
@@ -1491,4 +1515,237 @@ async fn poll_exit_reinterpret_rewinds_intent(pool: SqlitePool) {
         2,
         "已检索后 reinterpret 仍触发意图重识别"
     );
+}
+
+// ==================== T5：意图取消 / 压缩豁免 / TurnArchive ====================
+
+/// 意图阶段取消（T5）：`IntentOutcome::Cancelled` 不是 Err —— 不降级、不吞，
+/// 直接走 `intent --cancelled--> consolidate` 的取消出口
+#[sqlx::test]
+async fn intent_cancelled_short_circuits_to_consolidate(pool: SqlitePool) {
+    let ctx = init_env(pool);
+    let backend = ScriptedBackend::new(vec![]).with_cancelled_intent();
+
+    let outcome = drive(ctx, Arc::clone(&backend)).await;
+
+    assert_eq!(outcome.fingerprint, "intent#1>consolidate#1");
+    assert_eq!(outcome.exit, EXIT_CANCELLED);
+    // 取消发生在意图识别阶段：检索 / 装配 / 思考一次都不该发生
+    assert_eq!(
+        backend.think_calls.load(Ordering::SeqCst),
+        0,
+        "意图取消不得再往下走到 deliberate"
+    );
+    assert_eq!(backend.intent_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(backend.compact_calls.load(Ordering::SeqCst), 0);
+    assert!(
+        outcome.raw_output.is_empty(),
+        "取消分支不写 artifacts.content（不会把已作废的答复发出去）"
+    );
+}
+
+/// 压缩 await 期间用户取消（T5）：
+/// 主链立刻走 EXIT_CANCELLED（不等压缩），压缩 future 被 detach 到后台跑完。
+///
+/// 「转后台」的判据：主链返回时压缩还没完成（看 `finished`），放行 gate 后
+/// 后台任务继续跑完（若被 abort，`finished` 永远 false / `done` 永不触发）。
+#[sqlx::test]
+async fn cancel_during_compact_await_exits_now_and_compaction_finishes_in_background(
+    pool: SqlitePool,
+) {
+    use std::sync::atomic::AtomicBool;
+    use tokio::sync::Notify;
+
+    #[derive(Default)]
+    struct HangingCompactBackend {
+        think_calls: AtomicUsize,
+        compact_calls: AtomicUsize,
+        entered: Arc<Notify>,
+        gate: Arc<Notify>,
+        done: Arc<Notify>,
+        finished: AtomicBool,
+    }
+
+    impl std::fmt::Debug for HangingCompactBackend {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("HangingCompactBackend")
+                .field("think_calls", &self.think_calls.load(Ordering::SeqCst))
+                .field("compact_calls", &self.compact_calls.load(Ordering::SeqCst))
+                .finish()
+        }
+    }
+
+    #[async_trait]
+    impl ThinkBackend for HangingCompactBackend {
+        async fn think(&self, _deps: &AwakenDeps, _input: ThinkInput) -> Result<ThinkLoopResult> {
+            self.think_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(ThinkLoopResult::ContextOverflow {
+                messages: user_msg(),
+                input_tokens: 100,
+                rounds_used: 1,
+            })
+        }
+
+        async fn compact(
+            &self,
+            _deps: &AwakenDeps,
+            _input: CompactInput,
+        ) -> Result<CompactOutcome> {
+            self.compact_calls.fetch_add(1, Ordering::SeqCst);
+            self.entered.notify_one();
+            // 挂起：只有 gate 放行才会完成（主链不得等它）
+            self.gate.notified().await;
+            self.finished.store(true, Ordering::SeqCst);
+            self.done.notify_one();
+            Ok(compact_outcome("后台压完的摘要", ""))
+        }
+
+        async fn analyze_intent(
+            &self,
+            _deps: &AwakenDeps,
+            _input: IntentInput,
+        ) -> Result<IntentOutcome> {
+            Ok(IntentOutcome::Analysis(IntentAnalysis::default()))
+        }
+
+        async fn discover(&self, _deps: &AwakenDeps, _input: DiscoverInput) -> Result<String> {
+            Err(err!(Internal, "discover should not be called in this test"))
+        }
+    }
+
+    let ctx = init_env(pool);
+    let backend = Arc::new(HangingCompactBackend::default());
+    let deps = make_deps(ctx, backend.clone());
+    let rt = Arc::clone(&deps.think_runtime);
+
+    let run = tokio::spawn(run_legacy_awaken(deps.clone()));
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        backend.entered.notified(),
+    )
+    .await
+    .expect("compact 应已被调起（deliberate overflow → compact）");
+
+    // 取消发生在 compact await 期间
+    rt.cancel();
+
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), run)
+        .await
+        .expect("取消后主链必须立即返回，不得等压缩跑完")
+        .expect("join task")
+        .expect("legacy_awaken should complete");
+
+    assert_eq!(outcome.exit, EXIT_CANCELLED);
+    assert_eq!(
+        outcome.fingerprint,
+        "intent#1>poll_front#1>retrieve#1>prepare#1>deliberate#1>compact#1>consolidate#1",
+        "取消赢在 compact await → compact 经 cancelled 边直达 consolidate"
+    );
+    assert!(
+        !backend.finished.load(Ordering::SeqCst),
+        "主链返回时压缩必须还在后台挂起（主链不得等它）"
+    );
+    assert_eq!(backend.compact_calls.load(Ordering::SeqCst), 1);
+
+    // 放行后台压缩：JoinHandle 被 drop 只是 detach（不得 abort）→ 它照常跑完
+    backend.gate.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(5), backend.done.notified())
+        .await
+        .expect("后台压缩应继续跑完（detach 不是 abort）");
+    assert!(backend.finished.load(Ordering::SeqCst));
+}
+
+/// TurnArchive（正常结束后的总结）是 `tokio::spawn` fire-and-forget：
+/// 取消置位不影响它跑完（T5-2c）。
+#[sqlx::test]
+async fn turn_archive_spawn_survives_cancel(pool: SqlitePool) {
+    use std::sync::atomic::AtomicBool;
+    use tokio::sync::Notify;
+
+    #[derive(Default)]
+    struct FinalThenGatedArchiveBackend {
+        entered: Arc<Notify>,
+        gate: Arc<Notify>,
+        done: Arc<Notify>,
+        finished: AtomicBool,
+    }
+
+    impl std::fmt::Debug for FinalThenGatedArchiveBackend {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("FinalThenGatedArchiveBackend")
+                .field("finished", &self.finished.load(Ordering::SeqCst))
+                .finish()
+        }
+    }
+
+    #[async_trait]
+    impl ThinkBackend for FinalThenGatedArchiveBackend {
+        async fn think(&self, _deps: &AwakenDeps, _input: ThinkInput) -> Result<ThinkLoopResult> {
+            // rounds_used=3 命中链路分流策略（>=3 轮）→ consolidate 走 TurnArchive spawn
+            Ok(ThinkLoopResult::Final {
+                content: "done".to_string(),
+                messages: user_msg(),
+                rounds_used: 3,
+            })
+        }
+
+        async fn compact(&self, _deps: &AwakenDeps, input: CompactInput) -> Result<CompactOutcome> {
+            assert_eq!(
+                input.mode,
+                crate::service::domain::runtime::compaction::CompactMode::TurnArchive
+            );
+            self.entered.notify_one();
+            self.gate.notified().await;
+            self.finished.store(true, Ordering::SeqCst);
+            self.done.notify_one();
+            Ok(compact_outcome("turn archive 摘要", ""))
+        }
+
+        async fn analyze_intent(
+            &self,
+            _deps: &AwakenDeps,
+            _input: IntentInput,
+        ) -> Result<IntentOutcome> {
+            Ok(IntentOutcome::Analysis(IntentAnalysis::default()))
+        }
+
+        async fn discover(&self, _deps: &AwakenDeps, _input: DiscoverInput) -> Result<String> {
+            Err(err!(Internal, "discover should not be called in this test"))
+        }
+    }
+
+    // TurnArchive 只在非影子路径 spawn（consolidate 的 `if !input.shadow()` 里）
+    crate::pkg::request_context_test_support::init_service_for_test();
+    // 非影子路径会触发 AgentRuntimeStateManager 的 tokio::spawn 状态广播 → RequestContext::new_system()
+    // → storage::get()（全局单例）。不点亮会在 detached 任务里 panic 刷栈，故补一行全局 storage 初始化。
+    crate::pkg::storage::test_support::init_for_test().await;
+    let ctx = init_env(pool);
+    let backend = Arc::new(FinalThenGatedArchiveBackend::default());
+    let deps =
+        make_deps_with_options_and_shadow(ctx, backend.clone(), ThinkingOptions::new(), false);
+    let rt = Arc::clone(&deps.think_runtime);
+
+    let outcome = run_legacy_awaken(deps)
+        .await
+        .expect("non-shadow legacy_awaken should complete");
+    assert_eq!(outcome.exit, EXIT_FINAL);
+    assert_eq!(
+        outcome.fingerprint,
+        "intent#1>poll_front#1>retrieve#1>prepare#1>deliberate#1>poll_exit#1>consolidate#1"
+    );
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        backend.entered.notified(),
+    )
+    .await
+    .expect("TurnArchive 应在 consolidate 内被 spawn 并调起 compact");
+
+    // 取消置位后再放行：归档不受影响，照常跑完
+    rt.cancel();
+    backend.gate.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(5), backend.done.notified())
+        .await
+        .expect("TurnArchive 不受取消影响、应跑完");
+    assert!(backend.finished.load(Ordering::SeqCst));
 }

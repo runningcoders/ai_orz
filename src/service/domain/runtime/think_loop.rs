@@ -24,6 +24,7 @@ use super::thinking_strength;
 use super::types::ThinkLoopResult;
 use crate::models::agent::Agent;
 use crate::models::cortex_types::ChatMessage;
+use crate::pkg::agent_runtime_state::race_cancel;
 use crate::service::domain::runtime::RuntimeDomainImpl;
 use crate::service::domain::runtime::RuntimeThink;
 use crate::service::domain::runtime::think_trace::{ThinkTraceCerebellum, TraceFinishGuard};
@@ -318,7 +319,7 @@ impl RuntimeDomainImpl {
         let super::types::ThinkLoopParams {
             ctx,
             agent,
-            brain_dal: _brain_dal,
+            brain_dal: cerebellum_dal,
             scene,
             trace_id,
             initial_messages,
@@ -453,20 +454,39 @@ impl RuntimeDomainImpl {
             //   carried 结转、verdict 打回 Pending ⇒ 新轮 deliberate 重判并覆盖；
             // - Reflex / 无槽独立场景：每次 think loop 各判一次（Reflex 每次唤醒
             //   实际情况不同，判定仍有价值）。
-            let thinking_strength = resolve_thinking_strength(
-                &ctx,
-                &brain,
-                scene,
-                last_user_text.as_deref(),
-                &messages,
-                tool_descriptors.len(),
-                start_round,
-                max_rounds,
-                thinking_intensity_offset,
-                strength_slot.as_ref(),
-                &scope,
+            // 小脑判定 await 同样与取消竞争（watch 通道）：取消赢立即走 Cancelled 终态，
+            // 不再等这次决策模型调用跑完（与轮首 / LLM await 两条路径汇到同一结果）。
+            let mut thinking_cancel_watch = think_runtime.as_ref().map(|tr| tr.cancel_watch());
+            let raced_strength = race_cancel(
+                thinking_cancel_watch.as_mut(),
+                resolve_thinking_strength(
+                    &ctx,
+                    &brain,
+                    scene,
+                    last_user_text.as_deref(),
+                    &messages,
+                    tool_descriptors.len(),
+                    start_round,
+                    max_rounds,
+                    thinking_intensity_offset,
+                    strength_slot.as_ref(),
+                    &scope,
+                    cerebellum_dal.clone(),
+                ),
             )
             .await;
+            let Some(thinking_strength) = raced_strength else {
+                log_info!(
+                    &ctx,
+                    "think_loop",
+                    "cancel signal won during thinking-strength await, exiting loop (total_rounds={})",
+                    start_round
+                );
+                return Ok(ThinkLoopResult::Cancelled {
+                    messages,
+                    total_rounds: start_round,
+                });
+            };
             // 提取模型提供商信息（入口日志用；事件发布由轮级节点自行取）
             let model_provider_id = brain.model_provider().map(|po| po.id.clone());
             // 本次循环可用轮次 = max_rounds - start_round
@@ -554,7 +574,7 @@ impl RuntimeDomainImpl {
         };
 
         // timeout_secs = 0 → 不限制；非 0 → 只等剩余额度（前几个周期已吃掉的时间要扣掉）
-        if timeout_secs == 0 {
+        let result = if timeout_secs == 0 {
             think_future.await
         } else {
             match tokio::time::timeout(
@@ -575,7 +595,12 @@ impl RuntimeDomainImpl {
                     ))
                 }
             }
+        };
+        // 取消退出（无论撞的是哪个 await 点）：收尾行 reason 记为 cancelled 而非默认 finished
+        if matches!(&result, Ok(ThinkLoopResult::Cancelled { .. })) {
+            trace_finish_guard.set_reason("cancelled");
         }
+        result
     }
 }
 
@@ -610,6 +635,7 @@ async fn resolve_thinking_strength(
     dynamic_offset: i32,
     slot: Option<&thinking_strength::StrengthSlot>,
     scope: &crate::service::domain::runtime::think_trace::TraceSink,
+    cerebellum_dal: Option<Arc<dyn crate::service::dal::brain::BrainDal>>,
 ) -> Option<common::enums::ThinkingIntensity> {
     use common::enums::ThinkingScene;
     use thinking_strength::StrengthVerdict;
@@ -682,20 +708,21 @@ async fn resolve_thinking_strength(
     let provider_capable = brain
         .model_provider()
         .is_some_and(|po| po.supports_thinking_intensity());
-    let selection = thinking_strength::select_with_default_dao(
-        ctx,
-        brain,
-        scene,
-        last_user_text,
-        thinking_strength::StrengthNodeContext {
-            messages,
-            tool_count,
-            start_round,
-            max_rounds,
-            dynamic_offset,
-        },
-    )
-    .await;
+    let node = thinking_strength::StrengthNodeContext {
+        messages,
+        tool_count,
+        start_round,
+        max_rounds,
+        dynamic_offset,
+    };
+    // 装配期注入的小脑 DAL 优先（`with_brain_dal`）；未注入时回退全局单例（与改造前一致）
+    let selection = match cerebellum_dal {
+        Some(dal) => thinking_strength::select(ctx, dal, brain, scene, last_user_text, node).await,
+        None => {
+            thinking_strength::select_with_default_dao(ctx, brain, scene, last_user_text, node)
+                .await
+        }
+    };
 
     let result = match selection.choice {
         Some(choice) => {
@@ -780,160 +807,5 @@ impl RuntimeThink for RuntimeDomainImpl {
     }
 }
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use common::enums::ThinkingScene;
-
-    #[test]
-    fn map_final_answer_returns_final_with_content() {
-        let r = map_triggered_to_result(
-            &["final_answer".to_string()],
-            Vec::new(),
-            3,
-            100,
-            Some("done".to_string()),
-        );
-        assert!(matches!(r, ThinkLoopResult::Final { content, .. } if content == "done"));
-    }
-
-    #[test]
-    fn map_priority_follows_triggered_order() {
-        // 声明顺序即优先级：user_cancel 先于 final_answer → 取消胜出
-        let r = map_triggered_to_result(
-            &["user_cancel".to_string(), "final_answer".to_string()],
-            Vec::new(),
-            3,
-            100,
-            Some("done".to_string()),
-        );
-        assert!(matches!(r, ThinkLoopResult::Cancelled { .. }));
-
-        // 同理：溢出优先于轮次上限
-        let r = map_triggered_to_result(
-            &["context_overflow".to_string(), "max_rounds".to_string()],
-            Vec::new(),
-            5,
-            9000,
-            None,
-        );
-        assert!(matches!(r, ThinkLoopResult::ContextOverflow { .. }));
-    }
-
-    #[test]
-    fn map_unknown_id_falls_back_to_max_rounds() {
-        let r = map_triggered_to_result(&["no_such_policy".to_string()], Vec::new(), 2, 0, None);
-        assert!(matches!(r, ThinkLoopResult::MaxRoundsExceeded { .. }));
-    }
-
-    #[test]
-    fn recursive_settle_blocked_in_settle_and_compact() {
-        // 沉淀/压缩流程中再调 settle_memory 属自我递归，必须拦截
-        assert!(is_recursive_settle_call(
-            ThinkingScene::Settle,
-            "settle_memory"
-        ));
-        assert!(is_recursive_settle_call(
-            ThinkingScene::Compact,
-            "settle_memory"
-        ));
-    }
-
-    #[test]
-    fn short_term_write_blocked_in_settle_only() {
-        // 沉淀场景写短期记忆 = 给待沉淀队列自续料，回环永远排不空
-        assert!(is_settle_queue_write(
-            ThinkingScene::Settle,
-            "save_short_term_memory"
-        ));
-        // 压缩的产出就是一条短期记忆，必须放行
-        assert!(!is_settle_queue_write(
-            ThinkingScene::Compact,
-            "save_short_term_memory"
-        ));
-        // 主循环正常记账，不拦
-        assert!(!is_settle_queue_write(
-            ThinkingScene::Awaken,
-            "save_short_term_memory"
-        ));
-        // 沉淀里写图谱/技能才是正事
-        assert!(!is_settle_queue_write(
-            ThinkingScene::Settle,
-            "save_long_term_memory"
-        ));
-    }
-
-    #[test]
-    fn recursive_settle_guard_does_not_affect_other_cases() {
-        // 主循环里 Agent 主动触发一次沉淀是合法需求，不拦
-        assert!(!is_recursive_settle_call(
-            ThinkingScene::Awaken,
-            "settle_memory"
-        ));
-        // 其他工具在任何场景都不受影响
-        assert!(!is_recursive_settle_call(
-            ThinkingScene::Compact,
-            "save_short_term_memory"
-        ));
-        assert!(!is_recursive_settle_call(
-            ThinkingScene::Settle,
-            "search_memory"
-        ));
-    }
-    // ══════ 第 0 案：装配为空 vs 装配正常，必须在轨迹里可区分 ══════
-
-    #[test]
-    fn bootstrap_item_is_written_when_cerebellum_absent() {
-        let item = bootstrap_not_assembled_item::<()>(None)
-            .expect("装配为空时必须写一条记账留痕，否则「没装配」与「没触发」在 jsonl 上同形");
-
-        // 值域逐项钉死：改任何一个都会让这条红
-        assert_eq!(item.scene, "bootstrap", "scene 必须是独立记账域");
-        assert_eq!(item.decision, "not_assembled");
-        assert!(
-            !item.applied,
-            "没参与判断就不能记生效，否则生效率被这批样本抬高"
-        );
-        assert_eq!(
-            item.degraded, None,
-            "装配缺失不是降级：记成 degraded 会进降级率的分母，而这里根本没调用过小脑"
-        );
-        assert_eq!(item.confidence, None, "没有判断就没有置信度");
-        assert_eq!(item.latency_ms, None, "没有调用就没有时延");
-    }
-
-    #[test]
-    fn bootstrap_item_is_not_written_when_cerebellum_assembled() {
-        assert!(
-            bootstrap_not_assembled_item(Some(&())).is_none(),
-            "装配正常时一条都不许写：否则每次 run 都多一条假「未装配」"
-        );
-    }
-
-    #[test]
-    fn bootstrap_item_survives_write_through_round_trip() {
-        // 判定 → 写穿 → 取回：证明这条留痕真能落到轨迹里，而不是只存在于
-        // 一个 Nobody 读取的 Option。用内存 sink，不依赖全局落盘基址。
-        let scope = crate::service::domain::runtime::think_trace::TraceSink::memory(
-            "test-agent",
-            "test-run-bootstrap-not-assembled",
-            "awaken",
-        );
-        let item = bootstrap_not_assembled_item::<()>(None).expect("前置条件：装配为空");
-        scope.cerebellum(item);
-
-        let items: Vec<crate::service::domain::runtime::think_trace::ThinkTraceCerebellum> = scope
-            .recorded()
-            .into_iter()
-            .filter_map(|line| {
-                serde_json::from_value::<
-                    crate::service::domain::runtime::think_trace::ThinkTraceEntry,
-                >(line)
-                .ok()
-            })
-            .flat_map(|entry| entry.cerebellum)
-            .collect();
-        assert_eq!(items.len(), 1, "记账条目必须能被写穿落盘");
-        assert_eq!(items[0].scene, "bootstrap");
-        assert_eq!(items[0].decision, "not_assembled");
-    }
-}
+#[path = "think_loop_tests.rs"]
+mod tests;

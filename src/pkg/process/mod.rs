@@ -95,6 +95,23 @@ impl ProcessRegistry {
         entries
     }
 
+    /// 按 call_id 精确列出进程条目（按启动时间升序）
+    ///
+    /// 给「取消提示消息」的进程清单用：只取**本次 in-flight 调用**自己那条，
+    /// 不把 registry 里用户显式 background 起的其它进程混进来（不扫全表）。
+    pub fn list_by_call_id(&self, call_id: &str) -> Vec<ProcessEntry> {
+        let mut entries: Vec<ProcessEntry> = self
+            .entries
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|e| e.call_id == call_id)
+            .cloned()
+            .collect();
+        entries.sort_by_key(|e| (e.started_at, e.pid));
+        entries
+    }
+
     /// 标记进程已退出（携带退出码）
     pub fn mark_exited(&self, pid: u32, exit_code: Option<i32>) {
         if let Some(entry) = self.entries.lock().unwrap().get_mut(&pid) {
@@ -260,6 +277,27 @@ mod tests {
         let entry = reg.refresh(pid).unwrap();
         assert_eq!(entry.status, ProcessStatus::Exited);
         assert!(entry.finished_at.is_some());
+    }
+
+    #[test]
+    fn test_list_by_call_id_filters_exactly() {
+        let reg = ProcessRegistry::new();
+        let mut a = make_entry(3001, Some("agent-1"));
+        a.call_id = "tc_call_a".to_string();
+        let mut b = make_entry(3002, Some("agent-1"));
+        b.call_id = "tc_call_b".to_string();
+        b.background = true; // 用户显式 background 的进程，不该混进过滤结果
+        let mut c = make_entry(3003, Some("agent-2"));
+        c.call_id = "tc_call_a".to_string();
+        reg.register(a);
+        reg.register(b);
+        reg.register(c);
+
+        let hit = reg.list_by_call_id("tc_call_a");
+        assert_eq!(hit.len(), 2, "只返回 call_id 精确匹配的条目");
+        assert!(hit.iter().all(|e| e.call_id == "tc_call_a"));
+        assert!(reg.list_by_call_id("tc_unknown").is_empty());
+        assert_eq!(reg.list().len(), 3, "全量 list 不受影响");
     }
 
     #[test]

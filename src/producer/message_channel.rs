@@ -436,11 +436,14 @@ impl MessageChannelProducer {
             chat_id: Some(chat_id.to_string()),
             organization_id: ctx.organization_id().cloned(),
             thread_id_compatible: msg.external.thread_id.clone(),
+            // 除 `Recalled`（不展示）外的全部状态：`Cancelled` 是「照常展示」的终态，
+            // 渠道会话历史里同样要能看到这条消息（= 用户发过的话）
             status_in: Some(vec![
                 MessageStatus::Pending,
                 MessageStatus::Processing,
                 MessageStatus::Processed,
                 MessageStatus::Failed,
+                MessageStatus::Cancelled,
             ]),
             order_by: Some("created_at DESC".to_string()),
             limit: Some(limit),

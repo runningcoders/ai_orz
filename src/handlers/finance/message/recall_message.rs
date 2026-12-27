@@ -20,11 +20,12 @@ use common::error::Result;
 /// 描述里的三条边界必须与 `RecallOutcome` 的语义一一对应，否则模型会误读/误承诺：
 /// 1. 只对未处理 / 正在处理的消息有效；已处理、已失败的撤回是 no-op（不报错）；
 /// 2. 撤回是「阻止后续消费」，不是时间倒流：接收方已经读到的影响无法消除，且不可撤销；
-/// 3. 正在处理的消息是**尽力取消**（轮次边界生效），不保证立即停止当前 LLM 调用。
+/// 3. 正在处理的消息是**尽力取消**：取消信号即时竞争在飞的 await 点（LLM 调用 /
+///    小脑判定），但不中断已经派出去的工具调用，也不保证立刻停住。
 #[register_handler_tool(
     id = "recall_message",
     name = "Recall Message",
-    description = "Recall (retract) a message that has been sent but not yet processed, so the receiving agent will not be awakened by it and the stale request no longer blocks the queue. Only works while the message is still pending or currently being processed: if the receiving agent is already working on it, a best-effort cancel signal is sent and it stops at the next round boundary (not an immediate interruption). Messages already processed, failed, or recalled are a no-op and are reported as such in the `outcome` field. Recall prevents FUTURE processing only - the recipient cannot un-see what it already read, and the action cannot be undone. Allowed for: the message sender, the owning user of the project, the project's owner agent, or a super admin. Use this to cancel a stale/incorrect queued instruction before it is handled; use cancel_thinking if you only need to stop an agent's current thinking round.",
+    description = "Recall (retract) a message that has been sent but not yet processed, so the receiving agent will not be awakened by it and the stale request no longer blocks the queue. Only works while the message is still pending or currently being processed: if the receiving agent is already working on it, a best-effort cancel signal is sent and in-flight awaits (LLM call / cerebellum decision) are preempted at once (tool calls already dispatched are not interrupted). Messages already processed, failed, or recalled are a no-op and are reported as such in the `outcome` field. Recall prevents FUTURE processing only - the recipient cannot un-see what it already read, and the action cannot be undone. Allowed for: the message sender, the owning user of the project, the project's owner agent, or a super admin. Use this to cancel a stale/incorrect queued instruction before it is handled; use cancel_thinking if you only need to stop an agent's current thinking round.",
     params = "common::api::RecallMessageRequest",
     neural,
     tags = "messaging"
@@ -56,7 +57,7 @@ pub async fn recall_message(
             outcome: "recalled".to_string(),
             message: if cancelled {
                 format!(
-                    "该消息正在被 Agent {agent_id} 处理：已向它发出取消信号（将在当前轮次完成后停止），消息同时已标记为撤回"
+                    "该消息正在被 Agent {agent_id} 处理：已向它发出取消信号（在飞 await 点即时竞争），消息同时已标记为撤回"
                 )
             } else {
                 format!(
@@ -75,7 +76,7 @@ pub async fn recall_message(
             success: false,
             outcome: "not_recallable".to_string(),
             message: format!(
-                "该消息当前状态为 {status:?}（已处理 / 已失败），撤回没有意义；这不是错误，无需重试"
+                "该消息当前状态为 {status:?}（已处理 / 已失败 / 已取消），撤回没有意义；这不是错误，无需重试"
             ),
             cancelled_agent_id: None,
         },

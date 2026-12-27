@@ -58,7 +58,7 @@ Agent 之间靠消息驱动，而**发往同一接收 Agent 的消息在 AOP 事
 
 | 形态 | 触发条件 | 现有手段 |
 |------|---------|---------|
-| ① 慢消息占位 | 当前消息跑长 think loop / 大工具调用 | `cancel_thinking` 可中断（轮次边界） |
+| ① 慢消息占位 | 当前消息跑长 think loop / 大工具调用 | `cancel_thinking` 可中断（in-flight await 点即时抢占） |
 | ② 重试毒药 | 当前消息反复 `nack` | 重投**仍占门闩**，最长 8 次期间该 Agent 队列完全堵死 |
 | ③ 过期积压 | 当前消息跑完 | 后续过期消息**逐条 FIFO 处理**；新纠正消息排在**最后** |
 
@@ -122,7 +122,7 @@ recall_message(正在处理的消息)
    │       （**不看 messages.status**：该状态无写入路径，在飞消息在库里仍是 Pending）
    │       └─ cancel_thinking(agent_id)              ← 复用既有能力
    ▼
-think_loop 下一轮开头检查 is_cancelled → 退出（轮次边界）
+在飞 await 点（LLM / 小脑 / 工具）被 select! 立即抢占 → ThinkLoopResult::Cancelled 退出；轮首 is_cancelled() 检查保留作幂等兜底（2026-12-27 起取消不再等轮次边界）
    ▼
 BusyGuard Drop → set_idle → 事件 ack → 门闩推进
 ```
@@ -191,7 +191,7 @@ pub async fn recall_message(
 
 1. 只对 **未处理（`Pending`）/ 正在处理（`Processing`）** 的消息有效；已处理 / 失败的消息撤回是 **no-op**（返回 `not_recallable`，不报错）。
 2. 撤回是**阻止后续消费**，不是时间倒流：**无法**消除该消息对已读上下文的影响，且**不可撤销**。
-3. `Processing` 是**尽力取消**，在**轮次边界**生效，**不保证立即停止**当前 LLM 调用。
+3. `Processing` 是**尽力取消**：在飞 await 点被立即抢占（2026-12-27 起，取消不再等轮次边界）；**压缩 / 总结豁免取消**（不打断，主链不等它、转后台跑完）；无法撤销已产生的影响。
 
 ### 3.2 调用主体与权限解析
 
@@ -262,7 +262,7 @@ pub async fn recall_message(
    ⇒ 两处都必须加「当前状态为 `Recalled` 则跳过写入」的守卫。
 2. 撤回只在 `Pending` / `Processing` 生效；`Processed` / `Failed` 的撤回请求**幂等返回**（`already_recalled` / `not_recallable` 用字段区分，不报 error）。
 3. 消费者守卫必须在**分发前**（`handle_message` 入口），覆盖 User / Agent / System 三种 `to_role`。
-4. `Processing` 撤回是**尽力而为**：`cancel_thinking` 在**轮次边界**生效，当前轮 LLM 调用不可抢占；工具描述不得承诺"立即停止"。
+4. `Processing` 撤回是**尽力而为**：`cancel_thinking` 抢占在飞 await 点，但**不保证立刻停住**（已产生的副作用、已发出的下游调用收不回；压缩/总结豁免不停）；工具描述不得承诺"立即停止"。
 5. 撤回**不物删**消息、不删 `messages` 行：`Recalled` 是逻辑作废（上下文窗口已按它过滤）。
 6. 权限 gate 在 Domain 层**单点**实现，Handler 与 Tool 都调同一方法（禁两套查询逻辑，防字段漂移）。
 7. **当前并无「启动恢复重投」在跑**（实测：`MessageDal::list_by_status` 无生产调用点、`MessageCreatedEvent` 只在 `save_message` 一处构造、`EventQueue` 只有 `InMemoryEventQueue`）⇒ 撤回语义**不依赖**恢复；一旦日后接线恢复（口径为只扫 `status = Pending`），`Recalled` 天然被排除。⚠️ 反过来这也意味着 `Pending` 消息在进程重启后会**静默滞留**——独立隐患，不在本能力范围，另行处置。

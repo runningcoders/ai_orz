@@ -11,6 +11,7 @@ use common::enums::AgentRuntimeState;
 use common::enums::ThinkingScene;
 use dashmap::DashMap;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -376,11 +377,38 @@ impl ThinkRuntimeSnapshot {
     }
 }
 
+/// in-flight 行动槽的一条记录：**正在 await 的工具调用**的「当前行动」
+///
+/// `report_round` / `record_round` 都在整轮 dispatch 完成后才写，中途取消时
+/// 快照里没有「Agent 正在干什么」。dispatch 在进每个工具的 await 前把本结构
+/// 写进 [`AgentThinkRuntime`] 的 in-flight 槽，取消时由 consolidate 读出来
+/// 拼「取消提示消息」（停在哪 / 最近一次行动 / 进程清单按 `call_id` 精确过滤）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InFlightAction {
+    /// 本次工具调用的 call_id（**预分配**：dispatch 事前生成并注入 tool_ctx）
+    pub call_id: String,
+    /// 工具 wire name（模型回传的名字）
+    pub tool_name: String,
+    /// 入参摘要（截断的 JSON 预览，不含 `internal_intent`）
+    pub args_preview: String,
+    /// 开始时刻（epoch ms，用于算「已跑时长」）
+    pub started_at: u64,
+}
+
 /// Agent 思考运行时：跟着 Agent 状态走，Busy 时存在，Idle 时清理
 /// 持有 cancel 信号 + 运行时快照，由 think_loop 每轮上报
 pub struct AgentThinkRuntime {
     agent_id: String,
     cancel_flag: Arc<AtomicBool>,
+    /// 取消信号广播（watch 通道）：`cancel()` 时广播 `true`。
+    ///
+    /// `AtomicBool` 保留作同步快照读（`is_cancelled` / Debug / 策略 `user_cancel` 事实）；
+    /// watch 供 await 点竞争（`select!` + [`race_cancel`]）—— 取消不再只在「轮次
+    /// 边界」的同步检查点生效，在飞的 LLM / 小脑 await 也能立刻被抢占。
+    cancel_tx: tokio::sync::watch::Sender<bool>,
+    /// in-flight 行动槽：dispatch 进入工具 await 前写入、返回后清空；
+    /// 取消时不清（留给 consolidate 的取消提示消息读）。
+    in_flight: Mutex<Option<InFlightAction>>,
     snapshot: RwLock<ThinkRuntimeSnapshot>,
 }
 
@@ -390,6 +418,7 @@ impl std::fmt::Debug for AgentThinkRuntime {
         f.debug_struct("AgentThinkRuntime")
             .field("agent_id", &self.agent_id)
             .field("cancelled", &self.cancel_flag.load(Ordering::Relaxed))
+            .field("in_flight", &self.in_flight())
             .field("snapshot", &snap)
             .finish()
     }
@@ -397,11 +426,40 @@ impl std::fmt::Debug for AgentThinkRuntime {
 
 impl AgentThinkRuntime {
     pub fn new(agent_id: String, trace_id: String) -> Self {
+        let (cancel_tx, _) = tokio::sync::watch::channel(false);
         Self {
             agent_id: agent_id.clone(),
             cancel_flag: Arc::new(AtomicBool::new(false)),
+            cancel_tx,
+            in_flight: Mutex::new(None),
             snapshot: RwLock::new(ThinkRuntimeSnapshot::new(agent_id, trace_id)),
         }
+    }
+
+    /// 写入 in-flight 行动槽（dispatch 进每个工具 await 前调用）
+    pub fn set_in_flight(&self, action: InFlightAction) {
+        if let Ok(mut slot) = self.in_flight.lock() {
+            *slot = Some(action);
+        }
+    }
+
+    /// 清空 in-flight 行动槽（工具返回后调用）
+    ///
+    /// 按 `call_id` 条件清：只有槽里还是这次调用才清 —— 防止并发 / 交错的
+    /// 清理把新写入的槽误抹。`call_id` 不匹配时保持原值。
+    pub fn clear_in_flight(&self, call_id: &str) {
+        if let Ok(mut slot) = self.in_flight.lock()
+            && slot.as_ref().is_some_and(|a| a.call_id == call_id)
+        {
+            *slot = None;
+        }
+    }
+
+    /// 读 in-flight 行动槽（取消提示消息用）
+    ///
+    /// 取消时 **不** 清空它：consolidate 读完后运行时对象随 BusyGuard 一起回收。
+    pub fn in_flight(&self) -> Option<InFlightAction> {
+        self.in_flight.lock().ok().and_then(|slot| slot.clone())
     }
 
     /// 获取 agent_id
@@ -412,6 +470,14 @@ impl AgentThinkRuntime {
     /// 获取 cancel_flag 的 Arc 引用（用于构造 UserCancelPolicy）
     pub fn cancel_flag(&self) -> Arc<AtomicBool> {
         self.cancel_flag.clone()
+    }
+
+    /// 订阅取消信号（watch 接收端）：await 点用 [`race_cancel`] / [`wait_cancel`] 竞争
+    ///
+    /// 每次调用得到独立接收端（`watch` 广播）：多个 await 点可同时竞争；订阅晚于
+    /// `cancel()` 也能立刻看到（`borrow()` 为 true），不丢信号。
+    pub fn cancel_watch(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.cancel_tx.subscribe()
     }
 
     /// think_loop 每轮上报时调用
@@ -449,15 +515,21 @@ impl AgentThinkRuntime {
     }
 
     /// 用户取消（由 StateManager.cancel_thinking 调用）
+    ///
+    /// 同步翻转 `AtomicBool`（快照读可见）并广播 watch 信号（在飞的 await 点立即可见）。
     pub fn cancel(&self) -> bool {
         self.cancel_flag.store(true, Ordering::Relaxed);
+        // watch 广播：`send_replace` 无接收者也能成功 —— 取消先于订阅的窗口不丢信号
+        let _ = self.cancel_tx.send_replace(true);
         if let Ok(mut snap) = self.snapshot.write() {
             snap.status = ThinkStatus::Cancelled;
         }
         true
     }
 
-    /// 是否已取消（think_loop 每轮检查）
+    /// 是否已取消（同步快照读：轮首检查 / 策略 `user_cancel` 事实 / runtime-status）
+    ///
+    /// await 点的竞争走 [`cancel_watch`](Self::cancel_watch) + [`race_cancel`]。
     pub fn is_cancelled(&self) -> bool {
         self.cancel_flag.load(Ordering::Relaxed)
     }
@@ -465,6 +537,45 @@ impl AgentThinkRuntime {
     /// 获取运行时快照（前端查询用）
     pub fn snapshot(&self) -> ThinkRuntimeSnapshot {
         self.snapshot.read().map(|s| s.clone()).unwrap_or_default()
+    }
+}
+
+/// 等待取消信号（watch 通道）：已取消则立即返回
+///
+/// 循环先读 `borrow()` 是必要的：`watch::Receiver::changed()` 只保证「值变了」，
+/// 订阅晚于 `cancel()` 时 `changed()` 会先返回一次「已变更」；先读当前值可以短路，
+/// 不必再等下一轮。
+///
+/// 发送端销毁（运行时对象已释放）按「已取消」处理：与 `ws::wait_shutdown` 同口径
+/// —— 没有取消来源时不该让等待者永久挂起。
+pub async fn wait_cancel(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// 取消信号 × 任意 future 的竞争：取消赢 → `None`，future 先完成 → `Some(输出)`
+///
+/// `biased`：取消优先 —— 两路同时就绪时取消赢（已取消后不再产出一轮结果）。
+/// `cancel == None`（无 think_runtime，取不到信号源）→ 直接等 future，行为与改造前一致。
+pub async fn race_cancel<F: std::future::Future>(
+    cancel: Option<&mut tokio::sync::watch::Receiver<bool>>,
+    fut: F,
+) -> Option<F::Output> {
+    match cancel {
+        Some(rx) => {
+            tokio::select! {
+                biased;
+                _ = wait_cancel(rx) => None,
+                out = fut => Some(out),
+            }
+        }
+        None => Some(fut.await),
     }
 }
 

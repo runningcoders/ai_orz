@@ -2,14 +2,19 @@
 //!
 //! 失败降级为空 `IntentAnalysis` 继续走图（`types.rs` `IntentAnalysis` doc 的既有
 //! 约定：不阻塞主流程），错误只留日志——意图识别是增强，不是闸门。
+//!
+//! ⚠️ **取消不是失败**（T5）：`IntentOutcome::Cancelled` 不得走上面的降级分支
+//! （降级会把取消吞掉，还顺手清掉上一轮的终态判断）。取消直接写 Budget 后
+//! `short_circuit` 到 `EXIT_CANCELLED`（图上 `intent --cancelled--> consolidate`），
+//! 由 consolidate 的 EXIT_CANCELLED 分支做 `finalize_abort(AbortKind::Cancelled)`。
 //! 下游对空产物的自愈：`retrieve` 对空 key_terms 短路、`prepare` 的意图区块
 //! 空则不渲染，链路等价于「没有 Phase 1」的老行为。
 
 use super::backend::IntentInput;
 use super::context::{AwakenDeps, NodeBase, read_bus};
 use super::nodes::{
-    Artifacts, EXIT_CLARIFY, EXIT_DIRECT, PromptPack, SIGNAL_CLARIFY, SIGNAL_DIRECT,
-    write_artifacts,
+    Artifacts, EXIT_CANCELLED, EXIT_CLARIFY, EXIT_DIRECT, PromptPack, SIGNAL_CANCELLED,
+    SIGNAL_CLARIFY, SIGNAL_DIRECT, write_artifacts,
 };
 use crate::models::events::AgentLoopEvent;
 use crate::pkg::think_path::{
@@ -17,6 +22,7 @@ use crate::pkg::think_path::{
     ThinkNode,
 };
 use crate::service::domain::runtime::inbox::{InjectedMessage, IntentRevision};
+use crate::service::domain::runtime::intent_analyze::IntentOutcome;
 use crate::service::domain::runtime::types::IntentAnalysis;
 use async_trait::async_trait;
 use common::error::Result;
@@ -44,8 +50,8 @@ pub(crate) trait IntentNodeInput: NodeBase {
     /// 修订成功后清掉残留的降级输入
     fn inbox_clear_pending_turn(&self);
 
-    /// 执行一次意图识别（带增量修订入参）
-    async fn analyze_intent(&self, revision: Option<IntentRevision>) -> Result<IntentAnalysis>;
+    /// 执行一次意图识别（带增量修订入参）：返回结论或「取消」（取消不是 Err）
+    async fn analyze_intent(&self, revision: Option<IntentRevision>) -> Result<IntentOutcome>;
 }
 
 #[async_trait]
@@ -66,7 +72,7 @@ impl IntentNodeInput for AwakenDeps {
         self.runtime.inbox_clear_pending_turn();
     }
 
-    async fn analyze_intent(&self, revision: Option<IntentRevision>) -> Result<IntentAnalysis> {
+    async fn analyze_intent(&self, revision: Option<IntentRevision>) -> Result<IntentOutcome> {
         self.backend
             .analyze_intent(self, IntentInput { revision })
             .await
@@ -139,7 +145,48 @@ impl ThinkNode for IntentNode {
         // 事件口径与 awakening::analyze_input_intent 对齐：失败也发 finished 事件
         // （status=failed），监控才能追踪 Phase 1 的失败率与耗时。
         let (analysis, status) = match input.analyze_intent(revision.clone()).await {
-            Ok(ia) => (ia, "success".to_string()),
+            Ok(IntentOutcome::Analysis(ia)) => (ia, "success".to_string()),
+            Ok(IntentOutcome::Cancelled { total_rounds }) => {
+                // 取消不是失败：直接走取消出口，**不得**落入下面的 Err 降级分支。
+                // 写 Budget（consolidate 的取消提示消息读 total_rounds；缺省也是 0），
+                // 再 short_circuit 写 Prompt/Artifacts（consolidate 要求 bus 有 Prompt）。
+                crate::log_info!(
+                    &input.ctx(),
+                    "legacy_awaken",
+                    "intent analyze cancelled by user, agent_id={}, total_rounds={}",
+                    input.agent().po.id,
+                    total_rounds
+                );
+                bus.insert(
+                    ContextKey::Budget,
+                    LoadDepth::Shallow,
+                    serde_json::json!({
+                        "total_rounds": total_rounds,
+                        "total_tokens": 0,
+                        "elapsed_secs": 0,
+                    }),
+                );
+                let duration_ms = started.elapsed().map(|d| d.as_millis() as u64).unwrap_or(0);
+                let _ = crate::pkg::aop::publish(
+                    input.ctx(),
+                    AgentLoopEvent::finished(
+                        &input.agent().po.id,
+                        &trace_id,
+                        "intent-analyze",
+                        "cancelled",
+                        duration_ms,
+                        None,
+                    ),
+                )
+                .await;
+                return short_circuit(
+                    bus,
+                    EXIT_CANCELLED,
+                    SIGNAL_CANCELLED,
+                    String::new(),
+                    "[取消路径] 用户在意图识别阶段取消，跳过检索与装配，直接进取消收尾。",
+                );
+            }
             Err(e) => {
                 crate::log_error!(
                     &input.ctx(),

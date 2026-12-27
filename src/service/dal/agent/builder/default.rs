@@ -28,7 +28,7 @@
 use crate::models::agent::Agent;
 use crate::models::cortex_types::{ChatMessage, ImagePart};
 use crate::models::message::Message;
-use crate::models::prompt_builder::{PriorMessageScope, ReflexPromptInput};
+use crate::models::prompt_builder::{CANCELLED_PRIOR_MARKER, PriorMessageScope, ReflexPromptInput};
 use crate::models::skill::SkillPo;
 use crate::models::user::UserPo;
 use crate::pkg::text_budget::{self, tokens_of};
@@ -82,6 +82,21 @@ const _: () = assert!(
         + text_budget::share::INTENT_SUMMARY_BP
         <= text_budget::share::BASIS
 );
+
+/// 「已取消消息」引导（【前序消息】区块头，**条件追加**）
+///
+/// 只在本轮前序消息里真的有带 `CANCELLED_PRIOR_MARKER` 标记的条目时才拼：
+/// builder 侧按条目前缀自判（等价于一个「含已取消消息」信号——不必给
+/// `PriorMessages` 加字段，也不必改 `PromptBuilder::prior_messages` 签名，
+/// flat / intent 透传零改动）。无取消消息时区块与改动前逐字节一致，不回归。
+///
+/// 全静态文案：两阶段共用 base，不破 I1/I2 前缀不变量。
+const PRIOR_CANCELLED_HINT: &str = "\
+【已取消的消息】前序消息里带〔用户已取消〕标记的条目，是用户中途叫停的那一轮：\
+该消息已作废、不需要处理，也不代表你现在要做的事。那一轮若留有取消说明，\
+会写明停在哪、当时还有哪些工具或进程在后台运行（PID、命令、日志路径）。\
+若你当前的工作与它相关，可按需自行处理：用 shell_status 查看进度、\
+用 shell_kill 终止；判断没有影响就照常继续，也可以直接忽略。由你自行按需判断。\n\n";
 
 /// 默认 Prompt 构建器（Local Agent 使用）
 ///
@@ -1083,6 +1098,12 @@ impl crate::models::prompt_builder::PromptBuilder for DefaultPromptBuilder {
         if self.prior_messages.is_empty() {
             return;
         }
+        // 本轮前序消息里确有被取消的条目才拼引导（判据 = 取数侧打的行首标记，
+        // 一个常量两处共用；无取消消息时本区块与改动前逐字节一致）
+        let has_cancelled = self
+            .prior_messages
+            .iter()
+            .any(|item| item.starts_with(CANCELLED_PRIOR_MARKER));
         match self.prior_scope {
             PriorMessageScope::Chain => {
                 out.push_str("【前序消息（消息链上下文）】\n");
@@ -1095,6 +1116,9 @@ impl crate::models::prompt_builder::PromptBuilder for DefaultPromptBuilder {
                      按主题找同类讨论用 search_messages。\n\n",
                     self.prior_messages.len()
                 ));
+                if has_cancelled {
+                    out.push_str(PRIOR_CANCELLED_HINT);
+                }
                 for (idx, item) in self.prior_messages.iter().enumerate() {
                     if idx == 0 {
                         out.push_str("〔链头消息〕\n");
@@ -1121,6 +1145,9 @@ impl crate::models::prompt_builder::PromptBuilder for DefaultPromptBuilder {
                         .map(|ts| ts.to_string())
                         .unwrap_or_else(|| "<最早一条消息的 created_at 毫秒>".to_string())
                 ));
+                if has_cancelled {
+                    out.push_str(PRIOR_CANCELLED_HINT);
+                }
                 for item in &self.prior_messages {
                     out.push_str(item);
                     out.push_str("\n\n");

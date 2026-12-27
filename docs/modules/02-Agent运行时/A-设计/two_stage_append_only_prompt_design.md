@@ -169,7 +169,7 @@ Phase 2（正式执行）
 | 思考轮内 | `poll_round`：直接向当前消息列表追加 user 消息 | 保留，且天然满足追加契约 |
 | 检索后 / 思考结束后 | `poll_exit` 的 rethink 原走 `prepare` 重建 Prompt | **改为追加模式**：以 `Artifacts.messages` 为已有对话，尾部追加新输入后继续跑 |
 | 上下文压缩回环 | `overflow → compact → prepare` 重建 | 保留重建；压缩是有损变换，是唯一例外 |
-| 唤醒成功后置 `Processed` | 消费者按 `injected_ids` 批量提交 | 保留；取消或失败仍保持 `Pending` |
+| 唤醒成功后置 `Processed` | 消费者按 `injected_ids` 批量提交 | 保留；**取消落 `MessageStatus::Cancelled` 终态**（与触发消息一起，不再保持 Pending）；失败仍保持 `Pending` |
 
 `poll_exit` 追加模式的判定不能靠「`Artifacts` 存在」——压缩回环也会产生 `Artifacts`。必须由 `poll_exit` 写入一个显式的续跑标记（`InboxState.resume_append` 或等价总线上标记），`prepare` 读取该标记：
 
@@ -241,7 +241,7 @@ Phase 2（正式执行）
 6. **只重发新消息**：执行段不得重复历史、压缩摘要或消息链，否则每轮都会线性膨胀。
 7. **直答/澄清不进入 Phase 2**：短路优先，避免为了缓存多跑一次执行。
 8. **provider 不负责任**：缓存是否生效由 provider 决定；本设计只保证前缀形状，不以命中率替代正确性。
-9. **取消与失败语义不变**：取消不提交吸收消息；意图失败降级不阻塞主流程。
+9. **取消与失败语义**：取消时吸收消息与触发消息一起落 `MessageStatus::Cancelled` 终态（不再保持 Pending）；失败保持 Pending；意图失败降级不阻塞主流程。
 10. **`poll_exit` 的 rethink 不得重建 base**：必须走续跑标记 + 既有消息追加；否则 I5 失效，这正是既有实现需要随本设计一起调整的唯一一处。
 11. **压缩回环是唯一重建例外**：`overflow → compact → prepare` 必须有损压缩后重建；不得为了缓存把压缩摘要塞回原 base。
 12. **续跑标记必须显式**：不能用「`Artifacts` 存在」推断，否则压缩回环会被误判成追加；`Artifacts.messages` 为空时必须退回重建，兼容脚本后端与外部执行器。

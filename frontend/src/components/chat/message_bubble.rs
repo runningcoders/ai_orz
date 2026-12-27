@@ -17,8 +17,8 @@ use crate::store::directory::use_directory;
 use crate::utils::avatar::avatar_initials;
 use crate::utils::file::format_file_size;
 use crate::utils::message::{
-    MSG_AUDIO, MSG_MIXED, MSG_TEXT, bubble_tone, is_attachment_message, normalize_markdown_type,
-    role_avatar, role_class, role_label, voice_message_view,
+    MSG_AUDIO, MSG_MIXED, MSG_TEXT, bubble_tone, is_attachment_message, message_status_badge,
+    normalize_markdown_type, role_avatar, role_class, role_label, voice_message_view,
 };
 use crate::utils::time::format_message_time;
 
@@ -136,6 +136,10 @@ pub fn MessageBubble(
                     if let Some(html) = receiver {
                         span { class: "message-arrow", "→" }
                         span { class: "message-receiver", dangerous_inner_html: "{html}" }
+                    }
+                    // 「已取消」角标（status == 5）：消息照常展示，只在 meta 行加标记
+                    if let Some((badge_cls, badge_text)) = message_status_badge(msg.status) {
+                        span { class: "{badge_cls}", "{badge_text}" }
                     }
                     span { class: "message-time", "{time}" }
                 }

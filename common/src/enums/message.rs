@@ -204,6 +204,10 @@ pub enum MessageStatus {
     Processed = 3,
     /// Failed (处理失败)
     Failed = 4,
+    /// Cancelled (用户取消思考，终态·照常展示；视同已处理，≠ Recalled 的「不展示」)
+    ///
+    /// 判别值 5 为**末尾追加**（0..=4 已落库，禁止插中间）。
+    Cancelled = 5,
 }
 
 impl From<i32> for MessageStatus {
@@ -214,6 +218,7 @@ impl From<i32> for MessageStatus {
             2 => MessageStatus::Processing,
             3 => MessageStatus::Processed,
             4 => MessageStatus::Failed,
+            5 => MessageStatus::Cancelled,
             _ => MessageStatus::default(),
         }
     }
@@ -244,12 +249,19 @@ impl MessageStatus {
         matches!(self, MessageStatus::Pending | MessageStatus::Processing)
     }
 
-    /// 是否终态：一旦到达就不该再被任何生命周期回调覆盖（`Recalled` / `Processed`）
+    /// 是否终态：一旦到达就不该再被任何生命周期回调覆盖（`Recalled` / `Processed` / `Cancelled`）
     ///
     /// ⚠️ `Failed` **不在终态里**：它是可重投的中间态（重投成功后仍会走到 `Processed`）。
     /// 把它误判成终态会让失败消息永久卡死。
+    ///
+    /// `Cancelled` 是终态：用户取消唤醒后该批消息**不再回到 Pending**（重开靠用户新消息），
+    /// 也不得被 `on_started` / `on_failed` / `on_consumed` 这些生命周期回调覆盖成
+    /// `Processing` / `Pending` / `Processed`（否则「已取消」痕迹会被抹掉、消息会被复活重投）。
     pub fn is_terminal(&self) -> bool {
-        matches!(self, MessageStatus::Recalled | MessageStatus::Processed)
+        matches!(
+            self,
+            MessageStatus::Recalled | MessageStatus::Processed | MessageStatus::Cancelled
+        )
     }
 }
 
@@ -280,6 +292,8 @@ mod tests {
         assert!(!MessageStatus::Recalled.is_unfinished());
         // Failed 是可被重投的中间态，不在「未完成」里 —— 它由别的路径兜
         assert!(!MessageStatus::Failed.is_unfinished());
+        // Cancelled 是终态：取消后不再算「未完成」，重开靠用户新消息（不是靠它自己还挂着）
+        assert!(!MessageStatus::Cancelled.is_unfinished());
     }
 
     #[test]
@@ -291,7 +305,13 @@ mod tests {
         assert!(!MessageStatus::Processing.is_terminal());
     }
 
-    /// 状态值不能漂移：`#[repr(i32)]` 的判别值已在库里落地
+    /// `Cancelled` 是终态：生命周期回调不得把它覆盖成 Processing / Pending / Processed
+    #[test]
+    fn cancelled_is_terminal() {
+        assert!(MessageStatus::Cancelled.is_terminal());
+    }
+
+    /// 状态值不能漂移：`#[repr(i32)]` 的判别值已在库里落地（只能在末尾追加）
     #[test]
     fn status_discriminants_are_stable() {
         assert_eq!(MessageStatus::Recalled.to_i32(), 0);
@@ -299,5 +319,41 @@ mod tests {
         assert_eq!(MessageStatus::Processing.to_i32(), 2);
         assert_eq!(MessageStatus::Processed.to_i32(), 3);
         assert_eq!(MessageStatus::Failed.to_i32(), 4);
+        // 5 是末尾追加的 Cancelled —— 0..=4 一个都不许动
+        assert_eq!(MessageStatus::Cancelled.to_i32(), 5);
+    }
+
+    /// 判别值通道必须闭环：`from_i32(to_i32(x)) == x`，且 5 必须回到 Cancelled
+    /// （落回 `Default` 会把「已取消」静默变成「待处理」—— 正好是最不能出的那种错）
+    #[test]
+    fn discriminant_roundtrip_covers_cancelled() {
+        for s in [
+            MessageStatus::Recalled,
+            MessageStatus::Pending,
+            MessageStatus::Processing,
+            MessageStatus::Processed,
+            MessageStatus::Failed,
+            MessageStatus::Cancelled,
+        ] {
+            assert_eq!(
+                MessageStatus::from_i32(s.to_i32()),
+                s,
+                "判别值往返漂移：{s:?} -> {}",
+                s.to_i32()
+            );
+        }
+        assert_eq!(MessageStatus::from(5i32), MessageStatus::Cancelled);
+        assert_eq!(MessageStatus::from(5i64), MessageStatus::Cancelled);
+        // 未知值仍落 Default（Pending），不 panic —— 既有约定不变
+        assert_eq!(MessageStatus::from(99i32), MessageStatus::Pending);
+    }
+
+    /// serde 通道：无 rename，变体名原样（`"Cancelled"`）—— 锁死，不要写成小写
+    #[test]
+    fn cancelled_serializes_as_variant_name() {
+        let json = serde_json::to_value(MessageStatus::Cancelled).expect("serialize");
+        assert_eq!(json, serde_json::json!("Cancelled"));
+        let back: MessageStatus = serde_json::from_value(json).expect("deserialize");
+        assert_eq!(back, MessageStatus::Cancelled);
     }
 }

@@ -78,8 +78,21 @@ impl AgentLifecycle for IntentLifecycle {
                 },
             )
             .await?;
-        self.result = Some(result);
-        Ok(())
+        match result {
+            crate::service::domain::runtime::intent_analyze::IntentOutcome::Analysis(ia) => {
+                self.result = Some(ia);
+                Ok(())
+            }
+            // 取消（T5）：本生命周期（RuntimeAwakening::analyze_input_intent，
+            // 全库无真实调用方）仍按「未产出结论」上抛 Err —— 主链路
+            // legacy_awaken 的 IntentNode 才是取消的收尾出口（走 EXIT_CANCELLED）。
+            crate::service::domain::runtime::intent_analyze::IntentOutcome::Cancelled {
+                total_rounds,
+            } => Err(common::error::err!(
+                Internal,
+                "intent lifecycle cancelled by user before Final (total_rounds={total_rounds})"
+            )),
+        }
     }
 
     async fn finish(&mut self, turn: &LifecycleTurn, failure: Option<&Error>) -> Result<()> {
