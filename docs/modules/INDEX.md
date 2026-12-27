@@ -7,7 +7,7 @@
 > 覆盖三个层：`A-设计`（为什么）· `B-落地方案`（要去哪）· `C-知识`（是什么）。
 > 机器可读版见 `INDEX.json`；Agent 实现需求请从 `docs/AGENT_GUIDE.md` 进入。
 
-**合计 689 篇 / 14,660,629 B**，分布于 15 个模块。
+**合计 689 篇 / 14,663,204 B**，分布于 15 个模块。
 
 ## 模块概览
 
@@ -17,7 +17,7 @@
 | [01-组织与权限](#01-组织与权限) | 4 | 7 | 36 | 47 | 906,320 |
 | [02-Agent运行时](#02-agent运行时) | 13 | 18 | 19 | 50 | 1,375,223 |
 | [03-记忆系统](#03-记忆系统) | 1 | 4 | 13 | 18 | 385,379 |
-| [04-对话与消息](#04-对话与消息) | 8 | 9 | 21 | 38 | 935,323 |
+| [04-对话与消息](#04-对话与消息) | 8 | 9 | 21 | 38 | 937,898 |
 | [05-任务与项目](#05-任务与项目) | 7 | 11 | 53 | 71 | 1,301,735 |
 | [06-工具与技能](#06-工具与技能) | 12 | 14 | 52 | 78 | 1,845,013 |
 | [07-外部Agent(A2A)](#07-外部agenta2a) | 3 | 3 | 21 | 27 | 527,830 |
@@ -286,15 +286,15 @@
 | 5 | [ChatMessage::System 消息角色：人设/指令/规则 与 对话内容 分层传递给 Chat Completions API](<04-对话与消息/C-知识/ChatMessage::System 消息角色：人设·指令·规则 与 对话内容分层传递给 Chat Completions API/ChatMessage::System 消息角色：人设·指令·规则 与 对话内容分层传递给 Chat Completions API.md>) | 4,746 |
 | 6 | [InboundState 入站运行状态：动态游标 + 会话滚动刷新 + fail-open 游标损坏恢复](<04-对话与消息/C-知识/InboundState 入站运行状态：动态游标 + 会话滚动刷新/InboundState 入站运行状态：动态游标 + 会话滚动刷新.md>) | 8,474 |
 | 7 | [WebSocket 与 SSE](<04-对话与消息/C-知识/WebSocket 与 SSE.md>) | 15,427 |
-| 8 | [多渠道消息系统](<04-对话与消息/C-知识/多渠道消息系统.md>) | 25,355 |
+| 8 | [多渠道消息系统](<04-对话与消息/C-知识/多渠道消息系统.md>) | 25,926 |
 | 9 | [实时推送](<04-对话与消息/C-知识/实时推送.md>) | 22,204 |
 | 10 | [微信 iLink 专属渠道](<04-对话与消息/C-知识/微信 iLink 专属渠道.md>) | 38,871 |
 | 11 | [微信 iLink 专属渠道闭环（wechat_dal + ilink_dao + inbound_state + 授权流程）](<04-对话与消息/C-知识/微信 iLink 专属渠道闭环：wechat_dal + ilink_dao + inbound_state + 授权流程/微信 iLink 专属渠道闭环：wechat_dal + ilink_dao + inbound_state + 授权流程.md>) | 23,805 |
 | 12 | [消息交互与SSE推送：MessageDomain双能力 + AgentLoopConsumer循环 + 多渠道出站5类](<04-对话与消息/C-知识/消息交互与SSE推送：MessageDomain双能力 + AgentLoopConsumer循环 + 多渠道出站5类/消息交互与SSE推送：MessageDomain双能力 + AgentLoopConsumer循环 + 多渠道出站5类.md>) | 47,004 |
-| 13 | [消息出站引用回复：thread_id 继承 + ReplyTarget 反查父消息 + 飞书 reply 端点 + 静默降级](<04-对话与消息/C-知识/消息出站引用回复：thread_id 继承 + ReplyTarget 反查父消息 + 飞书 reply 端点 + 静默降级/消息出站引用回复：thread_id 继承 + ReplyTarget 反查父消息 + 飞书 reply 端点 + 静默降级.md>) | 9,478 |
-| 14 | [消息处理核心](<04-对话与消息/C-知识/消息处理核心.md>) | 22,386 |
+| 13 | [消息出站引用回复：thread_id 继承 + ReplyTarget 反查父消息 + 飞书 reply 端点 + 静默降级](<04-对话与消息/C-知识/消息出站引用回复：thread_id 继承 + ReplyTarget 反查父消息 + 飞书 reply 端点 + 静默降级/消息出站引用回复：thread_id 继承 + ReplyTarget 反查父消息 + 飞书 reply 端点 + 静默降级.md>) | 10,740 |
+| 14 | [消息处理核心](<04-对话与消息/C-知识/消息处理核心.md>) | 22,669 |
 | 15 | [消息渠道入站适配中台（MessageInboundAdapter + Registry + 生命周期）](<04-对话与消息/C-知识/消息渠道入站适配中台：MessageInboundAdapter trait + MessageAdapterRegistry 全局注册 + start_all stop_all 生命周期/消息渠道入站适配中台：MessageInboundAdapter trait + MessageAdapterRegistry 全局注册 + start_all stop_all 生命周期.md>) | 46,227 |
-| 16 | [消息渠道管理（业务功能层）](<04-对话与消息/C-知识/消息渠道管理.md>) | 44,371 |
+| 16 | [消息渠道管理（业务功能层）](<04-对话与消息/C-知识/消息渠道管理.md>) | 44,830 |
 | 17 | [消息渠道适配器](<04-对话与消息/C-知识/消息渠道适配器.md>) | 35,337 |
 | 18 | [消息管理](<04-对话与消息/C-知识/消息管理.md>) | 20,092 |
 | 19 | [消息系统（业务功能层）](<04-对话与消息/C-知识/消息系统.md>) | 22,683 |
