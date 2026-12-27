@@ -3,7 +3,7 @@
   "schema": 1,
   "note": "机器可读知识库索引，由 `make wiki-index` 重建，请勿手工编辑。path 相对 docs/modules/；status 只从文档显式信号推导，未标注表示需人工确认。",
   "total": 689,
-  "total_bytes": 14663204,
+  "total_bytes": 14665349,
   "modules": [
     {
       "id": "00-总览与架构",
@@ -962,7 +962,7 @@
           "path": "02-Agent运行时/A-设计/two_stage_append_only_prompt_design.md",
           "name": "two_stage_append_only_prompt_design",
           "title": "两阶段唤醒 Prompt 追加化与前缀缓存设计",
-          "bytes": 24785,
+          "bytes": 24876,
           "status": "现行",
           "scope": [
             "src/service/domain/runtime/intent_analyze.rs",
@@ -1308,7 +1308,7 @@
           "path": "02-Agent运行时/C-知识/运行时领域.md",
           "name": "运行时领域",
           "title": "运行时领域",
-          "bytes": 62842
+          "bytes": 64282
         }
       ]
     },
@@ -1548,7 +1548,7 @@
           "path": "04-对话与消息/A-设计/message_recall_design.md",
           "name": "message_recall_design",
           "title": "消息撤回与取消能力设计",
-          "bytes": 29408,
+          "bytes": 29770,
           "status": "现行",
           "scope": [
             "common/src/api/message.rs",
@@ -1695,7 +1695,7 @@
           "path": "04-对话与消息/B-落地方案/消息撤回与取消能力.md",
           "name": "消息撤回与取消能力",
           "title": "消息撤回与取消能力落地",
-          "bytes": 19985,
+          "bytes": 20156,
           "status": "已完成",
           "scope": [
             "common/src/api/message.rs",
@@ -6141,7 +6141,7 @@
           "path": "13-数据模型/C-知识/消息系统.md",
           "name": "消息系统",
           "title": "消息系统（数据模型层）",
-          "bytes": 23557
+          "bytes": 23638
         },
         {
           "tier": "C-知识",

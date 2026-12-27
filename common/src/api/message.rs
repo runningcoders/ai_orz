@@ -85,7 +85,7 @@ pub struct MessageListItem {
     pub to_role: i32,
     /// 消息类型（0=Text, 5=ToolCallRequest, 6=ToolCallResult, 9=TaskAssignment 等）
     pub message_type: i32,
-    /// 消息状态（0=Recalled, 1=Pending, 2=Processing, 3=Processed, 4=Failed）
+    /// 消息状态（0=Recalled, 1=Pending, 2=Processing, 3=Processed, 4=Failed, 5=Cancelled）
     pub status: i32,
     /// 消息内容
     pub content: String,

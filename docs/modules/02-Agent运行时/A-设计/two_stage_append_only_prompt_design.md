@@ -169,7 +169,7 @@ Phase 2（正式执行）
 | 思考轮内 | `poll_round`：直接向当前消息列表追加 user 消息 | 保留，且天然满足追加契约 |
 | 检索后 / 思考结束后 | `poll_exit` 的 rethink 原走 `prepare` 重建 Prompt | **改为追加模式**：以 `Artifacts.messages` 为已有对话，尾部追加新输入后继续跑 |
 | 上下文压缩回环 | `overflow → compact → prepare` 重建 | 保留重建；压缩是有损变换，是唯一例外 |
-| 唤醒成功后置 `Processed` | 消费者按 `injected_ids` 批量提交 | 保留；取消或失败仍保持 `Pending` |
+| 唤醒成功后置 `Processed` | 消费者按 `injected_ids` 批量提交 | 保留；**取消落 `MessageStatus::Cancelled` 终态**（与触发消息一起，不再保持 Pending）；失败仍保持 `Pending` |
 
 `poll_exit` 追加模式的判定不能靠「`Artifacts` 存在」——压缩回环也会产生 `Artifacts`。必须由 `poll_exit` 写入一个显式的续跑标记（`InboxState.resume_append` 或等价总线上标记），`prepare` 读取该标记：
 
