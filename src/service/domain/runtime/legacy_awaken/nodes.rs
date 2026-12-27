@@ -12,6 +12,7 @@ use super::summary_gate;
 use crate::models::cortex_types::{ChatMessage, ImagePart};
 use crate::models::memory::MemoryTrace;
 use crate::models::message::Message;
+use crate::pkg::agent_runtime_state::AgentThinkRuntime;
 use crate::pkg::stats::AgentAwakeEvent;
 use crate::pkg::think_path::{
     ContextKey, LoadDepth, NodeContract, NodeId, NodeOutcome, NodeSignal, PhaseId, ThinkBus,
@@ -329,6 +330,8 @@ pub(crate) trait ConsolidateNodeInput: NodeBase {
     fn domain(&self) -> &dyn LifecycleRuntime;
     /// 小脑判定 DAL（总结门）；由装配期注入，图内不取全局单例
     fn brain_dal(&self) -> Arc<dyn BrainDal>;
+    /// 思考运行时：取消提示消息要读 in-flight 行动槽
+    fn think_runtime(&self) -> &Arc<AgentThinkRuntime>;
     /// 完成后压缩（`TurnArchive`）
     async fn compact(&self, input: CompactInput) -> Result<CompactOutcome>;
 }
@@ -431,6 +434,10 @@ impl ConsolidateNodeInput for AwakenDeps {
 
     fn brain_dal(&self) -> Arc<dyn BrainDal> {
         Arc::clone(&self.brain_dal)
+    }
+
+    fn think_runtime(&self) -> &Arc<AgentThinkRuntime> {
+        &self.think_runtime
     }
 
     async fn compact(&self, input: CompactInput) -> Result<CompactOutcome> {
@@ -1102,6 +1109,63 @@ impl ThinkNode for CompactNode {
     }
 }
 
+/// 取消提示消息：以 Agent→User 普通消息写进消息链（`to_role=User`：只投递，不唤醒）。
+///
+/// 四段文案：停在哪（阶段 + 轮次）/ 最近一次行动（已跑时长、PID、log 路径）/
+/// 本次 in-flight call_id 名下仍在 Running 的进程 / 之后怎么处理。
+/// 读 in-flight 行动槽（取消时不清）+ 进程 registry（按 call_id 精确过滤，
+/// 不扫全表）。发送失败只记 warn —— 取消本身已经生效，不能因提示失败阻断收尾。
+async fn send_cancel_notice(input: &dyn ConsolidateNodeInput, total_rounds: usize) {
+    let notice = crate::service::domain::runtime::cancel_notice::notice_from_runtime(
+        input.think_runtime(),
+        total_rounds,
+        common::constants::utils::current_timestamp_ms() as u64,
+    );
+
+    let ctx = input.ctx().clone();
+    let to_user_id = if !input.message().po.root_user_id.is_empty() {
+        input.message().po.root_user_id.clone()
+    } else {
+        ctx.user_id().cloned().unwrap_or_else(|| ctx.uid())
+    };
+    if to_user_id.is_empty() {
+        crate::log_warn!(
+            &ctx,
+            "legacy_awaken",
+            "cancel notice skipped: no recipient user id (agent={}, message={})",
+            input.agent().po.id,
+            input.message().po.id
+        );
+        return;
+    }
+
+    // 先绑定 Arc 再取 delivery：直接链式调用会让临时 Arc 在 await 前被 drop。
+    let message_domain = crate::service::domain::message::domain();
+    let sent = message_domain
+        .delivery()
+        .send_to_user(
+            ctx.clone(),
+            crate::service::domain::message::SendToUserCommand {
+                from_agent_id: &input.agent().po.id,
+                to_user_id: &to_user_id,
+                content: &notice,
+                project_id: ctx.project_id().map(String::as_str),
+                task_id: ctx.task_id().map(String::as_str),
+                reply_to_id: Some(input.message().po.id.as_str()),
+            },
+        )
+        .await;
+    match sent {
+        Ok(message) => crate::log_info!(
+            &ctx,
+            "legacy_awaken",
+            "cancel notice sent: message_id={}",
+            message.po.id
+        ),
+        Err(e) => crate::log_warn!(&ctx, "legacy_awaken", "cancel notice send failed: {:?}", e),
+    }
+}
+
 // ==================== Consolidate：收尾 ====================
 
 /// 收尾节点：写 Trace / 完成后压缩 / 统计 / 循环完成事件
@@ -1230,6 +1294,8 @@ impl ThinkNode for ConsolidateNode {
                     ),
                 )
                 .await;
+                // 取消提示消息：Agent→User 普通消息进消息链（to_role=User：只投递，不唤醒）。
+                send_cancel_notice(input.as_ref(), budget.total_rounds).await;
             }
             write_artifacts(bus, &artifacts)?;
             return Ok(NodeOutcome::new(NodeSignal::Done));

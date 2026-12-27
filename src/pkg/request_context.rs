@@ -93,6 +93,15 @@ pub struct RequestContext {
     #[log_field]
     pub tool_call_id: Option<String>,
 
+    /// `tool_call_id` 是否由上游**预分配**（不是业务方显式指定的幂等键）
+    ///
+    /// `true` 时 `ToolCallDao::execute` 跳过「业务指定 call_id」的幂等查重
+    /// （`read_call_by_id` 会全量扫 sidecar 索引）：预分配的是全新随机 UUID v7，
+    /// 查历史必然落空，查一次只是白白扫描。dispatch 为了让 in-flight 行动槽
+    /// 提前拿到 call_id（取消时按它精确过滤进程 registry）而预分配它。
+    /// ⚠️ 同 `tool_call_id`：单次调用级字段，不随 [`ContextCarrier`] 传播。
+    pub tool_call_id_preallocated: bool,
+
     /// 本次唤醒的入口消息 ID（消息链锚点）
     ///
     /// 【归属】与 `tool_call_id` 不同，这是**链上下文**而非单次调用级标识：
@@ -184,6 +193,7 @@ pub struct RequestContextBuilder {
     model_provider_id: Option<String>,
     model_name: Option<String>,
     tool_call_id: Option<String>,
+    tool_call_id_preallocated: bool,
     trigger_message_id: Option<String>,
     call_profile: CallProfile,
     match_vars: BTreeMap<String, String>,
@@ -230,6 +240,7 @@ impl RequestContextBuilder {
             model_provider_id: None,
             model_name: None,
             tool_call_id: None,
+            tool_call_id_preallocated: false,
             trigger_message_id: None,
             call_profile: CallProfile::default(),
             match_vars: BTreeMap::new(),
@@ -303,6 +314,12 @@ impl RequestContextBuilder {
 
     pub fn tool_call_id(mut self, tool_call_id: impl Into<String>) -> Self {
         self.tool_call_id = Some(tool_call_id.into());
+        self
+    }
+
+    /// 标记 `tool_call_id` 是预分配的（非业务幂等键）——见字段文档
+    pub fn tool_call_id_preallocated(mut self, preallocated: bool) -> Self {
+        self.tool_call_id_preallocated = preallocated;
         self
     }
 
@@ -424,6 +441,7 @@ impl RequestContextBuilder {
             model_provider_id: self.model_provider_id,
             model_name: self.model_name,
             tool_call_id: self.tool_call_id,
+            tool_call_id_preallocated: self.tool_call_id_preallocated,
             trigger_message_id: self.trigger_message_id,
             call_profile: self.call_profile,
             match_vars: self.match_vars,
@@ -460,6 +478,7 @@ impl RequestContext {
             model_provider_id: self.model_provider_id.clone(),
             model_name: self.model_name.clone(),
             tool_call_id: self.tool_call_id.clone(),
+            tool_call_id_preallocated: self.tool_call_id_preallocated,
             trigger_message_id: self.trigger_message_id.clone(),
             call_profile: self.call_profile,
             match_vars: self.match_vars.clone(),
@@ -599,6 +618,11 @@ impl RequestContext {
     /// 获取本次唤醒的入口消息 ID（消息链锚点）
     pub fn trigger_message_id(&self) -> Option<&String> {
         self.trigger_message_id.as_ref()
+    }
+
+    /// `tool_call_id` 是否为预分配（见字段文档）
+    pub fn tool_call_id_preallocated(&self) -> bool {
+        self.tool_call_id_preallocated
     }
 
     /// 工具调用可观测档位（轻量链路跳过 AOP 打点，见 [`CallProfile`]）

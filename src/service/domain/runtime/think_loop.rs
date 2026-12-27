@@ -1456,4 +1456,388 @@ mod tests {
             "取消发生在小脑 decide 挂起期间"
         );
     }
+    // ══════ T2 dispatch 取消：工具 await 的取消竞争（不 kill 进程） ══════
+
+    /// dispatch 的取消竞争：工具的 `call()` 挂起时广播 cancel → 立即返回
+    /// `ThinkLoopResult::Cancelled`（不等工具返回），并且：
+    /// - **不 kill 进程**：registry 条目仍 Running，shell_status / shell_kill 可用；
+    /// - 本轮剩余工具不再发起（第二个工具 call 计数为 0）；
+    /// - in-flight 行动槽保留（consolidate 的取消提示消息据此拼文案：工具名 / 已跑时长 / PID / log 路径）。
+    #[cfg(unix)]
+    #[sqlx::test]
+    async fn cancel_wins_tool_await_keeps_in_flight_slot_and_process(pool: sqlx::SqlitePool) {
+        use crate::models::brain::Brain;
+        use crate::models::cortex_types::{
+            ChatMessage, ModelCallOptions, ThinkResult, ToolCallRequest, ToolDescriptor,
+        };
+        use crate::models::model_provider::ModelProvider;
+        use crate::models::tool::{CoreTool, Tool, ToolPo};
+        use crate::pkg::agent_runtime_state::AgentThinkRuntime;
+        use crate::pkg::request_context::RequestContext;
+        use crate::pkg::tool_registry::{BuiltinToolFactory, get_registry};
+        use crate::service::dal::brain::BrainDal;
+        use crate::service::domain::runtime::types::ThinkLoopParams;
+        use async_trait::async_trait;
+        use common::enums::{CallerType, ToolProtocol};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        /// 脚本化测试工具：`hang = true` → 进入 `call()` 先通知、再永久挂起
+        /// （只有取消竞争能把它唤醒回来）；`hang = false` → 立即返回（用于
+        /// 「取消后本轮剩余工具不再发起」的计数断言）。
+        #[derive(Clone)]
+        struct ScriptTool {
+            po: ToolPo,
+            hang: bool,
+            calls: Arc<AtomicUsize>,
+            entered: Option<Arc<tokio::sync::Notify>>,
+        }
+
+        #[async_trait]
+        impl CoreTool for ScriptTool {
+            fn po(&self) -> &ToolPo {
+                &self.po
+            }
+            async fn call(
+                &self,
+                _ctx: RequestContext,
+                _args: serde_json::Value,
+            ) -> common::error::Result<serde_json::Value> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                if self.hang {
+                    if let Some(entered) = &self.entered {
+                        entered.notify_one();
+                    }
+                    // 永不返回：若取消没把它打断，外层 timeout 会判红
+                    std::future::pending::<()>().await;
+                    unreachable!("pending 永不返回")
+                }
+                Ok(serde_json::Value::Null)
+            }
+        }
+
+        #[derive(Clone)]
+        struct ScriptToolFactory {
+            po: ToolPo,
+            hang: bool,
+            calls: Arc<AtomicUsize>,
+            entered: Option<Arc<tokio::sync::Notify>>,
+        }
+
+        impl BuiltinToolFactory for ScriptToolFactory {
+            fn create_po(&self) -> ToolPo {
+                self.po.clone()
+            }
+            fn create(&self, po: ToolPo) -> Box<dyn CoreTool> {
+                Box::new(ScriptTool {
+                    po,
+                    hang: self.hang,
+                    calls: self.calls.clone(),
+                    entered: self.entered.clone(),
+                })
+            }
+        }
+
+        /// 首轮就回 ToolCall（两个工具：第一个挂起、第二个永不到达）的 BrainDal
+        struct ToolCallThinkDal {
+            think_calls: AtomicUsize,
+            tool_calls: Vec<ToolCallRequest>,
+        }
+
+        #[async_trait]
+        impl BrainDal for ToolCallThinkDal {
+            async fn wake_brain(
+                &self,
+                _ctx: RequestContext,
+                _agent: &crate::models::agent::AgentPo,
+                _memories: Vec<crate::models::memory::Memory>,
+            ) -> common::error::Result<Brain> {
+                unimplemented!("cancel test: wake_brain not needed")
+            }
+            async fn test_connection(
+                &self,
+                _ctx: RequestContext,
+                _provider: &ModelProvider,
+                _prompt: &str,
+            ) -> common::error::Result<String> {
+                unimplemented!("cancel test: test_connection not needed")
+            }
+            async fn think(
+                &self,
+                _ctx: RequestContext,
+                _brain: &Brain,
+                _messages: &[ChatMessage],
+                _tools: &[ToolDescriptor],
+                _options: &ModelCallOptions,
+            ) -> common::error::Result<ThinkResult> {
+                self.think_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(ThinkResult::ToolCall {
+                    content: None,
+                    tool_calls: self.tool_calls.clone(),
+                    usage: Default::default(),
+                    reasoning_items: Vec::new(),
+                })
+            }
+            async fn decide(
+                &self,
+                _ctx: RequestContext,
+                _brain: &Brain,
+                _requests: Vec<crate::pkg::policy::DecisionRequest>,
+            ) -> crate::service::dal::brain::DecisionOutcome {
+                unimplemented!("cancel test: decide not needed")
+            }
+            async fn embed_entity(
+                &self,
+                _ctx: RequestContext,
+                _entity: &dyn crate::models::vector::Vectorizable,
+            ) -> common::error::Result<Option<crate::models::vector::VectorIndexParams>>
+            {
+                Ok(None)
+            }
+            async fn embed_text_for_search(
+                &self,
+                _ctx: RequestContext,
+                _text: &str,
+            ) -> common::error::Result<Option<crate::models::vector::VectorIndexParams>>
+            {
+                Ok(None)
+            }
+        }
+
+        let ctx = init_cancel_test_env(pool).await;
+        let agent_id = format!("agent-cancel-tool-{}", uuid::Uuid::now_v7());
+        let mut agent = make_cancel_test_agent(&agent_id);
+
+        let suffix = uuid::Uuid::now_v7();
+        let hang_tool_id = format!("cancel_dispatch_hang_{suffix}");
+        let after_tool_id = format!("cancel_dispatch_after_{suffix}");
+        let wire_hang = common::llm_schema::to_wire_tool_name(&hang_tool_id);
+
+        let hang_calls = Arc::new(AtomicUsize::new(0));
+        let after_calls = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(tokio::sync::Notify::new());
+
+        let hang_po = ToolPo::new(
+            hang_tool_id.clone(),
+            "cancel_dispatch_hang".to_string(),
+            "hangs on call".to_string(),
+            ToolProtocol::Builtin,
+            serde_json::Value::Null,
+            None,
+            vec![],
+            Some("test-user".to_string()),
+        );
+        let after_po = ToolPo::new(
+            after_tool_id.clone(),
+            "cancel_dispatch_after".to_string(),
+            "must not be called after cancel".to_string(),
+            ToolProtocol::Builtin,
+            serde_json::Value::Null,
+            None,
+            vec![],
+            Some("test-user".to_string()),
+        );
+        get_registry().register_builtin_factory(Box::new(ScriptToolFactory {
+            po: hang_po.clone(),
+            hang: true,
+            calls: hang_calls.clone(),
+            entered: Some(entered.clone()),
+        }));
+        get_registry().register_builtin_factory(Box::new(ScriptToolFactory {
+            po: after_po.clone(),
+            hang: false,
+            calls: after_calls.clone(),
+            entered: None,
+        }));
+        agent.set_tools(vec![
+            Tool {
+                po: hang_po.clone(),
+                our_tool: Box::new(ScriptTool {
+                    po: hang_po.clone(),
+                    hang: true,
+                    calls: hang_calls.clone(),
+                    entered: Some(entered.clone()),
+                }),
+                search_match: None,
+                stats: None,
+            },
+            Tool {
+                po: after_po.clone(),
+                our_tool: Box::new(ScriptTool {
+                    po: after_po.clone(),
+                    hang: false,
+                    calls: after_calls.clone(),
+                    entered: None,
+                }),
+                search_match: None,
+                stats: None,
+            },
+        ]);
+
+        let dal = Arc::new(ToolCallThinkDal {
+            think_calls: AtomicUsize::new(0),
+            tool_calls: vec![
+                ToolCallRequest {
+                    id: "model_call_1".to_string(),
+                    name: wire_hang.clone(),
+                    arguments: serde_json::json!({"command": "sleep 300"}),
+                },
+                ToolCallRequest {
+                    id: "model_call_2".to_string(),
+                    name: common::llm_schema::to_wire_tool_name(&after_tool_id),
+                    arguments: serde_json::json!({}),
+                },
+            ],
+        });
+        let domain = RuntimeDomainImpl::new(dal.clone());
+
+        // Agent 身份 ctx：process registry 的 agent_id / shell_status / shell_kill 的 scope 校验都靠它
+        let ctx = ctx
+            .to_builder()
+            .caller_type(CallerType::Agent)
+            .agent_id(&agent_id)
+            .build();
+
+        let think_runtime = Arc::new(AgentThinkRuntime::new(
+            agent_id.clone(),
+            "trace-cancel-tool".to_string(),
+        ));
+        let messages = vec![ChatMessage::system("sys"), ChatMessage::user("hi")];
+        let descriptors: Vec<ToolDescriptor> = Vec::new();
+        let params = ThinkLoopParams::new(
+            ctx.clone(),
+            &agent,
+            ThinkingScene::Awaken,
+            "trace-cancel-tool",
+            messages,
+            &descriptors,
+        )
+        .with_rounds(5, 0)
+        .with_monitoring(&think_runtime)
+        .with_silent(true)
+        .with_brain_dal(dal.clone());
+
+        let canceller = {
+            let rt = think_runtime.clone();
+            let entered = entered.clone();
+            tokio::spawn(async move {
+                entered.notified().await; // 等工具 call 真的进入
+                rt.cancel();
+            })
+        };
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            domain.run_think_loop(params),
+        )
+        .await
+        .expect("取消应在工具 await 点立即生效，不得等挂起的工具返回")
+        .expect("取消必须走 ThinkLoopResult::Cancelled，不得做成普通 Err");
+        canceller.await.expect("canceller task");
+
+        assert!(
+            matches!(
+                result,
+                ThinkLoopResult::Cancelled {
+                    total_rounds: 1,
+                    ..
+                }
+            ),
+            "取消赢在工具 await → Cancelled 且 total_rounds=已开始轮次数(1)，实际: {result:?}"
+        );
+        assert_eq!(
+            hang_calls.load(Ordering::SeqCst),
+            1,
+            "取消前工具已进入 call 一次"
+        );
+        assert_eq!(
+            after_calls.load(Ordering::SeqCst),
+            0,
+            "取消后本轮剩余工具不得再发起（不再产生新的工具副作用）"
+        );
+        assert_eq!(
+            dal.think_calls.load(Ordering::SeqCst),
+            1,
+            "取消后不得再开下一轮 LLM 调用"
+        );
+
+        let action = think_runtime
+            .in_flight()
+            .expect("取消时 in-flight 行动槽不得被清（consolidate 的取消提示消息要读它）");
+        assert_eq!(
+            action.tool_name, wire_hang,
+            "槽里工具名 = 模型回传的 wire name"
+        );
+        assert!(
+            action.args_preview.contains("sleep 300"),
+            "入参摘要：{}",
+            action.args_preview
+        );
+
+        // ── 取消后：进程仍 Running（没 kill），shell_status / shell_kill 可用 ──
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn sleep 30");
+        let pid = child.id();
+        let log_path = format!("/tmp/ai_orz_cancel_dispatch_{pid}.log");
+        crate::pkg::process::registry().register(crate::pkg::process::ProcessEntry {
+            pid,
+            tool_id: "shell_exec".to_string(),
+            call_id: action.call_id.clone(),
+            agent_id: Some(agent_id.clone()),
+            project_id: None,
+            task_id: None,
+            command: "sleep 300".to_string(),
+            working_dir: "/tmp".to_string(),
+            log_path: log_path.clone(),
+            background: false,
+            started_at: common::constants::utils::current_timestamp_ms() as u64,
+            status: crate::pkg::process::ProcessStatus::Running,
+            exit_code: None,
+            finished_at: None,
+        });
+        assert_eq!(
+            crate::pkg::process::registry()
+                .get(pid)
+                .expect("取消后进程条目仍在 registry")
+                .status,
+            crate::pkg::process::ProcessStatus::Running,
+            "取消不 kill 进程：registry 条目仍 Running"
+        );
+
+        // 取消提示消息（consolidate 的 send_cancel_notice 走同一入口）：
+        // 有 in-flight 形态 → 工具名 / 已跑时长 / PID / log 路径俱全
+        let notice = crate::service::domain::runtime::cancel_notice::notice_from_runtime(
+            &think_runtime,
+            1,
+            common::constants::utils::current_timestamp_ms() as u64,
+        );
+        assert!(notice.contains(&wire_hang), "提示含工具名: {notice}");
+        assert!(notice.contains("已运行"), "提示含已跑时长: {notice}");
+        assert!(notice.contains(&pid.to_string()), "提示含 PID: {notice}");
+        assert!(notice.contains(&log_path), "提示含 log 路径: {notice}");
+        assert!(notice.contains("shell_kill"), "提示给处理方式: {notice}");
+
+        // shell_status（process_status 会 refresh 探活）：真实存活子进程 → 仍 Running
+        let system_domain = crate::service::domain::system::new_for_test();
+        let detail = system_domain
+            .process_manager()
+            .process_status(ctx.clone(), pid, Some(5))
+            .expect("shell_status: 取消后进程仍可查询");
+        assert_eq!(
+            detail.entry.status,
+            crate::pkg::process::ProcessStatus::Running
+        );
+
+        // shell_kill 可用
+        let killed = system_domain
+            .process_manager()
+            .kill_process(ctx.clone(), pid)
+            .expect("shell_kill: 取消后进程仍可终止");
+        assert!(killed, "杀死存活子进程应返回 true");
+        let _ = child.wait();
+
+        crate::pkg::process::registry().remove(pid);
+    }
 }
