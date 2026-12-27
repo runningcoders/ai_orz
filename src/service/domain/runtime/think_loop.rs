@@ -24,6 +24,7 @@ use super::thinking_strength;
 use super::types::ThinkLoopResult;
 use crate::models::agent::Agent;
 use crate::models::cortex_types::ChatMessage;
+use crate::pkg::agent_runtime_state::race_cancel;
 use crate::service::domain::runtime::RuntimeDomainImpl;
 use crate::service::domain::runtime::RuntimeThink;
 use crate::service::domain::runtime::think_trace::{ThinkTraceCerebellum, TraceFinishGuard};
@@ -318,7 +319,7 @@ impl RuntimeDomainImpl {
         let super::types::ThinkLoopParams {
             ctx,
             agent,
-            brain_dal: _brain_dal,
+            brain_dal: cerebellum_dal,
             scene,
             trace_id,
             initial_messages,
@@ -453,20 +454,39 @@ impl RuntimeDomainImpl {
             //   carried 结转、verdict 打回 Pending ⇒ 新轮 deliberate 重判并覆盖；
             // - Reflex / 无槽独立场景：每次 think loop 各判一次（Reflex 每次唤醒
             //   实际情况不同，判定仍有价值）。
-            let thinking_strength = resolve_thinking_strength(
-                &ctx,
-                &brain,
-                scene,
-                last_user_text.as_deref(),
-                &messages,
-                tool_descriptors.len(),
-                start_round,
-                max_rounds,
-                thinking_intensity_offset,
-                strength_slot.as_ref(),
-                &scope,
+            // 小脑判定 await 同样与取消竞争（watch 通道）：取消赢立即走 Cancelled 终态，
+            // 不再等这次决策模型调用跑完（与轮首 / LLM await 两条路径汇到同一结果）。
+            let mut thinking_cancel_watch = think_runtime.as_ref().map(|tr| tr.cancel_watch());
+            let raced_strength = race_cancel(
+                thinking_cancel_watch.as_mut(),
+                resolve_thinking_strength(
+                    &ctx,
+                    &brain,
+                    scene,
+                    last_user_text.as_deref(),
+                    &messages,
+                    tool_descriptors.len(),
+                    start_round,
+                    max_rounds,
+                    thinking_intensity_offset,
+                    strength_slot.as_ref(),
+                    &scope,
+                    cerebellum_dal.clone(),
+                ),
             )
             .await;
+            let Some(thinking_strength) = raced_strength else {
+                log_info!(
+                    &ctx,
+                    "think_loop",
+                    "cancel signal won during thinking-strength await, exiting loop (total_rounds={})",
+                    start_round
+                );
+                return Ok(ThinkLoopResult::Cancelled {
+                    messages,
+                    total_rounds: start_round,
+                });
+            };
             // 提取模型提供商信息（入口日志用；事件发布由轮级节点自行取）
             let model_provider_id = brain.model_provider().map(|po| po.id.clone());
             // 本次循环可用轮次 = max_rounds - start_round
@@ -554,7 +574,7 @@ impl RuntimeDomainImpl {
         };
 
         // timeout_secs = 0 → 不限制；非 0 → 只等剩余额度（前几个周期已吃掉的时间要扣掉）
-        if timeout_secs == 0 {
+        let result = if timeout_secs == 0 {
             think_future.await
         } else {
             match tokio::time::timeout(
@@ -575,7 +595,12 @@ impl RuntimeDomainImpl {
                     ))
                 }
             }
+        };
+        // 取消退出（无论撞的是哪个 await 点）：收尾行 reason 记为 cancelled 而非默认 finished
+        if matches!(&result, Ok(ThinkLoopResult::Cancelled { .. })) {
+            trace_finish_guard.set_reason("cancelled");
         }
+        result
     }
 }
 
@@ -610,6 +635,7 @@ async fn resolve_thinking_strength(
     dynamic_offset: i32,
     slot: Option<&thinking_strength::StrengthSlot>,
     scope: &crate::service::domain::runtime::think_trace::TraceSink,
+    cerebellum_dal: Option<Arc<dyn crate::service::dal::brain::BrainDal>>,
 ) -> Option<common::enums::ThinkingIntensity> {
     use common::enums::ThinkingScene;
     use thinking_strength::StrengthVerdict;
@@ -682,20 +708,21 @@ async fn resolve_thinking_strength(
     let provider_capable = brain
         .model_provider()
         .is_some_and(|po| po.supports_thinking_intensity());
-    let selection = thinking_strength::select_with_default_dao(
-        ctx,
-        brain,
-        scene,
-        last_user_text,
-        thinking_strength::StrengthNodeContext {
-            messages,
-            tool_count,
-            start_round,
-            max_rounds,
-            dynamic_offset,
-        },
-    )
-    .await;
+    let node = thinking_strength::StrengthNodeContext {
+        messages,
+        tool_count,
+        start_round,
+        max_rounds,
+        dynamic_offset,
+    };
+    // 装配期注入的小脑 DAL 优先（`with_brain_dal`）；未注入时回退全局单例（与改造前一致）
+    let selection = match cerebellum_dal {
+        Some(dal) => thinking_strength::select(ctx, dal, brain, scene, last_user_text, node).await,
+        None => {
+            thinking_strength::select_with_default_dao(ctx, brain, scene, last_user_text, node)
+                .await
+        }
+    };
 
     let result = match selection.choice {
         Some(choice) => {
@@ -935,5 +962,498 @@ mod tests {
         assert_eq!(items.len(), 1, "记账条目必须能被写穿落盘");
         assert_eq!(items[0].scene, "bootstrap");
         assert_eq!(items[0].decision, "not_assembled");
+    }
+
+    // ══════ T1 取消原语：await 点竞争（watch 通道） ══════
+
+    /// 取消单测的最小环境（与 awakening_tests::init_awaken_test_env 同口径）：
+    /// `think_loop` 的退出裁决脚本按名从策略配置中心读，测试库必须先 seed。
+    async fn init_cancel_test_env(pool: sqlx::SqlitePool) -> crate::pkg::RequestContext {
+        crate::pkg::storage::test_support::init_for_test().await;
+        crate::pkg::request_context_test_support::init_service_for_test();
+        let ctx = crate::pkg::request_context_test_support::new_test_ctx("test-user", pool);
+        crate::service::dal::policy::PolicyDal::new(crate::service::dao::policy::sqlite::new())
+            .seed_builtin(ctx.clone())
+            .await
+            .expect("seed builtin.think_exit.script 脚本");
+        ctx
+    }
+
+    /// 带 Brain 的测试 Agent（ThinkLoopParams 要求 `agent.brain` 已唤醒）
+    fn make_cancel_test_agent(agent_id: &str) -> crate::models::agent::Agent {
+        use crate::models::agent::{Agent, AgentPo};
+        use crate::models::brain::Brain;
+        use crate::models::model_provider::ModelProviderPo;
+        use common::enums::{AgentStatus, ModelCapability, ProviderType};
+
+        let mut po = AgentPo::new(
+            "Test Agent".to_string(),
+            vec!["assistant".to_string()],
+            "Test description".to_string(),
+            vec!["chat".to_string()],
+            "Test soul".to_string(),
+            "provider-001".to_string(),
+            "test-user".to_string(),
+        );
+        po.id = agent_id.to_string();
+        po.status = AgentStatus::Onboarded;
+
+        let mut agent = Agent::from_po(po);
+        let provider = ModelProviderPo {
+            id: "mock-provider".to_string(),
+            name: "Mock Provider".to_string(),
+            provider_type: ProviderType::OpenAI,
+            model_name: "gpt-4".to_string(),
+            capability: ModelCapability::Agent,
+            api_key: "fake-key".to_string(),
+            base_url: None,
+            description: None,
+            config: "{}".to_string(),
+            status: common::enums::ModelProviderStatus::Normal,
+            created_by: "test-user".to_string(),
+            modified_by: "test-user".to_string(),
+            created_at: 0,
+            updated_at: 0,
+        };
+        agent.brain = Some(Brain::new_local(
+            agent_id.to_string(),
+            "Test Agent".to_string(),
+            Default::default(),
+            provider,
+            vec![],
+        ));
+        agent
+    }
+
+    /// 大脑 await 点取消：`think()` 挂起时广播 cancel → 立即返回
+    /// `ThinkLoopResult::Cancelled`（**不是**普通 Err —— 否则 consumer 会 nack 重投），
+    /// 不会等到挂起的模型调用返回。
+    #[sqlx::test]
+    async fn cancel_wins_brain_think_await_returns_cancelled(pool: sqlx::SqlitePool) {
+        use crate::models::brain::Brain;
+        use crate::models::cortex_types::{ChatMessage, ModelCallOptions, ThinkResult};
+        use crate::models::model_provider::ModelProvider;
+        use crate::pkg::agent_runtime_state::AgentThinkRuntime;
+        use crate::service::dal::brain::BrainDal;
+        use crate::service::domain::runtime::types::ThinkLoopParams;
+        use async_trait::async_trait;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        /// think() 进入后先通知、再永久挂起：只有取消竞争能把它唤醒回来
+        struct HangingThinkDal {
+            think_calls: AtomicUsize,
+            entered: Arc<tokio::sync::Notify>,
+        }
+
+        #[async_trait]
+        impl BrainDal for HangingThinkDal {
+            async fn wake_brain(
+                &self,
+                _ctx: crate::pkg::RequestContext,
+                _agent: &crate::models::agent::AgentPo,
+                _memories: Vec<crate::models::memory::Memory>,
+            ) -> common::error::Result<Brain> {
+                unimplemented!("cancel test: wake_brain not needed")
+            }
+            async fn test_connection(
+                &self,
+                _ctx: crate::pkg::RequestContext,
+                _provider: &ModelProvider,
+                _prompt: &str,
+            ) -> common::error::Result<String> {
+                unimplemented!("cancel test: test_connection not needed")
+            }
+            async fn think(
+                &self,
+                _ctx: crate::pkg::RequestContext,
+                _brain: &Brain,
+                _messages: &[ChatMessage],
+                _tools: &[crate::models::cortex_types::ToolDescriptor],
+                _options: &ModelCallOptions,
+            ) -> common::error::Result<ThinkResult> {
+                self.think_calls.fetch_add(1, Ordering::SeqCst);
+                self.entered.notify_one();
+                // 永不返回：若取消没把它打断，外层 timeout 会判红
+                std::future::pending::<()>().await;
+                unreachable!("pending 永不返回")
+            }
+            async fn decide(
+                &self,
+                _ctx: crate::pkg::RequestContext,
+                _brain: &Brain,
+                _requests: Vec<crate::pkg::policy::DecisionRequest>,
+            ) -> crate::service::dal::brain::DecisionOutcome {
+                unimplemented!("cancel test: decide not needed")
+            }
+            async fn embed_entity(
+                &self,
+                _ctx: crate::pkg::RequestContext,
+                _entity: &dyn crate::models::vector::Vectorizable,
+            ) -> common::error::Result<Option<crate::models::vector::VectorIndexParams>>
+            {
+                Ok(None)
+            }
+            async fn embed_text_for_search(
+                &self,
+                _ctx: crate::pkg::RequestContext,
+                _text: &str,
+            ) -> common::error::Result<Option<crate::models::vector::VectorIndexParams>>
+            {
+                Ok(None)
+            }
+        }
+
+        let ctx = init_cancel_test_env(pool).await;
+        let agent_id = format!("agent-cancel-llm-{}", uuid::Uuid::now_v7());
+        let agent = make_cancel_test_agent(&agent_id);
+
+        let dal = Arc::new(HangingThinkDal {
+            think_calls: AtomicUsize::new(0),
+            entered: Arc::new(tokio::sync::Notify::new()),
+        });
+        let domain = RuntimeDomainImpl::new(dal.clone());
+
+        let think_runtime = Arc::new(AgentThinkRuntime::new(
+            agent_id.clone(),
+            "trace-cancel-llm".to_string(),
+        ));
+        let messages = vec![ChatMessage::system("sys"), ChatMessage::user("hi")];
+        let tools: Vec<crate::models::cortex_types::ToolDescriptor> = Vec::new();
+        let params = ThinkLoopParams::new(
+            ctx.clone(),
+            &agent,
+            ThinkingScene::Awaken,
+            "trace-cancel-llm",
+            messages,
+            &tools,
+        )
+        .with_rounds(5, 0)
+        .with_monitoring(&think_runtime)
+        .with_silent(true)
+        .with_brain_dal(dal.clone());
+
+        let canceller = {
+            let rt = think_runtime.clone();
+            let entered = dal.entered.clone();
+            tokio::spawn(async move {
+                entered.notified().await; // 等 LLM 调用真的发出去
+                rt.cancel();
+            })
+        };
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            domain.run_think_loop(params),
+        )
+        .await
+        .expect("取消应在 LLM await 点立即生效，不得等挂起的 think 返回")
+        .expect("取消必须走 ThinkLoopResult::Cancelled，不得做成普通 Err");
+        canceller.await.expect("canceller task");
+
+        assert!(
+            matches!(
+                result,
+                ThinkLoopResult::Cancelled {
+                    total_rounds: 1,
+                    ..
+                }
+            ),
+            "取消赢在 LLM await → Cancelled 且 total_rounds=已开始轮次数(1)，实际: {result:?}"
+        );
+        assert_eq!(
+            dal.think_calls.load(Ordering::SeqCst),
+            1,
+            "取消发生在第一轮 LLM 调用挂起期间"
+        );
+    }
+
+    /// 轮首取消兜底仍生效（幂等）：循环开始前就已取消 → 不进 LLM（think 零调用），
+    /// 轮首检查直接产出 Cancelled —— 与 await 竞争两条路汇到同一结果。
+    #[sqlx::test]
+    async fn cancel_before_loop_still_hits_round_start_fallback(pool: sqlx::SqlitePool) {
+        use crate::models::brain::Brain;
+        use crate::models::cortex_types::{ChatMessage, ModelCallOptions, ThinkResult};
+        use crate::models::model_provider::ModelProvider;
+        use crate::pkg::agent_runtime_state::AgentThinkRuntime;
+        use crate::service::dal::brain::BrainDal;
+        use crate::service::domain::runtime::types::ThinkLoopParams;
+        use async_trait::async_trait;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        /// think() 一旦被调用就计数（轮首兜底生效则恒为 0）
+        struct CountingThinkDal {
+            think_calls: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl BrainDal for CountingThinkDal {
+            async fn wake_brain(
+                &self,
+                _ctx: crate::pkg::RequestContext,
+                _agent: &crate::models::agent::AgentPo,
+                _memories: Vec<crate::models::memory::Memory>,
+            ) -> common::error::Result<Brain> {
+                unimplemented!("cancel test: wake_brain not needed")
+            }
+            async fn test_connection(
+                &self,
+                _ctx: crate::pkg::RequestContext,
+                _provider: &ModelProvider,
+                _prompt: &str,
+            ) -> common::error::Result<String> {
+                unimplemented!("cancel test: test_connection not needed")
+            }
+            async fn think(
+                &self,
+                _ctx: crate::pkg::RequestContext,
+                _brain: &Brain,
+                _messages: &[ChatMessage],
+                _tools: &[crate::models::cortex_types::ToolDescriptor],
+                _options: &ModelCallOptions,
+            ) -> common::error::Result<ThinkResult> {
+                self.think_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(ThinkResult::Final {
+                    content: "should not be reached".to_string(),
+                    usage: Default::default(),
+                    reasoning_items: Vec::new(),
+                })
+            }
+            async fn decide(
+                &self,
+                _ctx: crate::pkg::RequestContext,
+                _brain: &Brain,
+                _requests: Vec<crate::pkg::policy::DecisionRequest>,
+            ) -> crate::service::dal::brain::DecisionOutcome {
+                unimplemented!("cancel test: decide not needed")
+            }
+            async fn embed_entity(
+                &self,
+                _ctx: crate::pkg::RequestContext,
+                _entity: &dyn crate::models::vector::Vectorizable,
+            ) -> common::error::Result<Option<crate::models::vector::VectorIndexParams>>
+            {
+                Ok(None)
+            }
+            async fn embed_text_for_search(
+                &self,
+                _ctx: crate::pkg::RequestContext,
+                _text: &str,
+            ) -> common::error::Result<Option<crate::models::vector::VectorIndexParams>>
+            {
+                Ok(None)
+            }
+        }
+
+        let ctx = init_cancel_test_env(pool).await;
+        let agent_id = format!("agent-cancel-pre-{}", uuid::Uuid::now_v7());
+        let agent = make_cancel_test_agent(&agent_id);
+
+        let dal = Arc::new(CountingThinkDal {
+            think_calls: AtomicUsize::new(0),
+        });
+        let domain = RuntimeDomainImpl::new(dal.clone());
+
+        let think_runtime = Arc::new(AgentThinkRuntime::new(
+            agent_id.clone(),
+            "trace-cancel-pre".to_string(),
+        ));
+        // 先取消、再进循环：轮首 `is_cancelled()` 兜底分支必须接住
+        think_runtime.cancel();
+
+        let messages = vec![ChatMessage::system("sys"), ChatMessage::user("hi")];
+        let tools: Vec<crate::models::cortex_types::ToolDescriptor> = Vec::new();
+        let params = ThinkLoopParams::new(
+            ctx.clone(),
+            &agent,
+            ThinkingScene::Awaken,
+            "trace-cancel-pre",
+            messages,
+            &tools,
+        )
+        .with_rounds(5, 0)
+        .with_monitoring(&think_runtime)
+        .with_silent(true)
+        .with_brain_dal(dal.clone());
+
+        let result = domain
+            .run_think_loop(params)
+            .await
+            .expect("轮首兜底取消必须走 Cancelled，不得做成普通 Err");
+
+        assert!(
+            matches!(
+                result,
+                ThinkLoopResult::Cancelled {
+                    total_rounds: 0,
+                    ..
+                }
+            ),
+            "轮首兜底：已取消 → Cancelled（本轮尚未开始，total_rounds=0），实际: {result:?}"
+        );
+        assert_eq!(
+            dal.think_calls.load(Ordering::SeqCst),
+            0,
+            "轮首取消兜底生效时不得发出任何 LLM 调用"
+        );
+    }
+
+    /// 小脑 await 点取消：强度判定（小脑 decide）挂起时广播 cancel → 立即 Cancelled，
+    /// 不再等小脑决策模型返回。
+    #[sqlx::test]
+    async fn cancel_wins_cerebellum_await_returns_cancelled(pool: sqlx::SqlitePool) {
+        use crate::models::brain::Brain;
+        use crate::models::cortex_types::ChatMessage;
+        use crate::models::model_provider::ModelProvider;
+        use crate::pkg::agent_runtime_state::AgentThinkRuntime;
+        use crate::pkg::policy::DecisionRequest;
+        use crate::service::dal::brain::{BrainDal, DecisionOutcome};
+        use crate::service::domain::runtime::types::ThinkLoopParams;
+        use async_trait::async_trait;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        /// decide() 进入后先通知、再永久挂起：只有取消竞争能把它唤醒回来
+        struct HangingDecideDal {
+            decide_calls: AtomicUsize,
+            entered: Arc<tokio::sync::Notify>,
+        }
+
+        #[async_trait]
+        impl BrainDal for HangingDecideDal {
+            async fn wake_brain(
+                &self,
+                _ctx: crate::pkg::RequestContext,
+                _agent: &crate::models::agent::AgentPo,
+                _memories: Vec<crate::models::memory::Memory>,
+            ) -> common::error::Result<Brain> {
+                unimplemented!("cancel test: wake_brain not needed")
+            }
+            async fn test_connection(
+                &self,
+                _ctx: crate::pkg::RequestContext,
+                _provider: &ModelProvider,
+                _prompt: &str,
+            ) -> common::error::Result<String> {
+                unimplemented!("cancel test: test_connection not needed")
+            }
+            async fn think(
+                &self,
+                _ctx: crate::pkg::RequestContext,
+                _brain: &Brain,
+                _messages: &[ChatMessage],
+                _tools: &[crate::models::cortex_types::ToolDescriptor],
+                _options: &crate::models::cortex_types::ModelCallOptions,
+            ) -> common::error::Result<crate::models::cortex_types::ThinkResult> {
+                unimplemented!("cancel test: think not needed（取消应发生在小脑 await）")
+            }
+            async fn decide(
+                &self,
+                _ctx: crate::pkg::RequestContext,
+                _brain: &Brain,
+                _requests: Vec<DecisionRequest>,
+            ) -> DecisionOutcome {
+                self.decide_calls.fetch_add(1, Ordering::SeqCst);
+                self.entered.notify_one();
+                // 永不返回：若取消没把它打断，外层 timeout 会判红
+                std::future::pending::<()>().await;
+                unreachable!("pending 永不返回")
+            }
+            async fn embed_entity(
+                &self,
+                _ctx: crate::pkg::RequestContext,
+                _entity: &dyn crate::models::vector::Vectorizable,
+            ) -> common::error::Result<Option<crate::models::vector::VectorIndexParams>>
+            {
+                Ok(None)
+            }
+            async fn embed_text_for_search(
+                &self,
+                _ctx: crate::pkg::RequestContext,
+                _text: &str,
+            ) -> common::error::Result<Option<crate::models::vector::VectorIndexParams>>
+            {
+                Ok(None)
+            }
+        }
+
+        let ctx = init_cancel_test_env(pool).await;
+        let agent_id = format!("agent-cancel-cerebellum-{}", uuid::Uuid::now_v7());
+        let mut agent = make_cancel_test_agent(&agent_id);
+        // 装小脑：Reflex 场景（无槽、非 Awaken）才会走到 `thinking_strength::select` 的
+        // 小脑 decide await 点；配额默认 unlimited（try_acquire 恒真）。
+        {
+            let brain = agent.brain.as_mut().expect("agent.brain 已装配");
+            brain.cerebellum = Some(crate::models::model_provider::ModelProviderPo::new(
+                "Jev Cerebellum".to_string(),
+                common::enums::ProviderType::Jev,
+                common::enums::ModelCapability::Decision,
+                "jev-latest".to_string(),
+                "test-key".to_string(),
+                None,
+                None,
+                "test".to_string(),
+            ));
+        }
+
+        let dal = Arc::new(HangingDecideDal {
+            decide_calls: AtomicUsize::new(0),
+            entered: Arc::new(tokio::sync::Notify::new()),
+        });
+        let domain = RuntimeDomainImpl::new(dal.clone());
+
+        let think_runtime = Arc::new(AgentThinkRuntime::new(
+            agent_id.clone(),
+            "trace-cancel-cerebellum".to_string(),
+        ));
+        let messages = vec![ChatMessage::system("sys"), ChatMessage::user("hi")];
+        let tools: Vec<crate::models::cortex_types::ToolDescriptor> = Vec::new();
+        let params = ThinkLoopParams::new(
+            ctx.clone(),
+            &agent,
+            ThinkingScene::Reflex,
+            "trace-cancel-cerebellum",
+            messages,
+            &tools,
+        )
+        .with_rounds(5, 0)
+        .with_monitoring(&think_runtime)
+        .with_silent(true)
+        .with_brain_dal(dal.clone());
+
+        let canceller = {
+            let rt = think_runtime.clone();
+            let entered = dal.entered.clone();
+            tokio::spawn(async move {
+                entered.notified().await; // 等小脑 decide 真的发出去
+                rt.cancel();
+            })
+        };
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            domain.run_think_loop(params),
+        )
+        .await
+        .expect("取消应在小脑 await 点立即生效，不得等挂起的 decide 返回")
+        .expect("取消必须走 ThinkLoopResult::Cancelled，不得做成普通 Err");
+        canceller.await.expect("canceller task");
+
+        assert!(
+            matches!(
+                result,
+                ThinkLoopResult::Cancelled {
+                    total_rounds: 0,
+                    ..
+                }
+            ),
+            "取消赢在小脑 await → Cancelled 且 total_rounds=已开始轮次数(0)，实际: {result:?}"
+        );
+        assert_eq!(
+            dal.decide_calls.load(Ordering::SeqCst),
+            1,
+            "取消发生在小脑 decide 挂起期间"
+        );
     }
 }

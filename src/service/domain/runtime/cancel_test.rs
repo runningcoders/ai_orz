@@ -84,7 +84,7 @@ async fn test_cancel_thinking_agent_cancels(pool: SqlitePool) {
     assert_eq!(outcome, CancelOutcome::Cancelled);
     assert!(
         runtime.cancel_flag().load(Ordering::SeqCst),
-        "cancel_flag 必须被真实翻转（否则 Agent 不会在轮次边界退出）"
+        "cancel_flag 必须被真实翻转（快照读与 user_cancel 策略的兜底判据）"
     );
 
     mgr.set_idle(&agent_id);

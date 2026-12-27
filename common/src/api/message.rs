@@ -239,7 +239,7 @@ pub struct ToolCallMessagePayload {
 ///
 /// 语义边界（与工具描述同源，避免模型误承诺）：
 /// - 只对**未处理（`Pending`）**的消息有效；正在处理（in-flight）的消息会**尽力取消**
-///   （轮次边界生效，不保证立即停止当前 LLM 调用）。
+///   （watch 信号即时竞争在飞 await 点；已派出的工具调用不中断）。
 /// - 已处理 / 已失败 / 已取消的消息撤回是 **no-op**（`outcome = not_recallable`，不算错误）。
 /// - 撤回是「阻止后续消费」，**不是时间倒流**：不消除该消息对已读上下文的影响，且不可撤销。
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]

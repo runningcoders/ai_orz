@@ -61,8 +61,9 @@ pub trait RuntimeDomain: Send + Sync + Debug {
 
     /// 取消 Agent 思考（Domain 单点：存在性校验 + 信号投递）
     ///
-    /// 返回 `Cancelled` 表示取消信号已投递（在**当前轮次边界**生效，不抢占进行中的
-    /// LLM 调用）；`NotThinking` 表示目标存在但当前未在思考（幂等 no-op，**不是错误**）；
+    /// 返回 `Cancelled` 表示取消信号已投递（watch 通道即时唤醒等待中的 await 点：
+    /// 大脑 think / 小脑判定由 `select!` 竞争抢占，轮首检查与 `user_cancel` 策略兜底）；
+    /// `NotThinking` 表示目标存在但当前未在思考（幂等 no-op，**不是错误**）；
     /// 目标 Agent 不存在时返回 `NotFound`。
     ///
     /// ⚠️ 校验必须在这一层做，而不是散在 handler / 工具适配层：REST 入口与神经工具

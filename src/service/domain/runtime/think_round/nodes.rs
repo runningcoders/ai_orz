@@ -11,7 +11,7 @@ use super::deps::RoundDeps;
 use super::state::{OutputKind, RoundState, pending_tool_trace, tool_result_preview};
 use crate::models::cortex_types::{ChatMessage, ThinkResult};
 use crate::models::events::ThinkRoundEvent;
-use crate::pkg::agent_runtime_state::AgentRuntimeStateManager;
+use crate::pkg::agent_runtime_state::{AgentRuntimeStateManager, race_cancel};
 use crate::pkg::request_context::RequestContext;
 use crate::pkg::think_path::{
     ActivationBudget, NodeId, NodeOutcome, NodeSignal, PhaseId, ThinkBus, ThinkNode,
@@ -197,9 +197,27 @@ async fn run_poll_round(deps: &Arc<RoundDeps>) -> Result<NodeOutcome> {
     // 优先用 Agent 携带的 Brain（日后绑定自己的小脑时链路自动跟随）；
     // Agent 尚未装配时退回本轮已唤醒的 Brain，二者通常同源。
     let brain = deps.agent.brain.as_ref().unwrap_or(&deps.brain);
-    let outcome = runtime
-        .inbox_collect(&deps.ctx, &judge_ctx, Some(brain))
-        .await?;
+    // 小脑判定 await（inbox 收集内部会调 dal.decide）同样与取消竞争：
+    // 取消赢 → 与轮首 / LLM await 同一出口（ThinkLoopResult::Cancelled → SIGNAL_CANCELLED）。
+    // 注意：取消只抢占「等待」，不中断已经派出去的调用（工具执行归 T2）。
+    let mut cancel_watch = deps.think_runtime.as_ref().map(|tr| tr.cancel_watch());
+    let collect_fut = runtime.inbox_collect(&deps.ctx, &judge_ctx, Some(brain));
+    let Some(collected) = race_cancel(cancel_watch.as_mut(), collect_fut).await else {
+        log_info!(
+            &deps.ctx,
+            "think_loop",
+            "cancel signal won during inbox collect await at round={}, exiting loop",
+            deps.wake_rounds(rounds_started)
+        );
+        let mut state = lock(&deps.state)?;
+        let messages = std::mem::take(&mut state.messages);
+        state.result = Some(ThinkLoopResult::Cancelled {
+            messages,
+            total_rounds: deps.wake_round_index(rounds_started),
+        });
+        return Ok(NodeSignal::Yield(SIGNAL_CANCELLED.to_string()).into());
+    };
+    let outcome = collected?;
 
     // 先回写本批已判定 ID + 扣减实际用量：即便本批没有可注入消息，也要让下批
     // 扫描窗口后移。被拒的候选不会被游标越过，不回写就会每批重扫同一批头部、
@@ -471,19 +489,37 @@ async fn run_think(deps: &Arc<RoundDeps>) -> Result<NodeOutcome> {
     // （如按上下文长度/重试次数收敛强度），只需在这里产出不同的参数。
     let round_call_options = d.call_options.clone();
     let round_start = std::time::Instant::now();
+    // 取消信号订阅（watch 通道）：本轮 LLM await 与 取消 竞争 —— 取消赢立即退出，
+    // 不再等本轮模型调用跑完（旧口径「轮次边界才生效」已废除）。
+    // think_runtime 为 None（无信号源）时 race_cancel 退化为直接 await，行为不变。
+    let mut cancel_watch = d.think_runtime.as_ref().map(|tr| tr.cancel_watch());
     let result = loop {
-        match d
-            .domain
-            .brain_dal()
-            .think(
-                ctx.clone(),
-                &d.brain,
-                &messages,
-                &d.tool_descriptors,
-                &round_call_options,
-            )
-            .await
-        {
+        let think_fut = d.domain.brain_dal().think(
+            ctx.clone(),
+            &d.brain,
+            &messages,
+            &d.tool_descriptors,
+            &round_call_options,
+        );
+        let raced = race_cancel(cancel_watch.as_mut(), think_fut).await;
+        let Some(call_result) = raced else {
+            // 取消赢（biased：两路同时就绪时取消优先）→ 走 ThinkLoopResult::Cancelled
+            // 链路，**不得**做成普通 Err —— 否则 consumer:1028 会把本轮当失败 nack 重投。
+            log_info!(
+                &ctx,
+                "think_loop",
+                "cancel signal won during LLM await at round={}, exiting loop",
+                d.wake_rounds(round)
+            );
+            let mut state = lock(&d.state)?;
+            state.llm_consecutive_errors = llm_consecutive_errors;
+            state.result = Some(ThinkLoopResult::Cancelled {
+                messages,
+                total_rounds: d.wake_rounds(round),
+            });
+            return Ok(NodeSignal::Yield(SIGNAL_CANCELLED.to_string()).into());
+        };
+        match call_result {
             Ok(result) => {
                 llm_consecutive_errors = 0;
                 break result;
