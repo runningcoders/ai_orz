@@ -1170,7 +1170,8 @@ impl MessageDelivery for MessageDomainImpl {
         // 渠道入站消息走 `sse_only`：它本就来自该渠道，回灌会形成回声。
         // 出站引用回复：按出站消息的 reply_to_id 反查父消息一次，产出渠道无关的
         // 回复目标（父消息外部渠道键 + 话题 ID），透传给渠道 DAL 决定是否走
-        // 「引用回复」端点。查不到父消息 / 父消息尚未落外部键 → None，渠道侧降级普通发送。
+        // 「引用回复」端点。查不到父消息 → None；父消息无外部键时沿 root 上溯链根，
+        // 链根也无 → None，渠道侧降级普通发送。
         // 主键点查、成本极低；父消息的上下文无法跨「创建 → 推送」两段异步在内存传递。
         let reply_target = self.resolve_reply_target(&ctx, cmd.message).await?;
 
@@ -1413,7 +1414,9 @@ impl MessageDomainImpl {
     }
 
     /// 按 `reply_to_id` 反查父消息外部键，产出渠道无关的引用回复目标。
-    /// 查不到父消息 / 父消息尚未落外部键 → None，渠道侧降级普通发送。
+    /// 查不到父消息 → None；父消息有外部键 → 原路取父。
+    /// 父消息无外部键（站内消息）时沿 `root_id` 上溯链根，取链根的外部键 + thread_id + chat_id；
+    /// 链根也无外部键 → None，渠道侧降级普通发送。
     async fn resolve_reply_target(
         &self,
         ctx: &RequestContext,
@@ -1425,14 +1428,40 @@ impl MessageDomainImpl {
         let Some(parent) = self.message_dal.find_by_id(ctx.clone(), parent_id).await? else {
             return Ok(None);
         };
-        Ok(parent
+        // 父消息已落外部键 → 原路返回（行为不变）。
+        if let Some(external_key) = parent.po.external_key.filter(|k| !k.is_empty()) {
+            return Ok(Some(ReplyTarget {
+                external_key,
+                thread_id: parent.po.thread_id,
+                chat_id: parent.po.chat_id,
+            }));
+        }
+        // 链根兜底：父消息是站内消息（external_key 为空）时，沿 root_id 上溯到链根。
+        // guard：无 root / root 是消息自身 / root 就是刚查过的父 → 不查，直接 None
+        // （防自引用，也避免重复查同一条）。
+        let root_id = parent
+            .po
+            .root_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or(message.po.root_id.as_deref().filter(|s| !s.is_empty()));
+        let Some(root_id) = root_id else {
+            return Ok(None);
+        };
+        if root_id == message.po.id || root_id == parent_id {
+            return Ok(None);
+        }
+        let Some(root) = self.message_dal.find_by_id(ctx.clone(), root_id).await? else {
+            return Ok(None);
+        };
+        Ok(root
             .po
             .external_key
             .filter(|k| !k.is_empty())
             .map(|external_key| ReplyTarget {
                 external_key,
-                thread_id: parent.po.thread_id,
-                chat_id: parent.po.chat_id,
+                thread_id: root.po.thread_id,
+                chat_id: root.po.chat_id,
             }))
     }
 
