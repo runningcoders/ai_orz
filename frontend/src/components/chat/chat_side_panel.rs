@@ -825,7 +825,7 @@ fn overview_tab(p: &GetProjectResponse) -> Element {
                     label { class: "form-label", "整体进度" }
                     HudProgress { value: s.overall_percent as i32, tone: Some(progress_tone(s.overall_percent as i32).to_string()), show_value: Some(false) }
                     div { class: "text-xs text-base-content/60 mt-1",
-                        "{s.overall_percent}% · 共 {s.total_tasks} 个任务（完成 {s.completed} / 进行中 {s.in_progress} / 待启动 {s.pending} / 已取消 {s.cancelled}）"
+                        "{s.overall_percent}% · 共 {s.total_tasks} 个任务（完成 {s.completed} / 进行中 {s.in_progress} / 待启动 {s.pending} / 已取消 {s.cancelled} / 已归档 {s.archived}）"
                     }
                 }
             }
@@ -1978,5 +1978,34 @@ mod tests {
         let merged = merge_unfinished_with_recent(unfinished, Vec::new(), 20);
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].id, "u1");
+    }
+
+    /// 结构守卫：总览「整体进度」计数文案必须五段齐全（完成/进行中/待启动/已取消/已归档）。
+    ///
+    /// 断的是：少列任一状态（尤其 `archived`）会让五项计数相加 ≠ total_tasks，
+    /// 进度条下的账对不平。针串运行时拼装 —— include_str! 读到本文件自身，写死字面量会自匹配。
+    #[test]
+    fn progress_counts_line_lists_all_five_states_in_order() {
+        let src = include_str!("chat_side_panel.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or_default()
+            .to_string();
+        let expected = [
+            "完成 {s.completed}",
+            "进行中 {s.in_progress}",
+            "待启动 {s.pending}",
+            "已取消 {s.cancelled}",
+            "已归档 {s.archived}",
+        ]
+        .join(" / ");
+        assert!(
+            src.contains(&expected),
+            "整体进度计数文案必须按序列出五个状态（缺 archived 即计数对不平）：{expected}"
+        );
+        assert!(
+            src.contains("共 {s.total_tasks} 个任务（"),
+            "计数文案必须仍带 total_tasks 总数口径"
+        );
     }
 }
