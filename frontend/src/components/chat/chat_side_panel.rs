@@ -787,7 +787,7 @@ fn empty_hint(msg: &str) -> Element {
     }
 }
 
-/// Tab 总览：项目目标、进度汇总、执行计划/结果
+/// Tab 总览：整体进度、项目目标、执行计划/结果
 fn overview_tab(p: &GetProjectResponse) -> Element {
     let desc = p.description.clone().filter(|s| !s.is_empty());
     let plan = p.execution_plan.clone().filter(|s| !s.is_empty());
@@ -811,22 +811,22 @@ fn overview_tab(p: &GetProjectResponse) -> Element {
                 }
             }
 
-            // 项目目标
-            if let Some(d) = desc {
-                div {
-                    label { class: "form-label", "项目目标" }
-                    MarkdownRenderer { content: d, compact: true }
-                }
-            }
-
             // 进度汇总
             if let Some(s) = &p.progress_summary {
                 div {
                     label { class: "form-label", "整体进度" }
                     HudProgress { value: s.overall_percent as i32, tone: Some(progress_tone(s.overall_percent as i32).to_string()), show_value: Some(false) }
                     div { class: "text-xs text-base-content/60 mt-1",
-                        "{s.overall_percent}% · 共 {s.total_tasks} 个任务（完成 {s.completed} / 进行中 {s.in_progress} / 待启动 {s.pending} / 已取消 {s.cancelled}）"
+                        "{s.overall_percent}% · 共 {s.total_tasks} 个任务（完成 {s.completed} / 进行中 {s.in_progress} / 待启动 {s.pending} / 已取消 {s.cancelled} / 已归档 {s.archived}）"
                     }
+                }
+            }
+
+            // 项目目标
+            if let Some(d) = desc {
+                div {
+                    label { class: "form-label", "项目目标" }
+                    MarkdownRenderer { content: d, compact: true }
                 }
             }
 
@@ -1978,5 +1978,76 @@ mod tests {
         let merged = merge_unfinished_with_recent(unfinished, Vec::new(), 20);
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].id, "u1");
+    }
+
+    /// 结构守卫：总览「整体进度」计数文案必须五段齐全（完成/进行中/待启动/已取消/已归档）。
+    ///
+    /// 断的是：少列任一状态（尤其 `archived`）会让五项计数相加 ≠ total_tasks，
+    /// 进度条下的账对不平。针串运行时拼装 —— include_str! 读到本文件自身，写死字面量会自匹配。
+    #[test]
+    fn progress_counts_line_lists_all_five_states_in_order() {
+        let src = include_str!("chat_side_panel.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or_default()
+            .to_string();
+        let expected = [
+            "完成 {s.completed}",
+            "进行中 {s.in_progress}",
+            "待启动 {s.pending}",
+            "已取消 {s.cancelled}",
+            "已归档 {s.archived}",
+        ]
+        .join(" / ");
+        assert!(
+            src.contains(&expected),
+            "整体进度计数文案必须按序列出五个状态（缺 archived 即计数对不平）：{expected}"
+        );
+        assert!(
+            src.contains("共 {s.total_tasks} 个任务（"),
+            "计数文案必须仍带 total_tasks 总数口径"
+        );
+    }
+
+    /// 结构守卫：总览 Tab 区块顺序 —— 「整体进度」必须排在「项目目标」之前。
+    ///
+    /// 断的是：项目目标文本长短不一会把进度条顶得忽上忽下（AMan msg_01a2b8a731d47012b769097e4eb0408c），
+    /// 所以进度块要先出现。针串取自 `include_str!` 切掉 `#[cfg(test)]` 后的生产源码，
+    /// 并截出 `fn overview_tab` 函数体再比字节位置，避免命中其它 Tab 的同名字面量。
+    #[test]
+    fn overview_tab_progress_block_precedes_goal_block() {
+        let prod = include_str!("chat_side_panel.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or_default();
+        let start = prod
+            .find("fn overview_tab(")
+            .expect("overview_tab 必须仍存在于生产源码");
+        let body = &prod[start..];
+        let body = match body.find("\n}\n") {
+            Some(end) => &body[..end],
+            None => body,
+        };
+        let pos = |needle: &str| -> usize {
+            body.find(needle)
+                .unwrap_or_else(|| panic!("overview_tab 内找不到锚点：{needle}"))
+        };
+        let progress = pos("\"整体进度\"");
+        let goal = pos("\"项目目标\"");
+        let plan = pos("\"执行计划\"");
+        let result = pos("\"执行结果\"");
+        assert!(
+            progress < goal,
+            "「整体进度」块必须排在「项目目标」之前（当前 progress@{progress} vs goal@{goal}）"
+        );
+        assert!(
+            goal < plan && plan < result,
+            "执行计划 / 执行结果 必须留在所有项目信息块之后"
+        );
+        assert!(
+            body.contains("if let Some(s) = &p.progress_summary")
+                && body.contains("if let Some(d) = desc"),
+            "进度块与目标块的取数条件必须原样保留"
+        );
     }
 }
