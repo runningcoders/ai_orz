@@ -75,7 +75,7 @@ pub async fn recall_message(
             success: false,
             outcome: "not_recallable".to_string(),
             message: format!(
-                "该消息当前状态为 {status:?}（已处理 / 已失败），撤回没有意义；这不是错误，无需重试"
+                "该消息当前状态为 {status:?}（已处理 / 已失败 / 已取消），撤回没有意义；这不是错误，无需重试"
             ),
             cancelled_agent_id: None,
         },

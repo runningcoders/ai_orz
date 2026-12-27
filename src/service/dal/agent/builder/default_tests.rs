@@ -448,6 +448,56 @@ fn prior_messages_scope_renders_distinct_guidance() {
     assert!(conv_text.contains("search_messages"));
 }
 
+/// 被取消的前序消息：区块头出现「已取消消息」引导（仅当确有取消条目时），
+/// 且条目前缀标记原样保留；无取消消息时区块与改动前一致（不含引导）。
+#[test]
+fn prior_messages_cancelled_hint_is_conditional_on_marked_items() {
+    use crate::models::prompt_builder::CANCELLED_PRIOR_MARKER;
+
+    let marked = format!("{CANCELLED_PRIOR_MARKER}\n【消息 ID】m_old");
+    let plain = "【消息 ID】m_plain".to_string();
+
+    // 有取消条目（两种 scope 都要拼引导）
+    let mut chain = DefaultPromptBuilder::default();
+    chain.prior_messages(
+        &[marked.clone(), plain.clone()],
+        PriorMessageScope::Chain,
+        None,
+    );
+    let chain_text = chain.awaken_user_part();
+    assert!(
+        chain_text.contains("【已取消的消息】"),
+        "链 scope 有取消条目应出现引导：{chain_text}"
+    );
+    assert!(chain_text.contains(CANCELLED_PRIOR_MARKER));
+
+    let mut conv = DefaultPromptBuilder::default();
+    conv.prior_messages(
+        std::slice::from_ref(&marked),
+        PriorMessageScope::Conversation,
+        Some(1),
+    );
+    let conv_text = conv.awaken_user_part();
+    assert!(
+        conv_text.contains("【已取消的消息】"),
+        "会话 scope 有取消条目应出现引导：{conv_text}"
+    );
+
+    // 无取消条目：不出现引导（行为不回归）
+    let mut plain_conv = DefaultPromptBuilder::default();
+    plain_conv.prior_messages(&[plain], PriorMessageScope::Conversation, Some(1));
+    let plain_text = plain_conv.awaken_user_part();
+    assert!(
+        !plain_text.contains("【已取消的消息】"),
+        "无取消条目不得出现引导：{plain_text}"
+    );
+
+    // 引导在导语之后、条目之前
+    let hint_at = chain_text.find("【已取消的消息】").unwrap();
+    let item_at = chain_text.find(CANCELLED_PRIOR_MARKER).unwrap();
+    assert!(hint_at < item_at, "引导应位于条目之前");
+}
+
 /// 记忆摘要必须显式区别消息原文，避免模型把摘要当成完整对话。
 #[test]
 fn memory_recall_block_explains_summary_vs_raw_messages() {

@@ -1134,7 +1134,8 @@ pub struct AwakeningResult {
     pub collected: RoundCollected,
     /// 是否因用户取消而结束
     ///
-    /// 取消语义下，本轮吸收的补充消息**不算被处理过**：消费者不提交
-    /// `Processed`，让它们各自触发后续唤醒，避免用户的补充被静默吞掉。
+    /// 取消语义下，本轮吸收的补充消息**不再保持 Pending**：由消费者在收尾时
+    /// 连同触发消息一起置 `MessageStatus::Cancelled`（终态·照常展示）。取消后
+    /// 要重开，靠**用户发新消息**；不再靠「消息还挂着 Pending 被各自事件再唤醒」。
     pub cancelled: bool,
 }

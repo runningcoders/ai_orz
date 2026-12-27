@@ -124,13 +124,15 @@ impl MessageDomainImpl {
 
                 Ok(RecallOutcome::Recalled)
             }
-            status @ (MessageStatus::Processed | MessageStatus::Failed) => {
+            status @ (MessageStatus::Processed
+            | MessageStatus::Failed
+            | MessageStatus::Cancelled) => {
                 log_info!(
                     &ctx,
                     "recall_message",
                     message_id = %message_id,
                     status = ?status,
-                    "消息已处理/已失败，撤回无意义（幂等 no-op）"
+                    "消息已终态（已处理/已失败/已取消），撤回无意义（幂等 no-op）"
                 );
                 Ok(RecallOutcome::NotRecallable { status })
             }
@@ -175,10 +177,11 @@ impl MessageDomainImpl {
         //    等发送方 / Owner 发现并主动撤回。收件方是被唤醒的那一方，对「这条还该不
         //    该做」掌握最直接的信息，因此把拒收权交给它。
         //
-        //    ⚠️ 这里**不校验 status**：下游状态 gate 已把 `Processed` / `Failed` 归一
-        //    为 `NotRecallable`（no-op），故本判据实际只对未处理消息生效。也不担心它
-        //    抢在在飞判定之前放行——若这条消息正是收件方自己在处理的，步骤 ④ 会以其
-        //    持有者身份命中「不得撤回自己正在处理的消息」并引导改用 `cancel_thinking`。
+        //    ⚠️ 这里**不校验 status**：下游状态 gate 已把 `Processed` / `Failed` /
+        //    `Cancelled` 归一为 `NotRecallable`（no-op），故本判据实际只对未处理消息
+        //    生效。也不担心它抢在在飞判定之前放行——若这条消息正是收件方自己在处理
+        //    的，步骤 ④ 会以其持有者身份命中「不得撤回自己正在处理的消息」并引导改用
+        //    `cancel_thinking`。
         if let Some(agent_id) = ctx.agent_id()
             && message.po.to_id == *agent_id
         {

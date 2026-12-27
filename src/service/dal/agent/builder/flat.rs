@@ -482,6 +482,26 @@ mod tests {
         );
     }
 
+    /// 被取消条目的〔用户已取消〕标记与「已取消消息」引导必须同样透传到扁平 Prompt：
+    /// flat 走 `inner.awaken_user_part()` 共用同一渲染出口，不另起一套。
+    #[test]
+    fn flat_prompt_carries_cancelled_marker_and_hint() {
+        use crate::models::prompt_builder::{
+            CANCELLED_PRIOR_MARKER, PriorMessageScope, PromptBuilder,
+        };
+
+        let marked = format!("{CANCELLED_PRIOR_MARKER}\n【消息 ID】m_cancelled");
+        let mut builder = FlatPromptBuilder::new();
+        builder.prior_messages(
+            std::slice::from_ref(&marked),
+            PriorMessageScope::Conversation,
+            Some(7),
+        );
+        let prompt = builder.build();
+        assert!(prompt.contains("【已取消的消息】"), "{prompt}");
+        assert!(prompt.contains(CANCELLED_PRIOR_MARKER), "{prompt}");
+    }
+
     /// 外部 Agent（Cli / Remote）也必须看到正常链路的前序消息与记忆摘要：
     /// FlatPromptBuilder 走 trait 默认空实现会静默吞掉这两个区块。
     #[test]

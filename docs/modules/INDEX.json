@@ -3,7 +3,7 @@
   "schema": 1,
   "note": "机器可读知识库索引，由 `make wiki-index` 重建，请勿手工编辑。path 相对 docs/modules/；status 只从文档显式信号推导，未标注表示需人工确认。",
   "total": 689,
-  "total_bytes": 14660022,
+  "total_bytes": 14660629,
   "modules": [
     {
       "id": "00-总览与架构",
@@ -729,7 +729,7 @@
           "path": "02-Agent运行时/A-设计/inbox_poll_and_intent_revision_design.md",
           "name": "inbox_poll_and_intent_revision_design",
           "title": "思考循环中的新输入收集与意图回退设计（可中断唤醒）",
-          "bytes": 30497,
+          "bytes": 30521,
           "status": "现行",
           "scope": [
             "src/service/domain/runtime/inbox.rs",
@@ -962,7 +962,7 @@
           "path": "02-Agent运行时/A-设计/two_stage_append_only_prompt_design.md",
           "name": "two_stage_append_only_prompt_design",
           "title": "两阶段唤醒 Prompt 追加化与前缀缓存设计",
-          "bytes": 24690,
+          "bytes": 24785,
           "status": "现行",
           "scope": [
             "src/service/domain/runtime/intent_analyze.rs",
@@ -1308,7 +1308,7 @@
           "path": "02-Agent运行时/C-知识/运行时领域.md",
           "name": "运行时领域",
           "title": "运行时领域",
-          "bytes": 62642
+          "bytes": 62842
         }
       ]
     },
@@ -1910,7 +1910,7 @@
           "path": "04-对话与消息/C-知识/消息管理.md",
           "name": "消息管理",
           "title": "消息管理",
-          "bytes": 20082
+          "bytes": 20092
         },
         {
           "tier": "C-知识",
@@ -1924,7 +1924,7 @@
           "path": "04-对话与消息/C-知识/消息领域.md",
           "name": "消息领域",
           "title": "消息领域",
-          "bytes": 46237
+          "bytes": 46380
         },
         {
           "tier": "C-知识",
@@ -5009,7 +5009,7 @@
           "path": "11-前端应用/C-知识/消息与工作区页面.md",
           "name": "消息与工作区页面",
           "title": "消息与工作区页面",
-          "bytes": 32830
+          "bytes": 32906
         },
         {
           "tier": "C-知识",
@@ -6141,7 +6141,7 @@
           "path": "13-数据模型/C-知识/消息系统.md",
           "name": "消息系统",
           "title": "消息系统（数据模型层）",
-          "bytes": 23498
+          "bytes": 23557
         },
         {
           "tier": "C-知识",
