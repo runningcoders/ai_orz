@@ -5,6 +5,10 @@
 //!
 //! JSON 解析函数（`parse_intent_analysis_json` 等）提供 6 级降级策略，
 //! 尽量从 Agent 自由文本输出中提取结构化 IntentAnalysis。
+//!
+//! 取消语义（T5）：用户在意图循环产出 Final 之前取消 → 返回
+//! `IntentOutcome::Cancelled`（**不是 Err**）——「取消不是失败」，不得被调用方
+//! 当作意图失败降级吞掉。
 
 use super::types::ThinkLoopParams;
 use crate::models::agent::Agent;
@@ -39,6 +43,19 @@ pub(crate) struct IntentPhaseInput<'a> {
     pub strength: Option<&'a super::thinking_strength::StrengthSlot>,
 }
 
+/// 意图分析的两种终局：产出结论，或用户在产出 Final 之前取消
+///
+/// 取消**不是失败**：不能编码成 `Err(Internal)` —— 那会被 intent_node 当「意图失败」
+/// 降级成空 `IntentAnalysis` 继续走图（取消被吞、还顺手清掉上一轮的终态判断）。
+/// 用独立枚举把「取消」这条通道与「失败」（Err）分开。
+#[derive(Debug, Clone)]
+pub(crate) enum IntentOutcome {
+    /// 正常结论（含空输入本地短路）
+    Analysis(IntentAnalysis),
+    /// 用户在意图循环产出 Final 之前取消（ThinkLoopResult::Cancelled）
+    Cancelled { total_rounds: usize },
+}
+
 /// 零信息量输入的意图结论：**不拆词、不检索、不进大脑**，只给 Phase 2 留一句
 /// 自主检索提示。空输入没有可用检索词，`mark_unanalyzed` 让后续阶段知道本轮没有
 /// 预取知识，避免静默空跑。
@@ -62,14 +79,14 @@ impl RuntimeDomainImpl {
         options: &ThinkingOptions,
         trace_id: &str,
         extra: IntentPhaseInput<'_>,
-    ) -> Result<IntentAnalysis> {
+    ) -> Result<IntentOutcome> {
         // 0. 零信息量本地短路（零调用、零配额）：意图分析本身是大脑的一次完整 think
         //    loop，空输入不值得为它付一次大脑调用。这里只做形态判空，不做语义价值判断
         //    ——「值不值得做意图分析」曾由小脑门（intent_gate）裁决，但意图识别阶段已经
         //    产出 direct_answer / thinking_intensity_offset / 检索裁剪，前置再问一次小脑
         //    属于重复分流，已删除。
         if message.content().trim().is_empty() {
-            return Ok(empty_input_analysis());
+            return Ok(IntentOutcome::Analysis(empty_input_analysis()));
         }
 
         // 1. 强制构造出 IntentAnalyze 场景专用 options（覆盖 scene）
@@ -177,18 +194,17 @@ impl RuntimeDomainImpl {
                     "analyze_input_intent max rounds exceeded without Final (Agent failed to output JSON)"
                 ));
             }
-            super::types::ThinkLoopResult::Cancelled { .. } => {
-                return Err(err!(
-                    Internal,
-                    "analyze_input_intent cancelled by user before Final"
-                ));
+            super::types::ThinkLoopResult::Cancelled { total_rounds, .. } => {
+                // 取消不是失败（不得 Err，否则 intent_node 会把取消当意图失败降级吞掉）：
+                // 走 IntentOutcome::Cancelled 通道，由调用方按「取消」收尾
+                return Ok(IntentOutcome::Cancelled { total_rounds });
             }
         };
 
         // 10. 解析 IntentAnalysis JSON（6 级降级，全部失败则返回 Err，由调用方降级）
         //     retrieved_context 完全由大脑在本阶段检索后精选产出：系统不再机械追加
         //     用户认知种子，Phase 2 也不再二次宽召回覆盖它。
-        parse_intent_analysis_json(&final_text)
+        parse_intent_analysis_json(&final_text).map(IntentOutcome::Analysis)
     }
 }
 
@@ -432,7 +448,7 @@ impl RuntimeIntent for RuntimeDomainImpl {
         options: &ThinkingOptions,
         trace_id: &str,
         extra: IntentPhaseInput<'_>,
-    ) -> Result<IntentAnalysis> {
+    ) -> Result<IntentOutcome> {
         RuntimeDomainImpl::analyze_input_intent_inner(
             self, ctx, agent, message, options, trace_id, extra,
         )

@@ -301,3 +301,227 @@ fn extract_user_reply_never_leaks_summary() {
     let empty = format!("{USER_REPLY_OPEN}\n  \n{USER_REPLY_CLOSE}");
     assert_eq!(extract_user_reply(&empty), None);
 }
+
+// ══════ T5：压缩 / 总结豁免取消（结构性钉死） ══════
+
+/// 压缩豁免取消的钉死测试（TL 2026-12-27 口径）：
+///
+/// - 取消要**真的翻转**全局那个 think_runtime 的 cancel_flag（否则证明的是「根本没人取消」）；
+/// - `compact_context` 用的是局部 `AgentThinkRuntime::new`（不注册全局）→ 收不到取消 →
+///   必须照常跑到 Final 并把摘要落进短期记忆（tag=compaction）；
+/// - `get_think_runtime_snapshot` 仍等于 sentinel —— 这条抓「有人把局部 runtime 注册到
+///   全局」的回归。
+#[sqlx::test]
+async fn compact_context_is_exempt_from_cancel_and_never_registers_global_runtime(
+    pool: sqlx::SqlitePool,
+) {
+    use crate::pkg::agent_runtime_state::AgentRuntimeStateManager;
+    use crate::service::dao::memory::MemoryQuery;
+    use std::sync::atomic::Ordering;
+
+    // ── 环境：storage 单例（状态变更事件异步发布需要）+ service 全量单例 + think_exit 脚本 ──
+    crate::pkg::storage::test_support::init_for_test().await;
+    crate::pkg::request_context_test_support::init_service_for_test();
+    let ctx = crate::pkg::request_context_test_support::new_test_ctx("test-user", pool);
+    crate::service::dal::policy::PolicyDal::new(crate::service::dao::policy::sqlite::new())
+        .seed_builtin(ctx.clone())
+        .await
+        .expect("seed builtin.think_exit.script");
+
+    // ── Agent（带 Brain 的最小装配；照 think_loop 取消单测的夹具形状）──
+    let agent_id = format!("agent-compact-exempt-{}", uuid::Uuid::now_v7());
+    let agent = make_compact_exempt_agent(&agent_id);
+    // cancel_thinking_impl 先做存在性校验（agents 表要有这一行）
+    crate::service::dal::agent::dal()
+        .create(ctx.clone(), &agent)
+        .await
+        .expect("seed agent");
+
+    // ── 全局挂 sentinel（trace_id 可辨识）：取消打的是它 ──
+    let mgr = AgentRuntimeStateManager::global();
+    assert!(mgr.try_set_busy(&agent_id, "msg-compact-exempt", None, None));
+    let sentinel = Arc::new(AgentThinkRuntime::new(
+        agent_id.clone(),
+        "trace-sentinel-main-loop".to_string(),
+    ));
+    mgr.set_think_runtime(&agent_id, sentinel.clone());
+
+    // ── 走真实取消入口：真翻 flag（不翻就是「根本没人取消」，证明不了豁免） ──
+    let outcome = crate::service::domain::runtime::domain()
+        .cancel_thinking(ctx.clone(), &agent_id)
+        .await
+        .expect("cancel_thinking must succeed");
+    assert_eq!(
+        outcome,
+        crate::service::domain::runtime::CancelOutcome::Cancelled,
+        "前置：取消必须真的投递到等待中的 think_runtime"
+    );
+    assert!(
+        sentinel.cancel_flag().load(Ordering::SeqCst),
+        "前置：cancel_flag 必须被真翻转（否则证明不了豁免）"
+    );
+
+    // ── 压缩：取消已置位，但压缩用局部 runtime —— 必须照常跑到 Final ──
+    let dal = Arc::new(FinalSummaryBrainDal);
+    let domain = RuntimeDomainImpl::new(dal.clone());
+    let messages = vec![
+        ChatMessage::system("sys"),
+        ChatMessage::user("请帮我整理一下今天的进展"),
+    ];
+    let compacted = domain
+        .compact_context(
+            ctx.clone(),
+            &messages,
+            &agent,
+            "parent-trace-exempt",
+            &["trace-exempt-1".to_string()],
+            CompactMode::Overflow,
+            &super::super::thinking_strength::StrengthSlot::default(),
+        )
+        .await
+        .expect("compact_context 不得因全局取消而失败");
+
+    assert_eq!(
+        compacted.compacted_summary.as_deref(),
+        Some("豁免测试摘要"),
+        "取消置位后压缩必须仍跑到 Final（拿到 <compacted_summary> 摘要）"
+    );
+
+    // ── 短期记忆真落库（tag=compaction）──
+    let mems = crate::service::dal::memory::dal()
+        .query(
+            ctx.clone(),
+            MemoryQuery {
+                agent_id: Some(agent_id.clone()),
+                tags: Some(vec![COMPACTION_TAG.to_string()]),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("query short-term memory");
+    assert!(
+        !mems.is_empty(),
+        "压缩摘要必须照常落库短期记忆（tag=compaction）"
+    );
+
+    // ── 局部 runtime 不得注册全局：sentinel 快照原封不动 ──
+    let snap = mgr
+        .get_think_runtime_snapshot(&agent_id)
+        .expect("sentinel 仍在全局槽位");
+    assert_eq!(
+        snap.trace_id, "trace-sentinel-main-loop",
+        "压缩不得把局部 think_runtime 注册到全局（会覆盖主循环的取消目标）"
+    );
+
+    mgr.set_idle(&agent_id);
+}
+
+/// 带 Brain 的最小测试 Agent（照 think_loop cancel 单测的 make_cancel_test_agent）
+fn make_compact_exempt_agent(agent_id: &str) -> Agent {
+    use crate::models::agent::AgentPo;
+    use crate::models::brain::Brain;
+    use crate::models::model_provider::ModelProviderPo;
+    use common::enums::{AgentStatus, ModelCapability, ProviderType};
+
+    let mut po = AgentPo::new(
+        "Compact Exempt Agent".to_string(),
+        vec!["assistant".to_string()],
+        "desc".to_string(),
+        vec!["chat".to_string()],
+        "soul".to_string(),
+        "provider-001".to_string(),
+        "test-user".to_string(),
+    );
+    po.id = agent_id.to_string();
+    po.status = AgentStatus::Onboarded;
+
+    let mut agent = Agent::from_po(po);
+    let provider = ModelProviderPo {
+        id: "mock-provider".to_string(),
+        name: "Mock Provider".to_string(),
+        provider_type: ProviderType::OpenAI,
+        model_name: "gpt-4".to_string(),
+        capability: ModelCapability::Agent,
+        api_key: "fake-key".to_string(),
+        base_url: None,
+        description: None,
+        config: "{}".to_string(),
+        status: common::enums::ModelProviderStatus::Normal,
+        created_by: "test-user".to_string(),
+        modified_by: "test-user".to_string(),
+        created_at: 0,
+        updated_at: 0,
+    };
+    agent.brain = Some(Brain::new_local(
+        agent_id.to_string(),
+        "Compact Exempt Agent".to_string(),
+        Default::default(),
+        provider,
+        vec![],
+    ));
+    agent
+}
+
+/// 永远返回 Final 摘要的 BrainDal 桩：压缩循环第一轮即收尾
+struct FinalSummaryBrainDal;
+
+#[async_trait::async_trait]
+impl crate::service::dal::brain::BrainDal for FinalSummaryBrainDal {
+    async fn wake_brain(
+        &self,
+        _ctx: crate::pkg::RequestContext,
+        _agent: &crate::models::agent::AgentPo,
+        _memories: Vec<crate::models::memory::Memory>,
+    ) -> common::error::Result<crate::models::brain::Brain> {
+        unimplemented!("compact exempt test: wake_brain not needed")
+    }
+
+    async fn test_connection(
+        &self,
+        _ctx: crate::pkg::RequestContext,
+        _provider: &crate::models::model_provider::ModelProvider,
+        _prompt: &str,
+    ) -> common::error::Result<String> {
+        unimplemented!("compact exempt test: test_connection not needed")
+    }
+
+    async fn think(
+        &self,
+        _ctx: crate::pkg::RequestContext,
+        _brain: &crate::models::brain::Brain,
+        _messages: &[ChatMessage],
+        _tools: &[crate::models::cortex_types::ToolDescriptor],
+        _options: &crate::models::cortex_types::ModelCallOptions,
+    ) -> common::error::Result<crate::models::cortex_types::ThinkResult> {
+        Ok(crate::models::cortex_types::ThinkResult::Final {
+            content: format!("{SUMMARY_OPEN}\n豁免测试摘要\n{SUMMARY_CLOSE}"),
+            usage: Default::default(),
+            reasoning_items: Vec::new(),
+        })
+    }
+
+    async fn decide(
+        &self,
+        _ctx: crate::pkg::RequestContext,
+        _brain: &crate::models::brain::Brain,
+        _requests: Vec<crate::pkg::policy::DecisionRequest>,
+    ) -> crate::service::dal::brain::DecisionOutcome {
+        unimplemented!("compact exempt test: decide not needed (no cerebellum)")
+    }
+
+    async fn embed_entity(
+        &self,
+        _ctx: crate::pkg::RequestContext,
+        _entity: &dyn crate::models::vector::Vectorizable,
+    ) -> common::error::Result<Option<crate::models::vector::VectorIndexParams>> {
+        Ok(None)
+    }
+
+    async fn embed_text_for_search(
+        &self,
+        _ctx: crate::pkg::RequestContext,
+        _text: &str,
+    ) -> common::error::Result<Option<crate::models::vector::VectorIndexParams>> {
+        Ok(None)
+    }
+}

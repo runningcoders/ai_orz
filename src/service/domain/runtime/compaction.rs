@@ -637,6 +637,15 @@ impl RuntimeDomainImpl {
 
         // 3. 局部思考运行时：仅用于取消信号与策略评估，**不注册到全局状态**
         //    （注册会覆盖 awaken 的 think_runtime，也会让 BusyGuard 的清理逻辑误伤主循环）
+        //
+        // ⚠️ **压缩 / 总结豁免取消**（T5 口径，2026-12-27 AMan 修订）：
+        //    这里的 `AgentThinkRuntime::new` 是**局部对象**——不注册全局
+        //    （不走 `AgentRuntimeStateManager::set_think_runtime`），所以
+        //    `cancel_thinking` 打不到它，压缩 / 总结的 think loop 收不到取消信号。
+        //    **不得把它改成注册全局**：取消只抢占「等待」（LLM / 小脑 await），
+        //    压缩 / 总结涉及上下文与短期记忆的连续性，不得被取消打断。
+        //    主链不再等它由 `CompactNode::run` 的 `race_cancel` 承担（取消赢 →
+        //    主链立即走 EXIT_CANCELLED，本 future 在后台跑完、产出照常落库）。
         let think_runtime = Arc::new(AgentThinkRuntime::new(
             agent.po.id.clone(),
             trace_id.clone(),

@@ -8,7 +8,9 @@ use super::blueprint::{
     MAX_LOOP_ROUNDS, declared_loops, derived_max_activations, legacy_awaken_blueprint,
 };
 use super::discover_node::MAX_DISCOVERY_ROUNDS;
-use super::nodes::{EXIT_CANCELLED, EXIT_MAX_ROUNDS, map_think_result, sample_results};
+use super::nodes::{
+    EXIT_CANCELLED, EXIT_MAX_ROUNDS, SIGNAL_CANCELLED, map_think_result, sample_results,
+};
 use super::poll_node::{NODE_POLL_EXIT, NODE_POLL_FRONT};
 use crate::pkg::think_path::ThinkPathBlueprint;
 use crate::service::domain::runtime::inbox::MAX_ABSORPTIONS_PER_WAKE;
@@ -281,15 +283,36 @@ fn consolidate_only_sees_exits_the_graph_can_deliver() {
         direct.contains(&NODE_POLL_EXIT),
         "poll_exit should feed consolidate"
     );
-    assert!(
-        !direct.contains(&"force_compact"),
-        "force_compact reaches consolidate only via poll_exit"
+    // T5：取消短路边按**信号**断言，不按前驱存在性断言 —— 守卫仍是
+    // 「正常收尾必须过 poll_exit」，不是放宽成「force_compact/compact 可以直达」。
+    // 合法性：两条边都只带 SIGNAL_CANCELLED；取消分支不写 artifacts.content
+    // （CompactNode::run 取消赢 → exit=EXIT_CANCELLED、不设 content），且
+    // consolidate 对 EXIT_CANCELLED 的判定在通用分支之前 → 已作废的答复不会发出。
+    let signals_of = |from: &str, to: &str| -> Vec<&str> {
+        bp.edges
+            .iter()
+            .filter(|e| e.from == from && e.to == to)
+            .map(|e| e.on.as_deref().unwrap_or(""))
+            .collect()
+    };
+    assert_eq!(
+        signals_of("force_compact", "consolidate"),
+        vec![SIGNAL_CANCELLED],
+        "force_compact→consolidate 只允许取消信号（正常收尾仍只经 poll_exit）"
     );
-    // `compact` 走的是回环回 prepare，不直达收尾：因此 `Consolidate`
-    // 永远不会看到 `overflow`（它会先变成下一轮的 prepare→deliberate）
+    assert_eq!(
+        signals_of("compact", "consolidate"),
+        vec![SIGNAL_CANCELLED],
+        "compact→consolidate 只允许取消信号（overflow 正常路径仍走 compact→prepare 回环）"
+    );
+    // 不得有 done 直达：这两条取消边不能变成绕过出口检查的旁路。
     assert!(
-        !direct.contains(&"compact"),
-        "compact reaches consolidate only via the prepare loop"
+        !bp.edges.iter().any(|e| {
+            (e.from == "force_compact" || e.from == "compact")
+                && e.to == "consolidate"
+                && e.on.as_deref() != Some(SIGNAL_CANCELLED)
+        }),
+        "force_compact/compact 到达 consolidate 的所有边都必须是 cancelled 信号"
     );
 
     // ForceCompact 会把 exit 改写成 max_rounds，这是 Consolidate 必见的一个值。

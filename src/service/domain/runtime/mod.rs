@@ -591,7 +591,7 @@ pub(crate) trait RuntimeIntent: Send + Sync {
         options: &types::ThinkingOptions,
         trace_id: &str,
         extra: intent_analyze::IntentPhaseInput<'_>,
-    ) -> Result<types::IntentAnalysis>;
+    ) -> Result<intent_analyze::IntentOutcome>;
 }
 
 /// 中止收尾 trait

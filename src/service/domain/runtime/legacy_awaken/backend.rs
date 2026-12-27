@@ -21,9 +21,8 @@ use super::context::AwakenDeps;
 use crate::models::cortex_types::{ChatMessage, ToolDescriptor};
 use crate::pkg::agent_runtime_state::AgentRuntimeStateManager;
 use crate::service::domain::runtime::compaction::{CompactMode, CompactOutcome};
-use crate::service::domain::runtime::types::{
-    IntentAnalysis, ThinkLoopParams, ThinkLoopResult, WakeUsage,
-};
+use crate::service::domain::runtime::intent_analyze::IntentOutcome;
+use crate::service::domain::runtime::types::{ThinkLoopParams, ThinkLoopResult, WakeUsage};
 use async_trait::async_trait;
 use common::enums::ThinkingScene;
 use common::error::Result;
@@ -76,9 +75,8 @@ pub struct DiscoverInput {
 pub trait ThinkBackend: Send + Sync + std::fmt::Debug {
     async fn think(&self, deps: &AwakenDeps, input: ThinkInput) -> Result<ThinkLoopResult>;
     async fn compact(&self, deps: &AwakenDeps, input: CompactInput) -> Result<CompactOutcome>;
-    /// 意图识别（两阶段唤醒 Phase 1）：产出结构化 `IntentAnalysis`
-    async fn analyze_intent(&self, deps: &AwakenDeps, input: IntentInput)
-    -> Result<IntentAnalysis>;
+    /// 意图识别（两阶段唤醒 Phase 1）：产出 `IntentOutcome`（结论或取消）
+    async fn analyze_intent(&self, deps: &AwakenDeps, input: IntentInput) -> Result<IntentOutcome>;
     /// 新发现识别：短聚焦单轮无工具思考，返回模型的原始文本
     /// （JSON 解析由 discover 节点负责，缝里不做）
     async fn discover(&self, deps: &AwakenDeps, input: DiscoverInput) -> Result<String>;
@@ -161,11 +159,7 @@ impl ThinkBackend for LegacyBackend {
             .await
     }
 
-    async fn analyze_intent(
-        &self,
-        deps: &AwakenDeps,
-        input: IntentInput,
-    ) -> Result<IntentAnalysis> {
+    async fn analyze_intent(&self, deps: &AwakenDeps, input: IntentInput) -> Result<IntentOutcome> {
         // 只做转调：started/finished 事件包裹由 IntentNode 负责（含降级语义），
         // 避免缝里先发一份「成功」事件、节点又降级，监控口径分裂。
         //

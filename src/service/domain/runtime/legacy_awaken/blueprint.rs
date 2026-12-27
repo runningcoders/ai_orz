@@ -188,6 +188,14 @@ pub fn legacy_awaken_blueprint() -> Result<ThinkPathBlueprint> {
         .edge(NODE_POLL_EXIT, "prepare", Some(SIGNAL_RETHINK))
         .edge(NODE_POLL_EXIT, "consolidate", Some(SIGNAL_EXIT_DONE))
         .edge("deliberate", "consolidate", Some(SIGNAL_CANCELLED))
+        // 取消出口（T5）：意图阶段取消（IntentOutcome::Cancelled）不降级，直接进取消收尾
+        .edge("intent", "consolidate", Some(SIGNAL_CANCELLED))
+        // 取消出口（T5）：压缩 / 总结 await 期间用户取消 → 主链立刻走 Cancelled 出口，
+        // 压缩 future 交后台跑完（tokio::spawn 任务，JoinHandle drop 即 detach 不 abort）。
+        // 两条都是**前向边**（consolidate 无出边，回不到 compact/force_compact）→ 非回边，
+        // 不需要登记 declared_loops。
+        .edge("compact", "consolidate", Some(SIGNAL_CANCELLED))
+        .edge("force_compact", "consolidate", Some(SIGNAL_CANCELLED))
         .limits(PathLimits {
             // 预算之和（推导后）= 69，96 留出余量；仍是回环死循环的硬护栏
             max_steps: 96,

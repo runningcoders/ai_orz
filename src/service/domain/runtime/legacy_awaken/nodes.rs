@@ -12,7 +12,7 @@ use super::summary_gate;
 use crate::models::cortex_types::{ChatMessage, ImagePart};
 use crate::models::memory::MemoryTrace;
 use crate::models::message::Message;
-use crate::pkg::agent_runtime_state::AgentThinkRuntime;
+use crate::pkg::agent_runtime_state::{AgentThinkRuntime, race_cancel};
 use crate::pkg::stats::AgentAwakeEvent;
 use crate::pkg::think_path::{
     ContextKey, LoadDepth, NodeContract, NodeId, NodeOutcome, NodeSignal, PhaseId, ThinkBus,
@@ -313,6 +313,8 @@ pub(crate) trait CompactNodeInput: NodeBase {
     fn trace_id(&self) -> &str;
     fn progress(&self) -> &ThinkLoopProgress;
     fn runtime(&self) -> &GraphRuntime;
+    /// 思考运行时：取 cancel watch 做「压缩 await × 取消」竞争（T5）
+    fn think_runtime(&self) -> &Arc<AgentThinkRuntime>;
     /// 把对话压成短期记忆
     async fn compact(&self, input: CompactInput) -> Result<CompactOutcome>;
 }
@@ -386,6 +388,10 @@ impl CompactNodeInput for AwakenDeps {
 
     fn runtime(&self) -> &GraphRuntime {
         &self.runtime
+    }
+
+    fn think_runtime(&self) -> &Arc<AgentThinkRuntime> {
+        &self.think_runtime
     }
 
     async fn compact(&self, input: CompactInput) -> Result<CompactOutcome> {
@@ -1054,16 +1060,45 @@ impl ThinkNode for CompactNode {
         let mut artifacts = read_artifacts(bus)?;
         let trace_ids = vec![input.trace_id().to_string()];
 
+        // 压缩 / 总结**豁免取消**（T5 口径，2026-12-27 AMan 修订）：
+        // ① 压缩循环本身收不到取消 —— `compact_context` 内部用局部
+        //    `AgentThinkRuntime::new`（不注册全局，cancel_thinking 打不到）。
+        //    **不得**把它改成注册全局：那会把主循环的取消信号打进压缩循环，
+        //    违反「压缩 / 总结不得被取消打断」。
+        // ② 主链**不再等它**：把 compact future 交给 `tokio::spawn`，用
+        //    `race_cancel` 与取消信号竞争。取消赢 → 主链立即走 `EXIT_CANCELLED`
+        //    （consolidate 的 finalize_abort(Cancelled) + 取消提示消息），
+        //    压缩在后台继续跑完、产出照常落库。
+        // ③ ⚠️ `JoinHandle` 被 drop 只是 detach，**不是 abort** —— 不得调用
+        //    `abort()`：abort 会打断压缩 / 总结，同样违反豁免口径。
+        let mut cancel_watch = input.think_runtime().cancel_watch();
+        let compact_input = CompactInput {
+            messages: artifacts.messages.clone(),
+            trace_ids: trace_ids.clone(),
+            mode: self.mode,
+        };
+        let bg_input = Arc::clone(&self.input);
+        let handle = tokio::spawn(async move { bg_input.compact(compact_input).await });
+
         let mut pending_slot = None;
-        match input
-            .compact(CompactInput {
-                messages: artifacts.messages.clone(),
-                trace_ids: trace_ids.clone(),
-                mode: self.mode,
-            })
-            .await
-        {
-            Ok(outcome) => {
+        match race_cancel(Some(&mut cancel_watch), handle).await {
+            None => {
+                // 取消赢：主链立即走 Cancelled 出口；压缩在后台继续（detach，不 abort）。
+                // 不 reset progress / 不设 pending_slot —— 本轮不再往下走。
+                crate::log_info!(
+                    &input.ctx(),
+                    "legacy_awaken",
+                    "compact node cancelled while compacting: main chain exits now, compaction continues in background, agent_id={}, mode={:?}",
+                    input.agent().po.id,
+                    self.mode
+                );
+                artifacts.exit = EXIT_CANCELLED.to_string();
+                write_artifacts(bus, &artifacts)?;
+                return Ok(NodeOutcome::new(NodeSignal::Yield(
+                    SIGNAL_CANCELLED.to_string(),
+                )));
+            }
+            Some(Ok(Ok(outcome))) => {
                 if self.mode.with_user_reply() {
                     // 只认 `<user_reply>` 标记：没有标记就兜底，绝不把摘要区块
                     // （内部口吻的「已完成/待办」）当成回复发给用户。
@@ -1081,12 +1116,20 @@ impl ThinkNode for CompactNode {
                     });
                 }
             }
-            Err(e) => {
+            Some(Ok(Err(e))) => {
                 crate::log_warn!(
                     &input.ctx(),
                     "legacy_awaken",
                     "compaction failed: {:?}, continuing",
                     e
+                );
+            }
+            Some(Err(join_err)) => {
+                crate::log_warn!(
+                    &input.ctx(),
+                    "legacy_awaken",
+                    "compaction task join failed: {:?}, continuing",
+                    join_err
                 );
             }
         }
