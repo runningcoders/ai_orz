@@ -345,6 +345,36 @@ fn message_tools_are_neural_reachable() {
     }
 }
 
+/// 护栏：`send_task_assignment_message` 的 description 必须带着「任务级双产物硬门」。
+///
+/// 背景：硬门原先只写在派单方（TL / Owner）每张单的 task.description 里，是「人肉硬门」——
+/// 漏写就失效。把条款提到工具 description 后，每个 Agent 每次唤醒都会看到它（工具描述随
+/// 工具面进 prompt），派单方和接单方同时受约束，不再依赖谁记得手抄。
+/// 条款两件事：开工前《任务级设计方案》(task_design) + 提交验收前《任务级执行报告》(task_report)，
+/// 缺任一 → 验收方 reject_task。
+#[test]
+fn send_task_assignment_message_description_carries_deliverable_hard_gate() {
+    let registry = crate::pkg::tool_registry::get_registry();
+    let factory = registry
+        .get_builtin_factory("send_task_assignment_message")
+        .expect("send_task_assignment_message 必须已注册");
+    let po = factory.create_po();
+    let desc = po.description.as_str();
+    for phrase in [
+        "task_design",
+        "task_report",
+        "create_text_artifact",
+        "with_artifacts=true",
+        "reject_task",
+    ] {
+        assert!(
+            desc.contains(phrase),
+            "send_task_assignment_message 的 description 缺「{phrase}」——\
+             任务级双产物硬门被摘掉了（它靠工具描述进 prompt，摘掉就等于硬门失效）"
+        );
+    }
+}
+
 /// 护栏：附件**读侧 + 摘要写侧**工具必须对每个 Agent 可达（`neural` + `attachment`）。
 ///
 /// 背景：7 个 attachment 工具原先一律只挂 `file_management`，而该 tag 既不在
