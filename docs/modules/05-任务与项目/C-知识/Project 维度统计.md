@@ -176,7 +176,7 @@ Assemble --> End
 - 响应结构
   - stats：ProjectStats（call_summary）
   - model_call_stats：ModelCallStats（call_summary、token_summary、model_call_time_series）
-  - progress_summary：ProjectProgressSummary（任务总数、各状态计数、overall_percent）
+  - progress_summary：ProjectProgressSummary（任务总数、各状态计数含 archived、overall_percent）
 
 ```mermaid
 classDiagram
@@ -200,6 +200,7 @@ class ProjectProgressSummary {
 +pending : usize
 +blocked : usize
 +cancelled : usize
++archived : usize
 +overall_percent : u32
 }
 ProjectStats --> CallSummary

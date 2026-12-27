@@ -51,21 +51,23 @@ fn test_build_project_followup_content() {
 #[test]
 fn test_build_project_followup_content_with_progress_snapshot() {
     let progress = ProjectProgressSummary {
-        total_tasks: 5,
+        total_tasks: 6,
         completed: 2,
         in_progress: 1,
         pending: 1,
         blocked: 0,
         cancelled: 1,
+        archived: 1,
         overall_percent: 42,
     };
     let content = build_project_followup_content("AI 助手开发", Some(&progress));
     assert!(content.contains("当前进度快照"));
-    assert!(content.contains("共 5 个任务"));
+    assert!(content.contains("共 6 个任务"));
     assert!(content.contains("已完成 2"));
     assert!(content.contains("进行中 1"));
     assert!(content.contains("待启动 1"));
     assert!(content.contains("已取消 1"));
+    assert!(content.contains("已归档 1"));
     assert!(content.contains("整体进度 42%"));
 }
 
@@ -73,20 +75,22 @@ fn test_build_project_followup_content_with_progress_snapshot() {
 #[test]
 fn test_build_project_finalize_content() {
     let progress = ProjectProgressSummary {
-        total_tasks: 3,
+        total_tasks: 4,
         completed: 2,
         in_progress: 0,
         pending: 0,
         blocked: 0,
         cancelled: 1,
+        archived: 1,
         overall_percent: 100,
     };
     let content = build_project_finalize_content("数据迁移项目", &progress);
     assert!(content.contains("项目收尾检查"));
     assert!(content.contains("数据迁移项目"));
-    assert!(content.contains("共 3 个任务"));
+    assert!(content.contains("共 4 个任务"));
     assert!(content.contains("已完成 2"));
     assert!(content.contains("已取消 1"));
+    assert!(content.contains("已归档 1"));
     // 二选一指令：默认关闭项目 + 汇报；确有后续工作则建新任务
     assert!(content.contains("update_project_status(Completed)"));
     assert!(content.contains("create_task"));
@@ -106,6 +110,7 @@ fn test_progress_summary_all_tasks_terminal() {
             pending,
             blocked: 0,
             cancelled,
+            archived: 0,
             overall_percent: 0,
         }
     };

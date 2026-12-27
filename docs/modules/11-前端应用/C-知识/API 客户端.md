@@ -308,6 +308,7 @@ if let Some(summary) = &project.progress_summary {
     println!("进行中: {}", summary.in_progress);
     println!("待启动: {}", summary.pending);
     println!("已取消: {}", summary.cancelled);
+    println!("已归档: {}", summary.archived);
     println!("整体进度: {}%", summary.overall_percent);
 }
 ```
@@ -321,6 +322,7 @@ pub struct ProjectProgressSummary {
     pub pending: usize,           // 待启动数（Pending + PendingReview）
     pub blocked: usize,           // 阻塞数（预留，目前固定为 0）
     pub cancelled: usize,         // 已取消数
+    pub archived: usize,          // 已归档数
     pub overall_percent: u32,     // 整体进度百分比（0-100，任务进度均值）
 }
 ```
@@ -513,6 +515,7 @@ PROC --> HANDLER["shell_list/status/kill handlers"]
   - `pending`: 待启动数（Pending + PendingReview）
   - `blocked`: 阻塞数（预留，目前固定为 0）
   - `cancelled`: 已取消数
+  - `archived`: 已归档数
   - `overall_percent`: 整体进度百分比（0-100，任务进度均值）
 
 章节来源

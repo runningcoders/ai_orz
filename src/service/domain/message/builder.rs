@@ -307,8 +307,14 @@ pub fn build_project_followup_content(
 ) -> String {
     let progress_snapshot = match progress {
         Some(p) => format!(
-            "\n当前进度快照：共 {} 个任务（已完成 {} / 进行中 {} / 待启动 {} / 已取消 {}），整体进度 {}%。\n",
-            p.total_tasks, p.completed, p.in_progress, p.pending, p.cancelled, p.overall_percent
+            "\n当前进度快照：共 {} 个任务（已完成 {} / 进行中 {} / 待启动 {} / 已取消 {} / 已归档 {}），整体进度 {}%。\n",
+            p.total_tasks,
+            p.completed,
+            p.in_progress,
+            p.pending,
+            p.cancelled,
+            p.archived,
+            p.overall_percent
         ),
         None => String::new(),
     };
@@ -357,7 +363,7 @@ pub fn build_project_finalize_content(
     format!(
         "🏁 项目收尾检查\n\
          项目：「{}」\n\
-         当前进度快照：共 {} 个任务（已完成 {} / 已取消 {}），整体进度 {}%。\n\n\
+         当前进度快照：共 {} 个任务（已完成 {} / 已取消 {} / 已归档 {}），整体进度 {}%。\n\n\
          巡检发现：项目仍处于「进行中」，但已**没有任何可推进的任务**（无待启动 / 进行中 /\n\
          阻塞）。这通常意味着项目卡在了收尾环节。请二选一处理：\n\n\
          1. **项目目标已达成（多数情况）**：核对任务产出与 execution_plan 后，直接执行\n\
@@ -371,6 +377,7 @@ pub fn build_project_finalize_content(
         progress.total_tasks,
         progress.completed,
         progress.cancelled,
+        progress.archived,
         progress.overall_percent,
     )
 }
