@@ -3988,12 +3988,30 @@ enum OutboundCall {
     ToChannels {
         channel_ids: Vec<String>,
         chat_id: Option<String>,
+        /// 透传给渠道 DAL 的引用回复目标快照：(external_key, thread_id, chat_id)
+        reply_target: SpyReplyTarget,
     },
     /// 私聊兜底：按 user 全量渠道投放（deliver_message）
     ToUser {
         user_id: String,
         chat_id: Option<String>,
+        /// 透传给渠道 DAL 的引用回复目标快照：(external_key, thread_id, chat_id)
+        reply_target: SpyReplyTarget,
     },
+}
+
+/// `ReplyTarget` 的观测快照（`ReplyTarget` 本身不派生 PartialEq，用三元组比对）
+type SpyReplyTarget = Option<(String, Option<String>, Option<String>)>;
+
+/// 把 `Option<ReplyTarget>` 拍成可比对的三元组快照
+fn spy_reply_target(reply_target: Option<&ReplyTarget>) -> SpyReplyTarget {
+    reply_target.map(|t| {
+        (
+            t.external_key.clone(),
+            t.thread_id.clone(),
+            t.chat_id.clone(),
+        )
+    })
 }
 
 /// S5 观测桩：包一层真实渠道 DAL，记录 deliver_to_channels / deliver_message 的入参
@@ -4153,6 +4171,7 @@ impl MessageChannelDal for SpyChannelDal {
         self.calls.lock().unwrap().push(OutboundCall::ToUser {
             user_id: user_id.to_string(),
             chat_id: message.po.chat_id.clone(),
+            reply_target: spy_reply_target(reply_target.as_ref()),
         });
         self.inner
             .deliver_message(ctx, message, user_id, reply_target, attachments)
@@ -4170,6 +4189,7 @@ impl MessageChannelDal for SpyChannelDal {
         self.calls.lock().unwrap().push(OutboundCall::ToChannels {
             channel_ids: channel_ids.to_vec(),
             chat_id: message.po.chat_id.clone(),
+            reply_target: spy_reply_target(reply_target.as_ref()),
         });
         self.inner
             .deliver_to_channels(ctx, message, channel_ids, reply_target, attachments)
@@ -4345,6 +4365,7 @@ async fn outbound_p2p_target_matches_sender_bound_p2p(pool: SqlitePool) {
         OutboundCall::ToChannels {
             channel_ids,
             chat_id,
+            ..
         } => {
             assert_eq!(channel_ids.len(), 1);
             assert_eq!(channel_ids[0], "s5p2p-own");
@@ -4405,6 +4426,7 @@ async fn outbound_p2p_target_falls_back_when_no_binding(pool: SqlitePool) {
         OutboundCall::ToUser {
             user_id: called_user,
             chat_id,
+            ..
         } => {
             assert_eq!(called_user, user_id);
             assert_eq!(chat_id.as_deref(), None, "兜底路径不应改写 chat_id");
@@ -4598,6 +4620,7 @@ async fn outbound_p2p_target_group_target_wins(pool: SqlitePool) {
         OutboundCall::ToChannels {
             channel_ids,
             chat_id,
+            ..
         } => {
             assert_eq!(channel_ids.len(), 1);
             assert_eq!(channel_ids[0], "s5gw-group-ch");
@@ -4755,4 +4778,549 @@ async fn outbound_p2p_target_skipped_when_reply_target_present(pool: SqlitePool)
         "有引用回复不应走 p2p 定向: {:?}",
         calls
     );
+}
+
+// ========== 引用回复目标链根兜底（resolve_reply_target） ==========
+
+/// 引用回复链根兜底：父消息带 external_key → 仍取父（原路，不回归）
+#[sqlx::test]
+async fn parent_with_external_key_still_wins(pool: SqlitePool) {
+    let (domain, ctx, calls, _p2p_queries) = init_test_env_with_spy(pool);
+    use crate::models::file::FileMeta;
+
+    let user_id = "cr-parent-wins-user";
+    cc_webhook_channel(
+        &ctx,
+        "cr-parent-wins-own",
+        "org-cr",
+        user_id,
+        Some("agent-A"),
+    )
+    .await;
+
+    // 链根：带自己的 external_key（用于验证「取父而不是取链根」）
+    let mut root = Message::new_with_context(
+        "cr-pw-root".to_string(),
+        None,
+        None,
+        user_id.to_string(),
+        "agent-A".to_string(),
+        MessageRole::User,
+        MessageRole::Agent,
+        MessageType::Text,
+        "链根".to_string(),
+        None,
+        FileMeta::default(),
+        None,
+        None,
+        None,
+        user_id.to_string(),
+    );
+    root.po.external_key = Some("lark:om_cr_pw_root".to_string());
+    root.po.thread_id = Some("omt_cr_pw_root".to_string());
+    root.po.chat_id = Some("oc_cr_pw_root".to_string());
+    crate::service::dal::message::dal()
+        .save_message(ctx.clone(), &root)
+        .await
+        .unwrap();
+
+    // 父消息：自己也带 external_key → 应取父（即使 root_id 指向链根）
+    let mut parent = Message::new_with_context(
+        "cr-pw-parent".to_string(),
+        None,
+        None,
+        user_id.to_string(),
+        "agent-A".to_string(),
+        MessageRole::User,
+        MessageRole::Agent,
+        MessageType::Text,
+        "父消息".to_string(),
+        None,
+        FileMeta::default(),
+        None,
+        Some("cr-pw-root".to_string()),
+        None,
+        user_id.to_string(),
+    );
+    parent.po.external_key = Some("lark:om_cr_pw_parent".to_string());
+    parent.po.thread_id = Some("omt_cr_pw_parent".to_string());
+    parent.po.chat_id = Some("oc_cr_pw_parent".to_string());
+    crate::service::dal::message::dal()
+        .save_message(ctx.clone(), &parent)
+        .await
+        .unwrap();
+
+    let message = Message::new_with_context(
+        "cr-pw-msg".to_string(),
+        None,
+        None,
+        "agent-A".to_string(),
+        user_id.to_string(),
+        MessageRole::Agent,
+        MessageRole::User,
+        MessageType::Text,
+        "引用回复".to_string(),
+        None,
+        FileMeta::default(),
+        Some("cr-pw-parent".to_string()),
+        Some("cr-pw-root".to_string()),
+        None,
+        user_id.to_string(),
+    );
+
+    let result = domain
+        .delivery()
+        .deliver_message(
+            ctx.clone(),
+            DeliverMessageCommand {
+                message: &message,
+                user_id,
+                options: DeliveryOptions::default(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.total, 1);
+    let calls = take_calls(&calls);
+    assert_eq!(calls.len(), 1);
+    match &calls[0] {
+        OutboundCall::ToUser { reply_target, .. } => {
+            assert_eq!(
+                reply_target,
+                &Some((
+                    "lark:om_cr_pw_parent".to_string(),
+                    Some("omt_cr_pw_parent".to_string()),
+                    Some("oc_cr_pw_parent".to_string()),
+                )),
+                "父消息有 external_key → 必须取父，不得改取链根"
+            );
+        }
+        other => panic!("应走 ToUser（私聊兜底），实际: {:?}", other),
+    }
+}
+
+/// 引用回复链根兜底：父无 external_key + root 带 external_key → 取链根三元组
+#[sqlx::test]
+async fn reply_target_falls_back_to_chain_root_when_parent_has_no_external_key(pool: SqlitePool) {
+    let (domain, ctx, calls, _p2p_queries) = init_test_env_with_spy(pool);
+    use crate::models::file::FileMeta;
+
+    let user_id = "cr-fallback-user";
+    cc_webhook_channel(&ctx, "cr-fallback-own", "org-cr", user_id, Some("agent-A")).await;
+
+    // 链根：带 external_key + thread_id + chat_id
+    let mut root = Message::new_with_context(
+        "cr-fb-root".to_string(),
+        None,
+        None,
+        user_id.to_string(),
+        "agent-A".to_string(),
+        MessageRole::User,
+        MessageRole::Agent,
+        MessageType::Text,
+        "链根".to_string(),
+        None,
+        FileMeta::default(),
+        None,
+        None,
+        None,
+        user_id.to_string(),
+    );
+    root.po.external_key = Some("lark:om_cr_fb_root".to_string());
+    root.po.thread_id = Some("omt_cr_fb_root".to_string());
+    root.po.chat_id = Some("oc_cr_fb_root".to_string());
+    crate::service::dal::message::dal()
+        .save_message(ctx.clone(), &root)
+        .await
+        .unwrap();
+
+    // 父消息：站内消息（external_key 为空），但自带不同的 thread_id / chat_id
+    // （用来断言拿到的是链根，而不是父的坐标）
+    let mut parent = Message::new_with_context(
+        "cr-fb-parent".to_string(),
+        None,
+        None,
+        "agent-A".to_string(),
+        "agent-B".to_string(),
+        MessageRole::Agent,
+        MessageRole::Agent,
+        MessageType::Text,
+        "站内派单".to_string(),
+        None,
+        FileMeta::default(),
+        None,
+        Some("cr-fb-root".to_string()),
+        None,
+        user_id.to_string(),
+    );
+    parent.po.thread_id = Some("omt_cr_fb_parent".to_string());
+    parent.po.chat_id = Some("oc_cr_fb_parent".to_string());
+    crate::service::dal::message::dal()
+        .save_message(ctx.clone(), &parent)
+        .await
+        .unwrap();
+
+    let message = Message::new_with_context(
+        "cr-fb-msg".to_string(),
+        None,
+        None,
+        "agent-A".to_string(),
+        user_id.to_string(),
+        MessageRole::Agent,
+        MessageRole::User,
+        MessageType::Text,
+        "回执".to_string(),
+        None,
+        FileMeta::default(),
+        Some("cr-fb-parent".to_string()),
+        Some("cr-fb-root".to_string()),
+        None,
+        user_id.to_string(),
+    );
+
+    let result = domain
+        .delivery()
+        .deliver_message(
+            ctx.clone(),
+            DeliverMessageCommand {
+                message: &message,
+                user_id,
+                options: DeliveryOptions::default(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.total, 1);
+    let calls = take_calls(&calls);
+    assert_eq!(calls.len(), 1);
+    match &calls[0] {
+        OutboundCall::ToUser { reply_target, .. } => {
+            assert_eq!(
+                reply_target,
+                &Some((
+                    "lark:om_cr_fb_root".to_string(),
+                    Some("omt_cr_fb_root".to_string()),
+                    Some("oc_cr_fb_root".to_string()),
+                )),
+                "父无 external_key → 应取链根（链根 external_key + 链根 thread_id/chat_id）"
+            );
+        }
+        other => panic!("应走 ToUser（私聊兜底），实际: {:?}", other),
+    }
+}
+
+/// 引用回复链根兜底：父无键 + 链根也无键 → None（降级普通发送）
+#[sqlx::test]
+async fn reply_target_none_when_chain_root_also_has_no_external_key(pool: SqlitePool) {
+    let (domain, ctx, calls, _p2p_queries) = init_test_env_with_spy(pool);
+    use crate::models::file::FileMeta;
+
+    let user_id = "cr-nokey-user";
+    cc_webhook_channel(&ctx, "cr-nokey-own", "org-cr", user_id, Some("agent-A")).await;
+
+    // 链根也无 external_key
+    let root = Message::new_with_context(
+        "cr-nokey-root".to_string(),
+        None,
+        None,
+        user_id.to_string(),
+        "agent-A".to_string(),
+        MessageRole::User,
+        MessageRole::Agent,
+        MessageType::Text,
+        "链根（站内）".to_string(),
+        None,
+        FileMeta::default(),
+        None,
+        None,
+        None,
+        user_id.to_string(),
+    );
+    crate::service::dal::message::dal()
+        .save_message(ctx.clone(), &root)
+        .await
+        .unwrap();
+
+    let parent = Message::new_with_context(
+        "cr-nokey-parent".to_string(),
+        None,
+        None,
+        "agent-A".to_string(),
+        "agent-B".to_string(),
+        MessageRole::Agent,
+        MessageRole::Agent,
+        MessageType::Text,
+        "站内派单".to_string(),
+        None,
+        FileMeta::default(),
+        None,
+        Some("cr-nokey-root".to_string()),
+        None,
+        user_id.to_string(),
+    );
+    crate::service::dal::message::dal()
+        .save_message(ctx.clone(), &parent)
+        .await
+        .unwrap();
+
+    let message = Message::new_with_context(
+        "cr-nokey-msg".to_string(),
+        None,
+        None,
+        "agent-A".to_string(),
+        user_id.to_string(),
+        MessageRole::Agent,
+        MessageRole::User,
+        MessageType::Text,
+        "回执".to_string(),
+        None,
+        FileMeta::default(),
+        Some("cr-nokey-parent".to_string()),
+        Some("cr-nokey-root".to_string()),
+        None,
+        user_id.to_string(),
+    );
+
+    let result = domain
+        .delivery()
+        .deliver_message(
+            ctx.clone(),
+            DeliverMessageCommand {
+                message: &message,
+                user_id,
+                options: DeliveryOptions::default(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.total, 1);
+    let calls = take_calls(&calls);
+    assert_eq!(calls.len(), 1);
+    match &calls[0] {
+        OutboundCall::ToUser { reply_target, .. } => {
+            assert_eq!(
+                reply_target, &None,
+                "父无键 + 链根也无键 → reply_target 必须为 None（降级普通发送）"
+            );
+        }
+        other => panic!("应走 ToUser（私聊兜底），实际: {:?}", other),
+    }
+}
+
+/// 引用回复链根兜底 guard：root == self / root == parent → None（不查、不自引用、不死循环）
+#[sqlx::test]
+async fn reply_target_none_when_root_is_self_or_parent(pool: SqlitePool) {
+    use crate::models::file::FileMeta;
+
+    // 子场景 A：message.root_id == message.id（自引用）
+    {
+        let (domain, ctx, calls, _p2p_queries) = init_test_env_with_spy(pool.clone());
+        let user_id = "cr-guard-self-user";
+        cc_webhook_channel(
+            &ctx,
+            "cr-guard-self-own",
+            "org-cr",
+            user_id,
+            Some("agent-A"),
+        )
+        .await;
+
+        let parent = Message::new_with_context(
+            "cr-guard-self-parent".to_string(),
+            None,
+            None,
+            "agent-A".to_string(),
+            "agent-B".to_string(),
+            MessageRole::Agent,
+            MessageRole::Agent,
+            MessageType::Text,
+            "站内派单".to_string(),
+            None,
+            FileMeta::default(),
+            None,
+            None,
+            None,
+            user_id.to_string(),
+        );
+        crate::service::dal::message::dal()
+            .save_message(ctx.clone(), &parent)
+            .await
+            .unwrap();
+
+        let message = Message::new_with_context(
+            "cr-guard-self-msg".to_string(),
+            None,
+            None,
+            "agent-A".to_string(),
+            user_id.to_string(),
+            MessageRole::Agent,
+            MessageRole::User,
+            MessageType::Text,
+            "回执".to_string(),
+            None,
+            FileMeta::default(),
+            Some("cr-guard-self-parent".to_string()),
+            Some("cr-guard-self-msg".to_string()),
+            None,
+            user_id.to_string(),
+        );
+
+        let result = domain
+            .delivery()
+            .deliver_message(
+                ctx.clone(),
+                DeliverMessageCommand {
+                    message: &message,
+                    user_id,
+                    options: DeliveryOptions::default(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.total, 1);
+        let calls = take_calls(&calls);
+        assert_eq!(calls.len(), 1);
+        match &calls[0] {
+            OutboundCall::ToUser { reply_target, .. } => {
+                assert_eq!(
+                    reply_target, &None,
+                    "root_id == message.id（自引用）→ 必须 None"
+                );
+            }
+            other => panic!("应走 ToUser（私聊兜底），实际: {:?}", other),
+        }
+    }
+
+    // 子场景 B：parent.root_id == parent.id（root 就是刚查过的父）→ None
+    {
+        let (domain, ctx, calls, _p2p_queries) = init_test_env_with_spy(pool.clone());
+        let user_id = "cr-guard-parent-user";
+        cc_webhook_channel(
+            &ctx,
+            "cr-guard-parent-own",
+            "org-cr",
+            user_id,
+            Some("agent-A"),
+        )
+        .await;
+
+        let mut parent = Message::new_with_context(
+            "cr-guard-parent-parent".to_string(),
+            None,
+            None,
+            "agent-A".to_string(),
+            "agent-B".to_string(),
+            MessageRole::Agent,
+            MessageRole::Agent,
+            MessageType::Text,
+            "站内派单（root 指自己）".to_string(),
+            None,
+            FileMeta::default(),
+            None,
+            Some("cr-guard-parent-parent".to_string()),
+            None,
+            user_id.to_string(),
+        );
+        parent.po.external_key = None;
+        crate::service::dal::message::dal()
+            .save_message(ctx.clone(), &parent)
+            .await
+            .unwrap();
+
+        let message = Message::new_with_context(
+            "cr-guard-parent-msg".to_string(),
+            None,
+            None,
+            "agent-A".to_string(),
+            user_id.to_string(),
+            MessageRole::Agent,
+            MessageRole::User,
+            MessageType::Text,
+            "回执".to_string(),
+            None,
+            FileMeta::default(),
+            Some("cr-guard-parent-parent".to_string()),
+            Some("cr-guard-parent-parent".to_string()),
+            None,
+            user_id.to_string(),
+        );
+
+        let result = domain
+            .delivery()
+            .deliver_message(
+                ctx.clone(),
+                DeliverMessageCommand {
+                    message: &message,
+                    user_id,
+                    options: DeliveryOptions::default(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.total, 1);
+        let calls = take_calls(&calls);
+        assert_eq!(calls.len(), 1);
+        match &calls[0] {
+            OutboundCall::ToUser { reply_target, .. } => {
+                assert_eq!(
+                    reply_target, &None,
+                    "root_id == parent_id（刚查过的父）→ 必须 None，不得重复查同一条"
+                );
+            }
+            other => panic!("应走 ToUser（私聊兜底），实际: {:?}", other),
+        }
+    }
+}
+
+/// 引用回复链根兜底：无 reply_to_id → None（既有语义）
+#[sqlx::test]
+async fn reply_target_none_without_reply_to(pool: SqlitePool) {
+    let (domain, ctx, calls, _p2p_queries) = init_test_env_with_spy(pool);
+    use crate::models::file::FileMeta;
+
+    let user_id = "cr-noreply-user";
+    cc_webhook_channel(&ctx, "cr-noreply-own", "org-cr", user_id, Some("agent-A")).await;
+
+    let message = Message::new_with_context(
+        "cr-noreply-msg".to_string(),
+        None,
+        None,
+        "agent-A".to_string(),
+        user_id.to_string(),
+        MessageRole::Agent,
+        MessageRole::User,
+        MessageType::Text,
+        "无 reply_to".to_string(),
+        None,
+        FileMeta::default(),
+        None,
+        None,
+        None,
+        user_id.to_string(),
+    );
+
+    let result = domain
+        .delivery()
+        .deliver_message(
+            ctx.clone(),
+            DeliverMessageCommand {
+                message: &message,
+                user_id,
+                options: DeliveryOptions::default(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.total, 1);
+    let calls = take_calls(&calls);
+    assert_eq!(calls.len(), 1);
+    match &calls[0] {
+        OutboundCall::ToUser { reply_target, .. } => {
+            assert_eq!(
+                reply_target, &None,
+                "无 reply_to_id → reply_target 必须为 None"
+            );
+        }
+        other => panic!("应走 ToUser（私聊兜底），实际: {:?}", other),
+    }
 }
