@@ -33,8 +33,8 @@ use crate::utils::time::format_date_group_label;
 use crate::utils::{
     HISTORY_PAGE_SIZE, HISTORY_SCAN_MAX_PAGES, MESSAGE_POLL_LIMIT, MESSAGE_POLL_SECS, MSG_TEXT,
     append_new_messages, build_optimistic_user_msg, build_optimistic_voice_msg, in_project_context,
-    page_hidden, project_status_text as status_text, replace_tmp_with_real, request_scope,
-    sse_events::try_handle_message_update,
+    message_counts_as_pending, page_hidden, project_status_text as status_text,
+    replace_tmp_with_real, request_scope, sse_events::try_handle_message_update,
 };
 use common::api::{
     AgentListItem, CreateProjectRequest, GetAgentRequest, GetAgentResponse, GetProjectRequest,
@@ -861,8 +861,12 @@ pub fn MessageChat(project: Option<String>) -> Element {
             }
             // 通知信息侧栏防抖刷新（任务进度/执行计划/产物可能已变化）
             refresh_tick.set(refresh_tick() + 1);
-        } else if msg.to_role == 0 && msg.message_type == MSG_TEXT {
+        } else if msg.to_role == 0
+            && msg.message_type == MSG_TEXT
+            && message_counts_as_pending(msg.status)
+        {
             // 问题二（AMan 拍板）：非当前会话的 Text 消息计入未读角标；
+            // 已取消（status=5）是终态、视同已处理 —— 不再计入未读（参见 message_counts_as_pending）；
             // 默认对话（project_id=None）用哨兵键 default，项目会话用 project_id 原值。
             //
             // ⚠️ 必须限定 `to_role == 0`（发给我的）：受众推送上线后，项目内的

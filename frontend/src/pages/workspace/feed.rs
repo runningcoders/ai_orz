@@ -18,8 +18,8 @@ use crate::hooks::{EventSourceOptions, use_event_source};
 use crate::store::auth::use_auth_state;
 use crate::store::message_updates::use_message_updates;
 use crate::utils::{
-    MESSAGE_POLL_LIMIT, MESSAGE_POLL_SECS, page_hidden, replace_tmp_with_real,
-    sse_events::try_handle_message_update,
+    MESSAGE_POLL_LIMIT, MESSAGE_POLL_SECS, message_counts_as_pending, page_hidden,
+    replace_tmp_with_real, sse_events::try_handle_message_update,
 };
 
 use super::helpers::{
@@ -109,8 +109,9 @@ fn use_sse(signals: MessageFeedSignals, auth: Signal<crate::store::auth::AuthSta
                     msgs.drain(..drain);
                 }
             }
-        } else if msg.from_role == 1 {
+        } else if msg.from_role == 1 && message_counts_as_pending(msg.status) {
             // 不属于当前视图 → 更新侧边栏红点；Agent 回复（from_role=1）才触发
+            // 已取消（status=5）是终态、视同已处理 → 不计红点（message_counts_as_pending）
             if let Some(pid) = &msg.project_id
                 && cur_pid.as_deref() != Some(pid)
             {

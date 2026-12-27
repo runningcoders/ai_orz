@@ -103,6 +103,34 @@ pub const MSG_MIXED: i32 = 13;
 /// 日程触发通知（对应 common MessageType::ScheduleTrigger=16；15 已被待验收占用）
 pub const MSG_SCHEDULE_TRIGGER: i32 = 16;
 
+/// 消息处理状态「已取消」：对齐 common `MessageStatus::Cancelled = 5`（末位追加，0..=4 不动）。
+///
+/// 终态、视同已处理，但消息**照常展示**（与 `Recalled=0` 撤回不展示相反）。
+/// 前端只看 `MessageListItem.status` 这个 i32，因此用本地常量而**不引 common 枚举变体**
+/// —— common 的 `Cancelled` 变体由 T3 在另一分支落地，本分支基线尚未合入。
+pub const MSG_STATUS_CANCELLED: i32 = 5;
+
+/// 消息状态角标：仅「已取消」（status == 5）给角标，其余状态不给（不回归其它状态展示）。
+///
+/// 返回 `(class, 文案)`：配色沿用 `badge hud-badge badge-sm` 基底 + 中性色
+/// （自然终结、非异常 —— 对齐授权状态「已过期·已消耗 = neutral」的语义分层；
+/// 取消是用户主动行为，不是失败，故不用 badge-error）。
+pub fn message_status_badge(status: i32) -> Option<(&'static str, &'static str)> {
+    if status == MSG_STATUS_CANCELLED {
+        Some(("badge hud-badge badge-sm badge-neutral", "已取消"))
+    } else {
+        None
+    }
+}
+
+/// 前端「待处理」展示口径：`Cancelled=5` 是终态（视同已处理），
+/// 不得再计入未读角标 / 侧栏红点这类「还等着人看」的展示计数。
+///
+/// ⚠️ 只约束**展示层**计数；消息状态机本身归后端（status 仍是 i32，前端不改契约）。
+pub fn message_counts_as_pending(status: i32) -> bool {
+    status != MSG_STATUS_CANCELLED
+}
+
 /// 判断是否为旧式「纯附件」消息（图片/文件/视频）
 ///
 /// 语音消息（`MSG_AUDIO`）**不在其中**：它是一等消息类型，走专用语音气泡
@@ -850,9 +878,15 @@ mod tests {
         // 它们是**旁听内容**：正常上屏即可，但不能驱动两个「计数型」状态 ——
         // 未读角标按条 `+= 1`（会暴涨）、`is_typing`（会在 Agent 还在干活时被提前清掉）。
         let chat = include_str!("../pages/message/chat.rs");
+        // 未读角标分支：必须限定 to_role == 0（发给我的），否则旁观消息会让角标暴涨；
+        // 且已取消（status=5）是终态 → 由 `message_counts_as_pending` 排除在未读计数外（T6）。
+        // 逐词比对前先压掉空白：条件跨行后精确字符串断言会失效，语义不变。
+        let chat_flat: String = chat.split_whitespace().collect();
         assert!(
-            chat.contains("msg.to_role == 0 && msg.message_type == MSG_TEXT"),
-            "未读角标分支必须限定 to_role == 0（发给我的），否则旁观消息会让角标暴涨"
+            chat_flat.contains(
+                "msg.to_role==0&&msg.message_type==MSG_TEXT&&message_counts_as_pending(msg.status)"
+            ),
+            "未读角标分支必须限定 to_role == 0（发给我的）且排除已取消，否则旁观/取消消息会污染角标"
         );
         assert!(
             chat.contains("let for_me = msg.to_role == 0;"),
@@ -927,5 +961,77 @@ mod tests {
         // 无目标 Agent（项目群聊未指定 owner）时，所有 Agent 消息落「其余」
         peer_agent.from_id = "a2".to_string();
         assert_eq!(bubble_tone(&peer_agent, "u1", None), BubbleTone::Other);
+    }
+
+    // ── T6：「已取消」角标（status == 5，照常展示） ──
+
+    /// 断的是：status == 5 → 恰好返回「已取消」角标；0..=4 各状态一律不给角标。
+    /// （角标只在已取消出现，其他状态不回归。）
+    #[test]
+    fn cancelled_status_gets_badge_and_other_statuses_do_not() {
+        let (cls, text) = message_status_badge(5).expect("status==5 必须给「已取消」角标");
+        assert_eq!(text, "已取消");
+        assert!(
+            cls.starts_with("badge hud-badge badge-sm "),
+            "角标基底须与全站 hud-badge 统一: {cls}"
+        );
+        for st in 0..=4 {
+            assert!(
+                message_status_badge(st).is_none(),
+                "status={st} 不得出现「已取消」角标"
+            );
+        }
+    }
+
+    /// 断的是：Cancelled 是终态、不算「待处理」—— 未读角标 / 侧栏红点的口径
+    /// （message_counts_as_pending）对它返回 false，其余状态保持 true。
+    #[test]
+    fn cancelled_is_not_counted_as_pending() {
+        assert!(!message_counts_as_pending(5));
+        for st in [0, 1, 2, 3, 4] {
+            assert!(message_counts_as_pending(st), "status={st} 不得被误排除");
+        }
+    }
+
+    /// 断的是：三处消息渲染（富消息气泡 / 简版气泡 / 话题链）都通过
+    /// message_status_badge(msg.status) 挂角标 —— 少一处即「某个页面看不到已取消」。
+    #[test]
+    fn all_message_renderers_attach_cancelled_badge() {
+        for (name, src) in [
+            (
+                "rich_message",
+                include_str!("../components/chat/rich_message.rs"),
+            ),
+            (
+                "message_bubble",
+                include_str!("../components/chat/message_bubble.rs"),
+            ),
+            (
+                "thread_chain",
+                include_str!("../components/chat/thread_chain.rs"),
+            ),
+        ] {
+            assert!(
+                src.contains("message_status_badge(msg.status)"),
+                "{name} 未按 msg.status 挂「已取消」角标"
+            );
+        }
+    }
+
+    /// 断的是：已取消消息**照常展示** —— 前端各处过滤（上下文过滤 / 展示白名单）
+    /// 不得按 status 把 status==5 滤掉（与「撤回不展示」相反）。
+    #[test]
+    fn cancelled_messages_are_not_filtered_out_of_lists() {
+        let helpers = include_str!("../pages/workspace/helpers.rs");
+        let code = code_region(helpers);
+        assert!(
+            !code.contains("msg.status"),
+            "消息上下文过滤不得读 status（已取消要照常展示）"
+        );
+        let utils = code_region(include_str!("message.rs"));
+        assert!(
+            !utils.contains("MSG_STATUS_CANCELLED => false"),
+            "不得在消息展示链路上把 Cancelled 判为不可见"
+        );
     }
 }
