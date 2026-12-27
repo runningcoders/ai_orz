@@ -212,6 +212,8 @@ Completed     → Archived
 | 计划变更快照 | `plan_snapshot` | 项目级 | 方案级重大调整 |
 | 需求变更快照 | `requirement_change` | 任务级 | 需求重大变更 |
 | 阶段执行记录 | `execution_log` | 任务级；Owner 巡检汇总为项目级 | 每阶段完成 / 定期巡检 |
+| 任务级设计方案 | `task_design` | 任务级 | 开工前（调研完 → 施工图） |
+| 任务级执行报告 | `task_report` | 任务级 | 提交验收前 |
 
 快照产物 ID 统一回写 description 索引（**替换不追加**），历史沿革靠对应 tags 产物链按时间顺序追溯。
 
@@ -271,6 +273,7 @@ Completed     → Archived
 - [ ] **先验任务自身是否仍然有效**：`get_task` 发现自身 `status` 为 `Archived(4)` / `Cancelled(0)` ⇒ 这条分配已被废弃（多为需求变更后重规划所致）→ **不执行、不改状态**，先 `recall_message` **拒收这条消息**，再 `send_task_assignment_message` 回报 Owner 请其重发新指令；若为 `PendingReview(5)`，说明本任务已提交验收、正等 Owner 确认，**不要再执行一遍**，回报 Owner 即可
 - [ ] **有前置任务时必读前置产物**：`get_task(前置ID, with_artifacts=true)` 查看其 execution_result 与产物清单 → 文本产物用 `get_artifact_content` 读内容、文件类产物按存储路径 `fs_read`；前置的方案文档 / 技术实现是本任务的输入，跳过这步容易重复造轮子或与前置约定对不上
 - [ ] 完整读取 task.description / tags / due_at / **`acceptance_criteria`**，理解需求边界与验收标准（提交前逐条自检，见「验收标准」）
+- [ ] **先落《任务级设计方案》artifact 再编码**：`create_text_artifact(project_id=…, task_id=本单, tags=["task_design"])`——① 现状实勘（文件:行号）② 改动清单（改哪、改成什么形态）③ 验证方式（跑哪些测试/门禁）④ 不做与风险。**一页纸、表格、带 file:line，是施工图不是论文**；方案变了就 `update_artifact` 回写。压缩后用这份文档复位，不要重读源码。
 - [ ] `update_task(execution_plan=...)` 写入执行计划 → `update_task_status(InProgress)` + `update_task_progress(progress=10)` 启动
 
 **执行循环**：
@@ -280,6 +283,7 @@ Completed     → Archived
 
 **提交验收 / 阻塞清单（顺序缺一不可）**：
 - [ ] 产出物已保存并关联 `project_id` + `task_id`
+- [ ] **落《任务级执行报告》artifact**：`create_text_artifact(project_id=…, task_id=本单, tags=["task_report"])`——关键结果 / 关键产出（产物 ID）/ 与方案的偏离（偏离要写「为什么」）
 - [ ] 按 `acceptance_criteria` 逐条自检（见「验收标准」），`update_task(execution_result=...)` 写结果总结（结构见书写规范：完成情况 / 产出物清单 / 遗留与风险必填 / 下一步建议），**并写明每条验收标准的达成情况**；阻塞时写清阻塞原因、已尝试方法、当前进度
 - [ ] `mark_done(summary=一句话总结)` **提交验收**（不是「标记完成」）：任务进入 `PendingReview`，此时**不算完成**、不设 `progress=100`、不写 `end_at`、不解锁后继任务、不触发完成交付消息。阻塞时**不要 mark_done、不要回退 status**，保留现场
 - [ ] `send_task_assignment_message` 向 Owner 上报：task id/title/status/progress、**明确说明 execution_plan 和 execution_result 已写入 task 字段**、结果摘要、产物清单、遗留风险、下一步建议，并提示「已提交验收，请 Owner 对照 `acceptance_criteria` 核对后 `confirm_task`」
@@ -289,7 +293,7 @@ Completed     → Archived
 ### 阶段 3：Project Owner 调度循环（每次收到上报或系统通知后）
 
 > **⚠️ 收到「任务待验收知会」（MessageType=15）或执行人的 `mark_done` 上报时，先验收、再调度**：
-> 1. `get_task(id, with_artifacts=true)` 读 `acceptance_criteria` / `execution_result` / 产物清单，逐条核对达成情况
+> 1. `get_task(id, with_artifacts=true)` 读 `acceptance_criteria` / `execution_result` / 产物清单，逐条核对达成情况；**先查两件挂 task_id 的 artifact：《任务级设计方案》（tags=task_design）+《任务级执行报告》（tags=task_report），缺任一 → 直接 `reject_task`（写明缺哪件），不进入技术评审**
 > 2. 全部达成 → `confirm_task(task_id, note?)`：验收通过 → `Completed`，**这是唯一会触发完成交付消息与 DAG 后继补发的动作**
 > 3. 不达标 → `reject_task(task_id, reason=具体差在哪、要改什么)`：打回 `InProgress` 返工，原因追加到 `execution_result`
 > 4. 只有 `Completed` 才算完成；停在 `PendingReview` 的任务不解锁后继、不计入收尾
