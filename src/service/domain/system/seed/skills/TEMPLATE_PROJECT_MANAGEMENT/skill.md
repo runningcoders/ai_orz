@@ -94,6 +94,18 @@ Completed     → Archived
 - **`confirm_task(task_id, note?)`**：验收通过，`PendingReview → Completed`，**唯一**触发完成交付消息与 DAG 后继补发的入口。只有**任务发起者或项目 Owner** 可调用。
 - **`reject_task(task_id, reason)`**：验收驳回，打回 `InProgress` 返工，`reason` 必填（追加到 `execution_result`）。权限同 `confirm_task`。
 
+### 任务编号与命名约定
+
+项目下的任务**编号写在 task title 最前面**（如 `T1 建模`、`T2 落码`）——`query_tasks` 列表与 `execution_plan` 一眼对得上号，不用重读上下文。
+
+- **统一形态 `T + 序号`**：全组织一套，`T1`、`T2`、`T3`… 顺序递增；每项目从 `T1` 重新起编，不用 `D` / `S` / `M` 等其它字母前缀
+- **子项用点号**：拆子任务写 `T2.1`、`T2.2`（只向下扩，不重排已有号）
+- **编号不承载语义**：编号只是标签——不代表状态、优先级、排序或层级（那些看 `status` / `priority` 字段）
+- **唯一事实源**：项目 `execution_plan` 里的「编号 → 任务」清单就是编号总表；**先定号、再 `create_task`**，新号先登 plan
+- **不复用**：用过的号（含已取消 / 已归档）不再复用；旧项目已派单的编号不回溯改名，新项目 / 新单起用
+- **与验收判据编号分开**：任务编号管「第几张单」（`T1`），判据编号管「验收第几条」（`acceptance_criteria` 里的 `C1` / `C2`…）——`C` 留给判据，两套编号不共用
+- **Owner 统一编号**：跨 Agent 派单由 Project Owner 统一编号后再下发
+
 ### 验收标准 acceptance_criteria（DoD / Definition of Done）
 
 `acceptance_criteria` 是任务上的独立字段，由 Owner 派单时填写，随派单经 `Task::to_prompt_summary` 注入执行人的任务上下文（形如 `- 验收标准: ...（提交前请逐条自检，并在执行结果中说明达成情况）`）。它是验收的唯一对照基准：Owner 在 `confirm_task` 前逐条核对其达成情况。
@@ -157,7 +169,7 @@ Completed     → Archived
 
 ```markdown
 ## Phase 1: 项目脚手架（3 天，预计 5 个任务）
-- [ ] Task-A: ...（每任务一行，依赖注明「依赖 Task-X」）
+- [ ] T1: ...（每任务一行，编号写法见「任务编号与命名约定」，依赖注明「依赖 T1」）
 ## Phase 2: ...
 ## 风险：...
 ```
@@ -263,7 +275,7 @@ Completed     → Archived
 - [ ] 产出技术方案并 `create_text_artifact(tags=["technical_design"], project_id=...)` 保存；`update_project(description=...)` 写**简短项目定位 + 技术方案产物 ID 索引**（规范见「description 书写规范」，拆分计划不进 description）
 - [ ] **`update_project(execution_plan=...)` 写入项目执行计划**（Phase 划分 + 关键任务 + 风险），作为后续调度与跟进的基准（项目创建即 InProgress，规划在 InProgress 中完成，无需状态流转）
 - [ ] `send_message` 向用户发拆分方案（任务列表 / 依赖 / 预期产出），**等待用户确认后再分配**，避免方向偏差返工
-- [ ] 确认后 `create_task` 批量建任务：**先按拆分方案画出完整 DAG，逐任务回填 `dependencies`（存在前置却留空 = 错序开工），全部建完对照 execution_plan 复查一遍依赖无遗漏**；按「分配前必查空闲」选 Task Owner（**可分配给其他 Agent，也可分配给自己**；创建后系统自动发分配通知）
+- [ ] 确认后 `create_task` 批量建任务：**先按拆分方案画出完整 DAG，逐任务回填 `dependencies`（存在前置却留空 = 错序开工），全部建完对照 execution_plan 复查一遍依赖无遗漏**；按「分配前必查空闲」选 Task Owner（**可分配给其他 Agent，也可分配给自己**；创建后系统自动发分配通知）；**task title 最前面写编号 `T1`…（编号约定见「任务编号与命名约定」）**
 - [ ] 通过 `send_task_assignment_message` 通知 Task Owner 启动；分配给自己的话直接进入阶段 2
 
 ### 阶段 2：Task Owner 执行与上报
