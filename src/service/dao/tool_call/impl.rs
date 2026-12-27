@@ -84,7 +84,10 @@ impl ToolCallDao for ToolCallDaoImpl {
         //
         // call_id 单一事实源：业务指定（ctx 已携带 tool_call_id）优先复用，
         // 未指定时此处单点生成新 UUID v7，并注入 ctx 供工具内部关联使用。
-        let business_specified = ctx.tool_call_id().is_some();
+        // 预分配（`tool_call_id_preallocated`）是上游给「全新随机 call_id」预留的通道：
+        // call_id 仍是全新 UUID v7，不是业务幂等键 —— 不得触发下面的历史查重
+        // （`read_call_by_id` 要全量读 sidecar 索引，对必然落空的查询是纯开销）。
+        let business_specified = ctx.tool_call_id().is_some() && !ctx.tool_call_id_preallocated();
         let call_id = ctx
             .tool_call_id()
             .cloned()

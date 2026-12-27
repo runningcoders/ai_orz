@@ -621,6 +621,8 @@ pub mod busy_guard;
 // cancel 需要 pub：`CancelOutcome` 由 Adapter（`handlers/hr/agent/cancel_thinking.rs`）
 // 映射为 `CancelThinkingResponse`，暴露方式与消息域 `RecallOutcome` 对齐
 pub mod cancel;
+// 取消提示消息：consolidate 的 EXIT_CANCELLED 分支用它拼文案 + 发 Agent→User 消息
+pub(crate) mod cancel_notice;
 // 思考图观测者：pkg 引擎 → AOP 事件的唯一桥接点（供三条 runner 复用）
 pub(crate) mod focus_graph;
 // ── run 级句柄家族：图前由调用方构造、图内写、图后读（所有权显式，非进程级表）──

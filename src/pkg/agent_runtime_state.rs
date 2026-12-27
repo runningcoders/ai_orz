@@ -11,6 +11,7 @@ use common::enums::AgentRuntimeState;
 use common::enums::ThinkingScene;
 use dashmap::DashMap;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -376,6 +377,24 @@ impl ThinkRuntimeSnapshot {
     }
 }
 
+/// in-flight 行动槽的一条记录：**正在 await 的工具调用**的「当前行动」
+///
+/// `report_round` / `record_round` 都在整轮 dispatch 完成后才写，中途取消时
+/// 快照里没有「Agent 正在干什么」。dispatch 在进每个工具的 await 前把本结构
+/// 写进 [`AgentThinkRuntime`] 的 in-flight 槽，取消时由 consolidate 读出来
+/// 拼「取消提示消息」（停在哪 / 最近一次行动 / 进程清单按 `call_id` 精确过滤）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InFlightAction {
+    /// 本次工具调用的 call_id（**预分配**：dispatch 事前生成并注入 tool_ctx）
+    pub call_id: String,
+    /// 工具 wire name（模型回传的名字）
+    pub tool_name: String,
+    /// 入参摘要（截断的 JSON 预览，不含 `internal_intent`）
+    pub args_preview: String,
+    /// 开始时刻（epoch ms，用于算「已跑时长」）
+    pub started_at: u64,
+}
+
 /// Agent 思考运行时：跟着 Agent 状态走，Busy 时存在，Idle 时清理
 /// 持有 cancel 信号 + 运行时快照，由 think_loop 每轮上报
 pub struct AgentThinkRuntime {
@@ -387,6 +406,9 @@ pub struct AgentThinkRuntime {
     /// watch 供 await 点竞争（`select!` + [`race_cancel`]）—— 取消不再只在「轮次
     /// 边界」的同步检查点生效，在飞的 LLM / 小脑 await 也能立刻被抢占。
     cancel_tx: tokio::sync::watch::Sender<bool>,
+    /// in-flight 行动槽：dispatch 进入工具 await 前写入、返回后清空；
+    /// 取消时不清（留给 consolidate 的取消提示消息读）。
+    in_flight: Mutex<Option<InFlightAction>>,
     snapshot: RwLock<ThinkRuntimeSnapshot>,
 }
 
@@ -396,6 +418,7 @@ impl std::fmt::Debug for AgentThinkRuntime {
         f.debug_struct("AgentThinkRuntime")
             .field("agent_id", &self.agent_id)
             .field("cancelled", &self.cancel_flag.load(Ordering::Relaxed))
+            .field("in_flight", &self.in_flight())
             .field("snapshot", &snap)
             .finish()
     }
@@ -408,8 +431,35 @@ impl AgentThinkRuntime {
             agent_id: agent_id.clone(),
             cancel_flag: Arc::new(AtomicBool::new(false)),
             cancel_tx,
+            in_flight: Mutex::new(None),
             snapshot: RwLock::new(ThinkRuntimeSnapshot::new(agent_id, trace_id)),
         }
+    }
+
+    /// 写入 in-flight 行动槽（dispatch 进每个工具 await 前调用）
+    pub fn set_in_flight(&self, action: InFlightAction) {
+        if let Ok(mut slot) = self.in_flight.lock() {
+            *slot = Some(action);
+        }
+    }
+
+    /// 清空 in-flight 行动槽（工具返回后调用）
+    ///
+    /// 按 `call_id` 条件清：只有槽里还是这次调用才清 —— 防止并发 / 交错的
+    /// 清理把新写入的槽误抹。`call_id` 不匹配时保持原值。
+    pub fn clear_in_flight(&self, call_id: &str) {
+        if let Ok(mut slot) = self.in_flight.lock()
+            && slot.as_ref().is_some_and(|a| a.call_id == call_id)
+        {
+            *slot = None;
+        }
+    }
+
+    /// 读 in-flight 行动槽（取消提示消息用）
+    ///
+    /// 取消时 **不** 清空它：consolidate 读完后运行时对象随 BusyGuard 一起回收。
+    pub fn in_flight(&self) -> Option<InFlightAction> {
+        self.in_flight.lock().ok().and_then(|slot| slot.clone())
     }
 
     /// 获取 agent_id
