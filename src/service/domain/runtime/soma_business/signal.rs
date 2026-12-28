@@ -1,8 +1,8 @@
 //! 业务信号契约（Soma 业务层）
 //!
 //! 信号只表达「发生了什么」的业务事实，不携带执行指令；框架只按
-//! [`SomaSignal`] 的三个最小方法读取去向 / 投递策略 / 关联 id，其余字段由
-//! 业务组件自行解释。
+//! [`SomaSignal`] 的最小契约读取去向 / 投递策略 / 关联 id 与失败回执形态，
+//! 其余字段由业务组件自行解释。
 
 use crate::models::message::Message;
 use crate::pkg::reflex::signal::SensorSignal;
@@ -96,6 +96,17 @@ impl SomaSignal for OrganismSignal {
                 Some(call_id.as_str())
             }
             Self::Message { .. } | Self::ReflexFrame { .. } => None,
+        }
+    }
+
+    fn tool_failure(&self, reason: &str) -> Option<Self> {
+        match self {
+            Self::ToolCall { call_id, .. } => Some(Self::tool_result(
+                call_id.clone(),
+                format!("Error: {reason}"),
+                true,
+            )),
+            _ => None,
         }
     }
 }

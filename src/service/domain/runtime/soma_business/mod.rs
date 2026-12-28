@@ -2,22 +2,39 @@
 //!
 //! 与框架 `soma` 的分工：
 //! - `soma` 只提供机制（信号通路、收件箱、调度、观察者），不认识业务 schema；
-//! - 本模块定义业务信号 [`OrganismSignal`]、路由规则 [`OrganismRouter`] 与具体
-//!   器官实现（消息输入 [`MessageSensor`] 等），后续 Think / Reflex 会话、工具
-//!   端口、效应器、AOP 投影与装配器都在这里落地。
+//! - 本模块定义业务信号 [`OrganismSignal`]、动作 [`OrganismAction`]、路由规则
+//!   [`OrganismRouter`] 与具体器官实现（消息输入 [`MessageSensor`]、慢通路思考
+//!   [`ThinkProcessor`]、流式大脑 [`NeuralBrain`]、工具端口 [`RuntimeToolPort`]、
+//!   组合根 [`OrganismAssembler`] 等），后续反射会话、效应器、AOP 投影继续在此落地。
 //!
 //! 组件之间不互相持有引用：传感器只产出信号，会话只读写收件箱与 emit 输出，
 //! 全部经中枢寻址与调度。
 
+pub mod action;
+pub mod assembler;
 pub mod message_sensor;
+pub mod neural_brain;
 pub mod router;
 pub mod signal;
+pub mod think;
+pub mod think_session;
+pub mod tool_port;
 
+pub use action::OrganismAction;
+pub use assembler::{Organism, OrganismAssembler};
 pub use message_sensor::{
     DEFAULT_MESSAGE_INGRESS_CAPACITY, MessageIngress, MessagePuller, MessageSensor,
 };
+pub use neural_brain::{BrainChannel, BrainDalChannel, NeuralBrain};
 pub use router::OrganismRouter;
 pub use signal::OrganismSignal;
+pub use think::{ThinkBrain, ThinkContext, ThinkDelta, ThinkError, ThinkRequest};
+pub use think_session::ThinkProcessor;
+pub use tool_port::{AgentTools, RuntimeToolPort, ToolRunner};
+
+#[cfg(test)]
+#[path = "test_support.rs"]
+pub(crate) mod test_support;
 
 #[cfg(test)]
 #[path = "business_tests.rs"]

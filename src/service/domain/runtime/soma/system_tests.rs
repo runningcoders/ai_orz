@@ -3,8 +3,10 @@ use crate::pkg::storage::test_support::init_for_test;
 use crate::service::domain::runtime::soma::*;
 use async_trait::async_trait;
 use common::error::Result;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::sync::Notify;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 enum TestSignal {
@@ -39,6 +41,13 @@ impl SomaSignal for TestSignal {
             _ => None,
         }
     }
+
+    fn tool_failure(&self, _reason: &str) -> Option<Self> {
+        match self {
+            TestSignal::ToolCall(id) => Some(TestSignal::ToolResult(id.clone())),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -52,6 +61,8 @@ struct Recorder {
     actions: Vec<TestAction>,
     runs: Vec<(String, String, String)>,
     cancelled: u32,
+    /// 副作用与收尾的先后观测序列（验证动作冲刷先于 RunFinished）
+    seq: Vec<&'static str>,
 }
 
 struct TestRouter;
@@ -233,10 +244,24 @@ impl Effector<TestAction> for RecordingEffector {
             tokio::time::sleep(Duration::from_millis(40)).await;
         }
         let mut rec = self.rec.lock().unwrap();
+        rec.seq.push("action_done");
         rec.actions.push(action);
         rec.runs
             .push((run.run_id.clone(), run.agent_id.clone(), run.scene.clone()));
         Ok(())
+    }
+}
+
+/// 把 RunFinished 记入共享观测序列的观察者
+struct SeqObserver {
+    rec: Arc<Mutex<Recorder>>,
+}
+
+impl Observer<TestSignal, TestAction> for SeqObserver {
+    fn observe(&self, event: &SomaEvent<'_, TestSignal, TestAction>) {
+        if matches!(event, SomaEvent::RunFinished { .. }) {
+            self.rec.lock().unwrap().seq.push("run_finished");
+        }
     }
 }
 
@@ -255,6 +280,23 @@ impl ToolPort<TestSignal> for HangingTool {
     async fn execute(&self, _run: &SomaRun, _call: TestSignal) -> Result<Option<TestSignal>> {
         std::future::pending::<()>().await;
         Ok(None)
+    }
+}
+
+struct FailingTool;
+
+#[async_trait]
+impl ToolPort<TestSignal> for FailingTool {
+    fn name(&self) -> &str {
+        "failing-tool"
+    }
+
+    fn supports(&self, call: &TestSignal) -> bool {
+        matches!(call, TestSignal::ToolCall(_))
+    }
+
+    async fn execute(&self, _run: &SomaRun, _call: TestSignal) -> Result<Option<TestSignal>> {
+        Err(common::error::Error::tool_call_failed("boom"))
     }
 }
 
@@ -573,6 +615,80 @@ async fn tool_call_round_trips_through_tool_port_back_to_session() {
     let stats = sys.stats();
     assert_eq!(stats.tools, 1);
     assert_eq!(stats.replies, 1);
+    sys.shutdown();
+}
+
+#[tokio::test]
+async fn tool_call_without_supporting_port_gets_failure_receipt() {
+    let rec = Arc::new(Mutex::new(Recorder::default()));
+    let soma = Arc::new(
+        Soma::<TestSignal, TestAction>::builder()
+            .router(Arc::new(TestRouter))
+            .processor(
+                Lane::Think,
+                Arc::new(TestProcessor {
+                    lane: Lane::Think,
+                    rec: rec.clone(),
+                }),
+            )
+            .effector(Arc::new(RecordingEffector { rec: rec.clone() }))
+            .build()
+            .expect("soma 应构建成功"),
+    );
+    let sys = start_system(soma).await;
+
+    assert_eq!(
+        sys.submit(TestSignal::UseTool),
+        SubmitOutcome::Woken(Lane::Think)
+    );
+    wait_until(|| rec.lock().unwrap().actions.len() == 1).await;
+    assert_eq!(
+        rec.lock().unwrap().actions,
+        vec![TestAction::Reply("tool:c1".into())]
+    );
+    let stats = sys.stats();
+    assert_eq!(stats.tools, 0);
+    assert_eq!(stats.dropped, 1);
+    assert_eq!(stats.replies, 1);
+    sys.shutdown();
+}
+
+#[tokio::test]
+async fn failing_tool_port_returns_failure_receipt_and_releases_call() {
+    let rec = Arc::new(Mutex::new(Recorder::default()));
+    let soma = Arc::new(
+        Soma::<TestSignal, TestAction>::builder()
+            .router(Arc::new(TestRouter))
+            .processor(
+                Lane::Think,
+                Arc::new(TestProcessor {
+                    lane: Lane::Think,
+                    rec: rec.clone(),
+                }),
+            )
+            .tool(Arc::new(FailingTool))
+            .effector(Arc::new(RecordingEffector { rec: rec.clone() }))
+            .build()
+            .expect("soma 应构建成功"),
+    );
+    let sys = start_system(soma).await;
+
+    // 同一 correlation 连续两轮都必须可派发（登记表在失败回执后已清理）
+    for round in 1..=2usize {
+        assert_eq!(
+            sys.submit(TestSignal::UseTool),
+            SubmitOutcome::Woken(Lane::Think)
+        );
+        wait_until(|| rec.lock().unwrap().actions.len() == round).await;
+        assert_eq!(
+            rec.lock().unwrap().actions.last(),
+            Some(&TestAction::Reply("tool:c1".into()))
+        );
+        wait_until(|| !sys.is_active(Lane::Think)).await;
+    }
+    let stats = sys.stats();
+    assert_eq!(stats.tools, 2);
+    assert_eq!(stats.replies, 2);
     sys.shutdown();
 }
 
@@ -999,6 +1115,123 @@ async fn cloned_handle_shares_instance_and_sink_lives_while_clone_alive() {
         sink.submit(TestSignal::Fast),
         SubmitOutcome::Dropped("系统已关闭")
     );
+}
+
+/// 首条会话：收到信号后等外部放行即返回，不消费箱内后续信号
+struct WaiterSession {
+    entered: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+#[async_trait]
+impl Session<TestSignal, TestAction> for WaiterSession {
+    async fn run(&mut self, cx: RunContext<TestSignal, TestAction>) -> Result<()> {
+        let _ = cx.inbox().recv().await;
+        self.entered.notify_one();
+        self.release.notified().await;
+        Ok(())
+    }
+}
+
+/// 首次 open 产出 WaiterSession（制造「会话退出瞬间箱内仍有信号」），之后交回常规处理器
+struct LeftoverProcessor {
+    rec: Arc<Mutex<Recorder>>,
+    entered: Arc<Notify>,
+    release: Arc<Notify>,
+    first: AtomicBool,
+}
+
+impl Processor<TestSignal, TestAction> for LeftoverProcessor {
+    fn open(&self, _run: &SomaRun) -> Result<Box<dyn Session<TestSignal, TestAction>>> {
+        if self.first.swap(false, Ordering::SeqCst) {
+            return Ok(Box::new(WaiterSession {
+                entered: self.entered.clone(),
+                release: self.release.clone(),
+            }));
+        }
+        Ok(Box::new(TestSession {
+            lane: Lane::Think,
+            rec: self.rec.clone(),
+        }))
+    }
+}
+
+#[tokio::test]
+async fn signal_queued_just_before_session_return_is_redelivered_not_lost() {
+    let rec = Arc::new(Mutex::new(Recorder::default()));
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let soma = Arc::new(
+        Soma::<TestSignal, TestAction>::builder()
+            .router(Arc::new(TestRouter))
+            .processor(
+                Lane::Think,
+                Arc::new(LeftoverProcessor {
+                    rec: rec.clone(),
+                    entered: entered.clone(),
+                    release: release.clone(),
+                    first: AtomicBool::new(true),
+                }),
+            )
+            .effector(Arc::new(RecordingEffector { rec: rec.clone() }))
+            .build()
+            .expect("soma 应构建成功"),
+    );
+    let sys = start_system(soma).await;
+
+    assert_eq!(
+        sys.submit(TestSignal::Slow),
+        SubmitOutcome::Woken(Lane::Think)
+    );
+    entered.notified().await;
+    // 会话尚未返回：同通路第二条信号进的是活跃 Run 的收件箱
+    assert_eq!(
+        sys.submit(TestSignal::Slow),
+        SubmitOutcome::Delivered(Lane::Think)
+    );
+    release.notify_one();
+    wait_until(|| {
+        rec.lock().unwrap().actions == vec![TestAction::Reply("slow".into())]
+            && sys.stats().woken == 2
+    })
+    .await;
+    sys.shutdown();
+}
+
+#[tokio::test]
+async fn run_finished_waits_for_actions_to_flush() {
+    let rec = Arc::new(Mutex::new(Recorder::default()));
+    let soma = Arc::new(
+        Soma::<TestSignal, TestAction>::builder()
+            .router(Arc::new(TestRouter))
+            .processor(
+                Lane::Think,
+                Arc::new(TestProcessor {
+                    lane: Lane::Think,
+                    rec: rec.clone(),
+                }),
+            )
+            .effector(Arc::new(RecordingEffector { rec: rec.clone() }))
+            .observer(Arc::new(SeqObserver { rec: rec.clone() }))
+            .build()
+            .expect("soma 应构建成功"),
+    );
+    let sys = start_system(soma).await;
+
+    assert_eq!(
+        sys.submit(TestSignal::OrderedActions),
+        SubmitOutcome::Woken(Lane::Think)
+    );
+    wait_until(|| rec.lock().unwrap().seq.contains(&"run_finished")).await;
+    let seq = rec.lock().unwrap().seq.clone();
+    let last_action = seq.iter().rposition(|s| *s == "action_done").unwrap();
+    let finished = seq.iter().position(|s| *s == "run_finished").unwrap();
+    assert!(
+        last_action < finished,
+        "RunFinished 应等待动作冲刷完成，实际顺序: {seq:?}"
+    );
+    assert_eq!(rec.lock().unwrap().actions.len(), 3);
+    sys.shutdown();
 }
 
 #[test]

@@ -42,12 +42,24 @@ fn signal_declares_destination_delivery_and_correlation() {
     assert_eq!(result.destination(), Destination::Reply);
     assert_eq!(result.delivery(), Delivery::Lossless);
     assert_eq!(result.correlation(), Some("c1"));
+
+    // 工具失败回执：仅 ToolCall 参与合成，回执为同关联的错误结果
+    let failed = call.tool_failure("执行超时").expect("应合成失败回执");
+    assert_eq!(failed.destination(), Destination::Reply);
+    assert_eq!(failed.delivery(), Delivery::Lossless);
+    assert_eq!(failed.correlation(), Some("c1"));
+    assert!(matches!(
+        failed,
+        OrganismSignal::ToolResult { content, is_error: true, .. } if content == "Error: 执行超时"
+    ));
+    assert!(msg.tool_failure("x").is_none());
 }
 
-#[test]
-fn router_sends_message_to_think_and_frames_to_reflex() {
+#[tokio::test]
+async fn router_sends_message_to_think_and_frames_to_reflex() {
     let router = OrganismRouter;
-    let ctx_run = SomaRun::new("agent-1", "awaken", RequestContext::new_system());
+    let ctx = crate::service::domain::runtime::soma_business::test_support::test_ctx().await;
+    let ctx_run = SomaRun::new("agent-1", "awaken", ctx);
     assert_eq!(
         router.route(&ctx_run, &OrganismSignal::message(message("m1"))),
         RouteDecision::Dispatch(Lane::Think)

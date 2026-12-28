@@ -478,11 +478,13 @@ where
             mut out_rx,
         } = self;
         let cancel_for_end = cancel.clone();
+        // 会话返回后用于回收关闭竞态投递（会话决定退出瞬间仍在箱内的信号）
+        let inbox_after = inbox.clone();
         // 每个 Run 一个串行动作 worker：同一 Run 内动作严格按 emit 顺序执行，
         // 避免多个 spawn 并发导致「先发消息后写库」一类顺序依赖错乱。
         let (action_tx, mut action_rx) = mpsc::unbounded_channel::<(Arc<dyn Effector<A>>, A)>();
         let action_run = run.clone();
-        tokio::spawn(async move {
+        let action_worker = tokio::spawn(async move {
             while let Some((effector, action)) = action_rx.recv().await {
                 if let Err(e) = effector.execute(&action_run, action).await {
                     crate::log_error!(
@@ -515,6 +517,11 @@ where
         };
         if let Some(sys) = weak.upgrade() {
             sys.mark_closing(&run_ref);
+            // 会话返回瞬间仍在收件箱排队的信号（关闭竞态投递）重新交回中枢：
+            // 槽位已 closing，同通路信号会唤醒新 Run，不会随旧收件箱关闭丢失。
+            for signal in inbox_after.drain() {
+                let _ = sys.submit(signal);
+            }
         }
         // 会话返回后把已排队的输出（follow-up 信号 / 动作）处理完，避免丢失；
         // 此时槽位已 closing：同通路 follow-up 会唤醒新 Run 而不是进旧收件箱。
@@ -524,6 +531,8 @@ where
             }
         }
         drop(action_tx);
+        // 动作按 emit 顺序串行落完后再收尾：RunFinished 语义覆盖「副作用已冲刷」
+        let _ = action_worker.await;
         let end = match &result {
             Err(_) => RunEnd::Failed,
             Ok(()) if cancel_for_end.is_cancelled() => RunEnd::Cancelled,
@@ -806,6 +815,39 @@ where
         }
     }
 
+    /// 工具调用无法派发时合成失败回执并回投发起 Run
+    ///
+    /// 回执形态由信号 schema 的 `tool_failure` 给出；schema 不支持合成、系统已
+    /// 关闭或该 correlation 已有在飞调用时退回普通丢弃。
+    fn reject_tool(
+        self: &Arc<Self>,
+        origin: &RunRef,
+        call: &S,
+        reason: &'static str,
+    ) -> SubmitOutcome {
+        let Some(receipt) = call.tool_failure(reason) else {
+            return self.dropped(reason);
+        };
+        let Some(correlation) = receipt.correlation().map(str::to_owned) else {
+            return self.dropped(reason);
+        };
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.closed || state.calls.contains_key(&correlation) {
+                drop(state);
+                return self.dropped(reason);
+            }
+            state.calls.insert(correlation.clone(), origin.clone());
+        }
+        self.dropped(reason);
+        if matches!(self.submit(receipt), SubmitOutcome::Replied) {
+            SubmitOutcome::Replied
+        } else {
+            self.remove_call(&correlation);
+            SubmitOutcome::Dropped(reason)
+        }
+    }
+
     /// 工具调用：登记 call_id → 发起 Run，spawn 执行，结果另行回投
     fn dispatch_tool(
         self: &Arc<Self>,
@@ -825,7 +867,7 @@ where
             .find(|tool| tool.supports(&call))
             .cloned()
         else {
-            return self.dropped("无工具端口支持该信号");
+            return self.reject_tool(&origin_ref, &call, "无工具端口支持该信号");
         };
         {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -844,38 +886,35 @@ where
                 drop(state);
                 return self.dropped("工具调用 correlation 冲突");
             }
-            state.calls.insert(correlation.clone(), origin_ref);
+            state.calls.insert(correlation.clone(), origin_ref.clone());
         }
         let Ok(handle) = Handle::try_current() else {
             self.remove_call(&correlation);
-            return self.dropped("缺少异步运行时");
+            return self.reject_tool(&origin_ref, &call, "缺少异步运行时");
         };
         self.notify(SomaEvent::ToolDispatched {
             run: &origin_run,
             call: &call,
             correlation: &correlation,
         });
+        let failure = call.tool_failure("工具执行异常");
         let weak = Arc::downgrade(self);
         let correlation_for_log = correlation.clone();
         handle.spawn(async move {
-            match tool.execute(&origin_run, call).await {
-                Ok(Some(result)) => {
-                    if let Some(sys) = weak.upgrade() {
-                        let outcome = sys.submit(result);
-                        if !matches!(outcome, SubmitOutcome::Replied) {
-                            crate::log_warn!(
-                                &origin_run.ctx,
-                                "soma",
-                                agent_id = %origin_run.agent_id,
-                                run_id = %origin_run.run_id,
-                                correlation = %correlation_for_log,
-                                outcome = ?outcome,
-                                "工具结果未能回投"
-                            );
-                        }
-                    }
+            let result = match tool.execute(&origin_run, call).await {
+                Ok(Some(result)) => Some(result),
+                Ok(None) => {
+                    crate::log_warn!(
+                        &origin_run.ctx,
+                        "soma",
+                        agent_id = %origin_run.agent_id,
+                        run_id = %origin_run.run_id,
+                        tool = %tool.name(),
+                        correlation = %correlation_for_log,
+                        "工具端口未返回结果信号"
+                    );
+                    None
                 }
-                Ok(None) => {}
                 Err(e) => {
                     crate::log_error!(
                         &origin_run.ctx,
@@ -886,7 +925,46 @@ where
                         error = %e,
                         "工具执行失败"
                     );
+                    None
                 }
+            };
+            let Some(sys) = weak.upgrade() else {
+                return;
+            };
+            if let Some(result) = result {
+                let outcome = sys.submit(result);
+                if !matches!(outcome, SubmitOutcome::Replied) {
+                    sys.remove_call(&correlation_for_log);
+                    crate::log_warn!(
+                        &origin_run.ctx,
+                        "soma",
+                        agent_id = %origin_run.agent_id,
+                        run_id = %origin_run.run_id,
+                        correlation = %correlation_for_log,
+                        outcome = ?outcome,
+                        "工具结果未能回投"
+                    );
+                }
+                return;
+            }
+            // 端口未交出结果：按 schema 合成失败回执，保证等待回执的会话不挂起
+            match failure {
+                Some(receipt) => {
+                    let outcome = sys.submit(receipt);
+                    if !matches!(outcome, SubmitOutcome::Replied) {
+                        sys.remove_call(&correlation_for_log);
+                        crate::log_warn!(
+                            &origin_run.ctx,
+                            "soma",
+                            agent_id = %origin_run.agent_id,
+                            run_id = %origin_run.run_id,
+                            correlation = %correlation_for_log,
+                            outcome = ?outcome,
+                            "工具失败回执未能回投"
+                        );
+                    }
+                }
+                None => sys.remove_call(&correlation_for_log),
             }
         });
         self.bump(|s| s.tools += 1);

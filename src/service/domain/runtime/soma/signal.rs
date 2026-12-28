@@ -72,6 +72,20 @@ pub trait SomaSignal: Send + Sync + 'static {
     fn correlation(&self) -> Option<&str> {
         None
     }
+
+    /// 工具调用无法完成时合成的失败回执（业务 schema 自定形态）
+    ///
+    /// 工具信号无法派发（无端口承接 / 缺少异步运行时）或工具端口执行返回
+    /// `Err` / `Ok(None)` 时，中枢调用本方法取一份失败回执并按 `correlation`
+    /// 回投发起 Run，保证等待回执的会话不会永久挂起；回执应与工具结果同去向
+    /// （[`Destination::Reply`]）。默认 `None`：该 schema 不做合成，中枢只记录
+    /// 丢弃告警并清理登记。
+    fn tool_failure(&self, _reason: &str) -> Option<Self>
+    where
+        Self: Sized,
+    {
+        None
+    }
 }
 
 /// 单次提交 / 投递的结果

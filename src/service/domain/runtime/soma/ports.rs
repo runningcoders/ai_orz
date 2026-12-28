@@ -104,7 +104,9 @@ where
 ///
 /// 中枢把 `Destination::Tool` 信号派发给第一个 `supports` 的端口并 spawn 执行，
 /// 不阻塞发起会话；执行返回 `Some(result)` 时经中枢 `submit` 按
-/// `correlation` 回投到发起 Run 的收件箱。失败请自行转为结果信号，`Err` 只记日志。
+/// `correlation` 回投到发起 Run 的收件箱。业务失败应转为带错误语义的结果信号；
+/// 返回 `Err` / `None` 时中枢按信号 schema 的 `tool_failure` 合成失败回执，
+/// schema 不支持合成则只记日志并清理登记。
 #[async_trait]
 pub trait ToolPort<S>: Send + Sync + 'static
 where
