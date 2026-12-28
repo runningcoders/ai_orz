@@ -1,0 +1,131 @@
+use super::*;
+use crate::models::message::{Message, MessagePo};
+use crate::pkg::RequestContext;
+use crate::pkg::storage::test_support::init_for_test;
+use crate::service::domain::runtime::soma::{
+    Delivery, Destination, Lane, RouteDecision, Router, Sensor, SignalSink, SomaRun, SomaSignal,
+    SubmitOutcome,
+};
+use async_trait::async_trait;
+use common::error::Result;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+fn message(id: &str) -> Message {
+    Message::from_po(MessagePo {
+        id: id.to_string(),
+        from_id: "user-1".to_string(),
+        to_id: "agent-1".to_string(),
+        content: format!("content-{id}"),
+        ..Default::default()
+    })
+}
+
+#[test]
+fn signal_declares_destination_delivery_and_correlation() {
+    let msg = OrganismSignal::message(message("m1"));
+    assert_eq!(msg.destination(), Destination::Auto);
+    assert_eq!(msg.delivery(), Delivery::Latest);
+    assert_eq!(msg.correlation(), None);
+
+    let frame = OrganismSignal::reflex_frame(Vec::new());
+    assert_eq!(frame.destination(), Destination::Auto);
+    assert_eq!(frame.delivery(), Delivery::Latest);
+    assert_eq!(frame.correlation(), None);
+
+    let call = OrganismSignal::tool_call("c1", "search", serde_json::json!({"q": "x"}));
+    assert_eq!(call.destination(), Destination::Tool);
+    assert_eq!(call.delivery(), Delivery::Lossless);
+    assert_eq!(call.correlation(), Some("c1"));
+
+    let result = OrganismSignal::tool_result("c1", "ok", false);
+    assert_eq!(result.destination(), Destination::Reply);
+    assert_eq!(result.delivery(), Delivery::Lossless);
+    assert_eq!(result.correlation(), Some("c1"));
+}
+
+#[test]
+fn router_sends_message_to_think_and_frames_to_reflex() {
+    let router = OrganismRouter;
+    let ctx_run = SomaRun::new("agent-1", "awaken", RequestContext::new_system());
+    assert_eq!(
+        router.route(&ctx_run, &OrganismSignal::message(message("m1"))),
+        RouteDecision::Dispatch(Lane::Think)
+    );
+    assert_eq!(
+        router.route(&ctx_run, &OrganismSignal::reflex_frame(Vec::new())),
+        RouteDecision::Dispatch(Lane::Reflex)
+    );
+    // 机制直投信号误入路由时忽略，不误唤醒通路
+    assert_eq!(
+        router.route(
+            &ctx_run,
+            &OrganismSignal::tool_call("c1", "search", serde_json::json!({}))
+        ),
+        RouteDecision::Ignore
+    );
+}
+
+struct OncePuller;
+
+#[async_trait]
+impl MessagePuller for OncePuller {
+    async fn pull(&self, _run: &SomaRun) -> Result<Vec<Message>> {
+        Ok(vec![message("m-pull")])
+    }
+}
+
+async fn wait_until(mut cond: impl FnMut() -> bool) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if cond() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("等待条件超时");
+}
+
+#[tokio::test]
+async fn message_sensor_forwards_pushed_and_pulled_messages() {
+    init_for_test().await;
+    let run = SomaRun::new("agent-1", "awaken", RequestContext::new_system());
+    let (sensor, ingress) = MessageSensor::with_capacity(4);
+    let sensor = sensor.with_puller(Arc::new(OncePuller), Duration::from_millis(10));
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sink = SignalSink::new({
+        let seen = seen.clone();
+        move |signal: OrganismSignal| {
+            if let OrganismSignal::Message { message } = signal {
+                seen.lock().unwrap().push(message.id().to_string());
+            }
+            SubmitOutcome::Woken(Lane::Think)
+        }
+    });
+    let handle = tokio::spawn(async move { sensor.run(&run, sink).await });
+
+    ingress.ingest(message("m-push")).await.expect("推送成功");
+    wait_until(|| {
+        let seen = seen.lock().unwrap();
+        seen.iter().any(|id| id == "m-push") && seen.iter().any(|id| id == "m-pull")
+    })
+    .await;
+    handle.abort();
+    let _ = handle.await;
+}
+
+#[tokio::test]
+async fn message_ingress_reports_full_and_closed() {
+    let (sensor, ingress) = MessageSensor::with_capacity(1);
+    ingress
+        .try_ingest(message("m1"))
+        .expect("容量 1 首条应入队");
+    assert!(ingress.try_ingest(message("m2")).is_err(), "满时应返回错误");
+    drop(sensor);
+    assert!(
+        ingress.try_ingest(message("m3")).is_err(),
+        "传感器关闭后应返回错误"
+    );
+}

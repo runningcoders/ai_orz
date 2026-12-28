@@ -682,6 +682,10 @@ mod reflex_guidance;
 // 取 `pub` 而非 `mod`：入站入口（控制帧解码 + 分发）由 Adapter 层持有调用，
 // 与 `awakening` / `cancel` / `mode` 同为对外入口形态。
 pub mod reflex_audio_bridge;
+// 新人体系统骨架（Soma）：脊柱中枢 + 器官端口（显式注册）。与旧唤醒/思考/反射链路
+// 完全隔离，不接线、不改旧入口，作为后续整体替换旧业务层的落点。
+pub mod soma;
+pub mod soma_business;
 mod think_loop;
 // think_loop 退出裁决的动态脚本实现（已切生产；旧 policy_set! 仅测试影子对照）
 mod think_loop_policy_rules;
