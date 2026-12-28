@@ -1049,6 +1049,14 @@ pub fn domain() -> Arc<dyn RuntimeDomain> {
     RUNTIME_DOMAIN.get().cloned().unwrap()
 }
 
+/// 获取 Runtime Domain 具体实现（供有机体装配直接绑定端口实现）
+pub(crate) fn domain_impl() -> Arc<RuntimeDomainImpl> {
+    RUNTIME_DOMAIN
+        .get()
+        .cloned()
+        .expect("Runtime Domain 未初始化")
+}
+
 /// 创建新的 Runtime Domain 实例（用于测试，每次测试创建独立实例保证隔离）
 pub fn new(brain_dal: Arc<dyn BrainDal>) -> Arc<dyn RuntimeDomain> {
     let domain = RuntimeDomainImpl::new(brain_dal);
