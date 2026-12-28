@@ -723,7 +723,7 @@ mod tests {
     /// 结构守卫（源码字符串断言，零运行时依赖）：
     /// 1. 块序 = 任务展开区在事件流之上、事件流（收起行 + 展开列表）恒排 item 最末
     ///    —— AMan 2026-12-26 反馈（此前任务展开被压到了卡片最底）；
-    /// 2. 事件中心无 query 兜底（`query_think_traces` / `query_tool_call_entries` /
+    /// 2. 事件中心无 query 兜底（`query_soma_traces` / `query_tool_call_entries` /
     ///    `snapshot_from_queries` / `merge_feeds` 不得回流）。
     ///
     /// 针串一律运行时拼接 / 在 `#[cfg(test)]` 切出的代码区上断言 —— `include_str!` 读到

@@ -19,6 +19,9 @@
 //! 同一图 run 可能因新输入重跑思考循环（意图修订 / 执行回退），每次重跑追加一行；
 //! 查询在分页前按 `(agent_id, run_id, scene)` 合并成一个动作，避免轨迹面板把
 //! 同一个动作展示成多个条目、各自统计轮次。
+// 旧思考链路（legacy_awaken / think_loop / settle / 旧反射）尚未删除，本模块的
+// 查询入口已随前端面板下线；这些类型暂留到旧链路整体清理时一并删除。
+#![allow(dead_code)]
 
 #[path = "think_trace_sidecar.rs"]
 mod think_trace_sidecar;

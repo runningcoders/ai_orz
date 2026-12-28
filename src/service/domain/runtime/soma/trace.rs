@@ -48,6 +48,16 @@ fn fill_run(row: &mut Map<String, Value>, run: &SomaRun, lane: Option<Lane>) {
     if let Some(lane) = lane {
         row.insert("lane".into(), lane.as_str().into());
     }
+    // 作用域维度随行落盘：查询侧按项目 / 任务过滤，前端展示归属
+    if let Some(project_id) = run.ctx.project_id() {
+        row.insert("project_id".into(), project_id.clone().into());
+    }
+    if let Some(task_id) = run.ctx.task_id() {
+        row.insert("task_id".into(), task_id.clone().into());
+    }
+    if let Some(user_id) = run.ctx.user_id() {
+        row.insert("user_id".into(), user_id.clone().into());
+    }
 }
 
 fn insert_serde<T: Serialize>(row: &mut Map<String, Value>, key: &str, value: &T) {

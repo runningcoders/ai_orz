@@ -21,13 +21,13 @@ use common::api::{
     ListOntologyRelationTypesRequest, ListOntologyRelationTypesResponse,
     ListOntologySynonymsRequest, ListOntologySynonymsResponse, MemoryTraceDetail,
     OnboardAgentRequest, PagedResult, PublishSkillRequest, PublishSkillResponse, QueryMemoryParams,
-    QueryMemoryResponse, QueryThinkTracesRequest, RecommendSeedNodesParams,
+    QueryMemoryResponse, QuerySomaTracesRequest, RecommendSeedNodesParams,
     RecommendSeedNodesResponse, RestoreSkillRequest, RestoreSkillResponse,
     RetireOntologyClassRelationResponse, RetireOntologyClassResponse,
     RetireOntologyPropertyResponse, RetireOntologyRelationTypeResponse, RuntimeModeRequest,
     RuntimeModeResponse, RuntimeStatusRequest, RuntimeStatusResponse, SearchAgentsRequest,
     SearchMemoryParams, SearchMemoryResponse, SearchSkillsRequest, SelectAgentCareerRequest,
-    SkillListItem, SkillQueryRequest, StartAgentOffboardRequest, ThinkTraceListItem,
+    SkillListItem, SkillQueryRequest, SomaTraceListItem, StartAgentOffboardRequest,
     UnbindToolFromAgentRequest, UninstallSkillPackRequest, UninstallToolPackRequest,
     UpdateAgentRequest, UpdateAgentResponse, UpdateAgentStatusRequest, UpdateAgentStatusResponse,
     UpdateOntologyClassRelationRequest, UpdateOntologyClassRelationResponse,
@@ -468,11 +468,11 @@ pub async fn exit_reflex(req: RuntimeModeRequest) -> Result<RuntimeModeResponse,
 
 // ===== 思考轨迹 =====
 
-/// 分页查询轮级思考轨迹
-/// GET /api/v1/hr/agents/think-traces?agent_id=&project_id=&scene=&limit=&offset=
-pub async fn query_think_traces(
-    params: &QueryThinkTracesRequest,
-) -> Result<PagedResult<ThinkTraceListItem>, ApiError> {
+/// 分页查询 Soma 运行轨迹
+/// GET /api/v1/hr/agents/soma-traces?agent_id=&project_id=&scene=&limit=&offset=
+pub async fn query_soma_traces(
+    params: &QuerySomaTracesRequest,
+) -> Result<PagedResult<SomaTraceListItem>, ApiError> {
     let qs = super::build_query_string(&[
         ("agent_id", params.agent_id.clone()),
         ("agent_ids", params.agent_ids.clone()),
@@ -482,7 +482,7 @@ pub async fn query_think_traces(
             params.without_project.map(|v| v.to_string()),
         ),
         ("task_id", params.task_id.clone()),
-        ("scene", params.scene.clone()),
+        ("run_id", params.run_id.clone()),
         ("started_after", params.started_after.map(|v| v.to_string())),
         (
             "started_before",
@@ -491,7 +491,7 @@ pub async fn query_think_traces(
         ("limit", params.pagination.limit.map(|v| v.to_string())),
         ("offset", params.pagination.offset.map(|v| v.to_string())),
     ]);
-    api_get(&format!("/api/v1/hr/agents/think-traces{}", qs)).await
+    api_get(&format!("/api/v1/hr/agents/soma-traces{}", qs)).await
 }
 
 // ===== 记忆轨迹 =====

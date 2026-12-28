@@ -239,7 +239,7 @@ pub fn task_status_node_type(status: i32) -> &'static str {
 /// dispatch / evaluate …），但它们的节点类型原本都是同一个 `think_step`，于是
 /// `get_node_fill` 只能给出同一个颜色 —— AMan 第十轮反馈③「这三个节点都用的是
 /// 同一种颜色呀，不同的行为是不是应该用不同的颜色」。槽位由
-/// `utils::think_path_graph::assign_color_slots` 分配（稳定哈希 + 组内贪心去重），
+/// `utils::dagre_layout` 分配（稳定哈希 + 组内贪心去重），
 /// 本文件只负责「槽位 → 颜色」的映射。
 pub const THINK_STEP_COLOR_PREFIX: &str = "think_step:";
 

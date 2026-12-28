@@ -133,15 +133,15 @@ pub trait RuntimeDomain: Send + Sync + Debug {
         project_id_filter: Option<&str>,
     ) -> Vec<(String, crate::pkg::agent_runtime_state::AgentRuntimeInfo)>;
 
-    /// 分页查询轮级思考轨迹（Agent 维度可观测性）
+    /// 分页查询 Soma 运行轨迹（Agent 维度可观测性）
     ///
     /// `agent_id` 缺省时跨 Agent 聚合（对话页多 Agent 列表）；作用域收窄在
-    /// Domain 层统一完成，REST 与神经工具共用（见 `think_trace_query`）。
-    async fn query_think_traces(
+    /// Domain 层统一完成，REST 与神经工具共用（见 `soma_business::trace_query`）。
+    async fn query_soma_traces(
         &self,
         ctx: RequestContext,
-        query: think_trace::ThinkTraceQuery,
-    ) -> Result<common::api::PagedResult<think_trace::ThinkTraceEntry>>;
+        query: soma_business::SomaTraceQuery,
+    ) -> Result<common::api::PagedResult<common::api::SomaTraceListItem>>;
 
     /// 分页查询记忆轨迹（原始思考闭环的 input/output）
     ///
@@ -997,13 +997,13 @@ impl RuntimeDomain for RuntimeDomainImpl {
         )
     }
 
-    async fn query_think_traces(
+    async fn query_soma_traces(
         &self,
         ctx: RequestContext,
-        query: think_trace::ThinkTraceQuery,
-    ) -> Result<common::api::PagedResult<think_trace::ThinkTraceEntry>> {
-        let query = think_trace_query::with_context_scope(ctx, query)?;
-        Ok(think_trace::query(query)?)
+        query: soma_business::SomaTraceQuery,
+    ) -> Result<common::api::PagedResult<common::api::SomaTraceListItem>> {
+        let query = soma_business::trace_query::with_context_scope(ctx, query)?;
+        Ok(soma_business::trace_query::query(query)?)
     }
 
     async fn query_memory_traces(

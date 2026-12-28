@@ -26,6 +26,7 @@ pub mod signal;
 pub mod think;
 pub mod think_session;
 pub mod tool_port;
+pub mod trace_query;
 pub mod turn_context;
 
 pub use action::OrganismAction;
@@ -48,6 +49,7 @@ pub use signal::OrganismSignal;
 pub use think::{ThinkBrain, ThinkContext, ThinkDelta, ThinkError, ThinkRequest};
 pub use think_session::ThinkProcessor;
 pub use tool_port::{AgentTools, RuntimeToolPort, ToolRunner};
+pub use trace_query::{SomaTraceQuery, query as query_soma_traces};
 pub use turn_context::RuntimeTurnContext;
 
 #[cfg(test)]
