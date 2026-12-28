@@ -10,6 +10,7 @@ use crate::models::cortex_types::{ModelCallOptions, ThinkResult, ToolDescriptor}
 use crate::models::model_provider::ModelProvider;
 use crate::models::vector::{VectorIndexParams, Vectorizable};
 use crate::pkg::RequestContext;
+use crate::pkg::neuro::NeuralExecutor;
 use crate::pkg::policy::{DecisionAnswers, DecisionRequest, QuestionSpec};
 use crate::pkg::stats::ModelCallEvent;
 use crate::service::dao::cortex;
@@ -331,6 +332,16 @@ pub trait BrainDal: Send + Sync {
         options: &ModelCallOptions,
     ) -> Result<ThinkResult>;
 
+    /// 神经通路入口：默认聚合 [`Self::think`] 并回填信号，供测试替身复用
+    async fn think_channel(&self, ctx: RequestContext, brain: &Brain, executor: NeuralExecutor) {
+        let Some((start, control_rx, signal_tx)) = crate::pkg::neuro::accept_start(executor).await
+        else {
+            return;
+        };
+        let fut = self.think(ctx, brain, &start.messages, &start.tools, &start.options);
+        crate::pkg::neuro::complete_unary(control_rx, signal_tx, fut).await;
+    }
+
     /// 小脑决策：把一批决策请求交给外部决策模型，返回结构化结论
     ///
     /// 本方法是 domain 层**唯一**的小脑入口，禁止 Domain 直连 DAO：
@@ -643,6 +654,22 @@ impl BrainDal for BrainDalImpl {
         );
 
         result
+    }
+
+    async fn think_channel(&self, ctx: RequestContext, brain: &Brain, executor: NeuralExecutor) {
+        let Some(provider) = brain.model_provider.as_ref() else {
+            let Some((_start, control_rx, signal_tx)) =
+                crate::pkg::neuro::accept_start(executor).await
+            else {
+                return;
+            };
+            let fut = async { Err(err!(Internal, "Local brain 缺少 model_provider")) };
+            crate::pkg::neuro::complete_unary(control_rx, signal_tx, fut).await;
+            return;
+        };
+        let ctx = enrich_ctx!(&ctx, provider);
+        let dao = cortex::native::registry().chat_dao(provider);
+        dao.think_channel(ctx, provider, executor).await;
     }
 
     async fn decide(

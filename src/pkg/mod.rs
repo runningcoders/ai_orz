@@ -19,6 +19,7 @@ pub mod jwt;
 pub mod lark_integration;
 pub mod logging;
 pub mod monitoring;
+pub mod neuro;
 pub mod nonce;
 pub mod password;
 pub mod paths;

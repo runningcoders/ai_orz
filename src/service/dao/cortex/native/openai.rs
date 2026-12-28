@@ -3,9 +3,30 @@
 use crate::models::cortex_types::{ThinkResult, ToolDescriptor};
 use crate::models::model_provider::ModelProviderPo;
 use crate::pkg::RequestContext;
+use crate::pkg::neuro::NeuralExecutor;
 use crate::pkg::stats::ModelCallEvent;
 use async_trait::async_trait;
-use common::error::Result;
+use common::error::{Result, err};
+
+/// 解析该 provider 的 chat 协议实现（`api_flavor` + `provider_type` 共同决定）
+///
+/// `think` 与 `think_channel` 共用同一口径，避免实现漂移。
+fn resolve_chat_protocol(
+    provider: &ModelProviderPo,
+) -> Result<&'static dyn crate::pkg::provider::ChatProvider> {
+    let api_flavor = crate::pkg::provider::chat_api_flavor(provider);
+    crate::pkg::provider::chat_provider(
+        provider.provider_type,
+        api_flavor == common::enums::ChatApiFlavor::Responses,
+    )
+    .ok_or_else(|| {
+        err!(
+            UnsupportedOperation,
+            "provider type {} has no chat protocol implementation",
+            provider.provider_type
+        )
+    })
+}
 
 /// OpenAI 兼容 CortexDao
 ///
@@ -41,20 +62,33 @@ impl super::CortexDao for OpenAiCompatibleCortexDao {
     ) -> Result<ThinkResult> {
         // 协议选择下沉到 pkg::provider：api_flavor（Responses/ChatCompletions）与
         // provider_type 共同决定 ChatProvider 实现。DAO 只做分发，不认识 wire 协议。
-        let api_flavor = crate::pkg::provider::chat_api_flavor(provider);
-        let protocol = crate::pkg::provider::chat_provider(
-            provider.provider_type,
-            api_flavor == common::enums::ChatApiFlavor::Responses,
-        )
-        .ok_or_else(|| {
-            common::error::err!(
-                UnsupportedOperation,
-                "provider type {} has no chat protocol implementation",
-                provider.provider_type
-            )
-        })?;
+        let protocol = resolve_chat_protocol(provider)?;
         protocol
             .chat(ctx, &self.client, provider, messages, tools, options)
+            .await
+    }
+
+    async fn think_channel(
+        &self,
+        ctx: RequestContext,
+        provider: &ModelProviderPo,
+        executor: NeuralExecutor,
+    ) {
+        let protocol = match resolve_chat_protocol(provider) {
+            Ok(protocol) => protocol,
+            // 协议不可用时仍要回填终态，避免上层中枢挂到空闲超时
+            Err(e) => {
+                let Some((_start, control_rx, signal_tx)) =
+                    crate::pkg::neuro::accept_start(executor).await
+                else {
+                    return;
+                };
+                crate::pkg::neuro::complete_unary(control_rx, signal_tx, async { Err(e) }).await;
+                return;
+            }
+        };
+        protocol
+            .chat_channel(ctx, &self.client, provider, executor)
             .await
     }
 
