@@ -12,12 +12,23 @@ use std::sync::Arc;
 /// 有机体动作
 #[derive(Debug, Clone)]
 pub enum OrganismAction {
-    /// 思考流式增量（展示投影用，效应器可合并 / 节流后推送）
+    /// 思考流式增量（实时展示扩展点，效应器可合并 / 节流）
     ThinkDelta {
         /// 助手正文增量
         content: String,
         /// 推理内容增量
         reasoning: String,
+    },
+    /// 一轮模型调用完成（轮次级投影：推理摘要 + 助手输出）
+    ThinkRound {
+        /// 本 Run 内 0 基轮次
+        round: usize,
+        /// 本轮推理内容（流式增量按序拼接）
+        reasoning: String,
+        /// 本轮助手输出（工具调用轮的助手说明或最终答复）
+        content: String,
+        /// 本轮实际下发的思考强度（0–100）；`None` = 未下发
+        thinking_intensity: Option<u8>,
     },
     /// 最终答复：回答触发本轮思考的这条消息
     ///

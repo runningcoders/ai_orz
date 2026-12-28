@@ -12,8 +12,11 @@
 
 pub mod action;
 pub mod assembler;
+pub mod context;
 pub mod message_sensor;
 pub mod neural_brain;
+pub mod projection;
+pub mod reply;
 pub mod router;
 pub mod signal;
 pub mod think;
@@ -22,10 +25,15 @@ pub mod tool_port;
 
 pub use action::OrganismAction;
 pub use assembler::{Organism, OrganismAssembler};
+pub use context::{
+    EmptyTurnContext, PromptSource, RuntimeThinkContext, TurnContext, TurnContextProvider,
+};
 pub use message_sensor::{
     DEFAULT_MESSAGE_INGRESS_CAPACITY, MessageIngress, MessagePuller, MessageSensor,
 };
 pub use neural_brain::{BrainChannel, BrainDalChannel, NeuralBrain};
+pub use projection::ThinkOutputEffector;
+pub use reply::{ReplyEffector, ReplySender};
 pub use router::OrganismRouter;
 pub use signal::OrganismSignal;
 pub use think::{ThinkBrain, ThinkContext, ThinkDelta, ThinkError, ThinkRequest};

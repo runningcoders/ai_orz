@@ -1,7 +1,7 @@
 //! soma_business 测试共用替身（仅测试编译）
 
 use crate::models::cortex_types::{
-    ChatMessage, ThinkResult, TokenUsage, ToolCallRequest, ToolDescriptor,
+    ChatMessage, ReasoningItem, ThinkResult, TokenUsage, ToolCallRequest, ToolDescriptor,
 };
 use crate::models::message::{Message, MessagePo};
 use crate::pkg::RequestContext;
@@ -55,6 +55,8 @@ pub enum Step {
     Final(String),
     /// 返回工具调用请求（可带助手文本）
     ToolCall(Vec<ToolCallRequest>, Option<String>),
+    /// 返回带推理项的工具调用请求（Responses 协议回传）
+    ToolCallWithReasoning(Vec<ToolCallRequest>, Option<String>, Vec<ReasoningItem>),
     /// 通知 `entered` 后等取消翻位，返回 `Cancelled`
     WaitCancel,
     /// 直接失败
@@ -127,6 +129,14 @@ impl ThinkBrain for ScriptBrain {
                 usage: TokenUsage::default(),
                 reasoning_items: Vec::new(),
             }),
+            Step::ToolCallWithReasoning(tool_calls, content, reasoning_items) => {
+                Ok(ThinkResult::ToolCall {
+                    content,
+                    tool_calls,
+                    usage: TokenUsage::default(),
+                    reasoning_items,
+                })
+            }
             Step::WaitCancel => {
                 self.entered.notify_one();
                 cancel.cancelled().await;
@@ -208,6 +218,12 @@ impl Effector<OrganismAction> for RecordingEffector {
 pub enum RecordedAction {
     /// 思考增量
     Delta { content: String, reasoning: String },
+    /// 轮次级思考输出
+    Round {
+        round: usize,
+        reasoning: String,
+        content: String,
+    },
     /// 最终答复
     Reply { to: String, content: String },
 }
@@ -222,6 +238,16 @@ pub fn summarize(actions: &Arc<Mutex<Vec<OrganismAction>>>) -> Vec<RecordedActio
             OrganismAction::ThinkDelta { content, reasoning } => RecordedAction::Delta {
                 content: content.clone(),
                 reasoning: reasoning.clone(),
+            },
+            OrganismAction::ThinkRound {
+                round,
+                reasoning,
+                content,
+                ..
+            } => RecordedAction::Round {
+                round: *round,
+                reasoning: reasoning.clone(),
+                content: content.clone(),
             },
             OrganismAction::Reply { to, content } => RecordedAction::Reply {
                 to: to.id().to_string(),

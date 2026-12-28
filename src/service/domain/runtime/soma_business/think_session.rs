@@ -52,6 +52,7 @@ impl Processor<OrganismSignal, OrganismAction> for ThinkProcessor {
             reply_target: None,
             awaiting: HashSet::new(),
             pending: Vec::new(),
+            rounds: 0,
         }))
     }
 }
@@ -83,6 +84,8 @@ struct ThinkSession {
     /// 等待工具回执期间到达的补充消息：待回执补齐后再并入对话，
     /// 保证 `assistant(tool_calls)` 后紧跟对应的 `tool` 消息
     pending: Vec<ChatMessage>,
+    /// 本 Run 已完成的模型调用轮数（轮次级投影的 0 基序号）
+    rounds: usize,
 }
 
 #[async_trait]
@@ -187,38 +190,70 @@ impl ThinkSession {
             tools: self.context.tools(),
             options: self.options.clone(),
         };
-        let on_delta = |delta: ThinkDelta| {
-            let action = OrganismAction::ThinkDelta {
-                content: delta.content,
-                reasoning: delta.reasoning,
+        let reasoning_acc = std::sync::Mutex::new(String::new());
+        let result = {
+            let on_delta = |delta: ThinkDelta| {
+                if !delta.reasoning.is_empty()
+                    && let Ok(mut acc) = reasoning_acc.lock()
+                {
+                    acc.push_str(&delta.reasoning);
+                }
+                let action = OrganismAction::ThinkDelta {
+                    content: delta.content,
+                    reasoning: delta.reasoning,
+                };
+                if let Err(e) = cx.emit_action(action) {
+                    crate::log_warn!(&run.ctx, "soma.think", error = %e, "思考增量投递失败");
+                }
             };
-            if let Err(e) = cx.emit_action(action) {
-                crate::log_warn!(&run.ctx, "soma.think", error = %e, "思考增量投递失败");
-            }
+            self.brain
+                .stream(run, request, &on_delta, cancel.clone())
+                .await
         };
-        let result = self
-            .brain
-            .stream(run, request, &on_delta, cancel.clone())
-            .await;
         if cancel.is_cancelled() {
             return Ok(RoundOutcome::Cancelled);
         }
+        let streamed_reasoning = match reasoning_acc.into_inner() {
+            Ok(text) => text,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        // 与旧轮次投影同口径：优先取模型返回的可读推理摘要（Responses 协议），
+        // 无摘要时回退到流式推理增量拼接（Chat Completions 流式场景）。
+        let reasoning = match &result {
+            Ok(result) => {
+                let summaries = reasoning_summaries(result);
+                if summaries.is_empty() {
+                    streamed_reasoning
+                } else {
+                    summaries.join("\n")
+                }
+            }
+            Err(_) => streamed_reasoning,
+        };
+        let thinking_intensity = self.options.thinking_intensity.map(|v| v.score());
         match result {
             Err(ThinkError::Cancelled) => Ok(RoundOutcome::Cancelled),
             Err(ThinkError::Failed(reason)) => Ok(RoundOutcome::Failed(reason)),
             Ok(ThinkResult::Final { content, .. }) => {
+                self.emit_round(cx, reasoning, &content, thinking_intensity)?;
                 self.finish_with_reply(cx, &content)?;
                 Ok(RoundOutcome::Final)
             }
             Ok(ThinkResult::ToolCall {
                 content,
                 tool_calls,
+                reasoning_items,
                 ..
             }) => {
+                let round_content = content.clone().unwrap_or_default();
+                self.emit_round(cx, reasoning, &round_content, thinking_intensity)?;
                 if tool_calls.is_empty() {
-                    let content = content.unwrap_or_default();
-                    self.finish_with_reply(cx, &content)?;
+                    self.finish_with_reply(cx, &round_content)?;
                     return Ok(RoundOutcome::Final);
+                }
+                // Responses 协议：推理项必须原样回传下一轮，顺序在助手消息之前
+                for item in reasoning_items {
+                    self.messages.push(ChatMessage::reasoning(item));
                 }
                 self.messages.push(ChatMessage::Assistant {
                     content: content.filter(|c| !c.trim().is_empty()),
@@ -236,6 +271,24 @@ impl ThinkSession {
                 Ok(RoundOutcome::ToolCalls)
             }
         }
+    }
+
+    /// 发出一条轮次级思考输出动作（投影效应器据此发布 AOP 事件）
+    fn emit_round(
+        &mut self,
+        cx: &RunContext<OrganismSignal, OrganismAction>,
+        reasoning: String,
+        content: &str,
+        thinking_intensity: Option<u8>,
+    ) -> Result<()> {
+        let round = self.rounds;
+        self.rounds += 1;
+        cx.emit_action(OrganismAction::ThinkRound {
+            round,
+            reasoning,
+            content: content.to_string(),
+            thinking_intensity,
+        })
     }
 
     /// 非空答复交给效应器，并把助手文本记入对话历史
@@ -256,6 +309,17 @@ impl ThinkSession {
         self.messages.push(ChatMessage::assistant(content));
         Ok(())
     }
+}
+
+/// 提取模型返回的可读推理摘要（`encrypted_content` 绝不进入投影/轨迹）
+fn reasoning_summaries(result: &ThinkResult) -> Vec<String> {
+    result
+        .reasoning_items()
+        .iter()
+        .flat_map(|item| item.summary.iter())
+        .filter(|summary| !summary.is_empty())
+        .cloned()
+        .collect()
 }
 
 /// 等一条收件箱信号；取消优先于入队信号

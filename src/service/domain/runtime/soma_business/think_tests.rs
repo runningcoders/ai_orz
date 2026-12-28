@@ -1,5 +1,5 @@
 use super::*;
-use crate::models::cortex_types::ToolCallRequest;
+use crate::models::cortex_types::{ReasoningItem, ToolCallRequest};
 use crate::service::domain::runtime::soma::{
     Effector, Lane, Soma, SomaSystem, SubmitOutcome, ToolPort,
 };
@@ -61,6 +61,11 @@ async fn final_round_streams_deltas_and_replies_to_trigger_message() {
             RecordedAction::Delta {
                 content: "ne".into(),
                 reasoning: String::new(),
+            },
+            RecordedAction::Round {
+                round: 0,
+                reasoning: "think".into(),
+                content: "hello".into(),
             },
             RecordedAction::Reply {
                 to: "m1".into(),
@@ -125,6 +130,72 @@ async fn tool_calls_are_dispatched_and_results_fed_back_into_next_round() {
             to: "m1".into(),
             content: "done".into(),
         }
+    );
+    sys.shutdown();
+}
+
+#[tokio::test]
+async fn reasoning_items_are_echoed_to_next_round_and_summaries_projected() {
+    let brain = Arc::new(ScriptBrain::new(vec![
+        Step::ToolCallWithReasoning(
+            vec![ToolCallRequest {
+                id: "c1".into(),
+                name: "echo".into(),
+                arguments: json!({}),
+            }],
+            Some("checking".into()),
+            vec![ReasoningItem {
+                id: Some("rs_1".into()),
+                summary: vec!["plan".into(), "step".into()],
+                encrypted_content: None,
+            }],
+        ),
+        Step::Final("done".into()),
+    ]));
+    let requests = brain.requests();
+    let (tool, _calls) = EchoToolPort::new();
+    let (effector, actions) = RecordingEffector::new();
+    let sys = start_system(brain, Some(Arc::new(tool)), Arc::new(effector)).await;
+
+    assert_eq!(
+        sys.submit(OrganismSignal::message(message("m1"))),
+        SubmitOutcome::Woken(Lane::Think)
+    );
+    wait_until(|| has_reply(&actions)).await;
+    {
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        let second = &requests[1].messages;
+        assert_eq!(second.len(), 5);
+        assert!(matches!(
+            &second[2],
+            ChatMessage::Reasoning { item } if item.id.as_deref() == Some("rs_1")
+        ));
+        assert!(matches!(&second[3], ChatMessage::Assistant { .. }));
+        assert!(matches!(
+            &second[4],
+            ChatMessage::Tool { tool_call_id, .. } if tool_call_id == "c1"
+        ));
+    }
+    // 轮次投影优先使用模型返回的可读摘要（无摘要轮次回退流式推理增量）
+    let rounds: Vec<_> = summarize(&actions)
+        .into_iter()
+        .filter(|action| matches!(action, RecordedAction::Round { .. }))
+        .collect();
+    assert_eq!(
+        rounds,
+        vec![
+            RecordedAction::Round {
+                round: 0,
+                reasoning: "plan\nstep".into(),
+                content: "checking".into(),
+            },
+            RecordedAction::Round {
+                round: 1,
+                reasoning: "think".into(),
+                content: "done".into(),
+            },
+        ]
     );
     sys.shutdown();
 }
