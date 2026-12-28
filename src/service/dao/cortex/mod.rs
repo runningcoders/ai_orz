@@ -7,7 +7,6 @@
 //! `provider_type` 定端点；`embed()` 面与 chat 协议无关，只看 `provider_type`。
 //! 两者都只能从 `&ModelProviderPo` 读到，故 registry 入口收 provider 而非枚举值。
 
-pub mod external;
 pub mod native;
 
 pub use native::{CortexDao, CortexDaoRegistry, init, registry};

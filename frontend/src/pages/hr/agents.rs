@@ -26,10 +26,10 @@ use common::api::seed::{
     PresetAgentSyncStrategy, SyncPresetAgentsRequest, SyncPresetAgentsResponse,
 };
 use common::api::{
-    AgentQueryRequest, CompleteAgentOffboardRequest, CreateExternalAgentRequest, ListAgentsRequest,
-    ListAgentsResponseItem, ListModelProvidersResponseItem, PreviewPresetAgentsResponse,
-    SearchAgentsRequest, SelectAgentCareerRequest, StartAgentOffboardRequest,
-    UpdateAgentStatusRequest,
+    AgentQueryRequest, CompleteAgentOffboardRequest, CreateExternalAgentRequest,
+    ExternalCliOptions, ListAgentsRequest, ListAgentsResponseItem, ListModelProvidersResponseItem,
+    PreviewPresetAgentsResponse, SearchAgentsRequest, SelectAgentCareerRequest,
+    StartAgentOffboardRequest, UpdateAgentStatusRequest,
 };
 use common::enums::AgentStatus;
 use dioxus_router::Link;
@@ -100,6 +100,7 @@ pub fn HrAgents() -> Element {
     // ===== 外部 Agent 创建 Modal =====
     let mut show_external_modal = use_signal(|| false);
     let mut ext_kind = use_signal(|| "cli".to_string());
+    let mut ext_protocol = use_signal(|| "generic_cli".to_string());
     let mut ext_name = use_signal(String::new);
     let mut ext_roles = use_signal(Vec::<String>::new);
     let mut ext_roles_input = use_signal(String::new);
@@ -113,11 +114,60 @@ pub fn HrAgents() -> Element {
     let mut ext_work_dir = use_signal(String::new);
     let mut ext_timeout = use_signal(|| "300".to_string());
     let mut ext_prompt_template = use_signal(String::new);
+    // 归一化 CLI 选项（按所选协议展示不同子集）
+    let mut ext_model = use_signal(String::new);
+    let mut ext_reasoning_effort = use_signal(String::new);
+    let mut ext_permission_mode = use_signal(String::new);
+    let mut ext_sandbox = use_signal(String::new);
+    let mut ext_approval_policy = use_signal(String::new);
+    let mut ext_output_format = use_signal(String::new);
+    let mut ext_max_turns = use_signal(String::new);
+    let mut ext_max_budget_usd = use_signal(String::new);
+    let mut ext_add_dirs_str = use_signal(String::new);
+    let mut ext_skip_git_repo_check = use_signal(|| false);
+    let mut ext_dangerously_skip_permissions = use_signal(|| false);
     // Remote 配置
     let mut ext_endpoint = use_signal(String::new);
     let mut ext_agent_name = use_signal(String::new);
     let mut ext_auth_token = use_signal(String::new);
     let mut ext_creating = use_signal(|| false);
+
+    // 外部 Agent 表单统一重置（关闭弹窗 / 创建成功后复用）
+    let reset_external_form = use_callback(move |_| {
+        ext_kind.set("cli".to_string());
+        ext_protocol.set("generic_cli".to_string());
+        ext_name.set(String::new());
+        ext_roles.set(Vec::new());
+        ext_roles_input.set(String::new());
+        ext_capabilities.set(Vec::new());
+        ext_capabilities_input.set(String::new());
+        ext_soul.set(String::new());
+        ext_description.set(String::new());
+        ext_command.set(String::new());
+        ext_args_str.set(String::new());
+        ext_work_dir.set(String::new());
+        ext_timeout.set("300".to_string());
+        ext_prompt_template.set(String::new());
+        ext_model.set(String::new());
+        ext_reasoning_effort.set(String::new());
+        ext_permission_mode.set(String::new());
+        ext_sandbox.set(String::new());
+        ext_approval_policy.set(String::new());
+        ext_output_format.set(String::new());
+        ext_max_turns.set(String::new());
+        ext_max_budget_usd.set(String::new());
+        ext_add_dirs_str.set(String::new());
+        ext_skip_git_repo_check.set(false);
+        ext_dangerously_skip_permissions.set(false);
+        ext_endpoint.set(String::new());
+        ext_agent_name.set(String::new());
+        ext_auth_token.set(String::new());
+    });
+    // 所有关闭路径（ESC / 遮罩 / ✕ / 取消）共用：关弹窗 + 重置表单
+    let close_external_modal = use_callback(move |_| {
+        show_external_modal.set(false);
+        reset_external_form(());
+    });
 
     // 修复 HIGH #12：搜索输入框每次按键触发请求，无防抖 + race condition。
     // 引入 search_request_id 机制丢弃过期请求结果。
@@ -286,6 +336,29 @@ pub fn HrAgents() -> Element {
                 )
             };
 
+            let optional = |s: String| (!s.trim().is_empty()).then_some(s.trim().to_string());
+            let options = ExternalCliOptions {
+                model: optional(ext_model()),
+                reasoning_effort: optional(ext_reasoning_effort()),
+                permission_mode: optional(ext_permission_mode()),
+                sandbox: optional(ext_sandbox()),
+                approval_policy: optional(ext_approval_policy()),
+                output_format: optional(ext_output_format()),
+                max_turns: ext_max_turns().trim().parse::<u32>().ok(),
+                max_budget_usd: ext_max_budget_usd().trim().parse::<f64>().ok(),
+                add_dirs: {
+                    let dirs: Vec<String> = ext_add_dirs_str()
+                        .lines()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect();
+                    (!dirs.is_empty()).then_some(dirs)
+                },
+                skip_git_repo_check: ext_skip_git_repo_check().then_some(true),
+                dangerously_skip_permissions: ext_dangerously_skip_permissions().then_some(true),
+            };
+
             let req = CreateExternalAgentRequest {
                 name: ext_name(),
                 roles: if ext_roles().is_empty() {
@@ -309,6 +382,7 @@ pub fn HrAgents() -> Element {
                     Some(ext_soul())
                 },
                 kind: kind.clone(),
+                protocol: Some(ext_protocol()),
                 command: if kind == "cli" {
                     Some(ext_command())
                 } else {
@@ -327,6 +401,7 @@ pub fn HrAgents() -> Element {
                 } else {
                     None
                 },
+                options: if kind == "cli" { Some(options) } else { None },
                 endpoint: if kind == "remote" {
                     Some(ext_endpoint())
                 } else {
@@ -348,22 +423,7 @@ pub fn HrAgents() -> Element {
             match create_external_agent(req).await {
                 Ok(_) => {
                     show_external_modal.set(false);
-                    ext_kind.set("cli".to_string());
-                    ext_name.set(String::new());
-                    ext_roles.set(Vec::new());
-                    ext_roles_input.set(String::new());
-                    ext_capabilities.set(Vec::new());
-                    ext_capabilities_input.set(String::new());
-                    ext_soul.set(String::new());
-                    ext_description.set(String::new());
-                    ext_command.set(String::new());
-                    ext_args_str.set(String::new());
-                    ext_work_dir.set(String::new());
-                    ext_timeout.set("300".to_string());
-                    ext_prompt_template.set(String::new());
-                    ext_endpoint.set(String::new());
-                    ext_agent_name.set(String::new());
-                    ext_auth_token.set(String::new());
+                    reset_external_form(());
                     load_data();
                     toast.success("外部 Agent 创建成功");
                 }
@@ -690,29 +750,9 @@ pub fn HrAgents() -> Element {
         Modal {
             title: "创建外部 Agent".to_string(),
             show: show_external_modal(),
-            on_close: move |_| {
-                // 修复 HIGH #14：之前 on_close 只关闭弹窗不重置表单，
-                // 导致用户下次打开仍残留上次填写的数据（状态污染）
-                show_external_modal.set(false);
-                ext_kind.set("cli".to_string());
-                ext_name.set(String::new());
-                ext_roles.set(Vec::new());
-                ext_roles_input.set(String::new());
-                ext_capabilities.set(Vec::new());
-                ext_capabilities_input.set(String::new());
-                ext_soul.set(String::new());
-                ext_description.set(String::new());
-                ext_command.set(String::new());
-                ext_args_str.set(String::new());
-                ext_work_dir.set(String::new());
-                ext_timeout.set("300".to_string());
-                ext_prompt_template.set(String::new());
-                ext_endpoint.set(String::new());
-                ext_agent_name.set(String::new());
-                ext_auth_token.set(String::new());
-            },
+            on_close: close_external_modal,
             footer: rsx! {
-                button { class: "btn hud-btn btn-ghost", onclick: move |_| show_external_modal.set(false), "取消" }
+                button { class: "btn hud-btn btn-ghost", onclick: move |_| close_external_modal.call(()), "取消" }
                 button { class: "btn hud-btn btn-success", disabled: ext_creating(), onclick: handle_create_external,
                     if ext_creating() { "创建中..." } else { "创建" }
                 }
@@ -723,9 +763,50 @@ pub fn HrAgents() -> Element {
                         span { class: "label-text font-medium", "Agent 类型 *" }
                     }
                     select { class: "select select-bordered w-full", value: "{ext_kind}",
-                        onchange: move |e| ext_kind.set(e.value()),
-                        option { value: "cli", "CLI 子进程（Codex / Claude Code / Aider 等）" }
+                        onchange: move |e| {
+                            let k = e.value();
+                            if k == "remote" {
+                                ext_protocol.set("a2a".to_string());
+                                ext_command.set(String::new());
+                            } else if ext_protocol() == "a2a" {
+                                // 从 remote 切回 cli：清空旧命令，避免与通用 CLI 协议错配
+                                ext_protocol.set("generic_cli".to_string());
+                                ext_command.set(String::new());
+                            }
+                            ext_kind.set(k);
+                        },
+                        option { value: "cli", "CLI 子进程（Codex / Claude Code / WorkBuddy / Trae 等）" }
                         option { value: "remote", "远程 A2A Agent" }
+                    }
+                }
+                if ext_kind() == "cli" {
+                    div { class: "form-control w-full",
+                        label { class: "label",
+                            span { class: "label-text font-medium", "下游协议 *" }
+                            span { class: "label-text-alt", "按协议自动预填命令并展示对应配置项" }
+                        }
+                        select { class: "select select-bordered w-full", value: "{ext_protocol}",
+                            onchange: move |e| {
+                                let p = e.value();
+                                let default_cmd = match p.as_str() {
+                                    "codex_cli" => Some("codex"),
+                                    "claude_code_cli" => Some("claude"),
+                                    "workbuddy_code_cli" => Some("codebuddy"),
+                                    "trae_cli" => Some("traecli"),
+                                    _ => None,
+                                };
+                                ext_kind.set("cli".to_string());
+                                // 显式协议优先于按命令推断：切协议时同步预填对应默认命令，
+                                // 避免出现「协议=codex_cli、命令=claude」的静默错配
+                                ext_command.set(default_cmd.unwrap_or("").to_string());
+                                ext_protocol.set(p);
+                            },
+                            option { value: "generic_cli", "通用 CLI（stdin → stdout）" }
+                            option { value: "codex_cli", "Codex CLI（codex exec）" }
+                            option { value: "claude_code_cli", "Claude Code CLI（claude -p）" }
+                            option { value: "workbuddy_code_cli", "WorkBuddy / CodeBuddy CLI" }
+                            option { value: "trae_cli", "Trae CLI（traecli exec）" }
+                        }
                     }
                 }
                 div { class: "form-control w-full",
@@ -938,6 +1019,132 @@ pub fn HrAgents() -> Element {
                         textarea { class: "textarea textarea-bordered w-full", value: "{ext_prompt_template}",
                             oninput: move |e| ext_prompt_template.set(e.value()),
                             placeholder: "使用 {{prompt}} 占位符标记 prompt 位置" }
+                    }
+
+                    // ===== 归一化运行选项（按协议展示子集）=====
+                    div { class: "divider text-xs", "协议运行选项" }
+                    div { class: "grid grid-cols-1 md:grid-cols-2 gap-3",
+                        div { class: "form-control w-full",
+                            label { class: "label",
+                                span { class: "label-text font-medium", "模型" }
+                            }
+                            input { class: "input input-bordered w-full", value: "{ext_model}",
+                                oninput: move |e| ext_model.set(e.value()),
+                                placeholder: "如 codex / opus / claude-sonnet" }
+                        }
+                        div { class: "form-control w-full",
+                            label { class: "label",
+                                span { class: "label-text font-medium", "推理强度" }
+                            }
+                            input { class: "input input-bordered w-full", value: "{ext_reasoning_effort}",
+                                oninput: move |e| ext_reasoning_effort.set(e.value()),
+                                placeholder: "low / medium / high / xhigh" }
+                        }
+                        div { class: "form-control w-full",
+                            label { class: "label",
+                                span { class: "label-text font-medium", "输出格式" }
+                            }
+                            select { class: "select select-bordered w-full", value: "{ext_output_format}",
+                                onchange: move |e| ext_output_format.set(e.value()),
+                                option { value: "", "默认（text）" }
+                                option { value: "text", "text" }
+                                option { value: "json", "json" }
+                                if ext_protocol() == "claude_code_cli" || ext_protocol() == "workbuddy_code_cli" {
+                                    option { value: "stream-json", "stream-json" }
+                                }
+                            }
+                        }
+                        div { class: "form-control w-full md:col-span-2",
+                            label { class: "label",
+                                span { class: "label-text font-medium", "额外可访问目录（每行一个）" }
+                            }
+                            textarea { class: "textarea textarea-bordered w-full", rows: 2,
+                                value: "{ext_add_dirs_str}",
+                                oninput: move |e| ext_add_dirs_str.set(e.value()),
+                                placeholder: "/path/to/extra/dir" }
+                        }
+                    }
+
+                    // Codex / Trae 族：沙箱 + 审批 + 非 Git 仓库
+                    if ext_protocol() == "codex_cli" || ext_protocol() == "trae_cli" {
+                        div { class: "grid grid-cols-1 md:grid-cols-2 gap-3",
+                            div { class: "form-control w-full",
+                                label { class: "label",
+                                    span { class: "label-text font-medium", "沙箱策略" }
+                                }
+                                select { class: "select select-bordered w-full", value: "{ext_sandbox}",
+                                    onchange: move |e| ext_sandbox.set(e.value()),
+                                    option { value: "", "默认" }
+                                    option { value: "read-only", "read-only" }
+                                    option { value: "workspace-write", "workspace-write" }
+                                    option { value: "danger-full-access", "danger-full-access" }
+                                }
+                            }
+                            div { class: "form-control w-full",
+                                label { class: "label",
+                                    span { class: "label-text font-medium", "审批策略" }
+                                }
+                                select { class: "select select-bordered w-full", value: "{ext_approval_policy}",
+                                    onchange: move |e| ext_approval_policy.set(e.value()),
+                                    option { value: "", "默认" }
+                                    option { value: "never", "never" }
+                                    option { value: "on-request", "on-request" }
+                                    option { value: "untrusted", "untrusted" }
+                                }
+                            }
+                            label { class: "label cursor-pointer justify-start gap-2",
+                                input { r#type: "checkbox", class: "checkbox checkbox-sm",
+                                    checked: ext_skip_git_repo_check(),
+                                    onchange: move |e| ext_skip_git_repo_check.set(e.checked()) }
+                                span { class: "label-text", "允许在非 Git 仓库运行" }
+                            }
+                        }
+                    }
+
+                    // Claude / WorkBuddy 族：权限模式 + 轮次 / 预算
+                    if ext_protocol() == "claude_code_cli" || ext_protocol() == "workbuddy_code_cli" {
+                        div { class: "grid grid-cols-1 md:grid-cols-2 gap-3",
+                            div { class: "form-control w-full",
+                                label { class: "label",
+                                    span { class: "label-text font-medium", "权限模式" }
+                                }
+                                select { class: "select select-bordered w-full", value: "{ext_permission_mode}",
+                                    onchange: move |e| ext_permission_mode.set(e.value()),
+                                    option { value: "", "默认" }
+                                    option { value: "default", "default" }
+                                    option { value: "acceptEdits", "acceptEdits" }
+                                    option { value: "auto", "auto" }
+                                    option { value: "dontAsk", "dontAsk" }
+                                    option { value: "plan", "plan" }
+                                    option { value: "bypassPermissions", "bypassPermissions" }
+                                }
+                            }
+                            div { class: "form-control w-full",
+                                label { class: "label",
+                                    span { class: "label-text font-medium", "最大轮次" }
+                                }
+                                input { class: "input input-bordered w-full", value: "{ext_max_turns}",
+                                    oninput: move |e| ext_max_turns.set(e.value()),
+                                    r#type: "number", placeholder: "如 20" }
+                            }
+                            div { class: "form-control w-full",
+                                label { class: "label",
+                                    span { class: "label-text font-medium", "预算上限（USD）" }
+                                }
+                                input { class: "input input-bordered w-full", value: "{ext_max_budget_usd}",
+                                    oninput: move |e| ext_max_budget_usd.set(e.value()),
+                                    r#type: "number", placeholder: "如 1.5" }
+                            }
+                        }
+                    }
+
+                    if ext_protocol() != "generic_cli" {
+                        label { class: "label cursor-pointer justify-start gap-2",
+                            input { r#type: "checkbox", class: "checkbox checkbox-sm",
+                                checked: ext_dangerously_skip_permissions(),
+                                onchange: move |e| ext_dangerously_skip_permissions.set(e.checked()) }
+                            span { class: "label-text", "跳过权限确认（高危，仅在隔离环境开启）" }
+                        }
                     }
                 }
 

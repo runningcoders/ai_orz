@@ -200,6 +200,8 @@ pub struct DefaultPromptBuilder {
     workspace_project: Option<String>,
     /// 本体词表注入视图（记忆图谱用词约定；None = 本体子系统未初始化，跳过注入）
     ontology_lexicon: Option<common::ontology::OntologyLexiconSummary>,
+    /// 外包模式：不注入指向内部工具（get_skill / read_file / shell 等）的操作引导
+    contract_mode: bool,
 }
 
 impl DefaultPromptBuilder {
@@ -208,22 +210,31 @@ impl DefaultPromptBuilder {
         Self::default()
     }
 
+    /// 切换外包模式（仅外部 Agent 的 FlatPromptBuilder 开启）
+    pub(crate) fn set_contract_mode(&mut self, on: bool) {
+        self.contract_mode = on;
+    }
+
     /// 技能是否为神经技能（tags 含 "neural"）
     fn is_neural_skill(skill: &SkillPo) -> bool {
         skill.parse_tags().iter().any(|t| t == NEURAL_TAG)
     }
 
-    /// 构建技能区块字符串
-    fn build_skills_section(title: &str, skills: &[&SkillPo]) -> String {
+    /// 构建技能区块字符串（外包模式只给方法论摘要，不提内部工具）
+    fn build_skills_section(&self, title: &str, skills: &[&SkillPo]) -> String {
         if skills.is_empty() {
             return String::new();
         }
-        let mut s = format!(
-            "【{}】（以下是技能索引摘要，需要某技能的完整内容时，用 get_skill 工具传入对应 id 即可读取全文；更新自己的副本用 update_skill。\
-             技能除根 skill.md 外还可能带脚本/模板等附件：用 list_skill_files 取到路径后，\
-             用 read_file 工具按需读、用 shell 工具按路径执行——附件内容不通过接口返回）\n",
-            title
-        );
+        let mut s = if self.contract_mode {
+            format!("【{}】（以下是技能索引摘要，仅供方法论参考）\n", title)
+        } else {
+            format!(
+                "【{}】（以下是技能索引摘要，需要某技能的完整内容时，用 get_skill 工具传入对应 id 即可读取全文；更新自己的副本用 update_skill。\
+                 技能除根 skill.md 外还可能带脚本/模板等附件：用 list_skill_files 取到路径后，\
+                 用 read_file 工具按需读、用 shell 工具按路径执行——附件内容不通过接口返回）\n",
+                title
+            )
+        };
         for skill in skills {
             s.push_str(&skill.to_prompt_summary());
             s.push('\n');
@@ -318,7 +329,7 @@ impl DefaultPromptBuilder {
     /// 这句把提醒从**信息区**挪到**决策点**。仅当有技能时拼装——没技能时提醒读技能
     /// 是无意义的噪声，还会让「请回复」的收尾格式分叉。
     fn skill_recall_nudge(&self) -> String {
-        if self.skills.is_empty() {
+        if self.contract_mode || self.skills.is_empty() {
             return String::new();
         }
         "\n\n【动手前 · 先看技能】上面技能区每条都标了「⚠️ 读全文的时机」：\
@@ -603,7 +614,7 @@ impl crate::models::prompt_builder::PromptBuilder for DefaultPromptBuilder {
         // 该 Agent 后续所有唤醒的 System 前缀缓存一起作废。按 name + id 排，
         // 兼作同一秒 updated_at 并列时的稳定 tie-break。
         neural_skills.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
-        result.push_str(&Self::build_skills_section("神经技能", &neural_skills));
+        result.push_str(&self.build_skills_section("神经技能", &neural_skills));
 
         // 已安装技能（其余全部）：**装了就进**，不再用 tags 二次匹配
         //
@@ -617,7 +628,7 @@ impl crate::models::prompt_builder::PromptBuilder for DefaultPromptBuilder {
             .filter(|s| !Self::is_neural_skill(s))
             .collect();
         installed_skills.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
-        result.push_str(&Self::build_skills_section("已安装技能", &installed_skills));
+        result.push_str(&self.build_skills_section("已安装技能", &installed_skills));
 
         result
     }

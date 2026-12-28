@@ -67,6 +67,32 @@ fn user_agent_data_dir_aligns_work_prefixed_source_paths_with_fs_write() {
 }
 
 #[test]
+fn external_agent_task_dir_nests_under_user_agent_private_root() {
+    let base = Path::new("/data/.ai_orz");
+    assert_eq!(
+        external_agent_task_dir(base, Some("u1"), "a1", "t9"),
+        PathBuf::from("/data/.ai_orz/users/u1/agents/a1/tasks/t9")
+    );
+    assert_eq!(
+        external_agent_task_inputs_dir(base, Some("u1"), "a1", "t9"),
+        PathBuf::from("/data/.ai_orz/users/u1/agents/a1/tasks/t9/inputs")
+    );
+    assert_eq!(
+        external_agent_task_dir(base, None, "a1", "t9"),
+        PathBuf::from("/data/.ai_orz/agents/a1/tasks/t9")
+    );
+    assert_eq!(
+        external_agent_task_dir(base, Some(""), "a1", "t9"),
+        PathBuf::from("/data/.ai_orz/agents/a1/tasks/t9")
+    );
+    // 路径穿越与分隔符一律清洗，不越出私有根
+    assert_eq!(
+        external_agent_task_dir(base, Some("u1"), "a1", "../../etc/passwd"),
+        PathBuf::from("/data/.ai_orz/users/u1/agents/a1/tasks/etc_passwd")
+    );
+}
+
+#[test]
 fn users_root_dir_is_users_under_base() {
     assert_eq!(
         users_root_dir(Path::new("/data/.ai_orz")),

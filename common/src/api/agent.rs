@@ -1,6 +1,8 @@
 //! Agent (AI智能体) related API request/response DTOs - shared between backend and frontend
 
-use crate::api::{PagedResult, PaginationParams, skill::SkillListItem, tool::ToolListItem};
+use crate::api::{
+    ExternalCliOptions, PagedResult, PaginationParams, skill::SkillListItem, tool::ToolListItem,
+};
 use crate::enums::{AgentRuntimeState, AgentStatus, ThinkingIntensity, VoiceStyle};
 use crate::models::{AgentStats, ModelCallStats};
 use ai_orz_macros::Params;
@@ -142,6 +144,9 @@ pub struct AgentCliConfig {
     /// 自定义 prompt 模板
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt_template: Option<String>,
+    /// 下游 CLI 归一化运行选项
+    #[serde(default)]
+    pub options: ExternalCliOptions,
 }
 
 // Agent 工具/技能全景已改为扁平去重列表（见 `GetAgentResponse.tool_list` /
@@ -262,6 +267,9 @@ pub struct GetAgentResponse {
     /// 外部 Agent 配置（仅 cli/remote 类型有值）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub external_config: Option<AgentExternalConfigInfo>,
+    /// 外部 Agent 下游协议（仅 cli/remote 类型有值；如 workbuddy_code_cli / a2a）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_protocol: Option<String>,
     /// 运行时配置（思考轮次 / 超时等可调参数）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub runtime_config: Option<AgentRuntimeConfigInfo>,

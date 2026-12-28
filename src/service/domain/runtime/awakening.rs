@@ -252,7 +252,7 @@ pub(super) async fn mount_ontology_lexicon(
 /// 视觉 part 在这里一次性解析，共用同一张 4 张上限的白名单。返回的第三项是
 /// 「仅注入消息贡献的图像」，供 Phase 2 seed / 续跑追加去重合并（Phase 1 修订
 /// 可能已经把它们放进同一条多模态消息，重复追加会撑爆上限）。
-async fn resolve_message_resources(
+pub(crate) async fn resolve_message_resources(
     ctx: &RequestContext,
     message: &Message,
     extra_attachment_ids: &[String],
@@ -521,6 +521,11 @@ impl RuntimeAwakening for RuntimeDomainImpl {
         ctx: RequestContext,
         agent: &mut Agent,
     ) -> Result<RequestContext> {
+        // 外部 Agent 是独立外包个体，没有我们的大脑：不装配 Brain、不进思考循环
+        if agent.po.kind.is_external() {
+            return Ok(ctx);
+        }
+
         // 幂等：brain 已装配则直接返回原 ctx（无需再 enrich provider 字段）
         if agent.brain.is_some() {
             return Ok(ctx);
@@ -562,9 +567,8 @@ impl RuntimeAwakening for RuntimeDomainImpl {
         crate::log_info!(
             &ctx,
             "wake_agent_brain",
-            "brain woken, agent_id={}, kind={:?}, model_provider={}",
+            "brain woken, agent_id={}, model_provider={}",
             agent.po.id,
-            brain.kind,
             brain
                 .model_provider
                 .as_ref()
@@ -592,6 +596,15 @@ impl RuntimeAwakening for RuntimeDomainImpl {
         message: &Message,
         options: &ThinkingOptions,
     ) -> Result<AwakeningResult> {
+        // 主循环分流：外部 Agent 一次性派单（组织 prompt → 派单 → 组织响应），
+        // 不进 Brain / think_loop / 小脑 / 工具循环。
+        if agent.po.kind.is_external() {
+            return super::external_dispatch::run_external_dispatch(
+                self, ctx, agent, message, options,
+            )
+            .await;
+        }
+
         let turn = super::lifecycle::LifecycleTurn::new(ctx, ThinkingScene::Awaken)
             .with_agent(agent.clone())
             .with_message(message.clone())

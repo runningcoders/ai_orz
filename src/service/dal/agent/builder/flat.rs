@@ -172,6 +172,8 @@ impl crate::models::prompt_builder::PromptBuilder for FlatPromptBuilder {
                 // A2A Remote 暂无模板配置，走缺省拼接
                 crate::models::agent::ExternalAgentConfig::Remote { .. } => None,
             });
+        // 外包模式：外部 Agent 不共享我们的工具面，裁掉指向内部工具的引导
+        self.inner.set_contract_mode(true);
         self.inner.system_prompt(agent);
     }
 

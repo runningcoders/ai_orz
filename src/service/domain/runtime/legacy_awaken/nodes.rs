@@ -562,11 +562,8 @@ impl ThinkNode for PrepareNode {
         // 新输入只允许在尾部追加：读取即清空，避免 compact→prepare / rethink 重复渲染。
         let (resume_append, pending) = input.runtime().inbox_take_resume_append_and_pending();
 
-        // 外部 Agent（Cli / Remote）走 `FlatPromptBuilder`：初始消息会被压成**单条**
-        // user，而 `BrainDal::think` 的 Cli/Remote 分支只取最后一条 user
-        // (`extract_last_user_prompt`)。追加 assistant + 执行段后，base 原文会落在
-        // 倒数第二条 user 上、被整块丢弃（人设、当前消息、消息链全丢）。它们也没有
-        // provider 级 prompt cache，追加化收益为零，因此统一退回重建，保持既有行为。
+        // 仅内部 Agent 走续跑追加；外部 Agent 已在 awakening 分流到一次性派单，
+        // 不会进入本装配路径，这里只保留类型门禁。
         let append_ok = matches!(input.agent().po.kind, common::enums::AgentKind::Local);
         // seed 读取即清空：即使外部 Agent 不用，也必须消费掉，避免后续 rethink
         // 拿到与当前装配不一致的旧快照

@@ -1,16 +1,13 @@
-//! Codex / CLI Agent DAL
+//! ExternalAgentDal —— 外部 Agent 的 DAL 入口
 //!
-//! 派生自 AgentDal，专门管理 Cli 类型外部 Agent。
-//! 通过委托模式复用 AgentDal 的所有管理操作，仅在有差异化需求时重写对应方法。
+//! 组织管理与普通 Agent 共用 [`AgentDal`]（委托复用）；差异集中在两处：
+//! 1. `prompt_builder()` 返回 [`ExternalPromptBuilder`]：独立拼装外包任务书，
+//!    一次性给足人设 / 项目 / 任务完整要求 / 消息 / 记忆 / 知识与明确路径，
+//!    不复用内部 Builder 的「索引 + 工具引导」；
+//! 2. `session()` 返回 `ExternalSessionDao`（`dao/agent_runtime`）：表达一次性派单
+//!    出站会话，协议转换下沉 `pkg::external_agent`。
 //!
-//! 设计原则：每类 Agent Dal 配套自己的 PromptBuilder。
-//!
-//! Cli Agent 不支持 OpenAI Chat 协议的角色分离，也不支持 function calling，
-//! 因此配套 `FlatPromptBuilder`：把 System + User 合成为单条纯文本提示词，
-//! 并按 `ExternalAgentConfig::Cli.prompt_template` 适配具体 CLI 的推荐格式。
-//!
-//! 若后续某个 CLI（如 codex / claude / aider）需要完全定制的拼装规则，
-//! 在此实现 `CliPromptBuilder` 并重写 `prompt_builder()` 即可，扩展点已保留。
+//! 外部 Agent 不装配 `Brain`、不参与 `run_think_loop`、不共享我们的工具面。
 
 use crate::models::agent::Agent;
 use crate::models::brain::Brain;
@@ -21,24 +18,31 @@ use common::error::Result;
 use common::models::{AgentStats, ModelCallStats, StatsFetchOptions};
 use std::sync::Arc;
 
-use super::{AgentDal, AgentFetchOptions, FlatPromptBuilder};
+use super::{AgentDal, AgentFetchOptions, ExternalPromptBuilder};
+use crate::service::dao::agent_runtime::ExternalSessionDao;
 
-/// Codex / CLI Agent DAL
-///
-/// 委托 Arc<dyn AgentDal> 实现所有管理操作。
-/// `prompt_builder` 重写为 `FlatPromptBuilder`，保证 System 人设不丢。
-pub struct CodexAgentDal {
+/// 外部 Agent 派生 Dal
+pub struct ExternalAgentDal {
     base: Arc<dyn AgentDal>,
+    session: ExternalSessionDao,
 }
 
-impl CodexAgentDal {
+impl ExternalAgentDal {
     pub fn new(base: Arc<dyn AgentDal>) -> Self {
-        Self { base }
+        Self {
+            base,
+            session: ExternalSessionDao::new(),
+        }
+    }
+
+    /// 取一次性派单出站会话 DAO
+    pub fn session(&self) -> &ExternalSessionDao {
+        &self.session
     }
 }
 
 #[async_trait::async_trait]
-impl AgentDal for CodexAgentDal {
+impl AgentDal for ExternalAgentDal {
     async fn create(&self, ctx: RequestContext, agent: &Agent) -> Result<()> {
         self.base.create(ctx, agent).await
     }
@@ -119,11 +123,8 @@ impl AgentDal for CodexAgentDal {
         self.base.rebuild_vectors(ctx, progress, mode).await
     }
 
-    /// Cli Agent 配套扁平化 Builder
-    ///
-    /// 不走 trait 默认的 `DefaultPromptBuilder`——那会产出 `[System, User]` 角色分离
-    /// 结构，而 `BrainDal::think` 的 Cli 分支只取最后一条 User，人设和技能会整块丢失。
+    /// 外包模式：独立任务书构建器（全量上下文 + 目录契约，无内部工具引导）
     fn prompt_builder(&self) -> Box<dyn crate::models::prompt_builder::PromptBuilder> {
-        Box::new(FlatPromptBuilder::new())
+        Box::new(ExternalPromptBuilder::new())
     }
 }

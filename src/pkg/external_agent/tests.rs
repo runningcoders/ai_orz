@@ -1,0 +1,52 @@
+use super::*;
+use common::enums::ExternalAgentProtocol;
+
+fn cli_config(command: &str) -> ExternalAgentConfig {
+    ExternalAgentConfig::Cli {
+        command: command.to_string(),
+        args: vec![],
+        work_dir: "/tmp".to_string(),
+        env: vec![],
+        timeout_secs: 10,
+        prompt_template: None,
+        options: Default::default(),
+    }
+}
+
+#[test]
+fn factory_maps_all_protocols() {
+    let cases = [
+        (ExternalAgentProtocol::GenericCli, "generic_cli"),
+        (ExternalAgentProtocol::CodexCli, "codex_cli"),
+        (ExternalAgentProtocol::ClaudeCodeCli, "claude_code_cli"),
+        (
+            ExternalAgentProtocol::WorkBuddyCodeCli,
+            "workbuddy_code_cli",
+        ),
+        (ExternalAgentProtocol::TraeCli, "trae_cli"),
+        (ExternalAgentProtocol::A2a, "a2a"),
+    ];
+    for (protocol, tag) in cases {
+        assert_eq!(external_agent_provider(protocol).protocol_tag(), tag);
+    }
+}
+
+#[tokio::test]
+async fn generic_cli_dispatch_returns_stdout_text() {
+    let client = reqwest::Client::new();
+    let output = external_agent_provider(ExternalAgentProtocol::GenericCli)
+        .dispatch(&client, "test-agent", "任务书", &cli_config("cat"))
+        .await
+        .unwrap();
+    assert_eq!(output, "任务书");
+}
+
+#[test]
+fn provider_build_invocation_uses_vendor_protocol() {
+    let inv = external_agent_provider(ExternalAgentProtocol::WorkBuddyCodeCli)
+        .build_invocation(&cli_config("codebuddy"), "外部任务书")
+        .unwrap();
+    assert_eq!(inv.stdin, None);
+    assert!(inv.args.contains(&"外部任务书".to_string()));
+    assert!(inv.args.contains(&"-y".to_string()));
+}

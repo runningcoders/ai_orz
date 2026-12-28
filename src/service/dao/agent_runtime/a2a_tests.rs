@@ -7,7 +7,14 @@
 //! 拆分命令见 `tools/split_inline_tests.py`。
 
 use super::*;
-use serde_json::json;
+use crate::pkg::external_agent::a2a::next_request_id;
+use crate::pkg::external_agent::a2a_parse::{
+    extract_text_from_task_result, parse_send_message_result,
+};
+use common::api::a2a::{
+    A2aMessage, A2aMessageRole, A2aPart, A2aSendMessageParams, JsonRpcRequest, JsonRpcResponse,
+};
+use serde_json::{Value, json};
 
 #[test]
 fn test_extract_text_from_task_result_simple() {

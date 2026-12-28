@@ -1,0 +1,414 @@
+//! 各下游 CLI 的协议参数拼装（纯函数）
+//!
+//! 外部 Agent 的「协议」本质是：把统一任务书 + [`ExternalCliOptions`] 翻译成
+//! 下游的 argv / stdin / env，再把下游 stdout 翻译成交付文本。全部为纯函数，
+//! 可无子进程单测。
+//!
+//! 默认实现 = 通用 stdin→stdout 纯文本；各厂商只 override 差异方法。
+
+use super::cli::CliInvocation;
+use crate::models::agent::ExternalAgentConfig;
+use common::api::ExternalCliOptions;
+use common::error::{Result, err};
+use serde_json::Value;
+
+/// 通用 CLI：stdin 传 prompt，args 原样，stdout 纯文本即结果
+pub fn default_invocation(config: &ExternalAgentConfig, prompt: &str) -> Result<CliInvocation> {
+    let ExternalAgentConfig::Cli {
+        command,
+        args,
+        work_dir,
+        env,
+        timeout_secs,
+        prompt_template: _,
+        options: _,
+    } = config
+    else {
+        return Err(err!(InvalidRequest, "expected CLI external config"));
+    };
+    // prompt_template 统一由 ExternalPromptBuilder 应用；协议层只做 argv/stdin 翻译
+    Ok(CliInvocation {
+        program: command.clone(),
+        args: args.clone(),
+        stdin: Some(prompt.to_string()),
+        work_dir: work_dir.clone(),
+        env: env.clone(),
+        timeout_secs: *timeout_secs,
+        prompt_file: None,
+    })
+}
+
+/// 构造 argv-prompt 型调用（WorkBuddy / Trae 等把任务书放命令行参数）
+///
+/// 任务书超过单条 argv 安全上限时落盘为文件，argv 只传「先读取该文件」的短指令，
+/// 避免 `E2BIG`；完整任务书与绝对路径索引仍留在文件里，派单结束后由 `run_cli` 清理。
+pub fn argv_invocation(
+    config: &ExternalAgentConfig,
+    prompt: &str,
+    prefix_args: &[String],
+) -> Result<CliInvocation> {
+    let base = default_invocation(config, prompt)?;
+    let (prompt_arg, prompt_file) = if prompt.len() > MAX_ARGV_PROMPT_BYTES {
+        let path = spill_argv_prompt(prompt, &base.work_dir)?;
+        let arg = format!(
+            "请先读取以下任务书文件并按其中全部要求执行（文件内含完整任务要求与绝对路径）：{}",
+            path.display()
+        );
+        (arg, Some(path))
+    } else {
+        (prompt.to_string(), None)
+    };
+    let mut args = prefix_args.to_vec();
+    args.push(prompt_arg);
+    args.extend(base.args);
+    Ok(CliInvocation {
+        args,
+        stdin: None,
+        prompt_file,
+        ..base
+    })
+}
+
+/// 单条 argv 的安全上限（保守取 64KB，避开 Linux MAX_ARG_STRLEN=128KB / macOS ARG_MAX）
+const MAX_ARGV_PROMPT_BYTES: usize = 64 * 1024;
+
+/// 把过长任务书落盘，返回临时文件路径（由调用方包装为短 argv 指令）
+fn spill_argv_prompt(prompt: &str, work_dir: &str) -> Result<std::path::PathBuf> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let file_name = format!(
+        "ai_orz_external_prompt_{}_{}.txt",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    );
+    let mut path = std::path::PathBuf::from(work_dir);
+    if path.as_os_str().is_empty() || std::fs::create_dir_all(&path).is_err() {
+        path = std::env::temp_dir();
+    }
+    let path = path.join(file_name);
+    std::fs::write(&path, prompt).map_err(|e| {
+        err!(
+            Internal,
+            "failed to spill oversized prompt to {}: {}",
+            path.display(),
+            e
+        )
+    })?;
+    Ok(path)
+}
+
+/// 把任意字符串编码为 TOML 基本字符串（防 `-c` 参数注入；拒绝控制字符）
+fn toml_string_value(raw: &str) -> Option<String> {
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('"');
+    for c in raw.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if c.is_control() => return None,
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    Some(out)
+}
+
+/// 下游 CLI 家族：同一家族的选项翻译口径一致
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CliFlavor {
+    Codex,
+    Claude,
+    WorkBuddy,
+    Trae,
+}
+
+/// 按协议把 [`ExternalCliOptions`] 翻译成 argv / env
+///
+/// 集中在一处映射，避免四家 CLI 各写一遍；用户显式配置的 `env` 优先级最高。
+/// 外包必须能写入任务目录交付产物：Codex / Claude 未显式配置写权限时补最小权限。
+/// Trae 仅透传已验证的 `-m` / `-c` / `-s` / `--json` / `--skip-git-repo-check`。
+fn push_cli_options(
+    flavor: CliFlavor,
+    args: &mut Vec<String>,
+    env: &mut Vec<(String, String)>,
+    options: &ExternalCliOptions,
+) {
+    let mut set_env = |key: &str, value: &str| {
+        if !env.iter().any(|(k, _)| k == key) {
+            env.push((key.to_string(), value.to_string()));
+        }
+    };
+    let bypass = options.dangerously_skip_permissions == Some(true);
+
+    if let Some(model) = non_empty(options.model.as_deref()) {
+        match flavor {
+            CliFlavor::Codex | CliFlavor::Trae => {
+                args.push("-m".into());
+                args.push(model.to_string());
+            }
+            CliFlavor::Claude | CliFlavor::WorkBuddy => {
+                args.push("--model".into());
+                args.push(model.to_string());
+            }
+        }
+    }
+
+    if let Some(effort) = non_empty(options.reasoning_effort.as_deref()) {
+        match flavor {
+            // Codex / Trae 的 -c 按 TOML 解析（直接 argv，不经 shell），字符串值需合法引号
+            CliFlavor::Codex | CliFlavor::Trae => {
+                if let Some(value) = toml_string_value(effort) {
+                    args.push("-c".into());
+                    args.push(format!("model_reasoning_effort={value}"));
+                }
+            }
+            CliFlavor::Claude => {
+                args.push("--effort".into());
+                args.push(effort.to_string());
+            }
+            CliFlavor::WorkBuddy => set_env("CODEBUDDY_CODE_EFFORT_LEVEL", effort),
+        }
+    }
+
+    let permission_mode = non_empty(options.permission_mode.as_deref())
+        .or_else(|| (flavor == CliFlavor::Claude && !bypass).then_some("acceptEdits"));
+    if let Some(mode) = permission_mode
+        && matches!(flavor, CliFlavor::Claude | CliFlavor::WorkBuddy)
+    {
+        args.push("--permission-mode".into());
+        args.push(mode.to_string());
+    }
+
+    let sandbox = non_empty(options.sandbox.as_deref())
+        .or_else(|| (flavor == CliFlavor::Codex && !bypass).then_some("workspace-write"));
+    if let Some(sandbox) = sandbox {
+        match flavor {
+            CliFlavor::Codex | CliFlavor::Trae => {
+                args.push("-s".into());
+                args.push(sandbox.to_string());
+            }
+            // WorkBuddy 的 --sandbox 是布尔开关，无三档
+            CliFlavor::WorkBuddy => {
+                if !matches!(sandbox, "off" | "false" | "none") {
+                    args.push("--sandbox".into());
+                }
+            }
+            CliFlavor::Claude => {}
+        }
+    }
+
+    if let Some(policy) = non_empty(options.approval_policy.as_deref())
+        && flavor == CliFlavor::Codex
+    {
+        args.push("-a".into());
+        args.push(policy.to_string());
+    }
+
+    if let Some(format) = non_empty(options.output_format.as_deref()) {
+        match flavor {
+            CliFlavor::Codex | CliFlavor::Trae => {
+                if format != "text" {
+                    args.push("--json".into());
+                }
+            }
+            CliFlavor::Claude | CliFlavor::WorkBuddy => {
+                args.push("--output-format".into());
+                args.push(format.to_string());
+            }
+        }
+    }
+
+    if let Some(max_turns) = options.max_turns
+        && matches!(flavor, CliFlavor::Claude | CliFlavor::WorkBuddy)
+    {
+        args.push("--max-turns".into());
+        args.push(max_turns.to_string());
+    }
+
+    if let Some(budget) = options.max_budget_usd
+        && matches!(flavor, CliFlavor::Claude | CliFlavor::WorkBuddy)
+    {
+        args.push("--max-budget-usd".into());
+        args.push(budget.to_string());
+    }
+
+    if matches!(
+        flavor,
+        CliFlavor::Codex | CliFlavor::Claude | CliFlavor::WorkBuddy
+    ) {
+        for dir in options
+            .add_dirs
+            .iter()
+            .flatten()
+            .filter_map(|s| non_empty(Some(s)))
+        {
+            args.push("--add-dir".into());
+            args.push(dir.to_string());
+        }
+    }
+
+    if options.skip_git_repo_check == Some(true)
+        && matches!(flavor, CliFlavor::Codex | CliFlavor::Trae)
+    {
+        args.push("--skip-git-repo-check".into());
+    }
+
+    if bypass {
+        match flavor {
+            CliFlavor::Codex => args.push("--dangerously-bypass-approvals-and-sandbox".into()),
+            CliFlavor::Claude => args.push("--dangerously-skip-permissions".into()),
+            // WorkBuddy 前缀已固定 -y，Trae 未实测，均不重复追加
+            CliFlavor::WorkBuddy | CliFlavor::Trae => {}
+        }
+    }
+}
+
+fn non_empty(s: Option<&str>) -> Option<&str> {
+    s.map(str::trim).filter(|v| !v.is_empty())
+}
+
+/// 取 CLI 归一化选项（非 CLI 配置返回默认值）
+fn cli_options(config: &ExternalAgentConfig) -> ExternalCliOptions {
+    match config {
+        ExternalAgentConfig::Cli { options, .. } => (**options).clone(),
+        ExternalAgentConfig::Remote { .. } => ExternalCliOptions::default(),
+    }
+}
+
+/// 取某家 CLI 的选项参数与环境变量
+fn collect_options(
+    flavor: CliFlavor,
+    config: &ExternalAgentConfig,
+) -> (Vec<String>, Vec<(String, String)>) {
+    let mut args = Vec::new();
+    let mut env = Vec::new();
+    push_cli_options(flavor, &mut args, &mut env, &cli_options(config));
+    (args, env)
+}
+
+/// Codex CLI：`codex exec -` + stdin 任务书
+pub fn codex_invocation(config: &ExternalAgentConfig, prompt: &str) -> Result<CliInvocation> {
+    let mut base = default_invocation(config, prompt)?;
+    let (opt_args, opt_env) = collect_options(CliFlavor::Codex, config);
+    base.env.extend(opt_env);
+    let mut args = vec!["exec".to_string(), "-".to_string()];
+    args.extend(opt_args);
+    args.extend(std::mem::take(&mut base.args));
+    Ok(CliInvocation { args, ..base })
+}
+
+/// Claude Code CLI：`claude -p --output-format text` + stdin 任务书
+pub fn claude_code_invocation(config: &ExternalAgentConfig, prompt: &str) -> Result<CliInvocation> {
+    let mut base = default_invocation(config, prompt)?;
+    let (opt_args, opt_env) = collect_options(CliFlavor::Claude, config);
+    base.env.extend(opt_env);
+    let mut args = vec!["-p".to_string()];
+    if cli_options(config).output_format.is_none() {
+        args.extend(["--output-format".to_string(), "text".to_string()]);
+    }
+    args.extend(opt_args);
+    args.extend(std::mem::take(&mut base.args));
+    Ok(CliInvocation { args, ..base })
+}
+
+/// WorkBuddy Code CLI：`codebuddy -p -y --output-format text <prompt>`
+///
+/// `-p` 非交互、`-y` 允许工具执行（官方 headless 模式必需），prompt 走 argv；
+/// stdin 不接管，避免下游把管道内容当成附加上下文。
+pub fn workbuddy_code_invocation(
+    config: &ExternalAgentConfig,
+    prompt: &str,
+) -> Result<CliInvocation> {
+    let mut prefix = vec!["-p".to_string(), "-y".to_string()];
+    if cli_options(config).output_format.is_none() {
+        prefix.extend(["--output-format".to_string(), "text".to_string()]);
+    }
+    let (opt_args, opt_env) = collect_options(CliFlavor::WorkBuddy, config);
+    prefix.extend(opt_args);
+    let mut inv = argv_invocation(config, prompt, &prefix)?;
+    inv.env.extend(opt_env);
+    Ok(inv)
+}
+
+/// Trae CLI：`traecli exec --skip-git-repo-check <prompt>`
+pub fn trae_invocation(config: &ExternalAgentConfig, prompt: &str) -> Result<CliInvocation> {
+    let mut prefix = vec!["exec".to_string(), "--skip-git-repo-check".to_string()];
+    let (opt_args, opt_env) = collect_options(CliFlavor::Trae, config);
+    prefix.extend(opt_args);
+    let mut inv = argv_invocation(config, prompt, &prefix)?;
+    inv.env.extend(opt_env);
+    Ok(inv)
+}
+
+/// 按输出格式解析下游 stdout
+///
+/// `text` 原样去首尾空白；`json` / `stream-json` 提取最终交付文本
+/// （兼容 Claude/CodeBuddy 单对象、以及 Codex/Trae 的 JSONL 事件流）。
+pub fn parse_cli_output(stdout: &str, config: &ExternalAgentConfig) -> Result<String> {
+    let trimmed = stdout.trim();
+    let format = cli_options(config)
+        .output_format
+        .unwrap_or_else(|| "text".to_string());
+    if format == "text" || format.is_empty() {
+        return Ok(trimmed.to_string());
+    }
+    parse_structured_output(trimmed)
+}
+
+/// 从 JSON 或 JSONL 事件流中提取最终文本
+fn parse_structured_output(stdout: &str) -> Result<String> {
+    if let Ok(value) = serde_json::from_str::<Value>(stdout)
+        && let Some(text) = extract_final_text(&value)
+    {
+        return Ok(text);
+    }
+    let mut last: Option<String> = None;
+    for line in stdout.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if let Ok(value) = serde_json::from_str::<Value>(line)
+            && let Some(text) = extract_final_text(&value)
+        {
+            last = Some(text);
+        }
+    }
+    last.ok_or_else(|| {
+        err!(
+            Internal,
+            "CLI structured output has no text result: {}",
+            stdout.chars().take(500).collect::<String>()
+        )
+    })
+}
+
+/// 从单个 JSON 对象/事件中抽取交付文本
+fn extract_final_text(value: &Value) -> Option<String> {
+    for key in ["result", "content", "output", "text"] {
+        if let Some(text) = value.get(key).and_then(Value::as_str)
+            && !text.trim().is_empty()
+        {
+            return Some(text.trim().to_string());
+        }
+    }
+    // Codex / Trae JSONL：item.completed 的 agent_message 事件
+    if let Some(item) = value.get("item") {
+        let is_message = item
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|t| t == "agent_message");
+        if is_message
+            && let Some(text) = item.get("text").and_then(Value::as_str)
+            && !text.trim().is_empty()
+        {
+            return Some(text.trim().to_string());
+        }
+    }
+    None
+}
+
+/// 从 Trae `--json` 输出中提取最终文本（兼容单 JSON 与 JSONL 事件流）
+pub fn parse_trae_json_output(stdout: &str) -> Result<String> {
+    parse_structured_output(stdout.trim())
+}
+
+#[cfg(test)]
+#[path = "presets_tests.rs"]
+mod tests;

@@ -50,6 +50,7 @@ fn update_agent_status_response_uses_agent_detail_contract() {
         ear_provider_id: None,
         mouth_provider_id: None,
         external_config: None,
+        external_protocol: None,
         runtime_config: None,
         status: AgentStatus::PendingOnboard as i32,
         created_at: 1,

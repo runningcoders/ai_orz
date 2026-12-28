@@ -1,30 +1,22 @@
 //! A2A (Agent-to-Agent) v1.0 Protocol Runtime DAO
 //!
-//! 通过 HTTP JSON-RPC 2.0 调用支持 A2A v1.0 的远程 Agent。
-//! 核心方法：SendMessage（发送任务并等待结果）、GetTask（拉取任务状态）。
+//! 纯协议实现下沉 `pkg::external_agent::a2a`；本模块保留 Runtime DAO 适配
+//! 与跨组织联邦调用编排（签名 / 任务令牌 / 轮询）。
 
-use async_trait::async_trait;
-use common::api::a2a::{
-    A2aMessage, A2aMessageRole, A2aPart, A2aSendMessageParams, A2aSendMessageResponse, A2aTask,
-    A2aTaskState, GetTaskParams, HEADER_A2A_VERSION, JsonRpcRequest, JsonRpcResponse,
-    PROTOCOL_VERSION, methods,
-};
-use common::error::{Result, err};
-use reqwest::Client;
-use serde_json::Value;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-use super::AgentRuntimeDao;
 use crate::models::agent::AgentPo;
 use crate::pkg::RequestContext;
+use async_trait::async_trait;
+use common::api::a2a::{A2aTask, A2aTaskState, GetTaskParams, methods};
+use common::error::{Result, err};
+use reqwest::Client;
 
-/// JSON-RPC 请求 ID 生成器（单调递增）
-static REQUEST_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
+pub(crate) use crate::pkg::external_agent::a2a::{build_send_message_params, call_a2a_jsonrpc};
+pub use crate::pkg::external_agent::a2a::{execute_a2a_send, fetch_a2a_task};
+pub(crate) use crate::pkg::external_agent::a2a_parse::{
+    extract_text_from_task_result, parse_send_message_result,
+};
 
-fn next_request_id() -> Value {
-    let id = REQUEST_ID_COUNTER.fetch_add(1, Ordering::SeqCst);
-    Value::Number(id.into())
-}
+use super::AgentRuntimeDao;
 
 /// A2A 远程 Agent 执行配置
 #[derive(Debug, Clone)]
@@ -99,233 +91,6 @@ impl AgentRuntimeDao for A2aRuntimeDao {
     }
 }
 
-/// 通用 A2A v1.0 JSON-RPC 调用
-///
-/// `auth_token`：第三方 A2A 服务端的 Bearer 凭证（可选）；
-/// `federation_signing_key`：本端联邦私钥（可选，提供则携带每请求 Ed25519 签名头，
-/// 调用 ai_orz 节点时必传——S2 起入站验签 fail-closed，无回退路径）。
-#[allow(clippy::too_many_arguments)]
-async fn call_a2a_jsonrpc(
-    http: &Client,
-    endpoint: &str,
-    auth_token: &Option<String>,
-    federation_signing_key: Option<&str>,
-    extra_header: Option<(&str, &str)>,
-    method: &str,
-    params: Value,
-    context: &str,
-) -> Result<Value> {
-    let request = JsonRpcRequest {
-        jsonrpc: "2.0".to_string(),
-        method: method.to_string(),
-        params,
-        id: next_request_id(),
-    };
-    let body = serde_json::to_vec(&request).map_err(|e| {
-        err!(
-            Internal,
-            "{}: failed to serialize JSON-RPC request: {}",
-            context,
-            e
-        )
-    })?;
-
-    let mut req_builder = http
-        .post(endpoint)
-        .header("Content-Type", "application/json")
-        .header(HEADER_A2A_VERSION, PROTOCOL_VERSION);
-
-    if let Some(signing_key) = federation_signing_key {
-        let path = crate::pkg::url_util::path_and_query(endpoint).ok_or_else(|| {
-            err!(
-                Internal,
-                "{}: 无法解析 A2A 端点 path: {}",
-                context,
-                endpoint
-            )
-        })?;
-        let signed =
-            crate::pkg::crypto::did::sign_federation_request(signing_key, "POST", path, &body)?;
-        req_builder = req_builder
-            .header(
-                common::constants::http_header::FEDERATION_KEY_ID,
-                &signed.key_id,
-            )
-            .header(
-                common::constants::http_header::FEDERATION_TIMESTAMP,
-                signed.timestamp.to_string(),
-            )
-            .header(
-                common::constants::http_header::FEDERATION_NONCE,
-                signed.nonce,
-            )
-            .header(
-                common::constants::http_header::FEDERATION_SIGNATURE,
-                signed.signature,
-            );
-    }
-    if let Some(token) = auth_token {
-        req_builder = req_builder.bearer_auth(token);
-    }
-    if let Some((name, value)) = extra_header {
-        req_builder = req_builder.header(name, value);
-    }
-
-    let response = req_builder
-        .body(body)
-        .send()
-        .await
-        .map_err(|e| err!(Internal, "{}: A2A HTTP request failed: {}", context, e))?;
-
-    if !response.status().is_success() {
-        let status = response.status();
-        let body = response.text().await.unwrap_or_default();
-        return Err(err!(
-            Internal,
-            "{}: A2A HTTP error {}: {}",
-            context,
-            status,
-            body
-        ));
-    }
-
-    let rpc_response: JsonRpcResponse = response.json().await.map_err(|e| {
-        err!(
-            Internal,
-            "{}: failed to parse A2A JSON-RPC response: {}",
-            context,
-            e
-        )
-    })?;
-
-    if let Some(rpc_error) = rpc_response.error {
-        return Err(err!(
-            Internal,
-            "{}: A2A JSON-RPC error {}: {}",
-            context,
-            rpc_error.code,
-            rpc_error.message
-        ));
-    }
-
-    Ok(rpc_response.result.unwrap_or_default())
-}
-
-/// 构造 v1.0 SendMessage 参数
-fn build_send_message_params(prompt: &str, metadata: Option<Value>) -> A2aSendMessageParams {
-    let message = A2aMessage {
-        message_id: common::id::A2aTaskId::generate().to_string(),
-        role: A2aMessageRole::User,
-        parts: vec![A2aPart::text(prompt)],
-        context_id: None,
-        task_id: None,
-        metadata: None,
-        extensions: vec![],
-        reference_task_ids: vec![],
-    };
-    A2aSendMessageParams {
-        message,
-        configuration: None,
-        metadata,
-        tenant: None,
-    }
-}
-
-/// 执行 A2A SendMessage 调用
-pub async fn execute_a2a_send(
-    http: &Client,
-    agent_id: &str,
-    endpoint: &str,
-    auth_token: &Option<String>,
-    prompt: &str,
-) -> Result<String> {
-    let params = build_send_message_params(prompt, None);
-    let params_value = serde_json::to_value(&params).map_err(|e| {
-        err!(
-            Internal,
-            "Agent {}: failed to serialize params: {}",
-            agent_id,
-            e
-        )
-    })?;
-
-    let context = format!("Agent {}", agent_id);
-    let result = call_a2a_jsonrpc(
-        http,
-        endpoint,
-        auth_token,
-        None,
-        None,
-        methods::SEND_MESSAGE,
-        params_value,
-        &context,
-    )
-    .await?;
-
-    let (text, _) = parse_send_message_result(&result);
-    text.ok_or_else(|| {
-        err!(
-            Internal,
-            "Agent {}: A2A response has no text content: {}",
-            agent_id,
-            result
-        )
-    })
-}
-
-/// 执行 A2A GetTask 调用，获取远程任务状态
-pub async fn fetch_a2a_task(
-    http: &Client,
-    endpoint: &str,
-    auth_token: &Option<String>,
-    remote_task_id: &str,
-) -> Result<A2aTask> {
-    let params = GetTaskParams {
-        id: remote_task_id.to_string(),
-        history_length: None,
-        metadata: None,
-    };
-
-    let params_value = serde_json::to_value(&params).map_err(|e| {
-        err!(
-            Internal,
-            "Task {}: failed to serialize params: {}",
-            remote_task_id,
-            e
-        )
-    })?;
-
-    let context = format!("Task {}", remote_task_id);
-    let result = call_a2a_jsonrpc(
-        http,
-        endpoint,
-        auth_token,
-        None,
-        None,
-        methods::GET_TASK,
-        params_value,
-        &context,
-    )
-    .await?;
-
-    serde_json::from_value(result).map_err(|e| {
-        err!(
-            Internal,
-            "Task {}: failed to parse A2aTask: {}",
-            remote_task_id,
-            e
-        )
-    })
-}
-
-/// 跨组织联邦 Agent 调用（P4）：SendMessage → 轮询 GetTask 直到终态
-///
-/// 与 [`execute_a2a_send`] 的区别：
-/// - 每请求携带本端 Ed25519 签名头（S2 联邦鉴权，对端 fail-closed 验签）
-/// - 携带 `X-Federation-Caller` 声明头（R3 计量：对端日志带 org 维度）
-/// - SendMessage 时用本端私钥**自签发短期任务令牌**随 payload 下发
-/// - ai_orz 节点的 SendMessage 是异步提交（返回 working、无 assistant 文本），
-///   需轮询 GetTask 直到终态；若 send 响应已带文本且终态，首次检查即返回
 pub async fn execute_federated_agent_call(
     http: &Client,
     agent_id: &str,
@@ -462,67 +227,6 @@ pub async fn execute_federated_agent_call(
         task = serde_json::from_value(result)
             .map_err(|e| err!(Internal, "{}: failed to parse A2aTask: {}", context, e))?;
     }
-}
-
-/// 从 A2A v1.0 Task 结果中提取文本内容
-///
-/// v1.0 规定任务结果以 Artifact 交付；兼容把结果放在 ROLE_AGENT 历史消息中的实现。
-pub(crate) fn extract_text_from_task_result(result: &Value) -> Option<String> {
-    let task: A2aTask = serde_json::from_value(result.clone()).ok()?;
-    let mut texts: Vec<&str> = task
-        .artifacts
-        .iter()
-        .flat_map(|a| a.parts.iter().filter_map(A2aPart::as_text))
-        .collect();
-    if texts.is_empty() {
-        texts = task
-            .history
-            .iter()
-            .filter(|m| m.role == A2aMessageRole::Agent)
-            .flat_map(|m| m.parts.iter().filter_map(A2aPart::as_text))
-            .collect();
-    }
-    (!texts.is_empty()).then(|| texts.join("\n"))
-}
-
-/// 从 SendMessage 的 result 提取文本与 Task（供后续 GetTask 轮询）
-///
-/// 规范 result 为 A2aSendMessageResponse（`{"task": ...}` 或 `{"message": ...}`）；
-/// 同时兼容非标准裸 Task / 裸 Message 响应。
-fn parse_send_message_result(result: &Value) -> (Option<String>, Option<A2aTask>) {
-    if let Ok(resp) = serde_json::from_value::<A2aSendMessageResponse>(result.clone())
-        && (resp.task.is_some() || resp.message.is_some())
-    {
-        if let Some(task) = resp.task {
-            let text = serde_json::to_value(&task)
-                .ok()
-                .and_then(|v| extract_text_from_task_result(&v));
-            return (text, Some(task));
-        }
-        if let Some(msg) = resp.message {
-            let text = extract_text_from_message(&msg);
-            return ((!text.is_empty()).then_some(text), None);
-        }
-    }
-    if let Ok(task) = serde_json::from_value::<A2aTask>(result.clone()) {
-        let text = serde_json::to_value(&task)
-            .ok()
-            .and_then(|v| extract_text_from_task_result(&v));
-        return (text, Some(task));
-    }
-    if let Ok(msg) = serde_json::from_value::<A2aMessage>(result.clone()) {
-        let text = extract_text_from_message(&msg);
-        return ((!text.is_empty()).then_some(text), None);
-    }
-    (None, None)
-}
-
-fn extract_text_from_message(msg: &A2aMessage) -> String {
-    msg.parts
-        .iter()
-        .filter_map(A2aPart::as_text)
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 #[cfg(test)]

@@ -166,6 +166,7 @@ pub fn build_status_response(agent: &Agent) -> UpdateAgentStatusResponse {
                     env: _,
                     timeout_secs,
                     prompt_template,
+                    options,
                 }) => Some(AgentExternalConfigInfo {
                     cli: Some(AgentCliConfig {
                         command,
@@ -173,6 +174,7 @@ pub fn build_status_response(agent: &Agent) -> UpdateAgentStatusResponse {
                         work_dir,
                         timeout_secs,
                         prompt_template,
+                        options: *options,
                     }),
                     remote: None,
                 }),
@@ -248,6 +250,9 @@ pub fn build_status_response(agent: &Agent) -> UpdateAgentStatusResponse {
         ear_provider_id: agent.po.ear_provider_id.clone(),
         mouth_provider_id: agent.po.mouth_provider_id.clone(),
         external_config,
+        external_protocol: kind
+            .is_external()
+            .then(|| agent.po.external_protocol().to_string()),
         runtime_config,
         status: agent.po.status as i32,
         created_at: agent.po.created_at,

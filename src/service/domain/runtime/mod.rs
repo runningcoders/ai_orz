@@ -22,7 +22,7 @@ use crate::models::message::Message;
 use crate::models::prompt_builder::PromptBuilder;
 use crate::pkg::request_context::RequestContext;
 use crate::pkg::tool_tracing::logger::ToolCallLogger;
-use crate::service::dal::agent::{A2aAgentDal, AgentDal, CodexAgentDal};
+use crate::service::dal::agent::{AgentDal, ExternalAgentDal};
 use crate::service::dal::brain::BrainDal;
 use crate::service::dal::lark::LarkCredentialDal;
 use crate::service::dal::mcp_tool::McpToolDal;
@@ -642,6 +642,8 @@ pub(crate) mod chain_reply;
 // `pkg::tokens`（estimate_tokens / truncate_to_tokens）、`pkg::text_budget`（份额表）。
 // 本模块只保留压缩流程本身（拆分点、分流策略），不再自持算法。
 pub(crate) mod compaction;
+mod external_dispatch;
+mod external_workspace;
 mod graph_runtime;
 mod inbox;
 mod inbox_intent_shift;
@@ -727,10 +729,8 @@ pub(crate) struct RuntimeDomainImpl {
     tool_dal: Arc<dyn ToolDal>,
     mcp_tool_dal: Arc<dyn McpToolDal + Send + Sync>,
     agent_dal: Arc<dyn AgentDal>,
-    /// CLI 类型外部 Agent Dal（提供 CliPromptBuilder）
-    codex_agent_dal: Arc<CodexAgentDal>,
-    /// A2A 远程类型外部 Agent Dal（提供 RemotePromptBuilder）
-    a2a_agent_dal: Arc<A2aAgentDal>,
+    /// 外部 Agent Dal（统一派单会话 + 外包任务书 Builder）
+    external_agent_dal: Arc<ExternalAgentDal>,
     tool_call_logger: Arc<ToolCallLogger>,
     /// 用户 DAL（工具凭据编排取数：find_default_credential 生产路由，D17）
     user_dal: Arc<dyn UserDal + Send + Sync>,
@@ -749,8 +749,7 @@ impl std::fmt::Debug for RuntimeDomainImpl {
             .field("tool_dal", &"<ToolDal>")
             .field("mcp_tool_dal", &"<McpToolDal>")
             .field("agent_dal", &"<AgentDal>")
-            .field("codex_agent_dal", &"<CodexAgentDal>")
-            .field("a2a_agent_dal", &"<A2aAgentDal>")
+            .field("external_agent_dal", &"<ExternalAgentDal>")
             .field("tool_call_logger", &"<ToolCallLogger>")
             .field("user_dal", &"<UserDal>")
             .field("lark_credentials", &"<LarkCredentialDal>")
@@ -767,8 +766,7 @@ impl Clone for RuntimeDomainImpl {
             tool_dal: self.tool_dal.clone(),
             mcp_tool_dal: self.mcp_tool_dal.clone(),
             agent_dal: self.agent_dal.clone(),
-            codex_agent_dal: self.codex_agent_dal.clone(),
-            a2a_agent_dal: self.a2a_agent_dal.clone(),
+            external_agent_dal: self.external_agent_dal.clone(),
             tool_call_logger: self.tool_call_logger.clone(),
             user_dal: self.user_dal.clone(),
             lark_credentials: self.lark_credentials.clone(),
@@ -779,17 +777,25 @@ impl Clone for RuntimeDomainImpl {
 }
 
 impl RuntimeDomainImpl {
+    /// 外部 Agent 派单入口（不经 Brain 链路）
+    pub(crate) fn external_agent_dal(&self) -> &ExternalAgentDal {
+        &self.external_agent_dal
+    }
+
+    /// 记忆 DAL 引用（外包派单装配记忆与知识上下文）
+    pub(crate) fn memory_dal(&self) -> &dyn crate::service::dal::memory::MemoryDal {
+        &*self.memory_dal
+    }
+
     fn new(brain_dal: Arc<dyn BrainDal>) -> Self {
         let agent_dal = crate::service::dal::agent::dal();
-        let codex_agent_dal = Arc::new(CodexAgentDal::new(agent_dal.clone()));
-        let a2a_agent_dal = Arc::new(A2aAgentDal::new(agent_dal.clone()));
+        let external_agent_dal = Arc::new(ExternalAgentDal::new(agent_dal.clone()));
         Self {
             brain_dal,
             tool_dal: crate::service::dal::tool::dal(),
             mcp_tool_dal: crate::service::dal::mcp_tool::dal(),
             agent_dal,
-            codex_agent_dal,
-            a2a_agent_dal,
+            external_agent_dal,
             tool_call_logger: Arc::new(ToolCallLogger::get().clone()),
             user_dal: crate::service::dal::user::dal(),
             lark_credentials: crate::service::dal::lark::dal(),
@@ -810,15 +816,13 @@ impl RuntimeDomainImpl {
         user_dal: Arc<dyn UserDal + Send + Sync>,
         lark_credentials: Arc<dyn LarkCredentialDal + Send + Sync>,
     ) -> Self {
-        let codex_agent_dal = Arc::new(CodexAgentDal::new(agent_dal.clone()));
-        let a2a_agent_dal = Arc::new(A2aAgentDal::new(agent_dal.clone()));
+        let external_agent_dal = Arc::new(ExternalAgentDal::new(agent_dal.clone()));
         Self {
             brain_dal,
             tool_dal,
             mcp_tool_dal,
             agent_dal,
-            codex_agent_dal,
-            a2a_agent_dal,
+            external_agent_dal,
             tool_call_logger: Arc::new(ToolCallLogger::get().clone()),
             user_dal,
             lark_credentials,
@@ -837,15 +841,13 @@ impl RuntimeDomainImpl {
         user_dal: Arc<dyn UserDal + Send + Sync>,
         lark_credentials: Arc<dyn LarkCredentialDal + Send + Sync>,
     ) -> Self {
-        let codex_agent_dal = Arc::new(CodexAgentDal::new(agent_dal.clone()));
-        let a2a_agent_dal = Arc::new(A2aAgentDal::new(agent_dal.clone()));
+        let external_agent_dal = Arc::new(ExternalAgentDal::new(agent_dal.clone()));
         Self {
             brain_dal,
             tool_dal,
             mcp_tool_dal,
             agent_dal,
-            codex_agent_dal,
-            a2a_agent_dal,
+            external_agent_dal,
             tool_call_logger,
             user_dal,
             lark_credentials,
@@ -872,8 +874,7 @@ impl RuntimeDomainImpl {
     /// 工厂方法：awakening 组装 prompt 时调用此方法获取 builder。
     /// 三种 Agent 类型都通过各自 Dal 的 prompt_builder() 方法获取，保持对齐：
     /// Local → AgentDal.prompt_builder() → DefaultPromptBuilder
-    /// Cli   → CodexAgentDal.prompt_builder() → CliPromptBuilder（未来实现）
-    /// Remote → A2aAgentDal.prompt_builder() → RemotePromptBuilder（未来实现）
+    /// Cli / Remote → ExternalAgentDal.prompt_builder() → ExternalPromptBuilder（外包模式）
     fn prompt_builder(
         &self,
         agent: &Agent,
@@ -882,8 +883,7 @@ impl RuntimeDomainImpl {
         let mut builder: Box<dyn crate::models::prompt_builder::PromptBuilder> = match agent.po.kind
         {
             AgentKind::Local => self.agent_dal.prompt_builder(),
-            AgentKind::Cli => self.codex_agent_dal.prompt_builder(),
-            AgentKind::Remote => self.a2a_agent_dal.prompt_builder(),
+            AgentKind::Cli | AgentKind::Remote => self.external_agent_dal.prompt_builder(),
         };
         // 上下文容量在**唯一 builder 生产点**注入：所有场景（intent / awaken /
         // C 路径 / settle）都从这里拿 builder，装配点无需各自记得注入 —— 漏一处

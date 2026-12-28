@@ -10,7 +10,7 @@ use super::resolve_call_options;
 use crate::models::agent::AgentRuntimeConfig;
 use crate::models::brain::Brain;
 use crate::models::model_provider::ModelProviderPo;
-use common::enums::{AgentKind, ThinkingIntensity, ThinkingScene};
+use common::enums::{ThinkingIntensity, ThinkingScene};
 
 fn provider(config: &str) -> ModelProviderPo {
     ModelProviderPo {
@@ -116,16 +116,10 @@ fn provider_unconfigured_disables_whole_chain() {
     assert_eq!(intensity(&brain, ThinkingScene::Awaken, 0), None);
 }
 
-/// 外部 Agent 无 provider → 同样关闭
+/// Provider 未声明思考强度 → 关闭
 #[test]
-fn external_agent_without_provider_returns_none() {
-    let brain = Brain::new_external(
-        AgentKind::Cli,
-        "agent".to_string(),
-        "agent".to_string(),
-        AgentRuntimeConfig::default(),
-        Vec::new(),
-    );
+fn provider_without_intensity_returns_none() {
+    let brain = brain_with("{}", None);
     assert_eq!(intensity(&brain, ThinkingScene::Awaken, 0), None);
 }
 

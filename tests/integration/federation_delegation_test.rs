@@ -91,6 +91,7 @@ async fn seed_cli_agent(org: &str, tag: &str, roles: Vec<String>) -> String {
         env: vec![],
         timeout_secs: 10,
         prompt_template: None,
+        options: Default::default(),
     });
     let agent_id = po.id.clone();
     ai_orz::service::dal::agent::dal()

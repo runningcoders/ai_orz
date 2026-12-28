@@ -786,7 +786,7 @@ impl MessageConsumer {
         // 确保 Agent 有 Brain
         // wake_agent_brain 内部会查询 ModelProvider 并 enrich ctx
         // （补充 model_provider_id / model_name 字段），返回的新 ctx 用于后续 awaken
-        if agent.brain.is_none() {
+        if agent.brain.is_none() && !agent.po.kind.is_external() {
             log_info!(
                 &ctx,
                 "handle_agent_message",
@@ -1159,7 +1159,11 @@ impl MessageConsumer {
 
             // 协作压力策略执行留痕：命中 / 未命中都发；压力数据缺失时按
             // resolve_auto_reply_route 的语义放行 Peer，无策略可归因故不发。
-            if let Some(pressure) = chain_pressure.as_ref() {
+            // 外包 Agent 不进内部 turn_guidance / 协作施压链路（任务书里没有这些话术），
+            // 因此不发布「已施压」事件，避免观测与真实提示不一致。
+            if !agent.po.kind.is_external()
+                && let Some(pressure) = chain_pressure.as_ref()
+            {
                 crate::pkg::aop::publish(&ctx, pressure.exec_event()).await;
             }
 

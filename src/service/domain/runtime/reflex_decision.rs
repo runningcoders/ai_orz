@@ -500,16 +500,7 @@ impl ReflexDecisionImpl {
              若确需交给大脑做流程操作才回 brain_intervene。"
         );
 
-        // Cli/Remote Agent 的 think 只取最后一条 user 消息，system 约束会被丢掉；
-        // 把同一份约束前置进 user_text，保证「只回候选 key / 不改策略」不被弱化。
-        // Local 仍走标准 system + user 双消息，避免重复提示。
-        let mut messages: Vec<ChatMessage> = Vec::new();
-        let user_text = if brain.is_external() {
-            format!("{TACTIC_SYSTEM_PROMPT}\n\n{user_text}")
-        } else {
-            messages.push(ChatMessage::system(TACTIC_SYSTEM_PROMPT));
-            user_text
-        };
+        let mut messages: Vec<ChatMessage> = vec![ChatMessage::system(TACTIC_SYSTEM_PROMPT)];
         if signal.images().is_empty() {
             messages.push(ChatMessage::user(user_text));
         } else {

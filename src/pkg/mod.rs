@@ -9,6 +9,7 @@ pub mod collaboration_pressure;
 pub mod credential;
 pub mod crypto;
 pub mod external;
+pub mod external_agent;
 pub mod focus_live;
 pub mod git_workspace;
 pub mod http;

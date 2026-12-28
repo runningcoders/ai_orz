@@ -4,15 +4,14 @@
 //! BrainDal 依赖 CortexDao 进行模型调用，然后组装成完整的 Brain
 //! 合并了原来 CortexDal 的功能，不再重复拆分
 
-use crate::models::agent::{AgentPo, ExternalAgentConfig};
+use crate::models::agent::AgentPo;
 use crate::models::brain::Brain;
-use crate::models::cortex_types::{ModelCallOptions, ThinkResult, TokenUsage, ToolDescriptor};
+use crate::models::cortex_types::{ModelCallOptions, ThinkResult, ToolDescriptor};
 use crate::models::model_provider::ModelProvider;
 use crate::models::vector::{VectorIndexParams, Vectorizable};
 use crate::pkg::RequestContext;
 use crate::pkg::policy::{DecisionAnswers, DecisionRequest, QuestionSpec};
 use crate::pkg::stats::ModelCallEvent;
-use crate::service::dao::agent_runtime;
 use crate::service::dao::cortex;
 use crate::service::dao::model_provider::ModelProviderDao;
 use crate::service::dao::tool_call::ToolCallDao;
@@ -317,12 +316,10 @@ pub trait BrainDal: Send + Sync {
     /// - 限流/重试策略
     /// - 调用链追踪
     ///
-    /// 内部根据 brain.kind 分发：
-    /// - Local → native CortexDao.think（支持工具调用，返回 ThinkResult）
-    /// - Cli → execute_cli（包装为 ThinkResult::Final）
-    /// - Remote → execute_a2a（包装为 ThinkResult::Final）
+    /// 仅服务 Local Agent → native CortexDao.think（支持工具调用，返回 ThinkResult）。
+    /// 外部 Agent 是独立外包个体，走 `ExternalSessionDao` 一次性派单，不经 Brain。
     ///
-    /// `tools` 参数仅 Local 分支使用（传递给模型进行 function calling）。
+    /// `tools` 参数传递给模型进行 function calling。
     /// `messages` 是完整的多轮对话历史（user → assistant(tool_calls) → tool(result)），
     /// 确保模型能看到之前的 tool_calls 和 tool 结果，从而正确终止循环。
     async fn think(
@@ -372,25 +369,6 @@ pub trait BrainDal: Send + Sync {
 }
 
 // ==================== DAL 实现 ====================
-
-/// 从 messages 数组中提取最后一条 User 消息的内容
-///
-/// Cli/Remote agent 不支持多轮工具调用，仅将最后一条 user 消息作为 prompt 传入。
-/// 如果没有 user 消息，返回空字符串。
-fn extract_last_user_prompt(messages: &[crate::models::cortex_types::ChatMessage]) -> &str {
-    messages
-        .iter()
-        .rev()
-        .find_map(|m| match m {
-            crate::models::cortex_types::ChatMessage::User { content } => Some(content.as_str()),
-            // 多模态消息取 text part（防静默空 prompt；批4 方案 §2.4）
-            crate::models::cortex_types::ChatMessage::UserMultimodal { text, .. } => {
-                Some(text.as_str())
-            }
-            _ => None,
-        })
-        .unwrap_or("")
-}
 
 /// 批次实际生效的**场景级**超时覆盖（毫秒）：同批多个覆盖取最大
 ///
@@ -503,15 +481,11 @@ impl BrainDal for BrainDalImpl {
                     .await;
                 Ok(brain)
             }
-            AgentKind::Cli | AgentKind::Remote => {
-                let runtime_config = agent.get_runtime_config();
-                Ok(Brain::new_external(
-                    agent.kind,
-                    agent.id.clone(),
-                    agent.name.clone(),
-                    runtime_config,
-                    memories,
-                ))
+            _ => {
+                return Err(err!(
+                    InvalidRequest,
+                    "Brain 仅服务 Local Agent；外部 Agent 请走 ExternalSessionDao"
+                ));
             }
         }
     }
@@ -639,153 +613,36 @@ impl BrainDal for BrainDalImpl {
     ) -> Result<ThinkResult> {
         let start = std::time::Instant::now();
 
-        match brain.kind {
-            AgentKind::Local => {
-                let provider = brain
-                    .model_provider
-                    .as_ref()
-                    .ok_or_else(|| err!(Internal, "Local brain 缺少 model_provider"))?;
-                let ctx = enrich_ctx!(&ctx, provider);
+        let provider = brain
+            .model_provider
+            .as_ref()
+            .ok_or_else(|| err!(Internal, "Local brain 缺少 model_provider"))?;
+        let ctx = enrich_ctx!(&ctx, provider);
 
-                log_debug!(
-                    ctx.clone(),
-                    "brain_think",
-                    "Brain think start, agent_id={}, kind=local, provider_id={}, model={}",
-                    brain.agent_id,
-                    provider.id,
-                    provider.model_name,
-                );
+        log_debug!(
+            ctx.clone(),
+            "brain_think",
+            "Brain think start, agent_id={}, kind=local, provider_id={}, model={}",
+            brain.agent_id,
+            provider.id,
+            provider.model_name,
+        );
 
-                let dao = cortex::native::registry().chat_dao(provider);
-                let result = dao
-                    .think(ctx.clone(), provider, messages, tools, options)
-                    .await;
+        let dao = cortex::native::registry().chat_dao(provider);
+        let result = dao
+            .think(ctx.clone(), provider, messages, tools, options)
+            .await;
 
-                log_debug!(
-                    ctx.clone(),
-                    "brain_think_complete",
-                    "Brain think completed, agent_id={}, provider_id={}, elapsed={:?}",
-                    brain.agent_id,
-                    provider.id,
-                    start.elapsed()
-                );
+        log_debug!(
+            ctx.clone(),
+            "brain_think_complete",
+            "Brain think completed, agent_id={}, provider_id={}, elapsed={:?}",
+            brain.agent_id,
+            provider.id,
+            start.elapsed()
+        );
 
-                result
-            }
-            AgentKind::Cli => {
-                log_debug!(
-                    ctx.clone(),
-                    "brain_think",
-                    "Brain think start, agent_id={}, kind=cli, agent_name={}",
-                    brain.agent_id,
-                    brain.agent_name,
-                );
-
-                // Cli agent 不支持多轮工具调用，从 messages 提取最后一条 user 消息作为 prompt。
-                //
-                // 注意：这里能拿到**完整**提示词（含人设/技能），前提是 Cli Agent 配套的
-                // `FlatPromptBuilder`（见 CodexAgentDal::prompt_builder）已把 System + User
-                // 合成为单条 User 消息。若换成会产出角色分离结构的 builder，System 会在此丢失。
-                //
-                // `prompt_template` 不在此处应用——模板由 `FlatPromptBuilder` 在拼装阶段处理，
-                // 支持 {system} / {user} / {prompt} 占位符（见其文档）。
-                let prompt = extract_last_user_prompt(messages);
-
-                let external_config = brain
-                    .runtime_config
-                    .external_config
-                    .as_ref()
-                    .ok_or_else(|| err!(Internal, "Cli brain 缺少 external_config"))?;
-
-                let content = match external_config {
-                    ExternalAgentConfig::Cli {
-                        command,
-                        args,
-                        work_dir,
-                        env,
-                        timeout_secs,
-                        prompt_template: _,
-                    } => {
-                        agent_runtime::codex::execute_cli(
-                            &brain.agent_id,
-                            command,
-                            args,
-                            work_dir,
-                            env,
-                            *timeout_secs,
-                            prompt,
-                        )
-                        .await?
-                    }
-                    _ => return Err(err!(Internal, "Cli agent 的 external_config 类型不匹配")),
-                };
-
-                log_debug!(
-                    ctx.clone(),
-                    "brain_think_complete",
-                    "Brain think completed, agent_id={}, kind=cli, elapsed={:?}",
-                    brain.agent_id,
-                    start.elapsed()
-                );
-
-                Ok(ThinkResult::Final {
-                    content,
-                    usage: TokenUsage::default(),
-                    reasoning_items: Vec::new(),
-                })
-            }
-            AgentKind::Remote => {
-                log_debug!(
-                    ctx.clone(),
-                    "brain_think",
-                    "Brain think start, agent_id={}, kind=remote, agent_name={}",
-                    brain.agent_id,
-                    brain.agent_name,
-                );
-
-                // Remote agent 不支持多轮工具调用，从 messages 提取最后一条 user 消息作为 prompt
-                let prompt = extract_last_user_prompt(messages);
-
-                let external_config = brain
-                    .runtime_config
-                    .external_config
-                    .as_ref()
-                    .ok_or_else(|| err!(Internal, "Remote brain 缺少 external_config"))?;
-
-                let content = match external_config {
-                    ExternalAgentConfig::Remote {
-                        endpoint,
-                        agent_name: _target_agent_name,
-                        auth_token,
-                        timeout_secs: _,
-                    } => {
-                        agent_runtime::a2a::execute_a2a_send(
-                            &self.http_client,
-                            &brain.agent_id,
-                            endpoint,
-                            auth_token,
-                            prompt,
-                        )
-                        .await?
-                    }
-                    _ => return Err(err!(Internal, "Remote agent 的 external_config 类型不匹配")),
-                };
-
-                log_debug!(
-                    ctx.clone(),
-                    "brain_think_complete",
-                    "Brain think completed, agent_id={}, kind=remote, elapsed={:?}",
-                    brain.agent_id,
-                    start.elapsed()
-                );
-
-                Ok(ThinkResult::Final {
-                    content,
-                    usage: TokenUsage::default(),
-                    reasoning_items: Vec::new(),
-                })
-            }
-        }
+        result
     }
 
     async fn decide(
@@ -1034,39 +891,6 @@ impl BrainDal for BrainDalImpl {
         };
         let params = cortex::embed_text_for_search(ctx, &provider, text).await?;
         Ok(Some(params))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::models::cortex_types::{ChatMessage, ImagePart};
-
-    #[test]
-    fn extract_last_user_prompt_multimodal_takes_text_part() {
-        let messages = vec![
-            ChatMessage::user("第一条"),
-            ChatMessage::user_multimodal(
-                "看图",
-                vec![ImagePart {
-                    mime_type: "image/png".to_string(),
-                    data_base64: "AAAA".to_string(),
-                }],
-            ),
-        ];
-        assert_eq!(extract_last_user_prompt(&messages), "看图");
-    }
-
-    #[test]
-    fn extract_last_user_prompt_plain_user_unchanged() {
-        let messages = vec![ChatMessage::user("纯文本")];
-        assert_eq!(extract_last_user_prompt(&messages), "纯文本");
-    }
-
-    #[test]
-    fn extract_last_user_prompt_empty_when_no_user() {
-        let messages = vec![ChatMessage::system("sys")];
-        assert_eq!(extract_last_user_prompt(&messages), "");
     }
 }
 
