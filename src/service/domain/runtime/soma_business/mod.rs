@@ -21,6 +21,7 @@ pub mod projection;
 pub mod reply;
 pub mod reply_sender;
 pub mod router;
+pub mod runtime_observer;
 pub mod signal;
 pub mod think;
 pub mod think_session;
@@ -42,6 +43,7 @@ pub use projection::ThinkOutputEffector;
 pub use reply::{ReplyEffector, ReplySender};
 pub use reply_sender::RuntimeReplySender;
 pub use router::OrganismRouter;
+pub use runtime_observer::ThinkRuntimeObserver;
 pub use signal::OrganismSignal;
 pub use think::{ThinkBrain, ThinkContext, ThinkDelta, ThinkError, ThinkRequest};
 pub use think_session::ThinkProcessor;
@@ -55,3 +57,16 @@ pub(crate) mod test_support;
 #[cfg(test)]
 #[path = "business_tests.rs"]
 mod tests;
+
+/// Soma 轨迹落盘基址（显式初始化；未初始化时写穿观察者不挂载，测试零文件副作用）
+static SOMA_TRACE_BASE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// 启动期注入 Soma 轨迹基础目录（与 `think_trace::init` 同一显式初始化口径）
+pub fn init_trace(base_data_path: impl Into<std::path::PathBuf>) {
+    let _ = SOMA_TRACE_BASE.set(base_data_path.into());
+}
+
+/// 读取 Soma 轨迹基础目录（未显式初始化时为 `None`）
+pub(crate) fn trace_base_path() -> Option<&'static std::path::Path> {
+    SOMA_TRACE_BASE.get().map(|path| path.as_path())
+}

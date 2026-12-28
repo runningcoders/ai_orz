@@ -6,6 +6,7 @@
 //!
 //! [`Effector`]: crate::service::domain::runtime::soma::Effector
 
+use crate::models::cortex_types::TokenUsage;
 use crate::models::message::Message;
 use std::sync::Arc;
 
@@ -29,6 +30,12 @@ pub enum OrganismAction {
         content: String,
         /// 本轮实际下发的思考强度（0–100）；`None` = 未下发
         thinking_intensity: Option<u8>,
+        /// 本轮工具调用数量（0 = 最终答复轮）
+        tool_call_count: usize,
+        /// 本轮模型 token 用量（投影 / 轨迹 / 运行态统计共用）
+        usage: TokenUsage,
+        /// 本轮模型调用耗时（毫秒）
+        duration_ms: u64,
     },
     /// 最终答复：回答触发本轮思考的这条消息
     ///
@@ -40,4 +47,41 @@ pub enum OrganismAction {
         /// 最终答复正文
         content: String,
     },
+}
+
+/// 轨迹写穿用序列化（与旧 `think_trace` 轮次明细字段同口径）
+impl serde::Serialize for OrganismAction {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let value = match self {
+            Self::ThinkDelta { content, reasoning } => serde_json::json!({
+                "type": "think_delta",
+                "content": content,
+                "reasoning": reasoning,
+            }),
+            Self::ThinkRound {
+                round,
+                reasoning,
+                content,
+                thinking_intensity,
+                tool_call_count,
+                usage,
+                duration_ms,
+            } => serde_json::json!({
+                "type": "think_round",
+                "round": round,
+                "reasoning": reasoning,
+                "content": content,
+                "thinking_intensity": thinking_intensity,
+                "tool_call_count": tool_call_count,
+                "usage": serde_json::to_value(usage).unwrap_or(serde_json::Value::Null),
+                "duration_ms": duration_ms,
+            }),
+            Self::Reply { to, content } => serde_json::json!({
+                "type": "reply",
+                "message_id": to.po.id,
+                "content": content,
+            }),
+        };
+        value.serialize(serializer)
+    }
 }

@@ -1123,6 +1123,7 @@ pub fn init() {
     // 从 `pkg::init_all` 迁来：pkg 是底层，不该反向依赖 domain。
     if let Some(config) = crate::config::try_get() {
         think_trace::init(config.base_data_path());
+        soma_business::init_trace(config.base_data_path());
     }
 }
 

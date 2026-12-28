@@ -4,7 +4,7 @@
 //! 最终答复经 [`OrganismAction::Reply`] 交效应器。上下文拼装、模型协议、工具执行
 //! 全部在端口之外；外部新消息与工具回执在收件箱汇合，由会话在轮次边界自决吸收。
 
-use crate::models::cortex_types::{ChatMessage, ModelCallOptions, ThinkResult};
+use crate::models::cortex_types::{ChatMessage, ModelCallOptions, ThinkResult, TokenUsage};
 use crate::models::message::Message;
 use crate::service::domain::runtime::soma::{CancelToken, Processor, RunContext, Session, SomaRun};
 use crate::service::domain::runtime::soma_business::{
@@ -219,6 +219,7 @@ impl ThinkSession {
             options: self.options.clone(),
         };
         let reasoning_acc = std::sync::Mutex::new(String::new());
+        let round_started = std::time::Instant::now();
         let result = {
             let on_delta = |delta: ThinkDelta| {
                 if !delta.reasoning.is_empty()
@@ -259,11 +260,24 @@ impl ThinkSession {
             Err(_) => streamed_reasoning,
         };
         let thinking_intensity = self.options.thinking_intensity.map(|v| v.score());
+        let duration_ms = round_started.elapsed().as_millis() as u64;
+        let usage = match &result {
+            Ok(ok) => ok.usage().clone(),
+            Err(_) => TokenUsage::default(),
+        };
         match result {
             Err(ThinkError::Cancelled) => Ok(RoundOutcome::Cancelled),
             Err(ThinkError::Failed(reason)) => Ok(RoundOutcome::Failed(reason)),
             Ok(ThinkResult::Final { content, .. }) => {
-                self.emit_round(cx, reasoning, &content, thinking_intensity)?;
+                self.emit_round(
+                    cx,
+                    reasoning,
+                    &content,
+                    thinking_intensity,
+                    0,
+                    usage,
+                    duration_ms,
+                )?;
                 self.finish_with_reply(cx, &content)?;
                 Ok(RoundOutcome::Final)
             }
@@ -274,7 +288,16 @@ impl ThinkSession {
                 ..
             }) => {
                 let round_content = content.clone().unwrap_or_default();
-                self.emit_round(cx, reasoning, &round_content, thinking_intensity)?;
+                let tool_call_count = tool_calls.len();
+                self.emit_round(
+                    cx,
+                    reasoning,
+                    &round_content,
+                    thinking_intensity,
+                    tool_call_count,
+                    usage,
+                    duration_ms,
+                )?;
                 if tool_calls.is_empty() {
                     self.finish_with_reply(cx, &round_content)?;
                     return Ok(RoundOutcome::Final);
@@ -302,12 +325,16 @@ impl ThinkSession {
     }
 
     /// 发出一条轮次级思考输出动作（投影效应器据此发布 AOP 事件）
+    #[allow(clippy::too_many_arguments)]
     fn emit_round(
         &mut self,
         cx: &RunContext<OrganismSignal, OrganismAction>,
         reasoning: String,
         content: &str,
         thinking_intensity: Option<u8>,
+        tool_call_count: usize,
+        usage: TokenUsage,
+        duration_ms: u64,
     ) -> Result<()> {
         let round = self.rounds;
         self.rounds += 1;
@@ -316,6 +343,9 @@ impl ThinkSession {
             reasoning,
             content: content.to_string(),
             thinking_intensity,
+            tool_call_count,
+            usage,
+            duration_ms,
         })
     }
 

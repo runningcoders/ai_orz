@@ -169,3 +169,44 @@ pub(crate) fn message_run_context(base: &RequestContext, message: &Message) -> R
     builder = builder.trigger_message_id(message.po.id.clone());
     builder.build()
 }
+
+/// 轨迹写穿用序列化：只记录可观测字段（消息正文 / 上下文不入轨迹，控制体积与隐私面）
+impl serde::Serialize for OrganismSignal {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let value = match self {
+            Self::Message { message, .. } => serde_json::json!({
+                "type": "message",
+                "message_id": message.po.id,
+                "from_role": format!("{:?}", message.from_role()),
+                "from_id": message.po.from_id,
+                "project_id": message.po.project_id,
+                "task_id": message.po.task_id,
+            }),
+            Self::ReflexFrame { signals } => serde_json::json!({
+                "type": "reflex_frame",
+                "count": signals.len(),
+            }),
+            Self::ToolCall {
+                call_id,
+                tool_name,
+                arguments,
+            } => serde_json::json!({
+                "type": "tool_call",
+                "call_id": call_id,
+                "tool_name": tool_name,
+                "arguments": arguments,
+            }),
+            Self::ToolResult {
+                call_id,
+                content,
+                is_error,
+            } => serde_json::json!({
+                "type": "tool_result",
+                "call_id": call_id,
+                "content": content,
+                "is_error": is_error,
+            }),
+        };
+        value.serialize(serializer)
+    }
+}

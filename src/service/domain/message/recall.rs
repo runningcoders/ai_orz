@@ -84,8 +84,14 @@ impl MessageDomainImpl {
                 );
             }
 
-            // 按 run 归属的通路精确取消（不误伤另一条通路并行的 run）
-            let cancelled = AgentRuntimeStateManager::global().cancel_thinking_in(&agent_id, lane);
+            // 按 run 归属的通路精确取消（不误伤另一条通路并行的 run）；
+            // 新链路（Soma Think 通路）还需取消有机体中枢的 Run 令牌，两条路都不能短路。
+            let state_cancelled =
+                AgentRuntimeStateManager::global().cancel_thinking_in(&agent_id, lane);
+            let organism_cancelled = lane == common::enums::AgentRuntimeMode::Standard
+                && crate::service::domain::runtime::soma_business::OrganismHost::global()
+                    .cancel(&agent_id);
+            let cancelled = state_cancelled || organism_cancelled;
             self.message_dal
                 .update_status(ctx.clone(), message_id, MessageStatus::Recalled)
                 .await?;

@@ -13,12 +13,12 @@
 use crate::models::agent::Agent;
 use crate::models::brain::Brain;
 use crate::models::cortex_types::ModelCallOptions;
-use crate::service::domain::runtime::soma::Observer;
+use crate::service::domain::runtime::soma::{Observer, SomaTraceObserver};
 use crate::service::domain::runtime::soma_business::{
     AgentTools, BrainDalChannel, NeuralBrain, Organism, OrganismAction, OrganismAssembler,
     OrganismSignal, PromptSource, ReplyEffector, ReplySender, RuntimeReplySender,
     RuntimeThinkContext, RuntimeToolPort, RuntimeTurnContext, ThinkBrain, ThinkContext,
-    ThinkOutputEffector, ToolRunner, TurnContextProvider,
+    ThinkOutputEffector, ThinkRuntimeObserver, ToolRunner, TurnContextProvider,
 };
 use crate::service::domain::runtime::thinking_strength::{strength_base, strength_fallback};
 use crate::service::domain::runtime::types::config_resolve;
@@ -90,12 +90,25 @@ pub fn assemble_organism_with(
     let max_rounds = crate::config::try_get()
         .map(|_| config_resolve::max_thinking_rounds(&agent))
         .unwrap_or(365);
+    let context_threshold =
+        crate::service::domain::runtime::think_loop::context_overflow_threshold(&agent)
+            .unwrap_or(0);
     let mut assembler = OrganismAssembler::new(context, brain_port)
         .options(options)
         .max_rounds(max_rounds)
         .tool_port(tool_port)
         .effector(Arc::new(ThinkOutputEffector::new()))
-        .effector(Arc::new(ReplyEffector::new(reply_sender)));
+        .effector(Arc::new(ReplyEffector::new(reply_sender)))
+        // 运行态观察者先于调用方观察者注册：RunFinished 时先把快照置终态，
+        // 再唤醒等待方（消费层据此拼取消提示 / 收尾）
+        .observer(Arc::new(ThinkRuntimeObserver::new(
+            max_rounds,
+            context_threshold,
+        )));
+    // 新轨迹写穿骨架：仅在运行时显式注入落盘基址后挂载（测试环境不初始化 → 不写文件）
+    if let Some(base) = crate::service::domain::runtime::soma_business::trace_base_path() {
+        assembler = assembler.observer(Arc::new(SomaTraceObserver::new(base)));
+    }
     for observer in observers {
         assembler = assembler.observer(observer);
     }
