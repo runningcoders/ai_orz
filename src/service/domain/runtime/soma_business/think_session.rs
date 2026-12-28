@@ -291,22 +291,21 @@ impl ThinkSession {
         })
     }
 
-    /// 非空答复交给效应器，并把助手文本记入对话历史
+    /// 把本轮终态答复交给效应器（空正文也交：效应器负责抑制发送并触发收尾）
     fn finish_with_reply(
         &mut self,
         cx: &RunContext<OrganismSignal, OrganismAction>,
         content: &str,
     ) -> Result<()> {
-        if content.trim().is_empty() {
-            return Ok(());
-        }
         if let Some(to) = self.reply_target.clone() {
             cx.emit_action(OrganismAction::Reply {
                 to,
                 content: content.to_string(),
             })?;
         }
-        self.messages.push(ChatMessage::assistant(content));
+        if !content.trim().is_empty() {
+            self.messages.push(ChatMessage::assistant(content));
+        }
         Ok(())
     }
 }

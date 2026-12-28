@@ -656,10 +656,12 @@ where
                 if let Some(old) = state.runs.remove(&lane) {
                     state.retired.push(old);
                 }
+                // 唤醒信号可携带消息级上下文，据此确定该 Run 的执行上下文
+                let run_ctx = signal.run_context(&self.base_run.ctx);
                 let run = SomaRun::new(
                     self.base_run.agent_id.clone(),
                     self.base_run.scene.clone(),
-                    self.base_run.ctx.clone(),
+                    run_ctx,
                 );
                 let inbox = RunInbox::new(self.soma.inbox_capacity, self.soma.lossless_capacity);
                 // 空箱必接受初始信号；锁内入队保证唤醒信号先于并发投递

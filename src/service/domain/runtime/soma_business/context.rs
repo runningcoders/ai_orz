@@ -42,6 +42,33 @@ pub struct TurnContext {
     pub user_profile: Option<UserPo>,
     /// 本轮动态指引行（回复义务 + 协作压力，渲染为 append-only 尾部区块）
     pub turn_guidance_lines: Vec<String>,
+    /// 本轮工作归属用户（消息 / 任务 / 项目 root_user_id 推导）
+    pub root_user_id: Option<String>,
+}
+
+impl TurnContext {
+    /// 把回合补充上下文合到 Run 基准上下文上（只补缺，不覆盖已有值）
+    ///
+    /// 组织优先取画像用户所属组织（消息行缺组织时的历史兜底），归属用户取
+    /// `root_user_id` 推导结果。提示词 / 记忆召回据此拿到完整上下文。
+    fn enrich_ctx(&self, base: &RequestContext) -> RequestContext {
+        let mut builder = base.to_builder();
+        if base.organization_id().is_none()
+            && let Some(org_id) = self
+                .user_profile
+                .as_ref()
+                .map(|user| user.organization_id.as_str())
+                .filter(|org| !org.is_empty())
+        {
+            builder = builder.organization_id(org_id.to_string());
+        }
+        if base.user_id().is_none()
+            && let Some(root_user_id) = self.root_user_id.as_deref().filter(|id| !id.is_empty())
+        {
+            builder = builder.user_id(root_user_id.to_string());
+        }
+        builder.build()
+    }
 }
 
 /// 按消息解析业务上下文的端口（由装配方实现；失败不应阻断思考）
@@ -142,13 +169,12 @@ impl ThinkContext for RuntimeThinkContext {
     }
 
     async fn open(&self, run: &SomaRun, message: &Message) -> Result<Vec<ChatMessage>> {
-        let ctx = &run.ctx;
         let agent = self.agent.as_ref();
         let turn = match self.turn.resolve(run, message).await {
             Ok(turn) => turn,
             Err(e) => {
                 crate::log_warn!(
-                    ctx,
+                    &run.ctx,
                     "soma.think",
                     agent_id = %agent.po.id,
                     run_id = %run.run_id,
@@ -158,6 +184,7 @@ impl ThinkContext for RuntimeThinkContext {
                 TurnContext::default()
             }
         };
+        let ctx = turn.enrich_ctx(&run.ctx);
         let mut options = ThinkingOptions::new();
         if let Some(project) = turn.project {
             options = options.with_project(project);
@@ -173,7 +200,7 @@ impl ThinkContext for RuntimeThinkContext {
         }
         let prior_limit = config_resolve::prior_messages_limit(agent);
         let blocks =
-            fetch_message_business_blocks(ctx, &agent.po.id, message, &[], prior_limit).await;
+            fetch_message_business_blocks(&ctx, &agent.po.id, message, &[], prior_limit).await;
         let recalled = self
             .prompt
             .recall_memories(
@@ -188,7 +215,7 @@ impl ThinkContext for RuntimeThinkContext {
         fill_prompt_base(
             &mut *builder,
             PromptBaseInput {
-                ctx,
+                ctx: &ctx,
                 agent,
                 message,
                 options: &options,

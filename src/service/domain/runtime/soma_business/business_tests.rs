@@ -7,6 +7,7 @@ use crate::service::domain::runtime::soma::{
     SubmitOutcome,
 };
 use async_trait::async_trait;
+use common::enums::{CallerType, MessageRole};
 use common::error::Result;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -53,6 +54,34 @@ fn signal_declares_destination_delivery_and_correlation() {
         OrganismSignal::ToolResult { content, is_error: true, .. } if content == "Error: 执行超时"
     ));
     assert!(msg.tool_failure("x").is_none());
+}
+
+#[test]
+fn message_signal_binds_message_context_to_run() {
+    let base = RequestContext::new_system();
+    let msg = Message::from_po(MessagePo {
+        id: "m-ctx".to_string(),
+        from_id: "user-9".to_string(),
+        to_id: "agent-1".to_string(),
+        from_role: MessageRole::User,
+        project_id: Some("proj-1".to_string()),
+        task_id: Some("task-1".to_string()),
+        organization_id: Some("org-1".to_string()),
+        root_user_id: "user-9".to_string(),
+        ..Default::default()
+    });
+    let ctx = OrganismSignal::message(msg).run_context(&base);
+    assert_eq!(ctx.agent_id().map(String::as_str), Some("agent-1"));
+    assert_eq!(ctx.trigger_message_id().map(String::as_str), Some("m-ctx"));
+    assert_eq!(ctx.project_id().map(String::as_str), Some("proj-1"));
+    assert_eq!(ctx.task_id().map(String::as_str), Some("task-1"));
+    assert_eq!(ctx.organization_id().map(String::as_str), Some("org-1"));
+    assert_eq!(ctx.user_id().map(String::as_str), Some("user-9"));
+    assert_eq!(ctx.caller_type(), CallerType::User);
+
+    // 非消息信号沿用基准上下文
+    let tool = OrganismSignal::tool_call("c1", "search", serde_json::json!({}));
+    assert_eq!(tool.run_context(&base).user_id(), base.user_id());
 }
 
 #[tokio::test]

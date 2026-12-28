@@ -24,6 +24,7 @@ enum TestSignal {
     HoldCancel,
     ToolCall(String),
     ToolResult(String),
+    ContextBound,
 }
 
 impl SomaSignal for TestSignal {
@@ -46,6 +47,13 @@ impl SomaSignal for TestSignal {
         match self {
             TestSignal::ToolCall(id) => Some(TestSignal::ToolResult(id.clone())),
             _ => None,
+        }
+    }
+
+    fn run_context(&self, base: &RequestContext) -> RequestContext {
+        match self {
+            TestSignal::ContextBound => base.to_builder().trigger_message_id("sig-ctx").build(),
+            _ => base.clone(),
         }
     }
 }
@@ -75,6 +83,7 @@ impl Router<TestSignal> for TestRouter {
             }
             TestSignal::Slow
             | TestSignal::Open
+            | TestSignal::ContextBound
             | TestSignal::Await
             | TestSignal::UseTool
             | TestSignal::StartTwoTools
@@ -130,6 +139,10 @@ impl Session<TestSignal, TestAction> for TestSession {
                 }
                 (Lane::Think, TestSignal::Slow) => {
                     cx.emit_action(TestAction::Reply("slow".into()))?;
+                    break;
+                }
+                (Lane::Think, TestSignal::ContextBound) => {
+                    cx.emit_action(TestAction::Reply("bound".into()))?;
                     break;
                 }
                 (Lane::Think, TestSignal::Open) => {
@@ -1277,4 +1290,52 @@ fn soma_and_system_are_send_sync() {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<Soma<TestSignal, TestAction>>();
     assert_send_sync::<SomaSystem<TestSignal, TestAction>>();
+}
+
+struct ContextObserver {
+    seen: Arc<Mutex<Vec<Option<String>>>>,
+}
+
+impl Observer<TestSignal, TestAction> for ContextObserver {
+    fn observe(&self, event: &SomaEvent<'_, TestSignal, TestAction>) {
+        if let SomaEvent::RunStarted { run, .. } = event {
+            self.seen
+                .lock()
+                .unwrap()
+                .push(run.ctx.trigger_message_id().cloned());
+        }
+    }
+}
+
+#[tokio::test]
+async fn woken_run_uses_signal_context_override() {
+    let rec = Arc::new(Mutex::new(Recorder::default()));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let soma = Arc::new(
+        Soma::<TestSignal, TestAction>::builder()
+            .router(Arc::new(TestRouter))
+            .processor(
+                Lane::Think,
+                Arc::new(TestProcessor {
+                    lane: Lane::Think,
+                    rec: rec.clone(),
+                }),
+            )
+            .effector(Arc::new(RecordingEffector { rec: rec.clone() }))
+            .observer(Arc::new(ContextObserver { seen: seen.clone() }))
+            .build()
+            .expect("soma 应构建成功"),
+    );
+    let sys = start_system(soma).await;
+
+    assert_eq!(
+        sys.submit(TestSignal::ContextBound),
+        SubmitOutcome::Woken(Lane::Think)
+    );
+    wait_until(|| rec.lock().unwrap().actions.len() == 1).await;
+    assert_eq!(
+        seen.lock().unwrap().as_slice(),
+        &[Some("sig-ctx".to_string())]
+    );
+    sys.shutdown();
 }

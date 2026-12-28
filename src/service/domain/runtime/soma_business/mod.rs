@@ -17,11 +17,13 @@ pub mod message_sensor;
 pub mod neural_brain;
 pub mod projection;
 pub mod reply;
+pub mod reply_sender;
 pub mod router;
 pub mod signal;
 pub mod think;
 pub mod think_session;
 pub mod tool_port;
+pub mod turn_context;
 
 pub use action::OrganismAction;
 pub use assembler::{Organism, OrganismAssembler};
@@ -34,11 +36,13 @@ pub use message_sensor::{
 pub use neural_brain::{BrainChannel, BrainDalChannel, NeuralBrain};
 pub use projection::ThinkOutputEffector;
 pub use reply::{ReplyEffector, ReplySender};
+pub use reply_sender::RuntimeReplySender;
 pub use router::OrganismRouter;
 pub use signal::OrganismSignal;
 pub use think::{ThinkBrain, ThinkContext, ThinkDelta, ThinkError, ThinkRequest};
 pub use think_session::ThinkProcessor;
 pub use tool_port::{AgentTools, RuntimeToolPort, ToolRunner};
+pub use turn_context::RuntimeTurnContext;
 
 #[cfg(test)]
 #[path = "test_support.rs"]

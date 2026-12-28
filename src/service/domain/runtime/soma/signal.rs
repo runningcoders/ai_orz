@@ -2,6 +2,7 @@
 //!
 //! 框架只认这一层最小契约，业务信号 schema 由业务层以泛型 `S` 提供。
 
+use crate::pkg::RequestContext;
 use std::fmt;
 
 /// 执行通路：快反射 / 慢思考
@@ -85,6 +86,16 @@ pub trait SomaSignal: Send + Sync + 'static {
         Self: Sized,
     {
         None
+    }
+
+    /// 本 Run 的执行上下文（默认沿用实例基准上下文）
+    ///
+    /// 唤醒新 Run 时中枢调用本方法确定该 Run 的 `RequestContext`；业务信号可据此
+    /// 把消息级上下文（组织 / 用户 / 项目 / 任务 / 消息锚点）同步绑定到 Run 上，
+    /// 使会话、工具与轨迹共享同一份上下文。已有活跃 Run 时沿用原 Run 上下文
+    /// （追加输入不改变既有 Run 的身份）。
+    fn run_context(&self, base: &RequestContext) -> RequestContext {
+        base.clone()
     }
 }
 

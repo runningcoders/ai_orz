@@ -5,8 +5,10 @@
 //! 其余字段由业务组件自行解释。
 
 use crate::models::message::Message;
+use crate::pkg::RequestContext;
 use crate::pkg::reflex::signal::SensorSignal;
 use crate::service::domain::runtime::soma::{Delivery, Destination, SomaSignal};
+use common::enums::{CallerType, MessageRole};
 use serde_json::Value;
 use std::sync::Arc;
 
@@ -109,4 +111,43 @@ impl SomaSignal for OrganismSignal {
             _ => None,
         }
     }
+
+    fn run_context(&self, base: &RequestContext) -> RequestContext {
+        match self {
+            Self::Message { message } => message_run_context(base, message),
+            _ => base.clone(),
+        }
+    }
+}
+
+/// 从消息还原该轮 Run 的执行上下文（同步字段，与旧 `rebuild_context` 同口径）
+///
+/// 组织 / 调用方角色 / 归属用户 / 项目 / 任务 / Agent / 消息链锚点都在这里一次性
+/// 绑定到 Run 上，保证会话、工具与轨迹看到同一份上下文；需要查库补齐的画像组织
+/// 与任务归属回落在回合上下文解析时完成。
+pub(crate) fn message_run_context(base: &RequestContext, message: &Message) -> RequestContext {
+    let mut builder = base.to_builder();
+    if let Some(org_id) = &message.po.organization_id {
+        builder = builder.organization_id(org_id.clone());
+    }
+    let from_role = message.from_role();
+    builder = builder.caller_type(match from_role {
+        MessageRole::User => CallerType::User,
+        MessageRole::Agent => CallerType::Agent,
+        MessageRole::System => CallerType::System,
+    });
+    if let Some(user_id) =
+        crate::service::domain::runtime::soma_business::turn_context::resolve_owner_user_id(message)
+    {
+        builder = builder.user_id(user_id);
+    }
+    if let Some(project_id) = &message.po.project_id {
+        builder = builder.project_id(project_id.clone());
+    }
+    if let Some(task_id) = &message.po.task_id {
+        builder = builder.task_id(task_id.clone());
+    }
+    builder = builder.agent_id(message.po.to_id.clone());
+    builder = builder.trigger_message_id(message.po.id.clone());
+    builder.build()
 }

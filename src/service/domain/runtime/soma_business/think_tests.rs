@@ -371,3 +371,28 @@ async fn failed_brain_round_ends_without_reply() {
     assert!(summarize(&actions).is_empty());
     sys.shutdown();
 }
+
+#[tokio::test]
+async fn empty_final_still_emits_reply_action_for_settlement() {
+    let brain = Arc::new(ScriptBrain::new(vec![Step::Final(String::new())]));
+    let (effector, actions) = RecordingEffector::new();
+    let sys = start_system(brain, None, Arc::new(effector)).await;
+
+    assert_eq!(
+        sys.submit(OrganismSignal::message(message("m1"))),
+        SubmitOutcome::Woken(Lane::Think)
+    );
+    wait_until(|| has_reply(&actions)).await;
+    let replies: Vec<_> = summarize(&actions)
+        .into_iter()
+        .filter(|action| matches!(action, RecordedAction::Reply { .. }))
+        .collect();
+    assert_eq!(
+        replies,
+        vec![RecordedAction::Reply {
+            to: "m1".into(),
+            content: String::new(),
+        }]
+    );
+    sys.shutdown();
+}
