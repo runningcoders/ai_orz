@@ -19,7 +19,13 @@ pub enum OrganismSignal {
     ///
     /// 投递策略为 [`Delivery::Latest`]：Agent 思考期间连续来消息时保留最新触发，
     /// 会话应按需从消息存储对账，因此覆盖旧信号不丢数据。
-    Message { message: Arc<Message> },
+    ///
+    /// `ctx` 非空时作为本次 Run 的上下文（消费层已按消息还原 / 补齐组织、归属用户
+    /// 与模型信息）；为空时由 [`message_run_context`] 从消息字段构造。
+    Message {
+        message: Arc<Message>,
+        ctx: Option<Arc<RequestContext>>,
+    },
     /// 反射帧批（帧传感器 → 小脑；高频流，可覆盖旧批）
     ReflexFrame { signals: Vec<SensorSignal> },
     /// 大脑发起的工具调用（→ [`ToolPort`](crate::service::domain::runtime::soma::ToolPort)）
@@ -41,6 +47,15 @@ impl OrganismSignal {
     pub fn message(message: impl Into<Arc<Message>>) -> Self {
         Self::Message {
             message: message.into(),
+            ctx: None,
+        }
+    }
+
+    /// 带运行上下文的外部消息信号（消费层已按消息补齐组织 / 归属用户 / 模型信息）
+    pub fn message_with_context(message: impl Into<Arc<Message>>, ctx: RequestContext) -> Self {
+        Self::Message {
+            message: message.into(),
+            ctx: Some(Arc::new(ctx)),
         }
     }
 
@@ -114,7 +129,10 @@ impl SomaSignal for OrganismSignal {
 
     fn run_context(&self, base: &RequestContext) -> RequestContext {
         match self {
-            Self::Message { message } => message_run_context(base, message),
+            Self::Message { ctx: Some(ctx), .. } => (**ctx).clone(),
+            Self::Message {
+                message, ctx: None, ..
+            } => message_run_context(base, message),
             _ => base.clone(),
         }
     }
@@ -126,7 +144,7 @@ impl SomaSignal for OrganismSignal {
 /// 绑定到 Run 上，保证会话、工具与轨迹看到同一份上下文；需要查库补齐的画像组织
 /// 与任务归属回落在回合上下文解析时完成。
 pub(crate) fn message_run_context(base: &RequestContext, message: &Message) -> RequestContext {
-    let mut builder = base.to_builder();
+    let mut builder = base.to_builder().reset_run_scope();
     if let Some(org_id) = &message.po.organization_id {
         builder = builder.organization_id(org_id.clone());
     }

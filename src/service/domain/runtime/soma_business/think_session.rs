@@ -20,6 +20,7 @@ pub struct ThinkProcessor {
     context: Arc<dyn ThinkContext>,
     brain: Arc<dyn ThinkBrain>,
     options: ModelCallOptions,
+    max_rounds: Option<usize>,
 }
 
 impl ThinkProcessor {
@@ -33,7 +34,14 @@ impl ThinkProcessor {
             context,
             brain,
             options,
+            max_rounds: None,
         }
+    }
+
+    /// 设置单次 Run 最大思考轮次
+    pub fn with_max_rounds(mut self, max_rounds: usize) -> Self {
+        self.max_rounds = Some(max_rounds);
+        self
     }
 }
 
@@ -47,6 +55,11 @@ impl Processor<OrganismSignal, OrganismAction> for ThinkProcessor {
             context: self.context.clone(),
             brain: self.brain.clone(),
             options: self.options.clone(),
+            max_rounds: self.max_rounds.unwrap_or_else(|| {
+                crate::config::try_get()
+                    .map(|config| config.agent.max_thinking_rounds)
+                    .unwrap_or(365)
+            }),
             messages: Vec::new(),
             opened: false,
             reply_target: None,
@@ -65,6 +78,8 @@ enum RoundOutcome {
     ToolCalls,
     /// 被取消，会话安静退出
     Cancelled,
+    /// 达到最大思考轮次，安全收尾
+    Exhausted,
     /// 模型调用失败
     Failed(String),
 }
@@ -73,6 +88,7 @@ struct ThinkSession {
     context: Arc<dyn ThinkContext>,
     brain: Arc<dyn ThinkBrain>,
     options: ModelCallOptions,
+    max_rounds: usize,
     /// 当前对话（随工具往返与补充消息增长）
     messages: Vec<ChatMessage>,
     /// 是否已按首条消息装配过首轮对话
@@ -107,7 +123,7 @@ impl Session<OrganismSignal, OrganismAction> for ThinkSession {
                 let _ = self.accept(&run, signal).await?;
             }
             match self.think_round(&cx, &run, &cancel).await? {
-                RoundOutcome::Cancelled => return Ok(()),
+                RoundOutcome::Cancelled | RoundOutcome::Exhausted => return Ok(()),
                 RoundOutcome::Failed(reason) => {
                     return Err(err!(Internal, "思考失败: {reason}"));
                 }
@@ -134,7 +150,7 @@ impl ThinkSession {
     /// 吸收一条收件箱信号；返回「是否可以进入下一轮模型调用」
     async fn accept(&mut self, run: &SomaRun, signal: OrganismSignal) -> Result<bool> {
         match signal {
-            OrganismSignal::Message { message } => {
+            OrganismSignal::Message { message, .. } => {
                 if self.opened {
                     let rendered = self.context.render(&message);
                     if self.awaiting.is_empty() {
@@ -184,6 +200,18 @@ impl ThinkSession {
     ) -> Result<RoundOutcome> {
         if cancel.is_cancelled() {
             return Ok(RoundOutcome::Cancelled);
+        }
+        if self.rounds >= self.max_rounds {
+            crate::log_warn!(
+                &run.ctx,
+                "soma.think",
+                agent_id = %run.agent_id,
+                run_id = %run.run_id,
+                rounds = self.rounds,
+                max_rounds = self.max_rounds,
+                "达到最大思考轮次上限，安全收尾"
+            );
+            return Ok(RoundOutcome::Exhausted);
         }
         let request = ThinkRequest {
             messages: self.messages.clone(),

@@ -71,9 +71,17 @@ where
             fill_run(&mut row, run, Some(*lane));
             run.agent_id.clone()
         }
-        SomaEvent::RunFinished { lane, run, end } => {
+        SomaEvent::RunFinished {
+            lane,
+            run,
+            end,
+            error,
+        } => {
             row.insert("event".into(), Value::from("run_finished"));
             row.insert("end".into(), Value::from(end.as_str()));
+            if let Some(error) = error {
+                row.insert("error".into(), Value::from(*error));
+            }
             fill_run(&mut row, run, Some(*lane));
             run.agent_id.clone()
         }

@@ -396,3 +396,48 @@ async fn empty_final_still_emits_reply_action_for_settlement() {
     );
     sys.shutdown();
 }
+
+#[tokio::test]
+async fn strips_further_rounds_after_max_rounds_limit() {
+    let brain = Arc::new(ScriptBrain::new(vec![
+        Step::ToolCall(
+            vec![ToolCallRequest {
+                id: "c1".into(),
+                name: "echo".into(),
+                arguments: json!({}),
+            }],
+            None,
+        ),
+        Step::Final("never".into()),
+    ]));
+    let requests = brain.requests();
+    let (tool, _calls) = EchoToolPort::new();
+    let (effector, actions) = RecordingEffector::new();
+    let processor = ThinkProcessor::new(Arc::new(TestContext::new()), brain, Default::default())
+        .with_max_rounds(1);
+    let soma = Arc::new(
+        Soma::<OrganismSignal, OrganismAction>::builder()
+            .router(Arc::new(OrganismRouter))
+            .processor(Lane::Think, Arc::new(processor))
+            .tool(Arc::new(tool))
+            .effector(Arc::new(effector))
+            .build()
+            .expect("soma 应构建成功"),
+    );
+    let sys =
+        SomaSystem::start("agent-1", "awaken", test_ctx().await, soma).expect("实例应启动成功");
+
+    assert_eq!(
+        sys.submit(OrganismSignal::message(message("m1"))),
+        SubmitOutcome::Woken(Lane::Think)
+    );
+    wait_until(|| !sys.is_active(Lane::Think)).await;
+    assert_eq!(requests.lock().unwrap().len(), 1);
+    assert!(
+        !summarize(&actions)
+            .iter()
+            .any(|action| matches!(action, RecordedAction::Reply { .. })),
+        "达到轮次上限后不应再产出答复"
+    );
+    sys.shutdown();
+}

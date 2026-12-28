@@ -11,25 +11,61 @@
 //! `ingress()` 投递消息。
 
 use crate::models::agent::Agent;
+use crate::models::brain::Brain;
 use crate::models::cortex_types::ModelCallOptions;
+use crate::service::domain::runtime::soma::Observer;
 use crate::service::domain::runtime::soma_business::{
-    AgentTools, BrainDalChannel, NeuralBrain, Organism, OrganismAssembler, PromptSource,
-    ReplyEffector, ReplySender, RuntimeReplySender, RuntimeThinkContext, RuntimeToolPort,
-    RuntimeTurnContext, ThinkBrain, ThinkContext, ThinkOutputEffector, ToolRunner,
-    TurnContextProvider,
+    AgentTools, BrainDalChannel, NeuralBrain, Organism, OrganismAction, OrganismAssembler,
+    OrganismSignal, PromptSource, ReplyEffector, ReplySender, RuntimeReplySender,
+    RuntimeThinkContext, RuntimeToolPort, RuntimeTurnContext, ThinkBrain, ThinkContext,
+    ThinkOutputEffector, ToolRunner, TurnContextProvider,
 };
+use crate::service::domain::runtime::thinking_strength::{strength_base, strength_fallback};
+use crate::service::domain::runtime::types::config_resolve;
+use common::enums::ThinkingScene;
 use common::error::{Result, err};
 use std::sync::Arc;
+
+/// 未显式指定时的默认思考强度口径（与旧思考链无小脑裁决时一致）
+///
+/// Provider 未配置 `thinking_intensity` 时保持 `None`（请求体不下发该字段）。
+fn default_call_options(brain: &Brain) -> ModelCallOptions {
+    let thinking_intensity = brain
+        .model_provider()
+        .and_then(|po| po.thinking_intensity())
+        .map(|_| {
+            strength_fallback(
+                strength_base(brain),
+                ThinkingScene::Awaken.thinking_intensity_offset(),
+                0,
+            )
+        });
+    ModelCallOptions { thinking_intensity }
+}
 
 /// 装配一个 Agent 的有机体（Agent 需已加载工具/技能且已装配大脑）
 ///
 /// 模型调用选项由调用方按 Agent 运行配置传入（思考强度等）。
 pub fn assemble_organism(agent: Agent, options: ModelCallOptions) -> Result<Organism> {
+    assemble_organism_with(agent, options, Vec::new())
+}
+
+/// 装配一个 Agent 的有机体并挂载额外观察者（生命周期宿主 / 监控用）
+pub fn assemble_organism_with(
+    agent: Agent,
+    options: ModelCallOptions,
+    observers: Vec<Arc<dyn Observer<OrganismSignal, OrganismAction>>>,
+) -> Result<Organism> {
     let agent_id = agent.po.id.clone();
     let brain = agent
         .brain
         .clone()
         .ok_or_else(|| err!(Conflict, "Agent {agent_id} 大脑尚未装配"))?;
+    let options = if options.thinking_intensity.is_none() {
+        default_call_options(&brain)
+    } else {
+        options
+    };
 
     let domain = crate::service::domain::runtime::domain_impl();
     let prompt: Arc<dyn PromptSource> = domain.clone();
@@ -51,12 +87,19 @@ pub fn assemble_organism(agent: Agent, options: ModelCallOptions) -> Result<Orga
     let tool_port = Arc::new(RuntimeToolPort::new(tools, runner));
 
     let reply_sender: Arc<dyn ReplySender> = Arc::new(RuntimeReplySender::new());
-    let organism = OrganismAssembler::new(context, brain_port)
+    let max_rounds = crate::config::try_get()
+        .map(|_| config_resolve::max_thinking_rounds(&agent))
+        .unwrap_or(365);
+    let mut assembler = OrganismAssembler::new(context, brain_port)
         .options(options)
+        .max_rounds(max_rounds)
         .tool_port(tool_port)
         .effector(Arc::new(ThinkOutputEffector::new()))
-        .effector(Arc::new(ReplyEffector::new(reply_sender)))
-        .build()?;
+        .effector(Arc::new(ReplyEffector::new(reply_sender)));
+    for observer in observers {
+        assembler = assembler.observer(observer);
+    }
+    let organism = assembler.build()?;
     Ok(organism)
 }
 

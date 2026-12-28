@@ -14,6 +14,7 @@ pub mod action;
 pub mod assembler;
 pub mod assembly;
 pub mod context;
+pub mod host;
 pub mod message_sensor;
 pub mod neural_brain;
 pub mod projection;
@@ -28,10 +29,11 @@ pub mod turn_context;
 
 pub use action::OrganismAction;
 pub use assembler::{Organism, OrganismAssembler};
-pub use assembly::assemble_organism;
+pub use assembly::{assemble_organism, assemble_organism_with};
 pub use context::{
     EmptyTurnContext, PromptSource, RuntimeThinkContext, TurnContext, TurnContextProvider,
 };
+pub use host::{OrganismHost, RunReport};
 pub use message_sensor::{
     DEFAULT_MESSAGE_INGRESS_CAPACITY, MessageIngress, MessagePuller, MessageSensor,
 };

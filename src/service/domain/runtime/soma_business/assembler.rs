@@ -59,6 +59,7 @@ pub struct OrganismAssembler {
     context: Arc<dyn ThinkContext>,
     brain: Arc<dyn ThinkBrain>,
     options: ModelCallOptions,
+    max_rounds: Option<usize>,
     tool_port: Option<Arc<dyn ToolPort<OrganismSignal>>>,
     effectors: Vec<Arc<dyn Effector<OrganismAction>>>,
     guards: Vec<Arc<dyn Guard<OrganismSignal>>>,
@@ -73,6 +74,7 @@ impl OrganismAssembler {
             context,
             brain,
             options: ModelCallOptions::default(),
+            max_rounds: None,
             tool_port: None,
             effectors: Vec::new(),
             guards: Vec::new(),
@@ -84,6 +86,12 @@ impl OrganismAssembler {
     /// 模型调用参数（思考强度等）
     pub fn options(mut self, options: ModelCallOptions) -> Self {
         self.options = options;
+        self
+    }
+
+    /// 单次 Run 最大思考轮次（超过后会话安全收尾，不再发起新一轮模型调用）
+    pub fn max_rounds(mut self, max_rounds: usize) -> Self {
+        self.max_rounds = Some(max_rounds);
         self
     }
 
@@ -126,12 +134,13 @@ impl OrganismAssembler {
             Some(capacity) => MessageSensor::with_capacity(capacity),
             None => MessageSensor::new(),
         };
+        let mut processor = ThinkProcessor::new(self.context, self.brain, self.options);
+        if let Some(max_rounds) = self.max_rounds {
+            processor = processor.with_max_rounds(max_rounds);
+        }
         let mut builder = Soma::<OrganismSignal, OrganismAction>::builder()
             .router(Arc::new(OrganismRouter))
-            .processor(
-                Lane::Think,
-                Arc::new(ThinkProcessor::new(self.context, self.brain, self.options)),
-            )
+            .processor(Lane::Think, Arc::new(processor))
             .sensor(Arc::new(sensor));
         if let Some(port) = self.tool_port {
             builder = builder.tool(port);

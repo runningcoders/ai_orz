@@ -69,7 +69,9 @@ impl RuntimeDomainImpl {
         // ② 投递取消信号：`cancel()` 同步翻 AtomicBool（快照读）并广播 watch ——
         //    在飞的 LLM / 小脑 await 由 `select!` 竞争立即抢占（`race_cancel`）。
         //    注意：被抢占用的是「我们不再等它」，已派出去的工具调用不会被中断（T2 口径）。
-        let cancelled = AgentRuntimeStateManager::global().cancel_thinking(agent_id);
+        let cancelled = AgentRuntimeStateManager::global().cancel_thinking(agent_id)
+            || crate::service::domain::runtime::soma_business::OrganismHost::global()
+                .cancel(agent_id);
 
         log_info!(
             &ctx,

@@ -1,7 +1,8 @@
 //! Agent 唤醒消费者（业务层）
 //!
 //! 作为 AOP 事件中心的订阅者，消费两类事件：
-//! - `message.created` → 按 `to_role` 分发：Agent → `RuntimeDomain.awaken()`、
+//! - `message.created` → 按 `to_role` 分发：Agent → Soma 有机体宿主（外部 Agent
+//!   仍走 `RuntimeDomain.awaken()` 一次性派单）、
 //!   User → `MessageDomain.deliver_message()`、System → `RuntimeDomain.tool_execution()`
 //! - `agent.settle.requested` → 睡眠沉淀（`settle_agent_exclusive`）
 //!
@@ -58,6 +59,9 @@ use crate::service::domain::message::{
 };
 use crate::service::domain::organization::{self as organization_domain, OrganizationDomain};
 use crate::service::domain::project::{self as project_domain, ProjectDomain};
+use crate::service::domain::runtime::busy_guard::BusyGuard;
+use crate::service::domain::runtime::soma::RunEnd;
+use crate::service::domain::runtime::soma_business::OrganismHost;
 use crate::service::domain::runtime::{
     self as runtime_domain, RuntimeDomain, awakening::ThinkingOptions,
 };
@@ -1017,7 +1021,14 @@ impl MessageConsumer {
             None => (None, None, None),
         };
 
-        // 调用 RuntimeDomain 唤醒 Agent
+        // 内部 Agent 走 Soma 有机体新链路（外部 Agent 仍走既有一次性派单）
+        if !agent.po.kind.is_external() {
+            return self
+                .wake_with_soma(ctx, &agent, message, work_root_user_id.clone())
+                .await;
+        }
+
+        // 调用 RuntimeDomain 唤醒 Agent（外部 Agent 一次性派单）
         let awaken_result = match self
             .runtime_domain
             .awakening()
@@ -1572,6 +1583,143 @@ impl MessageConsumer {
             }
         }
 
+        Ok(())
+    }
+
+    /// 内部 Agent 的 Soma 有机体唤醒：提交消息 → 等待 Run 结束 → 收尾
+    ///
+    /// 回答、工具、轮次投影、小脑判定与 A2A 收口已由有机体内部组件完成；消费层只负责
+    /// 运行态释放（[`BusyGuard`] 兜底）与消息终态提交（正常 `Processed` / 取消 `Cancelled` /
+    /// 失败通知后 `Processed` / 实例关闭保持 `Pending` 等启动恢复）。
+    async fn wake_with_soma(
+        &self,
+        ctx: RequestContext,
+        agent: &crate::models::agent::Agent,
+        message: &Message,
+        work_root_user_id: Option<String>,
+    ) -> Result<()> {
+        let agent_id = agent.po.id.clone();
+        let _busy_guard = BusyGuard::new(agent_id.clone());
+        let report = match OrganismHost::global()
+            .wake(
+                agent.clone(),
+                crate::models::cortex_types::ModelCallOptions::default(),
+                ctx.clone(),
+                message.clone(),
+            )
+            .await
+        {
+            Ok(report) => report,
+            Err(e) => {
+                log_error!(
+                    &ctx,
+                    "handle_agent_message",
+                    "Agent {} 有机体唤醒失败: {}",
+                    agent_id,
+                    e
+                );
+                return Err(e);
+            }
+        };
+        log_info!(
+            &ctx,
+            "handle_agent_message",
+            agent_id = %agent_id,
+            run_id = %report.run_id,
+            end = ?report.end,
+            "soma run finished"
+        );
+        match report.end {
+            RunEnd::Completed => {
+                self.commit_wake_outcome(&ctx, &message.po.id, false, &[])
+                    .await;
+            }
+            RunEnd::Cancelled => {
+                self.commit_wake_outcome(&ctx, &message.po.id, true, &[])
+                    .await;
+            }
+            RunEnd::Failed => {
+                let reason = report.error.unwrap_or_else(|| "思考执行失败".to_string());
+                log_error!(
+                    &ctx,
+                    "handle_agent_message",
+                    agent_id = %agent_id,
+                    run_id = %report.run_id,
+                    reason = %reason,
+                    "Agent 思考失败，通知用户并置终态"
+                );
+                if let Err(notify_err) = self
+                    .notify_agent_failure_text(
+                        &ctx,
+                        message,
+                        &agent_id,
+                        &reason,
+                        work_root_user_id.clone(),
+                    )
+                    .await
+                {
+                    log_warn!(
+                        &ctx,
+                        "handle_agent_message",
+                        "通知用户 Agent 执行失败信息失败（不阻塞）: {}",
+                        notify_err
+                    );
+                }
+                self.commit_wake_outcome(&ctx, &message.po.id, false, &[])
+                    .await;
+            }
+            RunEnd::Aborted => {
+                // 实例关闭中止：保持 Pending，交给启动恢复 / 事件重投重新唤醒
+                log_warn!(
+                    &ctx,
+                    "handle_agent_message",
+                    agent_id = %agent_id,
+                    run_id = %report.run_id,
+                    "有机体实例关闭，消息保持待处理等待恢复"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// 按失败原因文本通知用户（Soma 链路，文案口径与旧通知一致）
+    async fn notify_agent_failure_text(
+        &self,
+        ctx: &RequestContext,
+        message: &Message,
+        agent_id: &str,
+        reason: &str,
+        fallback_user_id: Option<String>,
+    ) -> Result<()> {
+        let user_id = match message.from_role() {
+            MessageRole::User => message.po.from_id.clone(),
+            _ => fallback_user_id.unwrap_or_default(),
+        };
+        if user_id.is_empty() {
+            log_warn!(
+                ctx,
+                "notify_agent_failure",
+                "无法确定通知对象（agent={}, msg={}），跳过用户通知",
+                agent_id,
+                message.po.id
+            );
+            return Ok(());
+        }
+        let content = format!("⚠️ Agent 执行失败：{}", reason);
+        self.message_domain
+            .delivery()
+            .send_to_user(
+                ctx.clone(),
+                SendToUserCommand {
+                    from_agent_id: agent_id,
+                    to_user_id: &user_id,
+                    content: &content,
+                    project_id: message.po.project_id.as_deref(),
+                    task_id: message.po.task_id.as_deref(),
+                    reply_to_id: Some(message.po.id.as_str()),
+                },
+            )
+            .await?;
         Ok(())
     }
 

@@ -43,6 +43,8 @@ pub enum SomaEvent<'a, S: SomaSignal, A> {
         lane: Lane,
         run: &'a SomaRun,
         end: RunEnd,
+        /// 失败原因（仅 `RunEnd::Failed` 时有值，供观察者 / 生命周期收尾定位）
+        error: Option<&'a str>,
     },
     /// 信号投递到活跃 Run 的收件箱（覆盖 / 拒绝以投递结果计数为准）
     SignalDelivered {

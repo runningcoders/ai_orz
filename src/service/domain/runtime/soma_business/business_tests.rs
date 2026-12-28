@@ -56,9 +56,9 @@ fn signal_declares_destination_delivery_and_correlation() {
     assert!(msg.tool_failure("x").is_none());
 }
 
-#[test]
-fn message_signal_binds_message_context_to_run() {
-    let base = RequestContext::new_system();
+#[tokio::test]
+async fn message_signal_binds_message_context_to_run() {
+    let base = crate::service::domain::runtime::soma_business::test_support::test_ctx().await;
     let msg = Message::from_po(MessagePo {
         id: "m-ctx".to_string(),
         from_id: "user-9".to_string(),
@@ -82,6 +82,53 @@ fn message_signal_binds_message_context_to_run() {
     // 非消息信号沿用基准上下文
     let tool = OrganismSignal::tool_call("c1", "search", serde_json::json!({}));
     assert_eq!(tool.run_context(&base).user_id(), base.user_id());
+
+    // 常驻基准上下文的上一轮运行字段不得泄漏到下一轮
+    let stale = base
+        .to_builder()
+        .user_id("stale-user")
+        .organization_id("stale-org")
+        .project_id("stale-proj")
+        .task_id("stale-task")
+        .agent_id("stale-agent")
+        .trigger_message_id("stale-msg")
+        .build();
+    let next = Message::from_po(MessagePo {
+        id: "m-next".to_string(),
+        from_id: "agent-2".to_string(),
+        to_id: "agent-1".to_string(),
+        from_role: MessageRole::Agent,
+        ..Default::default()
+    });
+    let next_ctx = OrganismSignal::message(next).run_context(&stale);
+    assert_eq!(next_ctx.user_id(), None);
+    assert_eq!(next_ctx.organization_id(), None);
+    assert_eq!(next_ctx.project_id(), None);
+    assert_eq!(next_ctx.task_id(), None);
+    assert_eq!(next_ctx.agent_id().map(String::as_str), Some("agent-1"));
+    assert_eq!(
+        next_ctx.trigger_message_id().map(String::as_str),
+        Some("m-next")
+    );
+
+    // 显式携带上下文的消息信号原样采用（消费层补齐后的组织 / 归属用户 / 模型信息）
+    let explicit = base
+        .to_builder()
+        .user_id("resolved-user")
+        .organization_id("org-resolved")
+        .trigger_message_id("m-explicit")
+        .build();
+    let passed =
+        OrganismSignal::message_with_context(message("m-explicit"), explicit).run_context(&base);
+    assert_eq!(passed.user_id().map(String::as_str), Some("resolved-user"));
+    assert_eq!(
+        passed.organization_id().map(String::as_str),
+        Some("org-resolved")
+    );
+    assert_eq!(
+        passed.trigger_message_id().map(String::as_str),
+        Some("m-explicit")
+    );
 }
 
 #[tokio::test]
@@ -139,7 +186,7 @@ async fn message_sensor_forwards_pushed_and_pulled_messages() {
     let sink = SignalSink::new({
         let seen = seen.clone();
         move |signal: OrganismSignal| {
-            if let OrganismSignal::Message { message } = signal {
+            if let OrganismSignal::Message { message, .. } = signal {
                 seen.lock().unwrap().push(message.id().to_string());
             }
             SubmitOutcome::Woken(Lane::Think)

@@ -185,7 +185,8 @@ impl ThinkContext for RuntimeThinkContext {
             }
         };
         let ctx = turn.enrich_ctx(&run.ctx);
-        let mut options = ThinkingOptions::new();
+        let mut options = ThinkingOptions::new()
+            .with_max_thinking_rounds(config_resolve::max_thinking_rounds(agent));
         if let Some(project) = turn.project {
             options = options.with_project(project);
         }

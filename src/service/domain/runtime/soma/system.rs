@@ -538,6 +538,7 @@ where
             Ok(()) if cancel_for_end.is_cancelled() => RunEnd::Cancelled,
             Ok(()) => RunEnd::Completed,
         };
+        let error_text = result.as_ref().err().map(|e| e.to_string());
         if let Err(e) = result {
             crate::log_warn!(
                 &run.ctx,
@@ -549,7 +550,7 @@ where
             );
         }
         if let Some(sys) = weak.upgrade() {
-            sys.finish_run(&run, run_ref.lane, end);
+            sys.finish_run(&run, run_ref.lane, end, error_text.as_deref());
         }
     }
 }
@@ -762,12 +763,22 @@ where
                     error = %e,
                     "处理器开启会话失败"
                 );
-                self.finish_run(&driver.run, run_ref.lane, RunEnd::Failed);
+                self.finish_run(
+                    &driver.run,
+                    run_ref.lane,
+                    RunEnd::Failed,
+                    Some("处理器开启会话失败"),
+                );
                 return self.dropped("处理器开启会话失败");
             }
         };
         let Ok(handle) = Handle::try_current() else {
-            self.finish_run(&driver.run, run_ref.lane, RunEnd::Failed);
+            self.finish_run(
+                &driver.run,
+                run_ref.lane,
+                RunEnd::Failed,
+                Some("缺少异步运行时"),
+            );
             return self.dropped("缺少异步运行时");
         };
         let weak = Arc::downgrade(self);
@@ -1068,7 +1079,7 @@ where
     /// 收尾：移除槽位（活跃或已顶替待收尾）、关闭收件箱、清掉该 Run 的 call 登记
     ///
     /// 被新 Run 顶替的旧 Run 同样会正常发出 `RunFinished`，不会因槽位被覆盖而丢收尾事件。
-    fn finish_run(self: &Arc<Self>, run: &SomaRun, lane: Lane, end: RunEnd) {
+    fn finish_run(self: &Arc<Self>, run: &SomaRun, lane: Lane, end: RunEnd, error: Option<&str>) {
         let slot = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.closed {
@@ -1089,6 +1100,7 @@ where
             lane,
             run: &slot.run,
             end,
+            error,
         });
         self.bump(|s| s.runs_finished += 1);
     }
@@ -1124,6 +1136,7 @@ where
                 lane: slot.lane,
                 run: &slot.run,
                 end: RunEnd::Aborted,
+                error: None,
             });
             self.bump(|s| s.runs_finished += 1);
         }
