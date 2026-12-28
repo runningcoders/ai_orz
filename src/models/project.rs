@@ -385,6 +385,7 @@ pub fn progress_summary_from_tasks(tasks: &[crate::models::task::Task]) -> Proje
     let mut in_progress = 0;
     let mut pending = 0;
     let mut cancelled = 0;
+    let mut archived = 0;
     let mut total_progress: u32 = 0;
 
     for task in tasks {
@@ -396,7 +397,7 @@ pub fn progress_summary_from_tasks(tasks: &[crate::models::task::Task]) -> Proje
             // 已提交但未验收 = 项目尚未完成，计入「进行中」，避免进度汇总虚高。
             common::enums::task::TaskStatus::PendingReview => in_progress += 1,
             common::enums::task::TaskStatus::Cancelled => cancelled += 1,
-            common::enums::task::TaskStatus::Archived => {}
+            common::enums::task::TaskStatus::Archived => archived += 1,
         }
     }
 
@@ -407,6 +408,7 @@ pub fn progress_summary_from_tasks(tasks: &[crate::models::task::Task]) -> Proje
         pending,
         blocked: 0,
         cancelled,
+        archived,
         overall_percent: if total > 0 {
             total_progress / total as u32
         } else {
@@ -429,5 +431,101 @@ mod tests {
 
         // 非法毫秒值优雅降级，不 panic
         assert_eq!(format_datetime(i64::MAX), "未知");
+    }
+
+    /// 测试用 Task 夹具：只关心 status 与 progress，其余字段取默认
+    fn make_task(
+        status: common::enums::task::TaskStatus,
+        progress: i32,
+    ) -> crate::models::task::Task {
+        let mut po = crate::models::task::TaskPo::new(
+            "t".to_string(),
+            "任务".to_string(),
+            String::new(),
+            0,
+            Vec::new(),
+            None,
+            None,
+            None,
+            Vec::new(),
+            "u1".to_string(),
+            common::enums::AssigneeType::User,
+            "u1".to_string(),
+            Some("p1".to_string()),
+            "u1".to_string(),
+        );
+        po.status = status;
+        po.progress = progress;
+        crate::models::task::Task::from_po(po)
+    }
+
+    /// 归档任务计入 archived，total 仍 = tasks.len()、overall_percent 分母不排除归档
+    #[test]
+    fn progress_summary_counts_archived_without_touching_overall_percent() {
+        use common::enums::task::TaskStatus;
+        let tasks = vec![
+            make_task(TaskStatus::Completed, 100),
+            make_task(TaskStatus::Completed, 100),
+            make_task(TaskStatus::Completed, 100),
+            make_task(TaskStatus::Completed, 100),
+            make_task(TaskStatus::Completed, 100),
+            make_task(TaskStatus::Completed, 100),
+            make_task(TaskStatus::Archived, 0),
+            make_task(TaskStatus::Archived, 0),
+        ];
+        let s = progress_summary_from_tasks(&tasks);
+        assert_eq!(
+            s.total_tasks, 8,
+            "total 仍 = tasks.len()，归档任务计入 total"
+        );
+        assert_eq!(s.completed, 6);
+        assert_eq!(s.archived, 2, "归档任务应计入 archived");
+        assert_eq!(s.cancelled, 0);
+        assert_eq!(
+            s.overall_percent, 75,
+            "overall_percent 分母不排除 archived：600 / 8 = 75"
+        );
+    }
+
+    /// 无归档任务时 archived = 0，其余计数口径与旧行为一致（含 PendingReview 归进行中）
+    #[test]
+    fn progress_summary_without_archived_keeps_behavior() {
+        use common::enums::task::TaskStatus;
+        let tasks = vec![
+            make_task(TaskStatus::Pending, 0),
+            make_task(TaskStatus::PendingReview, 100),
+            make_task(TaskStatus::InProgress, 50),
+            make_task(TaskStatus::Completed, 100),
+            make_task(TaskStatus::Cancelled, 0),
+        ];
+        let s = progress_summary_from_tasks(&tasks);
+        assert_eq!(s.total_tasks, 5);
+        assert_eq!(s.archived, 0);
+        assert_eq!(s.completed, 1);
+        assert_eq!(s.in_progress, 2, "PendingReview 仍归进行中");
+        assert_eq!(s.pending, 1);
+        assert_eq!(s.cancelled, 1);
+        assert_eq!(s.blocked, 0);
+        assert_eq!(s.overall_percent, 50, "(0 + 100 + 50 + 100 + 0) / 5 = 50");
+    }
+
+    /// 旧 JSON（无 archived 键）反序列化得 archived = 0：契约向后兼容靠 #[serde(default)]
+    #[test]
+    fn progress_summary_deserializes_without_archived_field() {
+        let json = r#"{
+            "total_tasks": 3,
+            "completed": 2,
+            "in_progress": 0,
+            "pending": 0,
+            "blocked": 0,
+            "cancelled": 1,
+            "overall_percent": 66
+        }"#;
+        let s: ProjectProgressSummary =
+            serde_json::from_str(json).expect("无 archived 键的旧 JSON 应可反序列化");
+        assert_eq!(s.archived, 0);
+        assert_eq!(s.total_tasks, 3);
+        assert_eq!(s.cancelled, 1);
+        assert_eq!(s.overall_percent, 66);
     }
 }

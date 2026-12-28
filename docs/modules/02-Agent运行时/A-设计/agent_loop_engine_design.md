@@ -248,6 +248,7 @@ pub struct ProjectProgressSummary {
     pub pending: usize,
     pub blocked: usize,
     pub cancelled: usize,
+    pub archived: usize,        // 已归档数（计入 total_tasks，不排除 overall_percent 分母）
     pub overall_percent: u32,   // Σ(task.progress) / total_tasks
 }
 ```

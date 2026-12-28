@@ -279,6 +279,9 @@ pub struct ProjectProgressSummary {
     pub blocked: usize,
     /// 已取消数
     pub cancelled: usize,
+    /// 已归档数
+    #[serde(default)]
+    pub archived: usize,
     /// 整体进度百分比（0-100，任务进度均值）
     pub overall_percent: u32,
 }

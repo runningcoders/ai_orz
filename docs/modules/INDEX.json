@@ -3,7 +3,7 @@
   "schema": 1,
   "note": "机器可读知识库索引，由 `make wiki-index` 重建，请勿手工编辑。path 相对 docs/modules/；status 只从文档显式信号推导，未标注表示需人工确认。",
   "total": 689,
-  "total_bytes": 14665349,
+  "total_bytes": 14665823,
   "modules": [
     {
       "id": "00-总览与架构",
@@ -698,7 +698,7 @@
           "path": "02-Agent运行时/A-设计/agent_loop_engine_design.md",
           "name": "agent_loop_engine_design",
           "title": "Agent 循环驱动引擎设计",
-          "bytes": 36120,
+          "bytes": 36227,
           "status": "已废弃",
           "scope": [],
           "related": []
@@ -2298,7 +2298,7 @@
           "path": "05-任务与项目/C-知识/Project 维度统计.md",
           "name": "Project 维度统计",
           "title": "Project 维度统计",
-          "bytes": 16029
+          "bytes": 16059
         },
         {
           "tier": "C-知识",
@@ -2578,7 +2578,7 @@
           "path": "05-任务与项目/C-知识/项目管理.md",
           "name": "项目管理",
           "title": "项目管理（业务功能层）",
-          "bytes": 18489
+          "bytes": 18500
         },
         {
           "tier": "C-知识",
@@ -4792,7 +4792,7 @@
           "path": "11-前端应用/C-知识/API 客户端.md",
           "name": "API 客户端",
           "title": "API 客户端",
-          "bytes": 27449
+          "bytes": 27577
         },
         {
           "tier": "C-知识",
@@ -5009,7 +5009,7 @@
           "path": "11-前端应用/C-知识/消息与工作区页面.md",
           "name": "消息与工作区页面",
           "title": "消息与工作区页面",
-          "bytes": 32906
+          "bytes": 32939
         },
         {
           "tier": "C-知识",
@@ -5065,7 +5065,7 @@
           "path": "11-前端应用/C-知识/聊天侧面板.md",
           "name": "聊天侧面板",
           "title": "聊天侧面板",
-          "bytes": 29015
+          "bytes": 29171
         },
         {
           "tier": "C-知识",
@@ -6169,7 +6169,7 @@
           "path": "13-数据模型/C-知识/统计数据分析对象.md",
           "name": "统计数据分析对象",
           "title": "统计数据分析对象",
-          "bytes": 15545
+          "bytes": 15554
         },
         {
           "tier": "C-知识",
