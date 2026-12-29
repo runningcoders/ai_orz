@@ -1,16 +1,13 @@
 //! Runtime Awakening 具体实现
 //!
-//! 本文件只保留 `RuntimeAwakening` trait 的四大入口方法：
+//! 本文件保留 `RuntimeAwakening` trait 的三个入口方法：
 //! - `wake_agent_brain`：装配 Brain
-//! - `awaken`：唤醒并跑完一次思考生命周期（**编排在 `lifecycle::standard`，
-//!   图执行仍走 `legacy_awaken`**；这里只做入口转发，见方法注释）
+//! - `awaken`：外部 Agent 一次性派单（内部 Agent 已迁至 Soma 有机体）
 //! - `settle_pending`：沉睡沉淀记忆（**编排在 `lifecycle::settle`，图执行走
 //!   `legacy_settle`**）
-//! - `analyze_input_intent`：意图分析（**编排在 `lifecycle::intent`**，核心委托
-//!   `intent_analyze`）
 //!
-//! 共享类型在 `types.rs`，think loop 引擎在 `think_loop.rs`，
-//! 意图分析核心 + JSON 解析在 `intent_analyze.rs`，总结退出在 `summary.rs`。
+//! 共享类型在 `types.rs`，think loop 引擎在 `think_loop.rs`。
+//! 旧常规唤醒图（`legacy_awaken`）与意图分析链路已随内部 Agent 迁移下线。
 
 use crate::enrich_ctx;
 use crate::models::agent::Agent;
@@ -31,7 +28,17 @@ use common::enums::{MemoryStatus, MemoryType};
 use common::error::Result;
 use std::sync::Arc;
 
-use super::think_loop::context_overflow_threshold;
+/// 上下文溢出阈值（token）：取模型提供方的推荐上下文长度；未配置时返回 None（不启用阈值）。
+///
+/// 取值链只有一处实现（`ModelProviderConfig::recommended_context_length_tokens`），
+/// 各慢通路（唤醒 / 沉淀 / 反射旁路 / 压缩）共用同一口径，禁止各处再算一份比例。
+pub(crate) fn context_overflow_threshold(agent: &Agent) -> Option<u64> {
+    agent
+        .brain
+        .as_ref()
+        .and_then(|brain| brain.model_provider())
+        .and_then(|po| po.recommended_context_length_tokens())
+}
 
 /// 单条多模态用户消息的视觉 part 上限（锚点 + 本批注入消息共用）
 ///
@@ -41,7 +48,6 @@ pub(crate) const MAX_IMAGES_PER_MESSAGE: usize = common::mime::MAX_VISION_IMAGES
 // ==================== re-export（保持外部引用路径不变）====================
 // pub use 同时完成导入（供本文件内部使用）和 re-export（供外部 awakening::xxx 访问）
 
-pub use super::intent_analyze::{extract_first_json_object, parse_intent_analysis_json};
 pub use super::types::{IntentAnalysis, ThinkLoopResult, ThinkingOptions};
 
 // ==================== 场景辅助函数（消除重复逻辑）====================
@@ -581,14 +587,10 @@ impl RuntimeAwakening for RuntimeDomainImpl {
         Ok(ctx)
     }
 
-    /// 唤醒 Agent：一次完整思考生命周期的执行入口
+    /// 唤醒 Agent：**仅服务外部 Agent 的一次性派单**
     ///
-    /// 编排已收敛到 [`lifecycle::standard::StandardLifecycle`]：Trace 准备 / 图依赖
-    /// 装配 / 结果映射都在生命周期钩子里，由 [`TurnRunner`] 保证
-    /// `prepare → execute → finish` 的顺序与「收尾恰好一次」。
-    ///
-    /// ⚠️ 忙碌状态 / 压缩回环 / 统计上报 / 异常兜底仍在 [`legacy_awaken`] 图编排内，
-    /// 这里只做「输入 → 生命周期 → 结果」的转换。
+    /// 内部 Agent 的唤醒已迁移到 Soma 有机体（`soma_business`，由消息消费者
+    /// 经 `wake_with_soma` 驱动），不再经过本方法。
     async fn awaken(
         &self,
         ctx: RequestContext,
@@ -596,27 +598,13 @@ impl RuntimeAwakening for RuntimeDomainImpl {
         message: &Message,
         options: &ThinkingOptions,
     ) -> Result<AwakeningResult> {
-        // 主循环分流：外部 Agent 一次性派单（组织 prompt → 派单 → 组织响应），
-        // 不进 Brain / think_loop / 小脑 / 工具循环。
-        if agent.po.kind.is_external() {
-            return super::external_dispatch::run_external_dispatch(
-                self, ctx, agent, message, options,
-            )
-            .await;
+        if !agent.po.kind.is_external() {
+            return Err(common::error::err!(
+                Internal,
+                "内部 Agent 的唤醒由 Soma 有机体承接，RuntimeAwakening::awaken 仅服务外部 Agent 一次性派单"
+            ));
         }
-
-        let turn = super::lifecycle::LifecycleTurn::new(ctx, ThinkingScene::Awaken)
-            .with_agent(agent.clone())
-            .with_message(message.clone())
-            .with_options(options.clone());
-        let mut lifecycle =
-            super::lifecycle::standard::StandardLifecycle::new(Arc::new(self.clone()));
-        super::lifecycle::TurnRunner::new(&mut lifecycle, turn)
-            .run()
-            .await?;
-        lifecycle
-            .take_outcome()
-            .ok_or_else(|| common::error::err!(Internal, "awaken 生命周期未产出结果"))
+        super::external_dispatch::run_external_dispatch(self, ctx, agent, message, options).await
     }
 
     /// 扫描全部未沉淀短期记忆，按上下文预算分批沉淀（与 awaken 对称）
@@ -636,35 +624,36 @@ impl RuntimeAwakening for RuntimeDomainImpl {
         options: &ThinkingOptions,
         settle_limit: usize,
     ) -> Result<usize> {
-        let turn = super::lifecycle::LifecycleTurn::new(ctx, ThinkingScene::Settle)
-            .with_agent(agent.clone())
-            .with_options(options.clone());
-        let mut lifecycle =
-            super::lifecycle::settle::SettleLifecycle::new(Arc::new(self.clone()), settle_limit);
-        super::lifecycle::TurnRunner::new(&mut lifecycle, turn)
-            .run()
-            .await?;
-        Ok(lifecycle.take_settled_count().unwrap_or_default())
-    }
-
-    async fn analyze_input_intent(
-        &self,
-        ctx: RequestContext,
-        agent: &Agent,
-        message: &Message,
-        options: &ThinkingOptions,
-    ) -> Result<IntentAnalysis> {
-        let turn = super::lifecycle::LifecycleTurn::new(ctx, ThinkingScene::IntentAnalyze)
-            .with_agent(agent.clone())
-            .with_message(message.clone())
-            .with_options(options.clone());
-        let mut lifecycle = super::lifecycle::intent::IntentLifecycle::new(Arc::new(self.clone()));
-        super::lifecycle::TurnRunner::new(&mut lifecycle, turn)
-            .run()
-            .await?;
-        lifecycle
-            .take_result()
-            .ok_or_else(|| common::error::err!(Internal, "intent 生命周期未产出结果"))
+        let ctx = crate::enrich_ctx!(&ctx, agent);
+        crate::log_info!(
+            &ctx,
+            "settle_pending",
+            "settle entered, agent_id={}, settle_limit={}, has_project={}",
+            agent.po.id,
+            settle_limit,
+            options.project.is_some()
+        );
+        let input = crate::service::domain::runtime::soma_business::settle::SettleInput {
+            domain: Arc::new(self.clone()),
+            ctx: ctx.clone(),
+            agent: agent.clone(),
+            options: options.clone(),
+            trace_ids: Vec::new(),
+            settle_limit,
+        };
+        let outcome =
+            crate::service::domain::runtime::soma_business::settle::run_settle(input).await?;
+        crate::log_info!(
+            &ctx,
+            "settle_pending",
+            "settle finished, agent_id={}, batches={}, attempts={}, settled={}, blocked={:?}",
+            outcome.agent_id,
+            outcome.batches,
+            outcome.attempts,
+            outcome.settled_count,
+            outcome.blocked
+        );
+        Ok(outcome.settled_count)
     }
 }
 

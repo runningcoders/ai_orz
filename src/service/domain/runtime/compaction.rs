@@ -25,9 +25,8 @@
 //! 不改记忆状态；也**完全不操作 Agent 运行时状态**（不像 sleep_and_settle 会
 //! set_resting / set_idle），因为压缩发生在 awaken 主循环内部，Agent 必须保持 Busy。
 
-use super::types::ThinkLoopParams;
 use crate::models::agent::Agent;
-use crate::models::cortex_types::ChatMessage;
+use crate::models::cortex_types::{ChatMessage, ModelCallOptions, ThinkResult};
 use crate::models::events::AgentLoopEvent;
 use crate::models::memory::{MemoryCreateParams, MemoryTrace, ShortTermMemoryIndexPo};
 use crate::pkg::agent_runtime_state::AgentThinkRuntime;
@@ -110,7 +109,7 @@ impl CompactMode {
 /// 只是把 `think_loop::context_overflow_threshold` 领到本模块：凡「按容量占比算
 /// 预算」的消费点都经这里取数，不许各自 `agent.brain...` 拼一遍取值链。
 pub(crate) fn context_capacity_of(agent: &Agent) -> Option<u64> {
-    super::think_loop::context_overflow_threshold(agent)
+    super::awakening::context_overflow_threshold(agent)
 }
 
 /// 原文记账的 token 硬上限（容量未配置 ⇒ `None` ＝ 不裁）
@@ -286,7 +285,7 @@ pub(crate) fn build_compaction_policy(agent: &Agent) -> Arc<dyn crate::pkg::poli
     // 至少按 1 处理；链路维度本身不依赖配置，不会退化成全部原文记账。
     let threshold = super::types::config_resolve::compaction_threshold_tokens(agent).max(1);
     // 容量取全仓唯一入口（推荐值 > max × 60% > 未配置）
-    let capacity = super::think_loop::context_overflow_threshold(agent);
+    let capacity = super::awakening::context_overflow_threshold(agent);
     compaction_policy_for(threshold as u64, compaction_chain_min_tool_tokens(capacity))
 }
 
@@ -603,15 +602,8 @@ impl RuntimeDomainImpl {
         let with_user_reply = mode.with_user_reply();
         let start_time = std::time::Instant::now();
 
-        // 场景内轮次预算（不从唤醒总轮次里扣）：
-        // - 溢出回环 / 正常收尾存档 → 固定小预算
-        // - 轮次耗尽的收尾回复 → Agent 的 `summary_max_rounds`（这是最后一次
-        //   向用户交付结果的机会，允许单独放宽；`.max(1)` 保证它至少能说话）
-        let max_rounds = if with_user_reply {
-            super::types::config_resolve::summary_max_rounds(agent).max(1)
-        } else {
-            COMPACT_MAX_ROUNDS
-        };
+        // 场景内轮次预算：压缩是「一次总结调用」，不再走多轮思考环；
+        // 轮次耗尽收尾回复同样只跑一次模型调用（只产出正文，不执行工具）。
 
         // 1. 构造场景 trace（不写 Agent 状态，仅用于审计追溯）
         //    log_id 用场景前缀，压缩与总结在记忆轨迹里也能一眼区分
@@ -635,73 +627,75 @@ impl RuntimeDomainImpl {
         messages.push(ChatMessage::user(&instruction));
         trace.input = instruction.clone();
 
-        // 3. 局部思考运行时：仅用于取消信号与策略评估，**不注册到全局状态**
-        //    （注册会覆盖 awaken 的 think_runtime，也会让 BusyGuard 的清理逻辑误伤主循环）
-        //
-        // ⚠️ **压缩 / 总结豁免取消**（T5 口径，2026-12-27 AMan 修订）：
-        //    这里的 `AgentThinkRuntime::new` 是**局部对象**——不注册全局
-        //    （不走 `AgentRuntimeStateManager::set_think_runtime`），所以
-        //    `cancel_thinking` 打不到它，压缩 / 总结的 think loop 收不到取消信号。
-        //    **不得把它改成注册全局**：取消只抢占「等待」（LLM / 小脑 await），
-        //    压缩 / 总结涉及上下文与短期记忆的连续性，不得被取消打断。
-        //    主链不再等它由 `CompactNode::run` 的 `race_cancel` 承担（取消赢 →
-        //    主链立即走 EXIT_CANCELLED，本 future 在后台跑完、产出照常落库）。
-        let think_runtime = Arc::new(AgentThinkRuntime::new(
-            agent.po.id.clone(),
-            trace_id.clone(),
-        ));
-
-        // 4. 发布循环启动事件
+        // 3. 发布循环启动事件
         let _ = crate::pkg::aop::publish(
             &ctx,
             AgentLoopEvent::started(&agent.po.id, &trace_id, scene.as_str(), None),
         )
         .await;
 
-        // 5. 执行压缩循环（场景内小预算：与 Agent 的唤醒级 max_thinking_rounds 无关）
+        // 4. 执行一次总结调用（单次模型调用，不经多轮工具环）
         //
         // 工具描述符必须与主循环（Awaken）逐字节一致：provider 的 prefix cache
-        // 从 tools 段开始匹配，裁剪 schema 会让整段前缀失配（实测压缩命中率
-        // 只有个位数，而主循环 90%+）。本场景禁止执行工具这件事交给 think_round
-        // 在**调用时**拦截，不靠裁剪 schema 实现。
+        // 从 tools 段开始匹配，裁剪 schema 会让整段前缀失配。
+        // ⚠️ 压缩 / 总结豁免取消：这里用独立未取消令牌，`cancel_thinking` 打不到它。
         let tool_descriptors = build_scene_tool_descriptors(agent, ThinkingScene::Awaken);
-        let result = self
-            .run_think_loop(
-                ThinkLoopParams::new(
-                    ctx.clone(),
-                    agent,
-                    scene,
-                    &trace_id,
+        let thinking_intensity = agent.brain.as_ref().and_then(|brain| {
+            brain
+                .model_provider()
+                .and_then(|po| po.thinking_intensity())
+                .map(|_| {
+                    super::thinking_strength::strength_fallback(
+                        super::thinking_strength::strength_base(brain),
+                        scene.thinking_intensity_offset(),
+                        0,
+                    )
+                })
+        });
+        let output = match agent.brain.clone() {
+            Some(brain_entity) => {
+                let channel = Arc::new(super::soma_business::BrainDalChannel::new(
+                    self.brain_dal_handle(),
+                    brain_entity,
+                ));
+                let brain = super::soma_business::NeuralBrain::new(channel);
+                let run =
+                    super::soma::SomaRun::new(agent.po.id.clone(), scene.as_str(), ctx.clone())
+                        .with_run_id(trace_id.clone());
+                let request = super::soma_business::ThinkRequest {
                     messages,
-                    &tool_descriptors,
+                    tools: tool_descriptors,
+                    options: ModelCallOptions { thinking_intensity },
+                };
+                match super::soma_business::ThinkBrain::stream(
+                    &brain,
+                    &run,
+                    request,
+                    &|_| {},
+                    super::soma::CancelToken::new(),
                 )
-                .with_brain_dal(self.brain_dal_handle())
-                .with_rounds(max_rounds, 0)
-                .with_monitoring(&think_runtime)
-                .with_strength_slot(strength_slot),
-            )
-            .await;
-
-        let (output, compacted_summary) = match result {
-            Ok(crate::service::domain::runtime::types::ThinkLoopResult::Final {
-                content, ..
-            }) => {
-                let summary = parse_compacted_summary(&content);
-                (content, summary)
+                .await
+                {
+                    Ok(ThinkResult::Final { content, .. }) => content,
+                    Ok(_) => {
+                        crate::log_warn!(&ctx, "compact", "compact call did not reach Final");
+                        String::new()
+                    }
+                    Err(e) => {
+                        crate::log_warn!(&ctx, "compact", "compact call failed: {:?}", e);
+                        String::new()
+                    }
+                }
             }
-            Ok(other) => {
-                crate::log_warn!(
-                    &ctx,
-                    "compact",
-                    "compact loop did not reach Final: {:?}",
-                    other
-                );
-                (String::new(), None)
+            None => {
+                crate::log_warn!(&ctx, "compact", "agent brain not assembled");
+                String::new()
             }
-            Err(e) => {
-                crate::log_warn!(&ctx, "compact", "compact loop failed: {:?}", e);
-                (String::new(), None)
-            }
+        };
+        let compacted_summary = if output.is_empty() {
+            None
+        } else {
+            parse_compacted_summary(&output)
         };
 
         // 5.5 由框架落库：trace_ids / tags 我们填，保证可追溯且不会漏写。

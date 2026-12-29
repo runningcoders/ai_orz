@@ -15,7 +15,7 @@ use crate::service::domain::hr::domain as hr_domain;
 use crate::service::domain::runtime::awakening::ThinkingOptions;
 use crate::service::domain::runtime::busy_guard::BusyGuard;
 use crate::service::domain::runtime::domain as runtime_domain;
-use crate::service::domain::runtime::legacy_settle::pending::PENDING_MAX_ITEMS;
+use crate::service::domain::runtime::soma_business::settle::PENDING_MAX_ITEMS;
 use ai_orz_macros::{generate_http_handler, register_handler_tool};
 use common::api::{SettleMemoryParams, SettleMemoryResponse};
 use common::enums::ThinkingScene;
@@ -23,7 +23,7 @@ use common::error::{Result, bail_err};
 
 // 单向再导出：CronTrigger 的 agent_rest 全局沉淀仍通过本模块取 `agent_id`，
 // 保持既有引用路径不变；实现只有 Domain 里一份。
-pub(crate) use crate::service::domain::runtime::legacy_settle::pending::short_term_of;
+pub(crate) use crate::service::domain::runtime::soma_business::settle::short_term_of;
 
 /// 取出短期记忆索引（可变）
 ///
