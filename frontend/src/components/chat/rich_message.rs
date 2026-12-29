@@ -14,6 +14,7 @@
 
 use common::api::MessageListItem;
 use dioxus::prelude::*;
+use wasm_bindgen::JsCast;
 
 use crate::components::avatar_bubble::{AvatarBubble, AvatarTone, BubbleAlign};
 use crate::components::chat::VoiceMessageBody;
@@ -244,10 +245,31 @@ pub fn RichMessageItem(
     }
 }
 
+/// 安全取 `navigator.clipboard`。
+///
+/// ⚠️ 非安全上下文（`http://<内网 IP>:3000` 之类的 http 非 localhost 访问）下
+/// `navigator.clipboard` 是 `undefined`；web-sys 的 `Navigator::clipboard()` 是
+/// **非 catch 的 getter**（`pub fn clipboard(this: &Navigator) -> Clipboard`），
+/// 直接调用会抛 JS `TypeError: Cannot read properties of undefined (reading 'writeText')`
+/// 且 wasm-bindgen 不接这个异常 → `RuntimeError: unreachable`（wasm trap）→
+/// wasm 实例死亡、整页所有事件回调失效：表现为「点一下复制按钮整页卡住，
+/// 其他按钮全无响应」。所以先用 Reflect 探测属性是否存在，缺失返回 None。
+fn clipboard_from_navigator(navigator: &web_sys::Navigator) -> Option<web_sys::Clipboard> {
+    let value =
+        js_sys::Reflect::get(navigator, &wasm_bindgen::JsValue::from_str("clipboard")).ok()?;
+    if value.is_undefined() || value.is_null() {
+        return None;
+    }
+    value.dyn_into::<web_sys::Clipboard>().ok()
+}
+
 fn copy_to_clipboard(content: &str, toast: &ToastState) {
     if let Some(window) = web_sys::window() {
-        let navigator = window.navigator();
-        let clipboard = navigator.clipboard();
+        let Some(clipboard) = clipboard_from_navigator(&window.navigator()) else {
+            // 剪贴板 API 不可用：给出可操作提示，绝不 panic（否则整页卡死）
+            toast.error("剪贴板不可用（需 HTTPS 或 localhost 访问）");
+            return;
+        };
         let promise = clipboard.write_text(content);
         let toast = *toast;
         wasm_bindgen_futures::spawn_local(async move {
@@ -704,5 +726,64 @@ fn render_task_card(
             }
             div { class: "{time_class}", "{format_time(time)}" }
         },
+    }
+}
+
+#[cfg(test)]
+mod clipboard_guard_tests {
+    /// 生产区（`#[cfg(test)]` 之前）：include_str! 全文含测试区，切分防自匹配。
+    fn prod() -> &'static str {
+        include_str!("rich_message.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or("")
+    }
+
+    fn body_of<'a>(src: &'a str, signature: &str) -> &'a str {
+        let start = src
+            .find(signature)
+            .unwrap_or_else(|| panic!("{signature} must exist"));
+        let end = start + src[start..].find("\n}\n").expect("function end must exist");
+        &src[start..end]
+    }
+
+    /// 症状① 正例：复制链路必须经「探测后使用」的入口，且探测要真的处理 undefined/null。
+    #[test]
+    fn clipboard_is_probed_before_use() {
+        let src = prod();
+        let body = body_of(src, "fn copy_to_clipboard(");
+        assert!(
+            body.contains("clipboard_from_navigator("),
+            "copy_to_clipboard 必须先经 clipboard_from_navigator 探测（不得直调 getter）"
+        );
+        assert!(
+            body.contains("toast.error(") && body.contains("return;"),
+            "剪贴板不可用时必须 toast 报错并提前返回（不得继续 write_text）"
+        );
+        let probe = body_of(src, "fn clipboard_from_navigator(");
+        assert!(
+            probe.contains("js_sys::Reflect::get(navigator")
+                && probe.contains("dyn_into::<web_sys::Clipboard>()"),
+            "探测必须走 Reflect::get + dyn_into 得到 Option"
+        );
+        assert!(
+            probe.contains("is_undefined()") && probe.contains("is_null()"),
+            "必须显式处理 navigator.clipboard 为 undefined / null 的情形"
+        );
+    }
+
+    /// 症状① 反例：老的 panicking getter 直调形态一旦回退即失败。
+    #[test]
+    fn clipboard_getter_is_never_called_directly() {
+        let src = prod();
+        let body = body_of(src, "fn copy_to_clipboard(");
+        assert!(
+            !body.contains("navigator.clipboard()") && !body.contains("navigator().clipboard()"),
+            "禁止直调 Navigator::clipboard()（非安全上下文下 wasm trap → 整页卡死）"
+        );
+        assert!(
+            !src.contains("navigator.clipboard()"),
+            "全文件不得再出现 navigator.clipboard() 的直调"
+        );
     }
 }

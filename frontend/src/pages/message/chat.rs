@@ -53,6 +53,25 @@ const SIDEBAR_PROJECT_PAGE_SIZE: usize = 20;
 /// `data-mention-kind="artifact" data-mention-id="..."` 的 `<span>`；Dioxus 不为
 /// 注入 HTML 建 VNode，故在最外层消息列表容器做事件委托（与文档中心
 /// `pages/system/docs.rs` 对 `a.doc-link-internal` 的处理同一范式）。
+/// 3s 轮询写入 `target_agent_info` 的「真变化」判据。
+///
+/// ⚠️ `Signal::set` 不做相等去重：无条件 set 会让每条 `ChatMessageRow`
+///（它 `scene.target_agent_info.read()` 取 agent_status）/ `ChatAgentStatusBubble`
+/// / `ChatSidePanel` 每 3s 整片 mark_dirty 重渲染 —— 用户「像一直在刷新」。
+/// `GetAgentResponse` 没有 `PartialEq`（common 契约本轮不改），故按整对象 JSON
+/// 比较（serde 序列化字段无遗漏；`skip_serializing_if` 只省略 None 字段，同形响应
+/// 序列化结果稳定）。任一字段变化都判 changed；序列化失败保守返回 false。
+fn agent_info_changed(
+    current: Option<&serde_json::Value>,
+    next: Option<&serde_json::Value>,
+) -> bool {
+    match (current, next) {
+        (Some(cur), Some(next)) => cur != next,
+        (None, Some(_)) => true,
+        _ => false,
+    }
+}
+
 fn artifact_id_from_click(evt: &MouseEvent) -> Option<String> {
     let data = evt.data();
     let web_evt = data.downcast::<web_sys::MouseEvent>()?;
@@ -1039,14 +1058,26 @@ pub fn MessageChat(project: Option<String>) -> Element {
                             if agent_state_owner.peek().as_deref() != Some(id.as_str()) {
                                 agent_state_owner.set(Some(id));
                             }
-                            target_agent_info.set(Some(resp));
+                            // ⚠️ Signal::set 不做相等去重：target_agent_info 必须
+                            // 「真变化才写」，否则 3s 轮询把每条 ChatMessageRow
+                            //（读它取 agent_status）一起整片重渲染。
+                            let cur_json = target_agent_info
+                                .peek()
+                                .as_ref()
+                                .and_then(|a| serde_json::to_value(a).ok());
+                            let next_json = serde_json::to_value(&resp).ok();
+                            if agent_info_changed(cur_json.as_ref(), next_json.as_ref()) {
+                                target_agent_info.set(Some(resp));
+                            }
                         }
                     }
                     None => {
                         if *agent_state.peek() != 0 {
                             agent_state.set(0);
                         }
-                        target_agent_info.set(None);
+                        if target_agent_info.peek().is_some() {
+                            target_agent_info.set(None);
+                        }
                     }
                 }
                 poll_count += 1;
@@ -2477,5 +2508,71 @@ mod project_kind_filter_tests {
         assert_eq!(project_total_pages(21), 2);
         assert_eq!(project_total_pages(40), 2);
         assert_eq!(project_total_pages(41), 3);
+    }
+}
+
+#[cfg(test)]
+mod agent_info_write_guard_tests {
+    use super::agent_info_changed;
+
+    fn code_region() -> &'static str {
+        include_str!("chat.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or("")
+    }
+
+    /// 症状② 正例：同一个响应（同值）不得重写 target_agent_info（否则 3s 轮询
+    /// 每拍唤醒全部 ChatMessageRow）。
+    #[test]
+    fn same_agent_info_does_not_rewrite_signal() {
+        let v = serde_json::json!({"id": "a1", "status": 1, "runtime_state": 0});
+        assert!(
+            !agent_info_changed(Some(&v), Some(&v)),
+            "同值必须判为未变化（不写 signal）"
+        );
+    }
+
+    /// 症状② 反例：任一字段变化 / None→Some 都必须写（不能因为去重把更新吃掉）。
+    #[test]
+    fn changed_agent_info_rewrites_signal() {
+        let a = serde_json::json!({"id": "a1", "runtime_state": 0});
+        let b = serde_json::json!({"id": "a1", "runtime_state": 2});
+        assert!(agent_info_changed(Some(&a), Some(&b)), "字段变化必须重写");
+        assert!(agent_info_changed(None, Some(&a)), "None→Some 必须写");
+        assert!(!agent_info_changed(None, None));
+        assert!(!agent_info_changed(Some(&a), None), "序列化失败时保守不写");
+    }
+
+    /// 源码守卫：轮询分支的 Some / None 两处写入都必须带「真变化才写」守卫。
+    #[test]
+    fn poll_writes_target_agent_info_only_when_changed() {
+        let src = code_region();
+        assert_eq!(
+            src.matches("target_agent_info.set(Some(resp))").count(),
+            1,
+            "轮询 Some 分支只能有一处写入"
+        );
+        let at = src
+            .find("target_agent_info.set(Some(resp))")
+            .expect("set(Some(resp)) must exist");
+        let before = src.get(at.saturating_sub(420)..at).unwrap_or("");
+        assert!(
+            before.contains("if agent_info_changed("),
+            "target_agent_info.set(Some(resp)) 必须包在 agent_info_changed 判定里"
+        );
+        let none_sites: Vec<usize> = src
+            .match_indices("target_agent_info.set(None);")
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(none_sites.len(), 2, "reset effect + 轮询 None 分支各一处");
+        let poll_none = none_sites[1];
+        let before_none = src
+            .get(poll_none.saturating_sub(120)..poll_none)
+            .unwrap_or("");
+        assert!(
+            before_none.contains("target_agent_info.peek().is_some()"),
+            "轮询 None 分支必须 peek 非空才写（Signal::set 不去重）"
+        );
     }
 }

@@ -232,6 +232,17 @@ pub fn scroll_to_latest() {
     }
 }
 
+/// 当前文档里是否存在「非折叠」文本选区（用户刚拖选完文字）。
+///
+/// ⚠️ 鼠标拖选松手也会触发 `click`：对话框 onclick 若立刻把焦点抢到输入框，
+/// 浏览器会把 document 选区折叠 —— 用户看到的就是「松开鼠标选中就被清空」。
+/// 有选区时本次 click 不抢焦点、也不翻 `chat_focused`。
+fn has_active_text_selection() -> bool {
+    web_sys::window()
+        .and_then(|w| w.get_selection().ok().flatten())
+        .is_some_and(|sel| !sel.is_collapsed() && sel.range_count() > 0)
+}
+
 /// 详情页里的一组「小标题 + 卡片」
 #[component]
 fn DetailSection(title: String, children: Element) -> Element {
@@ -1516,7 +1527,17 @@ pub fn bottom_dock(
                     "pointer-events-auto relative flex-1 min-w-0 hud-glass rounded-xl border border-base-content/10 flex flex-col"
                 },
                 onclick: move |_| {
-                    chat_focused.set(true);
+                    // 拖选文字松手即 click：此时仍有非折叠选区，抢焦点会把它折叠
+                    //（= 用户看到的「松开鼠标选中被清空」）也不翻 focused 重建消息 DOM
+                    if has_active_text_selection() {
+                        return;
+                    }
+                    // Signal::set 不做相等去重：只在未聚焦时才写，
+                    // 否则每次点击都把 bottom_dock 整块重渲染（ChatMessageList 的
+                    // focused 翻转会把「最后 3 条 ↔ 全量」重建 DOM，同样清掉选区）
+                    if !*chat_focused.peek() {
+                        chat_focused.set(true);
+                    }
                     // 点击对话框任意位置即聚焦输入框
                     if let Some(window) = web_sys::window()
                         && let Some(doc) = window.document()
@@ -1583,8 +1604,16 @@ pub fn bottom_dock(
                         auto_mention.set(None);
                     })),
                     focus_selector: Some("#workspace-chat-dialog"),
-                    on_focus: Some(EventHandler::new(move |_| chat_focused.set(true))),
-                    on_blur: Some(EventHandler::new(move |_| chat_focused.set(false))),
+                    on_focus: Some(EventHandler::new(move |_| {
+                        if !*chat_focused.peek() {
+                            chat_focused.set(true);
+                        }
+                    })),
+                    on_blur: Some(EventHandler::new(move |_| {
+                        if *chat_focused.peek() {
+                            chat_focused.set(false);
+                        }
+                    })),
                     blocked_reason: chat_blocked_reason,
                 }
                 }
@@ -2166,6 +2195,79 @@ mod p0_6_send_gate_tests {
         assert!(
             retry_block.contains("\"重试\""),
             "重试条必须给出「重试」按钮文案"
+        );
+    }
+}
+
+#[cfg(test)]
+mod selection_guard_tests {
+    /// 生产区（第一个 `#[cfg(test)]` 之前）：防测试文本自匹配。
+    fn prod() -> &'static str {
+        include_str!("dock.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or("")
+    }
+
+    /// 症状② 正例：对话框 onclick 必须先做选区判定（有选区即 return），
+    /// 且 `chat_focused.set(true)` 必须在选区判定之后。
+    #[test]
+    fn dialog_click_does_not_steal_focus_while_text_selected() {
+        let src = prod();
+        let at = src
+            .find("id: \"workspace-chat-dialog\"")
+            .expect("workspace-chat-dialog must exist");
+        // 从 anchor 起截到「消息区」注释之前（= 整个 onclick 块），字符安全切片
+        let rest = &src[at..];
+        let end = rest.find("// 消息区：").unwrap_or(rest.len());
+        let block = &rest[..end];
+        let sel = block
+            .find("if has_active_text_selection()")
+            .expect("对话框 onclick 必须先用 has_active_text_selection() 守住");
+        let set_true = block
+            .find("chat_focused.set(true)")
+            .expect("对话框 onclick 仍要保留聚焦态写入");
+        assert!(
+            sel < set_true,
+            "选区判定必须早于 chat_focused.set(true)（有选区直接 return，不抢焦点）"
+        );
+        let guard_tail = &block[sel..set_true];
+        assert!(
+            guard_tail.contains("return;"),
+            "有选区时必须 return（不得继续 focus 输入框）"
+        );
+        let helper = &src[src
+            .find("fn has_active_text_selection(")
+            .expect("has_active_text_selection must exist")..];
+        let helper_body = helper
+            .get(..(helper.find("\n}\n").unwrap_or(helper.len()) + 3))
+            .unwrap_or(helper);
+        assert!(
+            helper_body.contains("get_selection()")
+                && helper_body.contains("is_collapsed()")
+                && helper_body.contains("range_count()"),
+            "选区判据必须用 window.get_selection() + is_collapsed() + range_count()"
+        );
+    }
+
+    /// 症状② 反例：`Signal::set` 不去重 —— 任何一处 `chat_focused.set(...)`
+    /// 不带 peek 守卫（每次点击/失焦都整块重渲）即失败。
+    #[test]
+    fn every_chat_focused_write_is_guarded_by_peek() {
+        let src = prod();
+        let mut n = 0usize;
+        for (idx, _) in src.match_indices("chat_focused.set(") {
+            n += 1;
+            let before = src.get(idx.saturating_sub(160)..idx).unwrap_or("");
+            assert!(
+                before.contains("chat_focused.peek()"),
+                "chat_focused.set( 前必须有 peek() 比较（第 {n} 处）：{}",
+                &src[idx..(idx + 40).min(src.len())]
+            );
+        }
+        assert!(
+            n >= 3,
+            "onclick / on_focus / on_blur 三处写入都应在场（实得 {n}）"
         );
     }
 }
