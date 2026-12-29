@@ -72,6 +72,18 @@ fn agent_info_changed(
     }
 }
 
+/// 鼠标点击产物 chip 时要不要弹预览窗。
+///
+/// ⚠️ 鼠标拖选文字松手也会补发 `click`：若拖选终点恰好落在产物 chip 上，
+/// `artifact_id_from_click` 命中 → `preview.set(Some(..))` 挂载
+/// `ArtifactPreviewModal` → `Modal` 的 `onmounted` 调原生 `dialog.showModal()`。
+/// `showModal()` 把焦点移进 dialog 的 top layer，浏览器随之**折叠 document 选区** →
+/// 用户看到的就是「松开鼠标选中被清空」。有非折叠选区时本次 click 不开预览。
+/// 纯函数（不碰 window），host 目标可单测。
+fn should_open_artifact_preview(has_selection: bool) -> bool {
+    !has_selection
+}
+
 fn artifact_id_from_click(evt: &MouseEvent) -> Option<String> {
     let data = evt.data();
     let web_evt = data.downcast::<web_sys::MouseEvent>()?;
@@ -90,6 +102,11 @@ fn open_artifact_preview_from_click(
     preview_gen: Signal<u64>,
     err_toast: crate::store::toast::ToastState,
 ) {
+    // 拖选文字松手即 click：有非折叠选区时本次 click 不开预览
+    //（showModal 会把焦点移进 dialog 并折叠 document 选区 = 用户看到的「松手清选区」）
+    if !should_open_artifact_preview(crate::utils::has_active_text_selection()) {
+        return;
+    }
     let Some(id) = artifact_id_from_click(&evt) else {
         return;
     };
@@ -2573,6 +2590,65 @@ mod agent_info_write_guard_tests {
         assert!(
             before_none.contains("target_agent_info.peek().is_some()"),
             "轮询 None 分支必须 peek 非空才写（Signal::set 不去重）"
+        );
+    }
+}
+
+#[cfg(test)]
+mod artifact_preview_selection_guard_tests {
+    use super::should_open_artifact_preview;
+
+    fn code_region() -> &'static str {
+        include_str!("chat.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or("")
+    }
+
+    /// 症状② 正例（纯函数）：有非折叠选区时不开产物预览（showModal 会折叠选区）；
+    /// 无选区时照常开。
+    #[test]
+    fn artifact_preview_skips_only_when_text_selected() {
+        assert!(
+            !should_open_artifact_preview(true),
+            "有非折叠选区时不得开预览（showModal 会折叠 document 选区）"
+        );
+        assert!(
+            should_open_artifact_preview(false),
+            "无选区时点击产物 chip 仍应正常开预览"
+        );
+    }
+
+    /// 症状② 反例（源码守卫）：chip 点击处理必须先判选区，且判定早于 preview.set
+    /// （= 早于 ArtifactPreviewModal 挂载 / showModal）。
+    #[test]
+    fn artifact_click_checks_selection_before_opening_preview() {
+        let src = code_region();
+        let at = src
+            .find("fn open_artifact_preview_from_click(")
+            .expect("open_artifact_preview_from_click must exist");
+        let body = &src[at..];
+        let guard = body
+            .find("if !should_open_artifact_preview(crate::utils::has_active_text_selection())")
+            .expect(
+                "chip 点击必须先用 should_open_artifact_preview(has_active_text_selection) 守住",
+            );
+        let set_at = body
+            .find("preview.set(Some(ArtifactPreviewTarget {")
+            .expect("preview.set(Some(..)) must exist");
+        assert!(
+            guard < set_at,
+            "选区判定必须早于 preview.set（有选区直接 return，不挂载弹窗）"
+        );
+        assert!(
+            body[guard..set_at].contains("return;"),
+            "有选区时必须 return（不得继续开预览）"
+        );
+        // 机制链锚点：弹窗底层是原生 dialog.showModal()（会折叠 document 选区）
+        let modal = include_str!("../../components/modal.rs");
+        assert!(
+            modal.contains("show_modal()"),
+            "ArtifactPreviewModal → Modal 的 onmounted 必须仍调原生 showModal（机制链依据）"
         );
     }
 }

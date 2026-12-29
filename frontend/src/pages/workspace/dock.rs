@@ -232,15 +232,14 @@ pub fn scroll_to_latest() {
     }
 }
 
-/// 当前文档里是否存在「非折叠」文本选区（用户刚拖选完文字）。
+/// 鼠标点击对话框时要不要把焦点抢到输入框。
 ///
-/// ⚠️ 鼠标拖选松手也会触发 `click`：对话框 onclick 若立刻把焦点抢到输入框，
-/// 浏览器会把 document 选区折叠 —— 用户看到的就是「松开鼠标选中就被清空」。
-/// 有选区时本次 click 不抢焦点、也不翻 `chat_focused`。
-fn has_active_text_selection() -> bool {
-    web_sys::window()
-        .and_then(|w| w.get_selection().ok().flatten())
-        .is_some_and(|sel| !sel.is_collapsed() && sel.range_count() > 0)
+/// ⚠️ 鼠标拖选松手也会补发 `click`：此时文档里仍有非折叠选区，若立刻
+/// `focus()` 输入框，浏览器会把 document 选区折叠 —— 用户看到的就是
+/// 「松开鼠标选中就被清空」（工作台私聊页根因链的一环）。
+/// 纯函数（不碰 window），host 目标可单测。
+fn should_focus_input(has_selection: bool) -> bool {
+    !has_selection
 }
 
 /// 详情页里的一组「小标题 + 卡片」
@@ -1528,8 +1527,8 @@ pub fn bottom_dock(
                 },
                 onclick: move |_| {
                     // 拖选文字松手即 click：此时仍有非折叠选区，抢焦点会把它折叠
-                    //（= 用户看到的「松开鼠标选中被清空」）也不翻 focused 重建消息 DOM
-                    if has_active_text_selection() {
+                    //（= 用户看到的「松开鼠标选中被清空」），也不翻 focused 重建消息 DOM
+                    if !should_focus_input(crate::utils::has_active_text_selection()) {
                         return;
                     }
                     // Signal::set 不做相等去重：只在未聚焦时才写，
@@ -2222,8 +2221,13 @@ mod selection_guard_tests {
         let end = rest.find("// 消息区：").unwrap_or(rest.len());
         let block = &rest[..end];
         let sel = block
-            .find("if has_active_text_selection()")
-            .expect("对话框 onclick 必须先用 has_active_text_selection() 守住");
+            .find("if !should_focus_input(")
+            .expect("对话框 onclick 必须先用 should_focus_input(...) 守住");
+        assert!(
+            block[sel..]
+                .starts_with("if !should_focus_input(crate::utils::has_active_text_selection())"),
+            "选区判据必须来自 utils::has_active_text_selection()（document.get_selection）"
+        );
         let set_true = block
             .find("chat_focused.set(true)")
             .expect("对话框 onclick 仍要保留聚焦态写入");
@@ -2236,17 +2240,33 @@ mod selection_guard_tests {
             guard_tail.contains("return;"),
             "有选区时必须 return（不得继续 focus 输入框）"
         );
-        let helper = &src[src
-            .find("fn has_active_text_selection(")
-            .expect("has_active_text_selection must exist")..];
+        // 判据本体（document.get_selection + is_collapsed + range_count）在 utils/mod.rs
+        let util = include_str!("../../utils/mod.rs");
+        let helper = &util[util
+            .find("pub fn has_active_text_selection(")
+            .expect("utils::has_active_text_selection must exist")..];
         let helper_body = helper
             .get(..(helper.find("\n}\n").unwrap_or(helper.len()) + 3))
             .unwrap_or(helper);
         assert!(
-            helper_body.contains("get_selection()")
+            helper_body.contains("document()")
+                && helper_body.contains("get_selection()")
                 && helper_body.contains("is_collapsed()")
                 && helper_body.contains("range_count()"),
-            "选区判据必须用 window.get_selection() + is_collapsed() + range_count()"
+            "选区判据必须用 document.get_selection() + range_count() + !is_collapsed()"
+        );
+    }
+
+    /// 症状② 正例（纯函数）：有选区不抢焦点；无选区照常聚焦。
+    #[test]
+    fn should_focus_input_skips_only_when_selection_exists() {
+        assert!(
+            !super::should_focus_input(true),
+            "有非折叠选区时不得 focus 输入框（会折叠选区）"
+        );
+        assert!(
+            super::should_focus_input(false),
+            "无选区时点击对话框仍应聚焦输入框"
         );
     }
 
