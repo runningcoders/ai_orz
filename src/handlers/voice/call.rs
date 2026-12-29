@@ -261,7 +261,8 @@ pub async fn start_call(
 /// 项目 Owner 的验收）。
 pub async fn end_call(ctx: &RequestContext, agent_id: &str) -> Result<CallEndResponse> {
     // 先取绑定：`ReflexHost::stop` 会清掉它，之后就取不到了（只用于回显）
-    let binding = crate::pkg::reflex::ReflexHost::global().context(agent_id);
+    let binding =
+        crate::service::domain::runtime::soma_business::ReflexHost::global().context(agent_id);
 
     let outcome = domain().exit_reflex(ctx.clone(), agent_id).await?;
     let mode = outcome.mode();

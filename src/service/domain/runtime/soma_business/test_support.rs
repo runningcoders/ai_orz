@@ -226,6 +226,8 @@ pub enum RecordedAction {
     },
     /// 最终答复
     Reply { to: String, content: String },
+    /// 反射输出事件
+    ReflexOutput { output_kind: String },
 }
 
 /// 把动作列表压成可比较摘要
@@ -252,6 +254,9 @@ pub fn summarize(actions: &Arc<Mutex<Vec<OrganismAction>>>) -> Vec<RecordedActio
             OrganismAction::Reply { to, content } => RecordedAction::Reply {
                 to: to.id().to_string(),
                 content: content.clone(),
+            },
+            OrganismAction::ReflexOutput { event } => RecordedAction::ReflexOutput {
+                output_kind: event.output_kind.clone(),
             },
         })
         .collect()

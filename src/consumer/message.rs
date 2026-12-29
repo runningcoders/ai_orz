@@ -50,7 +50,6 @@ use crate::pkg::RequestContext;
 use crate::pkg::agent_runtime_state::AgentRuntimeStateManager;
 use crate::pkg::aop::{ConsumeMode, Consumer, Subscription};
 use crate::pkg::collaboration_pressure::{ChainHop, ChainPressure, Novelty, PressureConfig};
-use crate::pkg::reflex::ReflexHost;
 use crate::pkg::stats::AgentAwakeEvent;
 use crate::service::dal::agent::AgentFetchOptions;
 use crate::service::domain::hr::{self as hr_domain, HrDomain};
@@ -62,6 +61,7 @@ use crate::service::domain::organization::{self as organization_domain, Organiza
 use crate::service::domain::project::{self as project_domain, ProjectDomain};
 use crate::service::domain::runtime::busy_guard::BusyGuard;
 use crate::service::domain::runtime::soma::RunEnd;
+use crate::service::domain::runtime::soma_business::ReflexHost;
 use crate::service::domain::runtime::soma_business::{OrganismHost, RunReport};
 use crate::service::domain::runtime::{
     self as runtime_domain, RuntimeDomain, awakening::ThinkingOptions,
@@ -631,7 +631,8 @@ impl MessageConsumer {
         // `handle_guidance` 置 `Processed`。
         {
             let states = AgentRuntimeStateManager::global();
-            let binding = crate::pkg::reflex::ReflexHost::global().context(agent_id);
+            let binding = crate::service::domain::runtime::soma_business::ReflexHost::global()
+                .context(agent_id);
             let to_reflex = crate::pkg::reflex::routes_to_reflex(
                 &states,
                 agent_id,

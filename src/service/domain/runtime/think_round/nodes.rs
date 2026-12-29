@@ -747,7 +747,9 @@ fn reflex_tool_ctx(ctx: &RequestContext, scene: ThinkingScene) -> RequestContext
     let Some(agent_id) = ctx.agent_id.as_deref() else {
         return ctx.clone();
     };
-    let Some(artifact) = crate::pkg::reflex::ReflexHost::global().artifact(agent_id) else {
+    let Some(artifact) =
+        crate::service::domain::runtime::soma_business::ReflexHost::global().artifact(agent_id)
+    else {
         return ctx.clone();
     };
     if artifact.match_vars == *ctx.match_vars() {

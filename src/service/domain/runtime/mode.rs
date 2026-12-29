@@ -6,9 +6,9 @@
 
 use crate::pkg::RequestContext;
 use crate::pkg::agent_runtime_state::AgentRuntimeStateManager;
-use crate::pkg::reflex::ReflexHost;
 use crate::pkg::reflex::context::ReflexContext;
 use crate::service::domain::runtime::RuntimeDomainImpl;
+use crate::service::domain::runtime::soma_business::ReflexHost;
 use common::enums::{AgentRuntimeMode, AgentRuntimeState};
 use common::error::{Result, err};
 

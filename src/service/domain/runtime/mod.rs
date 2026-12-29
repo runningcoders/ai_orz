@@ -973,7 +973,7 @@ impl RuntimeDomain for RuntimeDomainImpl {
                 project_id: project_id.to_string(),
                 task_id: task_id.to_string(),
             };
-            crate::pkg::reflex::ReflexHost::global()
+            crate::service::domain::runtime::soma_business::ReflexHost::global()
                 .refresh_artifact_scoped(&ctx, agent_id, &scope)
                 .await;
         }
@@ -1114,7 +1114,7 @@ pub fn init() {
     // 构造时注入具体 impl，bridge 直连 reflex_guidance 实现，不经 RuntimeAwakening 门面。
     let bridge = Arc::new(reflex_brain::ReflexBridgeImpl::new(runtime_domain.clone()));
     let decision = Arc::new(reflex_decision::ReflexDecisionImpl::new(runtime_domain));
-    let host = crate::pkg::reflex::ReflexHost::global();
+    let host = crate::service::domain::runtime::soma_business::ReflexHost::global();
     host.bind_brain_hook(bridge.clone());
     host.bind_artifact_store(bridge);
     host.bind_decision_hook(decision.clone());

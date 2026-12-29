@@ -7,6 +7,7 @@
 //! [`Effector`]: crate::service::domain::runtime::soma::Effector
 
 use crate::models::cortex_types::TokenUsage;
+use crate::models::events::ReflexOutputEvent;
 use crate::models::message::Message;
 use std::sync::Arc;
 
@@ -36,6 +37,14 @@ pub enum OrganismAction {
         usage: TokenUsage,
         /// 本轮模型调用耗时（毫秒）
         duration_ms: u64,
+    },
+    /// 反射通路输出事件（快通路帧 / 介入判定 / 丢弃留痕）
+    ///
+    /// 动作只表达「要对外发布一条反射输出」；发布到哪个 topic、怎么投影由
+    /// [`ReflexOutputEffector`](super::ReflexOutputEffector) 决定。
+    ReflexOutput {
+        /// 反射输出事件（含 agent_id 与最小载荷，不复制整帧原始 body）
+        event: ReflexOutputEvent,
     },
     /// 最终答复：回答触发本轮思考的这条消息
     ///
@@ -75,6 +84,17 @@ impl serde::Serialize for OrganismAction {
                 "tool_call_count": tool_call_count,
                 "usage": serde_json::to_value(usage).unwrap_or(serde_json::Value::Null),
                 "duration_ms": duration_ms,
+            }),
+            Self::ReflexOutput { event } => serde_json::json!({
+                "type": "reflex_output",
+                "agent_id": event.agent_id,
+                "output_kind": event.output_kind,
+                "action_key": event.action_key,
+                "route": event.payload.get("route"),
+                "frame_kind": event.payload.get("frame_kind"),
+                "trace_run_id": event.payload.get("trace_run_id"),
+                "trace_round": event.payload.get("trace_round"),
+                "load_state": event.payload.get("load_state"),
             }),
             Self::Reply { to, content } => serde_json::json!({
                 "type": "reply",

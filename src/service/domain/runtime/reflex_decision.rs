@@ -361,11 +361,8 @@ impl ReflexDecisionImpl {
         // 脚本是唯一有资格决定「读多快」的地方：它直接改会话内存节拍，
         // 不再走旧的 poll_tune 场景表 / 小脑调参。
         if let Some(interval_ms) = output.poll_interval_ms {
-            crate::pkg::reflex::ReflexHost::global().apply_poll_interval(
-                agent_id,
-                &trace.session_id,
-                interval_ms,
-            );
+            crate::service::domain::runtime::soma_business::ReflexHost::global()
+                .apply_poll_interval(agent_id, &trace.session_id, interval_ms);
         }
 
         let decision = match output.route {
@@ -843,7 +840,7 @@ impl ReflexPollHook for ReflexDecisionImpl {
 
         // 轻量档：高频 poll 不打 AOP，避免几秒写满日志；凭据编排仍复用同一入口。
         // 对局变量来自宿主最新产物快照（poll 只拿到 spec，不经 decide 传入 artifact）。
-        let match_vars = crate::pkg::reflex::ReflexHost::global()
+        let match_vars = crate::service::domain::runtime::soma_business::ReflexHost::global()
             .artifact(agent_id)
             .map(|artifact| artifact.match_vars)
             .unwrap_or_default();

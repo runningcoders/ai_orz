@@ -1160,7 +1160,9 @@ pub(crate) fn reflex_shortcut_eligible(
     task_id: Option<&str>,
 ) -> bool {
     // 门 4：必须有绑定上下文（会话绑定不存在时不算实时快通道消息）
-    let Some(binding) = crate::pkg::reflex::ReflexHost::global().context(agent_id) else {
+    let Some(binding) =
+        crate::service::domain::runtime::soma_business::ReflexHost::global().context(agent_id)
+    else {
         return false;
     };
     // 门 2~5（焦点在反射 + 非全局静默 + 命中绑定上下文）与出队门禁 / 改道共用同一判据
@@ -1199,7 +1201,7 @@ async fn try_deliver_to_reflex(ctx: &RequestContext, message: &Message) -> bool 
             return false;
         }
     }
-    match crate::pkg::reflex::ReflexHost::global()
+    match crate::service::domain::runtime::soma_business::ReflexHost::global()
         .relay_message_guidance(
             ctx,
             agent_id,

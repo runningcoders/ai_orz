@@ -132,8 +132,8 @@ const CONTROL_SRC: &str = include_str!("../../../pkg/adapter/audio_control.rs");
 /// 守卫与自证里，两层一起绿。语料只需覆盖全部 12 个 token 各至少一处。
 const LIVE_CODE_SAMPLES: &[(&str, &str)] = &[
     (
-        "src/pkg/reflex/host.rs",
-        include_str!("../../../pkg/reflex/host.rs"),
+        "src/service/domain/runtime/soma_business/reflex/host.rs",
+        include_str!("soma_business/reflex/host.rs"),
     ),
     (
         "src/service/domain/runtime/reflex_decision.rs",

@@ -758,8 +758,8 @@ impl ReflexBrainHook for ReflexBridgeImpl {
         // 轨迹 run_id：与快通道当前策略周期对齐——同一套规则下所有反射判定、
         // 小脑判定与本轮大脑思考写进同一条轨迹，查询侧按 (agent, run_id, scene) 合并。
         // 无会话（外部指导先于 reflex 进入）时回退旧口径，按消息/时间戳独立成 run。
-        let strategy_run_id =
-            crate::pkg::reflex::ReflexHost::global().current_trace_run_id(agent_id);
+        let strategy_run_id = crate::service::domain::runtime::soma_business::ReflexHost::global()
+            .current_trace_run_id(agent_id);
         let run_id = strategy_run_id
             .clone()
             .unwrap_or_else(|| match &item.inline {
@@ -795,8 +795,8 @@ impl ReflexBrainHook for ReflexBridgeImpl {
                 // 只在有会话时切（对齐策略 run_id 的那条路径）；无会话的旧口径
                 // 每次本就独立成 run，不需要轮次计数器。
                 if strategy_run_id.is_some() {
-                    let next =
-                        crate::pkg::reflex::ReflexHost::global().advance_strategy_round(agent_id);
+                    let next = crate::service::domain::runtime::soma_business::ReflexHost::global()
+                        .advance_strategy_round(agent_id);
                     crate::sys_info!(
                         ctx,
                         "reflex_strategy_round_advanced",
@@ -822,7 +822,7 @@ impl ReflexBrainHook for ReflexBridgeImpl {
                 // 回滚这条判重键：这次思考没完成，策略也没改，下一帧同场景必须还能
                 // 再唤醒一次；没有 report_key 的内部指令没进判重表，不要误清其他场景。
                 if let Some(key) = item.report_key.as_deref() {
-                    crate::pkg::reflex::ReflexHost::global()
+                    crate::service::domain::runtime::soma_business::ReflexHost::global()
                         .mark_brain_report_failed(agent_id, key);
                 }
                 crate::sys_warn!(

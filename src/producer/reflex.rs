@@ -14,7 +14,7 @@ use common::error::Result;
 
 use crate::pkg::RequestContext;
 use crate::pkg::aop::{ConsumeMode, Consumer, EventSink, Producer, Subscription};
-use crate::pkg::reflex::ReflexHost;
+use crate::service::domain::runtime::soma_business::ReflexHost;
 
 /// 输入网关：唯一有权发布 `agent.reflex.input` 的生产者 + 路由消费者
 pub struct ReflexInputProducer {

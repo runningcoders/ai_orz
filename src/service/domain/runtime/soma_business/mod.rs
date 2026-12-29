@@ -18,6 +18,7 @@ pub mod host;
 pub mod message_sensor;
 pub mod neural_brain;
 pub mod projection;
+pub mod reflex;
 pub mod reply;
 pub mod reply_sender;
 pub mod router;
@@ -41,6 +42,7 @@ pub use message_sensor::{
 };
 pub use neural_brain::{BrainChannel, BrainDalChannel, NeuralBrain};
 pub use projection::ThinkOutputEffector;
+pub use reflex::{ReflexFrameSensor, ReflexHost, ReflexOutputEffector, ReflexProcessor};
 pub use reply::{ReplyEffector, ReplySender};
 pub use reply_sender::RuntimeReplySender;
 pub use router::OrganismRouter;

@@ -31,10 +31,11 @@ fn reflex_events_bind_to_distinct_topics() {
 
 #[tokio::test]
 async fn host_start_stop_is_idempotent() {
+    crate::pkg::storage::test_support::init_for_test().await;
     let host = ReflexHost::new();
 
     assert!(host.ensure_started("agent-1"));
-    assert!(!host.ensure_started("agent-1"), "重复启动不得再开一个循环");
+    assert!(!host.ensure_started("agent-1"), "重复启动不得再开一个实例");
 
     assert!(host.stop("agent-1").await);
     assert!(!host.stop("agent-1").await, "重复停机是幂等 no-op");
@@ -46,7 +47,7 @@ async fn host_start_stop_is_idempotent() {
 async fn system_ctx_for_agent_carries_binding_organization_id() {
     crate::pkg::storage::test_support::init_for_test().await;
     let binding = ReflexContext::new("proj-1", "task-1", "user-1").with_organization_id("org-1");
-    let ctx = super::system_ctx_for_agent("agent-1", Some(&binding));
+    let ctx = super::ctx_for_agent("agent-1", Some(&binding));
     assert_eq!(ctx.organization_id(), Some(&"org-1".to_string()));
     assert_eq!(ctx.user_id(), Some(&"user-1".to_string()));
     assert_eq!(ctx.project_id(), Some(&"proj-1".to_string()));
@@ -54,7 +55,7 @@ async fn system_ctx_for_agent_carries_binding_organization_id() {
 
     // 无组织绑定（旧调用 / 测试）不写空串
     let legacy = ReflexContext::new("proj-1", "task-1", "user-1");
-    let ctx = super::system_ctx_for_agent("agent-1", Some(&legacy));
+    let ctx = super::ctx_for_agent("agent-1", Some(&legacy));
     assert_eq!(ctx.organization_id(), None);
 }
 
@@ -119,7 +120,7 @@ async fn supervisor_recovers_crashed_session_only_while_mode_is_reflex() {
     tokio::time::sleep(Duration::from_millis(700)).await;
     assert!(
         host.has_session(agent_id),
-        "意外结束的循环应被重建（仅恢复循环，不补信号）"
+        "意外结束的实例应被重建（仅恢复实例，不补信号）"
     );
 
     AgentRuntimeStateManager::global().exit_reflex(agent_id);
@@ -185,7 +186,8 @@ async fn artifact_refresh_replaces_whole_snapshot_only_on_change() {
     host.refresh_artifact(&ctx, agent_id).await;
     assert_eq!(*store.changes.lock().unwrap_or_else(|e| e.into_inner()), 1);
     assert_eq!(
-        host.artifacts
+        host.shared
+            .artifacts
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(agent_id),
@@ -209,6 +211,7 @@ async fn artifact_refresh_replaces_whole_snapshot_only_on_change() {
     host.refresh_artifact(&ctx, agent_id).await;
     assert_eq!(*store.changes.lock().unwrap_or_else(|e| e.into_inner()), 2);
     let cached = host
+        .shared
         .artifacts
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -290,7 +293,7 @@ async fn enqueue_after_idle_starts_a_new_worker() {
     assert!(host.enqueue_guidance(&ctx, "agent-2", GuidanceItem::inline("指导", "", "")));
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(
-        !super::stream_for(&host.guidance, "agent-2").is_running(),
+        !super::super::state::stream_for(&host.shared.guidance, "agent-2").is_running(),
         "第一轮应已结束"
     );
 
@@ -349,21 +352,24 @@ async fn artifact_load_failure_on_entry_does_not_spawn_brain() {
     AgentRuntimeStateManager::global().exit_reflex(agent_id);
 }
 
-/// 大脑思考失败清掉本 build 的已反馈记录，保证同情况可重试；
-/// 成功推进轮次只切 trace run_id，不动判重状态（它按产物 build 分区）。
+/// 大脑思考失败清掉本 build 的已反馈记录，保证同情况可重试；成功推进轮次只切
+/// trace run_id，不动判重状态（它按产物 build 分区）。
 #[tokio::test]
 async fn failed_brain_thought_clears_reported_scenes() {
     use crate::pkg::reflex::{BrainReportEntry, BrainReportState};
 
+    crate::pkg::storage::test_support::init_for_test().await;
     let host = ReflexHost::new();
     assert!(host.ensure_started("agent-report"));
 
     let report = {
-        let sessions = host.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        sessions
+        let entries = host.entries.lock().unwrap_or_else(|e| e.into_inner());
+        entries
             .get("agent-report")
-            .expect("会话应已注册")
-            .brain_report()
+            .expect("实例应已注册")
+            .state
+            .brain_report
+            .clone()
     };
     let key = BrainReportState::fingerprint("frame|x=3", "left,attack");
     let entry = || BrainReportEntry {
@@ -407,39 +413,16 @@ async fn failed_brain_thought_clears_reported_scenes() {
 
 #[test]
 fn signal_context_falls_back_to_session_binding() {
+    use super::super::state::non_empty_or_binding;
+
     assert_eq!(
-        super::non_empty_or_binding(Some("proj-msg"), Some("proj-bind")),
+        non_empty_or_binding(Some("proj-msg"), Some("proj-bind")),
         "proj-msg"
     );
     assert_eq!(
-        super::non_empty_or_binding(Some("   "), Some("proj-bind")),
+        non_empty_or_binding(Some("   "), Some("proj-bind")),
         "proj-bind"
     );
-    assert_eq!(
-        super::non_empty_or_binding(None, Some("proj-bind")),
-        "proj-bind"
-    );
-    assert_eq!(super::non_empty_or_binding(None, None), "");
-}
-
-#[test]
-fn brain_intervene_lead_distinguishes_strategy_stuck_from_flow() {
-    use crate::pkg::reflex::BrainInterveneReason;
-
-    let stuck = super::brain_intervene_lead(BrainInterveneReason::StrategyStuck, Some("frame"), 3);
-    assert!(stuck.contains("策略卡住"), "策略卡住要有明确标题");
-    assert!(stuck.contains("fs_write"), "策略卡住必须引导大脑改脚本");
-    assert!(stuck.contains("script.rhai"));
-    assert!(stuck.contains("fn decide(input)"));
-    assert!(stuck.contains("mem_incr"), "跨帧历史要引导用 mem_* 自维护");
-    assert!(!stuck.contains("ruleset"), "不得再引导改旧规则集");
-    assert!(!stuck.contains("hist_"), "框架不再注入 hist_*");
-    assert!(
-        stuck.contains("frame") && stuck.contains("3 次"),
-        "带上场景与计数"
-    );
-
-    let flow = super::brain_intervene_lead(BrainInterveneReason::FlowOperation, None, 0);
-    assert!(flow.contains("流程动作"), "流程介入保持原提示");
-    assert!(!flow.contains("fs_write"), "流程介入不该要求改规则");
+    assert_eq!(non_empty_or_binding(None, Some("proj-bind")), "proj-bind");
+    assert_eq!(non_empty_or_binding(None, None), "");
 }
