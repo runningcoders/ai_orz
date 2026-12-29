@@ -95,7 +95,7 @@ impl ThinkContext for RecordingContext {
         Ok(messages)
     }
 
-    fn render(&self, message: &Message) -> ChatMessage {
+    async fn render(&self, _run: &SomaRun, message: &Message) -> ChatMessage {
         ChatMessage::user(format!("more:{}", message.content()))
     }
 }
@@ -900,4 +900,104 @@ async fn normal_final_writes_no_abort_memory() {
     );
     wait_until(|| !sys.is_active(Lane::Think)).await;
     sys.shutdown();
+}
+
+/// 回投「带 produced 的 ToolResult」的工具端口替身（模拟 create_* 工具）
+struct ProducingToolPort {
+    produced: Vec<crate::models::produced_resource::ProducedResource>,
+}
+
+#[async_trait]
+impl ToolPort<OrganismSignal> for ProducingToolPort {
+    fn name(&self) -> &str {
+        "producing-tool-port"
+    }
+
+    fn supports(&self, call: &OrganismSignal) -> bool {
+        matches!(call, OrganismSignal::ToolCall { .. })
+    }
+
+    async fn execute(
+        &self,
+        _run: &SomaRun,
+        call: OrganismSignal,
+    ) -> Result<Option<OrganismSignal>> {
+        let OrganismSignal::ToolCall { call_id, .. } = call else {
+            return Ok(None);
+        };
+        Ok(Some(OrganismSignal::tool_result_with_produced(
+            call_id,
+            "{\"id\":\"art_1\"}",
+            false,
+            self.produced.clone(),
+        )))
+    }
+}
+
+/// 本 Run 内工具产出的附件 / 产物沿 ToolResult → Reply 动作一路累积（回填原料不丢）
+#[tokio::test]
+async fn tool_produced_resources_are_carried_into_reply_action() {
+    let brain = Arc::new(ScriptBrain::new(vec![
+        Step::ToolCall(
+            vec![ToolCallRequest {
+                id: "c1".into(),
+                name: "echo".into(),
+                arguments: json!({}),
+            }],
+            None,
+        ),
+        Step::Final("done".into()),
+    ]));
+    let tool = Arc::new(ProducingToolPort {
+        produced: vec![crate::models::produced_resource::ProducedResource {
+            scheme: "artifact",
+            id: "art_1".into(),
+            name: "报告".into(),
+        }],
+    });
+    let (effector, actions) = RecordingEffector::new();
+    let sys = start_system(brain, Some(tool), Arc::new(effector)).await;
+
+    assert_eq!(
+        sys.submit(OrganismSignal::message(message("m1"))),
+        SubmitOutcome::Woken(Lane::Think)
+    );
+    wait_until(|| has_reply(&actions)).await;
+    let produced: Vec<_> = actions
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|action| match action {
+            OrganismAction::Reply { produced, .. } => Some(produced.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(produced.len(), 1);
+    assert_eq!(produced[0].len(), 1, "Reply 应带上本轮工具产出");
+    assert_eq!(produced[0][0].scheme, "artifact");
+    assert_eq!(produced[0][0].id, "art_1");
+    assert_eq!(produced[0][0].name, "报告");
+
+    // 反例：无工具调用（或工具无产出）时 Reply.produced 为空
+    let brain2 = Arc::new(ScriptBrain::new(vec![Step::Final("plain".into())]));
+    let (effector2, actions2) = RecordingEffector::new();
+    let sys2 = start_system(brain2, None, Arc::new(effector2)).await;
+    assert_eq!(
+        sys2.submit(OrganismSignal::message(message("m2"))),
+        SubmitOutcome::Woken(Lane::Think)
+    );
+    wait_until(|| has_reply(&actions2)).await;
+    let produced2: Vec<_> = actions2
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|action| match action {
+            OrganismAction::Reply { produced, .. } => Some(produced.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(produced2.len(), 1);
+    assert!(produced2[0].is_empty(), "无产出时 Reply.produced 应为空");
+    sys.shutdown();
+    sys2.shutdown();
 }

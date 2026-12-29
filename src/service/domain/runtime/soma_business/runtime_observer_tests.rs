@@ -71,6 +71,7 @@ fn runtime_snapshot_tracks_rounds_and_in_flight_tools() {
         call_id: "call-1".to_string(),
         content: "ok".to_string(),
         is_error: false,
+        produced: Vec::new(),
     };
     observer.observe(&SomaEvent::ToolReplied {
         run: &run,

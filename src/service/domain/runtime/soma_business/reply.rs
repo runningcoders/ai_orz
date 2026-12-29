@@ -17,7 +17,16 @@ use std::sync::Arc;
 #[async_trait]
 pub trait ReplySender: Send + Sync + 'static {
     /// 把答复 `content` 投递给触发消息 `to` 的来源方
-    async fn send(&self, run: &SomaRun, to: &Message, content: &str) -> Result<()>;
+    ///
+    /// `produced` 是本轮工具产出的附件 / 产物（final 正文漏写引用时由实现方
+    /// 在**路由判定之后**查漏补缺——放在实现方是因为路由判定要看未回填的正文）。
+    async fn send(
+        &self,
+        run: &SomaRun,
+        to: &Message,
+        content: &str,
+        produced: &[crate::models::produced_resource::ProducedResource],
+    ) -> Result<()>;
 
     /// 本轮答复处理完毕后的收尾钩子（空正文 / 哨兵被抑制时也会调用）
     ///
@@ -51,7 +60,12 @@ impl Effector<OrganismAction> for ReplyEffector {
     }
 
     async fn execute(&self, run: &SomaRun, action: OrganismAction) -> Result<()> {
-        let OrganismAction::Reply { to, content } = action else {
+        let OrganismAction::Reply {
+            to,
+            content,
+            produced,
+        } = action
+        else {
             return Ok(());
         };
         let content = content.trim();
@@ -81,7 +95,7 @@ impl Effector<OrganismAction> for ReplyEffector {
             );
             return self.sender.after_reply(run, &to).await;
         }
-        let send_result = self.sender.send(run, &to, content).await;
+        let send_result = self.sender.send(run, &to, content, &produced).await;
         let settle_result = self.sender.after_reply(run, &to).await;
         send_result.and(settle_result)
     }

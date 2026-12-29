@@ -220,9 +220,145 @@ async fn render_returns_user_message_and_empty_agent_has_no_tools() {
     });
     let context = RuntimeThinkContext::new(prompt, test_agent());
     assert!(context.tools().is_empty());
-    match context.render(&message("m2")) {
+    let run = SomaRun::new("agent-1", "awaken", ctx.clone());
+    match context.render(&run, &message("m2")).await {
         ChatMessage::User { content } => assert_eq!(content, "content-m2"),
         other => panic!("补充消息应为 User 消息: {other:?}"),
     }
     let _ = ctx;
+}
+
+/// 正例：会话中途补发的带图消息 → render 解析附件视觉并升级为 UserMultimodal
+///
+/// 这是旧链 `legacy_awaken/poll_node` + `append_injected_images_to_last_user`
+/// 的等价落点：`ThinkSession::accept` 对已 opened 的补充消息调本函数渲染。
+#[sqlx::test]
+async fn render_resolves_images_and_upgrades_user_attachment_message_to_multimodal(
+    pool: sqlx::SqlitePool,
+) {
+    crate::pkg::storage::test_support::init_for_test().await;
+    crate::pkg::request_context_test_support::init_service_for_test();
+    let ctx = crate::pkg::request_context_test_support::new_test_ctx("user-mmd", pool);
+    let att = crate::service::dal::attachment::dal()
+        .create_from_upload(
+            ctx.clone(),
+            crate::models::attachment::AttachmentUpload {
+                original_name: "shot.png".to_string(),
+                mime_type: "image/png".to_string(),
+                purpose: "message".to_string(),
+                bytes: b"fake-image-bytes".to_vec(),
+            },
+        )
+        .await
+        .expect("应能落一张测试图");
+    let msg = Message::from_po(crate::models::message::MessagePo {
+        id: "m-mmd".to_string(),
+        from_id: "user-mmd".to_string(),
+        to_id: "agent-1".to_string(),
+        from_role: common::enums::MessageRole::User,
+        content: format!("看这张图 [shot.png](attachment:{})", att.po.id),
+        ..Default::default()
+    });
+    let prompt = Arc::new(FakePromptSource {
+        log: Arc::new(Mutex::new(Vec::new())),
+        recall: Arc::new(Mutex::new(Vec::new())),
+    });
+    let context = RuntimeThinkContext::new(prompt, test_agent());
+    let run = SomaRun::new("agent-1", "awaken", ctx.clone());
+
+    match context.render(&run, &msg).await {
+        ChatMessage::UserMultimodal { text, images } => {
+            assert_eq!(images.len(), 1, "带图补充消息应解析出 1 张图");
+            assert_eq!(images[0].mime_type, "image/png");
+            assert!(text.contains("看这张图"), "{text}");
+            assert!(text.contains("shot.png"), "资源行应带附件名: {text}");
+        }
+        other => panic!("带图 User 补充消息应升级为 UserMultimodal: {other:?}"),
+    }
+}
+
+/// 反例 A：非 User 来源的补充消息（Agent 发来的附件引用）不注入视觉（历史/系统零图像 part）
+#[sqlx::test]
+async fn render_keeps_non_user_attachment_message_as_plain_text(pool: sqlx::SqlitePool) {
+    crate::pkg::storage::test_support::init_for_test().await;
+    crate::pkg::request_context_test_support::init_service_for_test();
+    let ctx = crate::pkg::request_context_test_support::new_test_ctx("user-mmd2", pool);
+    let att = crate::service::dal::attachment::dal()
+        .create_from_upload(
+            ctx.clone(),
+            crate::models::attachment::AttachmentUpload {
+                original_name: "shot2.png".to_string(),
+                mime_type: "image/png".to_string(),
+                purpose: "message".to_string(),
+                bytes: b"fake-image-bytes".to_vec(),
+            },
+        )
+        .await
+        .expect("应能落一张测试图");
+    let msg = Message::from_po(crate::models::message::MessagePo {
+        id: "m-agent".to_string(),
+        from_id: "agent-2".to_string(),
+        to_id: "agent-1".to_string(),
+        from_role: common::enums::MessageRole::Agent,
+        content: format!("[shot2.png](attachment:{})", att.po.id),
+        ..Default::default()
+    });
+    let prompt = Arc::new(FakePromptSource {
+        log: Arc::new(Mutex::new(Vec::new())),
+        recall: Arc::new(Mutex::new(Vec::new())),
+    });
+    let context = RuntimeThinkContext::new(prompt, test_agent());
+    let run = SomaRun::new("agent-1", "awaken", ctx.clone());
+
+    match context.render(&run, &msg).await {
+        ChatMessage::User { content } => {
+            assert!(content.contains("shot2.png"), "{content}");
+        }
+        other => panic!("非 User 来源不应注入视觉 part: {other:?}"),
+    }
+}
+
+/// 反例 B：User 来源但附件非图片（PDF / 文本）→ 纯文本 + 资源行，不静默丢说明
+#[sqlx::test]
+async fn render_keeps_non_image_attachment_as_text_with_resource_line(pool: sqlx::SqlitePool) {
+    crate::pkg::storage::test_support::init_for_test().await;
+    crate::pkg::request_context_test_support::init_service_for_test();
+    let ctx = crate::pkg::request_context_test_support::new_test_ctx("user-mmd3", pool);
+    let att = crate::service::dal::attachment::dal()
+        .create_from_text(
+            ctx.clone(),
+            crate::models::attachment::TextAttachmentCreate {
+                file_name: "notes.txt".to_string(),
+                content: "plain text".to_string(),
+                mime_type: None,
+                purpose: Some("message".to_string()),
+            },
+        )
+        .await
+        .expect("应能落一个文本附件");
+    let msg = Message::from_po(crate::models::message::MessagePo {
+        id: "m-txt".to_string(),
+        from_id: "user-mmd3".to_string(),
+        to_id: "agent-1".to_string(),
+        from_role: common::enums::MessageRole::User,
+        content: format!("看 [notes.txt](attachment:{})", att.po.id),
+        ..Default::default()
+    });
+    let prompt = Arc::new(FakePromptSource {
+        log: Arc::new(Mutex::new(Vec::new())),
+        recall: Arc::new(Mutex::new(Vec::new())),
+    });
+    let context = RuntimeThinkContext::new(prompt, test_agent());
+    let run = SomaRun::new("agent-1", "awaken", ctx.clone());
+
+    match context.render(&run, &msg).await {
+        ChatMessage::User { content } => {
+            assert!(content.contains("notes.txt"), "正文应保留: {content}");
+            assert!(
+                content.contains("notes.txt") && content.contains("text/plain"),
+                "非图片附件应降级为资源行 `{content}`"
+            );
+        }
+        other => panic!("非图片附件不应生成 UserMultimodal: {other:?}"),
+    }
 }

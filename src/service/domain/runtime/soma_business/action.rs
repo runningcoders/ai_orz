@@ -55,6 +55,11 @@ pub enum OrganismAction {
         to: Arc<Message>,
         /// 最终答复正文
         content: String,
+        /// 本轮工具产出的附件 / 产物（final 正文漏写引用时据此查漏补缺）
+        ///
+        /// 由会话跨轮累积（每次 `OrganismSignal::ToolResult.produced` 累加）；
+        /// 效应器在哨兵判定**之后**、落库**之前**把未引用的补到正文末尾。
+        produced: Vec<crate::models::produced_resource::ProducedResource>,
     },
 }
 
@@ -96,7 +101,7 @@ impl serde::Serialize for OrganismAction {
                 "trace_round": event.payload.get("trace_round"),
                 "load_state": event.payload.get("load_state"),
             }),
-            Self::Reply { to, content } => serde_json::json!({
+            Self::Reply { to, content, .. } => serde_json::json!({
                 "type": "reply",
                 "message_id": to.po.id,
                 "content": content,

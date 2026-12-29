@@ -132,7 +132,20 @@ impl ToolPort<OrganismSignal> for RuntimeToolPort {
             )));
         };
         let signal = match self.runner.run(run.ctx.clone(), tool, arguments).await {
-            Ok(result) => OrganismSignal::tool_result(call_id, format!("{}", result.result), false),
+            Ok(result) => {
+                // 本轮产出收集：产出型工具（建附件 / 建产物）返回的 id 随结果一起
+                // 回投发起会话，供 final 正文查漏补缺（非产出型工具返回空，零开销）。
+                let produced = crate::service::domain::runtime::collected::collect_produced(
+                    &tool.po.id,
+                    &result.result,
+                );
+                OrganismSignal::tool_result_with_produced(
+                    call_id,
+                    format!("{}", result.result),
+                    false,
+                    produced,
+                )
+            }
             Err(e) => OrganismSignal::tool_result(call_id, format!("Error: {e}"), true),
         };
         Ok(Some(signal))

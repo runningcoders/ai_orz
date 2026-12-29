@@ -5,6 +5,7 @@
 //! 其余字段由业务组件自行解释。
 
 use crate::models::message::Message;
+use crate::models::produced_resource::ProducedResource;
 use crate::pkg::RequestContext;
 use crate::pkg::reflex::signal::SensorSignal;
 use crate::service::domain::runtime::soma::{Delivery, Destination, SomaSignal};
@@ -39,6 +40,11 @@ pub enum OrganismSignal {
         call_id: String,
         content: String,
         is_error: bool,
+        /// 本次工具执行产出的附件 / 产物（非产出型工具为空）
+        ///
+        /// 由 `RuntimeToolPort` 在成功返回时用 `collect_produced` 解析；
+        /// 会话累积后随 `OrganismAction::Reply` 交给投递侧做 final 正文查漏补缺。
+        produced: Vec<ProducedResource>,
     },
     /// 沉睡沉淀请求（→ `Lane::Settle`；结果经请求内完成句柄回传）
     Settle {
@@ -85,7 +91,7 @@ impl OrganismSignal {
         }
     }
 
-    /// 工具结果信号
+    /// 工具结果信号（非产出型工具 / 失败结果无产出）
     pub fn tool_result(
         call_id: impl Into<String>,
         content: impl Into<String>,
@@ -95,6 +101,22 @@ impl OrganismSignal {
             call_id: call_id.into(),
             content: content.into(),
             is_error,
+            produced: Vec::new(),
+        }
+    }
+
+    /// 带产出的工具结果信号（`RuntimeToolPort` 成功返回时用）
+    pub fn tool_result_with_produced(
+        call_id: impl Into<String>,
+        content: impl Into<String>,
+        is_error: bool,
+        produced: Vec<ProducedResource>,
+    ) -> Self {
+        Self::ToolResult {
+            call_id: call_id.into(),
+            content: content.into(),
+            is_error,
+            produced,
         }
     }
 
@@ -226,6 +248,7 @@ impl serde::Serialize for OrganismSignal {
                 call_id,
                 content,
                 is_error,
+                ..
             } => serde_json::json!({
                 "type": "tool_result",
                 "call_id": call_id,

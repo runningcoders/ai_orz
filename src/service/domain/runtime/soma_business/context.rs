@@ -240,8 +240,27 @@ impl ThinkContext for RuntimeThinkContext {
         Ok(builder.build_initial_messages())
     }
 
-    fn render(&self, message: &Message) -> ChatMessage {
-        ChatMessage::user(message.content().to_string())
+    async fn render(&self, run: &SomaRun, message: &Message) -> ChatMessage {
+        // 历史 / 系统消息零图像 part（与 `open` 的 token 裁剪口径一致）；无附件直接纯文本
+        let att_ids = message.attachment_ref_ids();
+        if message.from_role() != common::enums::MessageRole::User || att_ids.is_empty() {
+            return ChatMessage::user(message.content().to_string());
+        }
+        // 与首轮装配同源：4 张上限 / 10MB / 视觉白名单，超限降级成文本资源行；
+        // 非图片附件（PDF / 文本等）只进资源行文本，不能静默消失。
+        let (images, resource_lines) =
+            crate::service::domain::runtime::awakening::resolve_injected_images(&run.ctx, &att_ids)
+                .await;
+        let mut text = message.content().to_string();
+        if !resource_lines.is_empty() {
+            text.push_str("\n\n");
+            text.push_str(&resource_lines.join("\n"));
+        }
+        if images.is_empty() {
+            ChatMessage::user(text)
+        } else {
+            ChatMessage::user_multimodal(text, images)
+        }
     }
 }
 

@@ -105,6 +105,7 @@ impl Processor<OrganismSignal, OrganismAction> for ThinkProcessor {
             last_input_tokens: 0,
             overflow_compactions: 0,
             compacted: None,
+            produced: Vec::new(),
         }))
     }
 }
@@ -152,6 +153,11 @@ struct ThinkSession {
     overflow_compactions: usize,
     /// 当前生效的压缩上下文（重建对话用）
     compacted: Option<CompactedTurn>,
+    /// 本 Run 内工具产出的附件 / 产物（跨轮累积，跨压缩周期保留）
+    ///
+    /// 最终答复经 `OrganismAction::Reply.produced` 交给效应器，在哨兵判定之后、
+    /// 落库之前把 final 正文漏写的 `attachment:` / `artifact:` 引用补到末尾。
+    produced: Vec<crate::models::produced_resource::ProducedResource>,
 }
 
 /// 会话主循环的两种正常出口（异常出口走 `Result::Err`）
@@ -399,7 +405,11 @@ impl ThinkSession {
         )
         .await;
         if let Some(to) = self.reply_target.clone() {
-            cx.emit_action(OrganismAction::Reply { to, content })?;
+            cx.emit_action(OrganismAction::Reply {
+                to,
+                content,
+                produced: self.produced.clone(),
+            })?;
         }
         Ok(())
     }
@@ -469,7 +479,7 @@ impl ThinkSession {
         match signal {
             OrganismSignal::Message { message, .. } => {
                 if self.opened {
-                    let rendered = self.context.render(&message);
+                    let rendered = self.context.render(run, &message).await;
                     self.supplemental.push(rendered.clone());
                     if self.awaiting.is_empty() {
                         self.messages.push(rendered);
@@ -485,7 +495,10 @@ impl ThinkSession {
                 Ok(self.awaiting.is_empty())
             }
             OrganismSignal::ToolResult {
-                call_id, content, ..
+                call_id,
+                content,
+                produced,
+                ..
             } => {
                 if !self.awaiting.remove(&call_id) {
                     crate::log_warn!(
@@ -498,6 +511,8 @@ impl ThinkSession {
                     );
                     return Ok(false);
                 }
+                // 本轮工具产出累积：供最终答复正文查漏补缺（跨轮 / 跨压缩周期保留）
+                self.produced.extend(produced);
                 self.messages.push(ChatMessage::tool(call_id, content));
                 if !self.awaiting.is_empty() {
                     return Ok(false);
@@ -567,6 +582,7 @@ impl ThinkSession {
             cx.emit_action(OrganismAction::Reply {
                 to,
                 content: content.to_string(),
+                produced: self.produced.clone(),
             })?;
         }
         Ok(())

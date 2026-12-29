@@ -199,7 +199,7 @@ impl ThinkContext for TestContext {
         Ok(messages)
     }
 
-    fn render(&self, message: &Message) -> ChatMessage {
+    async fn render(&self, _run: &SomaRun, message: &Message) -> ChatMessage {
         ChatMessage::user(format!("more:{}", message.content()))
     }
 }
@@ -272,7 +272,7 @@ pub fn summarize(actions: &Arc<Mutex<Vec<OrganismAction>>>) -> Vec<RecordedActio
                 reasoning: reasoning.clone(),
                 content: content.clone(),
             },
-            OrganismAction::Reply { to, content } => RecordedAction::Reply {
+            OrganismAction::Reply { to, content, .. } => RecordedAction::Reply {
                 to: to.id().to_string(),
                 content: content.clone(),
             },

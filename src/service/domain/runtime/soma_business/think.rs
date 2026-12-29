@@ -99,5 +99,9 @@ pub trait ThinkContext: Send + Sync + 'static {
     ) -> Result<Vec<ChatMessage>>;
 
     /// 运行中追加的新消息 → 对话项（同一次 Run 内的补充输入）
-    fn render(&self, message: &Message) -> ChatMessage;
+    ///
+    /// 带附件的补充消息需要解析视觉输入（图片内联为 `UserMultimodal`）时由实现方
+    /// 负责：`RuntimeThinkContext` 走 `resolve_injected_images`（与首轮装配同源：
+    /// 单图 ≤10MB / 单条 ≤4 张 / mime 白名单，超限降级为文本资源行）。
+    async fn render(&self, run: &SomaRun, message: &Message) -> ChatMessage;
 }

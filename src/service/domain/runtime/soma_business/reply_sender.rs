@@ -8,8 +8,10 @@
 //! - `SilentClose` → 对端零发送，只通知归属用户；
 //! - `Discard` → 无对等回复对象，丢弃。
 //!
-//! 暂未接续「本轮工具产物引用回填」（旧链路由唤醒结果收集的资源清单提供），
-//! 待工具产物收集接入后在此补齐。
+//! 「本轮工具产物引用回填」在本模块落地（`ReplySender::send` 的 `produced` 参数）：
+//! `ThinkSession` 跨轮累积 `OrganismSignal::ToolResult.produced` → `Reply.produced`
+//! → 这里在**路由判定之后、落库之前**调 `message::resource_refs::append_missing_resource_refs`
+//! 把 final 正文漏写的 `attachment:` / `artifact:` 引用补到末尾（已引用的跳过）。
 //!
 //! A2A 项目收口放在 [`ReplySender::after_reply`]：本轮无论实际发出回复、
 //! 空正文还是 NO_REPLY 哨兵，只要处理完毕就按「无在途任务即完成」收口。
@@ -235,7 +237,13 @@ impl RuntimeReplySender {
 
 #[async_trait]
 impl ReplySender for RuntimeReplySender {
-    async fn send(&self, run: &SomaRun, to: &Message, content: &str) -> Result<()> {
+    async fn send(
+        &self,
+        run: &SomaRun,
+        to: &Message,
+        content: &str,
+        produced: &[crate::models::produced_resource::ProducedResource],
+    ) -> Result<()> {
         let agent_id = run.agent_id.as_str();
         let raw_output = content.trim();
         if raw_output.is_empty() {
@@ -371,6 +379,17 @@ impl ReplySender for RuntimeReplySender {
             to.po.from_id,
             to.po.message_type
         );
+
+        // §6 工程兜底：本轮工具创建过附件 / 产物，但模型可能在 final 正文漏写
+        // 引用（对方就拿不到）。产出清单随 `OrganismAction::Reply.produced` 交过来
+        // （旧链由 `AwakeningResult.collected` 移交），这里把未被正文引用的补到末尾
+        // （已引用的跳过）——与路由判定同源、在其之后（NO_REPLY 等哨兵判定已结束，
+        // 不受影响）；且在落库之前，站内正文与外部渠道的附件提取都读到补过的版本。
+        let backfilled =
+            crate::service::domain::message::resource_refs::append_missing_resource_refs(
+                raw_output, produced,
+            );
+        let raw_output = backfilled.as_str();
 
         let project_id = to.po.project_id.as_deref();
         let task_id = to.po.task_id.as_deref();
