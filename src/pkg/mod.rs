@@ -37,7 +37,6 @@ pub mod request_context;
 pub mod stats;
 pub mod storage;
 pub mod text_budget;
-pub mod think_path;
 pub mod tokens;
 pub mod tool_log_retention;
 pub mod tool_registry;

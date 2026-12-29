@@ -344,18 +344,13 @@ pub trait RuntimeAwakening: Send + Sync {
 
     /// 唤醒 Agent 并执行一次思考
     ///
+    /// 现在**仅服务外部 Agent 的一次性派单**（组织 prompt → 派单 → 组织响应）；
+    /// 内部 Agent 的唤醒走 Soma 有机体（`soma_business`），传入内部 Agent 会返回
+    /// Internal 错误。
+    ///
     /// 【分层原则】
     /// - 外部传入：Agent、Message、ThinkingOptions（由上层 Domain 加载好传入）
     /// - 内部获取：Memory、工具、技能（Runtime Domain 内部直接访问）
-    ///
-    /// 【流程】
-    /// 1. 读取最近短期记忆
-    /// 2. 收集关联的 Trace ID 列表
-    /// 3. 拼装 Prompt（含 options 中的 project/task 上下文）
-    /// 4. 记录输入 Trace
-    /// 5. 调用模型推理
-    /// 6. 记录输出 Trace
-    /// 7. 返回结果
     async fn awaken(
         &self,
         ctx: RequestContext,
@@ -393,19 +388,6 @@ pub trait RuntimeAwakening: Send + Sync {
         options: &crate::service::domain::runtime::awakening::ThinkingOptions,
         settle_limit: usize,
     ) -> Result<usize>;
-
-    /// 专用输入分析函数：跑一轮 IntentAnalyze 小循环，
-    /// 产出结构化意图理解结果，**不执行任何业务动作**
-    ///
-    /// 典型调用方：awaken 的前置阶段（两阶段唤醒流程）
-    /// 也可复用在：外部消息入站、澄清追问、Agent 间协作消息路由前的理解等
-    async fn analyze_input_intent(
-        &self,
-        ctx: RequestContext,
-        agent: &Agent,
-        message: &Message,
-        options: &crate::service::domain::runtime::awakening::ThinkingOptions,
-    ) -> Result<crate::models::intent_analysis::IntentAnalysis>;
 }
 
 /// 工具执行 trait
@@ -580,29 +562,6 @@ pub(crate) trait RuntimeCompaction: Send + Sync {
     ) -> Result<compaction::CompactOutcome>;
 }
 
-/// 意图分析 trait
-#[async_trait]
-pub(crate) trait RuntimeIntent: Send + Sync {
-    async fn analyze_input_intent_inner(
-        &self,
-        ctx: RequestContext,
-        agent: &Agent,
-        message: &Message,
-        options: &types::ThinkingOptions,
-        trace_id: &str,
-        extra: intent_analyze::IntentPhaseInput<'_>,
-    ) -> Result<intent_analyze::IntentOutcome>;
-}
-
-/// 中止收尾 trait
-#[async_trait]
-pub(crate) trait RuntimeAbort: Send + Sync {
-    async fn finalize_abort(
-        &self,
-        params: abort_summary::AbortFinalizeParams<'_>,
-    ) -> abort_summary::AbortOutcome;
-}
-
 impl RuntimePrompt for RuntimeDomainImpl {
     fn prompt_builder(&self, agent: &Agent) -> Box<dyn PromptBuilder> {
         RuntimeDomainImpl::prompt_builder(self, agent)
@@ -612,8 +571,6 @@ impl RuntimePrompt for RuntimeDomainImpl {
 // ==================== 子模块  ====================
 // 注意：子模块必须在 trait 定义之后导入，这样子模块才能看到这些 trait
 
-// abort_summary 需要 pub(crate)：其中的 ABORT_NOTICE_FIELD 由 consumer 侧读取
-pub(crate) mod abort_summary;
 pub mod awakening;
 // busy_guard 需要 pub：消费侧（消息 / 沉淀消费者）在「自己抢占 Agent」后
 // 必须挂一个 RAII 兜底释放，否则中途 ? 提早返回会把 Agent 永久留在 Busy/Resting
@@ -623,18 +580,8 @@ pub mod busy_guard;
 pub mod cancel;
 // 取消提示消息：consolidate 的 EXIT_CANCELLED 分支用它拼文案 + 发 Agent→User 消息
 pub(crate) mod cancel_notice;
-// 思考图观测者：pkg 引擎 → AOP 事件的唯一桥接点（供三条 runner 复用）
-pub(crate) mod focus_graph;
-// ── run 级句柄家族：图前由调用方构造、图内写、图后读（所有权显式，非进程级表）──
-//   `ThinkLoopProgress` / `WakeUsage` → `types.rs`（属入参契约，四个场景通用）
-//   `InboxState`                      → `inbox.rs`（三挂点 + 独立设计文档）
-//   `RoundCollected`                  → 下方 `collected.rs`（业务产出的品类挂载点）
-// 分文件与否**不按「是不是同一族」**，按「是否需要独立契约 / 是否会持续长胖」；
-// 四者都不提供按 run_id 索引的全局访问，读者一律由创建者显式转交。
-// ⚠️ 同目录 `think_trace::TraceSink` **不属于**本族：它写穿落盘、图后不读回，
-// 归属判据见 runtime_data_bus_design.md 的四格表。
 pub(crate) mod collected;
-// 小脑上下文组织器（笔④）：state 分块正文的唯一装配点，`pub(crate)` 供 legacy_awaken 侧接入
+// 小脑上下文组织器（笔④）：state 分块正文的唯一装配点
 pub(crate) mod cerebellum_context;
 pub(crate) mod chain_reply;
 // token 估算/截断与份额表都是**跨层共用**的纯文本工具（DAL 的 prompt 组装、
@@ -644,22 +591,9 @@ pub(crate) mod chain_reply;
 pub(crate) mod compaction;
 mod external_dispatch;
 mod external_workspace;
-mod graph_runtime;
-mod inbox;
-mod inbox_intent_shift;
-mod inbox_relevance;
-mod intent_analyze;
-mod thinking_strength;
-// `pub(crate)`：尚未接入调用方，先作为内部可用的**影子链路**存在；
-// 影子对比通过后再决定是否抬为对外入口。
-pub(crate) mod legacy_awaken;
-// 沉淀链路与 awaken 共用同一套图引擎（`pkg::think_path`），单向依赖
-pub(crate) mod legacy_settle;
-// 思考生命周期协议：`AgentLifecycle` 钩子 + `TurnRunner` 模板，标准唤醒 / 反射旁路
-// 作为默认实现接入。上层仍走各自入口，公开签名不变。
-mod lifecycle;
 mod memory;
 mod memory_trace_query;
+mod thinking_strength;
 // 运行模式切换（正交状态位，不在这里装配常驻反射会话）
 pub mod mode;
 mod relevance_gate;
@@ -672,25 +606,17 @@ pub(crate) mod reflex_publish;
 mod reflex_context_pack;
 // Reflex 增量收件箱：以触发消息为锚点、按游标从 messages 表拉增量指导
 mod reflex_decision;
-mod reflex_inbox;
-// 反射旁路大脑：Reflex 场景的一次唤醒（与 awakening/legacy_settle 平级的编排），
-// 复用同一套思考底座，只换场景词与产物落盘。
-pub(crate) mod reflex_graph;
 mod reflex_guidance;
+mod reflex_inbox;
 // 语音打断接线（V4）：内容面走消息、控制面走自建入口直连 cancel hook。
 // ⚠️ 这一行是**新增模块声明**，不是对既有 runtime 逻辑的改动（W6 回报口径）。
 // 取 `pub` 而非 `mod`：入站入口（控制帧解码 + 分发）由 Adapter 层持有调用，
 // 与 `awakening` / `cancel` / `mode` 同为对外入口形态。
 pub mod reflex_audio_bridge;
-// 新人体系统骨架（Soma）：脊柱中枢 + 器官端口（显式注册）。与旧唤醒/思考/反射链路
-// 完全隔离，不接线、不改旧入口，作为后续整体替换旧业务层的落点。
+// 新人体系统（Soma）：脊柱中枢 + 器官端口（显式注册），常规唤醒 / 沉淀 / 反射旁路
+// 三条慢通路均经 Soma 信号与处理器承载。
 pub mod soma;
 pub mod soma_business;
-mod think_loop;
-// think_loop 退出裁决的动态脚本实现（已切生产；旧 policy_set! 仅测试影子对照）
-mod think_loop_policy_rules;
-// 轮级环图：think → dispatch → evaluate，由 think_loop 驱动（单向依赖）
-mod think_round;
 // 思考轨迹的格式与落盘（写穿 `TraceSink` + 查询 + 合并）。归 runtime 而非 `pkg`：
 // 轨迹 schema（run/round/cerebellum/close）是 Agent 运行时的领域模型，
 // `pkg::jsonl` 只提供通用通道；`think_trace_query` 在本域内做查询作用域校验。
@@ -702,8 +628,6 @@ mod types;
 
 #[cfg(test)]
 mod cancel_test;
-#[cfg(test)]
-mod cerebellum_log_tests;
 #[cfg(test)]
 #[path = "reflex_audio_bridge_tests.rs"]
 mod reflex_audio_bridge_tests;
@@ -725,7 +649,7 @@ pub(crate) use tool_call_query::status_from_dto;
 /// Runtime Domain 实现
 ///
 /// 聚合所有运行时子功能实现
-/// ⚠️ `pub(crate)` 而非私有：`legacy_awaken` 编排要调用 `impl` 级方法
+/// ⚠️ `pub(crate)` 而非私有：旧链路编排（`legacy_settle` / `reflex_graph`）要调用 `impl` 级方法
 ///（`run_think_loop` / `query_past_memories`），必须能指名具体类型。
 /// 对外仍然只有 `RuntimeDomain` trait —— `domain()` 返回的是 trait object。
 pub(crate) struct RuntimeDomainImpl {

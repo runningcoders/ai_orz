@@ -265,12 +265,6 @@ pub struct ThinkLoopParams<'a> {
     /// - `None`：compact / intent / settle 等固定开销场景 ⇒ 本次循环自建零表，
     ///   计量口径仍是单周期（这些场景没有「再来一次」的回环）。
     pub usage: Option<Arc<Mutex<WakeUsage>>>,
-    /// 图级运行总线实例（仅 awaken 主链传入）
-    ///
-    /// 收件箱状态由运行时对象持有；`Some` 时轮级图插入 `poll_round` 节点，
-    /// 节点通过总线方法读写共享数据，不再直接摸 `Mutex<InboxState>`。
-    /// `None` 时拓扑保持不变（intent 单轮 / settle / summary / discover 等）。
-    pub runtime: Option<Arc<super::graph_runtime::GraphRuntime>>,
     /// Reflex 增量收件箱（仅 Reflex 旁路大脑传入）
     ///
     /// 正文在 messages 表，锚点只带游标；`Some` 时 `run_think` 每轮调模型前按
@@ -313,16 +307,9 @@ impl<'a> ThinkLoopParams<'a> {
             thinking_intensity_offset: 0,
             strength_slot: None,
             usage: None,
-            runtime: None,
             reflex_inbox: None,
             silent: false,
         }
-    }
-
-    /// 接入图级运行总线实例（启用轮级 `poll_round`）
-    pub fn with_runtime(mut self, runtime: &Arc<super::graph_runtime::GraphRuntime>) -> Self {
-        self.runtime = Some(Arc::clone(runtime));
-        self
     }
 
     /// 接入小脑路由 DAL：轮级快判走它，循环内不取全局单例
