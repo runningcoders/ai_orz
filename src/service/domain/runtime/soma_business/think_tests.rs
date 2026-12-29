@@ -2,7 +2,8 @@ use super::*;
 use crate::models::cortex_types::{ReasoningItem, TokenUsage, ToolCallRequest, ToolDescriptor};
 use crate::service::domain::runtime::compaction::TurnChainMetrics;
 use crate::service::domain::runtime::soma::{
-    Effector, Lane, Soma, SomaSystem, SubmitOutcome, ToolPort,
+    Effector, Lane, Observer, RunEnd, RunInbox, Soma, SomaEvent, SomaSystem, SubmitOutcome,
+    ToolPort,
 };
 use crate::service::domain::runtime::soma_business::OrganismRouter;
 use crate::service::domain::runtime::soma_business::abort::AbortKind;
@@ -52,6 +53,41 @@ async fn start_with_processor(
     }
     let soma = Arc::new(builder.build().expect("soma 应构建成功"));
     SomaSystem::start("agent-1", "awaken", test_ctx().await, soma).expect("实例应启动成功")
+}
+
+async fn start_with_observer(
+    processor: ThinkProcessor,
+    tool_port: Option<Arc<dyn ToolPort<OrganismSignal>>>,
+    effector: Arc<dyn Effector<OrganismAction>>,
+    observer: Arc<dyn Observer<OrganismSignal, OrganismAction>>,
+) -> SomaSystem<OrganismSignal, OrganismAction> {
+    let mut builder = Soma::<OrganismSignal, OrganismAction>::builder()
+        .router(Arc::new(OrganismRouter))
+        .processor(Lane::Think, Arc::new(processor))
+        .effector(effector)
+        .observer(observer);
+    if let Some(port) = tool_port {
+        builder = builder.tool(port);
+    }
+    let soma = Arc::new(builder.build().expect("soma 应构建成功"));
+    SomaSystem::start("agent-1", "awaken", test_ctx().await, soma).expect("实例应启动成功")
+}
+
+/// 只记录 Run 终态的观察者替身（验「终止 ≠ Err」：终态应为 Completed）
+struct EndObserver {
+    ends: Arc<Mutex<Vec<RunEnd>>>,
+}
+
+impl Observer<OrganismSignal, OrganismAction> for EndObserver {
+    fn name(&self) -> &str {
+        "end-observer"
+    }
+
+    fn observe(&self, event: &SomaEvent<'_, OrganismSignal, OrganismAction>) {
+        if let SomaEvent::RunFinished { end, .. } = event {
+            self.ends.lock().unwrap().push(*end);
+        }
+    }
 }
 
 fn has_reply(actions: &Arc<Mutex<Vec<OrganismAction>>>) -> bool {
@@ -583,7 +619,7 @@ async fn max_rounds_triggers_summary_forced_reply() {
         replies,
         vec![RecordedAction::Reply {
             to: "m1".into(),
-            content: "已完成一半，先停在这里".into(),
+            content: format!("{}{}", exhausted_final_notice(1), "已完成一半，先停在这里"),
         }]
     );
     wait_until(|| !sys.is_active(Lane::Think)).await;
@@ -613,7 +649,7 @@ async fn forced_reply_falls_back_when_marker_missing() {
         replies,
         vec![RecordedAction::Reply {
             to: "m1".into(),
-            content: FORCED_REPLY_FALLBACK.into(),
+            content: format!("{}{FORCED_REPLY_FALLBACK}", exhausted_final_notice(0)),
         }]
     );
     sys.shutdown();
@@ -665,7 +701,7 @@ async fn compaction_blocks_tool_calls_without_side_effects() {
         summarize(&actions).last().unwrap(),
         &RecordedAction::Reply {
             to: "m1".into(),
-            content: "收尾完成".into(),
+            content: format!("{}{}", exhausted_final_notice(0), "收尾完成"),
         }
     );
     sys.shutdown();
@@ -1000,4 +1036,136 @@ async fn tool_produced_resources_are_carried_into_reply_action() {
     assert!(produced2[0].is_empty(), "无产出时 Reply.produced 应为空");
     sys.shutdown();
     sys2.shutdown();
+}
+
+/// 轮次耗尽 → 总结产出带「已达最大轮次上限」标注的 final，Run 终态为 Completed（非 Err）
+#[tokio::test]
+async fn exhausted_run_completes_with_max_rounds_notice() {
+    let brain = Arc::new(ScriptBrain::new(vec![
+        Step::ToolCall(
+            vec![ToolCallRequest {
+                id: "c1".into(),
+                name: "echo".into(),
+                arguments: json!({}),
+            }],
+            None,
+        ),
+        Step::Final(
+            "<compacted_summary>阶段摘要</compacted_summary>\n\
+             <user_reply>已完成一半，先停在这里</user_reply>"
+                .into(),
+        ),
+    ]));
+    let (tool, _calls) = EchoToolPort::new();
+    let (effector, actions) = RecordingEffector::new();
+    let ends = Arc::new(Mutex::new(Vec::new()));
+    let processor = ThinkProcessor::new(Arc::new(TestContext::new()), brain, Default::default())
+        .with_max_rounds(1);
+    let sys = start_with_observer(
+        processor,
+        Some(Arc::new(tool)),
+        Arc::new(effector),
+        Arc::new(EndObserver { ends: ends.clone() }),
+    )
+    .await;
+
+    assert_eq!(
+        sys.submit(OrganismSignal::message(message("m1"))),
+        SubmitOutcome::Woken(Lane::Think)
+    );
+    wait_until(|| has_reply(&actions)).await;
+    let replies: Vec<_> = summarize(&actions)
+        .into_iter()
+        .filter(|action| matches!(action, RecordedAction::Reply { .. }))
+        .collect();
+    assert_eq!(replies.len(), 1);
+    let RecordedAction::Reply { to, content } = &replies[0] else {
+        unreachable!();
+    };
+    assert_eq!(to, "m1");
+    assert!(
+        content.starts_with("已达最大思考轮次上限（1 轮），这是当前执行的阶段性总结。"),
+        "轮次耗尽的 final 必须显式标注上限与阶段性总结，实际：{content}"
+    );
+    assert!(content.ends_with("已完成一半，先停在这里"));
+    wait_until(|| !ends.lock().unwrap().is_empty()).await;
+    assert_eq!(*ends.lock().unwrap(), vec![RunEnd::Completed]);
+    sys.shutdown();
+}
+
+/// 总结循环失败（模型调用报错 → 空正文）→ 走 FORCED_REPLY_FALLBACK 且同样带标注并真的发出
+#[tokio::test]
+async fn exhausted_summary_failure_falls_back_with_notice() {
+    let brain = Arc::new(ScriptBrain::new(vec![Step::Fail("summary boom".into())]));
+    let (effector, actions) = RecordingEffector::new();
+    let ends = Arc::new(Mutex::new(Vec::new()));
+    let processor = ThinkProcessor::new(Arc::new(TestContext::new()), brain, Default::default())
+        .with_max_rounds(0);
+    let sys = start_with_observer(
+        processor,
+        None,
+        Arc::new(effector),
+        Arc::new(EndObserver { ends: ends.clone() }),
+    )
+    .await;
+
+    assert_eq!(
+        sys.submit(OrganismSignal::message(message("m1"))),
+        SubmitOutcome::Woken(Lane::Think)
+    );
+    wait_until(|| has_reply(&actions)).await;
+    let replies: Vec<_> = summarize(&actions)
+        .into_iter()
+        .filter(|action| matches!(action, RecordedAction::Reply { .. }))
+        .collect();
+    assert_eq!(
+        replies,
+        vec![RecordedAction::Reply {
+            to: "m1".into(),
+            content: format!("{}{FORCED_REPLY_FALLBACK}", exhausted_final_notice(0)),
+        }]
+    );
+    wait_until(|| !ends.lock().unwrap().is_empty()).await;
+    assert_eq!(*ends.lock().unwrap(), vec![RunEnd::Completed]);
+    sys.shutdown();
+}
+
+/// reply_target 为空（尚无任何消息进入会话）时不 panic、不发动作，仍 Ok
+#[tokio::test]
+async fn exhausted_without_reply_target_does_not_panic() {
+    let run = SomaRun::new("agent-1", "awaken", test_ctx().await);
+    let inbox: RunInbox<OrganismSignal> = RunInbox::new(4, 4);
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<
+        crate::service::domain::runtime::soma::context::RunOutput<OrganismSignal, OrganismAction>,
+    >();
+    let cx = RunContext::new(run.clone(), inbox, CancelToken::new(), out_tx);
+    let mut session = ThinkSession {
+        context: Arc::new(TestContext::new()),
+        brain: Arc::new(ScriptBrain::new(vec![Step::Final(
+            "没标记的总结正文".into(),
+        )])),
+        options: Default::default(),
+        max_rounds: 0,
+        context_threshold: 0,
+        summary_max_rounds: 1,
+        turn_memory: None,
+        messages: Vec::new(),
+        opened: false,
+        reply_target: None,
+        anchor: None,
+        supplemental: Vec::new(),
+        awaiting: HashSet::new(),
+        pending: Vec::new(),
+        rounds: 0,
+        last_input_tokens: 0,
+        overflow_compactions: 0,
+        compacted: None,
+        produced: Vec::new(),
+    };
+    let result = session.finish_exhausted(&cx, &run).await;
+    assert!(result.is_ok(), "无 reply_target 也应 Ok，不 panic");
+    assert!(
+        out_rx.try_recv().is_err(),
+        "reply_target 为空时不应发出任何动作"
+    );
 }

@@ -380,6 +380,11 @@ impl ThinkSession {
     }
 
     /// 轮次耗尽收尾：用独立总结预算争取给用户一句最后回复
+    ///
+    /// 产物必定带 [`exhausted_final_notice`] 标注（正常总结与
+    /// [`FORCED_REPLY_FALLBACK`](super::compaction::FORCED_REPLY_FALLBACK) 两条路
+    /// 统一加前缀）：轮次耗尽不是错误，仍以正常 Final 形态交效应器发出，
+    /// 终态为 [`LoopEnd::Completed`]（不引入 Err / 重投）。
     async fn finish_exhausted(
         &mut self,
         cx: &RunContext<OrganismSignal, OrganismAction>,
@@ -394,7 +399,7 @@ impl ThinkSession {
             max_rounds = self.max_rounds,
             "达到最大思考轮次上限，进入总结收尾"
         );
-        let content = forced_reply_compaction(
+        let summary = forced_reply_compaction(
             self.brain.as_ref(),
             &self.options,
             self.context.tools(),
@@ -404,12 +409,23 @@ impl ThinkSession {
             self.turn_memory.as_deref(),
         )
         .await;
+        let content = format!("{}{summary}", exhausted_final_notice(self.max_rounds));
         if let Some(to) = self.reply_target.clone() {
             cx.emit_action(OrganismAction::Reply {
                 to,
                 content,
                 produced: self.produced.clone(),
             })?;
+        } else {
+            crate::log_warn!(
+                &run.ctx,
+                "soma.think",
+                agent_id = %run.agent_id,
+                run_id = %run.run_id,
+                rounds = self.rounds,
+                max_rounds = self.max_rounds,
+                "轮次耗尽但无回复对象（reply_target 为空），跳过 Reply 兜底"
+            );
         }
         Ok(())
     }
@@ -587,6 +603,12 @@ impl ThinkSession {
         }
         Ok(())
     }
+}
+
+/// 轮次耗尽 Final 的固定标注前缀：明示「已达上限 + 这是阶段性总结」，
+/// 让用户知道这次回复不是最终结论、任务仍可在下一轮唤醒里继续。
+pub(crate) fn exhausted_final_notice(max_rounds: usize) -> String {
+    format!("已达最大思考轮次上限（{max_rounds} 轮），这是当前执行的阶段性总结。\n\n")
 }
 
 /// 等一条收件箱信号；取消优先于入队信号
