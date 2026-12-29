@@ -96,8 +96,7 @@ pub fn assemble_organism_with(
         .map(|_| config_resolve::summary_max_rounds(&agent).max(1))
         .unwrap_or(3);
     let context_threshold =
-        crate::service::domain::runtime::think_loop::context_overflow_threshold(&agent)
-            .unwrap_or(0);
+        crate::service::domain::runtime::awakening::context_overflow_threshold(&agent).unwrap_or(0);
     let mut assembler = OrganismAssembler::new(context, brain_port)
         .options(options)
         .max_rounds(max_rounds)

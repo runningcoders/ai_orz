@@ -40,6 +40,14 @@ pub enum OrganismSignal {
         content: String,
         is_error: bool,
     },
+    /// 沉睡沉淀请求（→ `Lane::Settle`；结果经请求内完成句柄回传）
+    Settle {
+        request: Arc<super::settle::SettleRequest>,
+    },
+    /// 反射旁路大脑请求（→ `Lane::ReflexBrain`；Final 正文经完成句柄回传）
+    ReflexGuidance {
+        request: Arc<super::reflex_brain::ReflexGuidanceRequest>,
+    },
 }
 
 impl OrganismSignal {
@@ -89,12 +97,23 @@ impl OrganismSignal {
             is_error,
         }
     }
+
+    /// 工具调用 / 回执等机制信号之外，新增通路信号统一 Auto 路由
+    pub fn is_business_request(&self) -> bool {
+        matches!(
+            self,
+            Self::Message { .. } | Self::Settle { .. } | Self::ReflexGuidance { .. }
+        )
+    }
 }
 
 impl SomaSignal for OrganismSignal {
     fn destination(&self) -> Destination {
         match self {
-            Self::Message { .. } | Self::ReflexFrame { .. } => Destination::Auto,
+            Self::Message { .. }
+            | Self::ReflexFrame { .. }
+            | Self::Settle { .. }
+            | Self::ReflexGuidance { .. } => Destination::Auto,
             Self::ToolCall { .. } => Destination::Tool,
             Self::ToolResult { .. } => Destination::Reply,
         }
@@ -103,7 +122,10 @@ impl SomaSignal for OrganismSignal {
     fn delivery(&self) -> Delivery {
         match self {
             Self::Message { .. } | Self::ReflexFrame { .. } => Delivery::Latest,
-            Self::ToolCall { .. } | Self::ToolResult { .. } => Delivery::Lossless,
+            Self::ToolCall { .. }
+            | Self::ToolResult { .. }
+            | Self::Settle { .. }
+            | Self::ReflexGuidance { .. } => Delivery::Lossless,
         }
     }
 
@@ -112,7 +134,10 @@ impl SomaSignal for OrganismSignal {
             Self::ToolCall { call_id, .. } | Self::ToolResult { call_id, .. } => {
                 Some(call_id.as_str())
             }
-            Self::Message { .. } | Self::ReflexFrame { .. } => None,
+            Self::Message { .. }
+            | Self::ReflexFrame { .. }
+            | Self::Settle { .. }
+            | Self::ReflexGuidance { .. } => None,
         }
     }
 
@@ -133,6 +158,7 @@ impl SomaSignal for OrganismSignal {
             Self::Message {
                 message, ctx: None, ..
             } => message_run_context(base, message),
+            Self::Settle { request } => request.ctx.clone(),
             _ => base.clone(),
         }
     }
@@ -205,6 +231,13 @@ impl serde::Serialize for OrganismSignal {
                 "call_id": call_id,
                 "content": content,
                 "is_error": is_error,
+            }),
+            Self::Settle { request } => serde_json::json!({
+                "type": "settle",
+                "settle_limit": request.settle_limit,
+            }),
+            Self::ReflexGuidance { .. } => serde_json::json!({
+                "type": "reflex_guidance",
             }),
         };
         value.serialize(serializer)

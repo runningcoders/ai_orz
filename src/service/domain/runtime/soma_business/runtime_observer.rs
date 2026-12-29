@@ -28,9 +28,23 @@ pub struct ThinkRuntimeObserver {
 
 struct RunState {
     runtime: Arc<AgentThinkRuntime>,
+    mode: AgentRuntimeMode,
+    scene: ThinkingScene,
     input_tokens: u64,
     output_tokens: u64,
     total_tool_calls: usize,
+}
+
+/// 通路 → 运行态槽位 / 场景 的映射
+///
+/// 快通路（Reflex）不登记慢思考运行态；慢通路按场景写入各自槽位。
+fn lane_profile(lane: Lane) -> Option<(AgentRuntimeMode, ThinkingScene)> {
+    match lane {
+        Lane::Think => Some((AgentRuntimeMode::Standard, ThinkingScene::Awaken)),
+        Lane::Settle => Some((AgentRuntimeMode::Standard, ThinkingScene::Settle)),
+        Lane::ReflexBrain => Some((AgentRuntimeMode::Reflex, ThinkingScene::Reflex)),
+        Lane::Reflex => None,
+    }
 }
 
 impl ThinkRuntimeObserver {
@@ -70,28 +84,26 @@ impl Observer<OrganismSignal, OrganismAction> for ThinkRuntimeObserver {
     fn observe(&self, event: &SomaEvent<'_, OrganismSignal, OrganismAction>) {
         match event {
             SomaEvent::RunStarted { lane, run } => {
-                if *lane != Lane::Think {
+                let Some((mode, scene)) = lane_profile(*lane) else {
                     return;
-                }
+                };
                 let runtime = Arc::new(AgentThinkRuntime::new(
                     run.agent_id.clone(),
                     run.run_id.clone(),
                 ));
                 let manager = AgentRuntimeStateManager::global();
-                manager.set_think_runtime_in(
-                    &run.agent_id,
-                    AgentRuntimeMode::Standard,
-                    runtime.clone(),
-                );
+                manager.set_think_runtime_in(&run.agent_id, mode, runtime.clone());
                 manager.record_context_length_threshold_in(
                     &run.agent_id,
-                    AgentRuntimeMode::Standard,
+                    mode,
                     self.context_threshold,
                 );
                 self.runs.lock().unwrap_or_else(|e| e.into_inner()).insert(
                     run.run_id.clone(),
                     RunState {
                         runtime,
+                        mode,
+                        scene,
                         input_tokens: 0,
                         output_tokens: 0,
                         total_tool_calls: 0,
@@ -115,10 +127,9 @@ impl Observer<OrganismSignal, OrganismAction> for ThinkRuntimeObserver {
                 state.input_tokens = state.input_tokens.saturating_add(usage.input_tokens);
                 state.output_tokens = state.output_tokens.saturating_add(usage.output_tokens);
                 state.total_tool_calls = state.total_tool_calls.saturating_add(*tool_call_count);
-                // Soma 慢通路当前只在 awaken 场景启动（settle 仍走旧唤醒链路）
                 state.runtime.report_round(
                     &run.run_id,
-                    ThinkingScene::Awaken,
+                    state.scene,
                     round + 1,
                     self.max_rounds,
                     state.input_tokens,
@@ -126,10 +137,11 @@ impl Observer<OrganismSignal, OrganismAction> for ThinkRuntimeObserver {
                     state.input_tokens.saturating_add(state.output_tokens),
                     state.total_tool_calls,
                 );
+                let mode = state.mode;
                 drop(runs);
                 AgentRuntimeStateManager::global().record_context_length_in(
                     &run.agent_id,
-                    AgentRuntimeMode::Standard,
+                    mode,
                     usage.input_tokens,
                 );
             }

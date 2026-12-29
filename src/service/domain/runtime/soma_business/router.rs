@@ -22,6 +22,8 @@ impl Router<OrganismSignal> for OrganismRouter {
         match signal {
             OrganismSignal::Message { .. } => RouteDecision::Dispatch(Lane::Think),
             OrganismSignal::ReflexFrame { .. } => RouteDecision::Dispatch(Lane::Reflex),
+            OrganismSignal::Settle { .. } => RouteDecision::Dispatch(Lane::Settle),
+            OrganismSignal::ReflexGuidance { .. } => RouteDecision::Dispatch(Lane::ReflexBrain),
             // 机制直投信号不应走业务路由；误入时忽略而不是误唤醒通路
             OrganismSignal::ToolCall { .. } | OrganismSignal::ToolResult { .. } => {
                 RouteDecision::Ignore

@@ -15,6 +15,10 @@ pub enum Lane {
     Reflex,
     /// 慢通路：大脑 / 多轮思考 / 工具回路
     Think,
+    /// 慢通路：沉睡沉淀（分批扫待沉淀记忆，独立于常规对话）
+    Settle,
+    /// 慢通路：反射旁路大脑（指导思考 / 溢出压缩回环）
+    ReflexBrain,
 }
 
 impl Lane {
@@ -23,6 +27,8 @@ impl Lane {
         match self {
             Self::Reflex => "reflex",
             Self::Think => "think",
+            Self::Settle => "settle",
+            Self::ReflexBrain => "reflex_brain",
         }
     }
 }
