@@ -162,6 +162,20 @@ pub async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
     aop::init_all().await?;
     sys_info!("AOP scheduler started");
 
+    // 启动恢复：把上一世遗留的 Pending 消息重投回 `message.created` 链路
+    // （`Producer::recover` 只重置状态不重发事件，不补这一步这些消息会静默滞留）
+    match consumer::message_recovery::recover_pending_agent_messages().await {
+        Ok(report) => sys_info!(
+            "Startup message recovery finished: scanned={}, redelivered={}, already_queued={}, skipped={}, failed={}",
+            report.scanned,
+            report.redelivered,
+            report.already_queued,
+            report.skipped,
+            report.failed
+        ),
+        Err(e) => sys_error!("Startup message recovery failed: {}", e),
+    }
+
     // 前端静态文件目录从配置读取，环境变量可覆盖
     let dist_dir =
         std::env::var("FRONTEND_DIST_DIR").unwrap_or_else(|_| config.frontend.dist_dir.clone());

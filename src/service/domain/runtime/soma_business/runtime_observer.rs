@@ -115,6 +115,7 @@ impl Observer<OrganismSignal, OrganismAction> for ThinkRuntimeObserver {
                 state.input_tokens = state.input_tokens.saturating_add(usage.input_tokens);
                 state.output_tokens = state.output_tokens.saturating_add(usage.output_tokens);
                 state.total_tool_calls = state.total_tool_calls.saturating_add(*tool_call_count);
+                // Soma 慢通路当前只在 awaken 场景启动（settle 仍走旧唤醒链路）
                 state.runtime.report_round(
                     &run.run_id,
                     ThinkingScene::Awaken,
