@@ -1,9 +1,13 @@
 use super::*;
-use crate::models::cortex_types::{ReasoningItem, ToolCallRequest};
+use crate::models::cortex_types::{ReasoningItem, TokenUsage, ToolCallRequest, ToolDescriptor};
+use crate::service::domain::runtime::compaction::TurnChainMetrics;
 use crate::service::domain::runtime::soma::{
     Effector, Lane, Soma, SomaSystem, SubmitOutcome, ToolPort,
 };
 use crate::service::domain::runtime::soma_business::OrganismRouter;
+use crate::service::domain::runtime::soma_business::compaction::{
+    FORCED_REPLY_FALLBACK, TurnMemory,
+};
 use crate::service::domain::runtime::soma_business::test_support::*;
 use serde_json::json;
 use std::sync::Mutex;
@@ -33,10 +37,123 @@ async fn start_system(
     SomaSystem::start("agent-1", "awaken", test_ctx().await, soma).expect("实例应启动成功")
 }
 
+async fn start_with_processor(
+    processor: ThinkProcessor,
+    tool_port: Option<Arc<dyn ToolPort<OrganismSignal>>>,
+    effector: Arc<dyn Effector<OrganismAction>>,
+) -> SomaSystem<OrganismSignal, OrganismAction> {
+    let mut builder = Soma::<OrganismSignal, OrganismAction>::builder()
+        .router(Arc::new(OrganismRouter))
+        .processor(Lane::Think, Arc::new(processor))
+        .effector(effector);
+    if let Some(port) = tool_port {
+        builder = builder.tool(port);
+    }
+    let soma = Arc::new(builder.build().expect("soma 应构建成功"));
+    SomaSystem::start("agent-1", "awaken", test_ctx().await, soma).expect("实例应启动成功")
+}
+
 fn has_reply(actions: &Arc<Mutex<Vec<OrganismAction>>>) -> bool {
     summarize(actions)
         .iter()
         .any(|action| matches!(action, RecordedAction::Reply { .. }))
+}
+
+/// 记录压缩上下文注入次数的思考上下文替身
+struct RecordingContext {
+    opens: Arc<Mutex<Vec<Option<CompactedTurn>>>>,
+}
+
+#[async_trait]
+impl ThinkContext for RecordingContext {
+    fn tools(&self) -> Vec<ToolDescriptor> {
+        TestContext::new().tools()
+    }
+
+    async fn open(
+        &self,
+        _run: &SomaRun,
+        message: &Message,
+        compacted: Option<&CompactedTurn>,
+    ) -> Result<Vec<ChatMessage>> {
+        self.opens.lock().unwrap().push(compacted.cloned());
+        let mut messages = vec![
+            ChatMessage::system("sys"),
+            ChatMessage::user(format!("open:{}", message.content())),
+        ];
+        if let Some(compacted) = compacted {
+            messages.insert(
+                1,
+                ChatMessage::system(format!(
+                    "compacted:{}|past:{}",
+                    compacted.summary,
+                    compacted.past_memories.join(",")
+                )),
+            );
+        }
+        Ok(messages)
+    }
+
+    fn render(&self, message: &Message) -> ChatMessage {
+        ChatMessage::user(format!("more:{}", message.content()))
+    }
+}
+
+/// 收尾记忆端口替身：记录写入与查询，归档分流由 `archive` 开关决定
+struct RecordingMemory {
+    compacted: Mutex<Vec<String>>,
+    quick: Mutex<Vec<(String, String)>>,
+    past_queries: Mutex<Vec<Option<String>>>,
+    archive: bool,
+}
+
+impl Default for RecordingMemory {
+    fn default() -> Self {
+        Self {
+            compacted: Mutex::new(Vec::new()),
+            quick: Mutex::new(Vec::new()),
+            past_queries: Mutex::new(Vec::new()),
+            archive: false,
+        }
+    }
+}
+
+#[async_trait]
+impl TurnMemory for RecordingMemory {
+    async fn save_compacted(
+        &self,
+        _run: &SomaRun,
+        summary: &str,
+        _trace_ids: &[String],
+    ) -> Option<String> {
+        self.compacted.lock().unwrap().push(summary.to_string());
+        Some("mem-compact-1".to_string())
+    }
+
+    async fn save_quick_turn(
+        &self,
+        _run: &SomaRun,
+        user_message: &str,
+        reply: &str,
+    ) -> Option<String> {
+        self.quick
+            .lock()
+            .unwrap()
+            .push((user_message.to_string(), reply.to_string()));
+        Some("mem-quick-1".to_string())
+    }
+
+    async fn past_memories(&self, _run: &SomaRun, exclude_id: Option<&str>) -> Vec<String> {
+        self.past_queries
+            .lock()
+            .unwrap()
+            .push(exclude_id.map(str::to_string));
+        vec!["更早记忆".to_string()]
+    }
+
+    async fn should_archive(&self, _run: &SomaRun, _chain: &TurnChainMetrics) -> bool {
+        self.archive
+    }
 }
 
 #[tokio::test]
@@ -398,7 +515,7 @@ async fn empty_final_still_emits_reply_action_for_settlement() {
 }
 
 #[tokio::test]
-async fn strips_further_rounds_after_max_rounds_limit() {
+async fn max_rounds_triggers_summary_forced_reply() {
     let brain = Arc::new(ScriptBrain::new(vec![
         Step::ToolCall(
             vec![ToolCallRequest {
@@ -408,36 +525,273 @@ async fn strips_further_rounds_after_max_rounds_limit() {
             }],
             None,
         ),
-        Step::Final("never".into()),
+        Step::Final(
+            "<compacted_summary>阶段摘要</compacted_summary>\n\
+             <user_reply>已完成一半，先停在这里</user_reply>"
+                .into(),
+        ),
     ]));
     let requests = brain.requests();
     let (tool, _calls) = EchoToolPort::new();
     let (effector, actions) = RecordingEffector::new();
     let processor = ThinkProcessor::new(Arc::new(TestContext::new()), brain, Default::default())
         .with_max_rounds(1);
-    let soma = Arc::new(
-        Soma::<OrganismSignal, OrganismAction>::builder()
-            .router(Arc::new(OrganismRouter))
-            .processor(Lane::Think, Arc::new(processor))
-            .tool(Arc::new(tool))
-            .effector(Arc::new(effector))
-            .build()
-            .expect("soma 应构建成功"),
-    );
-    let sys =
-        SomaSystem::start("agent-1", "awaken", test_ctx().await, soma).expect("实例应启动成功");
+    let sys = start_with_processor(processor, Some(Arc::new(tool)), Arc::new(effector)).await;
 
     assert_eq!(
         sys.submit(OrganismSignal::message(message("m1"))),
         SubmitOutcome::Woken(Lane::Think)
     );
-    wait_until(|| !sys.is_active(Lane::Think)).await;
-    assert_eq!(requests.lock().unwrap().len(), 1);
-    assert!(
-        !summarize(&actions)
-            .iter()
-            .any(|action| matches!(action, RecordedAction::Reply { .. })),
-        "达到轮次上限后不应再产出答复"
+    wait_until(|| has_reply(&actions)).await;
+    {
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2, "轮次耗尽后应再跑一次总结压缩");
+        assert!(matches!(
+            requests[1].messages.last(),
+            Some(ChatMessage::User { content }) if content.contains("【上下文压缩任务】")
+        ));
+    }
+    let replies: Vec<_> = summarize(&actions)
+        .into_iter()
+        .filter(|action| matches!(action, RecordedAction::Reply { .. }))
+        .collect();
+    assert_eq!(
+        replies,
+        vec![RecordedAction::Reply {
+            to: "m1".into(),
+            content: "已完成一半，先停在这里".into(),
+        }]
     );
+    wait_until(|| !sys.is_active(Lane::Think)).await;
+    sys.shutdown();
+}
+
+#[tokio::test]
+async fn forced_reply_falls_back_when_marker_missing() {
+    let brain = Arc::new(ScriptBrain::new(vec![Step::Final(
+        "没有标记的总结正文".into(),
+    )]));
+    let (effector, actions) = RecordingEffector::new();
+    let processor = ThinkProcessor::new(Arc::new(TestContext::new()), brain, Default::default())
+        .with_max_rounds(0);
+    let sys = start_with_processor(processor, None, Arc::new(effector)).await;
+
+    assert_eq!(
+        sys.submit(OrganismSignal::message(message("m1"))),
+        SubmitOutcome::Woken(Lane::Think)
+    );
+    wait_until(|| has_reply(&actions)).await;
+    let replies: Vec<_> = summarize(&actions)
+        .into_iter()
+        .filter(|action| matches!(action, RecordedAction::Reply { .. }))
+        .collect();
+    assert_eq!(
+        replies,
+        vec![RecordedAction::Reply {
+            to: "m1".into(),
+            content: FORCED_REPLY_FALLBACK.into(),
+        }]
+    );
+    sys.shutdown();
+}
+
+#[tokio::test]
+async fn compaction_blocks_tool_calls_without_side_effects() {
+    let brain = Arc::new(ScriptBrain::new(vec![
+        Step::ToolCall(
+            vec![ToolCallRequest {
+                id: "comp-call".into(),
+                name: "echo".into(),
+                arguments: json!({}),
+            }],
+            None,
+        ),
+        Step::Final(
+            "<compacted_summary>摘要</compacted_summary>\n\
+             <user_reply>收尾完成</user_reply>"
+                .into(),
+        ),
+    ]));
+    let requests = brain.requests();
+    let (tool, calls) = EchoToolPort::new();
+    let (effector, actions) = RecordingEffector::new();
+    let processor = ThinkProcessor::new(Arc::new(TestContext::new()), brain, Default::default())
+        .with_max_rounds(0)
+        .with_summary_max_rounds(2);
+    let sys = start_with_processor(processor, Some(Arc::new(tool)), Arc::new(effector)).await;
+
+    assert_eq!(
+        sys.submit(OrganismSignal::message(message("m1"))),
+        SubmitOutcome::Woken(Lane::Think)
+    );
+    wait_until(|| has_reply(&actions)).await;
+    assert!(
+        calls.lock().unwrap().is_empty(),
+        "压缩 / 总结循环中的工具调用不得产生副作用"
+    );
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[1].messages.iter().any(|m| matches!(
+        m,
+        ChatMessage::Tool { tool_call_id, content }
+            if tool_call_id == "comp-call" && content.contains("不可执行")
+    )));
+    drop(requests);
+    assert_eq!(
+        summarize(&actions).last().unwrap(),
+        &RecordedAction::Reply {
+            to: "m1".into(),
+            content: "收尾完成".into(),
+        }
+    );
+    sys.shutdown();
+}
+
+#[tokio::test]
+async fn context_overflow_compacts_and_rebuilds_conversation() {
+    let brain = Arc::new(ScriptBrain::new(vec![
+        Step::ToolCallWithUsage(
+            vec![ToolCallRequest {
+                id: "c1".into(),
+                name: "echo".into(),
+                arguments: json!({}),
+            }],
+            None,
+            TokenUsage {
+                input_tokens: 100,
+                ..Default::default()
+            },
+        ),
+        Step::Final("<compacted_summary>已完成工具查询</compacted_summary>".into()),
+        Step::Final("overflow recovered".into()),
+    ]));
+    let requests = brain.requests();
+    let (tool, calls) = EchoToolPort::new();
+    let (effector, actions) = RecordingEffector::new();
+    let opens = Arc::new(Mutex::new(Vec::new()));
+    let context = Arc::new(RecordingContext {
+        opens: opens.clone(),
+    });
+    let memory = Arc::new(RecordingMemory::default());
+    let processor = ThinkProcessor::new(context, brain, Default::default())
+        .with_context_threshold(100)
+        .with_turn_memory(memory.clone());
+    let sys = start_with_processor(processor, Some(Arc::new(tool)), Arc::new(effector)).await;
+
+    assert_eq!(
+        sys.submit(OrganismSignal::message(message("m1"))),
+        SubmitOutcome::Woken(Lane::Think)
+    );
+    wait_until(|| has_reply(&actions)).await;
+    assert_eq!(calls.lock().unwrap().len(), 1, "主循环工具只执行一次");
+    {
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 3, "一轮工具 + 一次压缩 + 重建后的最终轮");
+        assert!(matches!(
+            requests[1].messages.last(),
+            Some(ChatMessage::User { content }) if content.contains("【上下文压缩任务】")
+        ));
+        assert!(requests[2].messages.iter().any(|m| matches!(
+            m,
+            ChatMessage::System { content }
+                if content.contains("compacted:已完成工具查询|past:更早记忆")
+        )));
+    }
+    assert_eq!(
+        memory.compacted.lock().unwrap().as_slice(),
+        &["已完成工具查询".to_string()]
+    );
+    assert_eq!(
+        memory.past_queries.lock().unwrap().as_slice(),
+        &[Some("mem-compact-1".to_string())]
+    );
+    {
+        let opens = opens.lock().unwrap();
+        assert_eq!(opens.len(), 2);
+        assert!(opens[0].is_none());
+        assert_eq!(
+            opens[1].as_ref().map(|c| c.summary.as_str()),
+            Some("已完成工具查询")
+        );
+    }
+    assert_eq!(
+        summarize(&actions).last().unwrap(),
+        &RecordedAction::Reply {
+            to: "m1".into(),
+            content: "overflow recovered".into(),
+        }
+    );
+    wait_until(|| !sys.is_active(Lane::Think)).await;
+    sys.shutdown();
+}
+
+#[tokio::test]
+async fn normal_final_writes_quick_turn_memory_when_policy_misses() {
+    let brain = Arc::new(ScriptBrain::new(vec![Step::Final("done".into())]));
+    let requests = brain.requests();
+    let (effector, actions) = RecordingEffector::new();
+    let memory = Arc::new(RecordingMemory::default());
+    let processor = ThinkProcessor::new(Arc::new(TestContext::new()), brain, Default::default())
+        .with_turn_memory(memory.clone());
+    let sys = start_with_processor(processor, None, Arc::new(effector)).await;
+
+    assert_eq!(
+        sys.submit(OrganismSignal::message(message("m1"))),
+        SubmitOutcome::Woken(Lane::Think)
+    );
+    wait_until(|| !memory.quick.lock().unwrap().is_empty()).await;
+    assert_eq!(
+        memory.quick.lock().unwrap().as_slice(),
+        &[("content-m1".to_string(), "done".to_string())]
+    );
+    assert!(memory.compacted.lock().unwrap().is_empty());
+    assert_eq!(requests.lock().unwrap().len(), 1);
+    assert!(has_reply(&actions));
+    wait_until(|| !sys.is_active(Lane::Think)).await;
+    sys.shutdown();
+}
+
+#[tokio::test]
+async fn complex_turn_archives_via_turn_archive_compaction() {
+    let brain = Arc::new(ScriptBrain::new(vec![
+        Step::Final("done".into()),
+        Step::Final("<compacted_summary>归档摘要</compacted_summary>".into()),
+    ]));
+    let requests = brain.requests();
+    let (effector, actions) = RecordingEffector::new();
+    let memory = Arc::new(RecordingMemory {
+        archive: true,
+        ..Default::default()
+    });
+    let processor = ThinkProcessor::new(Arc::new(TestContext::new()), brain, Default::default())
+        .with_turn_memory(memory.clone());
+    let sys = start_with_processor(processor, None, Arc::new(effector)).await;
+
+    assert_eq!(
+        sys.submit(OrganismSignal::message(message("m1"))),
+        SubmitOutcome::Woken(Lane::Think)
+    );
+    wait_until(|| !memory.compacted.lock().unwrap().is_empty()).await;
+    assert_eq!(
+        memory.compacted.lock().unwrap().as_slice(),
+        &["归档摘要".to_string()]
+    );
+    assert!(memory.quick.lock().unwrap().is_empty());
+    {
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2, "正常最终轮 + 后台归档总结");
+        assert!(matches!(
+            requests[1].messages.last(),
+            Some(ChatMessage::User { content }) if content.contains("【上下文压缩任务】")
+        ));
+    }
+    assert_eq!(
+        summarize(&actions).last().unwrap(),
+        &RecordedAction::Reply {
+            to: "m1".into(),
+            content: "done".into(),
+        }
+    );
+    wait_until(|| !sys.is_active(Lane::Think)).await;
     sys.shutdown();
 }

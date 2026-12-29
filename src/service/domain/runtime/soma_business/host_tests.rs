@@ -3,6 +3,7 @@ use crate::models::agent::AgentPo;
 use crate::models::message::{Message, MessagePo};
 use crate::service::domain::runtime::soma::{RunEnd, SomaEvent, SomaRun};
 use crate::service::domain::runtime::soma_business::signal::message_run_context;
+use crate::service::domain::runtime::soma_business::test_support::test_ctx;
 use common::enums::{AgentKind, MessageRole};
 
 fn bare_agent() -> Agent {
@@ -48,7 +49,7 @@ async fn completion_observer_sends_report_to_trigger_waiter() {
         waiters: waiters.clone(),
     };
     let message = fake_message("m-wait");
-    let ctx = message_run_context(&RequestContext::new_system(), &message);
+    let ctx = message_run_context(&test_ctx().await, &message);
     let run = SomaRun::new("agent-host", "awaken", ctx);
     let (tx, rx) = oneshot::channel();
     waiters.lock().unwrap().insert("m-wait".to_string(), tx);

@@ -8,7 +8,8 @@ use crate::pkg::RequestContext;
 use crate::pkg::storage::test_support::init_for_test;
 use crate::service::domain::runtime::soma::{CancelToken, Effector, SomaRun, ToolPort};
 use crate::service::domain::runtime::soma_business::{
-    OrganismAction, OrganismSignal, ThinkBrain, ThinkContext, ThinkDelta, ThinkError, ThinkRequest,
+    CompactedTurn, OrganismAction, OrganismSignal, ThinkBrain, ThinkContext, ThinkDelta,
+    ThinkError, ThinkRequest,
 };
 use async_trait::async_trait;
 use common::error::Result;
@@ -55,6 +56,8 @@ pub enum Step {
     Final(String),
     /// 返回工具调用请求（可带助手文本）
     ToolCall(Vec<ToolCallRequest>, Option<String>),
+    /// 返回带指定 token 用量的工具调用请求（上下文溢出判定用）
+    ToolCallWithUsage(Vec<ToolCallRequest>, Option<String>, TokenUsage),
     /// 返回带推理项的工具调用请求（Responses 协议回传）
     ToolCallWithReasoning(Vec<ToolCallRequest>, Option<String>, Vec<ReasoningItem>),
     /// 通知 `entered` 后等取消翻位，返回 `Cancelled`
@@ -129,6 +132,12 @@ impl ThinkBrain for ScriptBrain {
                 usage: TokenUsage::default(),
                 reasoning_items: Vec::new(),
             }),
+            Step::ToolCallWithUsage(tool_calls, content, usage) => Ok(ThinkResult::ToolCall {
+                content,
+                tool_calls,
+                usage,
+                reasoning_items: Vec::new(),
+            }),
             Step::ToolCallWithReasoning(tool_calls, content, reasoning_items) => {
                 Ok(ThinkResult::ToolCall {
                     content,
@@ -171,11 +180,23 @@ impl ThinkContext for TestContext {
         self.tools.clone()
     }
 
-    async fn open(&self, _run: &SomaRun, message: &Message) -> Result<Vec<ChatMessage>> {
-        Ok(vec![
+    async fn open(
+        &self,
+        _run: &SomaRun,
+        message: &Message,
+        compacted: Option<&CompactedTurn>,
+    ) -> Result<Vec<ChatMessage>> {
+        let mut messages = vec![
             ChatMessage::system("sys"),
             ChatMessage::user(format!("open:{}", message.content())),
-        ])
+        ];
+        if let Some(compacted) = compacted {
+            messages.insert(
+                1,
+                ChatMessage::system(format!("compacted:{}", compacted.summary)),
+            );
+        }
+        Ok(messages)
     }
 
     fn render(&self, message: &Message) -> ChatMessage {

@@ -14,6 +14,7 @@ use crate::models::agent::Agent;
 use crate::models::brain::Brain;
 use crate::models::cortex_types::ModelCallOptions;
 use crate::service::domain::runtime::soma::{Observer, SomaTraceObserver};
+use crate::service::domain::runtime::soma_business::compaction::{RuntimeTurnMemory, TurnMemory};
 use crate::service::domain::runtime::soma_business::{
     AgentTools, BrainDalChannel, NeuralBrain, Organism, OrganismAction, OrganismAssembler,
     OrganismSignal, PromptSource, ReplyEffector, ReplySender, RuntimeReplySender,
@@ -87,15 +88,22 @@ pub fn assemble_organism_with(
     let tool_port = Arc::new(RuntimeToolPort::new(tools, runner));
 
     let reply_sender: Arc<dyn ReplySender> = Arc::new(RuntimeReplySender::new());
+    let turn_memory: Arc<dyn TurnMemory> = Arc::new(RuntimeTurnMemory::new(&agent));
     let max_rounds = crate::config::try_get()
         .map(|_| config_resolve::max_thinking_rounds(&agent))
         .unwrap_or(365);
+    let summary_max_rounds = crate::config::try_get()
+        .map(|_| config_resolve::summary_max_rounds(&agent).max(1))
+        .unwrap_or(3);
     let context_threshold =
         crate::service::domain::runtime::think_loop::context_overflow_threshold(&agent)
             .unwrap_or(0);
     let mut assembler = OrganismAssembler::new(context, brain_port)
         .options(options)
         .max_rounds(max_rounds)
+        .context_threshold(context_threshold)
+        .summary_max_rounds(summary_max_rounds)
+        .turn_memory(turn_memory)
         .tool_port(tool_port)
         .effector(Arc::new(ThinkOutputEffector::new()))
         .effector(Arc::new(ReplyEffector::new(reply_sender)))

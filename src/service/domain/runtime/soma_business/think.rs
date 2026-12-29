@@ -69,6 +69,19 @@ pub trait ThinkBrain: Send + Sync + 'static {
     ) -> std::result::Result<ThinkResult, ThinkError>;
 }
 
+/// 上下文压缩后重建首轮对话所需的注入材料
+///
+/// 会话在溢出压缩取得摘要后重新调用 [`ThinkContext::open`]，把「上一轮工作压缩
+/// 结果」与「更早记忆参考」注入新对话；两者都由框架/记忆端口产出，业务上下文
+/// 端口只负责按既有提示词基础设施渲染。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CompactedTurn {
+    /// 压缩摘要（【上一轮工作压缩结果】）
+    pub summary: String,
+    /// 更早的短期记忆摘要（【更早记忆】参考块）
+    pub past_memories: Vec<String>,
+}
+
 /// 思考上下文端口：把业务输入归一化为模型可用的对话（由装配器按 Agent 绑定）
 #[async_trait]
 pub trait ThinkContext: Send + Sync + 'static {
@@ -76,7 +89,14 @@ pub trait ThinkContext: Send + Sync + 'static {
     fn tools(&self) -> Vec<ToolDescriptor>;
 
     /// 为一次唤醒装配首轮对话（系统提示 + 历史 + 触发消息）
-    async fn open(&self, run: &SomaRun, message: &Message) -> Result<Vec<ChatMessage>>;
+    ///
+    /// `compacted` 仅在上下文溢出压缩后重建对话时传入；首次唤醒为 `None`。
+    async fn open(
+        &self,
+        run: &SomaRun,
+        message: &Message,
+        compacted: Option<&CompactedTurn>,
+    ) -> Result<Vec<ChatMessage>>;
 
     /// 运行中追加的新消息 → 对话项（同一次 Run 内的补充输入）
     fn render(&self, message: &Message) -> ChatMessage;

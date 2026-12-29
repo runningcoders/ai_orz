@@ -354,7 +354,7 @@ const USER_REPLY_CLOSE: &str = "</user_reply>";
 ///
 /// `with_user_reply` 为 true 时（轮次耗尽场景），额外要求模型在摘要之后
 /// 再用一句话向用户说明进展，该文本会作为 `raw_output` 发给用户。
-fn compact_instruction(with_user_reply: bool) -> String {
+pub(crate) fn compact_instruction(with_user_reply: bool) -> String {
     let mut s = String::new();
     s.push_str("【上下文压缩任务】\n\n");
     s.push_str(
@@ -430,7 +430,7 @@ pub(crate) fn extract_user_reply(final_text: &str) -> Option<String> {
 ///
 /// 找不到标记时返回 None —— 说明模型没按格式输出，调用方应据此降级
 /// （此时本轮工作会丢失，必须告警）。
-fn parse_compacted_summary(final_text: &str) -> Option<String> {
+pub(crate) fn parse_compacted_summary(final_text: &str) -> Option<String> {
     let start = final_text.find(SUMMARY_OPEN)? + SUMMARY_OPEN.len();
     let rest = &final_text[start..];
     let end = rest.find(SUMMARY_CLOSE).unwrap_or(rest.len());
@@ -466,7 +466,7 @@ impl RuntimeDomainImpl {
     ///
     /// 失败只记 warn：压缩流程本身不因落库失败而中断，
     /// 下一轮仍会拿到 `compacted_summary`（只是记忆库里没有这条）。
-    async fn persist_compacted_memory(
+    pub(crate) async fn persist_compacted_memory(
         &self,
         ctx: RequestContext,
         agent_id: &str,

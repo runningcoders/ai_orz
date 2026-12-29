@@ -163,7 +163,7 @@ async fn open_assembles_prompt_base_with_guidance_and_memory() {
     let run = SomaRun::new(agent_id.clone(), "awaken", ctx.clone()).with_run_id("run-ctx-1");
 
     let messages = context
-        .open(&run, &message("m1"))
+        .open(&run, &message("m1"), None)
         .await
         .expect("上下文装配应成功");
     assert_eq!(messages.len(), 2);
@@ -196,7 +196,7 @@ async fn turn_context_failure_degrades_instead_of_blocking_think() {
     let run = SomaRun::new(agent_id, "awaken", ctx.clone()).with_run_id("run-ctx-fail");
 
     let messages = context
-        .open(&run, &message("m3"))
+        .open(&run, &message("m3"), None)
         .await
         .expect("业务上下文解析失败不应阻断思考");
     assert_eq!(messages.len(), 2);

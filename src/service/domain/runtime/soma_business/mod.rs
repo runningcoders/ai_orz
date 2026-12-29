@@ -13,6 +13,7 @@
 pub mod action;
 pub mod assembler;
 pub mod assembly;
+pub(crate) mod compaction;
 pub mod context;
 pub mod host;
 pub mod message_sensor;
@@ -48,7 +49,7 @@ pub use reply_sender::RuntimeReplySender;
 pub use router::OrganismRouter;
 pub use runtime_observer::ThinkRuntimeObserver;
 pub use signal::OrganismSignal;
-pub use think::{ThinkBrain, ThinkContext, ThinkDelta, ThinkError, ThinkRequest};
+pub use think::{CompactedTurn, ThinkBrain, ThinkContext, ThinkDelta, ThinkError, ThinkRequest};
 pub use think_session::ThinkProcessor;
 pub use tool_port::{AgentTools, RuntimeToolPort, ToolRunner};
 pub use trace_query::{SomaTraceQuery, query as query_soma_traces};

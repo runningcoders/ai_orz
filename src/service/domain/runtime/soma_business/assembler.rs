@@ -10,6 +10,7 @@ use crate::pkg::RequestContext;
 use crate::service::domain::runtime::soma::{
     Effector, Guard, Lane, Observer, Soma, SomaSystem, ToolPort,
 };
+use crate::service::domain::runtime::soma_business::compaction::TurnMemory;
 use crate::service::domain::runtime::soma_business::{
     MessageIngress, MessageSensor, OrganismAction, OrganismRouter, OrganismSignal, ThinkBrain,
     ThinkContext, ThinkProcessor,
@@ -60,6 +61,9 @@ pub struct OrganismAssembler {
     brain: Arc<dyn ThinkBrain>,
     options: ModelCallOptions,
     max_rounds: Option<usize>,
+    context_threshold: Option<u64>,
+    summary_max_rounds: Option<usize>,
+    turn_memory: Option<Arc<dyn TurnMemory>>,
     tool_port: Option<Arc<dyn ToolPort<OrganismSignal>>>,
     effectors: Vec<Arc<dyn Effector<OrganismAction>>>,
     guards: Vec<Arc<dyn Guard<OrganismSignal>>>,
@@ -75,6 +79,9 @@ impl OrganismAssembler {
             brain,
             options: ModelCallOptions::default(),
             max_rounds: None,
+            context_threshold: None,
+            summary_max_rounds: None,
+            turn_memory: None,
             tool_port: None,
             effectors: Vec::new(),
             guards: Vec::new(),
@@ -92,6 +99,24 @@ impl OrganismAssembler {
     /// 单次 Run 最大思考轮次（超过后会话安全收尾，不再发起新一轮模型调用）
     pub fn max_rounds(mut self, max_rounds: usize) -> Self {
         self.max_rounds = Some(max_rounds);
+        self
+    }
+
+    /// 上下文溢出压缩阈值（输入 token；0 = 不启用）
+    pub(crate) fn context_threshold(mut self, threshold: u64) -> Self {
+        self.context_threshold = Some(threshold);
+        self
+    }
+
+    /// 轮次耗尽收尾的总结轮次预算
+    pub(crate) fn summary_max_rounds(mut self, rounds: usize) -> Self {
+        self.summary_max_rounds = Some(rounds);
+        self
+    }
+
+    /// 注入收尾记忆端口（压缩落库 / 轻量记账 / 归档分流）
+    pub(crate) fn turn_memory(mut self, memory: Arc<dyn TurnMemory>) -> Self {
+        self.turn_memory = Some(memory);
         self
     }
 
@@ -137,6 +162,15 @@ impl OrganismAssembler {
         let mut processor = ThinkProcessor::new(self.context, self.brain, self.options);
         if let Some(max_rounds) = self.max_rounds {
             processor = processor.with_max_rounds(max_rounds);
+        }
+        if let Some(threshold) = self.context_threshold {
+            processor = processor.with_context_threshold(threshold);
+        }
+        if let Some(rounds) = self.summary_max_rounds {
+            processor = processor.with_summary_max_rounds(rounds);
+        }
+        if let Some(memory) = self.turn_memory {
+            processor = processor.with_turn_memory(memory);
         }
         let mut builder = Soma::<OrganismSignal, OrganismAction>::builder()
             .router(Arc::new(OrganismRouter))

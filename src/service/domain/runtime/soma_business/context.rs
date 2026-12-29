@@ -24,6 +24,7 @@ use crate::service::domain::runtime::awakening::{
 };
 use crate::service::domain::runtime::soma::SomaRun;
 use crate::service::domain::runtime::soma_business::ThinkContext;
+use crate::service::domain::runtime::soma_business::think::CompactedTurn;
 use crate::service::domain::runtime::types::{ThinkingOptions, config_resolve};
 use crate::service::domain::runtime::{RuntimeDomainImpl, RuntimeMemoryContext};
 use async_trait::async_trait;
@@ -168,7 +169,12 @@ impl ThinkContext for RuntimeThinkContext {
         self.tools.clone()
     }
 
-    async fn open(&self, run: &SomaRun, message: &Message) -> Result<Vec<ChatMessage>> {
+    async fn open(
+        &self,
+        run: &SomaRun,
+        message: &Message,
+        compacted: Option<&CompactedTurn>,
+    ) -> Result<Vec<ChatMessage>> {
         let agent = self.agent.as_ref();
         let turn = match self.turn.resolve(run, message).await {
             Ok(turn) => turn,
@@ -224,8 +230,8 @@ impl ThinkContext for RuntimeThinkContext {
                 memory_recall: &recalled,
                 prior_messages: &blocks.prior,
                 skills: &self.skills,
-                compacted: None,
-                past_memories: &[],
+                compacted: compacted.map(|c| c.summary.as_str()),
+                past_memories: compacted.map(|c| c.past_memories.as_slice()).unwrap_or(&[]),
                 resource_lines: &blocks.resource_lines,
                 vision_parts: &blocks.vision_parts,
             },
