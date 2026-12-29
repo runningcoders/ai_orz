@@ -3,11 +3,13 @@ kind: 设计决策
 module: 02-Agent运行时
 name: thinking_graph_engine_design
 title: 思考图引擎改造设计（Awaken 主思考路径节点化）
-status: 落地中
+status: 已废弃
 scope: []
 related: []
 ---
 # 思考图引擎改造设计（Awaken 主思考路径节点化）
+
+> **⚠️ 已废弃（2026-12-29）**：本文描述的 `pkg/think_path` / `think_loop` / `think_round` / `graph_runtime` / `legacy_awaken` / `legacy_settle` / `lifecycle` / `reflex_graph` 已于 commit `03f57681` 整批删除，本文仅作历史留档（写的时候是对的，现在会误导读者）。现行实现见 [Soma 神经中枢：信号通路 · 器官端口 · 三慢通路](<docs/modules/02-Agent运行时/C-知识/Soma 神经中枢：信号通路 · 器官端口 · 三慢通路.md>)。
 
 > 状态：落地中快照 · 2026-10-25
 > 代码为 SSOT，本文只记「为什么、边界、契约」。

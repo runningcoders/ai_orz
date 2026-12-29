@@ -49,6 +49,9 @@ source_files:
 
 # §1 概述（一句话定位 + 解决什么问题）
 
+> **⚠️ 部分内容已随图引擎下线作废（2026-12-29）**：本文涉及 `pkg/think_path` / `think_loop` / `think_round` / `graph_runtime` / `legacy_awaken` / `legacy_settle` / `lifecycle` / `reflex_graph` 的描述属旧编排层，已于 commit `03f57681` 整批删除。现行实现见 [Soma 神经中枢：信号通路 · 器官端口 · 三慢通路](<docs/modules/02-Agent运行时/C-知识/Soma 神经中枢：信号通路 · 器官端口 · 三慢通路.md>)（相对路径按当前文件层级调整）。原文保留作历史留档。
+
+
 **定位**：Agent 唤醒流程的「先理解再执行」两阶段串联——Phase1 `IntentAnalyze` 专用子循环（工具描述符与 Phase2 **完全全量一致**，白名单在 `run_dispatch` 调用时拦截；轮次由 `intent_analyze_max_rounds` 配置、系统默认 3、Agent 可覆盖；0 取系统配置）产出结构化 7 字段 `IntentAnalysis`，Phase2 `Awaken` 以 Phase1 初始消息为 seed、追加 `assistant(Intent JSON)` + 执行段后进入正式干活；含 6 级 JSON 解析降级兜底绝不阻塞主流程。
 
 **Prompt 契约（2026-11-03）**：两阶段共用同一段 base（`fill_prompt_base` 唯一装配），Phase1 只在 base user 尾部追加意图指令；Phase2 复用同一 System/base user，仅在其后追加 assistant 结论与执行段，保证请求前缀逐字节一致以命中 prompt cache。base 不含意图结果、检索知识、执行指令或随时间变化的差异化值。

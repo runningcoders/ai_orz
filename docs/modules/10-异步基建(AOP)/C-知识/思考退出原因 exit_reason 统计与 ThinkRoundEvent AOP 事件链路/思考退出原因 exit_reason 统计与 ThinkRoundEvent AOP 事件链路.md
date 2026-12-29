@@ -22,6 +22,9 @@ source_files:
 
 # 思考退出原因 exit_reason 统计 + ThinkRoundEvent AOP 事件链路
 
+> **⚠️ 部分内容已随图引擎下线作废（2026-12-29）**：本文涉及 `pkg/think_path` / `think_loop` / `think_round` / `graph_runtime` / `legacy_awaken` / `legacy_settle` / `lifecycle` / `reflex_graph` 的描述属旧编排层，已于 commit `03f57681` 整批删除。现行实现见 [Soma 神经中枢：信号通路 · 器官端口 · 三慢通路](<docs/modules/02-Agent运行时/C-知识/Soma 神经中枢：信号通路 · 器官端口 · 三慢通路.md>)（相对路径按当前文件层级调整）。原文保留作历史留档。
+
+
 ## §1 整体方案
 
 思考循环每轮 + 最终退出都通过 AOP 事件中心投递 2 类事件：(a) **ThinkRoundEvent**（每轮，记录 rounds/elapsed/tokens/tools/policy_hits）→ 由 ThinkRoundStatsConsumer 消费，落到 DuckDB 多维统计（5 维度 + exit_reason 分布）；(b) **AgentAwakeEvent.exit_reason**（最终退出，与 ThinkRuntimeSnapshot.last_exit_reason 同一来源字符串）→ 统计「Agent 维度 exit_reason 分布」供系统健康仪表盘展示。所有策略命中（UserCancel/MaxRounds/Timeout/ContextOverflow）都在 awakening 统一映射为 exit_reason 字符串，**统计口径单一，不允许第二来源**。
