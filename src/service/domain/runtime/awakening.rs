@@ -60,6 +60,7 @@ pub use super::types::{IntentAnalysis, ThinkLoopResult, ThinkingOptions};
 /// 3. 把上下文压缩阈值同步进运行时内存（纯内存不入库），供前端渲染进度
 ///
 /// 退出裁决脚本不在这里构造：`run_think_loop` 会按名从策略配置中心装载。
+#[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
 pub(super) fn init_think_runtime(agent: &Agent, trace_id: &str) -> Arc<AgentThinkRuntime> {
     init_think_runtime_in(agent, trace_id, common::enums::AgentRuntimeMode::Standard)
 }
@@ -68,6 +69,7 @@ pub(super) fn init_think_runtime(agent: &Agent, trace_id: &str) -> Arc<AgentThin
 ///
 /// 2. 注册到 `AgentRuntimeStateManager` 对应通路的槽（供 cancel-thinking / 前端按通路查询）；
 /// 3. 把上下文压缩阈值同步进**该通路**的运行态内存，供前端渲染进度。
+#[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
 pub(super) fn init_think_runtime_in(
     agent: &Agent,
     trace_id: &str,
@@ -824,6 +826,7 @@ pub(crate) struct MessageBusinessBlocks {
     /// 锚点 + 本批吸收消息的视觉 parts（共用 4 张上限）
     pub vision_parts: Vec<ImagePart>,
     /// 仅本批吸收消息贡献的视觉 parts（Phase 2 seed / 续跑追加去重合并用）
+    #[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
     pub injected_vision_parts: Vec<ImagePart>,
 }
 

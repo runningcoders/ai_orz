@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex};
 /// 存文本而非存 `ChatMessage` 的原因：快照要跨 `Err` / 超时存活，
 /// 存原始消息会让循环每轮多一次全量 clone。
 #[derive(Debug, Clone, Default)]
+#[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
 pub struct RoundDigest {
     /// 轮次编号（1-based，跨压缩累计，面向阅读）
     pub round: usize,
@@ -43,11 +44,13 @@ pub struct RoundDigest {
 /// 快照由**调用方**持有并通过 [`ThinkLoopParams::with_progress`] 传入，
 /// 因此上述两条路径下它都存活，调用方可据此生成兜底摘要（见 `abort_summary` 模块）。
 #[derive(Debug, Clone, Default)]
+#[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
 pub struct ThinkLoopProgress {
     inner: Arc<Mutex<ProgressInner>>,
 }
 
 #[derive(Debug, Default)]
+#[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
 struct ProgressInner {
     /// 已完成的有效轮次（模型成功返回并处理完毕的轮次）
     rounds: Vec<RoundDigest>,
@@ -57,6 +60,7 @@ struct ProgressInner {
     tool_call_counts: std::collections::HashMap<String, usize>,
 }
 
+#[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
 impl ThinkLoopProgress {
     /// 创建空快照
     pub fn new() -> Self {
@@ -115,12 +119,14 @@ impl ThinkLoopProgress {
 
 /// [`ThinkLoopProgress`] 的只读副本
 #[derive(Debug, Clone, Default)]
+#[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
 pub(crate) struct ProgressSnapshot {
     pub rounds: Vec<RoundDigest>,
     pub total_tool_calls: usize,
     pub tool_call_counts: std::collections::HashMap<String, usize>,
 }
 
+#[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
 impl ProgressSnapshot {
     /// 已完成的有效轮次数
     pub fn rounds_used(&self) -> usize {
@@ -165,12 +171,14 @@ impl ProgressSnapshot {
 /// - `tokens`：已消耗 token（input + output）
 /// - `elapsed_secs`：已消耗墙钟秒数
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
 pub struct WakeUsage {
     pub rounds: usize,
     pub tokens: u64,
     pub elapsed_secs: u64,
 }
 
+#[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
 impl WakeUsage {
     /// 新建一个「本场景独立计量」的空表（compact / intent / settle / 测试用）
     pub fn shared() -> Arc<Mutex<Self>> {
@@ -212,6 +220,7 @@ impl WakeUsage {
 ///     .with_monitoring(&think_runtime);
 /// let result = self.run_think_loop(params).await?;
 /// ```
+#[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
 pub struct ThinkLoopParams<'a> {
     /// 请求上下文
     pub ctx: crate::pkg::request_context::RequestContext,
@@ -277,6 +286,7 @@ pub struct ThinkLoopParams<'a> {
     pub silent: bool,
 }
 
+#[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
 impl<'a> ThinkLoopParams<'a> {
     /// 构造思考循环入参
     ///
@@ -453,6 +463,7 @@ pub(crate) mod config_resolve {
     }
 
     /// 意图识别阶段最大思考轮次
+    #[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
     pub fn intent_analyze_max_rounds(agent: &Agent) -> usize {
         let rc = agent.po.get_runtime_config();
         if rc.intent_analyze_max_rounds > 0 {
@@ -476,6 +487,7 @@ pub(crate) mod config_resolve {
     /// 思考超时（秒），0 = 不限制
     ///
     /// Agent 级配置 > 系统配置，两者都 0 = 不限制
+    #[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
     pub fn think_timeout_secs(agent: &Agent) -> u64 {
         let rc = agent.po.get_runtime_config();
         if rc.think_timeout_secs > 0 {

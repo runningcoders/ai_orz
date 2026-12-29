@@ -7,6 +7,7 @@
 //! 拆分命令见 `tools/split_inline_tests.py`。
 
 use super::*;
+use crate::pkg::agent_runtime_state::AgentThinkRuntime;
 
 /// 老判据只看首尾文本，长工具链 + 短回复会被整段漏掉
 #[test]

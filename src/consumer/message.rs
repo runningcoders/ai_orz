@@ -2047,7 +2047,7 @@ impl MessageConsumer {
 
         // 用户可见文案统一由错误系统（ErrorCode.message）维护：
         // 模型类错误返回人话提示，其它错误回退到错误详情。
-        let mut content = format!("⚠️ Agent 执行失败：{}", err.user_message());
+        let content = format!("⚠️ Agent 执行失败：{}", err.user_message());
 
         self.message_domain
             .delivery()

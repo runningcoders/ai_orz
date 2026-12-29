@@ -55,6 +55,7 @@ pub(crate) mod share {
     ///
     /// @200K ⇒ 10_000 token。AMan 2026-11-28 指令：原 1%（2_000 token）偏小，
     /// 有的补充消息体积较大，放宽到 5%；仍是**整个唤醒跨批累加**的总预算。
+    #[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
     pub(crate) const INBOX_BATCH_BP: u32 = 500;
 
     /// 本体词表注入预算（1.5%）
@@ -80,6 +81,7 @@ pub(crate) mod share {
     /// discover 轨迹**单行**的内容预算（0.1%）
     ///
     /// @200K ⇒ 200 token，对应改造前 `TRAIL_SUMMARY_CHARS = 200`。
+    #[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
     pub(crate) const TRAIL_SUMMARY_BP: u32 = 10;
 
     /// 轻量落档（`quick_turn`）的原文记账上限（0.6%）

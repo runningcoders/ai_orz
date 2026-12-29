@@ -96,6 +96,7 @@ use std::sync::{Arc, Mutex};
 /// 结论：判过就不再问小脑。`Degraded` 与 `Pending` 必须分开——判过但降级若
 /// 记成 Pending，后续节点会重复调用小脑，省不下决策模型的钱。
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
 pub(crate) enum StrengthVerdict {
     /// 本轮尚未判定
     #[default]
@@ -123,6 +124,7 @@ pub(crate) enum StrengthVerdict {
 /// 透传给 run_think_loop 时不碰 `runtime`（那个字段控制 poll_round 拓扑，
 /// discover / compact 不能开）。
 #[derive(Debug, Clone, Default)]
+#[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
 pub(crate) struct StrengthSlot {
     /// 本轮判定状态：Pending / Selected / Degraded
     verdict: Arc<Mutex<StrengthVerdict>>,
@@ -130,6 +132,7 @@ pub(crate) struct StrengthSlot {
     carried: Arc<Mutex<Option<ThinkingIntensity>>>,
 }
 
+#[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
 impl StrengthSlot {
     pub(crate) fn verdict(&self) -> StrengthVerdict {
         self.verdict
@@ -172,6 +175,7 @@ impl StrengthSlot {
 }
 
 /// 场景标识（日志 / 计量口径，也是 qid 命名空间前缀）
+#[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
 pub const SCENE: &str = "thinking_strength";
 
 /// 轨迹里的阶段标签：`thinking_strength.<phase>`（2026-11-10 硬约束）
@@ -182,6 +186,7 @@ pub const SCENE: &str = "thinking_strength";
 /// - `DecisionRequest.scene` 恒为 [`SCENE`]（不拆 scene，qid 命名空间唯一）；
 /// - 轨迹/日志用本函数给出阶段后缀，否则看板读不出是哪一次决策（Q9 缺口：
 ///   P2 补上 intent 后，awaken / summary / intent 会三合一）。
+#[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
 pub const fn trace_scene(thought: ThinkingScene) -> &'static str {
     match thought {
         ThinkingScene::Awaken => "thinking_strength.awaken",
@@ -197,6 +202,7 @@ pub const fn trace_scene(thought: ThinkingScene) -> &'static str {
 ///
 /// `score` 题经 `with_upper(UPPER)` 读到 0–100 的**力度分**；中位 50 = 与基准
 /// 相当，减去中位即得相对偏移 [`MAX_DELTA`]。
+#[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
 const UPPER: f32 = 100.0;
 
 /// 偏移力度量程 = `UPPER / 2`：力度分 0..100 → `delta` -50..+50
@@ -204,6 +210,7 @@ const UPPER: f32 = 100.0;
 /// 同时是「剩余空间充足」的阈值（见 `ThinkingIntensity::offset_with_headroom`）。
 /// 写 50 而不是 `UPPER / 2` 的运行时表达式，是为了让量程是编译期常量；
 /// 两者的一致性由 `delta_range_matches_upper` 护栏钉死。
+#[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
 const MAX_DELTA: i32 = 50;
 
 /// 判据（本次运行的**基准 + 场景重要度 + 默认建议值**动态注入）
@@ -217,6 +224,7 @@ const MAX_DELTA: i32 = 50;
 /// ⚠️ `base` / `fallback` / `importance` 必须与 [`baseline_block`]、
 /// [`strength_fallback`] 和 [`select`] 的折算逐位同源：题面说「基准 N 分」，
 /// 裁决就得按 N 的剩余空间折算，不能各算一份。
+#[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
 fn instructions(base: ThinkingIntensity, fallback: ThinkingIntensity, importance: &str) -> String {
     format!(
         "请判断「相对当前配置基准，这个节点这一次需要更深还是更浅的思考」。\
@@ -245,6 +253,7 @@ state 按重要性给出：「当前节点」= 本次在链路中的位置、该
 /// 锚点里的「N」是力度而非保证加 N 分：实际变化由
 /// [`ThinkingIntensity::offset_with_headroom`] 按剩余空间折算。
 /// 数量在协议 2~255 边界内，不写死在 `ScorePolicy` 里。
+#[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
 const LEVELS: [&str; 11] = [
     "-50：明显比基准更浅，几乎无需推理，应大幅减弱",
     "-40：比基准浅很多，简单确认即可",
@@ -264,13 +273,16 @@ const LEVELS: [&str; 11] = [
 /// 键名收敛到 [`context::STATE_KEY`] 一处（单出口）。原 `scene` 键放的是 **phase**
 /// （`ThinkingScene::as_str()`），收敛后 phase 进「当前节点」块——维度信息不丢，
 /// 且不再孤单地只有一个裸字符串。
+#[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
 const STATE_KEYS: &[&str] = &[context::STATE_KEY];
 
 /// 当前用户消息块的截断标注（suffix 的 token 也计入预算）
+#[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
 const USER_MESSAGE_TRUNCATION_NOTE: &str =
     "\n…（当前消息已按小脑容量截断，完整背景见「节点输入要点」）";
 
 /// 节点输入要点块的截断标注
+#[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
 const NODE_FACTS_TRUNCATION_NOTE: &str = "\n…（节点输入要点已按小脑容量截断）";
 
 /// 强度决策所在的**节点现场**：由 `run_think_loop` 从自己的入参直接填，
@@ -278,6 +290,7 @@ const NODE_FACTS_TRUNCATION_NOTE: &str = "\n…（节点输入要点已按小脑
 ///
 /// 全部是借用 / 标量：`select` 只在这一次决策期间读，不持有所有权、不改消息。
 #[derive(Debug, Clone, Copy, Default)]
+#[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
 pub struct StrengthNodeContext<'a> {
     /// 传入该节点的消息序列（大脑实际看到的东西，含 System / Tool / 历史）
     pub messages: &'a [ChatMessage],
@@ -296,6 +309,7 @@ pub struct StrengthNodeContext<'a> {
 /// 旧判据写「请判断用户这条消息需要多深的思考强度」，但 summary / compact /
 /// settle 根本没有「用户这条消息」—— 它们处理的是工作摘要、完整对话、待沉淀
 /// 队列。写清目标，模型才知道这次强度要服务于什么。
+#[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
 fn node_goal(thought: ThinkingScene) -> (&'static str, &'static str) {
     match thought {
         ThinkingScene::Awaken => (
@@ -330,6 +344,7 @@ fn node_goal(thought: ThinkingScene) -> (&'static str, &'static str) {
 /// 2026-11-12：此前只有数值偏移，模型看到的是「基准已被加好」，无法判断这次
 /// 到底该不该兑现；现在重要度与默认建议值一起进题面 + state（同源），并明确
 /// 只是先验。Settle 是唯一有非零固定偏移的场景。
+#[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
 fn scene_importance(thought: ThinkingScene) -> &'static str {
     match thought {
         ThinkingScene::Awaken => {
@@ -352,6 +367,7 @@ fn scene_importance(thought: ThinkingScene) -> &'static str {
 }
 
 /// 「当前用户消息」在各节点的真实语义（它常常根本不是用户原话）
+#[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
 fn user_message_semantics(thought: ThinkingScene) -> &'static str {
     match thought {
         ThinkingScene::Awaken => "本条是当前用户输入（含画像 / 历史 / 资源等拼装区块）",
@@ -366,6 +382,7 @@ fn user_message_semantics(thought: ThinkingScene) -> &'static str {
 }
 
 /// 配置基准的**来源**：与 [`strength_base`] 同一条取值链，不另起一份判断
+#[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
 fn strength_base_source(brain: &Brain) -> &'static str {
     if brain.runtime_config.thinking_intensity.is_some() {
         "Agent 显式覆盖"
@@ -380,6 +397,7 @@ fn strength_base_source(brain: &Brain) -> &'static str {
 }
 
 /// 「当前节点」块：位置 + 目标 + 轮次进度
+#[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
 fn node_block(thought: ThinkingScene, node: &StrengthNodeContext<'_>) -> String {
     let (position, goal) = node_goal(thought);
     let phase = thought.as_str();
@@ -414,6 +432,7 @@ pub(crate) fn strength_fallback(
 /// 折算口径沿用旧小脑判定：偏移是相对配置基准的**力度**，按剩余空间折算后即最终值，
 /// 下游不得再叠加场景/意图偏移；越界由 [`ThinkingIntensity::offset_with_headroom`]
 /// 按 `MAX_DELTA` 钳制。
+#[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
 pub(crate) fn strength_from_offset(base: ThinkingIntensity, offset: i32) -> ThinkingIntensity {
     base.offset_with_headroom(offset, MAX_DELTA)
 }
@@ -422,6 +441,7 @@ pub(crate) fn strength_from_offset(base: ThinkingIntensity, offset: i32) -> Thin
 ///
 /// ⚠️ 可调空间必须按**裸 `base`** 报：折算落在 `base` 上，报 `fallback` 的
 /// 剩余空间会让题面与裁决再次错位。
+#[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
 fn baseline_block(
     brain: &Brain,
     thought: ThinkingScene,
@@ -459,6 +479,7 @@ fn baseline_block(
 ///
 /// 容量未配（`None`）⇒ 不截，与 `render_within` / `node_message_facts` 的
 /// 「未配不猜不裁」同口径；容量已配时按 `PENDING_REPLY_BP` 份额取预算。
+#[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
 fn truncated_user_message(brain: &Brain, text: &str) -> String {
     match context::snippet_budget(brain, context::share::PENDING_REPLY_BP) {
         Some(budget) => truncate_to_tokens(text, budget, USER_MESSAGE_TRUNCATION_NOTE),
@@ -473,6 +494,7 @@ fn truncated_user_message(brain: &Brain, text: &str) -> String {
 /// 给前两块（短）与后面的用户消息 / 最近对话都留出空间，于是 `keep >= 3`
 /// 恒可达成。截的是要点块自己的尾部行（最近动作优先被截，规模与背景摘要在
 /// 块首），不是整块消失。
+#[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
 fn node_facts_body(brain: &Brain, facts: &[String]) -> String {
     let body = facts.join("\n");
     match context::snippet_budget(brain, context::share::BODY_BP) {
@@ -487,6 +509,7 @@ fn node_facts_body(brain: &Brain, facts: &[String]) -> String {
 /// 回」，一条用户消息够用；强度要判「这个节点这一次该多深」，得看节点目标、
 /// 输入规模、背景与原值。两者块序不同，硬塞进通用装配会把新块排到最先被砍
 /// 的尾部。
+#[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
 pub(crate) fn render_strength_context(
     brain: &Brain,
     thought: ThinkingScene,
@@ -524,6 +547,7 @@ pub(crate) fn render_strength_context(
 
 /// 一次强度选择的结果
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
 pub struct StrengthChoice {
     /// 折算后的强度（0–100 分）：**最终下发值**，下游不得再叠加任何偏移
     pub strength: ThinkingIntensity,
@@ -541,9 +565,13 @@ pub struct StrengthChoice {
 ///
 /// 2026-11-10 修正：此前几种成因统一返回 `None`，`think_loop` 于是把
 /// 「配额耗尽」也记成 `no_usable_answer`——统计上无法归因。
+#[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
 pub const DEGRADED_NO_USER_MESSAGE: &str = "no_user_message";
+#[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
 pub const DEGRADED_BUDGET: &str = "budget_exhausted";
+#[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
 pub const DEGRADED_EMPTY_REQUESTS: &str = "empty_requests";
+#[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
 pub const DEGRADED_NO_ANSWER: &str = "no_usable_answer";
 
 /// 一次强度选择的完整产出：选了没有 + 耗了多久 + 为什么没选
@@ -552,6 +580,7 @@ pub const DEGRADED_NO_ANSWER: &str = "no_usable_answer";
 /// **观测口径**——轨迹要回答「这次到底问没问、问出了什么」，
 /// 把「没问」（配额 / 无用户消息）与「问了但没答案」记成同一个值就是失真。
 #[derive(Debug, Clone)]
+#[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
 pub struct StrengthSelection {
     /// 选中项；`None` = 本次没有可用结论（原因见 `degraded`）
     pub choice: Option<StrengthChoice>,
@@ -561,6 +590,7 @@ pub struct StrengthSelection {
     pub degraded: Option<&'static str>,
 }
 
+#[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
 impl StrengthSelection {
     /// 零调用早退：没问，所以耗时恒 `None`
     fn not_called(degraded: &'static str) -> Self {
@@ -587,6 +617,7 @@ impl StrengthSelection {
 /// ⇒ 退回配置基准。取更大值是怕上一轮判低了导致重新审题反而降级——用户否定
 /// 意图要重来，审题深度至少不该比上一轮浅。**仅用于审题**：新轮 deliberate
 /// 判出的值是更完整的结论，直接覆盖、不再与本值比大小。
+#[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
 pub(crate) fn intent_strength(
     carried: Option<ThinkingIntensity>,
     base: ThinkingIntensity,
@@ -618,6 +649,7 @@ pub(crate) fn strength_base(brain: &Brain) -> ThinkingIntensity {
 ///
 /// `min_score = 0`：本场景不用 `judge`（命中与否由「有没有结论」决定，
 /// 低分是合法判断而不是未命中），阈值参数在这里无意义。
+#[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
 fn policy(base: ThinkingIntensity, fallback: ThinkingIntensity, importance: &str) -> ScorePolicy {
     ScorePolicy::new(
         SCENE,
@@ -632,6 +664,7 @@ fn policy(base: ThinkingIntensity, fallback: ThinkingIntensity, importance: &str
 }
 
 /// 生产入口：小脑判定本次思考强度（`None` = 保持原逻辑）
+#[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
 pub async fn select(
     ctx: &RequestContext,
     dal: Arc<dyn BrainDal>,
@@ -776,6 +809,7 @@ pub async fn select(
 }
 
 /// 单例 DAL 的生产封装
+#[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
 pub async fn select_with_default_dao(
     ctx: &RequestContext,
     brain: &Brain,

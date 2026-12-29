@@ -85,9 +85,12 @@ pub(crate) struct ReflexBrainInput {
     pub seed: ReflexPromptSeed,
 }
 
+/// 旁路思考完成句柄槽：调用方取走 `Sender` 后在此回传 Final 正文（或错误）
+type CompletionSlot = Arc<Mutex<Option<oneshot::Sender<Result<Option<String>>>>>>;
+
 /// 旁路思考请求信号载荷（携带调用方完成句柄）
 pub struct ReflexGuidanceRequest {
-    completion: Arc<Mutex<Option<oneshot::Sender<Result<Option<String>>>>>>,
+    completion: CompletionSlot,
 }
 
 impl std::fmt::Debug for ReflexGuidanceRequest {
@@ -555,7 +558,7 @@ impl Session<OrganismSignal, OrganismAction> for ReflexBrainSession {
             return Err(err!(Internal, "反射旁路会话收到非 ReflexGuidance 信号"));
         };
         let result = self.run_brain(&cx, &run, &cancel).await;
-        let propagate = match result {
+        match result {
             Ok(content) => {
                 request.complete(Ok(content));
                 Ok(())
@@ -564,8 +567,7 @@ impl Session<OrganismSignal, OrganismAction> for ReflexBrainSession {
                 request.complete(Err(err!(Internal, "{e}")));
                 Err(e)
             }
-        };
-        propagate
+        }
     }
 }
 

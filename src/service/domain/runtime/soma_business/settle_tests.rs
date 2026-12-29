@@ -67,14 +67,13 @@ impl ThinkBrain for ScriptedBrain {
                     request.messages.len()
                 )))
             })
-            .map(|result| {
-                if let ThinkResult::Final { content, .. } = &result {
+            .inspect(|result| {
+                if let ThinkResult::Final { content, .. } = result {
                     on_delta(ThinkDelta {
                         content: content.clone(),
                         reasoning: String::new(),
                     });
                 }
-                result
             })
     }
 }

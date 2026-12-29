@@ -29,7 +29,6 @@ use crate::models::agent::Agent;
 use crate::models::cortex_types::{ChatMessage, ModelCallOptions, ThinkResult};
 use crate::models::events::AgentLoopEvent;
 use crate::models::memory::{MemoryCreateParams, MemoryTrace, ShortTermMemoryIndexPo};
-use crate::pkg::agent_runtime_state::AgentThinkRuntime;
 use crate::pkg::request_context::RequestContext;
 use crate::service::domain::runtime::{RuntimeCompaction, RuntimeDomain, RuntimeDomainImpl};
 use common::enums::{MemoryRole, MemoryStatus, ThinkingScene};
@@ -53,6 +52,7 @@ pub(crate) const COMPACT_MAX_ROUNDS: usize = 3;
 ///
 /// 处于沉淀/压缩流程中时，模型再调 `settle_memory` 属于自我递归，
 /// 直接跳过执行并回一条提示，避免「压缩里再触发一次完整沉淀」的雪崩。
+#[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
 pub(crate) const RECURSIVE_SETTLE_TOOL: &str = "settle_memory";
 
 /// 短期记忆写入工具（沉淀场景禁止调用）
@@ -441,6 +441,7 @@ pub(crate) fn parse_compacted_summary(final_text: &str) -> Option<String> {
 }
 
 /// 压缩流程的产出
+#[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
 pub(crate) struct CompactOutcome {
     /// 压缩循环最后输出的 Final 文本（轮次耗尽场景作为给用户的回复）
     pub final_text: String,
@@ -595,7 +596,7 @@ impl RuntimeDomainImpl {
         parent_trace_id: &str,
         trace_ids: &[String],
         mode: CompactMode,
-        strength_slot: &super::thinking_strength::StrengthSlot,
+        _strength_slot: &super::thinking_strength::StrengthSlot,
     ) -> Result<CompactOutcome> {
         // 场景与回复形态都由入口类型决定，避免拼出不一致的组合
         let scene = mode.scene();

@@ -491,6 +491,7 @@ pub trait RuntimeToolExecution: Send + Sync {
 /// 在基础记忆读写之上，补齐生命周期内部使用的历史 / 索引 / 沉淀参考查询
 /// 与轮次原文记账。继承 `RuntimeMemory`，复用其搜索、图谱、Trace 写入能力。
 #[async_trait]
+#[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
 pub(crate) trait RuntimeMemoryContext: RuntimeMemory {
     /// 基础记忆能力句柄（供需要 `&dyn RuntimeMemory` 的 helper 透传）
     fn memory(&self) -> &dyn RuntimeMemory;
@@ -531,6 +532,7 @@ pub(crate) trait RuntimeMemoryContext: RuntimeMemory {
 /// Prompt 装配 trait
 ///
 /// 按 Agent 类型选择 Local / Cli / Remote 的 PromptBuilder。
+#[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
 pub(crate) trait RuntimePrompt: Send + Sync {
     fn prompt_builder(&self, agent: &Agent) -> Box<dyn PromptBuilder>;
 }
@@ -539,6 +541,7 @@ pub(crate) trait RuntimePrompt: Send + Sync {
 ///
 /// 只暴露「跑一次思考循环」这一能力；轮级图与工具执行封装在实现内部。
 #[async_trait]
+#[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
 pub(crate) trait RuntimeThink: Send + Sync {
     async fn run_think_loop(
         &self,
@@ -548,6 +551,7 @@ pub(crate) trait RuntimeThink: Send + Sync {
 
 /// 上下文压缩 trait
 #[async_trait]
+#[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
 pub(crate) trait RuntimeCompaction: Send + Sync {
     #[allow(clippy::too_many_arguments)]
     async fn compact_context(

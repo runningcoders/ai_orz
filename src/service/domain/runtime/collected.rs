@@ -72,6 +72,7 @@ use crate::models::produced_resource::ProducedResource;
 /// 覆盖全部会「创建附件 / 创建产物」的工具。字段名取自各工具返回结构：
 /// - 附件类返回 `AttachmentDetail { id, original_name, .. }`
 /// - 产物类返回 `ArtifactDetail { id, name, .. }`，`mark_artifact` 特例为 `artifact_id`
+#[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
 const PRODUCER_TOOLS: &[(&str, &str, &str, &str)] = &[
     (
         "create_attachment_from_path",
@@ -95,6 +96,7 @@ const PRODUCER_TOOLS: &[(&str, &str, &str, &str)] = &[
 ///
 /// `tool_id` 是工具的内部 id（`tool.po.id`），`result` 是工具返回的完整 JSON。
 /// 只认字符串类型的 id/name；数字 / 空 / 缺失一律跳过，绝不臆造。
+#[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
 pub fn collect_produced(tool_id: &str, result: &Value) -> Vec<ProducedResource> {
     let Some(&(_, scheme, id_key, name_key)) =
         PRODUCER_TOOLS.iter().find(|(id, ..)| *id == tool_id)
