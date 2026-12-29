@@ -16,7 +16,6 @@ use crate::models::cortex_types::{ImagePart, ToolDescriptor};
 use crate::models::message::Message;
 use crate::models::prompt_builder::{PriorMessageScope, PromptBuilder};
 use crate::models::skill::SkillPo;
-use crate::pkg::agent_runtime_state::{AgentRuntimeStateManager, AgentThinkRuntime};
 use crate::pkg::paths;
 use crate::pkg::request_context::RequestContext;
 use crate::service::dao::memory::{MemoryQuery, MemorySortOrder};
@@ -48,50 +47,9 @@ pub(crate) const MAX_IMAGES_PER_MESSAGE: usize = common::mime::MAX_VISION_IMAGES
 // ==================== re-export（保持外部引用路径不变）====================
 // pub use 同时完成导入（供本文件内部使用）和 re-export（供外部 awakening::xxx 访问）
 
-pub use super::types::{IntentAnalysis, ThinkLoopResult, ThinkingOptions};
+pub use super::types::ThinkingOptions;
 
 // ==================== 场景辅助函数（消除重复逻辑）====================
-
-/// 创建思考运行时并注册到 StateManager。
-///
-/// 在 awaken / sleep_and_settle / intent_analyze / summary 中重复出现的初始化逻辑：
-/// 1. 创建 AgentThinkRuntime（绑定 trace_id）
-/// 2. 注册到 AgentRuntimeStateManager（供 cancel-thinking / runtime-status 查询）
-/// 3. 把上下文压缩阈值同步进运行时内存（纯内存不入库），供前端渲染进度
-///
-/// 退出裁决脚本不在这里构造：`run_think_loop` 会按名从策略配置中心装载。
-#[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
-pub(super) fn init_think_runtime(agent: &Agent, trace_id: &str) -> Arc<AgentThinkRuntime> {
-    init_think_runtime_in(agent, trace_id, common::enums::AgentRuntimeMode::Standard)
-}
-
-/// 创建思考运行时并按通路归属注册到 StateManager（常规 run / 反射 run 各自挂自己的槽）。
-///
-/// 2. 注册到 `AgentRuntimeStateManager` 对应通路的槽（供 cancel-thinking / 前端按通路查询）；
-/// 3. 把上下文压缩阈值同步进**该通路**的运行态内存，供前端渲染进度。
-#[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
-pub(super) fn init_think_runtime_in(
-    agent: &Agent,
-    trace_id: &str,
-    lane: common::enums::AgentRuntimeMode,
-) -> Arc<AgentThinkRuntime> {
-    let think_runtime = Arc::new(AgentThinkRuntime::new(
-        agent.po.id.clone(),
-        trace_id.to_string(),
-    ));
-    AgentRuntimeStateManager::global().set_think_runtime_in(
-        &agent.po.id,
-        lane,
-        think_runtime.clone(),
-    );
-    let overflow_threshold = context_overflow_threshold(agent).unwrap_or(0);
-    AgentRuntimeStateManager::global().record_context_length_threshold_in(
-        &agent.po.id,
-        lane,
-        overflow_threshold,
-    );
-    think_runtime
-}
 
 /// 按场景过滤工具，构建 ToolDescriptor 列表
 ///
@@ -264,19 +222,19 @@ pub(crate) async fn resolve_message_resources(
     ctx: &RequestContext,
     message: &Message,
     extra_attachment_ids: &[String],
-) -> (Vec<String>, Vec<ImagePart>, Vec<ImagePart>) {
+) -> (Vec<String>, Vec<ImagePart>) {
     let mut lines: Vec<String> = Vec::new();
     let mut images: Vec<ImagePart> = Vec::new();
 
     // 仅用户发来的当前消息注入（token 裁剪口径：历史/系统消息零图像 part）
     if message.from_role() != common::enums::MessageRole::User {
-        return (lines, images, Vec::new());
+        return (lines, images);
     }
 
     let att_ids = message.attachment_ref_ids();
     let (_, ref_arts) = message.resource_ref_ids();
     if att_ids.is_empty() && ref_arts.is_empty() && extra_attachment_ids.is_empty() {
-        return (lines, images, Vec::new());
+        return (lines, images);
     }
 
     let artifact_dal = crate::service::dal::artifact::dal();
@@ -284,7 +242,6 @@ pub(crate) async fn resolve_message_resources(
     for att_id in &att_ids {
         append_attachment_resource(ctx, att_id, "附件", Some(body), &mut images, &mut lines).await;
     }
-    let injected_from = images.len();
     // 与锚点引用去重：同一附件既被锚点引用又被补充消息引用时只注入一次。
     let mut seen: std::collections::HashSet<String> = att_ids.iter().cloned().collect();
     for att_id in extra_attachment_ids {
@@ -301,7 +258,6 @@ pub(crate) async fn resolve_message_resources(
         )
         .await;
     }
-    let injected_images = images[injected_from..].to_vec();
 
     for art_id in &ref_arts {
         match artifact_dal.find_by_id(ctx.clone(), art_id).await {
@@ -327,7 +283,7 @@ pub(crate) async fn resolve_message_resources(
         }
     }
 
-    (lines, images, injected_images)
+    (lines, images)
 }
 
 /// 把一组附件引用解析成视觉 part（供轮级 `poll_round` 尾插带图补充消息用）。
@@ -825,9 +781,6 @@ pub(crate) struct MessageBusinessBlocks {
     pub resource_lines: Vec<String>,
     /// 锚点 + 本批吸收消息的视觉 parts（共用 4 张上限）
     pub vision_parts: Vec<ImagePart>,
-    /// 仅本批吸收消息贡献的视觉 parts（Phase 2 seed / 续跑追加去重合并用）
-    #[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
-    pub injected_vision_parts: Vec<ImagePart>,
 }
 
 /// `extra_attachment_ids` 来自 [`super::inbox::InboxState::absorbed_attachment_ids`]：
@@ -840,14 +793,13 @@ pub(crate) async fn fetch_message_business_blocks(
     prior_limit: usize,
 ) -> MessageBusinessBlocks {
     let prior = fetch_prior_messages(ctx, message, agent_id, prior_limit).await;
-    let (mut resource_lines, vision_parts, injected_vision_parts) =
+    let (mut resource_lines, vision_parts) =
         resolve_message_resources(ctx, message, extra_attachment_ids).await;
     append_attachment_description_guidance(message, &mut resource_lines);
     MessageBusinessBlocks {
         prior,
         resource_lines,
         vision_parts,
-        injected_vision_parts,
     }
 }
 

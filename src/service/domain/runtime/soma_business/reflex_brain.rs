@@ -41,9 +41,7 @@ use crate::service::domain::runtime::soma::{
     CancelToken, Lane, Processor, RunContext, Session, Soma, SomaRun, SomaSystem,
     SomaTraceObserver, SubmitOutcome,
 };
-use crate::service::domain::runtime::thinking_strength::{
-    StrengthSlot, strength_base, strength_fallback,
-};
+use crate::service::domain::runtime::thinking_strength::{strength_base, strength_fallback};
 use crate::service::domain::runtime::types::ThinkingOptions;
 use async_trait::async_trait;
 use common::enums::ThinkingScene;
@@ -476,7 +474,6 @@ impl ReflexBrainSession {
                                 &self.run_id,
                                 std::slice::from_ref(&self.run_id),
                                 CompactMode::Overflow,
-                                &StrengthSlot::default(),
                             )
                             .await
                         {
@@ -588,7 +585,6 @@ fn spawn_archive(
                 &run_id,
                 std::slice::from_ref(&run_id),
                 CompactMode::TurnArchive,
-                &StrengthSlot::default(),
             )
             .await;
         if let Err(e) = result {

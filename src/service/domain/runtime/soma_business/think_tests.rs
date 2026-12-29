@@ -5,6 +5,7 @@ use crate::service::domain::runtime::soma::{
     Effector, Lane, Soma, SomaSystem, SubmitOutcome, ToolPort,
 };
 use crate::service::domain::runtime::soma_business::OrganismRouter;
+use crate::service::domain::runtime::soma_business::abort::AbortKind;
 use crate::service::domain::runtime::soma_business::compaction::{
     FORCED_REPLY_FALLBACK, TurnMemory,
 };
@@ -99,11 +100,15 @@ impl ThinkContext for RecordingContext {
     }
 }
 
+/// 一次异常中断兜底存档的记录（kind 短标识, 原因, 用户原话, 轮次）
+type AbortRecord = (&'static str, Option<String>, String, usize);
+
 /// 收尾记忆端口替身：记录写入与查询，归档分流由 `archive` 开关决定
 struct RecordingMemory {
     compacted: Mutex<Vec<String>>,
     quick: Mutex<Vec<(String, String)>>,
     past_queries: Mutex<Vec<Option<String>>>,
+    aborts: Mutex<Vec<AbortRecord>>,
     archive: bool,
 }
 
@@ -113,6 +118,7 @@ impl Default for RecordingMemory {
             compacted: Mutex::new(Vec::new()),
             quick: Mutex::new(Vec::new()),
             past_queries: Mutex::new(Vec::new()),
+            aborts: Mutex::new(Vec::new()),
             archive: false,
         }
     }
@@ -153,6 +159,24 @@ impl TurnMemory for RecordingMemory {
 
     async fn should_archive(&self, _run: &SomaRun, _chain: &TurnChainMetrics) -> bool {
         self.archive
+    }
+
+    async fn save_abort(
+        &self,
+        _run: &SomaRun,
+        kind: AbortKind,
+        reason: Option<&str>,
+        user_message: &str,
+        _messages: &[ChatMessage],
+        rounds: usize,
+    ) -> Option<String> {
+        self.aborts.lock().unwrap().push((
+            kind.as_str(),
+            reason.map(str::to_string),
+            user_message.to_string(),
+            rounds,
+        ));
+        Some("mem-abort-1".to_string())
     }
 }
 
@@ -791,6 +815,88 @@ async fn complex_turn_archives_via_turn_archive_compaction() {
             to: "m1".into(),
             content: "done".into(),
         }
+    );
+    wait_until(|| !sys.is_active(Lane::Think)).await;
+    sys.shutdown();
+}
+
+#[tokio::test]
+async fn failed_round_writes_abort_memory_with_reason_and_user_message() {
+    let brain = Arc::new(ScriptBrain::new(vec![Step::Fail("boom".into())]));
+    let (effector, actions) = RecordingEffector::new();
+    let memory = Arc::new(RecordingMemory::default());
+    let processor = ThinkProcessor::new(Arc::new(TestContext::new()), brain, Default::default())
+        .with_turn_memory(memory.clone());
+    let sys = start_with_processor(processor, None, Arc::new(effector)).await;
+
+    assert_eq!(
+        sys.submit(OrganismSignal::message(message("m1"))),
+        SubmitOutcome::Woken(Lane::Think)
+    );
+    wait_until(|| sys.stats().runs_finished == 1 && !sys.is_active(Lane::Think)).await;
+    assert!(summarize(&actions).is_empty(), "失败出口不得产出 Reply");
+    {
+        let aborts = memory.aborts.lock().unwrap();
+        assert_eq!(aborts.len(), 1, "失败出口必须写一条兜底存档");
+        assert_eq!(aborts[0].0, "error");
+        assert_eq!(aborts[0].1.as_deref(), Some("思考失败: boom"));
+        assert_eq!(aborts[0].2, "content-m1");
+        assert_eq!(aborts[0].3, 0, "首轮即失败：轮次数 0");
+    }
+    assert!(
+        memory.quick.lock().unwrap().is_empty() && memory.compacted.lock().unwrap().is_empty(),
+        "失败出口不得写正常收尾记忆"
+    );
+    sys.shutdown();
+}
+
+#[tokio::test]
+async fn cancel_during_round_writes_abort_memory_as_cancelled() {
+    let brain = Arc::new(ScriptBrain::new(vec![Step::WaitCancel]));
+    let entered = brain.entered();
+    let (effector, actions) = RecordingEffector::new();
+    let memory = Arc::new(RecordingMemory::default());
+    let processor = ThinkProcessor::new(Arc::new(TestContext::new()), brain, Default::default())
+        .with_turn_memory(memory.clone());
+    let sys = start_with_processor(processor, None, Arc::new(effector)).await;
+
+    assert_eq!(
+        sys.submit(OrganismSignal::message(message("m1"))),
+        SubmitOutcome::Woken(Lane::Think)
+    );
+    tokio::time::timeout(Duration::from_secs(2), entered.notified())
+        .await
+        .expect("未进入大脑调用");
+    assert!(sys.cancel(Lane::Think));
+    wait_until(|| !sys.is_active(Lane::Think) && sys.stats().runs_finished == 1).await;
+    assert!(summarize(&actions).is_empty());
+    {
+        let aborts = memory.aborts.lock().unwrap();
+        assert_eq!(aborts.len(), 1, "取消出口必须写一条兜底存档");
+        assert_eq!(aborts[0].0, "cancelled");
+        assert_eq!(aborts[0].1, None, "取消无错误原因");
+        assert_eq!(aborts[0].2, "content-m1");
+    }
+    sys.shutdown();
+}
+
+#[tokio::test]
+async fn normal_final_writes_no_abort_memory() {
+    let brain = Arc::new(ScriptBrain::new(vec![Step::Final("done".into())]));
+    let (effector, actions) = RecordingEffector::new();
+    let memory = Arc::new(RecordingMemory::default());
+    let processor = ThinkProcessor::new(Arc::new(TestContext::new()), brain, Default::default())
+        .with_turn_memory(memory.clone());
+    let sys = start_with_processor(processor, None, Arc::new(effector)).await;
+
+    assert_eq!(
+        sys.submit(OrganismSignal::message(message("m1"))),
+        SubmitOutcome::Woken(Lane::Think)
+    );
+    wait_until(|| has_reply(&actions)).await;
+    assert!(
+        memory.aborts.lock().unwrap().is_empty(),
+        "正常收尾不得写兜底存档"
     );
     wait_until(|| !sys.is_active(Lane::Think)).await;
     sys.shutdown();

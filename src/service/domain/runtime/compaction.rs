@@ -30,7 +30,7 @@ use crate::models::cortex_types::{ChatMessage, ModelCallOptions, ThinkResult};
 use crate::models::events::AgentLoopEvent;
 use crate::models::memory::{MemoryCreateParams, MemoryTrace, ShortTermMemoryIndexPo};
 use crate::pkg::request_context::RequestContext;
-use crate::service::domain::runtime::{RuntimeCompaction, RuntimeDomain, RuntimeDomainImpl};
+use crate::service::domain::runtime::{RuntimeDomain, RuntimeDomainImpl};
 use common::enums::{MemoryRole, MemoryStatus, ThinkingScene};
 use common::error::Result;
 use std::sync::Arc;
@@ -47,13 +47,6 @@ use crate::pkg::tokens::{estimate_tokens, truncate_to_tokens};
 /// ⚠️ 「轮次耗尽后的收尾回复」走的是另一份预算（Agent 的 `summary_max_rounds`），
 /// 不消费本常量 —— 那条路径是唯一一次向用户交付结果的机会，允许配得更宽。
 pub(crate) const COMPACT_MAX_ROUNDS: usize = 3;
-
-/// 压缩场景允许递归调用的工具白名单守卫
-///
-/// 处于沉淀/压缩流程中时，模型再调 `settle_memory` 属于自我递归，
-/// 直接跳过执行并回一条提示，避免「压缩里再触发一次完整沉淀」的雪崩。
-#[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
-pub(crate) const RECURSIVE_SETTLE_TOOL: &str = "settle_memory";
 
 /// 短期记忆写入工具（沉淀场景禁止调用）
 ///
@@ -441,20 +434,11 @@ pub(crate) fn parse_compacted_summary(final_text: &str) -> Option<String> {
 }
 
 /// 压缩流程的产出
-#[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
 pub(crate) struct CompactOutcome {
-    /// 压缩循环最后输出的 Final 文本（轮次耗尽场景作为给用户的回复）
-    pub final_text: String,
     /// 压缩出的内容，同时已由框架写入短期记忆
     ///
     /// None 表示模型没按标记格式输出，本轮工作未能留存（已记 warn）。
-    /// 调用方（awaken）在 None 时应按「没有压缩结果」处理。
     pub compacted_summary: Option<String>,
-    /// 框架落库那条压缩记忆的 id
-    ///
-    /// 下一轮组装「更早的记忆」参考块时要**排除它**：它的内容已经在
-    /// 【上一轮工作压缩结果】里了，再放进参考块就是重复占用预算。
-    pub compacted_memory_id: Option<String>,
 }
 
 impl RuntimeDomainImpl {
@@ -514,6 +498,27 @@ impl RuntimeDomainImpl {
             trace_id,
         )
         .await
+    }
+
+    /// 异常中断兜底存档：把中断时刻的进度写进短期记忆（`tags = ["loop_abort", kind]`）
+    ///
+    /// 与 [`Self::persist_compacted_memory`] 分开：tags 不同（便于识别 / 统计这类记忆），
+    /// 且兜底绝不阻断主流程 —— 失败只记 warn 返回 `None`。
+    pub(crate) async fn persist_abort_memory(
+        &self,
+        ctx: RequestContext,
+        agent_id: &str,
+        summary: &str,
+        kind: crate::service::domain::runtime::soma_business::abort::AbortKind,
+        trace_ids: &[String],
+        parent_trace_id: &str,
+    ) -> Option<String> {
+        let tags = [
+            crate::service::domain::runtime::soma_business::abort::ABORT_TAG,
+            kind.as_str(),
+        ];
+        self.insert_short_term(ctx, agent_id, summary, &tags, trace_ids, parent_trace_id)
+            .await
     }
 
     /// 短期记忆索引的统一落库口径（压缩摘要与轻量落档共用）
@@ -596,7 +601,6 @@ impl RuntimeDomainImpl {
         parent_trace_id: &str,
         trace_ids: &[String],
         mode: CompactMode,
-        _strength_slot: &super::thinking_strength::StrengthSlot,
     ) -> Result<CompactOutcome> {
         // 场景与回复形态都由入口类型决定，避免拼出不一致的组合
         let scene = mode.scene();
@@ -748,40 +752,11 @@ impl RuntimeDomainImpl {
         )
         .await;
 
-        Ok(CompactOutcome {
-            final_text: output,
-            compacted_summary,
-            compacted_memory_id,
-        })
+        let _ = compacted_memory_id;
+        Ok(CompactOutcome { compacted_summary })
     }
 }
 
 #[cfg(test)]
 #[path = "compaction_tests.rs"]
 mod tests;
-
-#[async_trait::async_trait]
-impl RuntimeCompaction for RuntimeDomainImpl {
-    async fn compact_context(
-        &self,
-        ctx: RequestContext,
-        work_messages: &[ChatMessage],
-        agent: &Agent,
-        parent_trace_id: &str,
-        trace_ids: &[String],
-        mode: CompactMode,
-        strength_slot: &super::thinking_strength::StrengthSlot,
-    ) -> Result<CompactOutcome> {
-        RuntimeDomainImpl::compact_context(
-            self,
-            ctx,
-            work_messages,
-            agent,
-            parent_trace_id,
-            trace_ids,
-            mode,
-            strength_slot,
-        )
-        .await
-    }
-}

@@ -377,7 +377,6 @@ async fn compact_context_is_exempt_from_cancel_and_never_registers_global_runtim
             "parent-trace-exempt",
             &["trace-exempt-1".to_string()],
             CompactMode::Overflow,
-            &super::super::thinking_strength::StrengthSlot::default(),
         )
         .await
         .expect("compact_context 不得因全局取消而失败");
@@ -525,4 +524,73 @@ impl crate::service::dal::brain::BrainDal for FinalSummaryBrainDal {
     ) -> common::error::Result<Option<crate::models::vector::VectorIndexParams>> {
         Ok(None)
     }
+}
+
+/// 异常中断兜底记忆落库：tags = ["loop_abort", kind]（与压缩记忆的 `compaction` 区分）
+#[sqlx::test]
+async fn persist_abort_memory_writes_loop_abort_tag(pool: sqlx::SqlitePool) {
+    use crate::service::dao::memory::MemoryQuery;
+
+    crate::pkg::storage::test_support::init_for_test().await;
+    crate::pkg::request_context_test_support::init_service_for_test();
+    let ctx = crate::pkg::request_context_test_support::new_test_ctx("test-user", pool);
+
+    let agent_id = format!("agent-abort-{}", uuid::Uuid::now_v7());
+    let dal = Arc::new(FinalSummaryBrainDal);
+    let domain = RuntimeDomainImpl::new(dal);
+    let kind = crate::service::domain::runtime::soma_business::abort::AbortKind::Error;
+    let detail = "【中断的任务】本轮工作未完成，以下是中断时刻的进度存档。";
+    let memory_id = domain
+        .persist_abort_memory(
+            ctx.clone(),
+            &agent_id,
+            detail,
+            kind,
+            &["trace-abort-1".to_string()],
+            "trace-abort-1",
+        )
+        .await
+        .expect("兜底记忆必须落库");
+
+    let mems = crate::service::dal::memory::dal()
+        .query(
+            ctx.clone(),
+            MemoryQuery {
+                agent_id: Some(agent_id.clone()),
+                tags: Some(vec!["loop_abort".to_string()]),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("query short-term memory");
+    assert_eq!(mems.len(), 1, "应查出一条 loop_abort 记忆");
+    let (_, summary) = mems[0].short_term_summary().expect("应能取到短期记忆摘要");
+    assert!(summary.contains("中断的任务"), "{summary}");
+    assert!(!memory_id.is_empty());
+
+    // 反例：取消类型同样落库、但 tag 是 cancelled（与 error 区分）
+    let cancelled_id = domain
+        .persist_abort_memory(
+            ctx.clone(),
+            &agent_id,
+            detail,
+            crate::service::domain::runtime::soma_business::abort::AbortKind::Cancelled,
+            &[],
+            "trace-abort-2",
+        )
+        .await
+        .expect("取消兜底也须落库");
+    assert_ne!(cancelled_id, memory_id);
+    let cancelled = crate::service::dal::memory::dal()
+        .query(
+            ctx.clone(),
+            MemoryQuery {
+                agent_id: Some(agent_id.clone()),
+                tags: Some(vec!["cancelled".to_string()]),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("query cancelled memory");
+    assert_eq!(cancelled.len(), 1);
 }

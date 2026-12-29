@@ -8,6 +8,7 @@ use crate::models::cortex_types::{ChatMessage, ModelCallOptions};
 use crate::models::message::Message;
 use crate::service::domain::runtime::compaction::{CompactMode, measure_turn_chain};
 use crate::service::domain::runtime::soma::{CancelToken, Processor, RunContext, Session, SomaRun};
+use crate::service::domain::runtime::soma_business::abort::{AbortKind, abort_brief};
 use crate::service::domain::runtime::soma_business::compaction::{
     ARCHIVE_MAX_ROUNDS, CompactOutcome, MAX_OVERFLOW_COMPACTIONS, TurnMemory,
     forced_reply_compaction, run_compact_loop,
@@ -153,56 +154,142 @@ struct ThinkSession {
     compacted: Option<CompactedTurn>,
 }
 
+/// 会话主循环的两种正常出口（异常出口走 `Result::Err`）
+enum LoopEnd {
+    /// 正常收尾（Final / 轮次耗尽总结）
+    Completed,
+    /// 被取消（取消令牌抢先于输入，或本轮模型调用返回取消）
+    Cancelled,
+}
+
 #[async_trait]
 impl Session<OrganismSignal, OrganismAction> for ThinkSession {
     async fn run(&mut self, cx: RunContext<OrganismSignal, OrganismAction>) -> Result<()> {
         let cancel = cx.cancel_token();
         let run = cx.run().clone();
+        let result = self.run_loop(&cx, &run, &cancel).await;
+        // 异常中断兜底存档：不依赖模型，把中断时刻的进度写进短期记忆
+        // （正常收尾不写；无记忆端口时 `save_abort` 默认空操作，行为零变化）
+        match &result {
+            Ok(LoopEnd::Cancelled) => {
+                self.save_abort(&run, AbortKind::Cancelled, None).await;
+            }
+            Err(e) => {
+                self.save_abort(&run, AbortKind::Error, Some(e.msg.as_str()))
+                    .await;
+            }
+            Ok(LoopEnd::Completed) => {}
+        }
+        match result {
+            Ok(_) => Ok(()),
+            // 失败出口把「一句话进度概览」附在错误消息尾部（新链错误被压成字符串传给
+            // 消费侧，没有 field 通道；旧链走 field.extra["abort_notice"]）
+            Err(mut e) => {
+                let brief = abort_brief(
+                    AbortKind::Error,
+                    self.rounds,
+                    self.tool_calls(),
+                    e.is_retryable(),
+                );
+                e.msg = format!("{}（{brief}）", e.msg);
+                Err(e)
+            }
+        }
+    }
+}
+
+impl ThinkSession {
+    /// 本轮对话里已完成的工具调用次数（兜底概览用：以工具回执条数为准）
+    fn tool_calls(&self) -> usize {
+        self.messages
+            .iter()
+            .filter(|message| matches!(message, ChatMessage::Tool { .. }))
+            .count()
+    }
+
+    /// 会话主循环：等输入 → 轮前检查 → 溢出压缩 / 轮次耗尽 → 一轮思考
+    async fn run_loop(
+        &mut self,
+        cx: &RunContext<OrganismSignal, OrganismAction>,
+        run: &SomaRun,
+        cancel: &CancelToken,
+    ) -> Result<LoopEnd> {
         let mut ready = false;
         loop {
             // 收集阶段：攒够「有输入且没有未决工具调用」才进入下一轮模型调用
             while !ready {
-                let Some(signal) = recv(&cx, &cancel).await else {
-                    return Ok(());
+                let Some(signal) = recv(cx, cancel).await else {
+                    return Ok(LoopEnd::Cancelled);
                 };
-                ready = self.accept(&run, signal).await?;
+                ready = self.accept(run, signal).await?;
             }
             // 轮前检查点：非阻塞吸收箱内已到达的输入（连发消息一次带走）
             while let Some(signal) = cx.inbox().try_recv() {
-                let _ = self.accept(&run, signal).await?;
+                let _ = self.accept(run, signal).await?;
             }
             // 上下文溢出：先压缩回环（优先级高于轮次上限，与旧退出策略一致）
             if self.needs_overflow_compaction() {
-                self.compact_overflow(&run).await?;
+                self.compact_overflow(run).await?;
                 continue;
             }
             // 轮次耗尽：不再发起主循环模型调用，转总结收尾并给用户兜底回复
             if self.rounds >= self.max_rounds {
-                self.finish_exhausted(&cx, &run).await?;
-                return Ok(());
+                self.finish_exhausted(cx, run).await?;
+                return Ok(LoopEnd::Completed);
             }
-            match self.think_round(&cx, &run, &cancel).await? {
-                RoundOutcome::Cancelled => return Ok(()),
+            match self.think_round(cx, run, cancel).await? {
+                RoundOutcome::Cancelled => return Ok(LoopEnd::Cancelled),
                 RoundOutcome::Failed(reason) => {
                     return Err(err!(Internal, "思考失败: {reason}"));
                 }
                 RoundOutcome::ToolCalls => ready = false,
                 RoundOutcome::Final(content) => {
-                    self.after_final(&run, &content).await;
+                    self.after_final(run, &content).await;
                     // 轮后检查点：有补充输入就继续下一轮，否则会话结束
                     let mut more = false;
                     while let Some(signal) = cx.inbox().try_recv() {
-                        if self.accept(&run, signal).await? {
+                        if self.accept(run, signal).await? {
                             more = true;
                         }
                     }
                     if !more {
-                        return Ok(());
+                        return Ok(LoopEnd::Completed);
                     }
                     ready = true;
                 }
             }
         }
+    }
+
+    /// 异常中断兜底存档（不调模型）：锚点消息即用户原始诉求，`messages` 即进度快照
+    async fn save_abort(&self, run: &SomaRun, kind: AbortKind, reason: Option<&str>) {
+        let Some(memory) = self.turn_memory.as_ref() else {
+            return;
+        };
+        let Some(anchor) = self.anchor.as_ref() else {
+            return;
+        };
+        let user_message = anchor.content().to_string();
+        let memory_id = memory
+            .save_abort(
+                run,
+                kind,
+                reason,
+                &user_message,
+                &self.messages,
+                self.rounds,
+            )
+            .await;
+        crate::log_info!(
+            &run.ctx,
+            "soma.think",
+            agent_id = %run.agent_id,
+            run_id = %run.run_id,
+            kind = kind.as_str(),
+            rounds = self.rounds,
+            memory_id = ?memory_id,
+            "思考会话异常中断，已写兜底存档"
+        );
     }
 }
 

@@ -23,6 +23,7 @@ use crate::service::domain::runtime::compaction::{
     quick_turn_hard_cap_tokens,
 };
 use crate::service::domain::runtime::soma::{CancelToken, SomaRun};
+use crate::service::domain::runtime::soma_business::abort::{AbortKind, build_abort_summary};
 use crate::service::domain::runtime::soma_business::think::{ThinkBrain, ThinkError, ThinkRequest};
 use crate::service::domain::runtime::{RuntimeDomainImpl, RuntimeMemoryContext};
 use async_trait::async_trait;
@@ -78,6 +79,21 @@ pub(crate) trait TurnMemory: Send + Sync + 'static {
     ///
     /// `false` ⇒ 调用方改用轻量原文记账，保证「聊过不忘」的同时不额外调模型。
     async fn should_archive(&self, run: &SomaRun, chain: &TurnChainMetrics) -> bool;
+
+    /// 异常中断（取消 / 失败）兜底存档：不调模型，把中断时刻的进度写进短期记忆
+    ///
+    /// 默认空操作（不关心存档的实现无需实现）—— 没有记忆端口时行为零变化。
+    async fn save_abort(
+        &self,
+        _run: &SomaRun,
+        _kind: AbortKind,
+        _reason: Option<&str>,
+        _user_message: &str,
+        _messages: &[ChatMessage],
+        _rounds: usize,
+    ) -> Option<String> {
+        None
+    }
 }
 
 /// 真实收尾记忆实现：复用 Runtime Domain 的短期记忆写入与压缩分流策略
@@ -160,6 +176,29 @@ impl TurnMemory for RuntimeTurnMemory {
         )
         .await;
         would_compress
+    }
+
+    async fn save_abort(
+        &self,
+        run: &SomaRun,
+        kind: AbortKind,
+        reason: Option<&str>,
+        user_message: &str,
+        messages: &[ChatMessage],
+        rounds: usize,
+    ) -> Option<String> {
+        let capacity = context_capacity_of(&self.agent);
+        let detail = build_abort_summary(kind, reason, user_message, messages, rounds, capacity);
+        self.domain
+            .persist_abort_memory(
+                run.ctx.clone(),
+                &self.agent.po.id,
+                &detail,
+                kind,
+                std::slice::from_ref(&run.run_id),
+                &run.run_id,
+            )
+            .await
     }
 }
 

@@ -497,10 +497,6 @@ fn extract_written_terms(
 
 #[async_trait::async_trait]
 impl RuntimeMemoryContext for RuntimeDomainImpl {
-    fn memory(&self) -> &dyn RuntimeMemory {
-        self
-    }
-
     async fn query_past_memories(
         &self,
         ctx: RequestContext,
@@ -508,10 +504,6 @@ impl RuntimeMemoryContext for RuntimeDomainImpl {
         exclude_id: Option<&str>,
     ) -> Vec<String> {
         RuntimeDomainImpl::query_past_memories(self, ctx, agent_id, exclude_id).await
-    }
-
-    async fn query_settled_reference(&self, ctx: RequestContext, agent_id: &str) -> Vec<String> {
-        RuntimeDomainImpl::query_settled_reference(self, ctx, agent_id).await
     }
 
     async fn recall_message_memories(

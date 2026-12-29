@@ -14,12 +14,10 @@ use std::fmt::Debug;
 use std::sync::Arc;
 
 use crate::models::agent::Agent;
-use crate::models::cortex_types::ChatMessage;
 use crate::models::memory::{
     KnowledgePropertyPo, Memory, MemoryCreateParams, MemoryTrace, MemoryTracePosition,
 };
 use crate::models::message::Message;
-use crate::models::prompt_builder::PromptBuilder;
 use crate::pkg::request_context::RequestContext;
 use crate::pkg::tool_tracing::logger::ToolCallLogger;
 use crate::service::dal::agent::{AgentDal, ExternalAgentDal};
@@ -491,11 +489,7 @@ pub trait RuntimeToolExecution: Send + Sync {
 /// 在基础记忆读写之上，补齐生命周期内部使用的历史 / 索引 / 沉淀参考查询
 /// 与轮次原文记账。继承 `RuntimeMemory`，复用其搜索、图谱、Trace 写入能力。
 #[async_trait]
-#[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
 pub(crate) trait RuntimeMemoryContext: RuntimeMemory {
-    /// 基础记忆能力句柄（供需要 `&dyn RuntimeMemory` 的 helper 透传）
-    fn memory(&self) -> &dyn RuntimeMemory;
-
     /// 压缩后下一轮补充的「更早记忆」摘要
     async fn query_past_memories(
         &self,
@@ -503,9 +497,6 @@ pub(crate) trait RuntimeMemoryContext: RuntimeMemory {
         agent_id: &str,
         exclude_id: Option<&str>,
     ) -> Vec<String>;
-
-    /// 沉淀 Prompt 的「近期已沉淀记忆」参考
-    async fn query_settled_reference(&self, ctx: RequestContext, agent_id: &str) -> Vec<String>;
 
     /// 正常唤醒按当前消息 + 前序消息语义召回的短期记忆摘要
     async fn recall_message_memories(
@@ -527,49 +518,6 @@ pub(crate) trait RuntimeMemoryContext: RuntimeMemory {
         trace_id: &str,
         hard_cap: Option<usize>,
     ) -> Option<String>;
-}
-
-/// Prompt 装配 trait
-///
-/// 按 Agent 类型选择 Local / Cli / Remote 的 PromptBuilder。
-#[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
-pub(crate) trait RuntimePrompt: Send + Sync {
-    fn prompt_builder(&self, agent: &Agent) -> Box<dyn PromptBuilder>;
-}
-
-/// 轮级思考循环 trait
-///
-/// 只暴露「跑一次思考循环」这一能力；轮级图与工具执行封装在实现内部。
-#[async_trait]
-#[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
-pub(crate) trait RuntimeThink: Send + Sync {
-    async fn run_think_loop(
-        &self,
-        params: types::ThinkLoopParams<'_>,
-    ) -> Result<types::ThinkLoopResult>;
-}
-
-/// 上下文压缩 trait
-#[async_trait]
-#[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
-pub(crate) trait RuntimeCompaction: Send + Sync {
-    #[allow(clippy::too_many_arguments)]
-    async fn compact_context(
-        &self,
-        ctx: RequestContext,
-        work_messages: &[ChatMessage],
-        agent: &Agent,
-        parent_trace_id: &str,
-        trace_ids: &[String],
-        mode: compaction::CompactMode,
-        strength_slot: &crate::service::domain::runtime::thinking_strength::StrengthSlot,
-    ) -> Result<compaction::CompactOutcome>;
-}
-
-impl RuntimePrompt for RuntimeDomainImpl {
-    fn prompt_builder(&self, agent: &Agent) -> Box<dyn PromptBuilder> {
-        RuntimeDomainImpl::prompt_builder(self, agent)
-    }
 }
 
 // ==================== 子模块  ====================

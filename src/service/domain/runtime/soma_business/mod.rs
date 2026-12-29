@@ -10,6 +10,7 @@
 //! 组件之间不互相持有引用：传感器只产出信号，会话只读写收件箱与 emit 输出，
 //! 全部经中枢寻址与调度。
 
+pub(crate) mod abort;
 pub mod action;
 pub mod assembler;
 pub mod assembly;

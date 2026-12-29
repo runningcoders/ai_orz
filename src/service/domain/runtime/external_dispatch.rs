@@ -87,7 +87,7 @@ pub(crate) async fn run_external_dispatch(
     // 2. 全量上下文取数：前序消息、资源行、记忆、知识、输入路径索引（不复制文件）
     let prior_limit = config_resolve::prior_messages_limit(agent).max(EXTERNAL_PRIOR_MESSAGES);
     let prior = fetch_prior_messages(&ctx, message, &agent_id, prior_limit).await;
-    let (resource_lines, _, _) = resolve_message_resources(&ctx, message, &[]).await;
+    let (resource_lines, _) = resolve_message_resources(&ctx, message, &[]).await;
     let memory_recall = domain
         .recall_message_memories(
             ctx.clone(),

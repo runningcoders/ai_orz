@@ -48,19 +48,14 @@
 //! 兜底点是 13 个 scene 共用的，改它要评估全部场景、回滚面也更大。
 
 use crate::models::brain::Brain;
-use crate::models::cortex_types::ChatMessage;
 use crate::models::memory::{Memory, MemoryPo};
 
-use crate::pkg::tokens::{estimate_tokens, truncate_to_tokens};
+use crate::pkg::tokens::truncate_to_tokens;
 
 /// state 里承载分块正文的键名
 ///
 /// 单出口：所有接入场景都经 [`STATE_KEY`] 落到 state，不得各写字符串字面量。
 pub(crate) const STATE_KEY: &str = "context";
-
-/// 历史对话块默认条数（尾部取最近 N 条）
-#[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
-pub(crate) const RECENT_DIALOGUE_LIMIT: usize = 3;
 
 // # 输入预算的比例分账（**唯一事实源**）
 //
@@ -167,14 +162,6 @@ pub(crate) fn pending_reply_tokens(input_budget: usize, body_budget: usize) -> u
     bp_of(input_budget, share::PENDING_REPLY_BP).min(body_budget / PENDING_SHARE_DIVISOR)
 }
 
-/// 整块被砍时的标注前缀（后接「N 块）」，N = 注册块数 − 保留块数）
-#[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
-const OMISSION_NOTE_PREFIX: &str = "…（上下文已按模型容量截断，省略 ";
-
-/// 只有一块、且该块正文被截尾时的标注（此时没有「被砍掉的块」，写块数会说谎）
-#[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
-const TAIL_TRUNCATION_NOTE: &str = "…（正文已按模型容量截断）";
-
 /// 一个上下文区块：标题 + 正文
 pub(crate) struct ContextSection {
     title: &'static str,
@@ -187,7 +174,6 @@ pub(crate) struct ContextBundle {
     sections: Vec<ContextSection>,
 }
 
-#[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
 impl ContextBundle {
     /// 空集合
     pub(crate) fn new() -> Self {
@@ -211,12 +197,6 @@ impl ContextBundle {
     /// 当前场景块（让模型知道自己在判哪个决策点）
     pub(crate) fn with_scene(mut self, scene: &str) -> Self {
         self.push("当前场景", scene.to_string());
-        self
-    }
-
-    /// 当前用户消息块（正文放原文，供模型读；选项里才只放 id + 摘要）
-    pub(crate) fn with_user_message(mut self, text: &str) -> Self {
-        self.push("当前用户消息", text.to_string());
         self
     }
 
@@ -265,285 +245,6 @@ impl ContextBundle {
             .collect::<Vec<_>>()
             .join("\n\n")
     }
-
-    /// 按模型容量渲染（容量自截；`None` 或预算不足 ⇒ 逐字节等于 [`Self::render`]）
-    ///
-    /// `capacity_tokens` 由调用方从
-    /// `ModelProviderConfig::recommended_context_length_tokens()` 取（与 `dal` 侧兜底同源）。
-    /// 不做截断的两档刻意「逐字节等于 `render()`」：静默改语义比不截更糟。
-    pub(crate) fn render_within(&self, capacity_tokens: Option<u64>) -> String {
-        let Some(capacity) = capacity_tokens else {
-            return self.render();
-        };
-        // 预算 = 容量 × 正文占比（比例表唯一入口，不再减固定预留）
-        let budget = body_budget_tokens(usize::try_from(capacity).unwrap_or(usize::MAX));
-        // 结构性判据（不是「最低可用 token 数」）：预算 0 ⇒ 不截（逐字节 == render()）
-        if budget == 0 {
-            return self.render();
-        }
-        self.render_within_tokens(budget)
-    }
-
-    /// 真正的按预算渲染（**私有**）
-    ///
-    /// 私有是为了让测试能构造极小预算走到「末块截尾」分支：经 [`Self::render_within`]
-    /// 入口时预算恒 > 0（0 已被 `render_within` 早退拦下），到不了 0 边界。
-    fn render_within_tokens(&self, budget: usize) -> String {
-        let full = self.render();
-        if estimate_tokens(&full) <= budget {
-            return full;
-        }
-        let total = self.sections.len();
-        // 从尾部整块砍：keep 递减，标注里写出被砍掉的块数 N = total − keep
-        for keep in (1..total).rev() {
-            let candidate = self.render_kept(keep, total - keep);
-            if estimate_tokens(&candidate) <= budget {
-                return candidate;
-            }
-        }
-        // 连首块单独都超预算 ⇒ 保标题 + 正文截尾（标题恒有正文，绝不裸标题）
-        let title = self.sections[0].title;
-        let note = if total > 1 {
-            omission_note(total - 1)
-        } else {
-            TAIL_TRUNCATION_NOTE.to_string()
-        };
-        let overhead = estimate_tokens(&format!("## {title}\n")) + estimate_tokens(&note) + 1; // 标注前那个换行
-        let body_budget = budget.saturating_sub(overhead);
-        let body = truncate_body_keep_visible(&self.sections[0].body, body_budget);
-        format!("## {title}\n{body}\n{note}")
-    }
-
-    /// 保留前 `keep` 块并附省略标注（标注紧贴末块正文，不另起段落）
-    fn render_kept(&self, keep: usize, omitted: usize) -> String {
-        let mut rendered = self
-            .sections
-            .iter()
-            .take(keep)
-            .map(|section| format!("## {}\n{}", section.title, section.body))
-            .collect::<Vec<_>>()
-            .join("\n\n");
-        rendered.push('\n');
-        rendered.push_str(&omission_note(omitted));
-        rendered
-    }
-}
-
-/// 通用场景装配点：身份 + 场景 + 用户消息 + 最近对话，并按模型容量自截
-///
-/// 五个通用决策点（三 gate / entry_gate / entry_pool）走这里，不再各写一遍
-/// `Metrics::new().with(...)` 拼装。`thinking_strength` 走
-/// `thinking_strength::render_strength_context` **专用装配**：它要带节点现场
-/// （消息序列 / 轮次 / 工具 / 配置原值），且必须把高价值块前置 —— 通用装配的
-/// 块序（用户消息在中、最近对话在尾）会把这些新信息排到最先被砍的位置。
-#[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
-pub(crate) fn render_for(brain: &Brain, scene: &str, user_text: &str) -> String {
-    ContextBundle::new()
-        .with_identity(&brain.agent_id, &brain.agent_name)
-        .with_scene(scene)
-        .with_user_message(user_text)
-        .with_recent_dialogue(
-            &brain.memories,
-            RECENT_DIALOGUE_LIMIT,
-            dialogue_snippet_tokens(brain),
-        )
-        .render_within(context_capacity(brain))
-}
-
-// ==================== 节点输入要点（思考强度场景的通用收集器） ====================
-//
-// 本模块只**收集**，不认识任何 scene：从传入节点的 `ChatMessage[]` 里抽出
-// 「规模 / 大脑已注入的背景区块 / 任务目标摘要 / 已发生的工具调用 / 最近动作」
-// 五类要点，交给场景侧决定渲染顺序。
-//
-// 为什么必须提取而不是整段塞：生产里 compact / summary / settle 节点的最后一条
-// User 消息其实是**整份拼装 Prompt**（实测 34K token），原样进小脑 state 只会把
-// 判据稀释到看不见。提取后既有「目标 / 背景 / 规模」，又守住小脑的容量预算。
-
-/// 背景区块标题最多列几个（再多只是噪音，且会把后面的要点挤出预算）
-#[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
-const MAX_SECTION_TITLES: usize = 12;
-/// 工具名最多列几种
-#[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
-const MAX_TOOL_NAMES: usize = 8;
-/// 最近动作取尾部几条
-#[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
-const RECENT_ACTIONS: usize = 3;
-/// 单条最近动作摘要的字符上限
-#[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
-const ACTION_SNIPPET_CHARS: usize = 96;
-
-/// 待抽取摘要的背景区块（按大脑 prompt 里的实际区块名）
-#[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
-const GOAL_SECTIONS: [&str; 3] = ["任务上下文", "项目上下文", "输入理解结果"];
-
-/// 从节点消息序列里收集**结构化要点**（每行一条，供场景侧拼块）
-///
-/// `snippet_tokens` = 单条摘要的 token 预算；`None` ⇒ 不截（容量未配不猜预算，
-/// 与 `render_within` 同口径）。
-///
-/// ⚠️ 只走 [`ChatMessage::to_summary_text`] 取最近动作：它已经处理了两条红线
-/// —— 多模态只输出图像计数（base64 不外泄）、Reasoning 只输出摘要计数
-/// （`encrypted_content` 不外泄）。这里不自己拼正文。
-#[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
-pub(crate) fn node_message_facts(
-    messages: &[ChatMessage],
-    snippet_tokens: Option<usize>,
-) -> Vec<String> {
-    if messages.is_empty() {
-        return vec!["（本节点未带消息序列）".to_string()];
-    }
-
-    let mut roles = [0usize; 5]; // system / user / assistant / tool / reasoning
-    let mut total_tokens = 0usize;
-    let mut system_text = String::new();
-    let mut tool_names: Vec<(String, usize)> = Vec::new();
-    let mut tool_call_count = 0usize;
-    let mut tool_result_tokens = 0usize;
-
-    for message in messages {
-        match message {
-            ChatMessage::System { content } => {
-                roles[0] += 1;
-                total_tokens += estimate_tokens(content);
-                // 大脑的 System 只有一条（人设 + 全部上下文区块）；多条时取首条，
-                // 避免把重复前缀的 token 算两遍、也让标题去重有稳定来源。
-                if system_text.is_empty() {
-                    system_text.push_str(content);
-                }
-            }
-            ChatMessage::User { content } => {
-                roles[1] += 1;
-                total_tokens += estimate_tokens(content);
-            }
-            ChatMessage::UserMultimodal { text, .. } => {
-                roles[1] += 1;
-                total_tokens += estimate_tokens(text);
-            }
-            ChatMessage::Assistant {
-                content,
-                tool_calls,
-            } => {
-                roles[2] += 1;
-                if let Some(content) = content {
-                    total_tokens += estimate_tokens(content);
-                }
-                if let Some(calls) = tool_calls {
-                    tool_call_count += calls.len();
-                    for call in calls {
-                        if let Some((_, count)) =
-                            tool_names.iter_mut().find(|(name, _)| *name == call.name)
-                        {
-                            *count += 1;
-                        } else if tool_names.len() < MAX_TOOL_NAMES {
-                            tool_names.push((call.name.clone(), 1));
-                        }
-                    }
-                }
-            }
-            ChatMessage::Tool { content, .. } => {
-                roles[3] += 1;
-                let tokens = estimate_tokens(content);
-                total_tokens += tokens;
-                tool_result_tokens += tokens;
-            }
-            ChatMessage::Reasoning { .. } => roles[4] += 1,
-        }
-    }
-
-    let mut lines = vec![format!(
-        "消息序列：共 {} 条（system {} / user {} / assistant {} / tool {} / reasoning {}），估算约 {} token",
-        messages.len(),
-        roles[0],
-        roles[1],
-        roles[2],
-        roles[3],
-        roles[4],
-        total_tokens
-    )];
-
-    let titles = collect_section_titles(&system_text);
-    if !titles.is_empty() {
-        lines.push(format!("大脑已注入的背景区块：{}", titles.join(" / ")));
-    }
-    for title in GOAL_SECTIONS {
-        if let Some(excerpt) = section_excerpt(&system_text, title, snippet_tokens) {
-            lines.push(format!("【{title}】摘要：{excerpt}"));
-        }
-    }
-    if tool_call_count > 0 {
-        let names = tool_names
-            .iter()
-            .map(|(name, count)| format!("{name}×{count}"))
-            .collect::<Vec<_>>()
-            .join("、");
-        lines.push(format!(
-            "已发起工具调用 {} 次（{}），工具结果 {} 条约 {} token",
-            tool_call_count, names, roles[3], tool_result_tokens
-        ));
-    }
-
-    // 尾部取 N 条 → 反转成时间正序：倒序展示会让「最近动作」读起来像从新到旧，
-    // 与 `## 最近对话` 的时间方向相反，模型容易把因果关系看反。
-    let mut recent: Vec<String> = messages
-        .iter()
-        .rev()
-        .filter(|m| !matches!(m, ChatMessage::System { .. }))
-        .take(RECENT_ACTIONS)
-        .map(|m| m.to_summary_text(ACTION_SNIPPET_CHARS).replace('\n', " "))
-        .collect();
-    recent.reverse();
-    if !recent.is_empty() {
-        lines.push(format!("最近动作（时间正序）：{}", recent.join(" | ")));
-    }
-    lines
-}
-
-/// 扫 System 正文里的 `【…】` 区块标题：去重、限长、限量、保序
-#[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
-fn collect_section_titles(system_text: &str) -> Vec<String> {
-    let mut titles: Vec<String> = Vec::new();
-    let mut rest = system_text;
-    while let Some(start) = rest.find('【') {
-        let after = &rest[start + '【'.len_utf8()..];
-        let Some(end) = after.find('】') else { break };
-        let title = after[..end].trim();
-        if !title.is_empty()
-            && title.chars().count() <= 32
-            && !titles.iter().any(|seen| seen == title)
-        {
-            titles.push(title.to_string());
-            if titles.len() >= MAX_SECTION_TITLES {
-                break;
-            }
-        }
-        rest = &after[end + '】'.len_utf8()..];
-    }
-    titles
-}
-
-/// 取某个 `【标题】` 到下一个 `【` 之间的正文，按 token 预算截断
-///
-/// 用 `find` 得到的字节下标天然落在字符边界上，不做 `&[..N]` 的裸切片
-/// —— 中文正文上按字节截会 panic。
-#[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
-fn section_excerpt(
-    system_text: &str,
-    title: &str,
-    snippet_tokens: Option<usize>,
-) -> Option<String> {
-    let marker = format!("【{title}】");
-    let start = system_text.find(&marker)? + marker.len();
-    let tail = &system_text[start..];
-    let end = tail.find('【').unwrap_or(tail.len());
-    let body = tail[..end].trim();
-    if body.is_empty() {
-        return None;
-    }
-    Some(match snippet_tokens {
-        Some(budget) => truncate_to_tokens(body, budget, "…"),
-        None => body.to_string(),
-    })
 }
 
 /// 小脑模型容量（**两层夹逼后的本次预算**＝`min(软目标, 硬顶)`）
@@ -577,30 +278,6 @@ pub(crate) fn snippet_budget(brain: &Brain, bp: u32) -> Option<usize> {
 /// 历史对话单条摘要的 token 预算（四个摘要消费者共用同一条 `SNIPPET_BP`）
 pub(crate) fn dialogue_snippet_tokens(brain: &Brain) -> Option<usize> {
     snippet_budget(brain, share::SNIPPET_BP)
-}
-
-/// 省略标注（N 由调用方按「注册块数 − 保留块数」算好传入，绝不写死）
-#[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
-fn omission_note(omitted: usize) -> String {
-    format!("{OMISSION_NOTE_PREFIX}{omitted} 块）")
-}
-
-/// 末块正文按 token 预算截尾，但**至少保留 1 个非空白字符**
-///
-/// 取舍（与 dal 的「不静默改语义」并列）：**预算服从可解析性** —— 预算再小也宁可
-/// 超 1~2 token，绝不产出「裸 `## 标题`」。截断复用
-/// `pkg::tokens::truncate_to_tokens`，不写第二份 token 估算实现。
-#[allow(dead_code)] // T1 待定死代码：图引擎下线残留，T2 对照后定（见 task_report 清单）
-fn truncate_body_keep_visible(body: &str, budget: usize) -> String {
-    let kept = truncate_to_tokens(body, budget, "");
-    if !kept.trim().is_empty() {
-        return kept;
-    }
-    body.trim_start()
-        .chars()
-        .next()
-        .map(|ch| ch.to_string())
-        .unwrap_or_default()
 }
 
 /// 一条历史记忆压成一行摘要
