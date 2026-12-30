@@ -3,7 +3,7 @@
   "schema": 1,
   "note": "机器可读知识库索引，由 `make wiki-index` 重建，请勿手工编辑。path 相对 docs/modules/；status 只从文档显式信号推导，未标注表示需人工确认。",
   "total": 690,
-  "total_bytes": 14689722,
+  "total_bytes": 14691284,
   "modules": [
     {
       "id": "00-总览与架构",
@@ -4918,7 +4918,7 @@
           "path": "11-前端应用/C-知识/前端整体架构：Dioxus Router 41 路由 + API 客户端 13 模块 + Hooks 3个 + Store 2个 + 组件体系 6层/前端整体架构：Dioxus Router 41 路由 + API 客户端 13 模块 + Hooks 3个 + Store 2个 + 组件体系 6层.md",
           "name": "前端整体架构：Dioxus Router 41 路由 + API 客户端 13 模块 + Hooks 3个 + Store 2个 + 组件体系 6层",
           "title": "前端整体架构：Dioxus Router 41 路由 + API 客户端 13 模块 + Hooks 3个 + Store 2个 + 组件体系 6层",
-          "bytes": 13520
+          "bytes": 14138
         },
         {
           "tier": "C-知识",
@@ -5016,7 +5016,7 @@
           "path": "11-前端应用/C-知识/消息与工作区页面.md",
           "name": "消息与工作区页面",
           "title": "消息与工作区页面",
-          "bytes": 32939
+          "bytes": 33883
         },
         {
           "tier": "C-知识",

@@ -53,6 +53,37 @@ const SIDEBAR_PROJECT_PAGE_SIZE: usize = 20;
 /// `data-mention-kind="artifact" data-mention-id="..."` 的 `<span>`；Dioxus 不为
 /// 注入 HTML 建 VNode，故在最外层消息列表容器做事件委托（与文档中心
 /// `pages/system/docs.rs` 对 `a.doc-link-internal` 的处理同一范式）。
+/// 5s 轮询写入 `target_agent_info` 的「真变化」判据。
+///
+/// ⚠️ `Signal::set` 不做相等去重：无条件 set 会让每条 `ChatMessageRow`
+///（它 `scene.target_agent_info.read()` 取 agent_status）/ `ChatAgentStatusBubble`
+/// / `ChatSidePanel` 每 5s 整片 mark_dirty 重渲染 —— 用户「像一直在刷新」。
+/// `GetAgentResponse` 没有 `PartialEq`（common 契约本轮不改），故按整对象 JSON
+/// 比较（serde 序列化字段无遗漏；`skip_serializing_if` 只省略 None 字段，同形响应
+/// 序列化结果稳定）。任一字段变化都判 changed；序列化失败保守返回 false。
+fn agent_info_changed(
+    current: Option<&serde_json::Value>,
+    next: Option<&serde_json::Value>,
+) -> bool {
+    match (current, next) {
+        (Some(cur), Some(next)) => cur != next,
+        (None, Some(_)) => true,
+        _ => false,
+    }
+}
+
+/// 鼠标点击产物 chip 时要不要弹预览窗。
+///
+/// ⚠️ 鼠标拖选文字松手也会补发 `click`：若拖选终点恰好落在产物 chip 上，
+/// `artifact_id_from_click` 命中 → `preview.set(Some(..))` 挂载
+/// `ArtifactPreviewModal` → `Modal` 的 `onmounted` 调原生 `dialog.showModal()`。
+/// `showModal()` 把焦点移进 dialog 的 top layer，浏览器随之**折叠 document 选区** →
+/// 用户看到的就是「松开鼠标选中被清空」。有非折叠选区时本次 click 不开预览。
+/// 纯函数（不碰 window），host 目标可单测。
+fn should_open_artifact_preview(has_selection: bool) -> bool {
+    !has_selection
+}
+
 fn artifact_id_from_click(evt: &MouseEvent) -> Option<String> {
     let data = evt.data();
     let web_evt = data.downcast::<web_sys::MouseEvent>()?;
@@ -71,6 +102,11 @@ fn open_artifact_preview_from_click(
     preview_gen: Signal<u64>,
     err_toast: crate::store::toast::ToastState,
 ) {
+    // 拖选文字松手即 click：有非折叠选区时本次 click 不开预览
+    //（showModal 会把焦点移进 dialog 并折叠 document 选区 = 用户看到的「松手清选区」）
+    if !should_open_artifact_preview(crate::utils::has_active_text_selection()) {
+        return;
+    }
     let Some(id) = artifact_id_from_click(&evt) else {
         return;
     };
@@ -169,7 +205,7 @@ fn project_item_from_detail(detail: &GetProjectResponse) -> ListProjectsResponse
 /// 对话页「现场」快照句柄：页面壳只创建、不 `.read()`。
 ///
 /// 与工作台 `dock::SceneSnapshots` 同一范式 —— 谁读谁重渲染，
-/// 页面壳持有句柄不会因此订阅 3s 轮询。
+/// 页面壳持有句柄不会因此订阅 5s 轮询。
 #[derive(Clone, Copy, PartialEq)]
 struct ChatSceneSignals {
     agent_state: Signal<i32>,
@@ -178,9 +214,9 @@ struct ChatSceneSignals {
     target_agent_info: Signal<Option<GetAgentResponse>>,
 }
 
-/// 置底 Agent 状态气泡：独占 3s 轮询的现场 signal。
+/// 置底 Agent 状态气泡：独占 5s 轮询的现场 signal。
 ///
-/// ⚠️ 这些 signal 一旦在消息列表组件的渲染作用域里读取，轮询每 3s
+/// ⚠️ 这些 signal 一旦在消息列表组件的渲染作用域里读取，轮询每 5s
 /// 就会让整块消息区重渲染；独立组件把重渲染半径收敛到气泡本身。
 #[component]
 fn ChatAgentStatusBubble(
@@ -238,7 +274,7 @@ fn ChatAgentStatusBubble(
 }
 
 /// 单条消息：引用解析 / 状态环这类现场读取下沉到这里，
-/// 3s 轮询只重渲染当前消息项，不波及滚动容器。
+/// 5s 轮询只重渲染当前消息项，不波及滚动容器。
 #[component]
 fn ChatMessageRow(
     msg: MessageListItem,
@@ -284,7 +320,7 @@ fn ChatMessageRow(
 
 /// 对话页消息列表：两个对话分支（项目 / 默认）共用的唯一实现。
 ///
-/// ⚠️ 本组件只订阅消息、加载态与滚动态；3s Agent 轮询、SSE 计数、
+/// ⚠️ 本组件只订阅消息、加载态与滚动态；5s Agent 轮询、SSE 计数、
 /// 30s 统计节拍全部留在页面壳 / 各自子组件里，不进入本组件的渲染作用域。
 /// 与工作台 `dock::ChatMessageList` 同一隔离范式。
 #[component]
@@ -534,7 +570,7 @@ pub fn MessageChat(project: Option<String>) -> Element {
     let mut refresh_tick = use_signal(|| 0u64);
     // 问题二：会话未读角标（仅 Text 消息计入；默认对话计入；持久化走组件层 ai_orz:unread_badges）
     let mut unread_badges = use_signal(local_store::load_unread_badges);
-    // 统计周期刷新计数器：由下方 3s 轮询循环每 10 拍（30s，对齐后端统计落盘节奏）递增一次，
+    // 统计周期刷新计数器：由下方 5s 轮询循环每 6 拍（30s，对齐后端统计落盘节奏）递增一次，
     // 单独成信号以便只命中 Agent 统计 Tab，不牵动项目总览等 Tab 的事件驱动语义。
     let mut stats_poll_tick = use_signal(|| 0u64);
 
@@ -897,7 +933,7 @@ pub fn MessageChat(project: Option<String>) -> Element {
     });
 
     // 滚动恢复已下沉到 ChatMessageList：依赖里不再有 agent_state，
-    // 避免 3s 轮询每次 set 都强制滚底、打断上翻阅读。
+    // 避免 5s 轮询每次 set 都强制滚底、打断上翻阅读。
 
     // URL 单一事实源：路由 query 解析出的 project prop 回流进 selected_project 镜像。
     // 写入侧（选中会话 / 默认对话 / 新建项目）只做 navigator.replace（会话切换属
@@ -944,7 +980,7 @@ pub fn MessageChat(project: Option<String>) -> Element {
     // 只有库里那条，SSE 又只推给收件人。
     //
     // ⚠️ 只起一个循环：闭包体不读 signal，异步块里读的不进 `use_effect` 依赖表
-    //    （同下方 3s 状态轮询的写法），否则每拍会再 spawn 一个循环。
+    //    （同下方 5s 状态轮询的写法），否则每拍会再 spawn 一个循环。
     use_effect(move || {
         spawn(async move {
             loop {
@@ -1008,16 +1044,24 @@ pub fn MessageChat(project: Option<String>) -> Element {
         });
     });
 
-    // 轮询当前会话目标 Agent 的运行时状态（3s 周期），驱动置底状态气泡实时刷新。
+    // 轮询当前会话目标 Agent 的运行时状态（与消息兜底轮询同周期，5s），驱动置底状态气泡实时刷新。
+    // 首拍不等待：sleep 在循环尾，挂载后立即发第一条 get_agent。
     // 目标直接读 target_agent_id（项目对话 = 项目 owner，默认对话 = 前台 Agent），
     // 与右侧信息面板 Agent 页同源；无法定位时归零。
     // spawn 的 future 绑定组件 scope，页面卸载时自动取消。
     use_effect(move || {
         spawn(async move {
-            // 统计周期刷新：每 10 拍（30s）递增一次 stats_poll_tick，
+            // 统计周期刷新：每 6 拍（30s）递增一次 stats_poll_tick，
             // Agent 统计 Tab 借既有 tick→防抖→load_stats 管道获得周期刷新，无需第二个循环
             let mut poll_count = 0u64;
             loop {
+                // 后台标签页零请求：与上方消息兜底轮询同口径，切回来下一拍自然恢复。
+                // 隐藏时也要睡满一个周期再进下一轮——只 `continue` 不 sleep 会忙等空转。
+                if page_hidden() {
+                    gloo_timers::future::sleep(std::time::Duration::from_secs(MESSAGE_POLL_SECS))
+                        .await;
+                    continue;
+                }
                 // 目标 Agent 统一由 target_agent_id 解析（项目 owner / 前台 Agent），
                 // 与右侧信息面板 Agent 页共用同一来源，两处不再各自解析
                 let target = target_agent_id();
@@ -1032,30 +1076,43 @@ pub fn MessageChat(project: Option<String>) -> Element {
                             // 思考状态跨会话污染修复（任务 01a11b5b，方案 B）：状态与
                             // 归属成对写入，消费点据此过滤跨会话旧状态。
                             // ⚠️ Signal::set 不做相等去重：只在真变化时写，
-                            // 避免 3s 轮询把整页（含消息列表 props）一起唤醒。
+                            // 避免 5s 轮询把整页（含消息列表 props）一起唤醒。
                             if *agent_state.peek() != resp.runtime_state {
                                 agent_state.set(resp.runtime_state);
                             }
                             if agent_state_owner.peek().as_deref() != Some(id.as_str()) {
                                 agent_state_owner.set(Some(id));
                             }
-                            target_agent_info.set(Some(resp));
+                            // ⚠️ Signal::set 不做相等去重：target_agent_info 必须
+                            // 「真变化才写」，否则 5s 轮询把每条 ChatMessageRow
+                            //（读它取 agent_status）一起整片重渲染。
+                            let cur_json = target_agent_info
+                                .peek()
+                                .as_ref()
+                                .and_then(|a| serde_json::to_value(a).ok());
+                            let next_json = serde_json::to_value(&resp).ok();
+                            if agent_info_changed(cur_json.as_ref(), next_json.as_ref()) {
+                                target_agent_info.set(Some(resp));
+                            }
                         }
                     }
                     None => {
                         if *agent_state.peek() != 0 {
                             agent_state.set(0);
                         }
-                        target_agent_info.set(None);
+                        if target_agent_info.peek().is_some() {
+                            target_agent_info.set(None);
+                        }
                     }
                 }
                 poll_count += 1;
                 // 侧栏收起时不推进统计节拍：面板隐藏时没有任何组件消费这个 tick，
                 // 推进只会白白触发一次侧栏重渲染（侧栏组件在 hidden 容器里仍挂载）
-                if panel_open() && poll_count.is_multiple_of(10) {
+                if panel_open() && poll_count.is_multiple_of(6) {
                     stats_poll_tick.set(stats_poll_tick() + 1);
                 }
-                gloo_timers::future::sleep(std::time::Duration::from_secs(3)).await;
+                // 循环尾再睡：首拍立即 get_agent，之后每拍间隔仍是 MESSAGE_POLL_SECS
+                gloo_timers::future::sleep(std::time::Duration::from_secs(MESSAGE_POLL_SECS)).await;
             }
         });
     });
@@ -1368,7 +1425,7 @@ pub fn MessageChat(project: Option<String>) -> Element {
         retry(());
     });
 
-    // 停止思考成功后的乐观回写：runtime_state 是 3s 周期轮询的，不立刻归零的话
+    // 停止思考成功后的乐观回写：runtime_state 是 5s 周期轮询的，不立刻归零的话
     // 按钮要等最多一拍才消失，用户会以为没点中而连点。顺带清掉「等待回复」标记 ——
     // Agent 已被叫停，这一轮不会再有回复送达。
     // EventHandler 是 Copy，下面两个对话分支（项目 / 默认）可各自传一份。
@@ -1377,7 +1434,7 @@ pub fn MessageChat(project: Option<String>) -> Element {
         is_typing.set(false);
     });
 
-    // 现场句柄：页面壳只创建、不 `.read()`。3s 轮询写入只重渲染
+    // 现场句柄：页面壳只创建、不 `.read()`。5s 轮询写入只重渲染
     // ChatAgentStatusBubble / ChatMessageRow，不会重建消息列表 DOM。
     let scene = ChatSceneSignals {
         agent_state,
@@ -2034,7 +2091,7 @@ fn ChatProjectSidebar(
 ///
 /// 思考状态跨会话污染修复（任务 01a11b5b，排查 01a11b41，方案 B）：
 /// `owner_matches` = 状态归属 Agent 与当前会话目标 Agent 一致。切换会话后
-/// agent_state/is_typing 仍是旧会话的残留值（3s 轮询兜底前一拍），归属不匹配
+/// agent_state/is_typing 仍是旧会话的残留值（5s 轮询兜底前一拍），归属不匹配
 /// 即返回 None —— 根治置底气泡误挂旧 Agent 状态（含「正在等待回复…」变体）。
 fn agent_status_line(
     awaiting_reply: bool,
@@ -2477,5 +2534,254 @@ mod project_kind_filter_tests {
         assert_eq!(project_total_pages(21), 2);
         assert_eq!(project_total_pages(40), 2);
         assert_eq!(project_total_pages(41), 3);
+    }
+}
+
+#[cfg(test)]
+mod agent_info_write_guard_tests {
+    use super::agent_info_changed;
+
+    fn code_region() -> &'static str {
+        include_str!("chat.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or("")
+    }
+
+    /// 症状② 正例：同一个响应（同值）不得重写 target_agent_info（否则 5s 轮询
+    /// 每拍唤醒全部 ChatMessageRow）。
+    #[test]
+    fn same_agent_info_does_not_rewrite_signal() {
+        let v = serde_json::json!({"id": "a1", "status": 1, "runtime_state": 0});
+        assert!(
+            !agent_info_changed(Some(&v), Some(&v)),
+            "同值必须判为未变化（不写 signal）"
+        );
+    }
+
+    /// 症状② 反例：任一字段变化 / None→Some 都必须写（不能因为去重把更新吃掉）。
+    #[test]
+    fn changed_agent_info_rewrites_signal() {
+        let a = serde_json::json!({"id": "a1", "runtime_state": 0});
+        let b = serde_json::json!({"id": "a1", "runtime_state": 2});
+        assert!(agent_info_changed(Some(&a), Some(&b)), "字段变化必须重写");
+        assert!(agent_info_changed(None, Some(&a)), "None→Some 必须写");
+        assert!(!agent_info_changed(None, None));
+        assert!(!agent_info_changed(Some(&a), None), "序列化失败时保守不写");
+    }
+
+    /// 源码守卫：轮询分支的 Some / None 两处写入都必须带「真变化才写」守卫。
+    #[test]
+    fn poll_writes_target_agent_info_only_when_changed() {
+        let src = code_region();
+        assert_eq!(
+            src.matches("target_agent_info.set(Some(resp))").count(),
+            1,
+            "轮询 Some 分支只能有一处写入"
+        );
+        let at = src
+            .find("target_agent_info.set(Some(resp))")
+            .expect("set(Some(resp)) must exist");
+        let before = src.get(at.saturating_sub(420)..at).unwrap_or("");
+        assert!(
+            before.contains("if agent_info_changed("),
+            "target_agent_info.set(Some(resp)) 必须包在 agent_info_changed 判定里"
+        );
+        let none_sites: Vec<usize> = src
+            .match_indices("target_agent_info.set(None);")
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(none_sites.len(), 2, "reset effect + 轮询 None 分支各一处");
+        let poll_none = none_sites[1];
+        let before_none = src
+            .get(poll_none.saturating_sub(120)..poll_none)
+            .unwrap_or("");
+        assert!(
+            before_none.contains("target_agent_info.peek().is_some()"),
+            "轮询 None 分支必须 peek 非空才写（Signal::set 不去重）"
+        );
+    }
+}
+
+#[cfg(test)]
+mod artifact_preview_selection_guard_tests {
+    use super::should_open_artifact_preview;
+
+    fn code_region() -> &'static str {
+        include_str!("chat.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or("")
+    }
+
+    /// 症状② 正例（纯函数）：有非折叠选区时不开产物预览（showModal 会折叠选区）；
+    /// 无选区时照常开。
+    #[test]
+    fn artifact_preview_skips_only_when_text_selected() {
+        assert!(
+            !should_open_artifact_preview(true),
+            "有非折叠选区时不得开预览（showModal 会折叠 document 选区）"
+        );
+        assert!(
+            should_open_artifact_preview(false),
+            "无选区时点击产物 chip 仍应正常开预览"
+        );
+    }
+
+    /// 症状② 反例（源码守卫）：chip 点击处理必须先判选区，且判定早于 preview.set
+    /// （= 早于 ArtifactPreviewModal 挂载 / showModal）。
+    #[test]
+    fn artifact_click_checks_selection_before_opening_preview() {
+        let src = code_region();
+        let at = src
+            .find("fn open_artifact_preview_from_click(")
+            .expect("open_artifact_preview_from_click must exist");
+        let body = &src[at..];
+        let guard = body
+            .find("if !should_open_artifact_preview(crate::utils::has_active_text_selection())")
+            .expect(
+                "chip 点击必须先用 should_open_artifact_preview(has_active_text_selection) 守住",
+            );
+        let set_at = body
+            .find("preview.set(Some(ArtifactPreviewTarget {")
+            .expect("preview.set(Some(..)) must exist");
+        assert!(
+            guard < set_at,
+            "选区判定必须早于 preview.set（有选区直接 return，不挂载弹窗）"
+        );
+        assert!(
+            body[guard..set_at].contains("return;"),
+            "有选区时必须 return（不得继续开预览）"
+        );
+        // 机制链锚点：弹窗底层是原生 dialog.showModal()（会折叠 document 选区）
+        let modal = include_str!("../../components/modal.rs");
+        assert!(
+            modal.contains("show_modal()"),
+            "ArtifactPreviewModal → Modal 的 onmounted 必须仍调原生 showModal（机制链依据）"
+        );
+    }
+}
+
+/// 源码结构守卫：对话页 Agent 状态轮询「首拍立即 get_agent」（sleep 在循环尾）
+/// 与「后台标签页零请求且不忙等」（隐藏分支睡满一个周期再 continue）。
+///
+/// 背景：`9acbcad4` 为加 page_hidden 守卫把 sleep 挪到循环头，副作用是首拍
+/// get_agent 从「立即」变成 5s 后；本守卫锁住 sleep 不得回到首条请求之前。
+#[cfg(test)]
+mod state_poll_first_beat_guard_tests {
+    fn code_region() -> &'static str {
+        include_str!("chat.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or("")
+    }
+
+    /// 状态轮询循环体（从 `loop {` 起，到 effect 的 `});` 收尾前）。
+    fn state_poll_loop_body(src: &str) -> &str {
+        let anchor = src
+            .find("let mut poll_count = 0u64;")
+            .expect("状态轮询循环的 poll_count 锚点必须存在");
+        let loop_at = src[anchor..]
+            .find("loop {")
+            .map(|i| anchor + i)
+            .expect("poll_count 之后必须是 loop {");
+        let end = src[loop_at..]
+            .find("        });\n    });")
+            .map(|i| loop_at + i)
+            .expect("状态轮询 loop 必须有闭合");
+        &src[loop_at..end]
+    }
+
+    /// 正例（结构守卫）：`loop {` 之后、首条 `get_agent(` 之前不得有无条件 sleep；
+    /// 该区段唯一的 sleep 必须落在 `if page_hidden() {` 块内（隐藏分支睡满 5s 再 continue）。
+    #[test]
+    fn first_beat_get_agent_does_not_wait_for_sleep() {
+        let src = code_region();
+        let body = state_poll_loop_body(src);
+        let get_agent_at = body.find("get_agent(").expect("状态轮询必须调 get_agent");
+        let head = &body[..get_agent_at];
+
+        let hidden_at = head
+            .find("if page_hidden() {")
+            .expect("循环头必须保留 page_hidden 守卫");
+        let sleep_at = head
+            .find("sleep(")
+            .expect("隐藏分支必须 sleep（不能只 continue 忙等）");
+        let continue_at = head[hidden_at..]
+            .find("continue;")
+            .map(|i| hidden_at + i)
+            .expect("隐藏分支必须 continue");
+        assert!(
+            head.matches("sleep(").count() == 1,
+            "首条 get_agent 之前只允许隐藏分支那一处 sleep"
+        );
+        assert!(
+            hidden_at < sleep_at && sleep_at < continue_at,
+            "唯一 sleep 必须在 if page_hidden() 块内、continue 之前（首拍不得被 sleep 拖后）"
+        );
+        assert!(
+            head[hidden_at..continue_at].contains("from_secs(MESSAGE_POLL_SECS)"),
+            "隐藏分支必须睡满一个周期（MESSAGE_POLL_SECS），不能忙等空转"
+        );
+    }
+
+    /// 反例（结构守卫）：循环尾必须有 sleep 让周期仍为 5s；节拍仍是每 6 拍（30s）。
+    #[test]
+    fn tail_sleep_keeps_5s_cadence_and_6_beat_stats_tick() {
+        let src = code_region();
+        let body = state_poll_loop_body(src);
+        let get_agent_at = body.find("get_agent(").expect("状态轮询必须调 get_agent");
+        assert_eq!(
+            body.matches("sleep(").count(),
+            2,
+            "循环体里只能有两处 sleep：隐藏分支 1 + 循环尾 1"
+        );
+        let last_sleep_at = body.rfind("sleep(").expect("循环尾必须有 sleep");
+        assert!(
+            last_sleep_at > get_agent_at,
+            "循环尾 sleep 必须在首条 get_agent 之后（否则首拍又要等 5s）"
+        );
+        assert!(
+            body[last_sleep_at..].contains("from_secs(MESSAGE_POLL_SECS)"),
+            "循环尾 sleep 必须用 MESSAGE_POLL_SECS（周期仍 5s）"
+        );
+        assert!(
+            body.contains("if panel_open() && poll_count.is_multiple_of(6) {"),
+            "stats_poll_tick 仍须每 6 拍（30s）推进一次"
+        );
+        assert!(
+            body.contains("stats_poll_tick.set(stats_poll_tick() + 1);"),
+            "stats_poll_tick 递增必须保留"
+        );
+        assert!(
+            body.find("if panel_open() && poll_count.is_multiple_of(6) {")
+                .unwrap()
+                < last_sleep_at,
+            "统计节拍判定在循环尾 sleep 之前（与改动前顺序一致）"
+        );
+    }
+
+    /// 非目标守卫：上方 SSE 兜底轮询循环的 sleep 仍在循环头（不得一起挪）。
+    #[test]
+    fn sse_fallback_loop_keeps_sleep_at_loop_head() {
+        let src = code_region();
+        let sse_start = src
+            .find("// SSE 兜底轮询")
+            .expect("SSE 兜底轮询注释必须存在");
+        let sse_end = src
+            .find("let mut poll_count = 0u64;")
+            .expect("poll_count 锚点必须存在");
+        let sse = &src[sse_start..sse_end];
+        let sleep_at = sse.find("sleep(").expect("SSE 兜底轮询必须有 sleep");
+        let hidden_at = sse
+            .find("if page_hidden() {")
+            .expect("SSE 兜底轮询保留 page_hidden 守卫");
+        let poll_at = sse
+            .find("poll_new_messages(common::api")
+            .expect("SSE 兜底轮询必须调 poll_new_messages");
+        assert!(
+            sleep_at < hidden_at && hidden_at < poll_at,
+            "SSE 兜底轮询的 sleep 仍在循环头（本单不动它）"
+        );
     }
 }

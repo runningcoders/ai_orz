@@ -72,6 +72,7 @@ source_files:
 | components/mod.rs 6 层导出 | 组件聚合 | pub use button::Button; pub use modal::Modal; pub use stats::StatsSummary; pub use charts::LineChart; pub use chat::{MessageBubble, ChatSidePanel}; pub use graph_canvas::GraphCanvas；顺序严格按依赖层排列 | `见 pub use 顺序` |
 | utils/time.rs 等 5 子模块 | 纯函数工具 | `format_timestamp(ts: i64) -> String` 相对时间 "3分钟前" / 绝对 "2026-07-12 09:30"；`truncate_markdown(text, 200)` 中文截断 + 加省略号；`status_label(TaskStatus::Running)` → `<span class="badge badge-info">运行中</span>` | 见 utils/mod.rs pub use |
 | utils/local_store.rs localStorage 组件层 | 持久化唯一出口 | `KEY_PREFIX` + `keys`/`legacy` 常量 + `get_json`/`set_json`/`remove`（`Versioned` 包装）+ `get_json_with_legacy`/`get_string_with_legacy` 存量迁移 + `UnreadBadges`；消费方 config/auth/hooks/chat | `frontend/src/utils/local_store.rs#L1-L270` |
+| utils/clipboard.rs 剪贴板复制唯一实现 | 浏览器 API 边界守卫 | `CopyOutcome{Ok,Unavailable,Failed}` 三态；`copy_text(content, on_done)` 三层防线：`window.is_secure_context()` 短路 → `js_sys::Reflect::get` 探测 `navigator.clipboard`（不直调 web-sys 非 catch getter）→ `js_sys::Function::call1` 调 `writeText`；消费方 5 处 `copy_to_clipboard`（rich_message / organization/info / system/backup / hr/skill_detail / finance/identity_wechat）；`utils::has_active_text_selection()` 供「拖选松手不弹窗不抢焦点」判据 | `frontend/src/utils/clipboard.rs#L1-L221` |
 
 **章节来源**
 - [pages/mod.rs:L61-L163](frontend/src/pages/mod.rs#L61-L163)
