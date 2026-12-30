@@ -53,11 +53,11 @@ const SIDEBAR_PROJECT_PAGE_SIZE: usize = 20;
 /// `data-mention-kind="artifact" data-mention-id="..."` 的 `<span>`；Dioxus 不为
 /// 注入 HTML 建 VNode，故在最外层消息列表容器做事件委托（与文档中心
 /// `pages/system/docs.rs` 对 `a.doc-link-internal` 的处理同一范式）。
-/// 3s 轮询写入 `target_agent_info` 的「真变化」判据。
+/// 5s 轮询写入 `target_agent_info` 的「真变化」判据。
 ///
 /// ⚠️ `Signal::set` 不做相等去重：无条件 set 会让每条 `ChatMessageRow`
 ///（它 `scene.target_agent_info.read()` 取 agent_status）/ `ChatAgentStatusBubble`
-/// / `ChatSidePanel` 每 3s 整片 mark_dirty 重渲染 —— 用户「像一直在刷新」。
+/// / `ChatSidePanel` 每 5s 整片 mark_dirty 重渲染 —— 用户「像一直在刷新」。
 /// `GetAgentResponse` 没有 `PartialEq`（common 契约本轮不改），故按整对象 JSON
 /// 比较（serde 序列化字段无遗漏；`skip_serializing_if` 只省略 None 字段，同形响应
 /// 序列化结果稳定）。任一字段变化都判 changed；序列化失败保守返回 false。
@@ -205,7 +205,7 @@ fn project_item_from_detail(detail: &GetProjectResponse) -> ListProjectsResponse
 /// 对话页「现场」快照句柄：页面壳只创建、不 `.read()`。
 ///
 /// 与工作台 `dock::SceneSnapshots` 同一范式 —— 谁读谁重渲染，
-/// 页面壳持有句柄不会因此订阅 3s 轮询。
+/// 页面壳持有句柄不会因此订阅 5s 轮询。
 #[derive(Clone, Copy, PartialEq)]
 struct ChatSceneSignals {
     agent_state: Signal<i32>,
@@ -214,9 +214,9 @@ struct ChatSceneSignals {
     target_agent_info: Signal<Option<GetAgentResponse>>,
 }
 
-/// 置底 Agent 状态气泡：独占 3s 轮询的现场 signal。
+/// 置底 Agent 状态气泡：独占 5s 轮询的现场 signal。
 ///
-/// ⚠️ 这些 signal 一旦在消息列表组件的渲染作用域里读取，轮询每 3s
+/// ⚠️ 这些 signal 一旦在消息列表组件的渲染作用域里读取，轮询每 5s
 /// 就会让整块消息区重渲染；独立组件把重渲染半径收敛到气泡本身。
 #[component]
 fn ChatAgentStatusBubble(
@@ -274,7 +274,7 @@ fn ChatAgentStatusBubble(
 }
 
 /// 单条消息：引用解析 / 状态环这类现场读取下沉到这里，
-/// 3s 轮询只重渲染当前消息项，不波及滚动容器。
+/// 5s 轮询只重渲染当前消息项，不波及滚动容器。
 #[component]
 fn ChatMessageRow(
     msg: MessageListItem,
@@ -320,7 +320,7 @@ fn ChatMessageRow(
 
 /// 对话页消息列表：两个对话分支（项目 / 默认）共用的唯一实现。
 ///
-/// ⚠️ 本组件只订阅消息、加载态与滚动态；3s Agent 轮询、SSE 计数、
+/// ⚠️ 本组件只订阅消息、加载态与滚动态；5s Agent 轮询、SSE 计数、
 /// 30s 统计节拍全部留在页面壳 / 各自子组件里，不进入本组件的渲染作用域。
 /// 与工作台 `dock::ChatMessageList` 同一隔离范式。
 #[component]
@@ -570,7 +570,7 @@ pub fn MessageChat(project: Option<String>) -> Element {
     let mut refresh_tick = use_signal(|| 0u64);
     // 问题二：会话未读角标（仅 Text 消息计入；默认对话计入；持久化走组件层 ai_orz:unread_badges）
     let mut unread_badges = use_signal(local_store::load_unread_badges);
-    // 统计周期刷新计数器：由下方 3s 轮询循环每 10 拍（30s，对齐后端统计落盘节奏）递增一次，
+    // 统计周期刷新计数器：由下方 5s 轮询循环每 6 拍（30s，对齐后端统计落盘节奏）递增一次，
     // 单独成信号以便只命中 Agent 统计 Tab，不牵动项目总览等 Tab 的事件驱动语义。
     let mut stats_poll_tick = use_signal(|| 0u64);
 
@@ -933,7 +933,7 @@ pub fn MessageChat(project: Option<String>) -> Element {
     });
 
     // 滚动恢复已下沉到 ChatMessageList：依赖里不再有 agent_state，
-    // 避免 3s 轮询每次 set 都强制滚底、打断上翻阅读。
+    // 避免 5s 轮询每次 set 都强制滚底、打断上翻阅读。
 
     // URL 单一事实源：路由 query 解析出的 project prop 回流进 selected_project 镜像。
     // 写入侧（选中会话 / 默认对话 / 新建项目）只做 navigator.replace（会话切换属
@@ -980,7 +980,7 @@ pub fn MessageChat(project: Option<String>) -> Element {
     // 只有库里那条，SSE 又只推给收件人。
     //
     // ⚠️ 只起一个循环：闭包体不读 signal，异步块里读的不进 `use_effect` 依赖表
-    //    （同下方 3s 状态轮询的写法），否则每拍会再 spawn 一个循环。
+    //    （同下方 5s 状态轮询的写法），否则每拍会再 spawn 一个循环。
     use_effect(move || {
         spawn(async move {
             loop {
@@ -1044,16 +1044,21 @@ pub fn MessageChat(project: Option<String>) -> Element {
         });
     });
 
-    // 轮询当前会话目标 Agent 的运行时状态（3s 周期），驱动置底状态气泡实时刷新。
+    // 轮询当前会话目标 Agent 的运行时状态（与消息兜底轮询同周期，5s），驱动置底状态气泡实时刷新。
     // 目标直接读 target_agent_id（项目对话 = 项目 owner，默认对话 = 前台 Agent），
     // 与右侧信息面板 Agent 页同源；无法定位时归零。
     // spawn 的 future 绑定组件 scope，页面卸载时自动取消。
     use_effect(move || {
         spawn(async move {
-            // 统计周期刷新：每 10 拍（30s）递增一次 stats_poll_tick，
+            // 统计周期刷新：每 6 拍（30s）递增一次 stats_poll_tick，
             // Agent 统计 Tab 借既有 tick→防抖→load_stats 管道获得周期刷新，无需第二个循环
             let mut poll_count = 0u64;
             loop {
+                gloo_timers::future::sleep(std::time::Duration::from_secs(MESSAGE_POLL_SECS)).await;
+                // 后台标签页零请求：与上方消息兜底轮询同口径，切回来下一拍自然恢复
+                if page_hidden() {
+                    continue;
+                }
                 // 目标 Agent 统一由 target_agent_id 解析（项目 owner / 前台 Agent），
                 // 与右侧信息面板 Agent 页共用同一来源，两处不再各自解析
                 let target = target_agent_id();
@@ -1068,7 +1073,7 @@ pub fn MessageChat(project: Option<String>) -> Element {
                             // 思考状态跨会话污染修复（任务 01a11b5b，方案 B）：状态与
                             // 归属成对写入，消费点据此过滤跨会话旧状态。
                             // ⚠️ Signal::set 不做相等去重：只在真变化时写，
-                            // 避免 3s 轮询把整页（含消息列表 props）一起唤醒。
+                            // 避免 5s 轮询把整页（含消息列表 props）一起唤醒。
                             if *agent_state.peek() != resp.runtime_state {
                                 agent_state.set(resp.runtime_state);
                             }
@@ -1076,7 +1081,7 @@ pub fn MessageChat(project: Option<String>) -> Element {
                                 agent_state_owner.set(Some(id));
                             }
                             // ⚠️ Signal::set 不做相等去重：target_agent_info 必须
-                            // 「真变化才写」，否则 3s 轮询把每条 ChatMessageRow
+                            // 「真变化才写」，否则 5s 轮询把每条 ChatMessageRow
                             //（读它取 agent_status）一起整片重渲染。
                             let cur_json = target_agent_info
                                 .peek()
@@ -1100,10 +1105,9 @@ pub fn MessageChat(project: Option<String>) -> Element {
                 poll_count += 1;
                 // 侧栏收起时不推进统计节拍：面板隐藏时没有任何组件消费这个 tick，
                 // 推进只会白白触发一次侧栏重渲染（侧栏组件在 hidden 容器里仍挂载）
-                if panel_open() && poll_count.is_multiple_of(10) {
+                if panel_open() && poll_count.is_multiple_of(6) {
                     stats_poll_tick.set(stats_poll_tick() + 1);
                 }
-                gloo_timers::future::sleep(std::time::Duration::from_secs(3)).await;
             }
         });
     });
@@ -1416,7 +1420,7 @@ pub fn MessageChat(project: Option<String>) -> Element {
         retry(());
     });
 
-    // 停止思考成功后的乐观回写：runtime_state 是 3s 周期轮询的，不立刻归零的话
+    // 停止思考成功后的乐观回写：runtime_state 是 5s 周期轮询的，不立刻归零的话
     // 按钮要等最多一拍才消失，用户会以为没点中而连点。顺带清掉「等待回复」标记 ——
     // Agent 已被叫停，这一轮不会再有回复送达。
     // EventHandler 是 Copy，下面两个对话分支（项目 / 默认）可各自传一份。
@@ -1425,7 +1429,7 @@ pub fn MessageChat(project: Option<String>) -> Element {
         is_typing.set(false);
     });
 
-    // 现场句柄：页面壳只创建、不 `.read()`。3s 轮询写入只重渲染
+    // 现场句柄：页面壳只创建、不 `.read()`。5s 轮询写入只重渲染
     // ChatAgentStatusBubble / ChatMessageRow，不会重建消息列表 DOM。
     let scene = ChatSceneSignals {
         agent_state,
@@ -2082,7 +2086,7 @@ fn ChatProjectSidebar(
 ///
 /// 思考状态跨会话污染修复（任务 01a11b5b，排查 01a11b41，方案 B）：
 /// `owner_matches` = 状态归属 Agent 与当前会话目标 Agent 一致。切换会话后
-/// agent_state/is_typing 仍是旧会话的残留值（3s 轮询兜底前一拍），归属不匹配
+/// agent_state/is_typing 仍是旧会话的残留值（5s 轮询兜底前一拍），归属不匹配
 /// 即返回 None —— 根治置底气泡误挂旧 Agent 状态（含「正在等待回复…」变体）。
 fn agent_status_line(
     awaiting_reply: bool,
@@ -2539,7 +2543,7 @@ mod agent_info_write_guard_tests {
             .unwrap_or("")
     }
 
-    /// 症状② 正例：同一个响应（同值）不得重写 target_agent_info（否则 3s 轮询
+    /// 症状② 正例：同一个响应（同值）不得重写 target_agent_info（否则 5s 轮询
     /// 每拍唤醒全部 ChatMessageRow）。
     #[test]
     fn same_agent_info_does_not_rewrite_signal() {

@@ -84,8 +84,8 @@ const REFRESH_DEBOUNCE_MS: u64 = 2000;
 /// Agent 详情「工具 / 思考」子 Tab 的「接近实时」轮询周期（秒）
 ///
 /// 这两个子 Tab 的数据源（工具调用记录、`think_trace` JSONL）没有 SSE 推送，只能拉；
-/// 但也不必跟 chat 主链路的 3s 诊断轮询同频：一道思考通常十几秒才落一轮，
-/// 工具调用也只在真正调用时才有新行，取 6s（主链路两拍）已足够「接近实时」，
+/// 但也不必跟 chat 主链路的 5s 诊断轮询同频：一道思考通常十几秒才落一轮，
+/// 工具调用也只在真正调用时才有新行，取 6s（略慢于主链路 5s 一拍）已足够「接近实时」，
 /// 请求量仍是一个 Tab 每 6s 一次分页查询。叠加各 Tab 自带的 2s 防抖后实际约 8s 一刷。
 const LIVE_REFRESH_SECS: u64 = 6;
 
@@ -244,13 +244,13 @@ fn group_by_task<'a>(arts: &[&'a ArtifactDetail]) -> Vec<(String, Vec<&'a Artifa
 ///   普通 prop 非响应式，切换项目后 effect 不会重跑（面板会永远转圈）
 /// - `target_agent_id`：当前会话目标 Agent ID，由 chat 页统一解析（项目会话 = 项目
 ///   owner，默认对话 = 前台 Agent）。默认对话用它作为「全部 Agent」列表的置顶项
-///   （与 3s 轮询同源，避免「展示 A、刷新 B」错位）；项目模式由项目的 owner 置顶
+///   （与 5s 轮询同源，避免「展示 A、刷新 B」错位）；项目模式由项目的 owner 置顶
 /// - `agent_info`：主链路轮询共享的 Agent 详情，Agent Tab 优先消费（id 匹配时零请求）
 /// - `refresh_tick`：SSE 消息计数器，变化时防抖 2s 后自动刷新项目数据。
 ///   同样必须以 Signal 传入才能驱动 use_effect 重跑
 /// - `visible`：侧栏是否展开。面板收起时外层 div 只是 `hidden`、组件仍挂载，
 ///   本组件据此冻结下发给各 Tab 的刷新计数 —— 看不见的面板一次请求都不该发
-/// - `stats_poll_tick`：统计周期刷新计数器（chat 页 3s 轮询每 30s 递增），
+/// - `stats_poll_tick`：统计周期刷新计数器（chat 页 5s 轮询每 30s 递增），
 ///   仅叠加进 Agent 统计 Tab 的刷新驱动，静默期统计不再停摆
 /// - `on_close`：收起面板回调
 #[component]
@@ -267,7 +267,7 @@ pub fn ChatSidePanel(
     /// 默认对话 = 前台 Agent）。
     ///
     /// 默认对话模式把它作为 Agent 列表的置顶项，不再自行从项目详情 / reception
-    /// 里各取一份 ——「面板展示的 Agent」与「3s 轮询刷新的 Agent」必须是同一个，
+    /// 里各取一份 ——「面板展示的 Agent」与「5s 轮询刷新的 Agent」必须是同一个，
     /// 否则会出现展示 A 的身份、刷新 B 的状态这种错位。
     target_agent_id: Signal<Option<String>>,
 ) -> Element {
@@ -483,7 +483,7 @@ pub fn ChatSidePanel(
     // Agent 详情的工具 / 思考子页」时推进（闸门 = 共享信号 `agent_subview_live`）。
     //
     // 为什么不复用 SSE tick：这两个子 Tab 的数据变化本就不产生会话消息（工具调用与思考
-    // 轮次都是旁路写库/写文件），SSE tick 永远等不到它们；也不复用 chat 主链路的 3s
+    // 轮次都是旁路写库/写文件），SSE tick 永远等不到它们；也不复用 chat 主链路的 5s
     // 循环 —— 那是给置底状态气泡用的，对这两份数据太浪费。故保留这一条低频循环。
     // 撤掉顶级「工具 / 思考」Tab 后判据从「顶级 Tab ∈ {工具,思考}」变成「在 Agent 详情
     // ∧ 子 Tab ∈ {工具,思考}」，由 Agent 详情子 Tab 置位闸门。
@@ -493,7 +493,7 @@ pub fn ChatSidePanel(
     // ⚠️ 这个 effect 只起**一个**循环：`use_effect` 的依赖在同步执行的闭包体里建立，
     //    `spawn` 内异步读取的 `visible()` / `agent_subview_live()` 不进依赖表，
     //    因此 `live_tick.set` 不会反过来重跑本 effect 再 spawn 一个循环（否则每 6s 翻倍）。
-    //    与 chat 页 3s 主轮询同写法，改这里前先确认 Dioxus 仍保持该语义。
+    //    与 chat 页 5s 主轮询同写法，改这里前先确认 Dioxus 仍保持该语义。
     let mut live_tick = use_signal(|| 0u64);
     use_effect(move || {
         spawn(async move {
@@ -1414,8 +1414,8 @@ pub(crate) fn AgentInfoTab(
     // ⚠️ `agent_id` 是普通 prop，`use_effect` 不订阅它 —— 必须用 `use_reactive`
     // 显式声明，否则从项目内 Agent 列表切到另一个 Agent 详情时会继续展示上一个的数据
     use_effect(use_reactive(&agent_id, move |aid: String| {
-        // peek 而非读取：chat 主链路每 3s 重写 shared_info，若在这里订阅，看非 owner
-        // Agent 时会被它的高频更新带着每 3s 重发一次自身请求
+        // peek 而非读取：chat 主链路每 5s 重写 shared_info，若在这里订阅，看非 owner
+        // Agent 时会被它的高频更新带着每 5s 重发一次自身请求
         let shared = shared_info.peek();
         if shared.as_ref().is_some_and(|a| a.id == aid) {
             return;
@@ -1475,7 +1475,7 @@ pub(crate) fn AgentInfoTab(
             let pair = match get_agent(req).await {
                 Ok(a) => {
                     // 顺带用这次响应刷新详情本身：非 owner 的 Agent（项目内其它成员）吃不到
-                    // chat 主链路的 3s 共享轮询，状态徽章只有靠这一次才能动，
+                    // chat 主链路的 5s 共享轮询，状态徽章只有靠这一次才能动，
                     // 否则会一直停在「点开那一刻」的运行时状态
                     agent.set(Some(a.clone()));
                     Some((
