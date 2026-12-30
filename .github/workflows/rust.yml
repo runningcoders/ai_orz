@@ -5,6 +5,8 @@ on:
     branches: [ "main" ]
   pull_request:
     branches: [ "main" ]
+  # 手动触发：仅用于按需跑一次覆盖率（coverage job 已摘出自动触发）
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
@@ -222,6 +224,11 @@ jobs:
   coverage:
     runs-on: ubuntu-latest
     needs: lint
+    # 仅手动 workflow_dispatch 触发：instrumented 全量编译 ~18min 且 runner 会在
+    # instrument-compile 阶段被 shutdown（exit 143），fail-under gate 从未真正执行；
+    # 它也不在 required_status_checks（fmt/lint/backend/frontend）里，常红只稀释 CI 信号。
+    # 保留 job 定义以便按需手动跑/将来从 workflow_dispatch 接回自动触发。
+    if: github.event_name == 'workflow_dispatch'
     env:
       # 覆盖率红线差异化：push main = 45，PR = 38
       FAIL_UNDER: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 45 || 38 }}
