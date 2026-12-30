@@ -212,7 +212,8 @@ pub(crate) async fn send_chat_request(
 pub(crate) enum StreamEnd {
     Done(StreamAccumulator),
     Cancelled,
-    Timeout,
+    /// 空闲超时：携带**实测空闲时长**（最后一次收到字节到判定超时），供超时现场留痕
+    Timeout(Duration),
     Failed(common::error::Error),
 }
 
@@ -547,15 +548,20 @@ where
     match consume_think_stream_with(stream, idle_timeout, None, &mut |_, _, _| {}).await {
         StreamEnd::Done(acc) => Ok(acc),
         StreamEnd::Cancelled => Err(err!(Conflict, "神经通路已取消")),
-        StreamEnd::Timeout => Err(err!(
+        StreamEnd::Timeout(idle) => Err(err!(
             Internal,
-            "chat completions stream idle timeout: no data for {idle_timeout:?}"
+            "chat completions stream idle timeout: no data for {idle_timeout:?} (measured idle {idle:?})"
         )),
         StreamEnd::Failed(e) => Err(e),
     }
 }
 
 /// 带取消监听与增量回调的 SSE 消费（神经通路协议入口）
+///
+/// **空闲判定的唯一执行点**（中枢层不再自设 idle 看门狗）：这里的 `idle_timeout`
+/// 包住的是 `stream.next()`（相邻 chunk 间隔），任何字节到达都会续命 —— 含 content /
+/// reasoning 均空、只有 `tool_calls[].function.arguments` 分片的 chunk。协议层不按
+/// 「上层收到多少信号」计时，因此长工具参数流与 non_stream 都不会被误杀。
 pub(crate) async fn consume_think_stream_with<S, B>(
     stream: S,
     idle_timeout: Duration,
@@ -569,6 +575,9 @@ where
     let mut stream = Box::pin(stream);
     let mut acc = StreamAccumulator::default();
     let mut buf: Vec<u8> = Vec::new();
+    // 最后一次收到字节（任意 chunk，含只有 tool_calls arguments 分片的 chunk）的时刻：
+    // 空闲判定看的是「流有没有在动」，不是「有没有 content」——所以在这里重置而不是在 on_chunk 里
+    let mut last_activity = std::time::Instant::now();
     'stream: loop {
         let chunk = tokio::select! {
             biased;
@@ -585,13 +594,14 @@ where
             }
             next = tokio::time::timeout(idle_timeout, stream.next()) => match next {
                 Ok(None) => break,
-                Err(_) => return StreamEnd::Timeout,
+                Err(_) => return StreamEnd::Timeout(last_activity.elapsed()),
                 Ok(Some(item)) => match item {
                     Ok(item) => item,
                     Err(e) => return StreamEnd::Failed(transport_error("chat completions stream", e)),
                 },
             }
         };
+        last_activity = std::time::Instant::now();
         buf.extend_from_slice(chunk.as_ref());
         while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
             let line_bytes: Vec<u8> = buf.drain(..=pos).collect();

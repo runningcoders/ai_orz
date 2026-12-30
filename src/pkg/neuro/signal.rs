@@ -10,7 +10,7 @@ use crate::models::cortex_types::{
 };
 use common::error::Error;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// 上行控制信号（上层 → 协议层）
 #[derive(Debug, Clone)]
@@ -51,6 +51,72 @@ impl SignalKind {
     pub fn is_terminal(self) -> bool {
         matches!(self, Self::Completed | Self::Failed)
     }
+
+    /// 稳定文案（超时现场 / 日志用，不随 Debug 格式漂移）
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Started => "Started",
+            Self::Delta => "Delta",
+            Self::ToolCall => "ToolCall",
+            Self::Completed => "Completed",
+            Self::Failed => "Failed",
+        }
+    }
+}
+
+/// 超时判定的来源：空闲判定收归协议层单点后，中枢侧不再构造 `Center`
+/// （保留该变体，让历史现场与「来源不明」在日志里可区分）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimeoutSource {
+    /// 协议层空闲看门狗（SSE 相邻 chunk 间隔，`consume_think_stream_with`）——现唯一生效的判定点
+    Protocol,
+    /// 中枢侧（已废弃：中枢不再自设 idle，不再构造）
+    Center,
+}
+
+impl TimeoutSource {
+    /// 稳定文案（日志 / 用户可见 Display 用）
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Protocol => "协议层",
+            Self::Center => "中枢侧",
+        }
+    }
+}
+
+impl std::fmt::Display for TimeoutSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// 超时现场：让「神经通路超时」可追查（实际空闲多久 / 最后信号 / 来源 / provider / model）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimeoutInfo {
+    /// 实际空闲时长（协议层实测：从最后一次收到数据到判定超时）
+    pub idle: Duration,
+    /// 判定来源
+    pub source: TimeoutSource,
+    /// 最后一条已发出的非终态信号（无则 `None`）
+    pub last_signal: Option<SignalKind>,
+    /// 模型提供商 id（未知则 `None`）
+    pub provider_id: Option<String>,
+    /// 模型名（未知则 `None`）
+    pub model: Option<String>,
+}
+
+impl std::fmt::Display for TimeoutInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "来源：{}，空闲 {}ms，最后信号：{}，provider={}，model={}",
+            self.source.as_str(),
+            self.idle.as_millis(),
+            self.last_signal.map(SignalKind::as_str).unwrap_or("无"),
+            self.provider_id.as_deref().unwrap_or("未知"),
+            self.model.as_deref().unwrap_or("未知"),
+        )
+    }
 }
 
 /// 失败分类：让上层区分「主动取消」与「模型/传输故障」
@@ -58,8 +124,8 @@ impl SignalKind {
 pub enum NeuralFailure {
     /// 上层主动取消，不应触发失败重试 / nack 重投
     Cancelled,
-    /// 空闲超时或总时长超时
-    Timeout,
+    /// 空闲超时（带现场：实际空闲时长 / 最后信号 / 来源 / provider / model）
+    Timeout(TimeoutInfo),
     /// 流未留下终止证据或被 `max_tokens` 截断
     Truncated(String),
     /// 其它协议 / 传输错误
@@ -70,7 +136,8 @@ impl std::fmt::Display for NeuralFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Cancelled => write!(f, "神经通路已取消"),
-            Self::Timeout => write!(f, "神经通路超时"),
+            // 用户可见文案保持「神经通路超时」关键词，后面带现场（来源/空闲/最后信号/provider/model）
+            Self::Timeout(info) => write!(f, "神经通路超时（{info}）"),
             Self::Truncated(reason) => write!(f, "神经通路流截断: {reason}"),
             Self::Error(e) => write!(f, "{}", e.msg),
         }

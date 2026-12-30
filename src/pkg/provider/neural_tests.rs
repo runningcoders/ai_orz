@@ -1,12 +1,14 @@
 use super::*;
-use crate::models::cortex_types::ModelCallOptions;
+use crate::models::cortex_types::{ModelCallOptions, ThinkResult};
 use crate::models::model_provider::ModelProviderPo;
-use crate::pkg::neuro::{NeuralCenter, NeuralControl, NeuralFailure, NeuralSignal, SignalKind};
+use crate::pkg::neuro::{
+    NeuralCenter, NeuralControl, NeuralFailure, NeuralSignal, SignalKind, TimeoutSource,
+};
 use crate::pkg::provider::openai;
 use crate::pkg::request_context_test_support::new_test_ctx;
 use common::enums::{ModelCapability, ModelProviderStatus, ProviderType};
 use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::time::{Duration, Instant};
 
 fn test_ctx() -> RequestContext {
@@ -43,6 +45,111 @@ fn start_control() -> NeuralControl {
         tools: Vec::new(),
         options: ModelCallOptions::default(),
     }
+}
+
+fn provider_with_config(base_url: String, config: &str) -> ModelProviderPo {
+    ModelProviderPo {
+        config: config.into(),
+        ..provider(base_url)
+    }
+}
+
+/// 读完一个 HTTP 请求的头部（到 `\r\n\r\n` 为止）
+fn read_request_head(stream: &mut TcpStream) {
+    let mut buf = [0u8; 4096];
+    let mut seen: Vec<u8> = Vec::new();
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                seen.extend_from_slice(&buf[..n]);
+                if seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// 按脚本分块写 SSE 的本地服务：每个 `(chunk, delay)` 先等 delay 再写 chunk。
+fn spawn_scripted_sse_server(
+    chunks: Vec<(String, Duration)>,
+) -> (String, std::thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = std::thread::spawn(move || {
+        let Ok((mut stream, _)) = listener.accept() else {
+            return;
+        };
+        read_request_head(&mut stream);
+        let _ = stream.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+        );
+        let _ = stream.flush();
+        for (chunk, delay) in chunks {
+            if !delay.is_zero() {
+                std::thread::sleep(delay);
+            }
+            if stream.write_all(chunk.as_bytes()).is_err() {
+                break;
+            }
+            let _ = stream.flush();
+        }
+    });
+    (format!("http://{addr}"), handle)
+}
+
+/// 延迟 delay 后才回一次性 JSON 响应的本地服务（non_stream 路径用）
+fn spawn_delayed_json_server(
+    body: String,
+    delay: Duration,
+) -> (String, std::thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = std::thread::spawn(move || {
+        let Ok((mut stream, _)) = listener.accept() else {
+            return;
+        };
+        read_request_head(&mut stream);
+        std::thread::sleep(delay);
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = stream.write_all(response.as_bytes());
+        let _ = stream.flush();
+    });
+    (format!("http://{addr}"), handle)
+}
+
+/// 回响应头后不再发任何字节的本地服务（触发协议层空闲超时）
+fn spawn_stalled_sse_server() -> (String, std::thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = std::thread::spawn(move || {
+        let Ok((mut stream, _)) = listener.accept() else {
+            return;
+        };
+        read_request_head(&mut stream);
+        let _ = stream.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+        );
+        let _ = stream.flush();
+        // 挂住不回字节：让协议层 idle 计时到点（客户端超时后会自行断开）
+        std::thread::sleep(Duration::from_millis(300));
+    });
+    (format!("http://{addr}"), handle)
+}
+
+/// 一段只含 tool_calls arguments 分片的 SSE data 行（无 content / reasoning）
+fn arguments_only_chunk(fragment: &str) -> String {
+    let payload = serde_json::json!({
+        "choices": [{
+            "delta": {"tool_calls": [{"index": 0, "function": {"arguments": fragment}}]}
+        }]
+    });
+    format!("data: {payload}\n\n")
 }
 
 /// 起一个一次性本地 SSE 服务，返回 base_url
@@ -260,4 +367,136 @@ async fn cancel_during_waiting_headers_stops_early() {
         "等待响应头期间取消未及时生效: {:?}",
         cancel_at.elapsed()
     );
+}
+
+#[tokio::test]
+async fn long_tool_call_arguments_stream_within_idle_is_not_timeout() {
+    // 8 个 arguments 分片 chunk（content / reasoning 均空）每 20ms 一个，
+    // 总时长 ~220ms 远大于 idle 60ms：只要「流在动」就不得被空闲判定杀掉。
+    let mut chunks: Vec<(String, Duration)> = Vec::new();
+    let first = serde_json::json!({
+        "choices": [{"delta": {"tool_calls": [{
+            "index": 0,
+            "id": "call_1",
+            "function": {"name": "write_file", "arguments": "{\"path\":\"a.txt\",\"content\":\""}
+        }]}}]
+    });
+    chunks.push((format!("data: {first}\n\n"), Duration::ZERO));
+    for _ in 0..8 {
+        chunks.push((arguments_only_chunk("x"), Duration::from_millis(20)));
+    }
+    chunks.push((arguments_only_chunk("\"}"), Duration::from_millis(20)));
+    let finish = serde_json::json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]});
+    chunks.push((format!("data: {finish}\n\n"), Duration::from_millis(20)));
+    chunks.push(("data: [DONE]\n\n".to_string(), Duration::from_millis(20)));
+
+    let (base_url, server) = spawn_scripted_sse_server(chunks);
+    let p = provider(base_url);
+    let (center, executor) = NeuralCenter::new();
+    let control_tx = center.control_sender();
+    let worker = tokio::spawn(async move {
+        call_chat_completions_channel_with_idle(
+            test_ctx(),
+            &client(),
+            &p,
+            executor,
+            Duration::from_millis(60),
+        )
+        .await;
+    });
+    control_tx.send(start_control()).await.unwrap();
+    let started = Instant::now();
+    let result = center.run().await.expect("长 tool_call 参数分片流不得超时");
+    let elapsed = started.elapsed();
+    worker.await.unwrap();
+    server.join().unwrap();
+
+    assert!(
+        elapsed >= Duration::from_millis(150),
+        "用例有效性：总时长须明显超过 idle，实际 {elapsed:?}"
+    );
+    match result {
+        ThinkResult::ToolCall { tool_calls, .. } => {
+            assert_eq!(tool_calls.len(), 1);
+            assert_eq!(tool_calls[0].name, "write_file");
+            assert_eq!(tool_calls[0].arguments["content"], "xxxxxxxx");
+        }
+        other => panic!("应得到 ToolCall，实际 {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn non_stream_wait_longer_than_idle_is_not_killed() {
+    // non_stream：响应延迟 200ms 才回（> idle 60ms），不得被任何空闲判定杀掉
+    let body = r#"{"choices":[{"message":{"content":"slow but fine"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#.to_string();
+    let (base_url, server) = spawn_delayed_json_server(body, Duration::from_millis(200));
+    let p = provider_with_config(base_url, r#"{"access_mode":"non_stream"}"#);
+    let (center, executor) = NeuralCenter::new();
+    let control_tx = center.control_sender();
+    let worker = tokio::spawn(async move {
+        call_chat_completions_channel_with_idle(
+            test_ctx(),
+            &client(),
+            &p,
+            executor,
+            Duration::from_millis(60),
+        )
+        .await;
+    });
+    control_tx.send(start_control()).await.unwrap();
+    let started = Instant::now();
+    let result = center.run().await.expect("non_stream 不得被空闲判定杀掉");
+    let elapsed = started.elapsed();
+    worker.await.unwrap();
+    server.join().unwrap();
+
+    assert!(
+        elapsed >= Duration::from_millis(180),
+        "用例有效性：等待须明显超过 idle，实际 {elapsed:?}"
+    );
+    assert!(
+        matches!(result, ThinkResult::Final { ref content, .. } if content == "slow but fine"),
+        "应得到 Final(\"slow but fine\")"
+    );
+}
+
+#[tokio::test]
+async fn timeout_carries_observability_fields() {
+    // 服务端回响应头后不再发字节：协议层 idle 40ms 到点，携带超时现场
+    let (base_url, server) = spawn_stalled_sse_server();
+    let p = provider(base_url);
+    let (center, executor) = NeuralCenter::new();
+    let control_tx = center.control_sender();
+    let worker = tokio::spawn(async move {
+        call_chat_completions_channel_with_idle(
+            test_ctx(),
+            &client(),
+            &p,
+            executor,
+            Duration::from_millis(40),
+        )
+        .await;
+    });
+    control_tx.send(start_control()).await.unwrap();
+    let failure = center.run().await.expect_err("挂住的流必须超时");
+    worker.await.unwrap();
+    server.join().unwrap();
+
+    let NeuralFailure::Timeout(info) = &failure else {
+        panic!("应返回 Timeout，实际 {failure:?}");
+    };
+    assert_eq!(info.source, TimeoutSource::Protocol);
+    assert!(
+        info.idle >= Duration::from_millis(40),
+        "idle={:?}",
+        info.idle
+    );
+    assert_eq!(info.last_signal, Some(SignalKind::Started));
+    assert_eq!(info.provider_id.as_deref(), Some("prov_1"));
+    assert_eq!(info.model.as_deref(), Some("gpt-4o"));
+    let display = failure.to_string();
+    assert!(display.contains("神经通路超时"), "display: {display}");
+    assert!(display.contains("协议层"), "display: {display}");
+    assert!(display.contains("prov_1"), "display: {display}");
+    assert!(display.contains("gpt-4o"), "display: {display}");
 }

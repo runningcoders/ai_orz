@@ -1,6 +1,6 @@
 use super::*;
 use crate::models::cortex_types::{ChatMessage, ModelCallOptions, TokenUsage, ToolDescriptor};
-use crate::pkg::neuro::accept_start;
+use crate::pkg::neuro::{SignalKind, TimeoutInfo, TimeoutSource, accept_start};
 use crate::service::domain::runtime::soma::CancelToken;
 use crate::service::domain::runtime::soma_business::test_support::test_ctx;
 use async_trait::async_trait;
@@ -45,7 +45,15 @@ impl BrainChannel for FakeChannel {
                 signal_tx.emit_terminal(NeuralSignal::Failed(NeuralFailure::Cancelled));
             }
             Reply::Timeout => {
-                signal_tx.emit_terminal(NeuralSignal::Failed(NeuralFailure::Timeout));
+                signal_tx.emit_terminal(NeuralSignal::Failed(NeuralFailure::Timeout(
+                    TimeoutInfo {
+                        idle: Duration::from_millis(120_000),
+                        source: TimeoutSource::Protocol,
+                        last_signal: Some(SignalKind::Delta),
+                        provider_id: Some("prov_1".into()),
+                        model: Some("gpt-4o".into()),
+                    },
+                )));
             }
         }
     }

@@ -25,4 +25,6 @@ pub use center::NeuralCenter;
 pub use drive::{StartPayload, accept_start, complete_unary};
 pub use path::{NeuralControlRx, NeuralEndpoint, NeuralExecutor, NeuralPath, NeuralSignalTx};
 pub use router::{NeuralRouter, NeuralSubscription};
-pub use signal::{NeuralControl, NeuralFailure, NeuralSignal, SignalKind};
+pub use signal::{
+    NeuralControl, NeuralFailure, NeuralSignal, SignalKind, TimeoutInfo, TimeoutSource,
+};

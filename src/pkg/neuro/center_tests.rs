@@ -57,20 +57,23 @@ async fn cancel_propagates_through_executor_to_subscribers() {
     ));
 }
 
+/// 中枢不做空闲判定：长时间无信号（远超原 60s 档的示意量级）也不会被杀，
+/// 只要执行端最终回填终态就正常收敛 —— 空闲判定已收归协议层单点（见 center.rs 模块注释）。
 #[tokio::test]
-async fn idle_timeout_broadcasts_failed_and_sends_cancel() {
-    let (mut center, mut executor) = NeuralCenter::with_idle_timeout(Duration::from_millis(30));
+async fn center_waits_without_idle_until_terminal() {
+    let (mut center, mut executor) = NeuralCenter::new();
     let mut rx = center.subscribe(&[]);
-    let result = center.run().await;
-    assert!(matches!(result, Err(NeuralFailure::Timeout)));
-    assert!(matches!(
-        rx.recv().await,
-        Some(NeuralSignal::Failed(NeuralFailure::Timeout))
-    ));
-    assert!(matches!(
-        executor.recv_control().await,
-        Some(NeuralControl::Cancel)
-    ));
+    let worker = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        executor.emit(NeuralSignal::Completed(completed()));
+    });
+    let result = tokio::time::timeout(Duration::from_secs(2), center.run())
+        .await
+        .expect("中枢不应自行超时")
+        .expect("应正常完成");
+    worker.await.unwrap();
+    assert!(result.is_final());
+    assert!(matches!(rx.recv().await, Some(NeuralSignal::Completed(_))));
 }
 
 #[tokio::test]
@@ -88,7 +91,7 @@ async fn executor_early_close_broadcasts_truncated() {
 
 #[tokio::test]
 async fn slow_or_broken_subscriber_never_blocks_center_pump() {
-    let (mut center, mut executor) = NeuralCenter::with_capacity(4, Duration::from_secs(5));
+    let (mut center, mut executor) = NeuralCenter::with_capacity(4);
     // 容量 1 的坏订阅者：第二个 Started 会触发其熔断，但绝不能阻塞中枢
     let mut fused = center.subscribe_with_capacity(&[], 1);
     let mut healthy = center.subscribe(&[]);

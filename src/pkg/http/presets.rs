@@ -16,11 +16,20 @@ pub const LLM_TIMEOUT_MS: u64 = 120_000;
 /// LLM 推理调用超时
 pub const LLM_TIMEOUT: Duration = Duration::from_millis(LLM_TIMEOUT_MS);
 
-/// LLM 流式调用的**空闲超时**：相邻 SSE chunk 的最大间隔（60s）
+/// LLM 流式调用的**空闲超时**：相邻 SSE chunk 的最大间隔（120s）
 ///
-/// 流式模式下超时判定不再按请求总时长，而是按 chunk 间隔：只要 token
-/// 持续产出即视为正常，超过该阈值无任何新数据才判定流中断。
-pub const LLM_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// 流式模式下超时判定不再按请求总时长，而是按 chunk 间隔：只要**字节**持续到达
+/// 即视为正常（含 content / reasoning 均空、只有 `tool_calls[].function.arguments`
+/// 分片的 chunk），超过该阈值无任何新数据才判定流中断。
+///
+/// 取值与 [`LLM_TIMEOUT_MS`] 同档（120s），仍严格小于总时长硬上限
+/// [`LLM_STREAM_TOTAL_TIMEOUT`]（600s）；2026-12 由 60s 上调，给首包延迟
+/// （建连 + 排队 + TTFB + prefill）更宽的容忍档。
+///
+/// ⚠️ 这是空闲判定的**唯一**阈值（协议层 `consume_think_stream_with` 单点消费）：
+/// 中枢层不再自设 idle 看门狗 —— 在别处再引这个常量做第二个计时器 = 重新引入
+/// 2026-12「神经通路超时」双层看门狗回归。
+pub const LLM_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 /// LLM 流式调用的**总时长硬上限**：防服务端异常（如无限心跳）导致请求永不结束
 ///
 /// 取全局最大超时 [`MAX_TIMEOUT`]，由调用方逐请求覆盖客户端超时生效。
@@ -125,6 +134,10 @@ mod tests {
     fn llm_stream_timeouts_are_layered() {
         assert!(LLM_STREAM_IDLE_TIMEOUT < LLM_STREAM_TOTAL_TIMEOUT);
         assert_eq!(LLM_STREAM_TOTAL_TIMEOUT, MAX_TIMEOUT);
+        // 阈值定档：空闲与推理调用超时同档（120s），总时长仍为 600s 硬上限
+        assert_eq!(LLM_STREAM_IDLE_TIMEOUT, LLM_TIMEOUT);
+        assert_eq!(LLM_STREAM_IDLE_TIMEOUT, Duration::from_secs(120));
+        assert_eq!(LLM_STREAM_TOTAL_TIMEOUT, Duration::from_secs(600));
     }
 
     #[test]
