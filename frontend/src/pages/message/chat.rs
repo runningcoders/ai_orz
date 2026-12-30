@@ -1045,6 +1045,7 @@ pub fn MessageChat(project: Option<String>) -> Element {
     });
 
     // 轮询当前会话目标 Agent 的运行时状态（与消息兜底轮询同周期，5s），驱动置底状态气泡实时刷新。
+    // 首拍不等待：sleep 在循环尾，挂载后立即发第一条 get_agent。
     // 目标直接读 target_agent_id（项目对话 = 项目 owner，默认对话 = 前台 Agent），
     // 与右侧信息面板 Agent 页同源；无法定位时归零。
     // spawn 的 future 绑定组件 scope，页面卸载时自动取消。
@@ -1054,9 +1055,11 @@ pub fn MessageChat(project: Option<String>) -> Element {
             // Agent 统计 Tab 借既有 tick→防抖→load_stats 管道获得周期刷新，无需第二个循环
             let mut poll_count = 0u64;
             loop {
-                gloo_timers::future::sleep(std::time::Duration::from_secs(MESSAGE_POLL_SECS)).await;
-                // 后台标签页零请求：与上方消息兜底轮询同口径，切回来下一拍自然恢复
+                // 后台标签页零请求：与上方消息兜底轮询同口径，切回来下一拍自然恢复。
+                // 隐藏时也要睡满一个周期再进下一轮——只 `continue` 不 sleep 会忙等空转。
                 if page_hidden() {
+                    gloo_timers::future::sleep(std::time::Duration::from_secs(MESSAGE_POLL_SECS))
+                        .await;
                     continue;
                 }
                 // 目标 Agent 统一由 target_agent_id 解析（项目 owner / 前台 Agent），
@@ -1108,6 +1111,8 @@ pub fn MessageChat(project: Option<String>) -> Element {
                 if panel_open() && poll_count.is_multiple_of(6) {
                     stats_poll_tick.set(stats_poll_tick() + 1);
                 }
+                // 循环尾再睡：首拍立即 get_agent，之后每拍间隔仍是 MESSAGE_POLL_SECS
+                gloo_timers::future::sleep(std::time::Duration::from_secs(MESSAGE_POLL_SECS)).await;
             }
         });
     });
@@ -2653,6 +2658,130 @@ mod artifact_preview_selection_guard_tests {
         assert!(
             modal.contains("show_modal()"),
             "ArtifactPreviewModal → Modal 的 onmounted 必须仍调原生 showModal（机制链依据）"
+        );
+    }
+}
+
+/// 源码结构守卫：对话页 Agent 状态轮询「首拍立即 get_agent」（sleep 在循环尾）
+/// 与「后台标签页零请求且不忙等」（隐藏分支睡满一个周期再 continue）。
+///
+/// 背景：`9acbcad4` 为加 page_hidden 守卫把 sleep 挪到循环头，副作用是首拍
+/// get_agent 从「立即」变成 5s 后；本守卫锁住 sleep 不得回到首条请求之前。
+#[cfg(test)]
+mod state_poll_first_beat_guard_tests {
+    fn code_region() -> &'static str {
+        include_str!("chat.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or("")
+    }
+
+    /// 状态轮询循环体（从 `loop {` 起，到 effect 的 `});` 收尾前）。
+    fn state_poll_loop_body(src: &str) -> &str {
+        let anchor = src
+            .find("let mut poll_count = 0u64;")
+            .expect("状态轮询循环的 poll_count 锚点必须存在");
+        let loop_at = src[anchor..]
+            .find("loop {")
+            .map(|i| anchor + i)
+            .expect("poll_count 之后必须是 loop {");
+        let end = src[loop_at..]
+            .find("        });\n    });")
+            .map(|i| loop_at + i)
+            .expect("状态轮询 loop 必须有闭合");
+        &src[loop_at..end]
+    }
+
+    /// 正例（结构守卫）：`loop {` 之后、首条 `get_agent(` 之前不得有无条件 sleep；
+    /// 该区段唯一的 sleep 必须落在 `if page_hidden() {` 块内（隐藏分支睡满 5s 再 continue）。
+    #[test]
+    fn first_beat_get_agent_does_not_wait_for_sleep() {
+        let src = code_region();
+        let body = state_poll_loop_body(src);
+        let get_agent_at = body.find("get_agent(").expect("状态轮询必须调 get_agent");
+        let head = &body[..get_agent_at];
+
+        let hidden_at = head
+            .find("if page_hidden() {")
+            .expect("循环头必须保留 page_hidden 守卫");
+        let sleep_at = head
+            .find("sleep(")
+            .expect("隐藏分支必须 sleep（不能只 continue 忙等）");
+        let continue_at = head[hidden_at..]
+            .find("continue;")
+            .map(|i| hidden_at + i)
+            .expect("隐藏分支必须 continue");
+        assert!(
+            head.matches("sleep(").count() == 1,
+            "首条 get_agent 之前只允许隐藏分支那一处 sleep"
+        );
+        assert!(
+            hidden_at < sleep_at && sleep_at < continue_at,
+            "唯一 sleep 必须在 if page_hidden() 块内、continue 之前（首拍不得被 sleep 拖后）"
+        );
+        assert!(
+            head[hidden_at..continue_at].contains("from_secs(MESSAGE_POLL_SECS)"),
+            "隐藏分支必须睡满一个周期（MESSAGE_POLL_SECS），不能忙等空转"
+        );
+    }
+
+    /// 反例（结构守卫）：循环尾必须有 sleep 让周期仍为 5s；节拍仍是每 6 拍（30s）。
+    #[test]
+    fn tail_sleep_keeps_5s_cadence_and_6_beat_stats_tick() {
+        let src = code_region();
+        let body = state_poll_loop_body(src);
+        let get_agent_at = body.find("get_agent(").expect("状态轮询必须调 get_agent");
+        assert_eq!(
+            body.matches("sleep(").count(),
+            2,
+            "循环体里只能有两处 sleep：隐藏分支 1 + 循环尾 1"
+        );
+        let last_sleep_at = body.rfind("sleep(").expect("循环尾必须有 sleep");
+        assert!(
+            last_sleep_at > get_agent_at,
+            "循环尾 sleep 必须在首条 get_agent 之后（否则首拍又要等 5s）"
+        );
+        assert!(
+            body[last_sleep_at..].contains("from_secs(MESSAGE_POLL_SECS)"),
+            "循环尾 sleep 必须用 MESSAGE_POLL_SECS（周期仍 5s）"
+        );
+        assert!(
+            body.contains("if panel_open() && poll_count.is_multiple_of(6) {"),
+            "stats_poll_tick 仍须每 6 拍（30s）推进一次"
+        );
+        assert!(
+            body.contains("stats_poll_tick.set(stats_poll_tick() + 1);"),
+            "stats_poll_tick 递增必须保留"
+        );
+        assert!(
+            body.find("if panel_open() && poll_count.is_multiple_of(6) {")
+                .unwrap()
+                < last_sleep_at,
+            "统计节拍判定在循环尾 sleep 之前（与改动前顺序一致）"
+        );
+    }
+
+    /// 非目标守卫：上方 SSE 兜底轮询循环的 sleep 仍在循环头（不得一起挪）。
+    #[test]
+    fn sse_fallback_loop_keeps_sleep_at_loop_head() {
+        let src = code_region();
+        let sse_start = src
+            .find("// SSE 兜底轮询")
+            .expect("SSE 兜底轮询注释必须存在");
+        let sse_end = src
+            .find("let mut poll_count = 0u64;")
+            .expect("poll_count 锚点必须存在");
+        let sse = &src[sse_start..sse_end];
+        let sleep_at = sse.find("sleep(").expect("SSE 兜底轮询必须有 sleep");
+        let hidden_at = sse
+            .find("if page_hidden() {")
+            .expect("SSE 兜底轮询保留 page_hidden 守卫");
+        let poll_at = sse
+            .find("poll_new_messages(common::api")
+            .expect("SSE 兜底轮询必须调 poll_new_messages");
+        assert!(
+            sleep_at < hidden_at && hidden_at < poll_at,
+            "SSE 兜底轮询的 sleep 仍在循环头（本单不动它）"
         );
     }
 }
