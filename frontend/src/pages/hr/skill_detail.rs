@@ -523,20 +523,13 @@ pub fn HrSkillDetail(id: String) -> Element {
     }
 }
 
-/// 复制文本到剪贴板（附件路径复制用），通过 toast 反馈结果
+/// 复制文本到剪贴板（附件路径复制用），通过 toast 反馈结果（统一走 `utils::clipboard::copy_text`）。
 fn copy_to_clipboard(content: &str, toast: crate::store::toast::ToastState) {
-    if let Some(window) = web_sys::window() {
-        let clipboard = window.navigator().clipboard();
-        let promise = clipboard.write_text(content);
-        wasm_bindgen_futures::spawn_local(async move {
-            match wasm_bindgen_futures::JsFuture::from(promise).await {
-                Ok(_) => toast.info("路径已复制到剪贴板"),
-                Err(_) => toast.error("复制失败"),
-            }
-        });
-    } else {
-        toast.error("剪贴板不可用");
-    }
+    crate::utils::clipboard::copy_text(content, move |outcome| match outcome {
+        crate::utils::clipboard::CopyOutcome::Ok => toast.info("路径已复制到剪贴板"),
+        crate::utils::clipboard::CopyOutcome::Unavailable => toast.error("剪贴板不可用"),
+        crate::utils::clipboard::CopyOutcome::Failed => toast.error("复制失败"),
+    });
 }
 
 /// 技能状态徽章（HUD 皮肤，单一事实源）。取代详情页原本 `class: "badge"` 缺 hud 皮肤的写法。

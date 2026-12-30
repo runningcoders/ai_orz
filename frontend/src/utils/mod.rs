@@ -10,10 +10,12 @@
 //! - `number`: 数值紧凑格式化（大数进位 k/M、定点小数去尾零）
 //! - `local_store`: 通用 localStorage 组件层（统一前缀 / 类型化读写 / 版本兼容 / 结构体集中）
 //! - `think_path_graph`: 思考路径图映射（occurrences/routes → 去重节点 + 聚合转移边，纯函数）
+//! - `clipboard`: 剪贴板复制唯一实现（安全上下文短路 + Reflect 探测 + call1 catch，三态结果）
 //! - `dagre_layout`: dagre 分层布局适配（任务依赖图 / 思考轨迹图共用：Sugiyama 布局 + 画布映射）
 
 pub mod agent_runtime;
 pub mod avatar;
+pub mod clipboard;
 pub mod dagre_layout;
 pub mod doc_link;
 pub mod file;
@@ -46,6 +48,18 @@ pub fn current_path() -> String {
     window()
         .and_then(|w| w.location().pathname().ok())
         .unwrap_or_default()
+}
+
+/// 当前文档里是否存在「非折叠」文本选区（用户刚拖选完文字）。
+///
+/// 判据：`document.get_selection()` 的选区 `range_count() > 0 && !is_collapsed()`。
+/// 鼠标拖选松手后浏览器会补发一个 `click` —— 「这次 click 是不是拖选的尾巴」
+/// 就用它判断（有选区时不该抢焦点、也不该开弹窗）。
+pub fn has_active_text_selection() -> bool {
+    window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.get_selection().ok().flatten())
+        .is_some_and(|sel| sel.range_count() > 0 && !sel.is_collapsed())
 }
 
 /// 是否正停在接待页（`/login`）

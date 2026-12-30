@@ -22,6 +22,7 @@ use crate::components::markdown::MarkdownRenderer;
 use crate::store::auth::use_auth_state;
 use crate::store::directory::{ensure_agent_name, use_directory};
 use crate::store::toast::{ToastState, use_toast};
+use crate::utils::clipboard::{CopyOutcome, copy_text};
 use crate::utils::{
     MSG_AUDIO, MSG_IMAGE, MSG_MIXED, MSG_TASK_ASSIGNMENT, MSG_TEXT, MSG_TOOL_CALL_REQUEST,
     MSG_TOOL_CALL_RESULT, MSG_VIDEO, avatar_initials, bubble_tone, format_file_size,
@@ -244,21 +245,18 @@ pub fn RichMessageItem(
     }
 }
 
+/// 复制消息正文到剪贴板（富消息 hover 操作条的唯一入口）。
+///
+/// 探测 / 安全上下文短路 / `call1` catch 都在 `utils::clipboard::copy_text` 里：
+/// 非安全上下文下 `navigator.clipboard` 是 `undefined`，直调 web-sys 的非 catch getter
+/// 会 wasm trap 整页失灵（见 `utils/clipboard.rs` 头部注释）。
 fn copy_to_clipboard(content: &str, toast: &ToastState) {
-    if let Some(window) = web_sys::window() {
-        let navigator = window.navigator();
-        let clipboard = navigator.clipboard();
-        let promise = clipboard.write_text(content);
-        let toast = *toast;
-        wasm_bindgen_futures::spawn_local(async move {
-            match wasm_bindgen_futures::JsFuture::from(promise).await {
-                Ok(_) => toast.info("已复制到剪贴板"),
-                Err(_) => toast.error("复制失败"),
-            }
-        });
-    } else {
-        toast.error("剪贴板不可用");
-    }
+    let toast = *toast;
+    copy_text(content, move |outcome| match outcome {
+        CopyOutcome::Ok => toast.info("已复制到剪贴板"),
+        CopyOutcome::Unavailable => toast.error("剪贴板不可用（需 HTTPS 或 localhost 访问）"),
+        CopyOutcome::Failed => toast.error("复制失败"),
+    });
 }
 
 /// hover 操作排：复制 + 回复（后者仅宿主具备回复能力时显示）。
@@ -704,5 +702,60 @@ fn render_task_card(
             }
             div { class: "{time_class}", "{format_time(time)}" }
         },
+    }
+}
+
+#[cfg(test)]
+mod clipboard_guard_tests {
+    /// 生产区（`#[cfg(test)]` 之前）：include_str! 全文含测试区，切分防自匹配。
+    fn prod() -> &'static str {
+        include_str!("rich_message.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or("")
+    }
+
+    fn body_of<'a>(src: &'a str, signature: &str) -> &'a str {
+        let start = src
+            .find(signature)
+            .unwrap_or_else(|| panic!("{signature} must exist"));
+        let end = start + src[start..].find("\n}\n").expect("function end must exist");
+        &src[start..end]
+    }
+
+    /// 症状① 正例：消息卡片复制必须走共享 helper，三态各自给 toast 反馈。
+    #[test]
+    fn clipboard_uses_shared_helper_with_three_outcomes() {
+        let src = prod();
+        let body = body_of(src, "fn copy_to_clipboard(");
+        assert!(
+            body.contains("copy_text("),
+            "copy_to_clipboard 必须调 utils::clipboard::copy_text（唯一实现）"
+        );
+        for outcome in [
+            "CopyOutcome::Ok",
+            "CopyOutcome::Unavailable",
+            "CopyOutcome::Failed",
+        ] {
+            assert!(body.contains(outcome), "必须处理 {outcome} 三态之一");
+        }
+        assert!(
+            body.contains("toast.error("),
+            "不可用/失败时必须 toast 报错（不得静默）"
+        );
+    }
+
+    /// 症状① 反例：老的非 catch 绑定形态（直调 clipboard getter / write_text）一旦回退即失败。
+    #[test]
+    fn clipboard_getter_is_never_called_directly() {
+        let src = prod();
+        assert!(
+            !src.contains("navigator.clipboard()") && !src.contains("navigator().clipboard()"),
+            "禁止直调 Navigator::clipboard()（非安全上下文下 wasm trap → 整页卡死）"
+        );
+        assert!(
+            !src.contains(".write_text("),
+            "禁止直调 Clipboard::write_text（非 catch 绑定）"
+        );
     }
 }

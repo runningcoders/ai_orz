@@ -42,21 +42,13 @@ fn truncate_md5(md5: &str) -> String {
     }
 }
 
-/// 复制文本到剪贴板，并通过 toast 反馈
+/// 复制文本到剪贴板，并通过 toast 反馈（统一走 `utils::clipboard::copy_text`）。
 fn copy_to_clipboard(content: &str, toast: crate::store::toast::ToastState) {
-    if let Some(window) = web_sys::window() {
-        let navigator = window.navigator();
-        let clipboard = navigator.clipboard();
-        let promise = clipboard.write_text(content);
-        wasm_bindgen_futures::spawn_local(async move {
-            match wasm_bindgen_futures::JsFuture::from(promise).await {
-                Ok(_) => toast.info("已复制到剪贴板"),
-                Err(_) => toast.error("复制失败"),
-            }
-        });
-    } else {
-        toast.error("剪贴板不可用");
-    }
+    crate::utils::clipboard::copy_text(content, move |outcome| match outcome {
+        crate::utils::clipboard::CopyOutcome::Ok => toast.info("已复制到剪贴板"),
+        crate::utils::clipboard::CopyOutcome::Unavailable => toast.error("剪贴板不可用"),
+        crate::utils::clipboard::CopyOutcome::Failed => toast.error("复制失败"),
+    });
 }
 
 #[component]
