@@ -304,11 +304,12 @@ pub fn ThinkRoundsTimeline(rounds: Vec<SomaTraceRoundDto>) -> Element {
                                         }
                                     }
                                 }
-                                // 本轮工具调用：状态 + 入参 / 结果统一收进默认收起的「展开详情」
+                                // 本轮工具调用：状态 + 意图说明；入参 / 结果统一收进默认收起的「展开详情」
                                 for (tool_idx, tool) in tools.iter().enumerate() {
                                     {
                                         let name = tool.name.clone();
                                         let status = tool.status.clone();
+                                        let intent = tool.intent.clone();
                                         let arguments = tool.arguments.clone();
                                         let result = tool.result.clone();
                                         let call_id = tool.call_id.clone();
@@ -327,9 +328,18 @@ pub fn ThinkRoundsTimeline(rounds: Vec<SomaTraceRoundDto>) -> Element {
                                                         }
                                                     }
                                                 }
+                                                // 模型自述的调用意图：比工具名更直接地表达「这步在干什么」。
+                                                // 缺失（模型没写）时整行不渲染，不留空壳。
+                                                if let Some(intent) = intent.clone() {
+                                                    div {
+                                                        class: "text-[11px] text-base-content/75 leading-snug",
+                                                        title: "{intent}",
+                                                        "{intent}"
+                                                    }
+                                                }
                                                 // 入参 / 结果全文统一收进单一折叠入口：默认收起，
                                                 // 展开后一次性给出完整入参与结果；收起态只保留上方
-                                                // 工具名 / 状态 / call_id。
+                                                // 工具名 / 状态 / call_id / 意图说明。
                                                 details {
                                                     class: "group",
                                                     summary {
@@ -543,6 +553,36 @@ mod tests {
         assert!(block.contains("\"收起详情\""), "展开态文案应为「收起详情」");
         assert!(block.contains("group-open:hidden"));
         assert!(block.contains("group-open:inline"));
+    }
+
+    #[test]
+    fn tool_intent_row_rendered_between_header_and_details() {
+        let block = tool_call_block();
+        assert!(
+            block.contains("let intent = tool.intent.clone();"),
+            "工具块应取 DTO 的 intent 字段"
+        );
+        assert!(
+            block.contains("if let Some(intent) = intent.clone()"),
+            "意图行应在 intent 存在时渲染、缺失时整行不渲染"
+        );
+        assert!(
+            block.contains("title: \"{intent}\""),
+            "意图行应带 title 属性（长意图悬浮可读）"
+        );
+        assert!(
+            block.contains("text-[11px] text-base-content/75 leading-snug"),
+            "意图行样式应与旧版一致"
+        );
+        // 位置：name/status/call_id 行之后、details 折叠入口之前
+        let intent_pos = block
+            .find("if let Some(intent) = intent.clone()")
+            .expect("意图行不得丢失");
+        let details_pos = block.find("details {").expect("折叠入口不得丢失");
+        assert!(
+            intent_pos < details_pos,
+            "意图行应位于折叠入口之前（收起态可见）"
+        );
     }
 
     #[test]

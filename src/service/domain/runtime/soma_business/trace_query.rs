@@ -417,11 +417,7 @@ impl RunAcc {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
-        let arguments = match call.get("arguments") {
-            Some(Value::String(text)) => text.clone(),
-            Some(other) => serde_json::to_string(other).unwrap_or_default(),
-            None => String::new(),
-        };
+        let (intent, arguments) = intent_and_arguments_preview(call.get("arguments"));
         if self.rounds.is_empty() {
             // 极少数只有工具事件没有轮次动作的场景：补一个占位轮，保证信息不丢
             self.rounds.push(RoundAcc {
@@ -435,7 +431,8 @@ impl RunAcc {
             .push(SomaTraceToolCallDto {
                 call_id: call_id.clone(),
                 name,
-                arguments: clip(&arguments),
+                arguments,
+                intent,
                 result: None,
                 status: "pending".to_string(),
             });
@@ -505,6 +502,35 @@ impl RunAcc {
                 .collect(),
         }
     }
+}
+
+/// 从 `tool_dispatched` 的 `arguments` 取「意图 + 入参预览」
+///
+/// - `arguments` 可能是 JSON 对象（soma 新链），也可能是 JSON 文本（老数据 / 文本直存）；
+///   文本非法 JSON 或解析结果不是对象时，退化保留原文（经 `clip`），绝不 panic；
+/// - 意图复用 [`common::llm_schema::read_call_intent`]（只读不改），口径与旧链
+///   `think_round/state.rs` 一致；
+/// - 预览里剥掉 `internal_intent` 键（对齐旧链 `tool_arguments_preview`：
+///   clone → remove → to_string → clip），业务字段原样保留。
+fn intent_and_arguments_preview(raw: Option<&Value>) -> (Option<String>, String) {
+    let value = match raw {
+        Some(Value::String(text)) => match serde_json::from_str::<Value>(text) {
+            Ok(Value::Object(map)) => Value::Object(map),
+            // 非法 JSON 或解析结果不是对象：退化保留原文
+            _ => return (None, clip(text)),
+        },
+        Some(other) => other.clone(),
+        None => return (None, String::new()),
+    };
+    let intent = common::llm_schema::read_call_intent(&value);
+    let preview = match value {
+        Value::Object(mut map) => {
+            map.remove(common::llm_schema::CALL_INTENT_KEY);
+            serde_json::to_string(&Value::Object(map)).unwrap_or_default()
+        }
+        other => other.to_string(),
+    };
+    (intent, clip(&preview))
 }
 
 fn clip(text: &str) -> String {

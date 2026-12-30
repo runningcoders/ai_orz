@@ -375,8 +375,11 @@ pub struct SomaTraceToolCallDto {
     pub call_id: Option<String>,
     /// 工具 wire name
     pub name: String,
-    /// 入参（JSON 文本）
+    /// 入参（JSON 文本，已剥离 `internal_intent` 键）
     pub arguments: String,
+    /// 模型自述的调用意图（取自入参里的 `internal_intent`；模型没写时为 None）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent: Option<String>,
     /// 结果文本（未回执为 None）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<String>,

@@ -235,3 +235,123 @@ fn missing_base_returns_empty_page() {
     assert_eq!(page.total, 0);
     assert!(page.items.is_empty());
 }
+
+/// 单工具调用的最小 run 行集：把 `arguments` 原样塞进 `tool_dispatched`
+fn single_tool_run(arguments: Value) -> Vec<Value> {
+    vec![
+        json!({
+            "ts": 1000, "event": "run_started", "agent_id": "agent-a",
+            "run_id": "run-i", "scene": "awaken",
+        }),
+        json!({
+            "ts": 1100, "event": "action_emitted", "agent_id": "agent-a",
+            "run_id": "run-i", "scene": "awaken",
+            "action": {"type": "think_round", "round": 0, "reasoning": "", "content": "", "duration_ms": 1},
+        }),
+        json!({
+            "ts": 1150, "event": "tool_dispatched", "correlation": "call-i",
+            "agent_id": "agent-a", "run_id": "run-i",
+            "call": {"type": "tool_call", "call_id": "call-i", "tool_name": "fs_read", "arguments": arguments},
+        }),
+    ]
+}
+
+#[test]
+fn tool_intent_is_read_and_stripped_from_object_arguments() {
+    let dir = tempfile::tempdir().unwrap();
+    let rows = single_tool_run(json!({
+        "path": "README.md",
+        "internal_intent": "我先读一下 README 再回答",
+    }));
+    // 自证：被测原始 arguments 真含 internal_intent 键（否则下面断言是空测）
+    assert_eq!(
+        rows[2]["call"]["arguments"]["internal_intent"].as_str(),
+        Some("我先读一下 README 再回答")
+    );
+    write_lines(dir.path(), "agent-a", "20261229.jsonl", &rows);
+
+    let page = query_at(dir.path(), &SomaTraceQuery::default()).unwrap();
+    let tool = &page.items[0].rounds[0].tool_calls[0];
+    assert_eq!(tool.intent.as_deref(), Some("我先读一下 README 再回答"));
+    assert!(
+        !tool.arguments.contains("internal_intent"),
+        "入参预览不得再出现 internal_intent 键：{}",
+        tool.arguments
+    );
+    assert!(
+        tool.arguments.contains("README.md"),
+        "业务字段必须保留：{}",
+        tool.arguments
+    );
+    let parsed: Value = serde_json::from_str(&tool.arguments).expect("剥键后应仍是合法 JSON");
+    assert_eq!(
+        parsed.get("path").and_then(Value::as_str),
+        Some("README.md")
+    );
+    assert!(parsed.get("internal_intent").is_none());
+}
+
+#[test]
+fn tool_without_intent_keeps_none_and_business_arguments() {
+    let dir = tempfile::tempdir().unwrap();
+    let rows = single_tool_run(json!({"path": "README.md"}));
+    // 自证：被测数据确实没有 intent 键
+    assert!(
+        rows[2]["call"]["arguments"]
+            .get("internal_intent")
+            .is_none()
+    );
+    write_lines(dir.path(), "agent-a", "20261229.jsonl", &rows);
+
+    let page = query_at(dir.path(), &SomaTraceQuery::default()).unwrap();
+    let tool = &page.items[0].rounds[0].tool_calls[0];
+    assert_eq!(tool.intent, None, "无 intent 时应为 None 而非报错");
+    assert!(
+        tool.arguments.contains("README.md"),
+        "无 intent 时入参仍应保留业务字段：{}",
+        tool.arguments
+    );
+}
+
+#[test]
+fn tool_intent_is_read_and_stripped_from_string_arguments() {
+    let dir = tempfile::tempdir().unwrap();
+    let raw = r#"{"path":"README.md","internal_intent":"我去看下 README 的内容"}"#;
+    assert!(
+        raw.contains("internal_intent"),
+        "自证：原始文本含 intent 键"
+    );
+    write_lines(
+        dir.path(),
+        "agent-a",
+        "20261229.jsonl",
+        &single_tool_run(Value::String(raw.to_string())),
+    );
+
+    let page = query_at(dir.path(), &SomaTraceQuery::default()).unwrap();
+    let tool = &page.items[0].rounds[0].tool_calls[0];
+    assert_eq!(tool.intent.as_deref(), Some("我去看下 README 的内容"));
+    assert!(
+        !tool.arguments.contains("internal_intent"),
+        "JSON 文本形态的入参也须剥掉 intent 键：{}",
+        tool.arguments
+    );
+    assert!(tool.arguments.contains("README.md"));
+}
+
+#[test]
+fn malformed_string_arguments_degrade_to_raw_without_panic() {
+    let dir = tempfile::tempdir().unwrap();
+    let raw = "internal_intent 不是合法 JSON {";
+    write_lines(
+        dir.path(),
+        "agent-a",
+        "20261229.jsonl",
+        &single_tool_run(Value::String(raw.to_string())),
+    );
+
+    let page = query_at(dir.path(), &SomaTraceQuery::default()).unwrap();
+    let tool = &page.items[0].rounds[0].tool_calls[0];
+    assert_eq!(tool.intent, None, "解析失败不得误读 intent");
+    assert_eq!(tool.arguments, raw, "解析失败应退化保留原文");
+}
