@@ -27,7 +27,7 @@ pub struct CancelThinkingButtonProps {
     /// 目标 Agent ID（对话内 = 项目 owner / 前台 Agent）
     pub agent_id: String,
     /// 取消信号投递成功后的回调：调用方据此乐观回写运行时状态，
-    /// 不必等 3s 周期轮询才把按钮 / 气泡收敛掉
+    /// 不必等 5s 周期轮询才把按钮 / 气泡收敛掉
     pub on_cancelled: EventHandler<()>,
 }
 
