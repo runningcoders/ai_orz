@@ -11,6 +11,9 @@ use crate::service::domain::runtime::soma::{
     Effector, Guard, Lane, Observer, Soma, SomaSystem, ToolPort,
 };
 use crate::service::domain::runtime::soma_business::compaction::TurnMemory;
+use crate::service::domain::runtime::soma_business::voice::{
+    RuntimeVoiceTurnCommitter, VoiceEarState, VoiceProcessor, VoiceTurnEffector,
+};
 use crate::service::domain::runtime::soma_business::{
     MessageIngress, MessageSensor, OrganismAction, OrganismRouter, OrganismSignal, ThinkBrain,
     ThinkContext, ThinkProcessor,
@@ -23,6 +26,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub struct Organism {
     soma: Arc<Soma<OrganismSignal, OrganismAction>>,
     ingress: MessageIngress,
+    /// 耳运行态（`Lane::Voice` 的槽位容器；通话装配把槽位装进来）
+    voice_state: Arc<VoiceEarState>,
     started: AtomicBool,
 }
 
@@ -35,6 +40,11 @@ impl Organism {
     /// 消息推送入口（投递已落库消息，经消息传感器进入中枢）
     pub fn ingress(&self) -> MessageIngress {
         self.ingress.clone()
+    }
+
+    /// 耳运行态（`Lane::Voice` 的槽位容器；宿主 `voice_ear` 用它装入通话槽位）
+    pub fn voice_state(&self) -> Arc<VoiceEarState> {
+        self.voice_state.clone()
     }
 
     /// 为 Agent 启动常驻实例（拉起传感器，中枢待命）；每个 Organism 只能启动一次
@@ -69,6 +79,7 @@ pub struct OrganismAssembler {
     guards: Vec<Arc<dyn Guard<OrganismSignal>>>,
     observers: Vec<Arc<dyn Observer<OrganismSignal, OrganismAction>>>,
     message_capacity: Option<usize>,
+    voice_state: Option<Arc<VoiceEarState>>,
 }
 
 impl OrganismAssembler {
@@ -87,7 +98,14 @@ impl OrganismAssembler {
             guards: Vec::new(),
             observers: Vec::new(),
             message_capacity: None,
+            voice_state: None,
         }
+    }
+
+    /// 注入耳运行态（`Lane::Voice` 常驻会话 + `VoiceTurn` 提交效应器随之注册）
+    pub fn voice_state(mut self, state: Arc<VoiceEarState>) -> Self {
+        self.voice_state = Some(state);
+        self
     }
 
     /// 模型调用参数（思考强度等）
@@ -172,9 +190,19 @@ impl OrganismAssembler {
         if let Some(memory) = self.turn_memory {
             processor = processor.with_turn_memory(memory);
         }
+        let voice_state = self
+            .voice_state
+            .unwrap_or_else(|| Arc::new(VoiceEarState::new()));
         let mut builder = Soma::<OrganismSignal, OrganismAction>::builder()
             .router(Arc::new(OrganismRouter))
             .processor(Lane::Think, Arc::new(processor))
+            .processor(
+                Lane::Voice,
+                Arc::new(VoiceProcessor::new(voice_state.clone())),
+            )
+            .effector(Arc::new(VoiceTurnEffector::new(Arc::new(
+                RuntimeVoiceTurnCommitter::new(),
+            ))))
             .sensor(Arc::new(sensor));
         if let Some(port) = self.tool_port {
             builder = builder.tool(port);
@@ -191,6 +219,7 @@ impl OrganismAssembler {
         Ok(Organism {
             soma: Arc::new(builder.build()?),
             ingress,
+            voice_state,
             started: AtomicBool::new(false),
         })
     }

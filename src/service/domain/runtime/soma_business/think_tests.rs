@@ -1,5 +1,7 @@
 use super::*;
-use crate::models::cortex_types::{ReasoningItem, TokenUsage, ToolCallRequest, ToolDescriptor};
+use crate::models::cortex_types::{
+    ReasoningItem, ThinkResult, TokenUsage, ToolCallRequest, ToolDescriptor,
+};
 use crate::service::domain::runtime::compaction::TurnChainMetrics;
 use crate::service::domain::runtime::soma::{
     Effector, Lane, Observer, RunEnd, RunInbox, Soma, SomaEvent, SomaSystem, SubmitOutcome,
@@ -11,6 +13,7 @@ use crate::service::domain::runtime::soma_business::compaction::{
     FORCED_REPLY_FALLBACK, TurnMemory,
 };
 use crate::service::domain::runtime::soma_business::test_support::*;
+use crate::service::domain::runtime::soma_business::{ThinkDelta, ThinkError, ThinkRequest};
 use serde_json::json;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -1138,7 +1141,13 @@ async fn exhausted_without_reply_target_does_not_panic() {
     let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<
         crate::service::domain::runtime::soma::context::RunOutput<OrganismSignal, OrganismAction>,
     >();
-    let cx = RunContext::new(run.clone(), inbox, CancelToken::new(), out_tx);
+    let cx = RunContext::new(
+        run.clone(),
+        inbox,
+        CancelToken::new(),
+        out_tx,
+        Arc::new(|_| false),
+    );
     let mut session = ThinkSession {
         context: Arc::new(TestContext::new()),
         brain: Arc::new(ScriptBrain::new(vec![Step::Final(
@@ -1161,6 +1170,8 @@ async fn exhausted_without_reply_target_does_not_panic() {
         overflow_compactions: 0,
         compacted: None,
         produced: Vec::new(),
+        voice_turn: None,
+        voice_pending: None,
     };
     let result = session.finish_exhausted(&cx, &run).await;
     assert!(result.is_ok(), "无 reply_target 也应 Ok，不 panic");
@@ -1168,4 +1179,339 @@ async fn exhausted_without_reply_target_does_not_panic() {
         out_rx.try_recv().is_err(),
         "reply_target 为空时不应发出任何动作"
     );
+}
+
+// ==================== T9：语音 turn（一次发言 = 一条消息） ====================
+
+fn utterance_signal(
+    ctx: &crate::pkg::RequestContext,
+    voice_id: &str,
+    seq: u64,
+    text: &str,
+) -> OrganismSignal {
+    OrganismSignal::utterance(
+        voice_id,
+        seq,
+        crate::service::domain::runtime::soma_business::signal::UtteranceContent::Text(
+            text.to_string(),
+        ),
+        Some(Arc::new(ctx.clone())),
+    )
+}
+
+fn voice_turns(actions: &Arc<Mutex<Vec<OrganismAction>>>) -> Vec<RecordedAction> {
+    summarize(actions)
+        .into_iter()
+        .filter(|action| matches!(action, RecordedAction::VoiceTurn { .. }))
+        .collect()
+}
+
+/// C3：一次发言 = 一条消息 —— Utterance → Final 产出 `VoiceTurn` 动作（不走 `Reply`）
+#[tokio::test]
+async fn voice_utterance_commits_single_voice_turn_without_reply() {
+    let brain = Arc::new(ScriptBrain::new(vec![Step::Final("语音回复".into())]));
+    let requests = brain.requests();
+    let (effector, actions) = RecordingEffector::new();
+    let sys = start_system(brain, None, Arc::new(effector)).await;
+
+    let ctx = test_ctx().await;
+    assert_eq!(
+        sys.submit(utterance_signal(&ctx, "voice-1", 1, "你好")),
+        SubmitOutcome::Woken(Lane::Think),
+        "Utterance 唤醒 Think Run"
+    );
+    wait_until(|| !voice_turns(&actions).is_empty()).await;
+    assert_eq!(
+        voice_turns(&actions),
+        vec![RecordedAction::VoiceTurn {
+            voice_id: "voice-1".into(),
+            transcript: "你好".into(),
+            reply: "语音回复".into(),
+        }],
+        "语音 turn 提交 = 一条 VoiceTurn 动作（user 全文 + assistant）"
+    );
+    assert!(
+        !has_reply(&actions),
+        "语音 turn 不得走 Reply（那会落 Pending 消息，违反 C3）"
+    );
+    assert_eq!(requests.lock().unwrap().len(), 1, "一次发言只跑一轮大脑");
+    wait_until(|| !sys.is_active(Lane::Think)).await;
+    sys.shutdown();
+}
+
+/// C3：大脑回应前追加的段不新开 turn —— 替换 transcript 为全文，最终只提交一条
+#[tokio::test]
+async fn utterance_before_reply_replaces_transcript_and_keeps_single_turn() {
+    let brain = Arc::new(ScriptBrain::new(vec![
+        Step::ToolCall(
+            vec![ToolCallRequest {
+                id: "c1".into(),
+                name: "echo".into(),
+                arguments: json!({}),
+            }],
+            None,
+        ),
+        Step::Final("语音回复".into()),
+    ]));
+    let requests = brain.requests();
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let tool = Arc::new(GatedTool {
+        entered: entered.clone(),
+        release: release.clone(),
+    });
+    let (effector, actions) = RecordingEffector::new();
+    let sys = start_system(brain, Some(tool), Arc::new(effector)).await;
+
+    let ctx = test_ctx().await;
+    assert_eq!(
+        sys.submit(utterance_signal(&ctx, "voice-1", 1, "第一段")),
+        SubmitOutcome::Woken(Lane::Think)
+    );
+    tokio::time::timeout(Duration::from_secs(2), entered.notified())
+        .await
+        .expect("工具未开始执行");
+    // 回应前追加：第二个 Utterance 带着耳侧拼好的全文进来
+    assert_eq!(
+        sys.submit(utterance_signal(&ctx, "voice-1", 2, "第一段第二段")),
+        SubmitOutcome::Delivered(Lane::Think)
+    );
+    release.notify_one();
+    wait_until(|| !voice_turns(&actions).is_empty()).await;
+
+    assert_eq!(
+        voice_turns(&actions),
+        vec![RecordedAction::VoiceTurn {
+            voice_id: "voice-1".into(),
+            transcript: "第一段第二段".into(),
+            reply: "语音回复".into(),
+        }],
+        "追加段只替换 turn 全文，不新开 turn、不重复拼接"
+    );
+    {
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests[1].messages.iter().any(|m| matches!(
+                m,
+                ChatMessage::User { content } if content == "第一段第二段"
+            )),
+            "下一轮模型看到的 user 文本已是全文（替换而不是追加）"
+        );
+    }
+    wait_until(|| !sys.is_active(Lane::Think)).await;
+    sys.shutdown();
+}
+
+/// C4：语音 barge-in 取消当前 Think Run —— 不写「异常中断」短期记忆；新 Run 看到全文
+#[tokio::test]
+async fn voice_barge_in_cancels_without_abort_memory_and_new_run_sees_full_transcript() {
+    let brain = Arc::new(ScriptBrain::new(vec![
+        Step::WaitCancel,
+        Step::Final("新回复".into()),
+    ]));
+    let entered = brain.entered();
+    let requests = brain.requests();
+    let (effector, actions) = RecordingEffector::new();
+    let memory = Arc::new(RecordingMemory::default());
+    let processor = ThinkProcessor::new(Arc::new(TestContext::new()), brain, Default::default())
+        .with_turn_memory(memory.clone());
+    let sys = start_with_processor(processor, None, Arc::new(effector)).await;
+
+    let ctx = test_ctx().await;
+    assert_eq!(
+        sys.submit(utterance_signal(&ctx, "voice-1", 1, "请帮我")),
+        SubmitOutcome::Woken(Lane::Think)
+    );
+    tokio::time::timeout(Duration::from_secs(2), entered.notified())
+        .await
+        .expect("未进入大脑调用");
+    // 耳侧 barge-in：先跨 lane 取消当前 Think Run，再把「全文」重投为新 Utterance
+    assert!(sys.cancel(Lane::Think), "取消当前 Think Run");
+    assert_eq!(
+        sys.submit(utterance_signal(&ctx, "voice-1", 2, "请帮我查天气")),
+        SubmitOutcome::Woken(Lane::Think),
+        "已取消的槽位不再接收投递 ⇒ 唤醒新 Run"
+    );
+    wait_until(|| !voice_turns(&actions).is_empty()).await;
+
+    assert_eq!(
+        voice_turns(&actions),
+        vec![RecordedAction::VoiceTurn {
+            voice_id: "voice-1".into(),
+            transcript: "请帮我查天气".into(),
+            reply: "新回复".into(),
+        }],
+        "只有新 Run 提交，被取消的旧 Run 不产出 VoiceTurn"
+    );
+    assert!(
+        memory.aborts.lock().unwrap().is_empty(),
+        "语音 barge-in 是正常会话语义：不得写「异常中断」短期记忆"
+    );
+    {
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(
+            matches!(
+                requests[1].messages.last(),
+                Some(ChatMessage::User { content }) if content == "open:请帮我查天气"
+            ),
+            "新 Run 看到的 user 文本是全文（耳侧拼接后重投）"
+        );
+    }
+    wait_until(|| !sys.is_active(Lane::Think)).await;
+    sys.shutdown();
+}
+
+/// C10：本 Run 已有非语音对话时到达的语音段 ⇒ hold pending 槽，Run 结束时重投唤醒新 Run
+#[tokio::test]
+async fn utterance_during_non_voice_run_is_held_then_replayed_after_run() {
+    let brain = Arc::new(ScriptBrain::new(vec![
+        Step::ToolCall(
+            vec![ToolCallRequest {
+                id: "c1".into(),
+                name: "echo".into(),
+                arguments: json!({}),
+            }],
+            None,
+        ),
+        Step::Final("文字回复".into()),
+        Step::Final("语音回复".into()),
+    ]));
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let tool = Arc::new(GatedTool {
+        entered: entered.clone(),
+        release: release.clone(),
+    });
+    let (effector, actions) = RecordingEffector::new();
+    let sys = start_system(brain, Some(tool), Arc::new(effector)).await;
+
+    let ctx = test_ctx().await;
+    assert_eq!(
+        sys.submit(OrganismSignal::message(message("m1"))),
+        SubmitOutcome::Woken(Lane::Think)
+    );
+    tokio::time::timeout(Duration::from_secs(2), entered.notified())
+        .await
+        .expect("工具未开始执行");
+    // 文字对话在跑时来了一条语音段：不并入消息 turn、也不丢 —— 进 pending 槽
+    assert_eq!(
+        sys.submit(utterance_signal(&ctx, "voice-1", 1, "语音段")),
+        SubmitOutcome::Delivered(Lane::Think)
+    );
+    release.notify_one();
+    wait_until(|| !voice_turns(&actions).is_empty()).await;
+
+    let summary = summarize(&actions);
+    assert_eq!(
+        summary
+            .iter()
+            .filter(|action| matches!(action, RecordedAction::Reply { .. }))
+            .count(),
+        1,
+        "非语音对话照常 Reply 收尾"
+    );
+    assert_eq!(
+        voice_turns(&actions),
+        vec![RecordedAction::VoiceTurn {
+            voice_id: "voice-1".into(),
+            transcript: "语音段".into(),
+            reply: "语音回复".into(),
+        }],
+        "被 hold 的语音段在 Run 结束后重投 → 新 Run 提交 VoiceTurn（不丢段）"
+    );
+    wait_until(|| !sys.is_active(Lane::Think)).await;
+    sys.shutdown();
+}
+
+/// 第一次调用等放行再 Final；之后直接 Final（验证「Final 后 inbox 残留 Utterance」被重投）
+struct GatedFinalBrain {
+    entered: Arc<Notify>,
+    release: Arc<Notify>,
+    requests: Arc<Mutex<Vec<ThinkRequest>>>,
+    calls: std::sync::atomic::AtomicUsize,
+    replies: Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl ThinkBrain for GatedFinalBrain {
+    async fn stream(
+        &self,
+        _run: &SomaRun,
+        request: ThinkRequest,
+        _on_delta: &(dyn Fn(ThinkDelta) + Send + Sync),
+        _cancel: CancelToken,
+    ) -> std::result::Result<ThinkResult, ThinkError> {
+        self.requests.lock().unwrap().push(request);
+        let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if call == 0 {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+        let content = self
+            .replies
+            .lock()
+            .unwrap()
+            .get(call)
+            .cloned()
+            .unwrap_or_else(|| format!("reply{call}"));
+        Ok(ThinkResult::Final {
+            content,
+            usage: TokenUsage::default(),
+            reasoning_items: Vec::new(),
+        })
+    }
+}
+
+/// C4 竞态：语音 Final 后直接 `return Completed`（跳过轮后 try_recv）——
+/// 残留在 inbox 里的新 Utterance 由 RunDriver 的 `inbox_after.drain()` 重投唤醒新 Run
+#[tokio::test]
+async fn utterance_left_in_inbox_after_voice_final_is_replayed_as_new_run() {
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let brain = Arc::new(GatedFinalBrain {
+        entered: entered.clone(),
+        release: release.clone(),
+        requests: Arc::new(Mutex::new(Vec::new())),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        replies: Mutex::new(vec!["第一答".into(), "第二答".into()]),
+    });
+    let (effector, actions) = RecordingEffector::new();
+    let sys = start_system(brain, None, Arc::new(effector)).await;
+
+    let ctx = test_ctx().await;
+    assert_eq!(
+        sys.submit(utterance_signal(&ctx, "voice-1", 1, "第一段")),
+        SubmitOutcome::Woken(Lane::Think)
+    );
+    tokio::time::timeout(Duration::from_secs(2), entered.notified())
+        .await
+        .expect("未进入大脑调用");
+    // Final 还没发出之前新 Utterance 入箱：本 Run 不会再看 inbox（语音 Final 后直接收尾）
+    assert_eq!(
+        sys.submit(utterance_signal(&ctx, "voice-1", 2, "第一段第二段")),
+        SubmitOutcome::Delivered(Lane::Think)
+    );
+    release.notify_one();
+    wait_until(|| voice_turns(&actions).len() == 2).await;
+
+    assert_eq!(
+        voice_turns(&actions),
+        vec![
+            RecordedAction::VoiceTurn {
+                voice_id: "voice-1".into(),
+                transcript: "第一段".into(),
+                reply: "第一答".into(),
+            },
+            RecordedAction::VoiceTurn {
+                voice_id: "voice-1".into(),
+                transcript: "第一段第二段".into(),
+                reply: "第二答".into(),
+            },
+        ],
+        "inbox 残留的 Utterance 被 RunDriver 重投成新 Run，新 Run 看到全文"
+    );
+    wait_until(|| !sys.is_active(Lane::Think)).await;
+    sys.shutdown();
 }

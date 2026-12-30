@@ -3,7 +3,7 @@
 use super::cancel::CancelToken;
 use super::inbox::RunInbox;
 use super::run::SomaRun;
-use super::signal::{SomaSignal, SubmitOutcome};
+use super::signal::{Lane, SomaSignal, SubmitOutcome};
 use common::error::{Result, err};
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -29,6 +29,8 @@ where
     inbox: RunInbox<S>,
     cancel: CancelToken,
     output: mpsc::UnboundedSender<RunOutput<S, A>>,
+    /// 跨通路取消句柄：翻指定通路活跃 Run 的取消令牌（耳侧 barge-in 用）
+    cancel_lane: Arc<dyn Fn(Lane) -> bool + Send + Sync>,
 }
 
 impl<S, A> RunContext<S, A>
@@ -41,12 +43,14 @@ where
         inbox: RunInbox<S>,
         cancel: CancelToken,
         output: mpsc::UnboundedSender<RunOutput<S, A>>,
+        cancel_lane: Arc<dyn Fn(Lane) -> bool + Send + Sync>,
     ) -> Self {
         Self {
             run,
             inbox,
             cancel,
             output,
+            cancel_lane,
         }
     }
 
@@ -68,6 +72,15 @@ where
     /// 是否已取消
     pub fn is_cancelled(&self) -> bool {
         self.cancel.is_cancelled()
+    }
+
+    /// 取消**指定通路**的活跃 Run（跨通路控制：耳器官 barge-in 取消 Think Run）
+    ///
+    /// 语义与 [`SomaSystem::cancel`](super::SomaSystem::cancel) 完全一致：翻该通路
+    /// 活跃 Run 的取消令牌（幂等）；无活跃 Run 返回 `false`。令牌在状态锁内翻转，
+    /// 后续投递看到已取消槽位会将其视为不活跃并唤醒新 Run。
+    pub fn cancel_lane(&self, lane: Lane) -> bool {
+        (self.cancel_lane)(lane)
     }
 
     /// 发出一条后续信号（重新进入中枢路由 / 工具派发 / 回投）

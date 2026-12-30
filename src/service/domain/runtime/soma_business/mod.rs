@@ -34,6 +34,7 @@ pub mod think_session;
 pub mod tool_port;
 pub mod trace_query;
 pub mod turn_context;
+pub mod voice;
 
 pub use action::OrganismAction;
 pub use assembler::{Organism, OrganismAssembler};

@@ -11,8 +11,12 @@ use crate::models::agent::Agent;
 use crate::models::cortex_types::ModelCallOptions;
 use crate::models::message::Message;
 use crate::pkg::RequestContext;
+use crate::service::dao::audio::AsrDao;
 use crate::service::domain::runtime::soma::{
     Lane, Observer, RunEnd, SomaEvent, SomaSystem, SubmitOutcome,
+};
+use crate::service::domain::runtime::soma_business::voice::{
+    DEFAULT_VOICE_CHANNEL_CAPACITY, VoiceEarHandle, VoiceEarSlot, VoiceEarState,
 };
 use crate::service::domain::runtime::soma_business::{
     OrganismAction, OrganismSignal, assemble_organism_with,
@@ -20,6 +24,7 @@ use crate::service::domain::runtime::soma_business::{
 use common::error::{Result, err};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 use tokio::sync::oneshot;
 
 /// 一次 Run 的结束报告（供消费层收尾）
@@ -75,6 +80,8 @@ struct HostEntry {
     fingerprint: String,
     system: SomaSystem<OrganismSignal, OrganismAction>,
     waiters: Waiters,
+    /// 耳运行态（通话装配往这里装槽位；随实例重建一起作废）
+    voice: Arc<VoiceEarState>,
 }
 
 /// Agent 有机体宿主（进程级单例；测试可创建独立实例）
@@ -153,6 +160,47 @@ impl OrganismHost {
         }
     }
 
+    /// 开启一次语音通话：装耳槽位 → 取消旧 `Lane::Voice` Run（若有）→ 投 `VoiceStream`
+    ///
+    /// `voice_id` 是通话锚（= 通话任务 ID）。成功时返回耳写端句柄，handler 把它
+    /// 收到的音频帧 `send_audio(...).await` 进专属有界通道（满则挂起 = 背压）。
+    pub async fn voice_ear(
+        &self,
+        agent: Agent,
+        options: ModelCallOptions,
+        ctx: RequestContext,
+        voice_id: &str,
+        asr: Arc<dyn AsrDao>,
+        asr_timeout: Duration,
+    ) -> Result<VoiceEarHandle> {
+        let agent_id = agent.po.id.clone();
+        let entry = self.entry_for(agent, options, &ctx)?;
+        let (slot, handle) = VoiceEarSlot::new(
+            voice_id,
+            ctx.clone(),
+            asr,
+            asr_timeout,
+            DEFAULT_VOICE_CHANNEL_CAPACITY,
+        );
+        // 顶替旧通话：先装新槽位（旧槽位 retired + best-effort Close），再取消旧的
+        // Voice lane Run —— 否则 `deliver` 会把 VoiceStream 投进旧会话的收件箱，
+        // 新槽位的通道读端永远不会被 `VoiceProcessor::open` 取走。
+        entry.voice.install(slot);
+        if entry.system.is_active(Lane::Voice) {
+            entry.system.cancel(Lane::Voice);
+        }
+        let outcome = entry
+            .system
+            .submit(OrganismSignal::voice_stream(voice_id, Arc::new(ctx)));
+        match outcome {
+            SubmitOutcome::Woken(Lane::Voice) | SubmitOutcome::Delivered(Lane::Voice) => Ok(handle),
+            other => Err(err!(
+                Conflict,
+                "Agent {agent_id} 语音耳未能进入有机体: {other:?}"
+            )),
+        }
+    }
+
     /// 取消指定 Agent 的活跃思考 Run（返回是否确有活跃 Run 被取消）
     pub fn cancel(&self, agent_id: &str) -> bool {
         let entry = self
@@ -219,6 +267,7 @@ impl OrganismHost {
                 waiters: waiters.clone(),
             });
         let organism = assemble_organism_with(agent, options, vec![observer])?;
+        let voice = organism.voice_state();
         let system = organism.start(agent_id.clone(), "awaken", ctx.clone())?;
         // 新实例就绪后再关闭旧实例（其传感器任务随之退出）
         if let Some(old) = entries.remove(&agent_id) {
@@ -228,6 +277,7 @@ impl OrganismHost {
             fingerprint,
             system,
             waiters,
+            voice,
         });
         entries.insert(agent_id, entry.clone());
         Ok(entry)

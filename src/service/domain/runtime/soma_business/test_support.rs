@@ -247,6 +247,12 @@ pub enum RecordedAction {
     },
     /// 最终答复
     Reply { to: String, content: String },
+    /// 语音 turn 提交（一次发言 = 一条消息）
+    VoiceTurn {
+        voice_id: String,
+        transcript: String,
+        reply: String,
+    },
     /// 反射输出事件
     ReflexOutput { output_kind: String },
 }
@@ -275,6 +281,16 @@ pub fn summarize(actions: &Arc<Mutex<Vec<OrganismAction>>>) -> Vec<RecordedActio
             OrganismAction::Reply { to, content, .. } => RecordedAction::Reply {
                 to: to.id().to_string(),
                 content: content.clone(),
+            },
+            OrganismAction::VoiceTurn {
+                voice_id,
+                transcript,
+                reply,
+                ..
+            } => RecordedAction::VoiceTurn {
+                voice_id: voice_id.clone(),
+                transcript: transcript.clone(),
+                reply: reply.clone(),
             },
             OrganismAction::ReflexOutput { event } => RecordedAction::ReflexOutput {
                 output_kind: event.output_kind.clone(),

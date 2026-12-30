@@ -5,7 +5,7 @@
 //! 全部在端口之外；外部新消息与工具回执在收件箱汇合，由会话在轮次边界自决吸收。
 
 use crate::models::cortex_types::{ChatMessage, ModelCallOptions};
-use crate::models::message::Message;
+use crate::models::message::{Message, MessagePo};
 use crate::service::domain::runtime::compaction::{CompactMode, measure_turn_chain};
 use crate::service::domain::runtime::soma::{CancelToken, Processor, RunContext, Session, SomaRun};
 use crate::service::domain::runtime::soma_business::abort::{AbortKind, abort_brief};
@@ -18,6 +18,7 @@ use crate::service::domain::runtime::soma_business::{
     OrganismAction, OrganismSignal, ThinkBrain, ThinkContext,
 };
 use async_trait::async_trait;
+use common::enums::{MessageRole, MessageType};
 use common::error::{Result, err};
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -106,8 +107,24 @@ impl Processor<OrganismSignal, OrganismAction> for ThinkProcessor {
             overflow_compactions: 0,
             compacted: None,
             produced: Vec::new(),
+            voice_turn: None,
+            voice_pending: None,
         }))
     }
+}
+
+/// 一次语音发言（turn）的会话状态
+///
+/// 语音通话的提交单位是「一次发言」而不是「一段」：段到 → 拼进 `transcript`
+/// （替换对话里的 user 文本，不新开 turn）；大脑 Final → 提交点写一条 user
+/// （turn 全文）+ 一条 assistant，直接 `Processed`。
+struct VoiceTurn {
+    /// 通话锚（= 通话任务 ID）
+    voice_id: String,
+    /// 本 turn 最后一段的序号（提交时带给 `VoiceTurn` 动作）
+    seq: u64,
+    /// 本次发言的全文（段拼接）
+    transcript: String,
 }
 
 /// 一轮模型调用的走向
@@ -158,6 +175,12 @@ struct ThinkSession {
     /// 最终答复经 `OrganismAction::Reply.produced` 交给效应器，在哨兵判定之后、
     /// 落库之前把 final 正文漏写的 `attachment:` / `artifact:` 引用补到末尾。
     produced: Vec<crate::models::produced_resource::ProducedResource>,
+    /// 语音 turn 状态（`Some` = 本 Run 是语音发言，提交点走 `VoiceTurn` 而非 `Reply`）
+    voice_turn: Option<VoiceTurn>,
+    /// 挂起的语音段（C10）：本 Run 已有非语音对话在跑时到达的 `Utterance`，
+    /// 不丢弃而是暂存于此，Run 结束时原样重投（`take` 后 `emit_signal` → 新 Run）。
+    /// 只留最新一条：耳侧每次发来的都是「本 turn 至此刻的全文」，最新即最全。
+    voice_pending: Option<OrganismSignal>,
 }
 
 /// 会话主循环的两种正常出口（异常出口走 `Result::Err`）
@@ -177,6 +200,18 @@ impl Session<OrganismSignal, OrganismAction> for ThinkSession {
         // 异常中断兜底存档：不依赖模型，把中断时刻的进度写进短期记忆
         // （正常收尾不写；无记忆端口时 `save_abort` 默认空操作，行为零变化）
         match &result {
+            Ok(LoopEnd::Cancelled) if self.voice_turn.is_some() => {
+                // 语音 barge-in 是正常会话语义（用户重说一句），不是异常中断：
+                // 不写「异常中断」短期记忆，否则每次打断都会刷一条「被取消的任务」。
+                crate::log_info!(
+                    &run.ctx,
+                    "soma.think",
+                    agent_id = %run.agent_id,
+                    run_id = %run.run_id,
+                    rounds = self.rounds,
+                    "语音 barge-in：取消当前思考（不写异常中断存档）"
+                );
+            }
             Ok(LoopEnd::Cancelled) => {
                 self.save_abort(&run, AbortKind::Cancelled, None).await;
             }
@@ -185,6 +220,28 @@ impl Session<OrganismSignal, OrganismAction> for ThinkSession {
                     .await;
             }
             Ok(LoopEnd::Completed) => {}
+        }
+        // C10 hold 的出口：本 Run 结束（Final / 轮次耗尽 / 取消 / 失败）时，把挂起的
+        // 语音段 `take` 出来原样重投。走 `emit_signal` 而非改自身状态：RunDriver 在
+        // 会话返回后按序冲刷输出，此时槽位已 closing → 中枢为它唤醒一个新 Run。
+        if let Some(pending) = self.voice_pending.take() {
+            crate::log_info!(
+                &run.ctx,
+                "soma.think",
+                agent_id = %run.agent_id,
+                run_id = %run.run_id,
+                "本 Run 结束：重投挂起的语音段（唤醒新 Run）"
+            );
+            if let Err(e) = cx.emit_signal(pending) {
+                crate::log_warn!(
+                    &run.ctx,
+                    "soma.think",
+                    agent_id = %run.agent_id,
+                    run_id = %run.run_id,
+                    error = %e,
+                    "重投挂起语音段失败（信号丢弃）"
+                );
+            }
         }
         match result {
             Ok(_) => Ok(()),
@@ -251,6 +308,10 @@ impl ThinkSession {
                 RoundOutcome::ToolCalls => ready = false,
                 RoundOutcome::Final(content) => {
                     self.after_final(run, &content).await;
+                    // 语音：一次发言 = 一个 Run（不把后续发言并进同一次提交）
+                    if self.voice_turn.is_some() {
+                        return Ok(LoopEnd::Completed);
+                    }
                     // 轮后检查点：有补充输入就继续下一轮，否则会话结束
                     let mut more = false;
                     while let Some(signal) = cx.inbox().try_recv() {
@@ -410,6 +471,20 @@ impl ThinkSession {
         )
         .await;
         let content = format!("{}{summary}", exhausted_final_notice(self.max_rounds));
+        if let Some(turn) = &self.voice_turn {
+            cx.emit_action(OrganismAction::VoiceTurn {
+                voice_id: turn.voice_id.clone(),
+                seq: turn.seq,
+                transcript: turn.transcript.clone(),
+                reply: content,
+                produced: self.produced.clone(),
+            })?;
+            cx.emit_signal(OrganismSignal::voice_turn_committed(
+                turn.voice_id.clone(),
+                turn.seq,
+            ))?;
+            return Ok(());
+        }
         if let Some(to) = self.reply_target.clone() {
             cx.emit_action(OrganismAction::Reply {
                 to,
@@ -536,11 +611,72 @@ impl ThinkSession {
                 self.messages.append(&mut self.pending);
                 Ok(true)
             }
+            OrganismSignal::Utterance {
+                voice_id,
+                seq,
+                content,
+                ctx,
+            } => {
+                let text = content.as_text().to_string();
+                match self.voice_turn.as_mut() {
+                    Some(turn) => {
+                        // 同一 turn 内追加（大脑回应前到达）：不新开 turn。
+                        // 耳侧发来的 `Utterance` 内容恒为「本 turn 至此刻的全文」（段在耳侧
+                        // 拼接），所以这里是**用最新全文替换**而不是追加（追加会重复）。
+                        // 对话里的 user 文本同步替换成全文（下一轮模型看到的即全文）
+                        turn.seq = seq;
+                        turn.transcript = text;
+                        let anchor =
+                            voice_anchor(run, &voice_id, seq, &turn.transcript, ctx.as_deref());
+                        self.anchor = Some(Arc::new(anchor.clone()));
+                        self.reply_target = Some(Arc::new(anchor));
+                        if let Some(index) = self
+                            .messages
+                            .iter()
+                            .rposition(|message| matches!(message, ChatMessage::User { .. }))
+                        {
+                            self.messages[index] = ChatMessage::user(turn.transcript.clone());
+                        }
+                        Ok(self.awaiting.is_empty())
+                    }
+                    None if !self.opened => {
+                        let anchor =
+                            Arc::new(voice_anchor(run, &voice_id, seq, &text, ctx.as_deref()));
+                        self.anchor = Some(anchor.clone());
+                        self.messages = self.context.open(run, &anchor, None).await?;
+                        self.opened = true;
+                        self.reply_target = Some(anchor.clone());
+                        self.voice_turn = Some(VoiceTurn {
+                            voice_id,
+                            seq,
+                            transcript: text,
+                        });
+                        Ok(self.awaiting.is_empty())
+                    }
+                    None => {
+                        // 已有非语音对话在跑（消息先到）：本 Run 不并入语音 turn，
+                        // 但段不丢（C10 hold）：暂存 pending 槽，Run 结束时重投。
+                        crate::log_info!(
+                            &run.ctx,
+                            "soma.think",
+                            agent_id = %run.agent_id,
+                            run_id = %run.run_id,
+                            seq = seq,
+                            "语音段到达时本 Run 已有非语音对话：挂起 pending，Run 结束后重投"
+                        );
+                        self.voice_pending =
+                            Some(OrganismSignal::utterance(voice_id, seq, content, ctx));
+                        Ok(false)
+                    }
+                }
+            }
             // 路由错投的其它信号：不进入思考对话
             OrganismSignal::ReflexFrame { .. }
             | OrganismSignal::ToolCall { .. }
             | OrganismSignal::Settle { .. }
-            | OrganismSignal::ReflexGuidance { .. } => Ok(false),
+            | OrganismSignal::ReflexGuidance { .. }
+            | OrganismSignal::VoiceStream { .. }
+            | OrganismSignal::VoiceTurnCommitted { .. } => Ok(false),
         }
     }
 
@@ -594,6 +730,21 @@ impl ThinkSession {
         cx: &RunContext<OrganismSignal, OrganismAction>,
         content: &str,
     ) -> Result<()> {
+        if let Some(turn) = &self.voice_turn {
+            // 语音提交点：一次发言 = 一条消息（user 全文 + assistant，直接 Processed）
+            cx.emit_action(OrganismAction::VoiceTurn {
+                voice_id: turn.voice_id.clone(),
+                seq: turn.seq,
+                transcript: turn.transcript.clone(),
+                reply: content.to_string(),
+                produced: self.produced.clone(),
+            })?;
+            cx.emit_signal(OrganismSignal::voice_turn_committed(
+                turn.voice_id.clone(),
+                turn.seq,
+            ))?;
+            return Ok(());
+        }
         if let Some(to) = self.reply_target.clone() {
             cx.emit_action(OrganismAction::Reply {
                 to,
@@ -603,6 +754,41 @@ impl ThinkSession {
         }
         Ok(())
     }
+}
+
+/// 语音 turn 的内存锚点消息（**不落库**：消息只是提交点的记录）
+///
+/// 构造一条 `Message` 只是为了让 `ThinkContext::open(run, anchor, ..)` 与既有
+/// `Reply { to: Arc<Message> }` 的 Message 锚零改动；id 带 `voice:` 前缀便于辨识。
+fn voice_anchor(
+    run: &SomaRun,
+    voice_id: &str,
+    seq: u64,
+    text: &str,
+    ctx: Option<&crate::pkg::RequestContext>,
+) -> Message {
+    let user_id = ctx
+        .and_then(|ctx| ctx.user_id().cloned())
+        .unwrap_or_default();
+    let mut po = MessagePo::new(
+        format!("voice:{voice_id}:{seq}"),
+        run.ctx.project_id().cloned(),
+        run.ctx.task_id().cloned(),
+        user_id.clone(),
+        run.agent_id.clone(),
+        MessageRole::User,
+        MessageRole::Agent,
+        MessageType::Text,
+        text.to_string(),
+        None,
+        Default::default(),
+        None,
+        None,
+        run.ctx.organization_id().cloned(),
+        "voice".to_string(),
+    );
+    po.root_user_id = user_id;
+    Message::from_po(po)
 }
 
 /// 轮次耗尽 Final 的固定标注前缀：明示「已达上限 + 这是阶段性总结」，

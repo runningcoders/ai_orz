@@ -288,14 +288,7 @@ where
     /// 令牌在状态锁内翻转：后续 `deliver` 看到已取消槽位会将其视为不活跃，
     /// 新信号将唤醒新的 Run，而不是投进正在退出的旧收件箱。
     pub fn cancel(&self, lane: Lane) -> bool {
-        let state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        match state.runs.get(&lane) {
-            Some(slot) => {
-                slot.cancel.cancel();
-                true
-            }
-            None => false,
-        }
+        self.inner.cancel_lane(lane)
     }
 
     /// 停止 Sensors、取消并中止所有活跃 Run；幂等
@@ -334,6 +327,15 @@ where
             inner: self.inner.clone(),
         }
     }
+}
+
+/// 跨通路取消句柄：会话经 [`RunContext::cancel_lane`] 翻指定通路活跃 Run 的取消令牌
+fn cross_lane_cancel<S, A>(weak: Weak<SystemInner<S, A>>) -> Arc<dyn Fn(Lane) -> bool + Send + Sync>
+where
+    S: SomaSignal,
+    A: Send + Sync + 'static,
+{
+    Arc::new(move |lane| weak.upgrade().is_some_and(|sys| sys.cancel_lane(lane)))
 }
 
 fn signal_sink<S, A>(inner: &Arc<SystemInner<S, A>>) -> SignalSink<S>
@@ -499,7 +501,8 @@ where
                 }
             }
         });
-        let cx = RunContext::new(run.clone(), inbox, cancel, out_tx);
+        let cancel_lane = cross_lane_cancel(weak.clone());
+        let cx = RunContext::new(run.clone(), inbox, cancel, out_tx, cancel_lane);
         let mut session_fut = session.run(cx);
         let result = loop {
             tokio::select! {
@@ -584,6 +587,18 @@ where
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .sensor_tasks = tasks;
+    }
+
+    /// 取消指定通路的活跃 Run（翻取消令牌；无活跃 Run 返回 false）
+    fn cancel_lane(&self, lane: Lane) -> bool {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match state.runs.get(&lane) {
+            Some(slot) => {
+                slot.cancel.cancel();
+                true
+            }
+            None => false,
+        }
     }
 
     fn submit(self: &Arc<Self>, signal: S) -> SubmitOutcome {

@@ -19,6 +19,12 @@ pub enum Lane {
     Settle,
     /// 慢通路：反射旁路大脑（指导思考 / 溢出压缩回环）
     ReflexBrain,
+    /// 常驻通路：耳器官（语音流 → 段 → 转写 → [`Utterance`] 信号）
+    ///
+    /// 与 `Think` 的生命周期相反：`Think` 是任务型（一次 Run 一个 turn），
+    /// 耳是常驻型（一次通话一条 Run、跨 N 个 turn、不因 barge-in 退出）。
+    /// [`Utterance`]: crate::service::domain::runtime::soma_business::OrganismSignal::Utterance
+    Voice,
 }
 
 impl Lane {
@@ -29,6 +35,7 @@ impl Lane {
             Self::Think => "think",
             Self::Settle => "settle",
             Self::ReflexBrain => "reflex_brain",
+            Self::Voice => "voice",
         }
     }
 }

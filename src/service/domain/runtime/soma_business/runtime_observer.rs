@@ -44,6 +44,8 @@ fn lane_profile(lane: Lane) -> Option<(AgentRuntimeMode, ThinkingScene)> {
         Lane::Settle => Some((AgentRuntimeMode::Standard, ThinkingScene::Settle)),
         Lane::ReflexBrain => Some((AgentRuntimeMode::Reflex, ThinkingScene::Reflex)),
         Lane::Reflex => None,
+        // 耳器官（Voice）是常驻通话通路，不进思考运行态槽位
+        Lane::Voice => None,
     }
 }
 

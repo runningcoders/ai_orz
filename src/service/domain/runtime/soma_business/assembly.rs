@@ -15,6 +15,7 @@ use crate::models::brain::Brain;
 use crate::models::cortex_types::ModelCallOptions;
 use crate::service::domain::runtime::soma::{Observer, SomaTraceObserver};
 use crate::service::domain::runtime::soma_business::compaction::{RuntimeTurnMemory, TurnMemory};
+use crate::service::domain::runtime::soma_business::voice::VoiceEarState;
 use crate::service::domain::runtime::soma_business::{
     AgentTools, BrainDalChannel, NeuralBrain, Organism, OrganismAction, OrganismAssembler,
     OrganismSignal, PromptSource, ReplyEffector, ReplySender, RuntimeReplySender,
@@ -97,7 +98,10 @@ pub fn assemble_organism_with(
         .unwrap_or(3);
     let context_threshold =
         crate::service::domain::runtime::awakening::context_overflow_threshold(&agent).unwrap_or(0);
+    // 耳运行态：随有机体实例生灭（HostEntry 持有，通话装配往里面装槽位）
+    let voice_state = Arc::new(VoiceEarState::new());
     let mut assembler = OrganismAssembler::new(context, brain_port)
+        .voice_state(voice_state)
         .options(options)
         .max_rounds(max_rounds)
         .context_threshold(context_threshold)

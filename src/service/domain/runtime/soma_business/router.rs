@@ -24,6 +24,12 @@ impl Router<OrganismSignal> for OrganismRouter {
             OrganismSignal::ReflexFrame { .. } => RouteDecision::Dispatch(Lane::Reflex),
             OrganismSignal::Settle { .. } => RouteDecision::Dispatch(Lane::Settle),
             OrganismSignal::ReflexGuidance { .. } => RouteDecision::Dispatch(Lane::ReflexBrain),
+            // 语音段：交给大脑（一次发言 = 一条消息的输入单位）
+            OrganismSignal::Utterance { .. } => RouteDecision::Dispatch(Lane::Think),
+            // 语音控制面：开流 / turn 提交回执 → 耳器官常驻会话
+            OrganismSignal::VoiceStream { .. } | OrganismSignal::VoiceTurnCommitted { .. } => {
+                RouteDecision::Dispatch(Lane::Voice)
+            }
             // 机制直投信号不应走业务路由；误入时忽略而不是误唤醒通路
             OrganismSignal::ToolCall { .. } | OrganismSignal::ToolResult { .. } => {
                 RouteDecision::Ignore

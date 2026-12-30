@@ -46,6 +46,23 @@ pub enum OrganismAction {
         /// 反射输出事件（含 agent_id 与最小载荷，不复制整帧原始 body）
         event: ReflexOutputEvent,
     },
+    /// 语音 turn 提交：一次发言 = 一条消息（user 全文 + assistant）
+    ///
+    /// 语音通话的提交点：**不走 `Reply`** —— `Reply` 经 `RuntimeReplySender` 落一条
+    /// Pending 消息并再触发消费，而语音通话的消息「只有记录、没有待办」：两条都
+    /// 直接 `Processed` 落库（不经 Pending 队列、不做 recovery 重投）。
+    VoiceTurn {
+        /// 通话锚（= 通话任务 ID）
+        voice_id: String,
+        /// 本 turn 的段序号（提交时最后一条 Utterance 的 seq）
+        seq: u64,
+        /// 本次发言的全文（turn 内各段拼接）
+        transcript: String,
+        /// 大脑最终答复正文
+        reply: String,
+        /// 本轮工具产出的附件 / 产物（final 正文漏写引用时查漏补缺）
+        produced: Vec<crate::models::produced_resource::ProducedResource>,
+    },
     /// 最终答复：回答触发本轮思考的这条消息
     ///
     /// 携带触发消息本体，由效应器按业务规则决定投递对象（对等回复 / 用户回复 /
@@ -105,6 +122,19 @@ impl serde::Serialize for OrganismAction {
                 "type": "reply",
                 "message_id": to.po.id,
                 "content": content,
+            }),
+            Self::VoiceTurn {
+                voice_id,
+                seq,
+                transcript,
+                reply,
+                ..
+            } => serde_json::json!({
+                "type": "voice_turn",
+                "voice_id": voice_id,
+                "seq": seq,
+                "transcript_chars": transcript.chars().count(),
+                "reply_chars": reply.chars().count(),
             }),
         };
         value.serialize(serializer)

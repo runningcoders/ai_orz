@@ -3,9 +3,10 @@ use crate::models::message::{Message, MessagePo};
 use crate::pkg::RequestContext;
 use crate::pkg::storage::test_support::init_for_test;
 use crate::service::domain::runtime::soma::{
-    Delivery, Destination, Lane, RouteDecision, Router, Sensor, SignalSink, SomaRun, SomaSignal,
-    SubmitOutcome,
+    Delivery, Destination, Lane, Processor, RouteDecision, Router, RunContext, Sensor, Session,
+    SignalSink, Soma, SomaRun, SomaSignal, SomaSystem, SubmitOutcome,
 };
+use crate::service::domain::runtime::soma_business::signal::UtteranceContent;
 use async_trait::async_trait;
 use common::enums::{CallerType, MessageRole};
 use common::error::Result;
@@ -216,4 +217,168 @@ async fn message_ingress_reports_full_and_closed() {
         ingress.try_ingest(message("m3")).is_err(),
         "传感器关闭后应返回错误"
     );
+}
+
+/// 语音信号契约：Utterance / VoiceStream / VoiceTurnCommitted 三条都是 Auto + Lossless + 无关联 id
+#[tokio::test]
+async fn voice_signals_declare_auto_lossless_and_no_message_id() {
+    init_for_test().await;
+    let utt = OrganismSignal::utterance(
+        "voice-1",
+        3,
+        UtteranceContent::Text("你好".to_string()),
+        None,
+    );
+    assert_eq!(utt.destination(), Destination::Auto);
+    assert_eq!(utt.delivery(), Delivery::Lossless);
+    assert_eq!(utt.correlation(), None);
+    assert!(utt.tool_failure("x").is_none());
+    let json = serde_json::to_value(&utt).expect("序列化");
+    assert_eq!(json["type"], "utterance");
+    assert_eq!(json["voice_id"], "voice-1");
+    assert_eq!(json["seq"], 3);
+    assert_eq!(json["chars"], 2);
+    assert!(
+        json.get("message_id").is_none(),
+        "Utterance 不落库、不携带 message_id"
+    );
+
+    let stream = OrganismSignal::voice_stream("voice-1", Arc::new(RequestContext::new_system()));
+    assert_eq!(stream.destination(), Destination::Auto);
+    assert_eq!(stream.delivery(), Delivery::Lossless);
+    assert_eq!(stream.correlation(), None);
+    assert_eq!(
+        serde_json::to_value(&stream).unwrap()["type"],
+        "voice_stream"
+    );
+
+    let committed = OrganismSignal::voice_turn_committed("voice-1", 7);
+    assert_eq!(committed.destination(), Destination::Auto);
+    assert_eq!(committed.delivery(), Delivery::Lossless);
+    assert_eq!(committed.correlation(), None);
+    let json = serde_json::to_value(&committed).unwrap();
+    assert_eq!(json["type"], "voice_turn_committed");
+    assert_eq!(json["voice_id"], "voice-1");
+    assert_eq!(json["seq"], 7, "提交回执必须带提交 turn 的段号");
+
+    // 通路枚举：Lane::Voice 的稳定标识
+    assert_eq!(Lane::Voice.as_str(), "voice");
+}
+
+#[tokio::test]
+async fn utterance_signal_carries_its_own_context() {
+    let base = crate::service::domain::runtime::soma_business::test_support::test_ctx().await;
+    let call_ctx = base
+        .to_builder()
+        .user_id("user-7")
+        .agent_id("agent-1")
+        .project_id("proj-v")
+        .task_id("task-v")
+        .build();
+    let signal = OrganismSignal::utterance(
+        "voice-1",
+        1,
+        UtteranceContent::Text("hi".to_string()),
+        Some(Arc::new(call_ctx)),
+    );
+    let run_ctx = signal.run_context(&base);
+    assert_eq!(run_ctx.user_id().map(String::as_str), Some("user-7"));
+    assert_eq!(run_ctx.project_id().map(String::as_str), Some("proj-v"));
+    assert_eq!(run_ctx.task_id().map(String::as_str), Some("task-v"));
+    assert_eq!(run_ctx.agent_id().map(String::as_str), Some("agent-1"));
+}
+
+#[tokio::test]
+async fn router_dispatches_voice_signals_to_think_and_voice_lanes() {
+    let router = OrganismRouter;
+    let ctx = crate::service::domain::runtime::soma_business::test_support::test_ctx().await;
+    let run = SomaRun::new("agent-1", "awaken", ctx);
+    assert_eq!(
+        router.route(
+            &run,
+            &OrganismSignal::utterance("voice-1", 1, UtteranceContent::Text("hi".into()), None)
+        ),
+        RouteDecision::Dispatch(Lane::Think),
+        "Utterance 进慢通路思考"
+    );
+    assert_eq!(
+        router.route(
+            &run,
+            &OrganismSignal::voice_stream("voice-1", Arc::new(RequestContext::new_system()))
+        ),
+        RouteDecision::Dispatch(Lane::Voice),
+        "VoiceStream 唤醒耳器官（Lane::Voice）"
+    );
+    assert_eq!(
+        router.route(&run, &OrganismSignal::voice_turn_committed("voice-1", 1)),
+        RouteDecision::Dispatch(Lane::Voice),
+        "VoiceTurnCommitted 回耳侧清 uncommitted"
+    );
+}
+
+/// 永不读取收件箱的 Think 处理器：把无损队列占满（验证 Utterance 满时拒绝而非覆盖）
+struct HoldProcessor;
+
+impl Processor<OrganismSignal, OrganismAction> for HoldProcessor {
+    fn name(&self) -> &str {
+        "hold-think"
+    }
+
+    fn open(&self, _run: &SomaRun) -> Result<Box<dyn Session<OrganismSignal, OrganismAction>>> {
+        Ok(Box::new(HoldSession))
+    }
+}
+
+struct HoldSession;
+
+#[async_trait]
+impl Session<OrganismSignal, OrganismAction> for HoldSession {
+    async fn run(&mut self, _cx: RunContext<OrganismSignal, OrganismAction>) -> Result<()> {
+        std::future::pending::<()>().await;
+        Ok(())
+    }
+}
+
+/// C5：Utterance 是无损投递 —— 无损队列满时被拒（不覆盖最旧），并计入 inbox_rejected
+#[tokio::test]
+async fn utterance_is_lossless_rejected_when_inbox_full() {
+    let soma = Arc::new(
+        Soma::<OrganismSignal, OrganismAction>::builder()
+            .router(Arc::new(OrganismRouter))
+            .processor(Lane::Think, Arc::new(HoldProcessor))
+            .inbox_capacity(4)
+            .lossless_capacity(1)
+            .build()
+            .expect("soma 应构建成功"),
+    );
+    let sys = SomaSystem::start(
+        "agent-1",
+        "awaken",
+        crate::service::domain::runtime::soma_business::test_support::test_ctx().await,
+        soma,
+    )
+    .expect("实例应启动成功");
+
+    assert_eq!(
+        sys.submit(OrganismSignal::utterance(
+            "voice-1",
+            1,
+            UtteranceContent::Text("第一段".into()),
+            None
+        )),
+        SubmitOutcome::Woken(Lane::Think),
+        "首条 Utterance 唤醒 Think Run"
+    );
+    let second = sys.submit(OrganismSignal::utterance(
+        "voice-1",
+        2,
+        UtteranceContent::Text("第一段第二段".into()),
+        None,
+    ));
+    assert!(
+        matches!(second, SubmitOutcome::Dropped(_)),
+        "无损队列满 ⇒ 拒绝（不覆盖最旧），实际 {second:?}"
+    );
+    assert_eq!(sys.stats().inbox_rejected, 1, "拒绝计数 +1");
+    sys.shutdown();
 }
