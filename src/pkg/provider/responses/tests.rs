@@ -461,8 +461,8 @@ async fn reasoning_items_are_collected() {
 fn sse_non_semantic_events_are_ignored() {
     for data in [
         r#"{"type":"response.created","response":{}}"#,
-        r#"{"type":"response.function_call_arguments.delta","delta":"{\"a\":"}"#,
         r#"{"type":"response.output_item.done","item":{}}"#,
+        r#"{"type":"response.output_item.added","item":{"type":"message","id":"msg_1"}}"#,
         r#"{"type":"response.reasoning_summary_part.added"}"#,
         r#"{"type":"response.in_progress","response":{}}"#,
     ] {
@@ -684,8 +684,10 @@ async fn stream_with_emits_semantic_deltas_and_returns_terminal() {
         "data: [DONE]\n".to_string(),
     ]);
     let mut deltas: Vec<(String, String)> = Vec::new();
-    let end = consume_responses_stream_with(s, IDLE, None, &mut |content, reasoning| {
-        deltas.push((content, reasoning));
+    let end = consume_responses_stream_with(s, IDLE, None, &mut |event| {
+        if let ResponsesStreamEvent::Delta { content, reasoning } = event {
+            deltas.push((content, reasoning));
+        }
     })
     .await;
     match end {
@@ -716,7 +718,12 @@ async fn stream_with_connection_cut_is_failed() {
         "data: {\"type\":\"response.output_text.delta\",\"delta\":\"半截\"}\n".to_string(),
     ]);
     let mut seen = 0usize;
-    let end = consume_responses_stream_with(s, IDLE, None, &mut |_, _| seen += 1).await;
+    let end = consume_responses_stream_with(s, IDLE, None, &mut |event| {
+        if matches!(event, ResponsesStreamEvent::Delta { .. }) {
+            seen += 1;
+        }
+    })
+    .await;
     match end {
         ResponsesStreamEnd::Failed(e) => {
             assert!(format!("{e}").contains("terminal"), "{e}");
@@ -950,4 +957,303 @@ async fn responses_channel_idle_timeout_emits_timeout() {
         }
         other => panic!("应判空闲超时，实际 {other:?}"),
     }
+}
+
+// ==================== function_call 流式就绪（ToolCallReady） ====================
+
+/// 拼一个 Responses SSE 行（data: <json>）
+fn sse(v: serde_json::Value) -> String {
+    format!("data: {v}\n")
+}
+
+/// 收集一次流式消费里的 ToolCallReady 事件
+async fn collect_ready(
+    chunks: Vec<String>,
+) -> (
+    Vec<crate::models::cortex_types::ToolCallRequest>,
+    ResponsesStreamEnd,
+) {
+    let s = stream_of(chunks);
+    let mut ready = Vec::new();
+    let end = consume_responses_stream_with(s, IDLE, None, &mut |event| {
+        if let ResponsesStreamEvent::ToolCallReady(call) = event {
+            ready.push(call);
+        }
+    })
+    .await;
+    (ready, end)
+}
+
+fn completed_line(output: serde_json::Value) -> String {
+    sse(serde_json::json!({
+        "type": "response.completed",
+        "response": { "status": "completed", "output": output }
+    }))
+}
+
+/// C1：arguments 闭合的那一刻发出 ToolCallReady（恰好一次），后续分片不重发
+#[tokio::test]
+async fn function_call_arguments_close_emits_tool_call_ready() {
+    let chunks = vec![
+        sse(serde_json::json!({
+            "type": "response.output_item.added",
+            "output_index": 0,
+            "item": {
+                "type": "function_call",
+                "id": "fc_1",
+                "call_id": "call_1",
+                "name": "get_weather",
+                "arguments": ""
+            }
+        })),
+        sse(serde_json::json!({
+            "type": "response.function_call_arguments.delta",
+            "item_id": "fc_1",
+            "output_index": 0,
+            "delta": "{\"city\":"
+        })),
+        // 到这里还不闭合（JSON 半截）→ 不应有 ToolCallReady
+        sse(serde_json::json!({
+            "type": "response.function_call_arguments.delta",
+            "item_id": "fc_1",
+            "output_index": 0,
+            "delta": "\"SF\"}"
+        })),
+        // 闭合后再来分片也不应重发
+        sse(serde_json::json!({
+            "type": "response.function_call_arguments.delta",
+            "item_id": "fc_1",
+            "output_index": 0,
+            "delta": " "
+        })),
+        completed_line(serde_json::json!([
+            {"type": "function_call", "call_id": "call_1", "name": "get_weather", "arguments": "{\"city\":\"SF\"}"}
+        ])),
+    ];
+    let (ready, end) = collect_ready(chunks).await;
+    assert!(matches!(end, ResponsesStreamEnd::Done(_)), "应收到终态");
+    assert_eq!(ready.len(), 1, "一个槽位只发一次 ToolCallReady：{ready:?}");
+    assert_eq!(ready[0].id, "call_1");
+    assert_eq!(ready[0].name, "get_weather");
+    assert_eq!(ready[0].arguments, serde_json::json!({"city": "SF"}));
+}
+
+/// C1 反例：arguments 永远拼不成合法 JSON → 零 ToolCallReady（终态兜底）
+#[tokio::test]
+async fn invalid_arguments_json_never_emit_tool_call_ready() {
+    let chunks = vec![
+        sse(serde_json::json!({
+            "type": "response.output_item.added",
+            "output_index": 0,
+            "item": {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "t", "arguments": ""}
+        })),
+        sse(serde_json::json!({
+            "type": "response.function_call_arguments.delta",
+            "item_id": "fc_1",
+            "output_index": 0,
+            "delta": "{\"city\":"
+        })),
+        completed_line(serde_json::json!([
+            {"type": "function_call", "call_id": "call_1", "name": "t", "arguments": "{\"city\":"}
+        ])),
+    ];
+    let (ready, end) = collect_ready(chunks).await;
+    assert!(matches!(end, ResponsesStreamEnd::Done(_)));
+    assert!(
+        ready.is_empty(),
+        "JSON 未闭合不得发 ToolCallReady：{ready:?}"
+    );
+}
+
+/// C2：多个 function_call 交错分片（无 index 语义，靠 item_id / output_index 归并）不得串参
+#[tokio::test]
+async fn parallel_function_calls_do_not_mix_arguments() {
+    let chunks = vec![
+        sse(serde_json::json!({
+            "type": "response.output_item.added", "output_index": 0,
+            "item": {"type": "function_call", "id": "fc_a", "call_id": "call_a", "name": "tool_a", "arguments": ""}
+        })),
+        sse(serde_json::json!({
+            "type": "response.output_item.added", "output_index": 1,
+            "item": {"type": "function_call", "id": "fc_b", "call_id": "call_b", "name": "tool_b", "arguments": ""}
+        })),
+        // 交错分片
+        sse(serde_json::json!({
+            "type": "response.function_call_arguments.delta", "item_id": "fc_a", "output_index": 0, "delta": "{\"a\":"
+        })),
+        sse(serde_json::json!({
+            "type": "response.function_call_arguments.delta", "item_id": "fc_b", "output_index": 1, "delta": "{\"b\":"
+        })),
+        sse(serde_json::json!({
+            "type": "response.function_call_arguments.delta", "item_id": "fc_b", "output_index": 1, "delta": "2}"
+        })),
+        sse(serde_json::json!({
+            "type": "response.function_call_arguments.delta", "item_id": "fc_a", "output_index": 0, "delta": "1}"
+        })),
+        completed_line(serde_json::json!([
+            {"type": "function_call", "call_id": "call_a", "name": "tool_a", "arguments": "{\"a\":1}"},
+            {"type": "function_call", "call_id": "call_b", "name": "tool_b", "arguments": "{\"b\":2}"}
+        ])),
+    ];
+    let (ready, end) = collect_ready(chunks).await;
+    assert!(matches!(end, ResponsesStreamEnd::Done(_)));
+    assert_eq!(ready.len(), 2, "两个槽位各发一次：{ready:?}");
+    let by_id: std::collections::HashMap<&str, &crate::models::cortex_types::ToolCallRequest> =
+        ready.iter().map(|c| (c.id.as_str(), c)).collect();
+    assert_eq!(by_id["call_a"].name, "tool_a");
+    assert_eq!(by_id["call_a"].arguments, serde_json::json!({"a": 1}));
+    assert_eq!(by_id["call_b"].name, "tool_b");
+    assert_eq!(by_id["call_b"].arguments, serde_json::json!({"b": 2}));
+}
+
+/// C2 兜底路径：事件不带 item_id，仅凭 output_index 归并
+#[tokio::test]
+async fn parallel_function_calls_fall_back_to_output_index_when_item_id_missing() {
+    let chunks = vec![
+        sse(serde_json::json!({
+            "type": "response.output_item.added", "output_index": 0,
+            "item": {"type": "function_call", "id": "fc_a", "call_id": "call_a", "name": "tool_a", "arguments": ""}
+        })),
+        sse(serde_json::json!({
+            "type": "response.output_item.added", "output_index": 1,
+            "item": {"type": "function_call", "id": "fc_b", "call_id": "call_b", "name": "tool_b", "arguments": ""}
+        })),
+        // 无 item_id，只有 output_index
+        sse(serde_json::json!({
+            "type": "response.function_call_arguments.delta", "output_index": 1, "delta": "{\"b\":2}"
+        })),
+        sse(serde_json::json!({
+            "type": "response.function_call_arguments.delta", "output_index": 0, "delta": "{\"a\":1}"
+        })),
+        completed_line(serde_json::json!([
+            {"type": "function_call", "call_id": "call_a", "name": "tool_a", "arguments": "{\"a\":1}"},
+            {"type": "function_call", "call_id": "call_b", "name": "tool_b", "arguments": "{\"b\":2}"}
+        ])),
+    ];
+    let (ready, end) = collect_ready(chunks).await;
+    assert!(matches!(end, ResponsesStreamEnd::Done(_)));
+    let by_id: std::collections::HashMap<&str, &crate::models::cortex_types::ToolCallRequest> =
+        ready.iter().map(|c| (c.id.as_str(), c)).collect();
+    assert_eq!(by_id["call_a"].arguments, serde_json::json!({"a": 1}));
+    assert_eq!(by_id["call_b"].arguments, serde_json::json!({"b": 2}));
+}
+
+/// C1 的另一条入口：`function_call_arguments.done`（整段定稿）也能闭合
+#[tokio::test]
+async fn function_call_arguments_done_emits_tool_call_ready() {
+    let chunks = vec![
+        sse(serde_json::json!({
+            "type": "response.output_item.added", "output_index": 0,
+            "item": {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "get_weather", "arguments": ""}
+        })),
+        sse(serde_json::json!({
+            "type": "response.function_call_arguments.done", "item_id": "fc_1", "output_index": 0,
+            "arguments": "{\"city\":\"SF\"}"
+        })),
+        completed_line(serde_json::json!([
+            {"type": "function_call", "call_id": "call_1", "name": "get_weather", "arguments": "{\"city\":\"SF\"}"}
+        ])),
+    ];
+    let (ready, end) = collect_ready(chunks).await;
+    assert!(matches!(end, ResponsesStreamEnd::Done(_)));
+    assert_eq!(ready.len(), 1);
+    assert_eq!(ready[0].arguments, serde_json::json!({"city": "SF"}));
+}
+
+/// message / reasoning 的 output_item.* 仍是 Ignore（不建 function_call 槽）
+#[test]
+fn non_function_call_output_items_stay_ignored() {
+    for kind in ["message", "reasoning"] {
+        let line = format!(
+            "data: {{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{{\"type\":\"{kind}\",\"id\":\"x\"}}}}"
+        );
+        assert!(
+            matches!(
+                parse_responses_sse_line(&line).expect("parse"),
+                ResponsesSse::Ignore
+            ),
+            "{kind} 的 output_item 仍应忽略"
+        );
+    }
+}
+
+/// C3：神经通道端到端 —— 流式先 ToolCall，再 Completed；终态 ThinkResult 逐字段等价
+#[tokio::test]
+async fn responses_channel_tool_call_ready_precedes_completed() {
+    let body = concat!(
+        "data: {\"type\":\"response.output_item.added\",\"output_index\":0,",
+        "\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",",
+        "\"name\":\"get_weather\",\"arguments\":\"\"}}\n\n",
+        "data: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",",
+        "\"output_index\":0,\"delta\":\"{\\\"city\\\":\\\"SF\\\"}\"}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",",
+        "\"output\":[{\"type\":\"function_call\",\"call_id\":\"call_1\",",
+        "\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"SF\\\"}\"}]}}\n\n",
+        "data: [DONE]\n\n",
+    )
+    .to_string();
+    let (base_url, server) = spawn_responses_sse_server(body);
+    let provider = provider_with_base(base_url);
+    let (mut center, executor) = NeuralCenter::new();
+    let mut all_rx = center.subscribe(&[]);
+    let control_tx = center.control_sender();
+    let worker = tokio::spawn(async move {
+        call_responses_channel_with_idle(ctx(), &responses_client(), &provider, executor, IDLE)
+            .await;
+    });
+    control_tx.send(start_control()).await.unwrap();
+    let result = center.run().await.expect("通道应返回 Completed");
+    worker.await.unwrap();
+    server.join().unwrap();
+
+    let mut kinds = Vec::new();
+    while let Some(signal) = all_rx.recv().await {
+        kinds.push(signal.kind());
+    }
+    assert_eq!(
+        kinds,
+        vec![
+            SignalKind::Started,
+            SignalKind::ToolCall,
+            SignalKind::Completed
+        ],
+        "ToolCallReady 必须早于 Completed：{kinds:?}"
+    );
+    match result {
+        ThinkResult::ToolCall { tool_calls, .. } => {
+            assert_eq!(tool_calls.len(), 1);
+            assert_eq!(tool_calls[0].id, "call_1");
+            assert_eq!(tool_calls[0].name, "get_weather");
+            assert_eq!(tool_calls[0].arguments, serde_json::json!({"city": "SF"}));
+        }
+        other => panic!("终态应为 ToolCall，实际 {other:?}"),
+    }
+}
+
+/// C1 时序证据：无终态事件时，闭合 delta 也已发出 ToolCallReady
+/// （证明信号来自「参数闭合那一刻」，不是等到终态才补发）
+#[tokio::test]
+async fn tool_call_ready_is_emitted_at_closure_before_terminal() {
+    let chunks = vec![
+        sse(serde_json::json!({
+            "type": "response.output_item.added", "output_index": 0,
+            "item": {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "t", "arguments": ""}
+        })),
+        sse(serde_json::json!({
+            "type": "response.function_call_arguments.delta", "item_id": "fc_1",
+            "output_index": 0, "delta": "{\"a\":1}"
+        })),
+        // 故意不发 response.completed：流被截断
+    ];
+    let (ready, end) = collect_ready(chunks).await;
+    assert_eq!(
+        ready.len(),
+        1,
+        "闭合 delta 到达即发 ToolCallReady：{ready:?}"
+    );
+    assert_eq!(ready[0].id, "call_1");
+    assert!(
+        matches!(end, ResponsesStreamEnd::Failed(_)),
+        "无终态应判失败"
+    );
 }

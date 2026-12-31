@@ -18,9 +18,8 @@
 
 use super::openai::{
     StreamAccumulator, StreamEnd, consume_think_stream_with, finish_think_result,
-    parse_non_stream_response, send_chat_request,
+    parse_non_stream_response, send_chat_request, tool_call_ready,
 };
-use crate::models::cortex_types::ToolCallRequest;
 use crate::models::model_provider::ModelProviderPo;
 use crate::pkg::RequestContext;
 use crate::pkg::http::presets;
@@ -154,18 +153,14 @@ fn on_think_chunk(
         return last;
     }
     for (&index, tc) in &acc.tool_calls {
-        if ready.contains(&index) || tc.id.is_empty() || tc.name.is_empty() {
+        if ready.contains(&index) {
             continue;
         }
-        let Ok(arguments) = serde_json::from_str::<serde_json::Value>(&tc.arguments) else {
+        let Some(call) = tool_call_ready(&tc.id, &tc.name, &tc.arguments) else {
             continue;
         };
         ready.insert(index);
-        sink.emit_stage(NeuralSignal::ToolCallReady(ToolCallRequest {
-            id: tc.id.clone(),
-            name: tc.name.clone(),
-            arguments,
-        }));
+        sink.emit_stage(NeuralSignal::ToolCallReady(call));
         last = Some(SignalKind::ToolCall);
     }
     last
