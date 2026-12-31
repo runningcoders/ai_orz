@@ -98,7 +98,7 @@ impl RuntimeDomainImpl {
             task_id.clone(),
             voice_call_title(title),
             format!(
-                "Agent {agent_id} 的语音通话会话宿主任务：本次通话的转写消息与产物归到本任务。                 挂断（`/voice/call/end`）只落结束标记，**不改任务状态**——活有没有干完由执行人自己推进"
+                "Agent {agent_id} {VOICE_CALL_TASK_DESC_ANCHOR}本次通话的转写消息与产物归到本任务。                 挂断（`/voice/call/end`）只落结束标记，**不改任务状态**——活有没有干完由执行人自己推进"
             ),
             0,
             vec![REFLEX_PROJECT_TAG.to_string()],
@@ -188,6 +188,20 @@ fn host_task_title(custom: Option<&str>) -> String {
         })
 }
 
+/// 语音通话宿主任务的描述锚：写入正文与识别判据共用同一份文本（改一处即两处同步）
+///
+/// 通话任务与 reflex 其他宿主任务（`bind_reflex_context` 建的「reflex 模式会话宿主任务」）
+/// 的区分只在描述正文——标题可被用户自定义（`voice_call_title`），不能当判据。
+pub(crate) const VOICE_CALL_TASK_DESC_ANCHOR: &str = "的语音通话会话宿主任务：";
+
+/// 该任务是不是一通**语音通话**的宿主任务（判「reflex 绑定的是一次已结束的通话」用）
+///
+/// 只看描述锚，不看标题（用户可自命名）也不看 tags（`reflex` 标签两者都带）。
+/// 存量已落库的通话任务描述本就含该锚（写入正文同源），无需迁移。
+pub(crate) fn is_voice_call_task(task: &Task) -> bool {
+    task.po.description.contains(VOICE_CALL_TASK_DESC_ANCHOR)
+}
+
 /// 语音通话宿主任务标题：调用方显式命名优先，否则用本地日期时间。
 ///
 /// 与 `host_task_title` 同口径（`YYYY-MM-DD HH:MM`），但前缀是「语音通话」而不是
@@ -211,6 +225,40 @@ mod tests {
     fn custom_title_is_trimmed_and_preferred() {
         assert_eq!(host_task_title(Some("  新对局  ")), "新对局".to_string());
         assert!(host_task_title(Some("   ")).contains("Reflex 会话"));
+    }
+
+    #[test]
+    fn is_voice_call_task_matches_only_call_host_task() {
+        use super::is_voice_call_task;
+        let call = crate::models::task::Task::new(
+            "t-call".to_string(),
+            "自定义标题".to_string(),
+            format!(
+                "Agent a1 {}本次通话的转写消息与产物归到本任务。",
+                super::VOICE_CALL_TASK_DESC_ANCHOR
+            ),
+            0,
+            vec!["reflex".to_string()],
+            None,
+            None,
+            None,
+            Vec::new(),
+            "u1".to_string(),
+            common::enums::AssigneeType::Agent,
+            "a1".to_string(),
+            Some("p1".to_string()),
+            "u1".to_string(),
+        );
+        assert!(
+            is_voice_call_task(&call),
+            "自定义标题不妨碍识别（只看描述锚）"
+        );
+        let mut other = call.clone();
+        other.po.description = "Agent a1 的 reflex 模式会话宿主任务：旁路大脑".to_string();
+        assert!(
+            !is_voice_call_task(&other),
+            "普通 reflex 宿主任务不是通话任务"
+        );
     }
 
     #[test]

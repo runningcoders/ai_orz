@@ -2114,3 +2114,391 @@ async fn c4_routes_are_registered_and_match() {
         );
     }
 }
+
+// ==================== F2：WS 断开清 reflex（on_closed）+ 409 可判别 ====================
+
+/// 把 `CallWsPipe` 装好（voice_id = task_id）并返回管道
+fn f2_pipe(
+    ctx: &RequestContext,
+    agent_id: &str,
+    voice_id: &str,
+) -> (
+    super::call_session::CallWsPipe,
+    tokio::sync::mpsc::Receiver<crate::service::domain::runtime::soma_business::voice::VoiceInput>,
+) {
+    use crate::service::domain::runtime::soma_business::voice::{
+        DEFAULT_ASR_TIMEOUT_MS, VoiceEarSlot,
+    };
+    let dao = Arc::new(CountingAsrDao::new("不会走到转写", vec!["不会走到转写"]));
+    let (slot, handle) = VoiceEarSlot::new(
+        voice_id.to_string(),
+        ctx.clone(),
+        dao,
+        std::time::Duration::from_millis(DEFAULT_ASR_TIMEOUT_MS),
+        8,
+    );
+    let rx = slot.take_receiver().expect("读端只取一次");
+    let pipe = super::call_session::CallWsPipe::new(
+        ctx.clone(),
+        agent_id.to_string(),
+        handle,
+        None,
+        Arc::new(|| 0),
+    );
+    (pipe, rx)
+}
+
+/// F2-1：WS 断开（on_closed）→ 本次通话仍是当前锚 ⇒ reflex 退出
+#[sqlx::test]
+async fn f2_1_ws_close_exits_reflex_when_call_still_current(pool: SqlitePool) {
+    use crate::pkg::agent_runtime_state::AgentRuntimeStateManager;
+    use crate::pkg::reflex::ReflexContext;
+    use crate::pkg::ws::WsServerHandler;
+    use crate::service::domain::runtime::soma_business::ReflexHost;
+    use common::enums::AgentRuntimeMode;
+
+    crate::pkg::request_context_test_support::init_service_for_test();
+    let ctx = crate::pkg::request_context_test_support::new_test_ctx("admin", pool);
+    init_global_storage().await;
+    let agent_id = seed_agent(&ctx, "call-agent-f2-1").await;
+    let manager = AgentRuntimeStateManager::global();
+    manager.remove(&agent_id);
+    let host = ReflexHost::global();
+
+    assert!(manager.enter_reflex(&agent_id, Some("task-f2-1"), Some("proj-f2-1")));
+    assert!(host.ensure_started_with(
+        &agent_id,
+        Some(ReflexContext::new("proj-f2-1", "task-f2-1", "admin")),
+    ));
+    assert_eq!(manager.get_mode(&agent_id), AgentRuntimeMode::Reflex);
+
+    // 无在途槽位（probe 返 None）⇒ 本次通话仍是当前锚（残留 reflex 该清）
+    let (pipe, _rx) = f2_pipe(&ctx, &agent_id, "task-f2-1");
+    let pipe = pipe.with_current_voice_probe(Arc::new(|_| None));
+    pipe.on_closed().await;
+
+    assert_eq!(
+        manager.get_mode(&agent_id),
+        AgentRuntimeMode::Standard,
+        "WS 断开后必须退出 reflex（否则徽标仍是专注模式 + 再拨号 409）"
+    );
+    assert!(
+        host.context(&agent_id).is_none(),
+        "退出后 ReflexContext 绑定必须清空"
+    );
+    manager.remove(&agent_id);
+}
+
+/// F2-2：旧通话被新通话顶替 ⇒ 旧连接 on_closed 不得清新通话的 reflex
+#[sqlx::test]
+async fn f2_2_superseded_close_does_not_clear_new_call_reflex(pool: SqlitePool) {
+    use crate::pkg::agent_runtime_state::AgentRuntimeStateManager;
+    use crate::pkg::reflex::ReflexContext;
+    use crate::pkg::ws::WsServerHandler;
+    use crate::service::domain::runtime::soma_business::ReflexHost;
+    use common::enums::AgentRuntimeMode;
+
+    crate::pkg::request_context_test_support::init_service_for_test();
+    let ctx = crate::pkg::request_context_test_support::new_test_ctx("admin", pool);
+    init_global_storage().await;
+    let agent_id = seed_agent(&ctx, "call-agent-f2-2").await;
+    let manager = AgentRuntimeStateManager::global();
+    manager.remove(&agent_id);
+    let host = ReflexHost::global();
+
+    // 当前 reflex 绑的是**新**通话 task-f2-new
+    assert!(manager.enter_reflex(&agent_id, Some("task-f2-new"), Some("proj-f2-2")));
+    assert!(host.ensure_started_with(
+        &agent_id,
+        Some(ReflexContext::new("proj-f2-2", "task-f2-new", "admin")),
+    ));
+
+    // 旧连接（voice_id = task-f2-old）断开，probe 说当前在途是新通话
+    let (pipe, _rx) = f2_pipe(&ctx, &agent_id, "task-f2-old");
+    let pipe = pipe.with_current_voice_probe(Arc::new(|_| Some("task-f2-new".to_string())));
+    pipe.on_closed().await;
+
+    assert_eq!(
+        manager.get_mode(&agent_id),
+        AgentRuntimeMode::Reflex,
+        "新通话的 reflex 不得被旧连接的 on_closed 清掉"
+    );
+    let binding = host.context(&agent_id).expect("新通话绑定必须仍在");
+    assert_eq!(binding.task_id, "task-f2-new");
+    manager.remove(&agent_id);
+}
+
+/// F2-3：on_closed 幂等 —— 第二次直接 return（probe 只被问一次）
+#[sqlx::test]
+async fn f2_3_on_closed_is_idempotent_second_call_is_noop(pool: SqlitePool) {
+    use crate::pkg::agent_runtime_state::AgentRuntimeStateManager;
+    use crate::pkg::reflex::ReflexContext;
+    use crate::pkg::ws::WsServerHandler;
+    use crate::service::domain::runtime::soma_business::ReflexHost;
+    use common::enums::AgentRuntimeMode;
+
+    crate::pkg::request_context_test_support::init_service_for_test();
+    let ctx = crate::pkg::request_context_test_support::new_test_ctx("admin", pool);
+    init_global_storage().await;
+    let agent_id = seed_agent(&ctx, "call-agent-f2-3").await;
+    let manager = AgentRuntimeStateManager::global();
+    manager.remove(&agent_id);
+    let host = ReflexHost::global();
+    assert!(manager.enter_reflex(&agent_id, Some("task-f2-3"), Some("proj-f2-3")));
+    assert!(host.ensure_started_with(
+        &agent_id,
+        Some(ReflexContext::new("proj-f2-3", "task-f2-3", "admin")),
+    ));
+
+    let probes = Arc::new(AtomicUsize::new(0));
+    let counter = probes.clone();
+    let (pipe, _rx) = f2_pipe(&ctx, &agent_id, "task-f2-3");
+    let pipe = pipe.with_current_voice_probe(Arc::new(move |_| {
+        counter.fetch_add(1, Ordering::SeqCst);
+        None
+    }));
+
+    pipe.on_closed().await;
+    assert_eq!(manager.get_mode(&agent_id), AgentRuntimeMode::Standard);
+    pipe.on_closed().await;
+    assert_eq!(
+        probes.load(Ordering::SeqCst),
+        1,
+        "第二次 on_closed 必须在 closed 闸门直接返回（不得再问判据/再调 exit_reflex）"
+    );
+    assert_eq!(manager.get_mode(&agent_id), AgentRuntimeMode::Standard);
+    manager.remove(&agent_id);
+}
+
+/// F2-4：end_call 与 on_closed 并存幂等，且都不改任务状态
+#[sqlx::test]
+async fn f2_4_end_call_and_on_closed_are_idempotent_and_leave_task_untouched(pool: SqlitePool) {
+    use crate::pkg::agent_runtime_state::AgentRuntimeStateManager;
+    use crate::pkg::ws::WsServerHandler;
+    use common::enums::{AgentRuntimeMode, TaskStatus};
+
+    crate::pkg::request_context_test_support::init_service_for_test();
+    let ctx = crate::pkg::request_context_test_support::new_test_ctx("admin", pool);
+    init_global_storage().await;
+    let agent_id = seed_agent(&ctx, "call-agent-f2-4").await;
+    let manager = AgentRuntimeStateManager::global();
+    manager.remove(&agent_id);
+
+    let started = super::call::start_call(&ctx, &agent_id, "F2 幂等")
+        .await
+        .expect("拨号应成功");
+    for _ in 0..2 {
+        let ended = super::call::end_call(&ctx, &agent_id)
+            .await
+            .expect("end_call 重复调用不得报错");
+        assert_eq!(ended.mode, "standard");
+    }
+    let (pipe, _rx) = f2_pipe(&ctx, &agent_id, &started.task_id);
+    let pipe = pipe.with_current_voice_probe(Arc::new(|_| None));
+    pipe.on_closed().await;
+    pipe.on_closed().await;
+    assert_eq!(manager.get_mode(&agent_id), AgentRuntimeMode::Standard);
+
+    // 任务状态不因任何一次挂断而改变（挂断 ≠ 活干完）
+    let task = crate::service::dal::task::dal()
+        .find_by_id(ctx.clone(), &started.task_id)
+        .await
+        .expect("读任务失败")
+        .expect("通话任务必须存在");
+    assert_eq!(
+        task.po.status,
+        TaskStatus::Pending,
+        "end_call / on_closed 都不得改任务状态"
+    );
+
+    // 并发：全新一通电话后，end_call 与 on_closed 同时打（两边都幂等，都不得报错）
+    let second = super::call::start_call(&ctx, &agent_id, "F2 并发")
+        .await
+        .expect("第二通拨号应成功");
+    let (pipe, _rx) = f2_pipe(&ctx, &agent_id, &second.task_id);
+    let pipe = pipe.with_current_voice_probe(Arc::new(|_| None));
+    let (ended, ()) = tokio::join!(super::call::end_call(&ctx, &agent_id), async {
+        pipe.on_closed().await
+    },);
+    assert_eq!(ended.expect("并发 end_call 不得报错").mode, "standard");
+    assert_eq!(manager.get_mode(&agent_id), AgentRuntimeMode::Standard);
+    manager.remove(&agent_id);
+}
+
+/// F2-5：拨号撞 409 且绑定任务是一通已无在途 WS 的语音通话 ⇒ `stale_call=true` 可判别
+#[sqlx::test]
+async fn f2_5_switch_required_reports_stale_call(pool: SqlitePool) {
+    crate::pkg::request_context_test_support::init_service_for_test();
+    let ctx = crate::pkg::request_context_test_support::new_test_ctx("admin", pool);
+    init_global_storage().await;
+    let agent_id = seed_agent(&ctx, "call-agent-f2-5").await;
+
+    // 第一通拨号成功（真通话任务，无 WS）
+    let first = super::call::start_call(&ctx, &agent_id, "第一通")
+        .await
+        .expect("首次拨号应成功");
+
+    // 第二通：撞冲突
+    let error = super::call::start_call(&ctx, &agent_id, "第二通")
+        .await
+        .expect_err("已被占用必须 409");
+    assert_eq!(error.code_enum(), ErrorCode::Conflict);
+    assert_eq!(kind_of(&error), Some("switch_required"));
+    let field = error.field.as_ref().expect("冲突必须带 field");
+    assert_eq!(
+        field.get("stale_call").and_then(|v| v.as_bool()),
+        Some(true),
+        "绑定的是语音通话且无在途 WS ⇒ stale_call=true（残留 reflex 可判别）"
+    );
+    assert!(
+        field
+            .get("inflight_voice_id")
+            .and_then(|v| v.as_str())
+            .is_none(),
+        "无在途槽位时 inflight_voice_id 必须是 null"
+    );
+    assert_eq!(
+        field.get("bound_is_call").and_then(|v| v.as_bool()),
+        Some(true),
+        "第一通是真通话任务（描述锚可识别）"
+    );
+    // 冲突现场零变更：绑定仍是第一通
+    let binding = crate::service::domain::runtime::soma_business::ReflexHost::global()
+        .context(&agent_id)
+        .expect("冲突后绑定必须仍在");
+    assert_eq!(binding.task_id, first.task_id);
+
+    reset_global_state(&agent_id, true).await;
+}
+
+/// F2-6：普通专注会话（绑定任务不是语音通话）撞 409 ⇒ stale_call=false（不误判）
+#[sqlx::test]
+async fn f2_6_non_call_reflex_conflict_keeps_409_and_not_stale(pool: SqlitePool) {
+    use crate::pkg::agent_runtime_state::AgentRuntimeStateManager;
+    use crate::pkg::reflex::ReflexContext;
+    use crate::service::domain::runtime::soma_business::ReflexHost;
+
+    crate::pkg::request_context_test_support::init_service_for_test();
+    let ctx = crate::pkg::request_context_test_support::new_test_ctx("admin", pool);
+    init_global_storage().await;
+    let agent_id = seed_agent(&ctx, "call-agent-f2-6").await;
+    let manager = AgentRuntimeStateManager::global();
+    manager.remove(&agent_id);
+    assert!(manager.enter_reflex(&agent_id, Some("task-plain"), Some("proj-f2-6")));
+    assert!(ReflexHost::global().ensure_started_with(
+        &agent_id,
+        Some(ReflexContext::new("proj-f2-6", "task-plain", "admin")),
+    ));
+
+    let error = super::call::start_call(&ctx, &agent_id, "打扰专注")
+        .await
+        .expect_err("必须 409");
+    assert_eq!(error.code_enum(), ErrorCode::Conflict);
+    let field = error.field.as_ref().expect("冲突必须带 field");
+    assert_eq!(
+        field.get("stale_call").and_then(|v| v.as_bool()),
+        Some(false),
+        "非通话任务的专注会话不得被判为死通话"
+    );
+    assert_eq!(
+        field.get("bound_is_call").and_then(|v| v.as_bool()),
+        Some(false)
+    );
+    reset_global_state(&agent_id, true).await;
+}
+
+/// F2-7：WS 建会话失败（耳装配失败，on_closed 永不到场）→ 绑定到本次通话的 reflex 被清
+#[sqlx::test]
+async fn f2_7_ws_open_failure_exits_bound_reflex(pool: SqlitePool) {
+    use crate::pkg::agent_runtime_state::AgentRuntimeStateManager;
+    use crate::pkg::reflex::ReflexContext;
+    use crate::service::domain::runtime::soma_business::ReflexHost;
+    use common::enums::AgentRuntimeMode;
+
+    crate::pkg::request_context_test_support::init_service_for_test();
+    let ctx = crate::pkg::request_context_test_support::new_test_ctx("admin", pool);
+    init_global_storage().await;
+    let agent_id = seed_agent(&ctx, "call-agent-f2-7").await;
+    let manager = AgentRuntimeStateManager::global();
+    manager.remove(&agent_id);
+    let host = ReflexHost::global();
+    assert!(manager.enter_reflex(&agent_id, Some("task-f2-7"), Some("proj-f2-7")));
+    assert!(host.ensure_started_with(
+        &agent_id,
+        Some(ReflexContext::new("proj-f2-7", "task-f2-7", "admin")),
+    ));
+
+    // 绑定是别的任务：不清
+    super::call_session::exit_reflex_if_bound_to(&ctx, &agent_id, "task-other").await;
+    assert_eq!(manager.get_mode(&agent_id), AgentRuntimeMode::Reflex);
+
+    // 绑定就是本次通话：清
+    super::call_session::exit_reflex_if_bound_to(&ctx, &agent_id, "task-f2-7").await;
+    assert_eq!(manager.get_mode(&agent_id), AgentRuntimeMode::Standard);
+    assert!(host.context(&agent_id).is_none());
+    manager.remove(&agent_id);
+}
+
+/// F2 判据纯函数：`stale_call_reflex` 真值表
+#[test]
+fn f2_stale_call_reflex_truth_table() {
+    use super::call::stale_call_reflex;
+    // 通话任务 + 无在途 ⇒ 死通话
+    assert!(stale_call_reflex(true, Some("t1"), None));
+    // 通话任务 + 在途是别的 voice_id ⇒ 绑定的是旧通话，死
+    assert!(stale_call_reflex(true, Some("t1"), Some("t2")));
+    // 通话任务 + 在途正好是它 ⇒ 真在通话
+    assert!(!stale_call_reflex(true, Some("t1"), Some("t1")));
+    // 非通话任务 ⇒ 恒 false
+    assert!(!stale_call_reflex(false, Some("t1"), None));
+    assert!(!stale_call_reflex(false, None, None));
+}
+
+/// F2-8（B13 不变量）：WS 断开 → (a) `runtime.mode` 不再是 reflex；(b) 再拨号不再 409
+///
+/// 端到端串起用户实际遇到的 409 死局：拨号 1 → 连接断开（`on_closed`）→
+/// 立刻再拨号 2 必须成功（`SwitchRequired` 不再出现）。
+#[sqlx::test]
+async fn f2_8_after_ws_close_redial_is_not_409(pool: SqlitePool) {
+    use crate::pkg::agent_runtime_state::AgentRuntimeStateManager;
+    use crate::pkg::ws::WsServerHandler;
+    use common::enums::AgentRuntimeMode;
+
+    crate::pkg::request_context_test_support::init_service_for_test();
+    let ctx = crate::pkg::request_context_test_support::new_test_ctx("admin", pool);
+    init_global_storage().await;
+    let agent_id = seed_agent(&ctx, "call-agent-f2-8").await;
+    let manager = AgentRuntimeStateManager::global();
+    manager.remove(&agent_id);
+
+    // ① 拨号成功 → reflex 已进入
+    let first = super::call::start_call(&ctx, &agent_id, "第一通")
+        .await
+        .expect("首次拨号应成功");
+    assert_eq!(manager.get_mode(&agent_id), AgentRuntimeMode::Reflex);
+
+    // ② 模拟该通话的 WS 断开（等价于浏览器掐断 / 页面刷新 / 收到 close frame）
+    let (pipe, _rx) = f2_pipe(&ctx, &agent_id, &first.task_id);
+    let pipe = pipe.with_current_voice_probe(Arc::new(|_| None));
+    pipe.on_closed().await;
+
+    // (a) 断开后 runtime.mode 不得再是 reflex
+    assert_eq!(
+        manager.get_mode(&agent_id),
+        AgentRuntimeMode::Standard,
+        "WS 断开后 runtime.mode 必须回落 standard（否则徽标仍专注模式）"
+    );
+
+    // (b) 立刻再拨号：不再 409
+    let second = super::call::start_call(&ctx, &agent_id, "第二通")
+        .await
+        .expect("WS 断开后再拨号不得 409（这是本次修复的核心不变量）");
+    assert_ne!(second.task_id, first.task_id, "新通话应建新任务");
+    assert_eq!(manager.get_mode(&agent_id), AgentRuntimeMode::Reflex);
+
+    // 收尾清理
+    super::call::end_call(&ctx, &agent_id)
+        .await
+        .expect("收尾挂断不得报错");
+    manager.remove(&agent_id);
+}
