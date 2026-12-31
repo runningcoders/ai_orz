@@ -461,6 +461,7 @@ fn preview(v: &Value) -> String {
 /// 函数（`fn`，不是 `pub fn`），跨模块用不了；把它提成 `pub` 会让「认证模块的内部
 /// 工具」变成公共 API，改它就要顾虑语音侧——耦合方向反了。这里只有 12 行，
 /// 复制比提权便宜，且判据更硬：行为由本文件的单测钉住。
+#[allow(dead_code)] // A6 后前端不再拉 HTTP TTS 流（Agent 声音走 WS `speech` 帧）；保留解析层 + 单测
 pub fn tts_stream_url(endpoint_url: &str, text: &str, agent_id: &str) -> String {
     let encoded_text = percent_encode_component(text);
     let sep = if endpoint_url.contains('?') { '&' } else { '?' };
@@ -479,6 +480,7 @@ pub fn tts_stream_url(endpoint_url: &str, text: &str, agent_id: &str) -> String 
 ///
 /// 语音文本几乎必然含中文与标点（逗号、问号、`&`、`#`），不编码会把 `?text=`
 /// 截断成前半句——那是「听起来少了半句话」这类最难查的缺陷。
+#[allow(dead_code)] // 见 tts_stream_url：A6 后仅测试与控制帧 URL 用到
 fn percent_encode_component(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for b in input.bytes() {
@@ -496,12 +498,14 @@ fn percent_encode_component(input: &str) -> String {
 ///
 /// 后端目前没有语音 HTTP 端点（实勘见模块文档），所以本类型只承载「地址是什么」，
 /// 不假设它存在。空 URL 表示「本会话没有 TTS 流」，订阅层据此保持关闭。
+#[allow(dead_code)] // A6 后前端不再订阅 HTTP TTS 流（见 tts_stream_url）
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct VoiceStreamEndpoint {
     /// 完事地址（含查询参数）；空表示未启用
     pub url: String,
 }
 
+#[allow(dead_code)] // A6 后前端不再订阅 HTTP TTS 流（见 tts_stream_url）
 impl VoiceStreamEndpoint {
     /// 由地址构造
     pub fn new(url: impl Into<String>) -> Self {
@@ -527,6 +531,7 @@ impl VoiceStreamEndpoint {
 ///
 /// 终结帧（`last == true`）也照常产出，`bytes` 为空：**由队列拒收**，不由解析层
 /// 私自吞掉——否则「流到底有没有说结束」在解析层就丢失了。
+#[allow(dead_code)] // A6 后前端不再订阅 HTTP TTS 流（见 tts_stream_url）
 pub fn parse_tts_frame(data: &str) -> Result<AudioChunk, VoiceNetError> {
     let value: Value =
         serde_json::from_str(data).map_err(|e| VoiceNetError::FrameNotJson(e.to_string()))?;
@@ -553,6 +558,7 @@ pub fn parse_tts_frame(data: &str) -> Result<AudioChunk, VoiceNetError> {
 ///
 /// 单帧解析失败**不吞掉整段**：返回已成功解析的块 + 首条错误，调用方可以
 /// 「先播能播的，再把错误上报」——一条坏帧不该让整轮语音静音。
+#[allow(dead_code)] // A6 后前端不再订阅 HTTP TTS 流（见 tts_stream_url）
 pub fn parse_tts_stream(payload: &str) -> (Vec<AudioChunk>, Option<VoiceNetError>) {
     let mut chunks = Vec::new();
     for line in payload.lines() {
@@ -584,6 +590,9 @@ pub fn parse_tts_stream(payload: &str) -> (Vec<AudioChunk>, Option<VoiceNetError
 ///
 /// 单独抽成常量而不是散落在调用点：端点落地时只改这一处，而且
 /// 「这条路径目前不存在」这件事在代码里是显式的，不是被猜出来的。
+// A6 后前端生产路径不再调它；但字面量被后端 `src/handlers/voice/voice_tests.rs`
+// 以 include_str! 逐字钉住（「前端常量与后端路由一致」），不可删。
+#[allow(dead_code)]
 pub const TTS_STREAM_PATH: &str = "/api/v1/voice/tts/stream";
 
 /// 上行 ASR 的路径（同上）
@@ -694,6 +703,7 @@ pub async fn upload_asr(
 /// `text` 是**要合成的文本**，拼成 `?text=<urlencoded>`（契约定稿后端点必须带参；
 /// 此前无参调用拿不到内容）。空 `text` 不发请求：那只会得到一个「合成空串」的
 /// 无意义往返。
+#[allow(dead_code)] // A6 后生产不调用：Agent 声音走通话 WS 的 `speech` 帧（call::pump_downlink）
 pub async fn fetch_tts_stream(
     endpoint: &VoiceStreamEndpoint,
     text: &str,
