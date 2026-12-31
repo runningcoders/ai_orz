@@ -22,9 +22,9 @@
 
 ## 三、业务层：信号、动作、路由
 
-- **`OrganismSignal`**（`soma_business/signal.rs`）：`Message`（外部消息，`Delivery::Latest`，正文以 messages 表为事实源）/ `ReflexFrame`（反射帧批）/ `ToolCall` / `ToolResult`（带 `produced` 产出资源）/ `Settle`（沉睡沉淀）/ `ReflexGuidance`（反射旁路大脑）。
-- **`OrganismAction`**（`soma_business/action.rs`）：`ThinkDelta`（流式增量）/ `ThinkRound`（一轮完成：轮次、推理、正文、强度、工具数、用量、耗时）/ `ReflexOutput` / `Reply`（带 `produced`）/ `ToolCall` 等。动作只表达「要对外发什么」，怎么投影由效应器决定。
-- **`OrganismRouter`**（`soma_business/router.rs`）：`Message → Lane::Think`、`ReflexFrame → Lane::Reflex`、`Settle → Lane::Settle`、`ReflexGuidance → Lane::ReflexBrain`；`ToolCall` / `ToolResult` 误入路由时 `Ignore`（不走业务路由）。
+- **`OrganismSignal`**（`soma_business/signal.rs`）：`Message`（外部消息，`Delivery::Latest`，正文以 messages 表为事实源）/ `ReflexFrame`（反射帧批）/ `ToolCall` / `ToolResult`（带 `produced` 产出资源）/ `Settle`（沉睡沉淀）/ `ReflexGuidance`（反射旁路大脑）/ **`Utterance`（语音一次发言的全文，走 `Lane::Think`）/ `VoiceStream`、`VoiceTurnCommitted`（语音控制面，走 `Lane::Voice`）**。
+- **`OrganismAction`**（`soma_business/action.rs`）：`ThinkDelta`（流式增量）/ `ThinkRound`（一轮完成：轮次、推理、正文、强度、工具数、用量、耗时）/ `ReflexOutput` / `Reply`（带 `produced`）/ `ToolCall` / **`VoiceTurn`（一次发言提交）/ `VoiceSpeechEnd{voice_id}`（think 结束冲口尾句，无正文）** 等。动作只表达「要对外发什么」，怎么投影由效应器决定。
+- **`OrganismRouter`**（`soma_business/router.rs`）：`Message → Lane::Think`、`ReflexFrame → Lane::Reflex`、`Settle → Lane::Settle`、`ReflexGuidance → Lane::ReflexBrain`、**`Utterance → Lane::Think`（一次发言 = 一条消息的输入单位）、`VoiceStream | VoiceTurnCommitted → Lane::Voice`（耳器官常驻会话）**；`ToolCall` / `ToolResult` 误入路由时 `Ignore`（不走业务路由）。
 
 ## 四、三条慢通路共用同一个轮次内核
 
@@ -37,6 +37,12 @@
 | 反射旁路大脑（ReflexGuidance） | `soma_business/reflex_brain.rs`（`run_guidance`） | `reflex_guidance.rs` 调 `soma_business::reflex_brain::run_guidance` → `Lane::ReflexBrain` | Final 正文经完成句柄回传；溢出压缩上限沿用旧蓝图 4 次 |
 
 快通路（反射帧）在 `soma_business/reflex/`：`ReflexFrameSensor` → `ReflexProcessor` → `ReflexOutputEffector`，状态机与宿主在 `reflex/state.rs`、`reflex/host.rs`。
+
+**语音耳/口器官（2026-12-31，T9 `bc48fedc` + T10 `62de85d3`）**：`soma_business/voice/`。
+
+- **耳（`VoiceProcessor`，`Lane::Voice` 常驻会话）**：收 `VoiceStream` / `VoiceTurnCommitted` 控制面 + 段级音频 → 段级 `Utterance`（seq 递增、uncommitted 缓冲）→ 拼全文 `emit` `Utterance` 到 `Lane::Think` → `cx.cancel_lane(Lane::Think)` 做 **barge-in** → 一次发言提交点 `VoiceTurn`（`VoiceTurnEffector` → `RuntimeVoiceTurnCommitter` 落消息 `id = "voice:{voice_id}:{seq}"`）。`VoiceEarState` 槽位在 `OrganismHost` 与组装器间共享同一份；`call_session.rs` 已退化为 `CallWsPipe`。
+- **口（`VoiceOutputEffector`，效应器）**：**只吃 `ThinkDelta`（token 流）** → `SentenceCutter` 句读（终止符优先 → 超 `max_chars` 软停顿优先 → 无标点硬切）→ 整句走**既有 TTS 流**（`dao/audio/tts.rs::synthesize_stream` 逐块吐，**不聚合、不新增第二份 TTS 实现**）→ WS 帧 `{"kind":"speech","sentence":n,"audio":b64,"seq":k,"last":bool}`。**大脑 schema 不加 `speech` 字段**（嘴和耳都是编解码，不污染大脑）。阈值可配：`common::config::VoiceConfig`（`sentence_terminators` 默认 `。！？；.!?;\n` / `speech_max_chars` 默认 120）——「预算不是魔法数」。
+- **三个机制细节**：① 中枢 `enqueue_action` 按「**第一个 supports 独占**」派发 → 口效应器注册顺序必须在 `ThinkOutputEffector` 之前（有回归测试锁住）；② 「think 结束冲尾句」用无正文动作 `OrganismAction::VoiceSpeechEnd{voice_id}`（`think_session` 三连发 `VoiceTurn → VoiceTurnCommitted → VoiceSpeechEnd`）；③ 口只在 `run.voice_id` 为 `Some` 时工作（非语音 run 不误触发）。
 
 ## 五、装配与宿主
 
@@ -82,4 +88,5 @@
 - 轮次内核：`soma_business/round_runner.rs`
 - 三条慢通路：`soma_business/think_session.rs`、`soma_business/settle.rs`、`soma_business/reflex_brain.rs`
 - 快通路：`soma_business/reflex/processor.rs`、`reflex/host.rs`
+- 语音耳/口器官：`soma_business/voice/ear.rs`（VoiceProcessor）、`voice/output.rs`（VoiceOutputEffector）、`voice/commit.rs`、`voice/host.rs`、`voice/state.rs`
 - 轨迹：`soma/trace.rs`、`soma_business/trace_query.rs`、`src/handlers/hr/agent/query_soma_traces.rs`
