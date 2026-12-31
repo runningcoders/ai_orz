@@ -3163,4 +3163,4 @@ frontend 几何：`properCrossings=0 / resolvedCrossovers=1 / maxBends=3 / route
 
 **未做人眼视觉复核**：以上结论全部来自自动几何度量与门禁 exit code。
 
-**既有腐坏登记（复测，HEAD `62de85d3` 口径）**：20 张中 **18 张**的 evidence `revision` 不在 origin/main 祖先链（既有，非本批引入）；本轮刷的 2 张 revision = `62de85d3` dist 0（尚未合入 main，故不在 main 祖先链属预期）。其余：ae54d4f8 组 8 张 dist 11（architecture / frontend / memory / messaging / reflex / task-project / tools）；a2a 38（16805c01）、aop 44（02f038a0）、data-model 49（a4a3e46a）、infra 56（40d57819）、schedule 52（1c06dc76）、org-federation 67（b5eac4ee）、testing 67（b5eac4ee）、ontology 60（46e93b03）、search 60（46e93b03）、stats 56（40d57819）、tool-context 51（de83de50）。
+**既有腐坏登记（复测，HEAD `f2cc977a` 口径）**：20 张中 **18 张**的 evidence `revision` 不在 origin/main 祖先链（既有，非本批引入）；本轮刷的 2 张 revision = `62de85d3` dist 3（尚未合入 main，故不在 main 祖先链属预期）。其余（`git rev-list --count <rev>..HEAD` 实测）：ae54d4f8 组 7 张 dist 14（architecture / frontend / memory / messaging / reflex / task-project / tools）；a2a 41（16805c01）、aop 47（02f038a0）、data-model 52（a4a3e46a）、infra 59（40d57819）、schedule 55（1c06dc76）、org-federation 70（b5eac4ee）、testing 70（b5eac4ee）、ontology 63（46e93b03）、search 63（46e93b03）、stats 59（40d57819）、tool-context 54（de83de50）。
