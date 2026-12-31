@@ -594,6 +594,23 @@ mod tests {
         );
     }
 
+    /// A7：语音提交的消息（不做 SSE 推送，后端 `voice/commit.rs` 直写 Processed）
+    /// 只能靠 `feed.rs` 的 5s 兜底轮询上屏 —— 这条断言钉住「不刷新也能在 ≤5s 内看到」的 SLA。
+    /// 断的是：有人把间隔调大到 >5s（或删掉轮询）就会红。
+    #[test]
+    fn a7_poll_interval_meets_visible_sla() {
+        let secs: u64 = super::MESSAGE_POLL_SECS;
+        assert!(
+            secs <= 5,
+            "语音提交后不刷新可见的 SLA 是 ≤5s（当前 {secs}s）"
+        );
+        let feed = include_str!("../pages/workspace/feed.rs");
+        assert!(
+            feed.contains("use_polling_fallback(signals, auth)"),
+            "工作台必须挂兜底轮询：语音提交不发 SSE 事件，撤了轮询就只剩刷新可见"
+        );
+    }
+
     #[test]
     fn rich_message_all_text_paths_are_collapsible() {
         // 长消息折叠是「所有消息」的保护，不是 TEXT/MIXED 的专属装饰。

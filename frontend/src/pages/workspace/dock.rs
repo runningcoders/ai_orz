@@ -140,6 +140,28 @@ pub(crate) fn resolve_scene_for_buttons(
     }
 }
 
+/// 标题行「模式徽标」文案（A5）：**按场景 + 运行时校正**，不再只看 `runtime.mode`。
+///
+/// 旧写法 `if runtime.mode == "reflex" { "专注模式" }` 有两个错：
+/// ① 退出通话（回 `agent:` 场景）后 5s 快照还没刷新，徽标仍挂着「专注模式」；
+/// ② 通话场景（`call:`，运行时同样是 reflex）会被错标成「专注模式」——
+///    把「专注」与「通话」两个场景状态搞混。
+///
+/// 判据与 [`resolve_scene_for_buttons`] 同源（入口场景 + 运行时 mode 校正）：
+/// - `Focus` 校正后仍是 Focus ⇒ 「专注模式」（含运行时首帧未到，避免进入瞬间闪掉）
+/// - `Call` 且运行时确实在 reflex ⇒ 「通话中」
+/// - 其余（`Message` 场景 / 运行时已非 reflex 的 Call）⇒ `None`，不显示徽标
+pub(crate) fn scene_mode_badge(
+    entry_scene: EntryScene,
+    runtime_mode: Option<&str>,
+) -> Option<&'static str> {
+    match resolve_scene_for_buttons(entry_scene, runtime_mode) {
+        EntryScene::Focus => Some("专注模式"),
+        EntryScene::Call if runtime_mode == Some("reflex") => Some("通话中"),
+        _ => None,
+    }
+}
+
 /// 被动退出自愈的一步采样结果（[`scene_stale_step`] 的产物，便于单测）。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct SceneStaleDecision {
@@ -1173,8 +1195,11 @@ fn FocusScenePanel(
                     } else {
                         span { class: "text-sm font-semibold", "预览" }
                     }
-                    if runtime.as_ref().is_some_and(|r| r.mode == "reflex") {
-                        span { class: "badge hud-badge badge-info flex-shrink-0", "专注模式" }
+                    if let Some(label) = scene_mode_badge(
+                        entry_scene,
+                        runtime.as_ref().map(|r| r.mode.as_str()),
+                    ) {
+                        span { class: "badge hud-badge badge-info flex-shrink-0", "{label}" }
                     }
                     // 场景快捷入口（复用个人名片上的两个图标 ⚡ / ☎）：
                     // 未进入模式 → 进入对应模式；已进入 → 该模式按钮退化为「退出」，
@@ -1891,7 +1916,9 @@ mod token_usage_source_tests {
 
 #[cfg(test)]
 mod scene_mode_button_tests {
-    use super::{EntryScene, SceneModeKind, resolve_scene_for_buttons, scene_mode_button};
+    use super::{
+        EntryScene, SceneModeKind, resolve_scene_for_buttons, scene_mode_badge, scene_mode_button,
+    };
 
     /// 真值表守卫：未进入 → 两个入口都可点；已进入 → 该模式退化为「退出」，
     /// 另一模式禁用（AMan 口径：必须先退出当前模式，才能进入下一个）。
@@ -2042,6 +2069,66 @@ mod scene_mode_button_tests {
         assert_eq!(
             resolve_scene_for_buttons(EntryScene::Message, Some("reflex")),
             EntryScene::Message
+        );
+    }
+
+    /// A5：标题行「模式徽标」按场景 + 运行时校正 —— 旧写法只看 `runtime.mode == "reflex"`，
+    /// 退出通话（回 agent:/Message 场景）后快照还没刷新时仍挂着「专注模式」，
+    /// 且通话场景（call: + reflex）会被错标成「专注模式」。
+    #[test]
+    fn scene_mode_badge_is_corrected_by_scene_and_runtime() {
+        // 专注场景 + 运行时在 reflex（或首帧未到）→ 「专注模式」
+        assert_eq!(
+            scene_mode_badge(EntryScene::Focus, Some("reflex")),
+            Some("专注模式")
+        );
+        assert_eq!(
+            scene_mode_badge(EntryScene::Focus, None),
+            Some("专注模式"),
+            "运行时首帧未到保持入口判定，避免进入专注瞬间徽标闪掉"
+        );
+        // 已退出专注（Message 场景 / Focus 但运行时已 non-reflex）→ 不显示「专注模式」
+        assert_eq!(
+            scene_mode_badge(EntryScene::Message, Some("reflex")),
+            None,
+            "退出通话后 URL 已是 agent:（Message 场景）：旧 reflex 快照不得再显示专注模式"
+        );
+        assert_eq!(
+            scene_mode_badge(EntryScene::Focus, Some("standard")),
+            None,
+            "运行时已退出专注：不得残留专注模式徽标"
+        );
+        // 通话场景：运行时在 reflex 才是「通话中」，不能叫「专注模式」
+        assert_eq!(
+            scene_mode_badge(EntryScene::Call, Some("reflex")),
+            Some("通话中")
+        );
+        assert_eq!(scene_mode_badge(EntryScene::Call, Some("standard")), None);
+        assert_eq!(scene_mode_badge(EntryScene::Call, None), None);
+    }
+
+    /// A5 渲染守卫：标题行徽标必须走 `scene_mode_badge(entry_scene, runtime...)`，
+    /// 不许回退成只看 `runtime.mode == "reflex"` 的裸判据。
+    #[test]
+    fn focus_scene_panel_badge_uses_scene_mode_badge() {
+        let src = include_str!("dock.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or("");
+        let panel_start = src
+            .find("fn FocusScenePanel(")
+            .expect("FocusScenePanel must exist");
+        let panel_end = src
+            .find("pub fn bottom_dock(")
+            .expect("bottom_dock must exist");
+        let panel = &src[panel_start..panel_end];
+        assert!(
+            panel.contains("scene_mode_badge("),
+            "标题行徽标必须按场景 + 运行时校正（scene_mode_badge）"
+        );
+        assert!(
+            !panel.contains(r#"runtime.as_ref().is_some_and(|r| r.mode == "reflex")"#),
+            "不得回退成只看 runtime.mode 的裸判据（旧写法）"
         );
     }
 }
