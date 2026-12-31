@@ -614,6 +614,8 @@ impl SettleSession {
                 &mut self.messages,
                 rounds,
                 cancel,
+                // settle 自有派发时机与 awaiting 表：不开早就绪派发（与今天一致）
+                false,
             )
             .await?;
             match step.turn {

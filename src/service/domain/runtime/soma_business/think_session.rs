@@ -694,14 +694,30 @@ impl ThinkSession {
             &mut self.messages,
             self.rounds,
             cancel,
+            // 本会话持有 awaiting 并对账终态 ⇒ 开启「工具就绪即派」
+            true,
         )
         .await?;
+        let early_dispatched = step.early_dispatched;
         match step.turn {
             super::round_runner::RoundTurn::Cancelled => Ok(RoundOutcome::Cancelled),
             super::round_runner::RoundTurn::Failed(reason) => Ok(RoundOutcome::Failed(reason)),
             super::round_runner::RoundTurn::Final { content } => {
                 self.rounds += 1;
                 self.last_input_tokens = step.input_tokens;
+                // 早派过、但模型最终给了 Final（终态没有 tool_calls）：以终态为准，
+                // 早派那次撤不回，只 warn 留痕（其回执会被当「未在等待中」忽略）
+                for call in &early_dispatched {
+                    crate::log_warn!(
+                        &run.ctx,
+                        "soma.think",
+                        agent_id = %run.agent_id,
+                        run_id = %run.run_id,
+                        call_id = %call.id,
+                        tool = %call.name,
+                        "流式早派的工具调用未被终态确认（终态无 tool_calls），以终态为准"
+                    );
+                }
                 self.finish_with_reply(cx, &content)?;
                 Ok(RoundOutcome::Final(content))
             }
@@ -709,13 +725,47 @@ impl ThinkSession {
                 self.rounds += 1;
                 self.last_input_tokens = step.input_tokens;
                 self.awaiting.clear();
-                for call in tool_calls {
+                // 终态是唯一权威：按 id 对账早派清单
+                for call in &tool_calls {
+                    // HashSet 天然幂等：早派点与终态重复带同一 id 也只登记一次
                     self.awaiting.insert(call.id.clone());
-                    cx.emit_signal(OrganismSignal::tool_call(
-                        call.id,
-                        call.name,
-                        call.arguments,
-                    ))?;
+                    match early_dispatched.iter().find(|seen| seen.id == call.id) {
+                        Some(early) => {
+                            // 已早派 ⇒ 不重派；参数/名字不一致以终态为准 + warn 留痕
+                            // （已按旧参数跑掉的那次撤不回，如实记录不静默）
+                            if early.name != call.name || early.arguments != call.arguments {
+                                crate::log_warn!(
+                                    &run.ctx,
+                                    "soma.think",
+                                    agent_id = %run.agent_id,
+                                    run_id = %run.run_id,
+                                    call_id = %call.id,
+                                    tool = %call.name,
+                                    "流式早派的工具调用参数与终态不一致，以终态为准"
+                                );
+                            }
+                        }
+                        None => cx.emit_signal(OrganismSignal::tool_call(
+                            call.id.clone(),
+                            call.name.clone(),
+                            call.arguments.clone(),
+                        ))?,
+                    }
+                }
+                // 早派过、但终态没有的 id：以终态为准，不入 awaiting
+                // （其回执走既有「收到未在等待中的工具结果，已忽略」分支）
+                for early in &early_dispatched {
+                    if !tool_calls.iter().any(|call| call.id == early.id) {
+                        crate::log_warn!(
+                            &run.ctx,
+                            "soma.think",
+                            agent_id = %run.agent_id,
+                            run_id = %run.run_id,
+                            call_id = %early.id,
+                            tool = %early.name,
+                            "流式早派的工具调用不在终态 tool_calls 中，以终态为准"
+                        );
+                    }
                 }
                 Ok(RoundOutcome::ToolCalls)
             }
@@ -828,3 +878,7 @@ async fn recv(
 #[cfg(test)]
 #[path = "think_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "think_early_dispatch_tests.rs"]
+mod early_dispatch_tests;

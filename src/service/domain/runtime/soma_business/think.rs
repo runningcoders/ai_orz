@@ -7,7 +7,9 @@
 //!
 //! [`ToolPort`]: crate::service::domain::runtime::soma::ToolPort
 
-use crate::models::cortex_types::{ChatMessage, ModelCallOptions, ThinkResult, ToolDescriptor};
+use crate::models::cortex_types::{
+    ChatMessage, ModelCallOptions, ThinkResult, ToolCallRequest, ToolDescriptor,
+};
 use crate::models::message::Message;
 use crate::service::domain::runtime::soma::{CancelToken, SomaRun};
 use async_trait::async_trait;
@@ -52,9 +54,23 @@ impl fmt::Display for ThinkError {
     }
 }
 
+/// 思考流式事件：正文/推理增量，或某个工具调用参数已闭合（就绪即派）
+///
+/// `ToolCallReady` 是「提前派发」的输入：chat_completions 协议层在
+/// tool_call arguments 能解析成 JSON 时就发出 `NeuralSignal::ToolCallReady`，
+/// 大脑端口把它原样转成本事件交给轮次内核，不必等整轮模型调用返回。
+/// 没有就绪事件的通道（只发终态 / 增量）行为不变。
+#[derive(Debug, Clone)]
+pub enum ThinkStreamEvent {
+    /// 正文 / 推理增量
+    Delta(ThinkDelta),
+    /// 单个工具调用参数已完整闭合（就绪）
+    ToolCallReady(ToolCallRequest),
+}
+
 /// 大脑端口：发起一次流式思考并把本轮跑完
 ///
-/// 实现负责驱动模型协议（流式增量经 `on_delta` 实时回调），返回本轮终态
+/// 实现负责驱动模型协议（流式增量与工具就绪经 `on_event` 实时回调），返回本轮终态
 /// （最终回答或工具调用请求）；取消由 `cancel` 触发，应尽快中断在飞请求并
 /// 返回 [`ThinkError::Cancelled`]。
 #[async_trait]
@@ -64,7 +80,7 @@ pub trait ThinkBrain: Send + Sync + 'static {
         &self,
         run: &SomaRun,
         request: ThinkRequest,
-        on_delta: &(dyn Fn(ThinkDelta) + Send + Sync),
+        on_event: &(dyn Fn(ThinkStreamEvent) + Send + Sync),
         cancel: CancelToken,
     ) -> std::result::Result<ThinkResult, ThinkError>;
 }

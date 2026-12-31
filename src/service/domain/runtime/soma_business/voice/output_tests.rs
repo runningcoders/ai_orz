@@ -13,7 +13,7 @@ use crate::service::domain::runtime::soma_business::test_support::{
 use crate::service::domain::runtime::soma_business::voice::state::VoiceEarSlot;
 use crate::service::domain::runtime::soma_business::{
     OrganismAssembler, OrganismRouter, OrganismSignal, ThinkBrain, ThinkDelta, ThinkError,
-    ThinkOutputEffector, ThinkProcessor, ThinkRequest,
+    ThinkOutputEffector, ThinkProcessor, ThinkRequest, ThinkStreamEvent,
 };
 use async_trait::async_trait;
 use std::sync::Mutex;
@@ -440,14 +440,14 @@ impl ThinkBrain for DeltaBrain {
         &self,
         _run: &SomaRun,
         _request: ThinkRequest,
-        on_delta: &(dyn Fn(ThinkDelta) + Send + Sync),
+        on_event: &(dyn Fn(ThinkStreamEvent) + Send + Sync),
         _cancel: CancelToken,
     ) -> std::result::Result<ThinkResult, ThinkError> {
         for d in &self.deltas {
-            on_delta(ThinkDelta {
+            on_event(ThinkStreamEvent::Delta(ThinkDelta {
                 content: d.clone(),
                 reasoning: String::new(),
-            });
+            }));
         }
         Ok(ThinkResult::Final {
             content: self.deltas.concat(),

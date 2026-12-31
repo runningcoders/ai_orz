@@ -54,7 +54,9 @@ pub use reply_sender::RuntimeReplySender;
 pub use router::OrganismRouter;
 pub use runtime_observer::ThinkRuntimeObserver;
 pub use signal::OrganismSignal;
-pub use think::{CompactedTurn, ThinkBrain, ThinkContext, ThinkDelta, ThinkError, ThinkRequest};
+pub use think::{
+    CompactedTurn, ThinkBrain, ThinkContext, ThinkDelta, ThinkError, ThinkRequest, ThinkStreamEvent,
+};
 pub use think_session::ThinkProcessor;
 pub use tool_port::{AgentTools, RuntimeToolPort, ToolRunner};
 pub use trace_query::{SomaTraceQuery, query as query_soma_traces};

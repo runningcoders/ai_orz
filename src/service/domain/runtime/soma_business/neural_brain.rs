@@ -12,7 +12,7 @@ use crate::pkg::neuro::{NeuralCenter, NeuralControl, NeuralExecutor, NeuralFailu
 use crate::service::dal::brain::BrainDal;
 use crate::service::domain::runtime::soma::{CancelToken, SomaRun};
 use crate::service::domain::runtime::soma_business::think::{
-    ThinkBrain, ThinkDelta, ThinkError, ThinkRequest,
+    ThinkBrain, ThinkDelta, ThinkError, ThinkRequest, ThinkStreamEvent,
 };
 use async_trait::async_trait;
 use std::sync::Arc;
@@ -64,7 +64,7 @@ impl ThinkBrain for NeuralBrain {
         &self,
         run: &SomaRun,
         request: ThinkRequest,
-        on_delta: &(dyn Fn(ThinkDelta) + Send + Sync),
+        on_event: &(dyn Fn(ThinkStreamEvent) + Send + Sync),
         cancel: CancelToken,
     ) -> std::result::Result<ThinkResult, ThinkError> {
         let (mut center, executor) = NeuralCenter::new();
@@ -93,8 +93,15 @@ impl ThinkBrain for NeuralBrain {
                 biased;
                 maybe = sub.recv() => match maybe {
                     Some(NeuralSignal::Delta { content, reasoning_content }) => {
-                        on_delta(ThinkDelta { content, reasoning: reasoning_content });
+                        on_event(ThinkStreamEvent::Delta(ThinkDelta {
+                            content,
+                            reasoning: reasoning_content,
+                        }));
                     }
+                    Some(NeuralSignal::ToolCallReady(call)) => {
+                        on_event(ThinkStreamEvent::ToolCallReady(call));
+                    }
+                    Some(NeuralSignal::Started { .. }) => {}
                     Some(NeuralSignal::Completed(result)) => {
                         outcome = Some(Ok(result));
                         break;
@@ -103,7 +110,6 @@ impl ThinkBrain for NeuralBrain {
                         outcome = Some(Err(failure));
                         break;
                     }
-                    Some(_) => {}
                     None => break,
                 },
                 _ = cancel.cancelled(), if !cancel_sent => {
