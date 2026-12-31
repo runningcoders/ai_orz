@@ -552,3 +552,88 @@ async fn message_run_with_terminator_delta_does_not_speak() {
     assert!(sink.frames().is_empty(), "非语音场景不误触发下行口");
     sys.shutdown();
 }
+
+// ────────────────────────── F3：终态正文兜底（不发增量的通道也要出声） ──────────────────────────
+
+/// 语音 Run + 只回终态不回增量的通道（Responses 旧行为 / non_stream / 降级聚合）：
+/// 终态正文兜底补一条 ThinkDelta ⇒ 口器官切句、合成、发 speech 帧（B4 主用例）
+#[tokio::test]
+async fn voice_run_with_silent_final_brain_still_speaks() {
+    let ctx = test_ctx().await;
+    let (state, _slot, sink) = ear_with_sink("call-1", &ctx);
+    // FinalSilent：一次 on_delta 都不调，只回 Final 终态（复现 Responses 旧路径）
+    let brain = Arc::new(ScriptBrain::new(vec![Step::FinalSilent(
+        "这是终态正文。".into(),
+    )]));
+    let sys = system_with_output(&ctx, brain, state);
+    assert_eq!(
+        sys.submit(OrganismSignal::utterance(
+            "call-1",
+            1,
+            UtteranceContent::Text("你好".into()),
+            Some(Arc::new(ctx.clone())),
+        )),
+        SubmitOutcome::Woken(Lane::Think)
+    );
+    wait_until(|| sink.frames().len() == 2).await;
+    let v: serde_json::Value = serde_json::from_str(&sink.frames()[0]).unwrap();
+    assert_eq!(v["kind"], "speech", "终态正文兜底后口器官必须发 speech 帧");
+    assert_eq!(v["sentence"], 1);
+    assert_eq!(
+        audio_of(&sink.frames()[0]),
+        vec![1, 2, 3],
+        "帧音频来自 TTS 合成（兜底 delta → 切句 → 合成）"
+    );
+    wait_until(|| !sys.is_active(Lane::Think)).await;
+    sys.shutdown();
+}
+
+/// 反例（B4）：本轮已有正文增量 ⇒ 不重发终态正文（否则整段读两遍）
+#[tokio::test]
+async fn voiced_run_with_streamed_deltas_does_not_resend_final() {
+    let ctx = test_ctx().await;
+    let (state, _slot, sink) = ear_with_sink("call-1", &ctx);
+    // DeltaBrain：先推一条正文增量「你好。」再回终态（content 同为「你好。」）
+    let brain = Arc::new(DeltaBrain {
+        deltas: vec!["你好。".into()],
+    });
+    let sys = system_with_output(&ctx, brain, state);
+    assert_eq!(
+        sys.submit(OrganismSignal::utterance(
+            "call-1",
+            1,
+            UtteranceContent::Text("你好".into()),
+            Some(Arc::new(ctx.clone())),
+        )),
+        SubmitOutcome::Woken(Lane::Think)
+    );
+    wait_until(|| sink.frames().len() == 2).await;
+    wait_until(|| !sys.is_active(Lane::Think)).await;
+    assert_eq!(
+        sink.frames().len(),
+        2,
+        "已有增量：整段只念一次（一句 = 1 内容帧 + 1 终结帧；重发会变 4 帧）"
+    );
+    sys.shutdown();
+}
+
+/// 非语音 Run（文本对话）+ 只回终态的通道：兜底不得触发口器官（B9 文本行为不变）
+#[tokio::test]
+async fn text_run_with_silent_final_brain_never_speaks() {
+    let ctx = test_ctx().await;
+    let (state, _slot, sink) = ear_with_sink("call-1", &ctx);
+    let brain = Arc::new(ScriptBrain::new(vec![Step::FinalSilent(
+        "文字回答。".into(),
+    )]));
+    let sys = system_with_output(&ctx, brain, state);
+    assert_eq!(
+        sys.submit(OrganismSignal::message(message("m1"))),
+        SubmitOutcome::Woken(Lane::Think)
+    );
+    wait_until(|| !sys.is_active(Lane::Think)).await;
+    assert!(
+        sink.frames().is_empty(),
+        "非语音 Run 的终态正文兜底不得跑到口器官"
+    );
+    sys.shutdown();
+}
