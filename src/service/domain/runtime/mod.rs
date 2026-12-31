@@ -551,6 +551,7 @@ pub mod mode;
 mod relevance_gate;
 // 反射链路 bridge 适配薄壳（实现 pkg::reflex::bridge 由 init 注入 ReflexHost）
 mod reflex_binding;
+pub(crate) use reflex_binding::is_voice_call_task;
 mod reflex_brain;
 // 反射产物编译发布：工作区暂存 → 任务产物（权威源）
 pub(crate) mod reflex_publish;
