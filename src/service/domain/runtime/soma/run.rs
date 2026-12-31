@@ -1,6 +1,7 @@
 //! Soma 的一次业务流程生命周期实例（数据）
 
 use crate::pkg::RequestContext;
+use crate::service::domain::runtime::soma::cancel::CancelToken;
 use std::time::Instant;
 
 /// 一次业务流程的生命周期实例
@@ -19,6 +20,17 @@ pub struct SomaRun {
     pub ctx: RequestContext,
     /// 本次运行开始时刻（组件计算耗时可读）
     pub started_at: Instant,
+    /// 本 Run 归属的语音通话锚（`Some` = 本 Run 由语音段唤醒）
+    ///
+    /// 由 [`SomaSignal::voice_id`](super::signal::SomaSignal::voice_id) 在唤醒新 Run
+    /// 时带入：语音 Run 与同 Agent 并行的消息 Run 互不混淆（同 Agent 通话期间完全
+    /// 可能并行跑一条文字对话的 Run）。`None` = 非语音 Run，下行口不发声。
+    pub voice_id: Option<String>,
+    /// 本 Run 的取消令牌（中枢槽位与 Run 数据共用同一份）
+    ///
+    /// 效应器拿到的是 `&SomaRun`，凭它即可感知取消（barge-in 翻的就是这份令牌）；
+    /// 不随 [`SomaRun::clone`] 复制出新令牌（`CancelToken` 内部是 `Arc`）。
+    cancel: CancelToken,
 }
 
 impl SomaRun {
@@ -30,6 +42,8 @@ impl SomaRun {
             scene: scene.into(),
             ctx,
             started_at: Instant::now(),
+            voice_id: None,
+            cancel: CancelToken::new(),
         }
     }
 
@@ -37,6 +51,17 @@ impl SomaRun {
     pub fn with_run_id(mut self, run_id: impl Into<String>) -> Self {
         self.run_id = run_id.into();
         self
+    }
+
+    /// 指定本 Run 归属的语音通话锚
+    pub fn with_voice_id(mut self, voice_id: Option<String>) -> Self {
+        self.voice_id = voice_id;
+        self
+    }
+
+    /// 本 Run 的取消令牌（与中枢槽位共用；翻位即取消）
+    pub fn cancel_token(&self) -> CancelToken {
+        self.cancel.clone()
     }
 
     /// 已运行时长（毫秒）

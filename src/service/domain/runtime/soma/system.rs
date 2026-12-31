@@ -678,11 +678,14 @@ where
                     self.base_run.agent_id.clone(),
                     self.base_run.scene.clone(),
                     run_ctx,
-                );
+                )
+                .with_voice_id(signal.voice_id().map(str::to_string));
                 let inbox = RunInbox::new(self.soma.inbox_capacity, self.soma.lossless_capacity);
                 // 空箱必接受初始信号；锁内入队保证唤醒信号先于并发投递
                 let _ = inbox.push(signal, delivery);
-                let cancel = CancelToken::new();
+                // 槽位与 Run 数据共用同一份取消令牌：效应器持 `&SomaRun` 也能感知取消
+                // （barge-in 翻的就是这份令牌，下行口据此停嘴）。
+                let cancel = run.cancel_token();
                 let (out_tx, out_rx) = mpsc::unbounded_channel();
                 let run_ref = RunRef {
                     lane,

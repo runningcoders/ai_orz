@@ -253,6 +253,8 @@ pub enum RecordedAction {
         transcript: String,
         reply: String,
     },
+    /// 语音思考流结束（收尾边界，无正文）
+    VoiceSpeechEnd { voice_id: String },
     /// 反射输出事件
     ReflexOutput { output_kind: String },
 }
@@ -291,6 +293,9 @@ pub fn summarize(actions: &Arc<Mutex<Vec<OrganismAction>>>) -> Vec<RecordedActio
                 voice_id: voice_id.clone(),
                 transcript: transcript.clone(),
                 reply: reply.clone(),
+            },
+            OrganismAction::VoiceSpeechEnd { voice_id } => RecordedAction::VoiceSpeechEnd {
+                voice_id: voice_id.clone(),
             },
             OrganismAction::ReflexOutput { event } => RecordedAction::ReflexOutput {
                 output_kind: event.output_kind.clone(),

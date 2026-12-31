@@ -63,6 +63,20 @@ pub enum OrganismAction {
         /// 本轮工具产出的附件 / 产物（final 正文漏写引用时查漏补缺）
         produced: Vec<crate::models::produced_resource::ProducedResource>,
     },
+    /// 语音思考流结束（收尾边界：不带任何正文载荷）
+    ///
+    /// 语音 turn 的正文唯一来源是 [`OrganismAction::ThinkDelta`]（口器官逐句切句、
+    /// 逐句送 TTS）。本动作只回答「这条思考流到此为止」：口器官收到后把**无句末标点
+    /// 的尾句**冲出来送 TTS（`SentenceCutter::flush`）。
+    ///
+    /// 为什么不复用 `ThinkRound` / `VoiceTurn`：中枢的动作派发是「按注册顺序匹配到
+    /// 第一个 supports 的效应器」（`soma/system.rs::enqueue_action`）——`ThinkRound`
+    /// 归 `ThinkOutputEffector`（AOP 投影）、`VoiceTurn` 归 `VoiceTurnEffector`（提交点），
+    /// 口器官抢走它们会让投影 / 提交断掉。本动作是只在语音 Run 末一条发的独立边界。
+    VoiceSpeechEnd {
+        /// 通话锚
+        voice_id: String,
+    },
     /// 最终答复：回答触发本轮思考的这条消息
     ///
     /// 携带触发消息本体，由效应器按业务规则决定投递对象（对等回复 / 用户回复 /
@@ -135,6 +149,10 @@ impl serde::Serialize for OrganismAction {
                 "seq": seq,
                 "transcript_chars": transcript.chars().count(),
                 "reply_chars": reply.chars().count(),
+            }),
+            Self::VoiceSpeechEnd { voice_id } => serde_json::json!({
+                "type": "voice_speech_end",
+                "voice_id": voice_id,
             }),
         };
         value.serialize(serializer)

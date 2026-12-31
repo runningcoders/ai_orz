@@ -281,6 +281,15 @@ impl SomaSignal for OrganismSignal {
             _ => base.clone(),
         }
     }
+
+    fn voice_id(&self) -> Option<&str> {
+        match self {
+            Self::Utterance { voice_id, .. }
+            | Self::VoiceStream { voice_id, .. }
+            | Self::VoiceTurnCommitted { voice_id, .. } => Some(voice_id.as_str()),
+            _ => None,
+        }
+    }
 }
 
 /// 从消息还原该轮 Run 的执行上下文（同步字段，与旧 `rebuild_context` 同口径）

@@ -110,6 +110,15 @@ pub trait SomaSignal: Send + Sync + 'static {
     fn run_context(&self, base: &RequestContext) -> RequestContext {
         base.clone()
     }
+
+    /// 本信号的语音通话锚（`Some` = 这条信号归属某次语音通话）
+    ///
+    /// 唤醒新 Run 时中枢把它带到 [`SomaRun::voice_id`](super::run::SomaRun::voice_id)：
+    /// 下行「口」器官据此区分「语音 Run（要发声）」与「文字 Run（不发声）」——
+    /// 同一 Agent 通话期间仍可能有并行文字对话，不能按「当前是否有通话」判。
+    fn voice_id(&self) -> Option<&str> {
+        None
+    }
 }
 
 /// 单次提交 / 投递的结果

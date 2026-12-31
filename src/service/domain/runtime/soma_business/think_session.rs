@@ -472,18 +472,7 @@ impl ThinkSession {
         .await;
         let content = format!("{}{summary}", exhausted_final_notice(self.max_rounds));
         if let Some(turn) = &self.voice_turn {
-            cx.emit_action(OrganismAction::VoiceTurn {
-                voice_id: turn.voice_id.clone(),
-                seq: turn.seq,
-                transcript: turn.transcript.clone(),
-                reply: content,
-                produced: self.produced.clone(),
-            })?;
-            cx.emit_signal(OrganismSignal::voice_turn_committed(
-                turn.voice_id.clone(),
-                turn.seq,
-            ))?;
-            return Ok(());
+            return self.emit_voice_turn(cx, turn, &content);
         }
         if let Some(to) = self.reply_target.clone() {
             cx.emit_action(OrganismAction::Reply {
@@ -724,6 +713,35 @@ impl ThinkSession {
         }
     }
 
+    /// 语音 turn 提交三连发：`VoiceTurn`（提交点）→ `VoiceTurnCommitted`（耳清段）→
+    /// `VoiceSpeechEnd`（下行「口」器官冲尾句）。
+    ///
+    /// 三条输出走同一 `out_tx`（RunDriver 按 emit 序消费），动作再经同一串行动作
+    /// worker 落序——口器官因此必定先收完本轮全部 `ThinkDelta` 再收到收尾边界。
+    /// 被取消的 Run 不走到这里 ⇒ 不冲尾句、不念半截。
+    fn emit_voice_turn(
+        &self,
+        cx: &RunContext<OrganismSignal, OrganismAction>,
+        turn: &VoiceTurn,
+        reply: &str,
+    ) -> Result<()> {
+        cx.emit_action(OrganismAction::VoiceTurn {
+            voice_id: turn.voice_id.clone(),
+            seq: turn.seq,
+            transcript: turn.transcript.clone(),
+            reply: reply.to_string(),
+            produced: self.produced.clone(),
+        })?;
+        cx.emit_signal(OrganismSignal::voice_turn_committed(
+            turn.voice_id.clone(),
+            turn.seq,
+        ))?;
+        cx.emit_action(OrganismAction::VoiceSpeechEnd {
+            voice_id: turn.voice_id.clone(),
+        })?;
+        Ok(())
+    }
+
     /// 把本轮终态答复交给效应器（空正文也交：效应器负责抑制发送并触发收尾）
     fn finish_with_reply(
         &mut self,
@@ -732,18 +750,7 @@ impl ThinkSession {
     ) -> Result<()> {
         if let Some(turn) = &self.voice_turn {
             // 语音提交点：一次发言 = 一条消息（user 全文 + assistant，直接 Processed）
-            cx.emit_action(OrganismAction::VoiceTurn {
-                voice_id: turn.voice_id.clone(),
-                seq: turn.seq,
-                transcript: turn.transcript.clone(),
-                reply: content.to_string(),
-                produced: self.produced.clone(),
-            })?;
-            cx.emit_signal(OrganismSignal::voice_turn_committed(
-                turn.voice_id.clone(),
-                turn.seq,
-            ))?;
-            return Ok(());
+            return self.emit_voice_turn(cx, turn, content);
         }
         if let Some(to) = self.reply_target.clone() {
             cx.emit_action(OrganismAction::Reply {

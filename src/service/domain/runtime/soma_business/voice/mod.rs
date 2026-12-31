@@ -38,6 +38,7 @@
 pub mod commit;
 pub mod ear;
 pub mod host;
+pub mod output;
 pub mod segmenter;
 pub mod state;
 
@@ -46,6 +47,9 @@ pub use commit::{
 };
 pub use ear::{CallFrameSink, CallStats, FrameTxSink, VoiceProcessor, VoiceSession};
 pub use host::open_voice_ear;
+pub use output::{
+    RuntimeVoiceMouth, SentenceCutter, VoiceMouthProvider, VoiceOutputEffector, VoiceSpeechConfig,
+};
 pub use segmenter::{
     CallPhase, DEFAULT_ASR_TIMEOUT_MS, MAX_CONTINUOUS_VOICE_MS, MAX_SEGMENT_BYTES, MAX_SEGMENT_MS,
     Segment, Segmenter,

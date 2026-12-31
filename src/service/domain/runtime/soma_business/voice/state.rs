@@ -159,6 +159,11 @@ impl VoiceEarSlot {
         *guard = Some(sink);
     }
 
+    /// 取文本帧出口（下行「口」器官用：`None` = WS 尚未连上或已挂断）
+    pub fn sink(&self) -> Option<Arc<dyn CallFrameSink>> {
+        self.sink.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
     /// 取走通道读端（`Lane::Voice` 会话 `open()` 唯一一次）
     pub fn take_receiver(&self) -> Option<mpsc::Receiver<VoiceInput>> {
         self.rx.lock().unwrap_or_else(|e| e.into_inner()).take()

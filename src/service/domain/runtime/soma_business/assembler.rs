@@ -12,7 +12,8 @@ use crate::service::domain::runtime::soma::{
 };
 use crate::service::domain::runtime::soma_business::compaction::TurnMemory;
 use crate::service::domain::runtime::soma_business::voice::{
-    RuntimeVoiceTurnCommitter, VoiceEarState, VoiceProcessor, VoiceTurnEffector,
+    RuntimeVoiceMouth, RuntimeVoiceTurnCommitter, VoiceEarState, VoiceMouthProvider,
+    VoiceOutputEffector, VoiceProcessor, VoiceTurnEffector,
 };
 use crate::service::domain::runtime::soma_business::{
     MessageIngress, MessageSensor, OrganismAction, OrganismRouter, OrganismSignal, ThinkBrain,
@@ -80,6 +81,7 @@ pub struct OrganismAssembler {
     observers: Vec<Arc<dyn Observer<OrganismSignal, OrganismAction>>>,
     message_capacity: Option<usize>,
     voice_state: Option<Arc<VoiceEarState>>,
+    voice_mouth: Option<Arc<dyn VoiceMouthProvider>>,
 }
 
 impl OrganismAssembler {
@@ -99,12 +101,19 @@ impl OrganismAssembler {
             observers: Vec::new(),
             message_capacity: None,
             voice_state: None,
+            voice_mouth: None,
         }
     }
 
     /// 注入耳运行态（`Lane::Voice` 常驻会话 + `VoiceTurn` 提交效应器随之注册）
     pub fn voice_state(mut self, state: Arc<VoiceEarState>) -> Self {
         self.voice_state = Some(state);
+        self
+    }
+
+    /// 注入下行「口」器官的嘴巴端口（测试替身；不注入则用生产 `RuntimeVoiceMouth`）
+    pub fn voice_mouth(mut self, mouth: Arc<dyn VoiceMouthProvider>) -> Self {
+        self.voice_mouth = Some(mouth);
         self
     }
 
@@ -193,6 +202,9 @@ impl OrganismAssembler {
         let voice_state = self
             .voice_state
             .unwrap_or_else(|| Arc::new(VoiceEarState::new()));
+        let voice_mouth: Arc<dyn VoiceMouthProvider> = self
+            .voice_mouth
+            .unwrap_or_else(|| Arc::new(RuntimeVoiceMouth::new()));
         let mut builder = Soma::<OrganismSignal, OrganismAction>::builder()
             .router(Arc::new(OrganismRouter))
             .processor(Lane::Think, Arc::new(processor))
@@ -203,6 +215,14 @@ impl OrganismAssembler {
             .effector(Arc::new(VoiceTurnEffector::new(Arc::new(
                 RuntimeVoiceTurnCommitter::new(),
             ))))
+            // 下行「口」器官：`ThinkDelta` → 句读 → TTS 流（逐块帧）。
+            // 注册位置必须在 `self.effectors`（含 `ThinkOutputEffector`，它声明支持
+            // `ThinkDelta` 但是 no-op）之前——中枢动作派发是「第一个 supports 独占」；
+            // 排后面则 ThinkDelta 被投影效应器吃掉，口再也收不到 token。
+            .effector(Arc::new(VoiceOutputEffector::new(
+                voice_mouth,
+                voice_state.clone(),
+            )))
             .sensor(Arc::new(sensor));
         if let Some(port) = self.tool_port {
             builder = builder.tool(port);

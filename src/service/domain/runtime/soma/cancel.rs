@@ -1,5 +1,6 @@
 //! Run 级取消令牌
 
+use std::fmt;
 use std::sync::Arc;
 use tokio::sync::watch;
 
@@ -14,6 +15,16 @@ struct CancelInner {
 #[derive(Clone)]
 pub struct CancelToken {
     inner: Arc<CancelInner>,
+}
+
+/// 手写 `Debug`：令牌常挂在 [`SomaRun`](super::run::SomaRun) 上（`derive(Debug)`），
+/// 只输出「是否已取消」，不暴露 `watch` 内部形态。
+impl fmt::Debug for CancelToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CancelToken")
+            .field("cancelled", &self.is_cancelled())
+            .finish()
+    }
 }
 
 impl CancelToken {
