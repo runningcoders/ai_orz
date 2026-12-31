@@ -340,6 +340,17 @@ impl VoiceOutputEffector {
                     (turn.sentence, text)
                 })
             } else {
+                // 收尾边界到了，本 Run 却一条正文增量都没来过（口器官没有 turn
+                // 可冲）——此前这里静默返回 Ok，是「有回复文字、没声音」查不出来的
+                // 放大器。留一条 warn 让这种失配可观测（非每句噪音：每 Run 至多一条）。
+                crate::log_warn!(
+                    &run.ctx,
+                    "voice_output_speech_end_no_turn",
+                    agent_id = %run.agent_id,
+                    run_id = %run.run_id,
+                    voice_id = %voice_id,
+                    "语音收尾边界到达但本 Run 未收到任何正文增量（口器官无句可冲）"
+                );
                 None
             }
         };

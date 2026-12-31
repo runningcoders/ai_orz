@@ -472,6 +472,15 @@ impl ThinkSession {
         .await;
         let content = format!("{}{summary}", exhausted_final_notice(self.max_rounds));
         if let Some(turn) = &self.voice_turn {
+            // 总结走 `run_compact_loop`（空回调、不产增量）——语音 Run 的这段正文
+            // 从未经 `ThinkDelta` 抵达口器官。这里在收尾边界（VoiceSpeechEnd）之前
+            // 补一条 ThinkDelta，否则「轮次耗尽的最后一句」只有文字、没有声音。
+            if !content.trim().is_empty() {
+                cx.emit_action(OrganismAction::ThinkDelta {
+                    content: content.clone(),
+                    reasoning: String::new(),
+                })?;
+            }
             return self.emit_voice_turn(cx, turn, &content);
         }
         if let Some(to) = self.reply_target.clone() {
