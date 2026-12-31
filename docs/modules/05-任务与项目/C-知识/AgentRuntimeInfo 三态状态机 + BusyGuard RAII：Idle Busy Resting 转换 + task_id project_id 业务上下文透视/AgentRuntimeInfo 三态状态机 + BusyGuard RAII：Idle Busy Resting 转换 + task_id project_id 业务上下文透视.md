@@ -51,6 +51,9 @@ source_files:
 
 # AgentRuntimeInfo 状态机 + BusyGuard RAII + 业务上下文透视
 
+> **⚠️ 部分内容已随图引擎下线作废（2026-12-29）**：本文涉及 `pkg/think_path` / `think_loop` / `think_round` / `graph_runtime` / `legacy_awaken` / `legacy_settle` / `lifecycle` / `reflex_graph` 的描述属旧编排层，已于 commit `03f57681` 整批删除。现行实现见 [Soma 神经中枢：信号通路 · 器官端口 · 三慢通路](<docs/modules/02-Agent运行时/C-知识/Soma 神经中枢：信号通路 · 器官端口 · 三慢通路.md>)（相对路径按当前文件层级调整）。原文保留作历史留档。
+
+
 ## §1 整体方案
 
 Agent 运行时状态 = **纯内存全局单例**（`AgentRuntimeStateManager::global()`，DashMap 存 agent_id → AgentRuntimeInfo），不持久化。服务重启后状态自动重置（所有 Agent 相当于"休息完毕 → Idle"）。核心目的：

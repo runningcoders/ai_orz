@@ -986,7 +986,7 @@ async fn messages_to(ctx: &RequestContext, agent_id: &str) -> Vec<crate::models:
 /// 把 runtime / reflex 两处全局状态清干净（每条用例末尾必调）
 async fn reset_global_state(agent_id: &str, had_session: bool) {
     if had_session {
-        crate::pkg::reflex::ReflexHost::global()
+        crate::service::domain::runtime::soma_business::ReflexHost::global()
             .stop(agent_id)
             .await;
     }
@@ -1203,7 +1203,7 @@ async fn b3_3_reflex_mode_with_binding_injects(pool: SqlitePool) {
     );
     // 门 4：绑定一个 reflex 上下文；门 5 要求消息显式携带同一对上下文
     // （下方 ASR 请求带 (proj-b3, task-b3)，未声明上下文不再命中专注）
-    let host = crate::pkg::reflex::ReflexHost::global();
+    let host = crate::service::domain::runtime::soma_business::ReflexHost::global();
     let started = host.ensure_started_with(
         AGENT,
         Some(crate::pkg::reflex::ReflexContext::new(
@@ -1265,7 +1265,7 @@ async fn b3_7_resting_state_does_not_inject(pool: SqlitePool) {
         "前提：模式**是** Reflex（否则测的不是「只判 mode」的漏洞）"
     );
     // 同步把绑定备好：这样若实现漏判 Resting，其余四门都齐，`injected` 会假阳
-    let host = crate::pkg::reflex::ReflexHost::global();
+    let host = crate::service::domain::runtime::soma_business::ReflexHost::global();
     assert!(host.ensure_started_with(
         AGENT,
         Some(crate::pkg::reflex::ReflexContext::new(
@@ -1329,7 +1329,7 @@ async fn b3_7_missing_binding_does_not_inject(pool: SqlitePool) {
         "前提：不是 Resting（这样失败只能归因于门 4）"
     );
     // 门 4 缺失：**不** ensure_started_with
-    let host = crate::pkg::reflex::ReflexHost::global();
+    let host = crate::service::domain::runtime::soma_business::ReflexHost::global();
     // 先确保它真的没有（若同名 agent 残留过，本用例的判据就不成立了）
     if host.context(AGENT).is_some() {
         host.stop(AGENT).await;
@@ -1476,7 +1476,7 @@ async fn b3_6_missing_agent_id_is_kind_error() {
 #[tokio::test]
 async fn b3_7_dal_gate_truth_table_over_four_states() {
     let manager = crate::pkg::agent_runtime_state::AgentRuntimeStateManager::global();
-    let host = crate::pkg::reflex::ReflexHost::global();
+    let host = crate::service::domain::runtime::soma_business::ReflexHost::global();
     const AGENT: &str = "agent-b3-parity";
     manager.remove(AGENT);
 
@@ -1780,7 +1780,8 @@ async fn c4_3_one_dial_creates_exactly_one_task(pool: SqlitePool) {
 #[sqlx::test]
 async fn c4_4_switch_required_returns_conflict_and_changes_nothing(pool: SqlitePool) {
     use crate::pkg::agent_runtime_state::AgentRuntimeStateManager;
-    use crate::pkg::reflex::{ReflexContext, ReflexHost};
+    use crate::pkg::reflex::ReflexContext;
+    use crate::service::domain::runtime::soma_business::ReflexHost;
 
     crate::pkg::request_context_test_support::init_service_for_test();
     let ctx = crate::pkg::request_context_test_support::new_test_ctx("admin", pool);
@@ -1869,7 +1870,8 @@ async fn c4_4_switch_required_returns_conflict_and_changes_nothing(pool: SqliteP
 #[sqlx::test]
 async fn c4_5_delivery_and_eligible_share_the_same_context(pool: SqlitePool) {
     use crate::pkg::agent_runtime_state::AgentRuntimeStateManager;
-    use crate::pkg::reflex::{ReflexContext, ReflexHost};
+    use crate::pkg::reflex::ReflexContext;
+    use crate::service::domain::runtime::soma_business::ReflexHost;
 
     crate::pkg::request_context_test_support::init_service_for_test();
     let ctx = crate::pkg::request_context_test_support::new_test_ctx("admin", pool);
@@ -1931,7 +1933,8 @@ async fn c4_5_delivery_and_eligible_share_the_same_context(pool: SqlitePool) {
 #[sqlx::test]
 async fn c4_5_matching_context_injects(pool: SqlitePool) {
     use crate::pkg::agent_runtime_state::AgentRuntimeStateManager;
-    use crate::pkg::reflex::{ReflexContext, ReflexHost};
+    use crate::pkg::reflex::ReflexContext;
+    use crate::service::domain::runtime::soma_business::ReflexHost;
 
     crate::pkg::request_context_test_support::init_service_for_test();
     let ctx = crate::pkg::request_context_test_support::new_test_ctx("admin", pool);
@@ -1981,7 +1984,8 @@ async fn c4_5_matching_context_injects(pool: SqlitePool) {
 #[sqlx::test]
 async fn c4_6_legacy_caller_without_context_stays_out_of_reflex(pool: SqlitePool) {
     use crate::pkg::agent_runtime_state::AgentRuntimeStateManager;
-    use crate::pkg::reflex::{ReflexContext, ReflexHost};
+    use crate::pkg::reflex::ReflexContext;
+    use crate::service::domain::runtime::soma_business::ReflexHost;
 
     crate::pkg::request_context_test_support::init_service_for_test();
     let ctx = crate::pkg::request_context_test_support::new_test_ctx("admin", pool);

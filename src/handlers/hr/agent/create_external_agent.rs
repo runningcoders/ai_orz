@@ -11,14 +11,14 @@ use crate::pkg::RequestContext;
 use crate::service::domain::hr::domain;
 use ai_orz_macros::{generate_http_handler, register_handler_tool};
 use common::api::{CreateExternalAgentRequest, CreateExternalAgentResponse};
-use common::enums::AgentKind;
+use common::enums::{AgentKind, ExternalAgentProtocol};
 use common::error::{Error, Result, bail_err, err};
 
 /// Create a new external AI agent (Cli or Remote kind)
 #[register_handler_tool(
     id = "create_external_agent",
     name = "Register External Agent",
-    description = "Register an external agent: kind='cli' (requires command and work_dir; optional args, env, timeout_secs, prompt_template) or kind='remote' (requires A2A endpoint and agent_name; optional auth_token, timeout_secs). Unlike create_agent, it is not driven by a local model_provider. Returns the new agent's id, name, kind, and created_at.",
+    description = "Register an external agent: kind='cli' (requires command and work_dir; optional args, env, timeout_secs, prompt_template, protocol and normalized options for model/reasoning_effort/permission_mode/sandbox/approval_policy/output_format/max_turns/max_budget_usd/add_dirs/skip_git_repo_check/dangerously_skip_permissions) or kind='remote' (requires A2A endpoint; optional agent_name for display, auth_token, timeout_secs). Protocol must match kind: cli accepts CLI protocols, remote only accepts 'a2a'. Unlike create_agent, it is not driven by a local model_provider. Returns the new agent's id, name, kind, external_protocol, and created_at.",
     params = "common::api::CreateExternalAgentRequest",
     tags = "agent_management,hr_specialist"
 )]
@@ -44,6 +44,31 @@ pub async fn create_external_agent(
         }
     };
 
+    // 解析并校验显式协议与 kind 的一致性，避免执行路径与协议标记错配
+    let protocol = match params.protocol.as_deref() {
+        Some(raw) => Some(ExternalAgentProtocol::try_from_str(raw).ok_or_else(|| {
+            Error::bad_request(format!(
+                "Invalid protocol '{}', expected one of: generic_cli, codex_cli, claude_code_cli, workbuddy_code_cli, trae_cli, a2a",
+                raw
+            ))
+        })?),
+        None => None,
+    };
+    match (kind, protocol) {
+        (AgentKind::Cli, Some(ExternalAgentProtocol::A2a)) => {
+            return Err(Error::bad_request(
+                "protocol 'a2a' is only valid for kind='remote'",
+            ));
+        }
+        (AgentKind::Remote, Some(p)) if !p.is_a2a() => {
+            return Err(Error::bad_request(format!(
+                "kind='remote' only supports protocol 'a2a', got '{}'",
+                p
+            )));
+        }
+        _ => {}
+    }
+
     // 按 kind 构造 external_config
     let external_config = match kind {
         AgentKind::Cli => {
@@ -62,6 +87,7 @@ pub async fn create_external_agent(
                 env: params.env.clone().unwrap_or_default(),
                 timeout_secs: params.timeout_secs.unwrap_or(300),
                 prompt_template: params.prompt_template.clone(),
+                options: Box::new(params.options.clone().unwrap_or_default()),
             }
         }
         AgentKind::Remote => {
@@ -69,13 +95,10 @@ pub async fn create_external_agent(
                 .endpoint
                 .as_ref()
                 .ok_or_else(|| Error::bad_request("endpoint is required for remote kind"))?;
-            let agent_name = params
-                .agent_name
-                .as_ref()
-                .ok_or_else(|| Error::bad_request("agent_name is required for remote kind"))?;
+            // A2A v1.0 派单按 endpoint 走 SendMessage，agent_name 仅保留兼容/展示
             ExternalAgentConfig::Remote {
                 endpoint: endpoint.clone(),
-                agent_name: agent_name.clone(),
+                agent_name: params.agent_name.clone().unwrap_or_default(),
                 auth_token: params.auth_token.clone(),
                 timeout_secs: params.timeout_secs.unwrap_or(300),
             }
@@ -95,9 +118,20 @@ pub async fn create_external_agent(
     );
     po.kind = kind;
 
-    // 写入 external_config 到 runtime_config
+    // 写入 external_config 与生效协议（显式优先，否则按 kind/command 推断并固化）
+    let effective_protocol = protocol.unwrap_or_else(|| match kind {
+        AgentKind::Cli => match &external_config {
+            ExternalAgentConfig::Cli { command, .. } => {
+                ExternalAgentProtocol::infer_from_command(command)
+            }
+            _ => ExternalAgentProtocol::GenericCli,
+        },
+        AgentKind::Remote => ExternalAgentProtocol::A2a,
+        AgentKind::Local => unreachable!(),
+    });
     let mut runtime_config: AgentRuntimeConfig = po.get_runtime_config();
     runtime_config.external_config = Some(external_config);
+    runtime_config.external_protocol = Some(effective_protocol);
     po.set_runtime_config(&runtime_config);
 
     let agent = Agent::from_po(po);
@@ -119,6 +153,7 @@ pub async fn create_external_agent(
         id: created.id().to_string(),
         name: created.name().to_string(),
         kind: params.kind,
+        external_protocol: created.po.external_protocol().to_string(),
         created_at: created.po.created_at,
     })
 }

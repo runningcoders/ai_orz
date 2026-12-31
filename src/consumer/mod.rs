@@ -10,6 +10,7 @@ pub mod focus_live_consumer;
 pub mod lark_bot_added;
 pub mod lark_inbound;
 pub mod message;
+pub mod message_recovery;
 pub mod message_route_policy;
 pub mod ontology_certify_consumer;
 pub mod policy_exec_stats_consumer;

@@ -47,11 +47,11 @@
 | 文件 | 层级 | 讲什么 | 视图 | 对应知识库模块 |
 |---|---|---|---|---|
 | [ai-orz-architecture.html](./ai-orz-architecture.html) | 容器级总图 | 三级 workspace、四层单向调用、存储与外部系统、认知架构分层 | 主请求路径 / 异步与 Agent 运行时 / 持久化 | 00-总览与架构 |
-| [ai-orz-think-path.html](./ai-orz-think-path.html) | 组件级 | 两阶段唤醒 → 小脑决策点（summary_gate / chain_reply / memory_relevance / inbox 两层 / reflex_decision / thinking_strength；意图前置门与唤醒浅答门已于 2026-12-12 删除）→ 思考中注入新输入（两层判据：结构同上下文 v3 三档（有 task 严格 ｜ 无 task 有 project 同链+同 project ｜ 无 project 同链且候选无 project）+ 小脑 Choice 多选相关性 → 再小脑 Pick 二选一判意图偏移 reinterpret/supplement；无时间窗、双向缓存、降级放行；循环分批 + token 预算总账）→ 三层预算循环（跨周期 RoundCollected 收集）→ 七相位图引擎 → 两段式落盘（增量 + 收尾，TraceFinishGuard 五条退出路径兜底 close 行）→ 前端时间线 → 专注浮层实时（RunObserver 骨架事件经 FocusLiveConsumer 出 SSE）；轨迹查询走 `.jsonl.idx` 旁车索引（索引过滤 + seek 命中行），返回契约为 PagedResult（items + total，total 取自索引命中数），作用域新增 `without_project` 无项目口径（带 ctx.project_id 时拒绝）；含思考强度判相对偏移、先验与兜底分离（awaken 主链改由意图识别直出 IntentAnalysis.thinking_intensity_offset，Reflex / Summary / Compact 仍走小脑）；小脑判定在每个出口写穿思考轨迹（七类出口、detail 承接场景上下文）· 2026-12-27 取消思考：只抢占等待（watch 广播 + race_cancel）+ 压缩/总结豁免取消（后台跑完照常落库）+ EXIT_CANCELLED 出口与三条 SIGNAL_CANCELLED 前向边 + 取消提示消息 cancel_notice | 一轮思考 / 两阶段唤醒 / 轨迹链路 / 认知分层 | 02-Agent运行时 |
+| [ai-orz-think-path.html](./ai-orz-think-path.html) | 组件级 | Soma 神经中枢与轨迹（2026-12-29 图引擎下线后重画）：信号进中枢（wake_with_soma 提交 OrganismSignal::Message）→ 门控 → OrganismRouter 分五路（Lane::Think / Reflex / Settle / ReflexBrain / Voice） → 三条慢通路共用 round_runner 轮次内核（ThinkProcessor / run_settle / run_guidance）→ 快通路 ReflexProcessor 常驻会话（ReflexFrameSensor → ReflexProcessor → ReflexOutputEffector）；语音耳器官 VoiceProcessor（Lane::Voice 常驻会话：Utterance → Lane::Think）→ 动作出效应器（ThinkRound 投影 ThinkOutputEffector · Reply 答复路由 RuntimeReplySender 落库前补引用 · VoiceOutputEffector 口：ThinkDelta → 句读 → 流式 TTS）→ SomaTraceObserver 写穿 soma_trace（事件行）→ trace_query 按 (agent, run) 归并 → query_soma_traces → 前端轨迹时间线 · 机制层 soma 不认识业务（8 端口 trait：Guard/Router/Processor/Session/ToolPort/Sensor/Effector/Observer），业务层 soma_business 提供信号·动作·路由 · 旧七相位 / 十分区 ContextKey / GraphRuntime 共享总线 / ActivationBudget 已随 pkg/think_path 整批删除（commit 03f57681） | 五条 Lane（含 Voice）+ 动作与效应器 / 轨迹链路 | 02-Agent运行时 |
 | [ai-orz-tools.html](./ai-orz-tools.html) | 组件级 | CoreTool 三协议路由（Builtin / HTTP / MCP）+ **工具壳与子命令**（HTTP / MCP 收敛为「一个壳 + 一组 action」：模型只见 `{action, arguments}`；`help` 是基础指令、本地渲染、不落库、不依赖远端；壳级共享项不可被单个 action 覆盖；schema 为派生字段，写入口必重算；MCP 壳 id = `mcp.{server_id}`，sync 命名冲突整批不写、带别名重放）+ 工具级凭据契约与身份注入 + **动态注入模板**（HTTP `header_injections` / Shell `env_injections`，占位符只认 `{{match.<key>}}` / `{{args.<key>}}`，静态 headers 收窄为纯字面量，同源头冲突配置期全拒）+ 策略判定（脚本注册表：`policy_sets` / `rule_fragments` 双 `kind='script'`，进程级注册表，无静态兜底）与六态授权 + 技能包装配 | 三层调用 / 策略与授权 / 注册与装配 | 06-工具与技能 |
 | [ai-orz-tool-context.html](./ai-orz-tool-context.html) | 组件级 | 工具调用中的上下文（身份）数据流转：声明（`CredentialKind` 的 `UserInfo` / `AgentInfo` 两个非凭据变体 + `field` 白名单 + `binding` 四注入点）→ 解析（`is_identity` 二元分派 + 未命中按来源分叉）→ 注入（`check` 注入 + `base_env` 九键末位硬 insert）→ 使用（git 子进程 4 个 `GIT_*` / commit-msg hook）；另有**对局变量注入**：`{{match.<key>}}` 取 `RequestContext.match_vars`、`{{args.<key>}}` 取调用入参，**不进 base_env / 上下文载体**（Debug 脱敏），HTTP 缺变量跳过该头 / Shell 硬失败 | 四层主链路 / 失败语义分叉 / 注入与优先级 / 落点实证 | 06-工具与技能 |
 | [ai-orz-aop.html](./ai-orz-aop.html) | 组件级 | pkg/aop 六 Trait + Registry 单例 + 23 处注册（10 Sync + 11 Async + 2 走 trait 默认 Sync）+ 3 类 tick 生产者 + context_carrier 贯穿 | 一次事件流转 / 启动顺序 / 生产者与兜底 | 10-异步基建(AOP) |
-| [ai-orz-reflex.html](./ai-orz-reflex.html) | 组件级 | 专注模式：上行刺激（有界 512、满则丢最旧的开放结构）→ 来源分流纯函数（三来源→旁路大脑，其余→脚本快反射）→ 常驻 tick 会话（一轮 drain 一批积压帧、单帧异常隔离）→ 动态脚本 `decide` **每批唯一决策**（一拍积压帧整批输入、动作列表输出；必要时把小脑 / 战术脑当子调用问：答案回填同批重放、超时走兜底动作（战术脑＝Agent 自己的大脑模型同步单次零工具，失败强制退回小脑））→ 协议查表把 `action_key` 翻译成输入步骤（声明式 IDL，新游戏零代码）→ 工具执行（Lightweight 档：跳 AOP 打点与失败 trace_ref，不改决策）→ Reflex 生命周期（prepare → execute → finish，与标准唤醒共用同一套规格与通用上下文；外层图 reflex_graph：deliberate → compact → archive，context_compaction=true）；trace 按 3 秒抽样，变化帧 / 脚本自标 `needs_reflection` / 错误帧额外落盘并推 SSE；**对局变量 `artifact.match` → `RequestContext.match_vars` → 工具注入（`{{match.<key>}}`）**，动作项可带 `args`（与 binding 基础 args 合并，整组退出批量）；三条硬前提：input topic 同步不排队不重试、会话表封在宿主私有字段、监督者以模式位为唯一期望态只补不复活 · **反射上下文隔离判据收紧（2026-12-24）**：`routes_to_reflex` = 非 Resting + focus==Reflex + **存在 binding 且 accepts 显式匹配**（未声明上下文 / 别的上下文留常规通路） | 五段主链路 / 四档决策阶梯 act·cerebellum·tactic·brain / 三型关键帧 / 载体分工 | 02-Agent运行时 |
+| [ai-orz-reflex.html](./ai-orz-reflex.html) | 组件级 | 专注模式：反射走 Soma 神经中枢 Lane::Reflex（ReflexHost 每 Agent 装配一个 SomaSystem：ReflexProcessor 常驻会话 + ReflexFrameSensor 按节拍拉取 → ReflexFrame 信号 + ReflexOutputEffector → agent.reflex.output） → 五段主链路（上行刺激 → route_signal 来源分流 → 批帧进 ReflexProcessor 会话 → 动态脚本 decide 每批唯一决策 → 协议查表 → 轻量档工具执行）→ 四档决策阶梯（act · cerebellum · tactic · brain） · 批量帧协议 · 三型关键帧（判定 > 变化 > 3 秒抽样）· 载体分工（产物为权威源；规则片段 ns::fn()）· 主动拉取 · 动作组与元动作 · 对局变量注入（artifact.match → RequestContext.match_vars → {{match.<key>}}） · 反射上下文隔离判据（routes_to_reflex：binding 存在 + 显式匹配；未声明留常规通路）· 2026-12-29 reflex_graph / 旧会话宿主（pkg/reflex/host.rs、session.rs）与 lifecycle/reflex.rs 已删 | 五段主链路 / 快慢双环 / 会话与监督 / 载体分工 / 主动拉取与帧记忆 | 02-Agent运行时 |
 | [ai-orz-memory.html](./ai-orz-memory.html) | 组件级 | 四层记忆（Core / Working / Short / Long）+ 两条 JSONL（writer + 旁车索引）+ 融合分排序 + 短期记忆索引分层 + 睡眠沉淀（图谱 / 技能 / Soul 三层归位） | 四层记忆 / 存储面 / 检索与沉淀 | 03-记忆系统 |
 | [ai-orz-ontology.html](./ai-orz-ontology.html) | 组件级 | 受控词表 TBox + 属性定义与门闩 + 骨架三元组 + 漂移与有效性治理（口径与现网 `get_ontology_drift_dashboard` / `get_property_effectiveness` 同源） | 读侧链路 / 写入门闩 / 治理面 | 00-总览与架构 |
 | [ai-orz-org-federation.html](./ai-orz-org-federation.html) | 组件级 | 多级组织 + UserRole 并查集继承 + JWT 双模式 + 身份凭证 + 配对码建联与跨组织签名 | 组织与角色 / 认证与凭证 / 联邦组网 | 01-组织与权限 |
@@ -65,7 +65,7 @@
 | [ai-orz-infra.html](./ai-orz-infra.html) | 组件级 | 配置 → 连接池与迁移 → 路径与 JSONL（pkg/jsonl：writer + sidecar）→ 向量重建三档 → 后台任务 → 打包发布 | 启动与配置 / 运行期资源 / 构建与发布 | 12-基础设施与部署 |
 | [ai-orz-data-model.html](./ai-orz-data-model.html) | ER 图（表级） | 三族九表：身份 / 工作 / 知识图谱，字段取自现网 SQLite schema（`projects` 含 `kind` 项目类型列：`normal` / `reflex`；`agents` 增 cerebellum_provider_id / ear_provider_id / mouth_provider_id 三列：器官 provider 绑定，NULL 跟随全局默认）| 身份与组织 / 任务与消息 / 知识图谱三件套 | 13-数据模型 |
 | [ai-orz-testing.html](./ai-orz-testing.html) | 组件级 | fmt / clippy / test / docs_lint / inline-test-lint 五道门禁 + 护栏用例 | 门禁组合 / 测试分层 / 文档与索引 | 14-测试 |
-| [ai-orz-voice-call.html](./ai-orz-voice-call.html) | 组件级 | 语音五官：耳朵听（ASR 字节嗅探）· 嘴巴说（TTS SSE 分块）· 通话=专注项目下的新任务（一次点击整链 / 上行只发二进制 / 声音开关走 GainNode）· 资源生命周期托管（WS + 周期器 + SSE 统一走 hooks 基建）· **语音面板只对 `call:` 场景可见**（专注 `reflex:` 保留文字输入区），场景快捷按钮态按运行时 mode 校正 · **器官即工具**：耳朵 `listen_audio`（转写回写附件 description，来源 asr）· 嘴巴 `speak_text`（落 mp3 附件，朗读文本写 description，来源 tts）· 器官绑定 ear·mouth provider + 标准音色档位 `VoiceStyle`（协议层 `resolve_tts_voice` 翻译）· 语音消息一等类型 `Audio`（60 秒 / 仅一个音频附件）· 转写划区（`description` = 人工说明 + `[语音转写]` 段）+ `listen_audio` 缓存复用（`force=true` 才重听）+ 资源行注入转写全文（正文已含则只指路） · **拨号在飞离场 `DialFlight`（2026-12-24）**：Dialing 期 abandon → Pending → `land_ok()==true` 落地侧补 `/call/end`；land_err 回 Idle；**通话结束三出口 → `on_call_ended` → 页面壳 replace 回 `agent:<aid>`（清 URL `call:` 后缀）** | 通话主链路 / 音频数据面 / 资源生命周期 | 11-前端应用 |
+| [ai-orz-voice-call.html](./ai-orz-voice-call.html) | 组件级 | 语音五官：耳朵听（ASR 字节嗅探）· 嘴巴说（TTS SSE 分块）· 2026-12-31 耳/口器官入驻 soma（VoiceProcessor 常驻 Lane::Voice · Utterance → Lane::Think · VoiceOutputEffector 吃 ThinkDelta → 句读 → 复用 tts_stream 流式 TTS · barge-in 取消 Think 通道）· 通话=专注项目下的新任务（一次点击整链 / 上行只发二进制 / 声音开关走 GainNode）· 资源生命周期托管（WS + 周期器 + SSE 统一走 hooks 基建）· **语音面板只对 `call:` 场景可见**（专注 `reflex:` 保留文字输入区），场景快捷按钮态按运行时 mode 校正 · **器官即工具**：耳朵 `listen_audio`（转写回写附件 description，来源 asr）· 嘴巴 `speak_text`（落 mp3 附件，朗读文本写 description，来源 tts）· 器官绑定 ear·mouth provider + 标准音色档位 `VoiceStyle`（协议层 `resolve_tts_voice` 翻译）· 语音消息一等类型 `Audio`（60 秒 / 仅一个音频附件）· 转写划区（`description` = 人工说明 + `[语音转写]` 段）+ `listen_audio` 缓存复用（`force=true` 才重听）+ 资源行注入转写全文（正文已含则只指路） · **拨号在飞离场 `DialFlight`（2026-12-24）**：Dialing 期 abandon → Pending → `land_ok()==true` 落地侧补 `/call/end`；land_err 回 Idle；**通话结束三出口 → `on_call_ended` → 页面壳 replace 回 `agent:<aid>`（清 URL `call:` 后缀）** | 通话主链路 / 音频数据面 / 资源生命周期 | 11-前端应用 |
 
 ## 三、阅读顺序
 
@@ -3053,3 +3053,114 @@ frontend 几何：`properCrossings=0 / resolvedCrossovers=1 / maxBends=3 / route
 **未做人眼视觉复核**：以上结论全部来自自动几何度量与门禁 exit code。
 
 **既有腐坏登记（复测，HEAD `16f8487b` 口径）**：20 张中 **18 张**的 evidence `revision` 不在 origin/main 祖先链（既有，非本批引入；仅 `46e93b03` = ontology / search 在 main；本轮刷过的 think-path / messaging 的 `16f8487b` 亦未入 main——分支未合并，属正常）。未刷的 18 张 `dist_to_head`（`git rev-list --count <rev>..HEAD` 实测）：a2a 17、aop 23、architecture 33、data-model 28、frontend 24、infra 35、memory 34、ontology 39、org-federation 46、reflex 24、schedule 31、search 39、stats 35、task-project 31、testing 46、tool-context 30、tools 30、voice-call 24。
+
+### 2026-12-30 增量同步（收口轮：图引擎→soma 神经中枢形态级重写，8 张重渲染，revision → `ae54d4f8` / think-path → `41ab667c`）
+
+**判图基数**：`git diff --name-only origin/main...HEAD`（本 PR 全量，300 条路径）。与 20 张图 HTML `archify-source-evidence-data` 的 `nodes{}`（结构为 `{node_id: [{path}]}`）证据路径求交，得 per-图 touched。**逐图重判全部 20 张、不继承上轮结论**。本轮 300 条路径的 touched 矩阵：think-path 21、reflex 12、architecture 11、memory 6、voice-call 5、frontend 4、messaging 3、task-project 3、aop 2、infra 2、org-federation 2、tools 2、ontology 1、search 1、tool-context 1；**0**：a2a / data-model / schedule / stats / testing。
+
+| 图 | touched | 档位 | 理由 |
+|---|---|---|---|
+| ai-orz-think-path.html | 21 | **真需刷** | 本图主语被形态级重写：图引擎（think_loop / 七相位 / GraphRuntime / 十分区）整批删除（commit 03f57681），改为 Soma 神经中枢（信号 → 四 Lane → round_runner → 效应器 → soma_trace）；18 组件 / 19 连线 / 4 视图 / 17 卡整图重画。另 2026-12-30 T4 合入（`41ab667c`）：`ThinkSession::finish_exhausted` 轮次耗尽收尾加「已达最大思考轮次上限（N 轮）」标注 → 第 6 张卡补 1 条 item，revision → `41ab667c`。 |
+| ai-orz-reflex.html | 12 | **真需刷** | 反射外层图 `reflex_graph` / 旧会话宿主（pkg/reflex/host.rs、session.rs）已删（`lifecycle/reflex.rs` 同删）：改走 Soma 中枢 `Lane::Reflex`（ReflexHost 每 Agent 装配 SomaSystem：ReflexProcessor 常驻会话 + ReflexFrameSensor → ReflexOutputEffector）。组件 16 → 17（新增 `sensor`，`lifecycle` → `effector`）。 |
+| ai-orz-architecture.html | 11 | **真需刷** | 容器级总图：`pkg/think_path` 整包删除、`soma` / `soma_business` / `external_agent` 新包；traces 组件指向 `soma/trace.rs`；aop / runtime / llm / async 等节点 sources 全变。 |
+| ai-orz-memory.html | 6 | **真需刷** | agent 节点证据从旧 think_loop → `soma_business/think_session.rs`；记忆注入面随 soma 链改变（唤醒注入面走 ThinkContext）。 |
+| ai-orz-frontend.html | 4 | **真需刷** | graph 节点证据从旧 `think_loop_timeline` → `frontend/src/components/chat/think_rounds_timeline.rs`（轨迹切换为 Soma 运行轨迹）。 |
+| ai-orz-messaging.html | 3 | **真需刷** | `wake` 节点口径改写：`awakening.rs` 现在只服务外部 Agent（内部返回 Internal），内部 Agent 走 `consumer/message.rs::wake_with_soma`（+305/−22）；wake 的 sources 由 1 条变 2 条（consumer/message.rs + awakening.rs），label →「Agent 唤醒路由」。 |
+| ai-orz-task-project.html | 3 | **真需刷** | agent 节点证据 → `soma_business/round_runner.rs`（DAG 唤醒链的轮次内核改为三条慢通路共用）。 |
+| ai-orz-tools.html | 2 | **真需刷** | think 节点证据 → `soma_business/think_session.rs`（工具端口 ToolPort 由 ThinkSession 持有）。 |
+| ai-orz-aop.html | 2 | 机械适配 | consumer/mod.rs +1 行 `pub mod message_recovery;`；lib.rs +14 行启动恢复 `recover_pending_agent_messages()`；aop 事件框架本身未变。 |
+| ai-orz-infra.html | 2 | 机械适配 | lib.rs 同上 14 行；pkg/paths.rs 新增 `external_agent_task_dir`（+53 行，外包任务交付目录）。 |
+| ai-orz-org-federation.html | 2 | 机械适配 | request_context.rs +22 行 `reset_run_scope`；router.rs 2 行；组织/角色/JWT/凭证未触。 |
+| ai-orz-voice-call.html | 5 | 机械适配 | call.rs 2 行 import 换 `soma_business::ReflexHost`；dal/message.rs 同；cortex/native/mod.rs +think_channel 默认方法；domain/runtime/mod.rs 模块声明增删（删 graph_runtime/lifecycle/think_loop 等，加 external_dispatch/soma 等）+ `query_think_traces` → `query_soma_traces`；语音五官承载域未触。 |
+| ai-orz-ontology.html / ai-orz-search.html | 各 1 | 机械适配 | handlers/hr/agent/mod.rs `query_think_traces` → `query_soma_traces` 改名 + ExternalCliOptions 透传（7+/2−）。 |
+| ai-orz-tool-context.html | 1 | 机械适配 | request_context.rs `reset_run_scope`（+22 行）；base_env 九键与注入模板未变。 |
+| 其余 5 张（a2a / data-model / schedule / stats / testing） | 0 | 不刷 | a2a 图讲对外服务端接入（handlers/a2a + a2a_callback），本批改的是客户端出站 `pkg/external_agent/{a2a,a2a_parse}.rs`；无迁移（data-model）；scheduler 零改（schedule）；think_round_stats 零改（stats）；scripts/ 零改（testing）。 |
+
+**改动明细（8 张重渲染）**
+- **think-path**：整图重画为 soma 口径（18 组件 / 19 连线 / 4 视图 / 17 卡）。2026-12-30 T4 追加：第 6 张卡（ThinkSession 循环语义）补「轮次耗尽收尾」item（`finish_exhausted` → `forced_reply_compaction` → 前缀「已达最大思考轮次上限（N 轮），这是当前执行的阶段性总结。」→ `OrganismAction::Reply`，终态 Completed，不 Err/不重投；reply_target 空时 log_warn），`meta.repository.revision` → `41ab667c`。
+- **reflex**：16 → 17 组件（新增 `sensor` = ReflexFrameSensor；`lifecycle` → `effector` = ReflexOutputEffector）；反射走 Lane::Reflex 口径。
+- **architecture / frontend / memory / messaging / task-project / tools**：同图改 evidence sources / 节点 label / subtitle；结构数不变（architecture 17/18/3/6、frontend 17/17/3/10、memory 13/16/3/5、messaging 19/21/3/20、task-project 22/28/3/8、tools 16/16/3/7）。
+
+**几何指标与基线逐项对照（新产物 vs 旧产物）**
+
+| 图 | 变化 |
+|---|---|
+| think-path | 逐项相等（crossings 0 / maxBends 2 / over 0 / stretch 1 / labelClearance 12 / minSegment 24 / interior 263 / nodeText 6.815），仅体积变 — r81 vs r77：21/21 键相等 |
+| reflex | **改善**：maxBends 3→2、over 1→0、stretch 1.164→1；labelClearance 20→17、interior 146→474、nodeText 7.234→6.867 |
+| architecture / memory / messaging / tools | 逐项相等 |
+| frontend | 逐项相等（maxBends 3 / over 1 / stretch 1.128 / minSegment 16 为旧基线固有） |
+| task-project | 逐项相等，nodeText 6.173→6.414（更好） |
+
+**体积与 sha256 前 16**
+
+| 图 | 字节 | sha16 |
+|---|---|---|
+| think-path | 882,042 | `6cf778bf444d68fb` |
+| reflex | 878,476 | `2bae763046dedcd3` |
+| architecture | 867,015 | `4ec58f6ccd1a6d6e` |
+| frontend | 873,588 | `95a22d07ad5f9107` |
+| memory | 859,782 | `cfe49dcc3ccea941` |
+| messaging | 903,763 | `c05e3fc27a497d61` |
+| task-project | 885,638 | `0c07099597f6541c` |
+| tools | 867,708 | `017619a8fb96932f` |
+
+**门禁（本地实测 exit code）**
+- 8 张候选稿 `archify validate` → exit 0（errors 0 / warnings 0）
+- `archify finalize ... --browser-check --out-dir <新目录> --repo-root` → exit 0，gates: validate pass · deliver pass · check pass · browser-check pass，diagnostics 0
+- 装产物后 `archify check docs/diagrams/<图>.html --json` → exit 0，ok=true
+- `docs/diagrams/*.json` 收据实测 **0**
+- 20 张图 evidence 路径存活体检：**MISSING = 0**
+
+**入口三处已同步**：`docs/diagrams/README.md`（think-path / reflex 清单行 + 本节）、`docs/ARCHITECTURE.md`（导航 2 行 + 图清单表 2 行）、`docs/index.html`（think-path 卡片 desc + reflex 卡片 desc）。
+
+**未做人眼视觉复核**：以上结论全部来自自动几何度量与门禁 exit code。
+
+**既有腐坏登记（复测，HEAD `41ab667c` 口径）**：20 张中 **12 张**的 evidence `revision` 不在 origin/main 祖先链（既有，非本批引入），dist_to_head（`git rev-list --count <rev>..HEAD` 实测）：a2a 28（16805c01）、aop 34（02f038a0）、data-model 39（a4a3e46a）、infra 46（40d57819）、ontology 50（46e93b03）、org-federation 57（b5eac4ee）、schedule 42（1c06dc76）、search 50（46e93b03）、stats 46（40d57819）、testing 57（b5eac4ee）、tool-context 41（de83de50）、voice-call 35（395b32cb）。本轮刷过的 8 张：think-path `41ab667c` dist 0，其余 7 张 `ae54d4f8` dist 1。
+
+### 2026-12-31 增量同步（收口轮：语音耳/口器官入驻 soma，2 张重渲染 think-path + voice-call，revision → `62de85d3`）
+
+**判图基数**：`git diff --name-only origin/main...HEAD`（本 PR 全量，328 条路径，含 rename 两侧）；本批 = `git diff --name-only b9b12548..HEAD`（67 条，其中与 PR 全量交集 **53 条**——另 14 条来自 merge origin/main 带入的 #52/#54，已剔出 touched）。与 20 张图 HTML `archify-source-evidence-data` 的 `nodes{}`（`{node_id: [{path}]}`）求交，得 per-图 touched。**逐图重判全部 20 张、不继承上轮结论**。
+
+本轮 touched（本批∩PR / PR 全量）：think-path 8 / 21、voice-call 3 / 8、reflex 2 / 11、infra 2 / 4、frontend 1 / 4、memory 1 / 6、tools 1 / 2、testing 1 / 1；**0**：architecture(8) / messaging(3) / task-project(3) / aop(2) / org-federation(2) / ontology(1) / search(1) / tool-context(1) / a2a / data-model / schedule / stats。
+
+| 图 | touched | 档位 | 理由 |
+|---|---|---|---|
+| ai-orz-think-path.html | 8 | **真需刷** | 本图主语被 T9（`bc48fedc`）+ T10（`62de85d3`）改变：新增 Lane::Voice（VoiceStream / VoiceTurnCommitted → 常驻 VoiceProcessor 耳器官）、Utterance → Lane::Think、VoiceTurn 一次发言提交、barge-in 取消 Think 通道、VoiceOutputEffector 口器官（ThinkDelta → 句读 → 复用 tts_stream 流式 TTS）、VoiceSpeechEnd 冲尾句。改：subtitle 四路→五路 + 语音口效应器；router sublabel「四 Lane 分流」→「五 Lane 分流」；views.lanes label「四条 Lane」→「五条 Lane」+ note；卡 0 分四 Lane→五 Lane；卡 3「四条 Lane：三慢一快」→「五条 Lane：三慢一快 + 一常驻耳器官」（4→5 items）；卡 8 补 VoiceOutputEffector 一条；views.main / acts note 补语音。结构数不变 18 组件 / 19 连线 / 4 视图 / 17 卡。 |
+| ai-orz-voice-call.html | 3 | **真需刷** | 命中本图主角组件「通话会话」：`handlers/voice/call_session.rs` 由 1105 行切句状态机退化为 CallWsPipe（T9，删改 1012 行）；新增 `soma_business/voice/ear.rs`（耳）与 `voice/output.rs`（口，T10）。改：session 节点 label「通话会话 · 耳/口器官」、sublabel「call_session.rs → CallWsPipe」、sources 增 ear.rs / output.rs；subtitle 补耳/口器官入驻 soma 一段；views.audio note 补口器官；卡 7 补一条（VoiceProcessor / Utterance / VoiceTurn / barge-in / VoiceOutputEffector）。结构数不变 19 组件 / 22 连线 / 3 视图 / 8 卡。 |
+| ai-orz-reflex.html | 2 | 机械适配 | 两处命中均为注释文字 `60s → 120s`（`pkg/reflex/script/engine.rs`、`reflex_decision.rs` 的文档注释），无行为语义；Lane::Reflex 快通路未变。 |
+| ai-orz-infra.html | 2 | 机械适配 | `.github/workflows/rust.yml` +7 行（workflow_dispatch + coverage job if 条件）；`common/src/config.rs` +42 行（新增 `[voice]` VoiceConfig 配置段）。「配置装载」讲装载机制、新增一个配置段不改机制。 |
+| ai-orz-frontend.html | 1 | 机械适配 | `think_rounds_timeline.rs` +42/−2 加「工具意图行」文本（T7 `e9ba1a5d` 的读侧适配）；「轮次时间线渲染」节点仅路径证据，图上未写该文案。 |
+| ai-orz-memory.html | 1 | 机械适配 | 命中 `think_session.rs`（T9 语音 turn 的 voice_turn / voice_pending）；memory 图 agent 节点仅引该路径作「Agent 思考会话」证据，四层记忆 / 召回机制未动。 |
+| ai-orz-tools.html | 1 | 机械适配 | 同上 `think_session.rs`；tools 图 think 节点仅引该路径（ThinkProcessor → ToolCall），ToolPort 机制未变。 |
+| ai-orz-testing.html | 1 | 机械适配 | 命中 `.github/workflows/rust.yml`（coverage job 摘出自动触发）；图讲「五道门禁 fmt/clippy/test/docs_lint/inline-lint」，coverage 不在五道之内、图上未写。 |
+| 其余 12 张（architecture / messaging / task-project / aop / org-federation / ontology / search / tool-context / a2a / data-model / schedule / stats） | 0 | 不刷 | 本批未触其承载域：总览图讲包/容器层（本批只在 soma_business 下加 voice 模块，无新包）；messaging 讲语音消息 Audio 类型（非语音通话通路）；task-project / aop / org-federation / ontology / search / tool-context 零改；a2a / data-model / schedule / stats 四张上轮即为 0。evidence revision 距 HEAD：ae54d4f8 组 11 批、其余 38~67 批（同前，本轮复核仍不命中形态级重写）。 |
+
+**改动明细（2 张重渲染）**
+- **think-path**：subtitle「路由分四路（Think / Reflex / Settle / ReflexBrain）」→「分五路（… / Voice）」+「语音口」+「2026-12-31 语音耳/口器官补入」；router sublabel →「五 Lane 分流 · 不做门控」；views.main/lanes/acts 三条 note 改写（≤140 字）；卡 0「分四 Lane」→「分五 Lane（含 Voice）」；卡 3 标题与 items 改为五条 Lane（新增 Lane::Voice 一条）；卡 8 增 VoiceOutputEffector 一条；`meta.repository.revision` → `62de85d3`。
+- **voice-call**：session 节点 label / sublabel / sources（3 条）更新；subtitle 追加耳/口器官入驻段；views.audio note 补口器官；卡 7 补第 8 条 item；`meta.repository.revision` → `62de85d3`。
+
+**几何指标与基线逐项对照（新产物 vs 旧产物）**
+
+| 图 | 变化 |
+|---|---|
+| think-path | 逐项相等（crossings 0 / maxBends 2 / over 0 / stretch 1 / labelClearance 12 / minSegment 24 / interior 263 / nodeText 6.815），仅体积与 sha 变 |
+| voice-call | 逐项相等（crossings 0 / maxBends 2 / over 0 / stretch 1.195 / labelClearance 6.8 / minSegment 24 / interior 123 / nodeText 6.414） |
+
+**体积与 sha256 前 16**
+
+| 图 | 旧字节 → 新字节 | 旧 sha16 → 新 sha16 |
+|---|---|---|
+| think-path | 882,042 → 882,703 | `6cf778bf444d68fb` → `43f2df9bc436b61e` |
+| voice-call | 881,697 → 883,090 | `608b94d2227e79cb` → `7b503feaf8706f83` |
+
+**门禁（本地实测 exit code）**
+- 2 张候选稿 `archify validate` → exit 0（errors 0 / warnings 0）
+- `archify finalize ... --browser-check --out-dir <新目录> --repo-root` → exit 0，gates: validate pass · deliver pass · check pass · browser-check pass，diagnostics 0
+- 装产物后 `archify check docs/diagrams/<图>.html --json` → exit 0，ok=true
+- `docs/diagrams/*.json` 收据实测 **0**
+
+**入口三处已同步**：`docs/diagrams/README.md`（think-path / voice-call 清单行 + 本节）、`docs/ARCHITECTURE.md`（导航 2 行 + 图清单表 2 行）、`docs/index.html`（think-path 卡 desc + voice-call 卡 desc）。
+
+**未做人眼视觉复核**：以上结论全部来自自动几何度量与门禁 exit code。
+
+**既有腐坏登记（复测，HEAD `f2cc977a` 口径）**：20 张中 **18 张**的 evidence `revision` 不在 origin/main 祖先链（既有，非本批引入）；本轮刷的 2 张 revision = `62de85d3` dist 3（尚未合入 main，故不在 main 祖先链属预期）。其余（`git rev-list --count <rev>..HEAD` 实测）：ae54d4f8 组 7 张 dist 14（architecture / frontend / memory / messaging / reflex / task-project / tools）；a2a 41（16805c01）、aop 47（02f038a0）、data-model 52（a4a3e46a）、infra 59（40d57819）、schedule 55（1c06dc76）、org-federation 70（b5eac4ee）、testing 70（b5eac4ee）、ontology 63（46e93b03）、search 63（46e93b03）、stats 59（40d57819）、tool-context 54（de83de50）。

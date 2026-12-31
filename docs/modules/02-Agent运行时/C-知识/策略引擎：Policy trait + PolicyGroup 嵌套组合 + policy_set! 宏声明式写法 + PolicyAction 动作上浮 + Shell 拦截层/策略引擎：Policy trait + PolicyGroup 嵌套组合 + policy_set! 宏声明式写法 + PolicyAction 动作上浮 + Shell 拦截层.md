@@ -29,6 +29,9 @@ source_files:
 
 # 策略引擎框架（通用判断引擎 + Shell 拦截层落地）
 
+> **⚠️ 部分内容已随图引擎下线作废（2026-12-29）**：本文涉及 `pkg/think_path` / `think_loop` / `think_round` / `graph_runtime` / `legacy_awaken` / `legacy_settle` / `lifecycle` / `reflex_graph` 的描述属旧编排层，已于 commit `03f57681` 整批删除。现行实现见 [Soma 神经中枢：信号通路 · 器官端口 · 三慢通路](<docs/modules/02-Agent运行时/C-知识/Soma 神经中枢：信号通路 · 器官端口 · 三慢通路.md>)（相对路径按当前文件层级调整）。原文保留作历史留档。
+
+
 > 📌 视角声明（AGENTS §2.1.3 Level 3 互补视角平行卡）：本卡与 [Shell 工具全链路](docs/modules/06-工具与技能/C-知识/Shell 工具全链路：shell_tool 注册 + shell_policy 拦截 + shell_exec 执行/Shell 工具全链路：shell_tool 注册 + shell_policy 拦截 + shell_exec 执行.md) + [唤醒前置门闩与依赖补发闭环](docs/modules/10-异步基建(AOP)/C-知识/唤醒前置门闩与依赖补发闭环：wake_gate_policy 策略化前置校验 + TaskEventConsumer 依赖就绪自动重发/唤醒前置门闩与依赖补发闭环：wake_gate_policy 策略化前置校验 + TaskEventConsumer 依赖就绪自动重发.md) 构成「策略引擎领域落地」的互补视角；按 AGENTS §2.1.3 Level 3 保留平行卡。本卡讲引擎本体 + think_loop / Shell 两处落地，消费侧唤醒门闩见兄弟卡。
 
 ## §1 概述

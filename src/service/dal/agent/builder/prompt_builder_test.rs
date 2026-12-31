@@ -599,7 +599,6 @@ fn flat_builder_injects_mention_context_in_single_message() {
 fn make_cli_agent(prompt_template: Option<String>) -> Agent {
     let mut agent = make_simple_agent();
     agent.brain = Some(crate::models::brain::Brain {
-        kind: common::enums::AgentKind::Cli,
         agent_id: agent.po.id.clone(),
         agent_name: agent.po.name.clone(),
         runtime_config: crate::models::agent::AgentRuntimeConfig {
@@ -610,6 +609,7 @@ fn make_cli_agent(prompt_template: Option<String>) -> Agent {
                 env: vec![],
                 timeout_secs: 60,
                 prompt_template,
+                options: Default::default(),
             }),
             ..Default::default()
         },
@@ -901,7 +901,6 @@ fn flat_builder_ignores_template_for_remote_config() {
     // Remote 配置无 prompt_template，应走缺省拼接
     let mut agent = make_simple_agent();
     agent.brain = Some(crate::models::brain::Brain {
-        kind: common::enums::AgentKind::Remote,
         agent_id: agent.po.id.clone(),
         agent_name: agent.po.name.clone(),
         runtime_config: crate::models::agent::AgentRuntimeConfig {

@@ -5,10 +5,10 @@ use crate::models::skill::Skill;
 use crate::models::tool::Tool;
 use crate::pkg::RequestContext;
 use crate::pkg::agent_runtime_state::AgentRuntimeStateManager;
-use crate::pkg::reflex::ReflexHost;
 use crate::service::dao::agent::AgentQuery;
 use crate::service::domain::hr::agent_profile;
 use crate::service::domain::hr::{AgentManage, HrDomainImpl};
+use crate::service::domain::runtime::soma_business::ReflexHost;
 use common::enums::{AgentStatus, CallerType};
 use common::error::{Result, bail_err, err};
 

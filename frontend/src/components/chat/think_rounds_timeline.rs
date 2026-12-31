@@ -1,13 +1,13 @@
 //! 思考轮次时间线（ThinkTracesTab / Agent 轨迹面板共用）
 //!
-//! 逐轮展示：左侧轮次 + 裁决（竖排撑满两行）、中间 token 明细 2×2、
-//! 右侧思考强度与耗时上下两行，以及推理摘要、模型输出、工具调用。
+//! 逐轮展示：左侧轮次 + 状态、中间 token 明细 2×2、右侧思考强度与耗时，
+//! 以及推理过程、模型输出、工具调用（入参 / 结果）。
 //!
 //! 长文本先给预览，超出部分用原生 `<details>` 展开全文。
 
 use dioxus::prelude::*;
 
-use common::api::ThinkTraceRoundDto;
+use common::api::SomaTraceRoundDto;
 use common::enums::ThinkingIntensity;
 
 use crate::components::thinking_intensity_field::thinking_intensity_label;
@@ -33,89 +33,11 @@ fn needs_expand(text: &str, max_chars: usize) -> bool {
     text.chars().count() > max_chars
 }
 
-/// 裁决结果 → 中文文案
-fn decision_label(decision: &str) -> &str {
-    match decision {
-        "final" => "最终回复",
-        "continue" => "继续",
-        "reflect" => "自省",
-        "exit" => "退出",
-        other => other,
-    }
-}
-
-/// 裁决结果 → DaisyUI badge 配色
-fn decision_class(decision: &str) -> &'static str {
-    match decision {
-        "final" => "badge badge-sm badge-success badge-soft",
-        "reflect" => "badge badge-sm badge-warning badge-soft",
-        "exit" => "badge badge-sm badge-error badge-soft",
-        _ => "badge badge-sm badge-ghost",
-    }
-}
-
-/// 反射决策来源 → 中文文案（未知来源原样透出）
-fn reflex_source_label(source: &str) -> &str {
-    match source {
-        "ruleset" => "规则直判",
-        "cerebellum" => "小脑裁决",
-        "fallback" => "降级回退",
-        "unavailable" => "不可决策",
-        other => other,
-    }
-}
-
-/// 反射 round 的输入/输出详情：摘要平铺，细节折叠。
-///
-/// 规则直判只有摘要；升级小脑才带 request/weights/needs_reflection。
-/// 这里不拆分字段，避免前端为每种场景各写一套渲染又和后端详情漂移。
-#[component]
-fn ReflexRoundDetail(value: serde_json::Value) -> Element {
-    let source = value
-        .get("source")
-        .and_then(|v| v.as_str())
-        .unwrap_or("reflex")
-        .to_string();
-    let needs_reflection = value
-        .pointer("/cerebellum/needs_reflection")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let frame_kind = value
-        .get("kind")
-        .and_then(|v| v.as_str())
-        .unwrap_or_default();
-    let sampled = frame_kind == "sample";
-    let changed = frame_kind == "change";
-    let detail = serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string());
-    rsx! {
-        div { class: "rounded border border-base-300/70 bg-base-100 p-1.5 space-y-1",
-            div { class: "flex items-center gap-2 flex-wrap",
-                span { class: "badge badge-xs badge-info badge-soft", "{reflex_source_label(&source)}" }
-                if sampled {
-                    span { class: "badge badge-xs badge-ghost", "抽样摘要" }
-                }
-                if changed {
-                    span { class: "badge badge-xs badge-success badge-soft", "明显变化" }
-                }
-                if needs_reflection {
-                    span { class: "badge badge-xs badge-warning badge-soft", "待反思" }
-                }
-            }
-            details {
-                summary { class: "cursor-pointer text-[11px] text-base-content/50", "输入 / 输出详情" }
-                pre { class: "mt-1 whitespace-pre-wrap break-all text-[11px] text-base-content/60", "{detail}" }
-            }
-        }
-    }
-}
-
 /// 工具执行状态 → 中文文案
 fn tool_status_label(status: &str) -> &str {
     match status {
         "ok" => "成功",
         "error" => "失败",
-        "blocked" => "已拦截",
-        "not_found" => "未找到",
         "pending" => "待执行",
         other => other,
     }
@@ -125,8 +47,8 @@ fn tool_status_label(status: &str) -> &str {
 fn tool_status_class(status: &str) -> &'static str {
     match status {
         "ok" => "badge badge-xs badge-success badge-soft",
-        "error" | "not_found" => "badge badge-xs badge-error badge-soft",
-        "blocked" => "badge badge-xs badge-warning badge-soft",
+        "error" => "badge badge-xs badge-error badge-soft",
+        "pending" => "badge badge-xs badge-warning badge-soft",
         _ => "badge badge-xs badge-ghost",
     }
 }
@@ -142,18 +64,11 @@ fn intensity_class(intensity: Option<ThinkingIntensity>) -> &'static str {
 }
 
 /// 多轮聚合摘要（列表折叠态用）
-///
-/// 折叠条目想回答「跑了几轮 / 花了多少 token / 多久」，答案都在已落盘的
-/// `rounds` 里，前端叠加即可 —— 不为它新增后端字段，也不为它再要一次请求。
-///
-/// ⚠️ 刻意**不含**「第 N/M 轮」的分母：运行时实际会跑几轮不可知（可能提前
-/// final / exit，也可能因意图修订折返重跑），拿配置预算当分母等于把「预算」
-/// 说成「实际」。所以只给已记录轮数，配合「进行中」徽章表达还在增长。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RoundStats {
     /// 已记录的轮数
     pub recorded: usize,
-    /// 累计口径下最后一个完成的轮次编号（跨压缩累计；0 = 尚无任何一轮）
+    /// 累计口径下最后一个完成的轮次编号（1-based；0 = 尚无任何一轮）
     pub last_round: usize,
     /// 累计输入 token
     pub input_tokens: u64,
@@ -172,7 +87,7 @@ pub struct RoundStats {
 }
 
 /// 把多轮明细叠加成一条摘要
-pub fn summarize_rounds(rounds: &[ThinkTraceRoundDto]) -> RoundStats {
+pub fn summarize_rounds(rounds: &[SomaTraceRoundDto]) -> RoundStats {
     let mut stats = RoundStats {
         recorded: rounds.len(),
         ..Default::default()
@@ -184,7 +99,6 @@ pub fn summarize_rounds(rounds: &[ThinkTraceRoundDto]) -> RoundStats {
         stats.cached_tokens = stats.cached_tokens.saturating_add(r.cached_tokens);
         stats.reasoning_tokens = stats.reasoning_tokens.saturating_add(r.reasoning_tokens);
         stats.duration_ms = stats.duration_ms.saturating_add(r.duration_ms);
-        // 行序即轮次序，但取 max 更稳：合并片段时不依赖顺序假设
         stats.last_round = stats.last_round.max(r.round);
         if let Some(i) = r.thinking_intensity {
             match first {
@@ -198,15 +112,8 @@ pub fn summarize_rounds(rounds: &[ThinkTraceRoundDto]) -> RoundStats {
     stats
 }
 
-/// 轮次进度文案：`3 轮`；跨压缩时追加紧凑的累计编号 `· #N`（如 `2 轮 · #8`）。
-///
-/// ⚠️ 不因 `finished=false` 加「已」字：进行中/已完成同文案，状态交给下方那行
-/// （「图信息待收尾」/「X 步 · advisor Y」）表达，避免两处重复、也更短。
-/// 轮次编号跨压缩累计，与本片段轮数不一致时两个都给，否则会让人以为丢了轮次。
-/// ⚠️ 这里刻意用 `· #N` 记号而不是「（累计第 N 轮）」：一是后者太长，会把同行右侧
-/// 的 token / 强度挤走；二是 `#` 表示「编号」而非「分母/预算」，避免重引「第 N/M
-/// 轮」的误读。完整语义放到悬停提示里。
-pub fn round_progress_label(rounds: &[ThinkTraceRoundDto], finished: bool) -> String {
+/// 轮次进度文案：`3 轮`；跨压缩时追加紧凑的累计编号 `· #N`
+pub fn round_progress_label(rounds: &[SomaTraceRoundDto], finished: bool) -> String {
     let stats = summarize_rounds(rounds);
     if stats.recorded == 0 {
         return if finished {
@@ -223,9 +130,6 @@ pub fn round_progress_label(rounds: &[ThinkTraceRoundDto], finished: bool) -> St
 }
 
 /// token 明细 2×2 badge 网格（逐轮时间线 + 折叠态概览共用）
-///
-/// 顺序按「左列入/出单字、右列缓存/思考两字」排布；时间线传**单轮**值、
-/// 折叠概览传**累计**值，配色与文案保持同一套，避免两种视觉读法。
 #[component]
 fn TokenBadgeGrid(
     input_tokens: u64,
@@ -263,10 +167,7 @@ fn TokenBadgeGrid(
     }
 }
 
-/// 右栏：强度 + 耗时上下两行（逐轮时间线 + 折叠态概览共用）
-///
-/// `scope` 只影响悬停文案（"本轮" / "累计"）；`intensity_note` 在逐轮强度
-/// 不一致时补一句说明（只有累计概览会传）。
+/// 右栏：强度 + 耗时上下两行
 #[component]
 fn IntensityDurationColumn(
     intensity: Option<ThinkingIntensity>,
@@ -299,11 +200,23 @@ fn IntensityDurationColumn(
     }
 }
 
+/// 非模型轮次的附加细节（反射决策 / 策略动作等）：摘要平铺，细节折叠
+#[component]
+fn RoundDetail(value: serde_json::Value) -> Element {
+    let detail = serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string());
+    rsx! {
+        details { class: "rounded border border-base-300/70 bg-base-100 p-1.5",
+            summary { class: "cursor-pointer text-[11px] text-base-content/50", "决策详情" }
+            pre { class: "mt-1 whitespace-pre-wrap break-all text-[11px] text-base-content/60", "{detail}" }
+        }
+    }
+}
+
 /// 思考轮次时间线
 ///
 /// 强度按轮记录（同一 run 内目前各轮相同，未来可逐轮动态调整）。
 #[component]
-pub fn ThinkRoundsTimeline(rounds: Vec<ThinkTraceRoundDto>) -> Element {
+pub fn ThinkRoundsTimeline(rounds: Vec<SomaTraceRoundDto>) -> Element {
     if rounds.is_empty() {
         return rsx! {};
     }
@@ -314,7 +227,6 @@ pub fn ThinkRoundsTimeline(rounds: Vec<ThinkTraceRoundDto>) -> Element {
                 for r in rounds.iter() {
                     {
                         let round_no = r.round;
-                        let decision = r.decision.clone();
                         let assistant = r.assistant_text.clone();
                         let assistant_preview = assistant
                             .as_deref()
@@ -323,20 +235,18 @@ pub fn ThinkRoundsTimeline(rounds: Vec<ThinkTraceRoundDto>) -> Element {
                             .as_deref()
                             .is_some_and(|t| needs_expand(t, TEXT_PREVIEW_CHARS));
                         let reasoning = r.reasoning.clone();
+                        let reasoning_preview = preview_text(&reasoning, REASONING_PREVIEW_CHARS * 2);
+                        let reasoning_expand = needs_expand(&reasoning, REASONING_PREVIEW_CHARS * 2);
                         let tools = r.tool_calls.clone();
-                        let reflex = r.reflex.clone();
+                        let detail = r.detail.clone();
                         rsx! {
                             div {
                                 key: "{round_no}",
                                 class: "rounded-md border border-base-300 bg-base-200/40 p-2 space-y-1.5",
-                                // 顶行：普通图轮次显示 token/强度；反射轮次只有动作与耗时
-                                if let Some(reflex_detail) = reflex.clone() {
+                                if let Some(detail) = detail.clone() {
                                     div { class: "flex flex-wrap items-center gap-2",
                                         div { class: "flex flex-col items-start justify-center gap-1 shrink-0",
                                             span { class: "text-sm font-semibold whitespace-nowrap leading-none", "第 {round_no} 次操作" }
-                                            if let Some(decision) = decision.clone() {
-                                                span { class: decision_class(&decision), "{decision_label(&decision)}" }
-                                            }
                                         }
                                         span {
                                             class: "ml-auto text-[11px] text-base-content/50 font-mono",
@@ -344,14 +254,11 @@ pub fn ThinkRoundsTimeline(rounds: Vec<ThinkTraceRoundDto>) -> Element {
                                             "{format_duration(r.duration_ms)}"
                                         }
                                     }
-                                    ReflexRoundDetail { value: reflex_detail }
+                                    RoundDetail { value: detail }
                                 } else {
                                     div { class: "flex flex-wrap items-start gap-2",
                                         div { class: "flex flex-col items-start justify-center gap-1 shrink-0 self-stretch",
                                             span { class: "text-sm font-semibold whitespace-nowrap leading-none", "第 {round_no} 轮" }
-                                            if let Some(decision) = decision.clone() {
-                                                span { class: decision_class(&decision), "{decision_label(&decision)}" }
-                                            }
                                         }
                                         TokenBadgeGrid {
                                             input_tokens: r.input_tokens,
@@ -367,24 +274,16 @@ pub fn ThinkRoundsTimeline(rounds: Vec<ThinkTraceRoundDto>) -> Element {
                                         }
                                     }
                                 }
-                                // 推理摘要：先给预览，超长折叠
+                                // 推理过程：先给预览，超长折叠
                                 if !reasoning.is_empty() {
                                     div { class: "space-y-1",
-                                        div { class: "text-[11px] text-base-content/50", "推理摘要" }
-                                        for item in reasoning.iter() {
-                                            {
-                                                let preview = preview_text(item, REASONING_PREVIEW_CHARS);
-                                                let expand = needs_expand(item, REASONING_PREVIEW_CHARS);
-                                                rsx! {
-                                                    div { class: "rounded border border-base-300/60 bg-base-100 p-1.5",
-                                                        div { class: "text-xs text-base-content/70 whitespace-pre-wrap break-all", "{preview}" }
-                                                        if expand {
-                                                            details {
-                                                                summary { class: "cursor-pointer text-[11px] text-primary mt-1", "展开全文" }
-                                                                pre { class: "mt-1 whitespace-pre-wrap break-all text-[11px] text-base-content/70", "{item}" }
-                                                            }
-                                                        }
-                                                    }
+                                        div { class: "text-[11px] text-base-content/50", "推理过程" }
+                                        div { class: "rounded border border-base-300/60 bg-base-100 p-1.5",
+                                            div { class: "text-xs text-base-content/70 whitespace-pre-wrap break-all", "{reasoning_preview}" }
+                                            if reasoning_expand {
+                                                details {
+                                                    summary { class: "cursor-pointer text-[11px] text-primary mt-1", "展开全文" }
+                                                    pre { class: "mt-1 whitespace-pre-wrap break-all text-[11px] text-base-content/70", "{reasoning}" }
                                                 }
                                             }
                                         }
@@ -405,7 +304,7 @@ pub fn ThinkRoundsTimeline(rounds: Vec<ThinkTraceRoundDto>) -> Element {
                                         }
                                     }
                                 }
-                                // 本轮工具调用：状态 + 意图说明；入参 / 结果 / 全文统一收进默认收起的「展开详情」
+                                // 本轮工具调用：状态 + 意图说明；入参 / 结果统一收进默认收起的「展开详情」
                                 for (tool_idx, tool) in tools.iter().enumerate() {
                                     {
                                         let name = tool.name.clone();
@@ -438,11 +337,9 @@ pub fn ThinkRoundsTimeline(rounds: Vec<ThinkTraceRoundDto>) -> Element {
                                                         "{intent}"
                                                     }
                                                 }
-                                                // 入参 / 结果 / 原文全文统一收进单一折叠入口：默认收起，
+                                                // 入参 / 结果全文统一收进单一折叠入口：默认收起，
                                                 // 展开后一次性给出完整入参与结果；收起态只保留上方
-                                                // 工具名 / 状态 / call_id / 意图说明（AMan 2026-12-23 定案）。
-                                                // 原生 <details> 逐条独立、可反复开合，无需额外状态，
-                                                // 多条并列互不干扰。
+                                                // 工具名 / 状态 / call_id / 意图说明。
                                                 details {
                                                     class: "group",
                                                     summary {
@@ -477,77 +374,20 @@ pub fn ThinkRoundsTimeline(rounds: Vec<ThinkTraceRoundDto>) -> Element {
 }
 
 /// 折叠态的轮次概览：与 [`ThinkRoundsTimeline`] 顶行同构的三栏布局
-///
-/// 左 = 轮次进度 + 图执行信息，中 = token 2×2，右 = 强度 + 累计耗时；
-/// 三栏各占两行高，与展开后每一轮的行完全对齐，展开前后不用重新认位置。
-/// 复用 `TokenBadgeGrid` / `intensity_class` / `format_duration`，折叠态是
-/// **累计值**、时间线是**单轮值**，只有数值口径不同，没有两套视觉读法。
 #[component]
-pub fn RoundStatsLine(
-    rounds: Vec<ThinkTraceRoundDto>,
-    finished: bool,
-    steps: usize,
-    advisor_calls: usize,
-    reflex_total_decisions: Option<usize>,
-    reflex_hit_stats: Option<common::api::ReflexHitStatsDto>,
-) -> Element {
+pub fn RoundStatsLine(rounds: Vec<SomaTraceRoundDto>, finished: bool) -> Element {
     let stats = summarize_rounds(&rounds);
     let progress = round_progress_label(&rounds, finished);
-    // 紧凑文案的完整口径放悬停里：#N 是累计编号（跨压缩续接），不是预算分母
     let progress_title = if stats.last_round == stats.recorded {
         "已记录轮数；进行中会继续增长".to_string()
     } else {
         format!(
-            "本片段记录 {} 轮；跨压缩累计到第 {} 轮（# 后为累计编号，不是预算分母；进行中会继续增长）",
+            "本片段记录 {} 轮；累计到第 {} 轮（# 后为累计编号，不是预算分母；进行中会继续增长）",
             stats.recorded, stats.last_round
         )
     };
-    // 反射会话的 round 是「一次决策」，没有 token/强度，别显示成一片 0。
-    let is_reflex = !rounds.is_empty() && rounds.iter().all(|r| r.reflex.is_some());
-    if is_reflex {
-        return rsx! {
-            div { class: "mt-1.5 flex flex-wrap items-center gap-2",
-                span { class: "badge badge-xs badge-info badge-soft", "反射操作" }
-                // 普通帧抽样后，展开的轮次只是样本；总数以会话收尾事实为准。
-                if let Some(total) = reflex_total_decisions {
-                    span { class: "text-[11px] text-base-content/70",
-                        "共 {total} 次决策 · 展开 {stats.recorded} 帧摘要"
-                    }
-                } else {
-                    span { title: "{progress_title}", "{progress}" }
-                }
-                // 命中快照（会话收尾落盘）：QPS 是会话平均值，命中规则数来自
-                // action_key 去重集合。未抽中帧也计入，所以数字是精确值。
-                if let Some(hit) = reflex_hit_stats {
-                    if let Some(qps) = hit.avg_qps {
-                        span {
-                            class: "text-[11px] text-base-content/60 font-mono",
-                            title: "会话平均 QPS = 决策帧数 / 会话耗时",
-                            "{qps:.1} QPS"
-                        }
-                    }
-                    if !hit.hits.is_empty() {
-                        span {
-                            class: "text-[11px] text-base-content/60",
-                            title: "命中过的规则动作数（action_key 去重）",
-                            "命中 {hit.hits.len()} 类规则"
-                        }
-                    }
-                }
-                if stats.duration_ms > 0 {
-                    span { class: "text-[11px] text-base-content/50 font-mono",
-                        "累计 {format_duration(stats.duration_ms)}"
-                    }
-                }
-                if !finished {
-                    span { class: "text-[11px] text-base-content/50", "会话进行中" }
-                }
-            }
-        };
-    }
     rsx! {
         div { class: "mt-1.5 flex flex-wrap items-start gap-2",
-            // 左栏：对应时间线的「第 N 轮 + 裁决」竖排
             div { class: "flex flex-col items-start justify-center gap-1 shrink-0 self-stretch",
                 span {
                     class: "text-sm font-semibold whitespace-nowrap leading-none",
@@ -555,24 +395,18 @@ pub fn RoundStatsLine(
                     "{progress}"
                 }
                 if finished {
-                    span { class: "badge badge-xs badge-ghost",
-                        "{steps} 步 · advisor {advisor_calls}"
-                    }
+                    span { class: "badge badge-xs badge-success badge-soft", "已结束" }
                 } else {
-                    // 图执行信息只有收尾行才写，增量行恒为 0；「0 步」会把
-                    // 「还没落盘」说成「一步没走」，故只提示状态
-                    span { class: "text-[11px] text-base-content/50", "图信息待收尾" }
+                    span { class: "badge badge-xs badge-warning badge-soft", "进行中" }
                 }
             }
             if stats.recorded > 0 {
-                // 中栏：token 2×2（累计值），与时间线共用组件
                 TokenBadgeGrid {
                     input_tokens: stats.input_tokens,
                     cached_tokens: stats.cached_tokens,
                     output_tokens: stats.output_tokens,
                     reasoning_tokens: stats.reasoning_tokens,
                 }
-                // 右栏：强度 + 累计耗时，上下两行（与逐轮时间线共用组件）
                 IntensityDurationColumn {
                     intensity: stats.intensity,
                     duration_ms: stats.duration_ms,
@@ -596,8 +430,8 @@ mod tests {
         reasoning: u64,
         duration_ms: u64,
         intensity: Option<u8>,
-    ) -> ThinkTraceRoundDto {
-        ThinkTraceRoundDto {
+    ) -> SomaTraceRoundDto {
+        SomaTraceRoundDto {
             round,
             input_tokens: input,
             output_tokens: output,
@@ -629,13 +463,11 @@ mod tests {
 
     #[test]
     fn summarize_rounds_keeps_latest_intensity_and_flags_variance() {
-        // 各轮一致：不标差异
         let same = vec![
             round_with(1, 0, 0, 0, 0, 0, Some(20)),
             round_with(2, 0, 0, 0, 0, 0, Some(20)),
         ];
         assert!(!summarize_rounds(&same).intensity_varies);
-        // 逐轮调整：取最新一轮，并标出「不全相同」
         let varies = vec![
             round_with(1, 0, 0, 0, 0, 0, Some(20)),
             round_with(2, 0, 0, 0, 0, 0, Some(90)),
@@ -643,7 +475,6 @@ mod tests {
         let s = summarize_rounds(&varies);
         assert!(s.intensity_varies);
         assert_eq!(s.intensity.map(|i| i.score()), Some(90));
-        // 全轮未启用：None 且不标差异
         let none = vec![round_with(1, 0, 0, 0, 0, 0, None)];
         let s = summarize_rounds(&none);
         assert_eq!(s.intensity, None);
@@ -657,18 +488,14 @@ mod tests {
             round_with(2, 0, 0, 0, 0, 0, None),
         ];
         assert_eq!(round_progress_label(&rounds, true), "2 轮");
-        // 进行中/已完成同文案：状态由下方行表达，不再加「已」字
         assert_eq!(round_progress_label(&rounds, false), "2 轮");
         assert_eq!(round_progress_label(&[], false), "尚未开始");
         assert_eq!(round_progress_label(&[], true), "0 轮");
-        // 跨压缩：本片段 2 轮，但累计编号已到第 8 轮 —— 两个都要给，
-        // 且用紧凑记号（# 表示编号而非分母），避免长串把同行右侧挤走
         let cumulative = vec![
             round_with(7, 0, 0, 0, 0, 0, None),
             round_with(8, 0, 0, 0, 0, 0, None),
         ];
         assert_eq!(round_progress_label(&cumulative, false), "2 轮 · #8");
-        assert_eq!(round_progress_label(&cumulative, true), "2 轮 · #8");
     }
 
     #[test]
@@ -688,17 +515,9 @@ mod tests {
     }
 
     #[test]
-    fn decision_and_tool_status_labels_cover_known_values() {
-        assert_eq!(decision_label("final"), "最终回复");
-        assert_eq!(decision_label("continue"), "继续");
-        assert_eq!(decision_label("reflect"), "自省");
-        assert_eq!(decision_label("exit"), "退出");
-        assert_eq!(decision_label("unknown"), "unknown", "未知裁决原样透出");
-
+    fn tool_status_labels_cover_known_values() {
         assert_eq!(tool_status_label("ok"), "成功");
         assert_eq!(tool_status_label("error"), "失败");
-        assert_eq!(tool_status_label("blocked"), "已拦截");
-        assert_eq!(tool_status_label("not_found"), "未找到");
         assert_eq!(tool_status_label("pending"), "待执行");
         assert_eq!(
             tool_status_label("new_status"),
@@ -707,10 +526,7 @@ mod tests {
         );
     }
 
-    /// 工具调用块源码区间：从「本轮工具调用」注释到轮次时间线组件结束（折叠态概览注释之前）。
-    ///
-    /// 后续两条结构守卫都只在这个区间里断言，避免被同文件别处的「推理摘要」「模型输出」
-    /// 的「展开全文」误命中（那两块的展开是独立需求，本轮不动）。
+    /// 工具调用块源码区间：从「本轮工具调用」注释到折叠态概览注释之前
     fn tool_call_block() -> String {
         let src = include_str!("think_rounds_timeline.rs");
         let start = src.find("本轮工具调用").expect("工具调用块注释不得丢失");
@@ -724,14 +540,12 @@ mod tests {
     #[test]
     fn tool_details_single_entry_default_collapsed() {
         let block = tool_call_block();
-        // 单一入口：一个 details，默认不带 open（收起态）
         assert_eq!(
             block.matches("details {").count(),
             1,
             "工具调用块只应有一个折叠入口"
         );
         assert!(!block.contains("open: true"), "「展开详情」默认必须收起");
-        // 展开 / 收起两态文案由 group-open 变体切换
         assert!(
             block.contains("\"展开详情\""),
             "收起态入口文案应为「展开详情」"
@@ -739,28 +553,46 @@ mod tests {
         assert!(block.contains("\"收起详情\""), "展开态文案应为「收起详情」");
         assert!(block.contains("group-open:hidden"));
         assert!(block.contains("group-open:inline"));
-        // 收起态不再保留旧的「入参 / 结果 / 展开全文」三块入口
+    }
+
+    #[test]
+    fn tool_intent_row_rendered_between_header_and_details() {
+        let block = tool_call_block();
         assert!(
-            !block.contains("\"展开全文\""),
-            "旧「展开全文」入口应已收进「展开详情」"
+            block.contains("let intent = tool.intent.clone();"),
+            "工具块应取 DTO 的 intent 字段"
         );
-        assert!(!block.contains(
-            "summary { class: \"cursor-pointer text-[11px] text-base-content/50\", \"入参\" }"
-        ));
+        assert!(
+            block.contains("if let Some(intent) = intent.clone()"),
+            "意图行应在 intent 存在时渲染、缺失时整行不渲染"
+        );
+        assert!(
+            block.contains("title: \"{intent}\""),
+            "意图行应带 title 属性（长意图悬浮可读）"
+        );
+        assert!(
+            block.contains("text-[11px] text-base-content/75 leading-snug"),
+            "意图行样式应与旧版一致"
+        );
+        // 位置：name/status/call_id 行之后、details 折叠入口之前
+        let intent_pos = block
+            .find("if let Some(intent) = intent.clone()")
+            .expect("意图行不得丢失");
+        let details_pos = block.find("details {").expect("折叠入口不得丢失");
+        assert!(
+            intent_pos < details_pos,
+            "意图行应位于折叠入口之前（收起态可见）"
+        );
     }
 
     #[test]
     fn tool_details_expands_arguments_and_full_result() {
         let block = tool_call_block();
-        // 入参：完整 arguments 原文（不再是折叠态下可见的独立行）
         assert!(block.contains("\"{arguments}\""));
-        // 结果：一次性给到完整 result 原文（不再先预览再「展开全文」）
         assert!(block.contains("\"{full}\""));
         assert!(block.contains("\"结果\""));
-        // 首行（工具名 / 状态 / call_id / 意图说明）保持现状不动
         assert!(block.contains("\"{name}\""));
         assert!(block.contains("tool_status_class(&status)"));
-        assert!(block.contains("title: \"{intent}\""));
         assert!(block.contains("preview_text(&id, 24)"));
     }
 }

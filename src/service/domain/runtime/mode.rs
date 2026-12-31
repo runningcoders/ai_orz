@@ -1,14 +1,15 @@
 //! Runtime 运行模式切换（Domain 单点）
 //!
-//! `mode` 与 `state` 正交：这里翻状态位并调用 `ReflexHost` 启停常驻会话，
-//! 不抢占 Busy、不取消正在跑的思考。会话由 `ReflexHost` 独占持有，handler 不碰；
-//! 状态位与会话生命周期在这一个 Domain 入口里成对变更，避免前端看到模式却没循环。
+//! `mode` 与 `state` 正交：这里翻状态位并调用 `ReflexHost` 启停每 Agent 的
+//! Soma 常驻实例（反射通路），不抢占 Busy、不取消正在跑的思考。反射实例由
+//! `ReflexHost` 独占持有，handler 不碰；状态位与实例生命周期在这一个 Domain
+//! 入口里成对变更，避免前端看到模式却没循环。
 
 use crate::pkg::RequestContext;
 use crate::pkg::agent_runtime_state::AgentRuntimeStateManager;
-use crate::pkg::reflex::ReflexHost;
 use crate::pkg::reflex::context::ReflexContext;
 use crate::service::domain::runtime::RuntimeDomainImpl;
+use crate::service::domain::runtime::soma_business::ReflexHost;
 use common::enums::{AgentRuntimeMode, AgentRuntimeState};
 use common::error::{Result, err};
 

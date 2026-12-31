@@ -10,7 +10,9 @@ use common::error::Result;
 use dyn_clone::DynClone;
 
 pub mod a2a;
-pub mod codex;
+pub mod external_session;
+
+pub use external_session::ExternalSessionDao;
 
 /// Agent Runtime DAO trait
 ///

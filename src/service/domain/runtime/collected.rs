@@ -28,7 +28,6 @@
 //! 新增一类业务事实 = 加一个字段 + 一处写入 + 一处读取，**不需要**再穿过
 //! `RoundState → ThinkLoopResult → Artifacts → LegacyAwakenOutcome` 四层结构体。
 
-use serde_json::Value;
 use std::sync::{Arc, Mutex};
 
 /// 一次唤醒内产生的业务事实
@@ -61,10 +60,6 @@ impl RoundCollected {
     }
 }
 
-/// 本轮工具产出的一条资源：scheme + id + 展示名
-///
-/// 值对象本体在 `models`（执行层与消息域都要用，见
-/// [`crate::models::produced_resource`]）。
 use crate::models::produced_resource::ProducedResource;
 
 /// 产出型工具 id → (scheme, id 字段名, name 字段名)
@@ -95,7 +90,11 @@ const PRODUCER_TOOLS: &[(&str, &str, &str, &str)] = &[
 ///
 /// `tool_id` 是工具的内部 id（`tool.po.id`），`result` 是工具返回的完整 JSON。
 /// 只认字符串类型的 id/name；数字 / 空 / 缺失一律跳过，绝不臆造。
-pub fn collect_produced(tool_id: &str, result: &Value) -> Vec<ProducedResource> {
+///
+/// soma 链路的接线点：`RuntimeToolPort::execute` 成功时调本函数，把产出随
+/// `OrganismSignal::ToolResult.produced` 回投发起会话 → `ThinkSession` 累积 →
+/// `OrganismAction::Reply.produced` → `ReplyEffector` 在哨兵判定之后回填正文。
+pub fn collect_produced(tool_id: &str, result: &serde_json::Value) -> Vec<ProducedResource> {
     let Some(&(_, scheme, id_key, name_key)) =
         PRODUCER_TOOLS.iter().find(|(id, ..)| *id == tool_id)
     else {
@@ -120,7 +119,6 @@ pub fn collect_produced(tool_id: &str, result: &Value) -> Vec<ProducedResource> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     fn resource(id: &str) -> ProducedResource {
         ProducedResource {
@@ -160,42 +158,44 @@ mod tests {
 
     #[test]
     fn collect_produced_covers_all_producer_tools() {
-        let cases: &[(&str, &str, &str, Value)] = &[
+        // 正例：6 个产出型工具各返回一条（字段名按各自返回结构：attachment→original_name，
+        // artifact→name，mark_artifact 的 id 字段是 artifact_id）
+        let cases: &[(&str, &str, &str, serde_json::Value)] = &[
             (
                 "create_attachment_from_path",
                 "attachment",
                 "att_1",
-                json!({"id": "att_1", "original_name": "图.png"}),
+                serde_json::json!({"id": "att_1", "original_name": "图.png"}),
             ),
             (
                 "create_text_attachment",
                 "attachment",
                 "att_2",
-                json!({"id": "att_2", "original_name": "notes.txt"}),
+                serde_json::json!({"id": "att_2", "original_name": "notes.txt"}),
             ),
             (
                 "create_artifact",
                 "artifact",
                 "art_1",
-                json!({"id": "art_1", "name": "报告"}),
+                serde_json::json!({"id": "art_1", "name": "报告"}),
             ),
             (
                 "create_text_artifact",
                 "artifact",
                 "art_2",
-                json!({"id": "art_2", "name": "摘要"}),
+                serde_json::json!({"id": "art_2", "name": "摘要"}),
             ),
             (
                 "register_artifact_from_path",
                 "artifact",
                 "art_3",
-                json!({"id": "art_3", "name": "数据"}),
+                serde_json::json!({"id": "art_3", "name": "数据"}),
             ),
             (
                 "mark_artifact",
                 "artifact",
                 "art_4",
-                json!({"success": true, "artifact_id": "art_4", "name": "日志产物"}),
+                serde_json::json!({"success": true, "artifact_id": "art_4", "name": "日志产物"}),
             ),
         ];
         for (tool, scheme, id, result) in cases {
@@ -208,9 +208,22 @@ mod tests {
 
     #[test]
     fn collect_produced_ignores_non_producers_and_malformed() {
-        assert!(collect_produced("send_message", &json!({"id": "x"})).is_empty());
-        assert!(collect_produced("create_artifact", &json!({"id": "x"})).is_empty());
-        assert!(collect_produced("create_artifact", &json!({"id": "", "name": "n"})).is_empty());
-        assert!(collect_produced("create_artifact", &json!({"id": 123, "name": "n"})).is_empty());
+        // 反例：非产出型工具、缺 name、空 id、数字 id 一律返回空（绝不臆造）
+        assert!(collect_produced("send_message", &serde_json::json!({"id": "x"})).is_empty());
+        assert!(collect_produced("create_artifact", &serde_json::json!({"id": "x"})).is_empty());
+        assert!(
+            collect_produced(
+                "create_artifact",
+                &serde_json::json!({"id": "", "name": "n"})
+            )
+            .is_empty()
+        );
+        assert!(
+            collect_produced(
+                "create_artifact",
+                &serde_json::json!({"id": 123, "name": "n"})
+            )
+            .is_empty()
+        );
     }
 }

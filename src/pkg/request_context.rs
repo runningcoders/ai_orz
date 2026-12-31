@@ -253,6 +253,28 @@ impl RequestContextBuilder {
         self
     }
 
+    /// 清空随单次运行变化的字段（消息 / 项目 / 任务 / 归属用户 / 组织 / 模型等）
+    ///
+    /// 用于把常驻基准上下文还原为中性基底，再按新消息重新绑定，避免上一轮
+    /// 的用户 / 项目 / 任务 / 触发消息残留到下一轮。
+    pub(crate) fn reset_run_scope(mut self) -> Self {
+        self.user_id = None;
+        self.username = None;
+        self.organization_id = None;
+        self.caller_organization_id = None;
+        self.user_role = None;
+        self.caller_type = None;
+        self.agent_id = None;
+        self.task_id = None;
+        self.project_id = None;
+        self.model_provider_id = None;
+        self.model_name = None;
+        self.tool_call_id = None;
+        self.tool_call_id_preallocated = false;
+        self.trigger_message_id = None;
+        self
+    }
+
     pub fn user_id(mut self, user_id: impl Into<String>) -> Self {
         self.user_id = Some(user_id.into());
         self

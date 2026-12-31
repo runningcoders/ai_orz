@@ -51,12 +51,6 @@ pub(crate) mod share {
     /// @200K ⇒ 2_000 token，对应改造前那句裸写 `truncate_chars(last, 2_000)`。
     pub(crate) const ABORT_LAST_OUTPUT_BP: u32 = 100;
 
-    /// 单批 inbox 注入预算（5%）
-    ///
-    /// @200K ⇒ 10_000 token。AMan 2026-11-28 指令：原 1%（2_000 token）偏小，
-    /// 有的补充消息体积较大，放宽到 5%；仍是**整个唤醒跨批累加**的总预算。
-    pub(crate) const INBOX_BATCH_BP: u32 = 500;
-
     /// 本体词表注入预算（1.5%）
     ///
     /// @200K ⇒ 3_000 token，对应改造前 `LEXICON_PROMPT_BUDGET_CHARS = 3_000`。
@@ -76,11 +70,6 @@ pub(crate) mod share {
     ///
     /// @200K ⇒ 800 token，对应改造前 `MAX_SUMMARY_CHARS = 800`。
     pub(crate) const INTENT_SUMMARY_BP: u32 = 40;
-
-    /// discover 轨迹**单行**的内容预算（0.1%）
-    ///
-    /// @200K ⇒ 200 token，对应改造前 `TRAIL_SUMMARY_CHARS = 200`。
-    pub(crate) const TRAIL_SUMMARY_BP: u32 = 10;
 
     /// 轻量落档（`quick_turn`）的原文记账上限（0.6%）
     ///
@@ -103,8 +92,8 @@ pub(crate) fn tokens_of(capacity: Option<u64>, bp: u32) -> Option<usize> {
 /// 同池总和自校验（编译期，零运行时成本）：abort 摘要的四段
 /// **同处一份 detail 文档**、互不重复扣减，份额和超 100% 说明份额表被改坏。
 ///
-/// 只钉「同一份文档内」的和；`INBOX_BATCH_BP` / `QUICK_TURN_HARD_CAP_BP` /
-/// `LEXICON_PROMPT_BP` / intent 两块属互斥路径，不与本池相加。
+/// 只钉「同一份文档内」的和；`QUICK_TURN_HARD_CAP_BP` / `LEXICON_PROMPT_BP` /
+/// intent 两块属互斥路径，不与本池相加。
 const _: () = assert!(
     share::ABORT_SUMMARY_BP
         + share::ABORT_USER_MESSAGE_BP
@@ -148,16 +137,6 @@ mod tests {
         );
     }
 
-    /// inbox 预算已脱离「逐位复现旧字符上限」口径（1% → 5%）
-    #[test]
-    fn inbox_budget_is_five_percent_of_capacity() {
-        assert_eq!(
-            tokens_of(Some(200_000), share::INBOX_BATCH_BP),
-            Some(10_000)
-        );
-        assert_eq!(tokens_of(Some(64_000), share::INBOX_BATCH_BP), Some(3_200));
-    }
-
     /// prompt 侧三项 + discover 轨迹行 @200K 的取值（口径对齐改造前字符值）
     ///
     /// `INTENT_ITEM_BP` 是**量级对齐不是逐位复现**（150 字符 → 160 token），
@@ -167,7 +146,6 @@ mod tests {
         let cap = Some(200_000);
         assert_eq!(tokens_of(cap, share::LEXICON_PROMPT_BP), Some(3_000));
         assert_eq!(tokens_of(cap, share::INTENT_SUMMARY_BP), Some(800));
-        assert_eq!(tokens_of(cap, share::TRAIL_SUMMARY_BP), Some(200));
         // 量级对齐（+10 位移），不是逐位复现
         assert_eq!(tokens_of(cap, share::INTENT_ITEM_BP), Some(160));
     }
@@ -186,7 +164,6 @@ mod tests {
     #[test]
     fn missing_capacity_means_no_trim() {
         assert_eq!(tokens_of(None, share::ABORT_SUMMARY_BP), None);
-        assert_eq!(tokens_of(None, share::INBOX_BATCH_BP), None);
     }
 
     /// 结构性下限：极小容量不返回 0（0 预算等于整段删掉）
@@ -204,12 +181,10 @@ mod tests {
             share::ABORT_USER_MESSAGE_BP,
             share::ABORT_ERROR_MESSAGE_BP,
             share::ABORT_LAST_OUTPUT_BP,
-            share::INBOX_BATCH_BP,
             share::QUICK_TURN_HARD_CAP_BP,
             share::LEXICON_PROMPT_BP,
             share::INTENT_ITEM_BP,
             share::INTENT_SUMMARY_BP,
-            share::TRAIL_SUMMARY_BP,
         ] {
             assert!(bp <= share::BASIS, "share {bp} bp exceeds 100%");
         }

@@ -1,42 +1,37 @@
 //! Agent 智能层集成测试
 //!
-//! 覆盖 Agent awaken 主流程的三个层次：
+//! 覆盖 Agent 唤醒主流程的三个层次：
 //! - Part A: Consumer 编排逻辑（无 LLM，CI 默认）
-//! - Part B: awaken 流程 Mock 测试（CapturingBrainDal，CI 默认）
-//! - Part C: 真实 LLM 端到端测试（Doubao LLM，#[ignore]）
+//! - Part B: soma 有机体唤醒端到端测试（本地 Mock LLM，CI 默认）
+//! - Part C: 真实 LLM 端到端测试（#[ignore]）
 
 #[path = "../common/mod.rs"]
 mod common;
 
 use crate::common::TestApp;
 use ai_orz::consumer::message::MessageConsumer;
+use ai_orz::models::cortex_types::ModelCallOptions;
+use ai_orz::models::file::FileMeta;
+use ai_orz::pkg::RequestContext;
 use ai_orz::pkg::agent_runtime_state::AgentRuntimeStateManager;
 use ai_orz::pkg::aop::Consumer;
-use serde_json::json;
-use sqlx::SqlitePool;
-
-// Part B: awaken Mock 测试依赖
-use ::common::enums::{
-    AgentStatus, CallerType, MessageRole, MessageType, ModelCapability, ProviderType, ToolProtocol,
-};
-use ::common::error::Result as CommonResult;
-use ai_orz::models::agent::{Agent, AgentPo, AgentRuntimeConfig};
-use ai_orz::models::brain::Brain;
-use ai_orz::models::file::FileMeta;
-use ai_orz::models::message::Message;
-use ai_orz::models::model_provider::ModelProvider;
-use ai_orz::models::tool::{Tool, ToolPo};
-use ai_orz::pkg::RequestContext;
-use ai_orz::pkg::tool_tracing::logger::ToolCallLogger;
-use ai_orz::service::dal::brain::BrainDal;
+use ai_orz::service::dal::agent::AgentFetchOptions;
+use ai_orz::service::dao::message::MessageQuery;
+use ai_orz::service::domain::hr as hr_domain;
 use ai_orz::service::domain::message as message_domain;
 use ai_orz::service::domain::message::SendTaskAssignmentCommand;
-use ai_orz::service::domain::runtime::awakening::ThinkingOptions;
-use ai_orz::service::domain::runtime::new_with_all;
-use async_trait::async_trait;
-use std::sync::{Arc, Mutex};
-use tempfile::tempdir;
+use ai_orz::service::domain::runtime as runtime_domain;
+use ai_orz::service::domain::runtime::soma::RunEnd;
+use ai_orz::service::domain::runtime::soma_business::OrganismHost;
+use serde_json::json;
+use sqlx::SqlitePool;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
 use uuid::Uuid;
+
+use ::common::enums::{AgentRuntimeState, CallerType, MessageRole, MessageStatus, MessageType};
 
 /// 构造 `message.created` 的**队列信封** JSON
 ///
@@ -362,474 +357,717 @@ async fn test_consumer_completed_task_skips_awaken(pool: SqlitePool) {
     );
 }
 
-// ==================== Part B: awaken Mock 测试 ====================
+// ==================== Part B: soma 有机体唤醒端到端测试（本地 Mock LLM） ====================
 //
-// 使用 CapturingBrainDal 捕获 think() 入参 Prompt，验证 awaken 流程将 Manual 工具
-// 正确注入 Prompt。MockCortex 仅用于构造 Brain（BrainDal 已 stub，Cortex 不会被实际调用）。
+// 图引擎下线后，内部 Agent 的唤醒由 Soma 有机体承接（consumer/message.rs 的
+// `if !agent.po.kind.is_external() { wake_with_soma(...) }` 分流 → OrganismHost::wake
+// → NeuralBrain → cortex dao）。`RuntimeAwakening::awaken` 仅服务外部 Agent 一次性派单，
+// 内部 Agent 直调会被 awakening.rs 的内外分流守卫拦下。
+//
+// 这 4 条用例改走真实新链：MessageConsumer::on_event → wake_with_soma → OrganismHost
+// → assemble_organism_with → NeuralBrain → BrainDalChannel → OpenAiCompatibleCortexDao
+// → 本地 MockLlmServer（non-stream chat/completions）。
+// provider 配 api_flavor=chat_completions + access_mode=non_stream，请求落
+// `{base_url}/chat/completions`。断言素材：mock 捕获的请求体（messages 拼回 prompt；
+// tools 数组＝API 协议层）+ DB（回复消息 / 消息终态）+ AgentRuntimeStateManager（Idle）。
 
-/// 捕获 Prompt 的 BrainDal Stub
-///
-/// 在 think() 调用时捕获传入的 prompt，返回固定响应
-struct CapturingBrainDal {
-    captured_prompt: Arc<Mutex<Option<String>>>,
+/// Mock LLM 服务器的响应形态
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MockLlmMode {
+    /// 200 OK + 固定 non-stream chat/completions 成功响应
+    Success,
+    /// 首个请求到达后挂起（通知测试 + 等放行），用于制造「已有运行中的有机体 Run」
+    HoldUntilRelease,
 }
 
-impl CapturingBrainDal {
-    fn new(captured_prompt: Arc<Mutex<Option<String>>>) -> Self {
-        Self { captured_prompt }
-    }
+type MockRequests = Arc<Mutex<Vec<serde_json::Value>>>;
+
+/// 本地 Mock LLM HTTP 服务器（只服务 non-stream chat/completions）
+struct MockLlmServer {
+    base_url: String,
+    requests: MockRequests,
+    entered_rx: Option<tokio::sync::mpsc::UnboundedReceiver<()>>,
+    release_tx: Option<std::sync::mpsc::Sender<()>>,
 }
 
-#[async_trait]
-impl BrainDal for CapturingBrainDal {
-    async fn decide(
-        &self,
-        _ctx: RequestContext,
-        _brain: &Brain,
-        _requests: Vec<ai_orz::pkg::policy::DecisionRequest>,
-    ) -> ai_orz::service::dal::brain::DecisionOutcome {
-        unimplemented!("not needed by awaken manual tools integration test")
-    }
-    async fn wake_brain(
-        &self,
-        _ctx: RequestContext,
-        _agent: &AgentPo,
-        _memories: Vec<ai_orz::models::memory::Memory>,
-    ) -> CommonResult<Brain> {
-        unimplemented!("not needed by awaken manual tools test")
-    }
-
-    async fn test_connection(
-        &self,
-        _ctx: RequestContext,
-        _provider: &ModelProvider,
-        _prompt: &str,
-    ) -> CommonResult<String> {
-        unimplemented!("not needed by awaken manual tools test")
-    }
-
-    async fn think(
-        &self,
-        _ctx: RequestContext,
-        _brain: &Brain,
-        messages: &[ai_orz::models::cortex_types::ChatMessage],
-        _tools: &[ai_orz::models::cortex_types::ToolDescriptor],
-        _options: &ai_orz::models::cortex_types::ModelCallOptions,
-    ) -> CommonResult<ai_orz::models::cortex_types::ThinkResult> {
-        // 从 messages 中提取最后一条 user 消息作为 prompt 捕获
-        let prompt = messages
-            .iter()
-            .rev()
-            .find_map(|m| match m {
-                ai_orz::models::cortex_types::ChatMessage::User { content } => {
-                    Some(content.as_str())
+impl MockLlmServer {
+    fn start(mode: MockLlmMode, content: &'static str) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("mock llm bind failed");
+        let addr = listener.local_addr().expect("mock llm local_addr failed");
+        let requests: MockRequests = Arc::new(Mutex::new(Vec::new()));
+        let requests_bg = requests.clone();
+        let (entered_tx, entered_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            let mut held = false;
+            for incoming in listener.incoming() {
+                let Ok(mut stream) = incoming else { break };
+                let Some(request) = read_mock_llm_request(&mut stream) else {
+                    continue;
+                };
+                requests_bg
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(request);
+                if mode == MockLlmMode::HoldUntilRelease && !held {
+                    held = true;
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
                 }
-                _ => None,
-            })
-            .unwrap_or("");
-        // 只捕获首次 think() 调用的 Prompt（即主 awaken 流程拼装的 Prompt），
-        // 忽略后续因「完成后上下文压缩」触发的二次 think()——其末尾 User 消息是压缩指令，
-        // 不含业务上下文。Phase 1 两阶段唤醒已移除，主流程仅一次 think()。
-        let mut guard = self.captured_prompt.lock().unwrap();
-        if guard.is_none() {
-            *guard = Some(prompt.to_string());
+                let body = serde_json::json!({
+                    "choices": [{
+                        "message": {"content": content},
+                        "finish_reason": "stop",
+                    }],
+                    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+                })
+                .to_string();
+                write_mock_llm_response(&mut stream, &body);
+            }
+        });
+        Self {
+            base_url: format!("http://{addr}"),
+            requests,
+            entered_rx: Some(entered_rx),
+            release_tx: Some(release_tx),
         }
-        Ok(ai_orz::models::cortex_types::ThinkResult::Final {
-            content: "mock response".to_string(),
-            usage: ai_orz::models::cortex_types::TokenUsage::default(),
-            reasoning_items: Vec::new(),
-        })
     }
 
-    async fn embed_entity(
-        &self,
-        _ctx: RequestContext,
-        _entity: &dyn ai_orz::models::vector::Vectorizable,
-    ) -> CommonResult<Option<ai_orz::models::vector::VectorIndexParams>> {
-        Ok(None)
+    fn captured_requests(&self) -> Vec<serde_json::Value> {
+        self.requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
-    async fn embed_text_for_search(
-        &self,
-        _ctx: RequestContext,
-        _text: &str,
-    ) -> CommonResult<Option<ai_orz::models::vector::VectorIndexParams>> {
-        Ok(None)
+    fn take_entered_receiver(&mut self) -> tokio::sync::mpsc::UnboundedReceiver<()> {
+        self.entered_rx
+            .take()
+            .expect("只有 HoldUntilRelease 模式才需要 entered receiver")
+    }
+
+    fn release(&self) {
+        self.release_tx
+            .as_ref()
+            .expect("只有 HoldUntilRelease 模式才需要 release")
+            .send(())
+            .expect("release 信号应能送达 mock 线程");
     }
 }
 
-/// 创建带 Brain 的测试 Agent（status=Onboarded，brain 已装配）
-fn make_test_agent_with_brain(agent_id: &str) -> Agent {
-    let mut po = AgentPo::new(
-        "Test Agent".to_string(),
-        vec!["assistant".to_string()],
-        "Test description".to_string(),
-        vec!["chat".to_string()],
-        "Test soul".to_string(),
-        "provider-001".to_string(),
-        "test-user".to_string(),
-    );
-    po.id = agent_id.to_string();
-    po.status = AgentStatus::Onboarded;
-
-    let mut agent = Agent::from_po(po);
-    let model_provider_po = ai_orz::models::model_provider::ModelProviderPo {
-        id: "mock-provider".to_string(),
-        name: "Mock Provider".to_string(),
-        provider_type: ProviderType::OpenAI,
-        model_name: "gpt-4".to_string(),
-        capability: ModelCapability::Agent,
-        api_key: "fake-key".to_string(),
-        base_url: None,
-        description: None,
-        config: "{}".to_string(),
-        status: ::common::enums::ModelProviderStatus::Normal,
-        created_by: "test-user".to_string(),
-        modified_by: "test-user".to_string(),
-        created_at: 0,
-        updated_at: 0,
+/// 从裸 TCP 流读一个完整 HTTP 请求（按 Content-Length 读 body）并解析为 JSON
+fn read_mock_llm_request(stream: &mut std::net::TcpStream) -> Option<serde_json::Value> {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        let n = stream.read(&mut chunk).ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&chunk[..n]);
     };
-    let runtime_config = AgentRuntimeConfig::default();
-    agent.brain = Some(Brain::new_local(
-        agent_id.to_string(),
-        "Test Agent".to_string(),
-        runtime_config,
-        model_provider_po,
-        vec![],
-    ));
-    agent
+    let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
+    let content_length = headers
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            if name.eq_ignore_ascii_case("content-length") {
+                value.trim().parse::<usize>().ok()
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0);
+    let body_start = header_end + 4;
+    while buf.len() < body_start + content_length {
+        let n = stream.read(&mut chunk).ok()?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    let body_end = (body_start + content_length).min(buf.len());
+    serde_json::from_slice(&buf[body_start..body_end]).ok()
 }
 
-/// 创建 Manual 工具（Http 协议自动派生 ControlMode::Manual）
-///
-/// tags 用于匹配 Agent 的工具授权面（`neural` ∪ `installed_tags`）。
-/// 工具列表本身不进入 Prompt（通过 OpenAI tools API 协议层传递），
-/// 但持有 Manual 工具会触发 Prompt 输出【Manual 工具调用规范】段落。
-fn make_manual_tool(name: &str, description: &str, tags: Vec<String>) -> Tool {
-    let po = ToolPo::new(
-        format!("tool-{}", name.to_lowercase()),
-        name.to_string(),
-        description.to_string(),
-        ToolProtocol::Http,
-        serde_json::json!({}),
-        None,
-        tags,
-        Some("test-user".to_string()),
+fn write_mock_llm_response(stream: &mut std::net::TcpStream, body: &str) {
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
     );
-    Tool::from_po_for_management(po)
+    let _ = stream.write_all(response.as_bytes());
+    let _ = stream.flush();
 }
 
-/// 创建测试文本消息
-fn make_test_message(content: &str) -> Message {
-    Message::new_with_context(
-        Uuid::now_v7().to_string(),
-        None,
-        None,
-        "test-user".to_string(),
-        "test-agent".to_string(),
-        MessageRole::User,
-        MessageRole::Agent,
-        MessageType::Text,
-        content.to_string(),
-        None,
-        FileMeta::default(),
-        None,
-        None,
-        None,
-        "test-user".to_string(),
-    )
+/// 把请求体 messages 的文本部分拼回一条 prompt 字符串（system + user，多模态取 text part）
+fn prompt_text(request: &serde_json::Value) -> String {
+    let mut out = String::new();
+    let Some(messages) = request.get("messages").and_then(|v| v.as_array()) else {
+        return out;
+    };
+    for message in messages {
+        match message.get("content") {
+            Some(serde_json::Value::String(text)) => {
+                out.push_str(text);
+                out.push('\n');
+            }
+            Some(serde_json::Value::Array(parts)) => {
+                for part in parts {
+                    if let Some(text) = part.get("text").and_then(|v| v.as_str()) {
+                        out.push_str(text);
+                        out.push('\n');
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
-/// Part B: awaken Prompt 不包含工具描述测试
+/// 按 wire name 在请求体 tools 数组中找工具（wire name = to_wire_tool_name(&tool_id)）
+fn find_tool_by_wire<'a>(
+    tools: &'a [serde_json::Value],
+    wire: &str,
+) -> Option<&'a serde_json::Value> {
+    tools
+        .iter()
+        .find(|t| t.pointer("/function/name").and_then(|v| v.as_str()) == Some(wire))
+}
+
+/// 创建指向 mock LLM 的 provider（non_stream + chat_completions）
+async fn create_mock_provider(app: &TestApp, jwt: &str, base_url: &str) -> String {
+    let req = json!({
+        "name": format!("MockLLM-{}", Uuid::now_v7()),
+        "provider_type": "OpenAI",
+        "capability": "Agent",
+        "model_name": "mock-model",
+        "api_key": "mock-key",
+        "base_url": base_url,
+        "description": "Mock LLM for soma awaken integration test",
+        "max_context_length": 128_000,
+        "access_mode": "non_stream",
+        "api_flavor": "chat_completions",
+    });
+    let (status, body) = app
+        .post_with_jwt("/api/v1/finance/model-providers", &req, jwt)
+        .await;
+    let data = crate::common::assert_api_ok(status, &body);
+    data.get("id")
+        .and_then(|v| v.as_str())
+        .expect("missing provider id")
+        .to_string()
+}
+
+/// 经 HTTP 发送文本消息给 Agent，返回 message_id
+async fn send_text_message(
+    app: &TestApp,
+    jwt: &str,
+    agent_id: &str,
+    content: &str,
+    project_id: Option<&str>,
+    task_id: Option<&str>,
+) -> String {
+    let req = json!({
+        "to_agent_id": agent_id,
+        "content": content,
+        "project_id": project_id,
+        "task_id": task_id,
+    });
+    let (status, body) = app
+        .post_with_jwt("/api/v1/finance/messages/agents", &req, jwt)
+        .await;
+    let data = crate::common::assert_api_ok(status, &body);
+    data.get("message_id")
+        .and_then(|v| v.as_str())
+        .expect("missing message_id")
+        .to_string()
+}
+
+/// 创建 Manual HTTP 工具（name 全表唯一，调用方传带 uuid 后缀的名字）
+async fn create_manual_http_tool(
+    app: &TestApp,
+    jwt: &str,
+    name: &str,
+    description: &str,
+) -> String {
+    let req = json!({
+        "name": name,
+        "description": description,
+        "protocol": "Http",
+        "config": {
+            "actions": [{
+                "action": "run",
+                "description": "测试用单一子命令",
+                "method": "GET",
+                "url": "http://127.0.0.1:1/mock",
+            }],
+            "allow_local_network": true,
+        },
+        "control_mode": "Manual",
+        "enabled": true,
+    });
+    let (status, body) = app.post_with_jwt("/api/v1/finance/tools", &req, jwt).await;
+    let data = crate::common::assert_api_ok(status, &body);
+    data.get("id")
+        .and_then(|v| v.as_str())
+        .expect("missing tool id")
+        .to_string()
+}
+
+/// 绑定工具到 Agent（Awaken 场景「绑定即权限」，绑上就进协议层 tools）
+async fn bind_tool_to_agent(app: &TestApp, jwt: &str, agent_id: &str, tool_id: &str) {
+    let (status, _body) = app
+        .post_with_jwt(
+            &format!("/api/v1/hr/agents/{}/tools/{}/bind", agent_id, tool_id),
+            &json!({}),
+            jwt,
+        )
+        .await;
+    assert_eq!(
+        status,
+        axum::http::StatusCode::OK,
+        "tool bind should succeed"
+    );
+}
+
+/// 新链唤醒后的收尾断言：回复消息落库（content == mock 输出）、原消息 Processed、Agent 回 Idle
+async fn assert_wake_completed(agent_id: &str, message_id: &str, expected_reply: &str) {
+    let replies = message_domain::domain()
+        .management()
+        .query(
+            RequestContext::new_system(),
+            MessageQuery {
+                reply_to_id: Some(message_id.to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("查询回复消息应成功");
+    assert!(
+        replies.iter().any(|m| m.po.content == expected_reply),
+        "应有一条 reply_to_id={} 的回复消息，内容为 `{}`；实际回复: {:?}",
+        message_id,
+        expected_reply,
+        replies
+            .iter()
+            .map(|m| m.po.content.as_str())
+            .collect::<Vec<_>>()
+    );
+
+    let stored = message_domain::domain()
+        .management()
+        .get_by_id(RequestContext::new_system(), message_id)
+        .await
+        .expect("查询原消息应成功")
+        .expect("原消息应仍可查");
+    assert_eq!(
+        stored.po.status,
+        MessageStatus::Processed,
+        "wake_with_soma Completed 应把原消息提交为 Processed"
+    );
+
+    assert_eq!(
+        AgentRuntimeStateManager::global().get_state(agent_id),
+        AgentRuntimeState::Idle,
+        "唤醒结束后 BusyGuard 应把 Agent 释放回 Idle"
+    );
+}
+
+/// 新链等价：Manual 工具不进 Prompt，改走 OpenAI tools 协议层（body["tools"]）。
 ///
 /// 验证：
-/// - 工具列表不出现在 Prompt 中（通过 OpenAI tools API 协议层传递）
-/// - 工具调用规范（Manual 工具调用规范段落）也不出现在 Prompt 中（对模型透明）
-/// - awaken 返回结果含正确 agent_id 和 mock 输出
+/// - Prompt 不含工具区块（【常用工具】/【神经工具】/【Manual 工具调用规范】）
+/// - Prompt 不含工具名/描述，也不含内部转发器名（request_tool_call / send_tool_call_message）
+/// - 绑定的两个 Manual HTTP 工具经 API 协议层下发（body["tools"] 含 wire name + 描述）
+/// - 回复消息落库、原消息 Processed、Agent 回 Idle
 #[sqlx::test]
 async fn test_awaken_manual_tools_in_prompt(pool: SqlitePool) {
-    let ctx = crate::common::init_full_test_env(pool).await;
+    let _ = crate::common::init_full_test_env(pool.clone()).await;
+    let app = TestApp::new(pool).await;
+    let (bs, jwt) = crate::common::factories::bootstrap_and_login(&app).await;
 
-    let agent_id = format!("agent-manual-tools-{}", Uuid::now_v7());
-    let mut agent = make_test_agent_with_brain(&agent_id);
+    let server = MockLlmServer::start(MockLlmMode::Success, "mock response");
+    let provider_id = create_mock_provider(&app, &jwt, &server.base_url).await;
+    let agent_id = crate::common::factories::create_test_agent(
+        &app,
+        &jwt,
+        &provider_id,
+        &format!("ManualToolsAgent-{}", Uuid::now_v7()),
+    )
+    .await;
 
-    // 为 Agent 添加 2 个 Manual 工具（Http 协议自动派生 ControlMode::Manual）
-    let tool1 = make_manual_tool(
+    // 2 个 Manual HTTP 工具（Http 协议自动派生 ControlMode::Manual；name 全表唯一带 uuid 后缀）
+    let tool1_id = create_manual_http_tool(
+        &app,
+        &jwt,
+        &format!("SearchWeb-{}", Uuid::now_v7()),
+        "搜索互联网获取最新信息",
+    )
+    .await;
+    let tool2_id = create_manual_http_tool(
+        &app,
+        &jwt,
+        &format!("SendEmail-{}", Uuid::now_v7()),
+        "发送邮件给指定收件人",
+    )
+    .await;
+    bind_tool_to_agent(&app, &jwt, &agent_id, &tool1_id).await;
+    bind_tool_to_agent(&app, &jwt, &agent_id, &tool2_id).await;
+
+    let message_id = send_text_message(
+        &app,
+        &jwt,
+        &agent_id,
+        "请帮我搜索 Rust 最新特性",
+        None,
+        None,
+    )
+    .await;
+
+    let consumer = MessageConsumer::new();
+    consumer
+        .on_event(
+            RequestContext::new_system(),
+            make_message_event(&message_id, &bs.user_id, &agent_id, 1),
+        )
+        .await
+        .expect("soma 新链唤醒应成功");
+
+    let requests = server.captured_requests();
+    assert!(!requests.is_empty(), "应至少捕获一次模型调用请求");
+    let prompt = prompt_text(&requests[0]);
+
+    // Prompt 不应包含任何工具相关区块：工具列表走 API 协议层、调用对模型透明
+    for forbidden in [
+        "【常用工具】",
+        "【神经工具】",
+        "【Manual 工具调用规范】",
         "SearchWeb",
         "搜索互联网获取最新信息",
-        vec!["assistant".to_string()],
-    );
-    let tool2 = make_manual_tool(
         "SendEmail",
         "发送邮件给指定收件人",
-        vec!["assistant".to_string()],
-    );
-    agent.set_tools(vec![tool1, tool2]);
-
-    let message = make_test_message("请帮我搜索 Rust 最新特性");
-
-    let captured_prompt = Arc::new(Mutex::new(None));
-    let temp_dir = tempdir().expect("tempdir should be created");
-    let runtime = new_with_all(
-        Arc::new(CapturingBrainDal::new(captured_prompt.clone())),
-        ai_orz::service::dal::tool::dal(),
-        ai_orz::service::dal::mcp_tool::dal(),
-        ai_orz::service::dal::agent::dal(),
-        Arc::new(ToolCallLogger::new(temp_dir.path().to_path_buf())),
-        ai_orz::service::dal::user::dal(),
-        ai_orz::service::dal::lark::dal(),
-    );
-
-    let result = runtime
-        .awakening()
-        .awaken(ctx.clone(), &agent, &message, &ThinkingOptions::new())
-        .await
-        .expect("awaken 应该成功");
-
-    let prompt = captured_prompt
-        .lock()
-        .unwrap()
-        .clone()
-        .expect("应该捕获到 prompt");
-
-    // Prompt 不应包含任何工具相关区块
-    assert!(
-        !prompt.contains("【常用工具】"),
-        "Prompt 不应包含【常用工具】区块（工具列表已通过 API 协议层传递）"
-    );
-    assert!(
-        !prompt.contains("【神经工具】"),
-        "Prompt 不应包含【神经工具】区块（工具列表已通过 API 协议层传递）"
-    );
-    assert!(
-        !prompt.contains("【Manual 工具调用规范】"),
-        "Prompt 不应包含【Manual 工具调用规范】段落（调用对模型透明）"
-    );
-    // 不应包含工具名/描述
-    assert!(!prompt.contains("SearchWeb"));
-    assert!(!prompt.contains("搜索互联网获取最新信息"));
-    assert!(!prompt.contains("SendEmail"));
-    assert!(!prompt.contains("发送邮件给指定收件人"));
-    // 不应包含内部转发器名称
-    assert!(!prompt.contains("request_tool_call"));
-    assert!(!prompt.contains("send_tool_call_message"));
-
-    // 验证返回结果
-    assert_eq!(result.agent_id, agent_id);
-    assert!(!result.raw_input.is_empty());
-    assert_eq!(result.raw_output, "mock response");
-}
-
-/// awaken 流程测试：ThinkingOptions 注入 project/task 上下文到 Prompt。
-///
-/// 验证：
-/// - ThinkingOptions.with_project() 的实体摘要出现在 Prompt 中
-/// - ThinkingOptions.with_task() 的实体摘要出现在 Prompt 中
-/// - project_context / task_context 区块正确渲染
-#[sqlx::test]
-async fn test_awaken_project_task_context_in_prompt(pool: SqlitePool) {
-    let ctx = crate::common::init_full_test_env(pool).await;
-
-    let agent_id = format!("agent-ctx-{}", Uuid::now_v7());
-    let agent = make_test_agent_with_brain(&agent_id);
-
-    let message = make_test_message("请帮我处理这个任务");
-
-    // 构造带 project + task 的 ThinkingOptions
-    use ::common::enums::{AssigneeType, ProjectStatus, TaskStatus};
-    use ai_orz::models::project::{Project, ProjectPo};
-    use ai_orz::models::task::{Task, TaskPo};
-
-    let project_id = format!("project-{}", Uuid::now_v7());
-    let task_id = format!("task-{}", Uuid::now_v7());
-
-    let mut project_po = ProjectPo::new(
-        project_id.clone(),
-        "Test Project".to_string(),
-        "项目描述：集成测试项目".to_string(),
-        None,   // workflow
-        None,   // guidance
-        0,      // priority
-        vec![], // tags
-        "test-user".to_string(),
-        None, // owner_agent_id
-        None, // start_at
-        None, // due_at
-        None, // end_at
-        "test-user".to_string(),
-    );
-    project_po.status = ProjectStatus::InProgress;
-    let project = Project::from_po(project_po);
-
-    let mut task_po = TaskPo::new(
-        task_id.clone(),
-        "Test Task".to_string(),
-        "任务描述：执行集成测试".to_string(),
-        0,                        // priority
-        vec![],                   // tags
-        None,                     // due_at
-        None,                     // start_at
-        None,                     // end_at
-        vec![],                   // dependencies
-        "test-user".to_string(),  // root_user_id
-        AssigneeType::Agent,      // assignee_type
-        "test-agent".to_string(), // assignee_id
-        Some(project_id.clone()), // project_id
-        "test-user".to_string(),  // created_by
-    );
-    task_po.status = TaskStatus::InProgress;
-    let task = Task::from_po(task_po);
-
-    let options = ThinkingOptions::new().with_project(project).with_task(task);
-
-    let captured_prompt = Arc::new(Mutex::new(None));
-    let temp_dir = tempdir().expect("tempdir should be created");
-    let runtime = new_with_all(
-        Arc::new(CapturingBrainDal::new(captured_prompt.clone())),
-        ai_orz::service::dal::tool::dal(),
-        ai_orz::service::dal::mcp_tool::dal(),
-        ai_orz::service::dal::agent::dal(),
-        Arc::new(ToolCallLogger::new(temp_dir.path().to_path_buf())),
-        ai_orz::service::dal::user::dal(),
-        ai_orz::service::dal::lark::dal(),
-    );
-
-    let result = runtime
-        .awakening()
-        .awaken(ctx, &agent, &message, &options)
-        .await
-        .expect("awaken 应该成功");
-
-    let prompt = captured_prompt
-        .lock()
-        .unwrap()
-        .clone()
-        .expect("应该捕获到 prompt");
-
-    // 验证 project 上下文注入
-    assert!(
-        prompt.contains("Test Project"),
-        "Prompt 应该包含 project 名称，实际: {}",
-        prompt
-    );
-    assert!(
-        prompt.contains("集成测试项目"),
-        "Prompt 应该包含 project 描述"
-    );
-
-    // 验证 task 上下文注入
-    assert!(prompt.contains("Test Task"), "Prompt 应该包含 task 名称");
-    assert!(prompt.contains("执行集成测试"), "Prompt 应该包含 task 描述");
-
-    assert_eq!(result.agent_id, agent_id);
-}
-
-/// awaken 流程测试：think 失败时 BusyGuard 释放 Busy 状态。
-///
-/// 验证：
-/// - BrainDal.think() 返回错误时 awaken 返回 Err
-/// - Agent 状态从 Busy 回到 Idle（BusyGuard RAII 释放）
-/// - 错误事件被记录（AgentAwakeEvent status=failed）
-#[sqlx::test]
-async fn test_awaken_error_releases_busy_guard(pool: SqlitePool) {
-    let ctx = crate::common::init_full_test_env(pool.clone()).await;
-
-    let agent_id = format!("agent-err-{}", Uuid::now_v7());
-    let agent = make_test_agent_with_brain(&agent_id);
-    let message = make_test_message("触发错误的消息");
-
-    // 使用永远失败的 BrainDal
-    struct FailingBrainDal;
-
-    #[async_trait]
-    impl BrainDal for FailingBrainDal {
-        async fn decide(
-            &self,
-            _ctx: RequestContext,
-            _brain: &Brain,
-            _requests: Vec<ai_orz::pkg::policy::DecisionRequest>,
-        ) -> ai_orz::service::dal::brain::DecisionOutcome {
-            unimplemented!("not needed")
-        }
-        async fn wake_brain(
-            &self,
-            _ctx: RequestContext,
-            _agent: &AgentPo,
-            _memories: Vec<ai_orz::models::memory::Memory>,
-        ) -> CommonResult<Brain> {
-            unimplemented!("not needed")
-        }
-
-        async fn test_connection(
-            &self,
-            _ctx: RequestContext,
-            _provider: &ModelProvider,
-            _prompt: &str,
-        ) -> CommonResult<String> {
-            unimplemented!("not needed")
-        }
-
-        async fn think(
-            &self,
-            _ctx: RequestContext,
-            _brain: &Brain,
-            _messages: &[ai_orz::models::cortex_types::ChatMessage],
-            _tools: &[ai_orz::models::cortex_types::ToolDescriptor],
-            _options: &ai_orz::models::cortex_types::ModelCallOptions,
-        ) -> CommonResult<ai_orz::models::cortex_types::ThinkResult> {
-            Err(::common::error::Error::internal("mock think failure"))
-        }
-
-        async fn embed_entity(
-            &self,
-            _ctx: RequestContext,
-            _entity: &dyn ai_orz::models::vector::Vectorizable,
-        ) -> CommonResult<Option<ai_orz::models::vector::VectorIndexParams>> {
-            Ok(None)
-        }
-
-        async fn embed_text_for_search(
-            &self,
-            _ctx: RequestContext,
-            _text: &str,
-        ) -> CommonResult<Option<ai_orz::models::vector::VectorIndexParams>> {
-            Ok(None)
-        }
+        "request_tool_call",
+        "send_tool_call_message",
+    ] {
+        assert!(
+            !prompt.contains(forbidden),
+            "Prompt 不应包含 `{forbidden}`（工具经 API 协议层传递）"
+        );
     }
 
-    let temp_dir = tempdir().expect("tempdir should be created");
-    let runtime = new_with_all(
-        Arc::new(FailingBrainDal),
-        ai_orz::service::dal::tool::dal(),
-        ai_orz::service::dal::mcp_tool::dal(),
-        ai_orz::service::dal::agent::dal(),
-        Arc::new(ToolCallLogger::new(temp_dir.path().to_path_buf())),
-        ai_orz::service::dal::user::dal(),
-        ai_orz::service::dal::lark::dal(),
+    // 工具经 OpenAI tools 协议层下发：wire name 由 tool_id 派生
+    let tools = requests[0]
+        .get("tools")
+        .and_then(|v| v.as_array())
+        .expect("请求体应携带 tools 数组（工具走协议层）");
+    let wire1 = ::common::llm_schema::to_wire_tool_name(&tool1_id);
+    let wire2 = ::common::llm_schema::to_wire_tool_name(&tool2_id);
+    let tool1 = find_tool_by_wire(tools, &wire1)
+        .unwrap_or_else(|| panic!("tools 应含 wire name {wire1}；实际: {tools:?}"));
+    assert!(
+        tool1
+            .pointer("/function/description")
+            .and_then(|v| v.as_str())
+            .is_some_and(|d| d.contains("搜索互联网获取最新信息")),
+        "工具 1 的描述应随协议层下发"
+    );
+    let tool2 = find_tool_by_wire(tools, &wire2)
+        .unwrap_or_else(|| panic!("tools 应含 wire name {wire2}；实际: {tools:?}"));
+    assert!(
+        tool2
+            .pointer("/function/description")
+            .and_then(|v| v.as_str())
+            .is_some_and(|d| d.contains("发送邮件给指定收件人")),
+        "工具 2 的描述应随协议层下发"
     );
 
-    // awaken 前先设置 Busy（模拟 handle_agent_message 的 try_set_busy）
-    let runtime_state = AgentRuntimeStateManager::global();
-    runtime_state.set_busy(&agent_id, &message.po.id, None, None);
+    assert_wake_completed(&agent_id, &message_id, "mock response").await;
+    OrganismHost::global().shutdown(&agent_id);
+}
 
-    // 调用 awaken（应该失败）
-    let result = runtime
-        .awakening()
-        .awaken(ctx, &agent, &message, &ThinkingOptions::new())
+/// 新链等价：project / task 上下文由 RuntimeTurnContext::resolve 查库 →
+/// RuntimeThinkContext::open 转成 ThinkingOptions.with_project/with_task → prompt 渲染
+/// 【项目上下文】/【任务上下文】区块。
+#[sqlx::test]
+async fn test_awaken_project_task_context_in_prompt(pool: SqlitePool) {
+    let _ = crate::common::init_full_test_env(pool.clone()).await;
+    let app = TestApp::new(pool).await;
+    let (bs, jwt) = crate::common::factories::bootstrap_and_login(&app).await;
+
+    let server = MockLlmServer::start(MockLlmMode::Success, "mock response");
+    let provider_id = create_mock_provider(&app, &jwt, &server.base_url).await;
+    let agent_id = crate::common::factories::create_test_agent(
+        &app,
+        &jwt,
+        &provider_id,
+        &format!("ContextAgent-{}", Uuid::now_v7()),
+    )
+    .await;
+
+    // project：自定义描述（create_test_project 的 description 固定为 "Test project"）
+    let project_name = format!("Test Project {}", Uuid::now_v7());
+    let (status, body) = app
+        .post_with_jwt(
+            "/api/v1/projects",
+            &json!({
+                "name": project_name,
+                "description": "项目描述：集成测试项目",
+            }),
+            &jwt,
+        )
         .await;
+    let project_id = crate::common::assert_api_ok(status, &body)
+        .get("id")
+        .and_then(|v| v.as_str())
+        .expect("missing project id")
+        .to_string();
+
+    // task：挂到 project + assignee = 本测试 Agent
+    let task_title = format!("Test Task {}", Uuid::now_v7());
+    let (status, body) = app
+        .post_with_jwt(
+            "/api/v1/tasks",
+            &json!({
+                "title": task_title,
+                "description": "任务描述：执行集成测试",
+                "project_id": project_id,
+                "assignee_id": agent_id,
+            }),
+            &jwt,
+        )
+        .await;
+    let task_id = crate::common::assert_api_ok(status, &body)
+        .get("id")
+        .and_then(|v| v.as_str())
+        .expect("missing task id")
+        .to_string();
+
+    let message_id = send_text_message(
+        &app,
+        &jwt,
+        &agent_id,
+        "请帮我处理这个任务",
+        Some(&project_id),
+        Some(&task_id),
+    )
+    .await;
+
+    let consumer = MessageConsumer::new();
+    consumer
+        .on_event(
+            RequestContext::new_system(),
+            make_message_event(&message_id, &bs.user_id, &agent_id, 1),
+        )
+        .await
+        .expect("soma 新链唤醒应成功");
+
+    let requests = server.captured_requests();
+    assert!(!requests.is_empty(), "应至少捕获一次模型调用请求");
+    let prompt = prompt_text(&requests[0]);
 
     assert!(
-        result.is_err(),
-        "awaken should return error when think fails"
+        prompt.contains("【项目上下文】"),
+        "Prompt 应包含【项目上下文】区块"
+    );
+    assert!(
+        prompt.contains(&project_name),
+        "Prompt 应包含 project 名称: {project_name}"
+    );
+    assert!(
+        prompt.contains("项目描述：集成测试项目"),
+        "Prompt 应包含 project 描述"
+    );
+    assert!(
+        prompt.contains("【任务上下文】"),
+        "Prompt 应包含【任务上下文】区块"
+    );
+    assert!(
+        prompt.contains(&task_title),
+        "Prompt 应包含 task 标题: {task_title}"
+    );
+    assert!(
+        prompt.contains("任务描述：执行集成测试"),
+        "Prompt 应包含 task 描述"
     );
 
-    // 验证 Agent 回到 Idle 状态（BusyGuard 通过 RAII 释放）
-    let state = runtime_state.get_state(&agent_id);
-    assert_eq!(
-        state,
-        ::common::enums::AgentRuntimeState::Idle,
-        "Agent should be Idle after awaken error (BusyGuard released)"
+    assert_wake_completed(&agent_id, &message_id, "mock response").await;
+    OrganismHost::global().shutdown(&agent_id);
+}
+
+/// 新链等价：soma 单段 happy path（意图分析已删除，无两阶段）。
+/// 思考只跑一段：1 次模型调用（若触发收尾压缩会再多一次 → 断言 ≥1 而非 ≥2）。
+#[sqlx::test]
+async fn awaken_single_stage_happy_path(pool: SqlitePool) {
+    let _ = crate::common::init_full_test_env(pool.clone()).await;
+    let app = TestApp::new(pool).await;
+    let (bs, jwt) = crate::common::factories::bootstrap_and_login(&app).await;
+
+    let server = MockLlmServer::start(MockLlmMode::Success, "mock response");
+    let provider_id = create_mock_provider(&app, &jwt, &server.base_url).await;
+    let agent_id = crate::common::factories::create_test_agent(
+        &app,
+        &jwt,
+        &provider_id,
+        &format!("SingleStageAgent-{}", Uuid::now_v7()),
+    )
+    .await;
+
+    let message_id = send_text_message(
+        &app,
+        &jwt,
+        &agent_id,
+        "帮我把上次那个文档更新一下",
+        None,
+        None,
+    )
+    .await;
+
+    let consumer = MessageConsumer::new();
+    consumer
+        .on_event(
+            RequestContext::new_system(),
+            make_message_event(&message_id, &bs.user_id, &agent_id, 1),
+        )
+        .await
+        .expect("soma 单段 happy path 应成功");
+
+    let requests = server.captured_requests();
+    assert!(!requests.is_empty(), "soma 单段应至少发起 1 次模型调用");
+    let prompt = prompt_text(&requests[0]);
+
+    assert!(
+        prompt.contains("【当前消息】"),
+        "Prompt 应包含【当前消息】区块"
     );
+    assert!(
+        prompt.contains("帮我把上次那个文档更新一下"),
+        "Prompt 应包含用户原始消息"
+    );
+    assert!(
+        !prompt.contains("【输入理解结果"),
+        "新链已无意图分析，Prompt 不应包含【输入理解结果】区块"
+    );
+
+    assert_wake_completed(&agent_id, &message_id, "mock response").await;
+    OrganismHost::global().shutdown(&agent_id);
+}
+
+/// 新链等价：`wake_with_soma`（consumer/message.rs，BusyGuard RAII）在 OrganismHost::wake
+/// 返回 Err 的路径上把 Agent 从 Busy 释放回 Idle。
+///
+/// 制造条件：先用 OrganismHost::global().wake 直接起一个「挂起」的 Run（mock LLM 收到
+/// 首个请求后不放行），此时 Lane::Think 已 active；再让 MessageConsumer::on_event 派
+/// 第二条消息 → try_set_busy 成功（Idle→Busy）→ wake_with_soma → host.wake 判
+/// 「已有运行中的有机体 Run」返回 Conflict → BusyGuard Drop → Idle。
+#[sqlx::test]
+async fn test_awaken_error_releases_busy_guard(pool: SqlitePool) {
+    let _ = crate::common::init_full_test_env(pool.clone()).await;
+    let app = TestApp::new(pool).await;
+    let (bs, jwt) = crate::common::factories::bootstrap_and_login(&app).await;
+
+    let mut server = MockLlmServer::start(MockLlmMode::HoldUntilRelease, "mock response");
+    let provider_id = create_mock_provider(&app, &jwt, &server.base_url).await;
+    let agent_id = crate::common::factories::create_test_agent(
+        &app,
+        &jwt,
+        &provider_id,
+        &format!("BusyGuardAgent-{}", Uuid::now_v7()),
+    )
+    .await;
+
+    // 1. 先落一条消息，再在后台直接 host.wake 起一个会挂起的 Run
+    let msg1_id =
+        send_text_message(&app, &jwt, &agent_id, "占住有机体的首条消息", None, None).await;
+    let msg1 = message_domain::domain()
+        .management()
+        .get_by_id(RequestContext::new_system(), &msg1_id)
+        .await
+        .expect("查询 msg1 应成功")
+        .expect("msg1 应存在");
+
+    let mut agent = hr_domain::domain()
+        .agent_manage()
+        .get_agent(
+            RequestContext::new_system(),
+            &agent_id,
+            AgentFetchOptions {
+                with_tools: Some(true),
+                with_skills: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("加载 agent 应成功")
+        .expect("agent 应存在");
+
+    // ctx 必须带 trigger_message_id = msg1.id：RunCompletionObserver 按它找回 waiter
+    let ctx1 = RequestContext::builder()
+        .organization_id(bs.organization_id.clone())
+        .user_id(bs.user_id.clone())
+        .caller_type(CallerType::User)
+        .agent_id(agent_id.clone())
+        .trigger_message_id(msg1_id.clone())
+        .build();
+    let ctx1 = runtime_domain::domain()
+        .awakening()
+        .wake_agent_brain(ctx1, &mut agent)
+        .await
+        .expect("wake_agent_brain 应成功");
+
+    let wake_task = tokio::spawn(async move {
+        OrganismHost::global()
+            .wake(agent, ModelCallOptions::default(), ctx1, msg1)
+            .await
+    });
+
+    // 2. 等 mock 收到首个模型请求 → Run 已进入 think、Lane::Think 已 active
+    let mut entered_rx = server.take_entered_receiver();
+    tokio::time::timeout(Duration::from_secs(30), entered_rx.recv())
+        .await
+        .expect("30s 内应收到 mock 的 entered 信号")
+        .expect("entered channel 不应关闭");
+
+    // 3. 第二条消息走消费层新链：try_set_busy 成功 → wake_with_soma → host.wake Err → BusyGuard 释放
+    let msg2_id = send_text_message(
+        &app,
+        &jwt,
+        &agent_id,
+        "触发 BusyGuard 释放的消息",
+        None,
+        None,
+    )
+    .await;
+    let err = MessageConsumer::new()
+        .on_event(
+            RequestContext::new_system(),
+            make_message_event(&msg2_id, &bs.user_id, &agent_id, 1),
+        )
+        .await
+        .expect_err("已有运行中的有机体 Run ⇒ wake_with_soma 应返回 Err");
+    let err_msg = format!("{err}");
+    assert!(
+        err_msg.contains("已有运行中的有机体 Run"),
+        "Err 文案应来自 OrganismHost::wake 的 Conflict：{err_msg}"
+    );
+    assert_eq!(
+        AgentRuntimeStateManager::global().get_state(&agent_id),
+        AgentRuntimeState::Idle,
+        "wake_with_soma 的 Err 分支：BusyGuard 应把 Busy 释放回 Idle"
+    );
+
+    // 4. 放行挂起的 mock → 首条 Run 正常完成（RunReport.end == Completed）
+    server.release();
+    let report = wake_task
+        .await
+        .expect("host.wake 任务不应 panic")
+        .expect("首条 Run 应正常完成");
+    assert_eq!(report.end, RunEnd::Completed, "首个 Run 应 Completed");
+
+    OrganismHost::global().shutdown(&agent_id);
 }
 
 // ==================== Part C: 真实 LLM 端到端测试 ====================
@@ -1023,242 +1261,4 @@ async fn test_real_llm_awaken_full_flow(pool: SqlitePool) {
             &jwt,
         )
         .await;
-}
-
-// ==================== Part D: 思考图（entry=intent）唤醒集成测试 ====================
-//
-// 思路：复用 CapturingBrainDal 模式，实现「按调用次序分流」的 Mock。
-// 思考图把意图分析（IntentAnalyze 子循环）恢复为 entry 节点，think() 的调用次序为：
-//   - 第 1 次 think() 调用（IntentNode → analyze_input_intent）→ 返回合法空意图 JSON
-//   - 第 2 次 think() 调用（DeliberateNode → 主 awaken 思考）→ 返回 Final 响应，并捕获 Prompt
-//   - 第 3+ 次 think() 调用（ConsolidateNode → 完成后上下文压缩总结）→ 返回简单 Final
-// 断言：(i) awaken 返回成功且 raw_output 为主流程（第 2 次）的 mock 响应；
-//       (ii) 主流程 Prompt 包含【当前消息】区块且包含用户原始消息。
-
-/// 思考图 Mock Cortex：按调用次序返回不同的 ThinkResult
-struct TwoPhaseMockBrainDal {
-    /// 原子计数器：记录 think() 被调用的次数
-    call_count: Arc<Mutex<usize>>,
-    /// 捕获主 awaken 流程（第 2 次 think 调用）的 Prompt（供断言使用）
-    captured_phase2_prompt: Arc<Mutex<Option<String>>>,
-}
-
-impl TwoPhaseMockBrainDal {
-    fn new(
-        call_count: Arc<Mutex<usize>>,
-        captured_phase2_prompt: Arc<Mutex<Option<String>>>,
-    ) -> Self {
-        Self {
-            call_count,
-            captured_phase2_prompt,
-        }
-    }
-
-    /// 意图分析（IntentAnalyze）子循环返回的空意图 JSON
-    ///
-    /// key_terms 为空 → RetrieveNode 差集为空短路；其余字段走 serde default。
-    fn intent_analysis_response() -> String {
-        r#"{"intent_type":""}"#.to_string()
-    }
-
-    /// 主 awaken 流程返回的最终响应
-    fn phase2_response() -> String {
-        "两阶段唤醒集成测试成功：已收到 Phase 1 理解结果并进入正式执行阶段。".to_string()
-    }
-}
-
-#[async_trait]
-impl BrainDal for TwoPhaseMockBrainDal {
-    async fn decide(
-        &self,
-        _ctx: RequestContext,
-        _brain: &Brain,
-        _requests: Vec<ai_orz::pkg::policy::DecisionRequest>,
-    ) -> ai_orz::service::dal::brain::DecisionOutcome {
-        unimplemented!("not needed by two-phase awaken integration test")
-    }
-    async fn wake_brain(
-        &self,
-        _ctx: RequestContext,
-        _agent: &AgentPo,
-        _memories: Vec<ai_orz::models::memory::Memory>,
-    ) -> CommonResult<Brain> {
-        unimplemented!(
-            "TwoPhaseMockBrainDal: awaken 流程直接使用预装配的 Agent brain，不走 wake_brain"
-        )
-    }
-
-    async fn test_connection(
-        &self,
-        _ctx: RequestContext,
-        _provider: &ModelProvider,
-        _prompt: &str,
-    ) -> CommonResult<String> {
-        unimplemented!("not needed by two-stage awaken test")
-    }
-
-    async fn think(
-        &self,
-        _ctx: RequestContext,
-        _brain: &Brain,
-        messages: &[ai_orz::models::cortex_types::ChatMessage],
-        _tools: &[ai_orz::models::cortex_types::ToolDescriptor],
-        _options: &ai_orz::models::cortex_types::ModelCallOptions,
-    ) -> CommonResult<ai_orz::models::cortex_types::ThinkResult> {
-        // 提取最后一条 user message 作为 prompt（与 CapturingBrainDal 一致）
-        let prompt = messages
-            .iter()
-            .rev()
-            .find_map(|m| match m {
-                ai_orz::models::cortex_types::ChatMessage::User { content } => {
-                    Some(content.clone())
-                }
-                _ => None,
-            })
-            .unwrap_or_default();
-
-        let mut count = self.call_count.lock().unwrap();
-        *count += 1;
-        let this_call = *count;
-        drop(count);
-
-        if this_call == 1 {
-            // ===== IntentNode：意图分析子循环（IntentAnalyze 场景）=====
-            // 返回合法空意图 JSON（解析成功 → 空结构，RetrieveNode 对空词短路）
-            Ok(ai_orz::models::cortex_types::ThinkResult::Final {
-                content: Self::intent_analysis_response(),
-                usage: ai_orz::models::cortex_types::TokenUsage::default(),
-                reasoning_items: Vec::new(),
-            })
-        } else if this_call == 2 {
-            // ===== DeliberateNode：主 awaken 流程 =====
-            // 捕获主流程 Prompt 并返回最终响应；后续因「完成后上下文压缩」触发的
-            // think() 不再覆盖捕获的 Prompt（其末尾 User 消息是压缩指令）。
-            *self.captured_phase2_prompt.lock().unwrap() = Some(prompt);
-            Ok(ai_orz::models::cortex_types::ThinkResult::Final {
-                content: Self::phase2_response(),
-                usage: ai_orz::models::cortex_types::TokenUsage::default(),
-                reasoning_items: Vec::new(),
-            })
-        } else {
-            // ===== 后续调用（ConsolidateNode 完成后上下文压缩总结流程等）=====
-            // 返回简单 Final，不再覆盖主流程捕获的 Prompt
-            Ok(ai_orz::models::cortex_types::ThinkResult::Final {
-                content: "summary done".to_string(),
-                usage: ai_orz::models::cortex_types::TokenUsage::default(),
-                reasoning_items: Vec::new(),
-            })
-        }
-    }
-
-    async fn embed_entity(
-        &self,
-        _ctx: RequestContext,
-        _entity: &dyn ai_orz::models::vector::Vectorizable,
-    ) -> CommonResult<Option<ai_orz::models::vector::VectorIndexParams>> {
-        Ok(None)
-    }
-
-    async fn embed_text_for_search(
-        &self,
-        _ctx: RequestContext,
-        _text: &str,
-    ) -> CommonResult<Option<ai_orz::models::vector::VectorIndexParams>> {
-        Ok(None)
-    }
-}
-
-/// 集成测试：思考图（entry=intent）唤醒 Happy Path
-///
-/// 思考图把意图分析恢复为 entry 节点：awaken 先跑 IntentAnalyze 子循环（第 1 次
-/// think），再跑主思考（第 2 次 think）。本测试验证：
-///   (i)  awaken 最终返回成功且 raw_output = TwoPhaseMockBrainDal::phase2_response()
-///   (ii) 主流程 Prompt 包含【当前消息】区块与用户原始消息；且**暂不**包含
-///        【输入理解结果】区块 → prepare 节点消费 bus[Intent] 属后续任务，
-///        当前主 Prompt 仍由 BusinessProvider 独立装配
-///   (iii)think() 至少被调用 2 次（意图分析 + 主流程；实际再加完成后上下文压缩共 3 次）
-#[sqlx::test]
-async fn awaken_single_stage_happy_path(pool: SqlitePool) {
-    let ctx = crate::common::init_full_test_env(pool).await;
-
-    let agent_id = format!("agent-two-stage-{}", Uuid::now_v7());
-    let agent = make_test_agent_with_brain(&agent_id);
-    let message = make_test_message("帮我把上次那个文档更新一下");
-
-    let call_count = Arc::new(Mutex::new(0));
-    let captured_p2_prompt = Arc::new(Mutex::new(None));
-    let temp_dir = tempdir().expect("tempdir should be created");
-
-    let runtime = new_with_all(
-        Arc::new(TwoPhaseMockBrainDal::new(
-            call_count.clone(),
-            captured_p2_prompt.clone(),
-        )),
-        ai_orz::service::dal::tool::dal(),
-        ai_orz::service::dal::mcp_tool::dal(),
-        ai_orz::service::dal::agent::dal(),
-        Arc::new(ToolCallLogger::new(temp_dir.path().to_path_buf())),
-        ai_orz::service::dal::user::dal(),
-        ai_orz::service::dal::lark::dal(),
-    );
-
-    // ===== 调用 awaken（两阶段串联执行）=====
-    let opts = ThinkingOptions::new();
-    let result = runtime
-        .awakening()
-        .awaken(ctx.clone(), &agent, &message, &opts)
-        .await;
-
-    // 断言 (i)：最终返回成功且 raw_output 为主流程（第 2 次 think）的响应
-    match result {
-        Ok(awakening_result) => {
-            assert_eq!(
-                awakening_result.agent_id, agent_id,
-                "返回结果的 agent_id 不匹配"
-            );
-            assert_eq!(
-                awakening_result.raw_output,
-                TwoPhaseMockBrainDal::phase2_response(),
-                "awaken 的最终输出应为主流程 Mock 响应"
-            );
-            assert!(
-                !awakening_result.raw_input.is_empty(),
-                "raw_input（即主流程 Prompt）不应为空"
-            );
-        }
-        Err(e) => panic!("awaken_single_stage_happy_path 应成功，但返回 Err: {:?}", e),
-    }
-
-    // 断言 (ii)：主流程 Prompt 包含【当前消息】区块与用户原始消息；
-    // 暂不包含【输入理解结果】区块（prepare 消费 bus[Intent] 属后续任务）
-    let main_prompt = captured_p2_prompt
-        .lock()
-        .unwrap()
-        .clone()
-        .expect("主流程应调用 think() 并捕获到 Prompt");
-
-    assert!(
-        main_prompt.contains("【当前消息】"),
-        "主流程 Prompt 应包含【当前消息】区块。\n\
-         ===== 主流程 Prompt 前 800 字 =====\n{}\n===== End =====",
-        main_prompt.chars().take(800).collect::<String>()
-    );
-    assert!(
-        !main_prompt.contains("【输入理解结果"),
-        "主流程 Prompt 暂不应包含【输入理解结果】区块（prepare 消费 bus[Intent] 属后续任务）"
-    );
-    // 主流程 Prompt 应包含用户原始消息
-    assert!(
-        main_prompt.contains("帮我把上次那个文档更新一下"),
-        "主流程 Prompt 应包含用户原始消息"
-    );
-
-    // 断言 (iii)：think() 至少被调用 2 次（意图分析 + 主流程）；
-    // 实际再加完成后上下文压缩共 3 次，此处只断言下限
-    let calls = *call_count.lock().unwrap();
-    assert!(
-        calls >= 2,
-        "think() 至少应被调用 2 次（意图分析 + 主流程），实际仅 {} 次",
-        calls
-    );
 }

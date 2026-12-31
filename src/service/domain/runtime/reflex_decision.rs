@@ -361,11 +361,8 @@ impl ReflexDecisionImpl {
         // 脚本是唯一有资格决定「读多快」的地方：它直接改会话内存节拍，
         // 不再走旧的 poll_tune 场景表 / 小脑调参。
         if let Some(interval_ms) = output.poll_interval_ms {
-            crate::pkg::reflex::ReflexHost::global().apply_poll_interval(
-                agent_id,
-                &trace.session_id,
-                interval_ms,
-            );
+            crate::service::domain::runtime::soma_business::ReflexHost::global()
+                .apply_poll_interval(agent_id, &trace.session_id, interval_ms);
         }
 
         let decision = match output.route {
@@ -500,16 +497,7 @@ impl ReflexDecisionImpl {
              若确需交给大脑做流程操作才回 brain_intervene。"
         );
 
-        // Cli/Remote Agent 的 think 只取最后一条 user 消息，system 约束会被丢掉；
-        // 把同一份约束前置进 user_text，保证「只回候选 key / 不改策略」不被弱化。
-        // Local 仍走标准 system + user 双消息，避免重复提示。
-        let mut messages: Vec<ChatMessage> = Vec::new();
-        let user_text = if brain.is_external() {
-            format!("{TACTIC_SYSTEM_PROMPT}\n\n{user_text}")
-        } else {
-            messages.push(ChatMessage::system(TACTIC_SYSTEM_PROMPT));
-            user_text
-        };
+        let mut messages: Vec<ChatMessage> = vec![ChatMessage::system(TACTIC_SYSTEM_PROMPT)];
         if signal.images().is_empty() {
             messages.push(ChatMessage::user(user_text));
         } else {
@@ -522,7 +510,7 @@ impl ReflexDecisionImpl {
         // 零工具：单次问答，不进 think loop、不写产物、不产生外部副作用。
         // ⚠️ 大脑调用不设调用级短超时：大脑推理本就耗时几十秒（长上下文 / 工具循环），
         // 用脚本为实时小脑设计的 `timeout_ms`（钳到 800ms~5s）去砍它会腰斩回合制决策。
-        // 等待上限交给底层 LLM 超时兜底（空闲 60s / 总时长 MAX_TIMEOUT），只在下游真
+        // 等待上限交给底层 LLM 超时兜底（空闲 120s / 总时长 MAX_TIMEOUT），只在下游真
         // 挂死时中断；「这回合等到什么时候」由上层回合窗口 / 策略节奏决定，不是模型
         // 调用级的事。失败 / 解析不出动作 → 调用方强制退小脑，不留空帧。
         let result = self
@@ -852,7 +840,7 @@ impl ReflexPollHook for ReflexDecisionImpl {
 
         // 轻量档：高频 poll 不打 AOP，避免几秒写满日志；凭据编排仍复用同一入口。
         // 对局变量来自宿主最新产物快照（poll 只拿到 spec，不经 decide 传入 artifact）。
-        let match_vars = crate::pkg::reflex::ReflexHost::global()
+        let match_vars = crate::service::domain::runtime::soma_business::ReflexHost::global()
             .artifact(agent_id)
             .map(|artifact| artifact.match_vars)
             .unwrap_or_default();

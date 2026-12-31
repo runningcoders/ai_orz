@@ -7,7 +7,6 @@
 //! `provider_type` 定端点；`embed()` 面与 chat 协议无关，只看 `provider_type`。
 //! 两者都只能从 `&ModelProviderPo` 读到，故 registry 入口收 provider 而非枚举值。
 
-pub mod external;
 pub mod native;
 
 pub use native::{CortexDao, CortexDaoRegistry, init, registry};
@@ -21,6 +20,7 @@ use crate::models::cortex_types::{ChatMessage, ModelCallOptions, ThinkResult, To
 use crate::models::model_provider::ModelProviderPo;
 use crate::models::vector::{VectorIndexParams, Vectorizable};
 use crate::pkg::RequestContext;
+use crate::pkg::neuro::NeuralExecutor;
 use async_trait::async_trait;
 use common::error::Result;
 use std::sync::Arc;
@@ -72,6 +72,16 @@ impl CortexDao for CortexDispatcher {
     ) -> Result<ThinkResult> {
         let dao = native::registry().chat_dao(provider);
         dao.think(ctx, provider, messages, tools, options).await
+    }
+
+    async fn think_channel(
+        &self,
+        ctx: RequestContext,
+        provider: &ModelProviderPo,
+        executor: NeuralExecutor,
+    ) {
+        let dao = native::registry().chat_dao(provider);
+        dao.think_channel(ctx, provider, executor).await
     }
 
     async fn embed(

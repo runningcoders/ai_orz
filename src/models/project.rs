@@ -233,7 +233,7 @@ impl Project {
 /// 不用相对时长（"3 天前"）：它会随当前时刻漂移（分钟级变化），注入 Prompt 后
 /// 导致【项目上下文】区块字节级变化，作废前缀缓存中其后的一切；
 /// 绝对时间仅在数据本身变更时变化，对 Prompt 前缀缓存友好。
-fn format_datetime(from_ms: i64) -> String {
+pub(crate) fn format_datetime(from_ms: i64) -> String {
     chrono::DateTime::from_timestamp_millis(from_ms)
         .map(|dt| {
             dt.with_timezone(&chrono::Local)

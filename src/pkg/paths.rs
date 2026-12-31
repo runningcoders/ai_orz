@@ -53,6 +53,59 @@ pub fn user_agent_workspace(base_data_path: &Path, user_id: &str, agent_id: &str
     user_agent_data_dir(base_data_path, user_id, agent_id).join("work")
 }
 
+/// `{base}/users/{uid}/agents/{aid}/tasks/{task_id}` — 外包 Agent 某任务的交付目录。
+///
+/// 放在 Agent 私有根之下，与 `register_artifact_from_path` 的越界防线一致：
+/// 外包 Agent 把产出直接写进本目录，框架在派单返回后扫本目录主动注册为任务产物。
+/// `inputs/` 子目录只放超长正文落盘文件，与产出隔离，避免被误注册。
+/// 无用户上下文时退回系统维度 `agents/{aid}/tasks/{task_id}`。
+///
+/// 路径段统一经过 [`safe_id_segment`] 清洗，防止 `..` / 分隔符穿越。
+pub fn external_agent_task_dir(
+    base_data_path: &Path,
+    user_id: Option<&str>,
+    agent_id: &str,
+    task_id: &str,
+) -> PathBuf {
+    let safe_agent = safe_id_segment(agent_id);
+    let root = match user_id.filter(|uid| !uid.is_empty()) {
+        Some(uid) => user_agent_data_dir(base_data_path, &safe_id_segment(uid), &safe_agent),
+        None => agent_data_dir(base_data_path, &safe_agent),
+    };
+    root.join("tasks").join(safe_id_segment(task_id))
+}
+
+/// 外包任务超长正文落盘目录（框架回扫产物时跳过）
+pub fn external_agent_task_inputs_dir(
+    base_data_path: &Path,
+    user_id: Option<&str>,
+    agent_id: &str,
+    task_id: &str,
+) -> PathBuf {
+    external_agent_task_dir(base_data_path, user_id, agent_id, task_id).join("inputs")
+}
+
+/// 清洗单段 ID：仅保留安全字符，杜绝路径穿越
+fn safe_id_segment(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(120)
+        .collect();
+    let cleaned = cleaned.trim_matches('_');
+    if cleaned.is_empty() {
+        "unknown".to_string()
+    } else {
+        cleaned.to_string()
+    }
+}
+
 // ====================================================================
 // 系统 / Agent 共享路径（在 base_data_path 顶层各子目录下）
 // ====================================================================

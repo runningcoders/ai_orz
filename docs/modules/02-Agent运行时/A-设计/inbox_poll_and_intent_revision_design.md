@@ -3,7 +3,7 @@ kind: 设计决策
 module: 02-Agent运行时
 name: inbox_poll_and_intent_revision_design
 title: 思考循环中的新输入收集与意图回退设计（可中断唤醒）
-status: 现行
+status: 已废弃
 scope:
 - src/service/domain/runtime/inbox.rs
 - src/service/domain/runtime/legacy_awaken/blueprint.rs
@@ -30,6 +30,8 @@ related:
 ---
 
 # 思考循环中的新输入收集与意图回退设计（可中断唤醒）
+
+> **⚠️ 已废弃（2026-12-29）**：本文描述的 `pkg/think_path` / `think_loop` / `think_round` / `graph_runtime` / `legacy_awaken` / `legacy_settle` / `lifecycle` / `reflex_graph` 已于 commit `03f57681` 整批删除，本文仅作历史留档（写的时候是对的，现在会误导读者）。现行实现见 [Soma 神经中枢：信号通路 · 器官端口 · 三慢通路](<docs/modules/02-Agent运行时/C-知识/Soma 神经中枢：信号通路 · 器官端口 · 三慢通路.md>)。
 
 > 🎯 **本文档定位**：设计意图权威。回答「用户在 Agent 思考过程中继续发消息，怎么收集、怎么合并、什么时候回退重识别意图」。
 > 现状以 `C-知识` 与代码为准；本文与代码冲突时，以代码为准并回头修正本文。

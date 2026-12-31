@@ -45,13 +45,23 @@ pub(crate) fn notice_from_runtime(
     now_ms: u64,
 ) -> String {
     let in_flight = rt.in_flight();
+    notice_from_parts(total_rounds, in_flight.as_ref(), now_ms)
+}
+
+/// 按「轮次数 + 在飞行动」直接拼装取消提示（运行态句柄不可得时的兜底入口）
+///
+/// 进程清单仍按在飞行动的 `call_id` 精确过滤；`in_flight` 为空写明无后台进程在跑。
+pub(crate) fn notice_from_parts(
+    total_rounds: usize,
+    in_flight: Option<&InFlightAction>,
+    now_ms: u64,
+) -> String {
     let processes = in_flight
-        .as_ref()
         .map(|action| running_processes_for_call(&action.call_id))
         .unwrap_or_default();
     build_cancel_notice(&CancelNoticeInput {
         rounds: total_rounds,
-        in_flight: in_flight.as_ref(),
+        in_flight,
         processes: &processes,
         now_ms,
     })

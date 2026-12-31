@@ -9,6 +9,7 @@ use crate::models::cortex_types::{
 use crate::models::model_provider::ModelProviderPo;
 use crate::pkg::RequestContext;
 use crate::pkg::http::presets;
+use crate::pkg::neuro::{NeuralControl, NeuralControlRx};
 use common::enums::ModelAccessMode;
 use common::error::{Error, ErrorCode, Result, err};
 use futures_util::{Stream, StreamExt};
@@ -148,13 +149,33 @@ pub async fn call_chat_completions(
     tools: &[ToolDescriptor],
     options: &crate::models::cortex_types::ModelCallOptions,
 ) -> Result<ThinkResult> {
+    let (resp, access_mode) =
+        send_chat_request(&ctx, client, provider, messages, tools, options).await?;
+    // 方案 §四：按访问模式分流响应消费；两路统一经 finish_think_result 组装
+    let acc = match access_mode {
+        ModelAccessMode::Stream => {
+            consume_think_stream(resp.bytes_stream(), presets::LLM_STREAM_IDLE_TIMEOUT).await?
+        }
+        ModelAccessMode::NonStream => parse_non_stream_response(resp).await?,
+    };
+    // Chat Completions 协议无 reasoning item 概念，恒空
+    Ok(finish_think_result(&ctx, acc, Vec::new()))
+}
+
+/// 构建并发出 chat completions 请求；聚合路径与神经通路共用，避免请求体口径分叉
+pub(crate) async fn send_chat_request(
+    ctx: &RequestContext,
+    client: &reqwest::Client,
+    provider: &ModelProviderPo,
+    messages: &[ChatMessage],
+    tools: &[ToolDescriptor],
+    options: &crate::models::cortex_types::ModelCallOptions,
+) -> Result<(reqwest::Response, ModelAccessMode)> {
     validate_provider_for_request(provider)?;
     let base_url = resolve_base_url(provider)?;
     let url = format!("{}/chat/completions", base_url);
-
     // 方案 §四：按配置解析访问模式（缺省/脏 config 兜底 stream + 告警日志，不中断推理）
-    let access_mode = resolve_access_mode(&ctx, provider);
-
+    let access_mode = resolve_access_mode(ctx, provider);
     // 构建请求体：按访问模式分流 stream 字段，model/messages/tools 两路一致
     let body = build_chat_request_body(provider, messages, tools, access_mode, options);
 
@@ -184,16 +205,16 @@ pub async fn call_chat_completions(
             .unwrap_or_else(|_| "<no body>".to_string());
         return Err(model_call_error("chat completions", status, &text));
     }
+    Ok((resp, access_mode))
+}
 
-    // 方案 §四：按访问模式分流响应消费；两路统一经 finish_think_result 组装
-    let acc = match access_mode {
-        ModelAccessMode::Stream => {
-            consume_think_stream(resp.bytes_stream(), presets::LLM_STREAM_IDLE_TIMEOUT).await?
-        }
-        ModelAccessMode::NonStream => parse_non_stream_response(resp).await?,
-    };
-    // Chat Completions 协议无 reasoning item 概念，恒空
-    Ok(finish_think_result(&ctx, acc, Vec::new()))
+/// SSE 消费终态：区分「主动取消」与「协议/传输失败」，供神经通路回填对应失败分类
+pub(crate) enum StreamEnd {
+    Done(StreamAccumulator),
+    Cancelled,
+    /// 空闲超时：携带**实测空闲时长**（最后一次收到字节到判定超时），供超时现场留痕
+    Timeout(Duration),
+    Failed(common::error::Error),
 }
 
 /// 解析 provider 的下行调用访问模式（方案 §四）。
@@ -283,7 +304,9 @@ fn build_chat_request_body(
 }
 
 /// 读取并解析非流式 Chat Completions 响应体（方案 §四）。
-async fn parse_non_stream_response(resp: reqwest::Response) -> Result<StreamAccumulator> {
+pub(crate) async fn parse_non_stream_response(
+    resp: reqwest::Response,
+) -> Result<StreamAccumulator> {
     let text = resp
         .text()
         .await
@@ -488,6 +511,21 @@ fn ceil_char_boundary(text: &str, index: usize) -> usize {
     index
 }
 
+/// 提取单个 SSE chunk 的文本 / 推理增量（供神经通路逐 delta 回填）
+fn chunk_delta(chunk: &StreamChunk) -> (String, String) {
+    let mut content = String::new();
+    let mut reasoning = String::new();
+    for choice in &chunk.choices {
+        if let Some(c) = &choice.delta.content {
+            content.push_str(c);
+        }
+        if let Some(r) = &choice.delta.reasoning_content {
+            reasoning.push_str(r);
+        }
+    }
+    (content, reasoning)
+}
+
 /// 消费 SSE 响应流并聚合为 [`StreamAccumulator`]。
 ///
 /// 超时判定（替代原「请求总时长」）：
@@ -498,7 +536,38 @@ fn ceil_char_boundary(text: &str, index: usize) -> usize {
 ///
 /// 终止校验（`check_stream_end`）：流「正常结束」必须留下证据，否则一律判为截断——
 /// 原实现 `Ok(None) => break` 后直接返回 `Ok`，连接被切断时半截结果会被当成功使用。
-async fn consume_think_stream<S, B>(stream: S, idle_timeout: Duration) -> Result<StreamAccumulator>
+/// 聚合消费 SSE 流（既有协议入口；内部复用神经通路的同一套解析实现）
+pub(crate) async fn consume_think_stream<S, B>(
+    stream: S,
+    idle_timeout: Duration,
+) -> Result<StreamAccumulator>
+where
+    S: Stream<Item = reqwest::Result<B>>,
+    B: AsRef<[u8]>,
+{
+    match consume_think_stream_with(stream, idle_timeout, None, &mut |_, _, _| {}).await {
+        StreamEnd::Done(acc) => Ok(acc),
+        StreamEnd::Cancelled => Err(err!(Conflict, "神经通路已取消")),
+        StreamEnd::Timeout(idle) => Err(err!(
+            Internal,
+            "chat completions stream idle timeout: no data for {idle_timeout:?} (measured idle {idle:?})"
+        )),
+        StreamEnd::Failed(e) => Err(e),
+    }
+}
+
+/// 带取消监听与增量回调的 SSE 消费（神经通路协议入口）
+///
+/// **空闲判定的唯一执行点**（中枢层不再自设 idle 看门狗）：这里的 `idle_timeout`
+/// 包住的是 `stream.next()`（相邻 chunk 间隔），任何字节到达都会续命 —— 含 content /
+/// reasoning 均空、只有 `tool_calls[].function.arguments` 分片的 chunk。协议层不按
+/// 「上层收到多少信号」计时，因此长工具参数流与 non_stream 都不会被误杀。
+pub(crate) async fn consume_think_stream_with<S, B>(
+    stream: S,
+    idle_timeout: Duration,
+    mut cancel_rx: Option<&mut NeuralControlRx>,
+    on_chunk: &mut impl FnMut(&StreamAccumulator, String, String),
+) -> StreamEnd
 where
     S: Stream<Item = reqwest::Result<B>>,
     B: AsRef<[u8]>,
@@ -506,29 +575,53 @@ where
     let mut stream = Box::pin(stream);
     let mut acc = StreamAccumulator::default();
     let mut buf: Vec<u8> = Vec::new();
+    // 最后一次收到字节（任意 chunk，含只有 tool_calls arguments 分片的 chunk）的时刻：
+    // 空闲判定看的是「流有没有在动」，不是「有没有 content」——所以在这里重置而不是在 on_chunk 里
+    let mut last_activity = std::time::Instant::now();
     'stream: loop {
-        let chunk = match tokio::time::timeout(idle_timeout, stream.next()).await {
-            Ok(None) => break,
-            Err(_) => {
-                return Err(err!(
-                    Internal,
-                    "chat completions stream idle timeout: no data for {idle_timeout:?}"
-                ));
+        let chunk = tokio::select! {
+            biased;
+            control = async {
+                match cancel_rx.as_deref_mut() {
+                    Some(rx) => NeuralControlRx::recv(rx).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if matches!(control, Some(NeuralControl::Cancel) | None) {
+                    return StreamEnd::Cancelled;
+                }
+                continue;
             }
-            Ok(Some(item)) => item.map_err(|e| transport_error("chat completions stream", e))?,
+            next = tokio::time::timeout(idle_timeout, stream.next()) => match next {
+                Ok(None) => break,
+                Err(_) => return StreamEnd::Timeout(last_activity.elapsed()),
+                Ok(Some(item)) => match item {
+                    Ok(item) => item,
+                    Err(e) => return StreamEnd::Failed(transport_error("chat completions stream", e)),
+                },
+            }
         };
+        last_activity = std::time::Instant::now();
         buf.extend_from_slice(chunk.as_ref());
         while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
             let line_bytes: Vec<u8> = buf.drain(..=pos).collect();
             let line = String::from_utf8_lossy(&line_bytes);
-            if let Some(event) = parse_sse_line(&line)? {
+            let event = match parse_sse_line(&line) {
+                Ok(event) => event,
+                Err(e) => return StreamEnd::Failed(e),
+            };
+            if let Some(event) = event {
                 match event {
                     // `[DONE]` 之后的内容一律丢弃，故直接跳出到终止校验
                     SseEvent::Done => {
                         acc.saw_done = true;
                         break 'stream;
                     }
-                    SseEvent::Chunk(c) => acc.absorb(c),
+                    SseEvent::Chunk(c) => {
+                        let (content, reasoning) = chunk_delta(&c);
+                        acc.absorb(c);
+                        on_chunk(&acc, content, reasoning);
+                    }
                 }
             }
         }
@@ -536,15 +629,25 @@ where
     // 容忍服务端未以换行收尾的最后一行
     if !acc.saw_done && !buf.is_empty() {
         let line = String::from_utf8_lossy(&buf);
-        if let Some(event) = parse_sse_line(&line)? {
+        let event = match parse_sse_line(&line) {
+            Ok(event) => event,
+            Err(e) => return StreamEnd::Failed(e),
+        };
+        if let Some(event) = event {
             match event {
                 SseEvent::Done => acc.saw_done = true,
-                SseEvent::Chunk(c) => acc.absorb(c),
+                SseEvent::Chunk(c) => {
+                    let (content, reasoning) = chunk_delta(&c);
+                    acc.absorb(c);
+                    on_chunk(&acc, content, reasoning);
+                }
             }
         }
     }
-    check_stream_end(&acc)?;
-    Ok(acc)
+    match check_stream_end(&acc) {
+        Ok(()) => StreamEnd::Done(acc),
+        Err(e) => StreamEnd::Failed(e),
+    }
 }
 
 /// 流终止校验：把「静默的截断」变成显式错误。

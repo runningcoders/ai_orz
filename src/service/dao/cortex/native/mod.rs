@@ -8,6 +8,7 @@ use crate::models::cortex_types::{ChatMessage, ModelCallOptions, ThinkResult, To
 use crate::models::model_provider::ModelProviderPo;
 use crate::models::vector::{VectorIndexParams, VectorPayload, Vectorizable};
 use crate::pkg::RequestContext;
+use crate::pkg::neuro::NeuralExecutor;
 use async_trait::async_trait;
 use common::error::{Result, err};
 use std::sync::{Arc, OnceLock};
@@ -90,6 +91,24 @@ pub trait CortexDao: Send + Sync {
         tools: &[ToolDescriptor],
         options: &crate::models::cortex_types::ModelCallOptions,
     ) -> Result<ThinkResult>;
+
+    /// 神经通路入口：从执行端读取 `Start`，回填阶段信号与终态
+    ///
+    /// 默认实现基于 [`Self::think`] 聚合，供测试替身复用；具备流式能力的 DAO
+    /// 应 override 本方法。视觉降级 DAO 见 [`NoVisionGuardDao`] 的 override。
+    async fn think_channel(
+        &self,
+        ctx: RequestContext,
+        provider: &ModelProviderPo,
+        executor: NeuralExecutor,
+    ) {
+        let Some((start, control_rx, signal_tx)) = crate::pkg::neuro::accept_start(executor).await
+        else {
+            return;
+        };
+        let fut = self.think(ctx, provider, &start.messages, &start.tools, &start.options);
+        crate::pkg::neuro::complete_unary(control_rx, signal_tx, fut).await;
+    }
 
     /// 文本转向量（原始向量）
     ///
@@ -229,6 +248,27 @@ impl CortexDao for NoVisionGuardDao {
         self.inner
             .think(ctx, provider, &prepared, tools, options)
             .await
+    }
+
+    async fn think_channel(
+        &self,
+        ctx: RequestContext,
+        provider: &ModelProviderPo,
+        executor: NeuralExecutor,
+    ) {
+        if provider_supports_vision(provider) {
+            return self.inner.think_channel(ctx, provider, executor).await;
+        }
+        // 无视觉能力：读 Start 后降级多模态消息，经聚合 think 回填终态
+        let Some((start, control_rx, signal_tx)) = crate::pkg::neuro::accept_start(executor).await
+        else {
+            return;
+        };
+        let prepared = downgrade_messages(&start.messages);
+        let fut = self
+            .inner
+            .think(ctx, provider, &prepared, &start.tools, &start.options);
+        crate::pkg::neuro::complete_unary(control_rx, signal_tx, fut).await;
     }
 
     async fn embed(

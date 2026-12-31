@@ -7,6 +7,9 @@
 //! （`total` 是合并后的真实总数，前端翻页依赖它）。因此这里**不截断**命中数——返回
 //! 全部命中坐标，由调用方 seek 读回后走原有 merge/sort/pagination。索引的收益来自
 //! 「过滤阶段只读轻量索引、只反序列化命中行」，而不是减少命中行数。
+// 旧思考链路（legacy_awaken / think_loop / settle / 旧反射）尚未删除，本模块的
+// 查询入口已随前端面板下线；这些类型暂留到旧链路整体清理时一并删除。
+#![allow(dead_code)]
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};

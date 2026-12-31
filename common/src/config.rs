@@ -82,6 +82,10 @@ pub struct AppConfig {
     /// 项目跟进巡检配置（系统定时 project_followup 触发器的停滞判据与节流）
     #[serde(default)]
     pub project_followup: ProjectFollowupConfig,
+
+    /// 语音通话配置（下行「口」器官的句读阈值）
+    #[serde(default)]
+    pub voice: VoiceConfig,
 }
 
 /// Agent 运行时配置（系统级默认值）
@@ -453,6 +457,44 @@ fn default_project_followup_stall_threshold_seconds() -> i64 {
 
 fn default_project_followup_min_interval_seconds() -> i64 {
     21600 // 同一项目最短 6 小时跟进一次
+}
+
+/// 语音通话配置（下行「口」器官：`ThinkDelta` 文本流 → 句读 → TTS 流）
+///
+/// 两条阈值都是**预算**不是魔法数（方案 §3.5「阈值必须可配」）：
+/// - `sentence_terminators`：句末标点集合（命中即切句，标点保留）；
+/// - `speech_max_chars`：一句的长度阈值 —— 无标点时超长兜底强切的字符数。
+///
+/// 语义口径（与 `common::api::voice` 的「语音判据是句读 + 静默，不是字数」一致）：
+/// 句读是主判据；长度阈值只防「模型吐一段没有标点的长文」把首句无限拖住。
+///
+/// 读点：`src/config.rs::try_get()` 取 `AppConfig.voice`（未初始化时回落 [`Default`]）。
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct VoiceConfig {
+    /// 句末标点集合（每个字符都算一句的结束；默认中英文句号 / 叹号 / 问号 / 分号 / 换行）
+    #[serde(default = "default_voice_sentence_terminators")]
+    pub sentence_terminators: String,
+
+    /// 一句的长度阈值（字符数）：无句末标点时按此强切，默认 120
+    #[serde(default = "default_voice_speech_max_chars")]
+    pub speech_max_chars: usize,
+}
+
+impl Default for VoiceConfig {
+    fn default() -> Self {
+        Self {
+            sentence_terminators: default_voice_sentence_terminators(),
+            speech_max_chars: default_voice_speech_max_chars(),
+        }
+    }
+}
+
+fn default_voice_sentence_terminators() -> String {
+    "。！？；.!?;\n".to_string()
+}
+
+fn default_voice_speech_max_chars() -> usize {
+    120
 }
 
 /// Shell 子进程环境配置 —— **内置默认值，不挂 AppConfig**

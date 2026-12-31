@@ -521,9 +521,7 @@ impl AgentDal for AgentDalImpl {
     async fn wake_brain(&self, ctx: RequestContext, agent: &mut Agent, brain: Brain) -> Result<()> {
         let mut need_update = false;
 
-        if brain.is_local()
-            && let Some(provider) = brain.model_provider()
-        {
+        if let Some(provider) = brain.model_provider() {
             let model_provider_id = provider.id.clone();
             if agent.po.model_provider_id != model_provider_id {
                 agent.po.model_provider_id = model_provider_id;

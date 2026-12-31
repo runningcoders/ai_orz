@@ -81,9 +81,9 @@
 
     <section class="card ">
       <h3>思维轨迹与思考图 · 组件级</h3>
-      <p class="q">Agent 怎么「想」：唤醒 → 三层预算思考循环 → 七相位图引擎 → 两段式轨迹落盘 → 轨迹查询走旁车索引 → 前端时间线</p>
+      <p class="q">Agent 怎么「想」：信号进中枢 → 路由分四路（Think / Reflex / Settle / ReflexBrain）→ 三条慢通路共用 round_runner 轮次内核 → 动作出效应器 → soma_trace 写穿 → query_soma_traces 归并 → 前端时间线（2026-12-29 图引擎下线后重画）</p>
       <ul>
-        <li><a href="./diagrams/ai-orz-think-path.html">打开专题子图</a><span class="desc">一轮思考 · 两阶段唤醒（注入面＝前序消息 + 语义召回记忆摘要，整块历史索引已退场） · 思考中注入新输入（两层判据：结构同上下文 v3 三档（有 task 严格 ｜ 同链+同 project ｜ 同链且候选无 project）+ 相关性多选 + 意图偏移二选一，循环分批 + token 预算总账，无时间窗）· 轨迹链路（收尾守卫 + 跨周期收集 + 旁车索引分页）· 实时思考图 SSE（思考结果可读：Responses 索取 summary、Chat 合成 reasoning_content 展示项）· 认知分层（回环预算由 declared_loops 推导、总线公开面 30 方法登记钉死）· awaken 思考强度改由意图识别直出（IntentAnalysis.thinking_intensity_offset；Reflex / Summary / Compact 仍走小脑）· 小脑判定全程留痕（七类出口各写一条，detail 承接场景上下文）· 2026-12-12 删除意图前置门与唤醒浅答门两个成本门（意图阶段已产出直答/强度偏移/检索裁剪，前置再问一次小脑属重复分流）· 取消思考（2026-12-27）：取消只抢占等待（watch 广播 + race_cancel 抢占在飞 await；压缩/总结豁免不被打断，取消时主链不等它转后台）+ 取消出口 EXIT_CANCELLED 与 intent/compact/force_compact→consolidate 三条 SIGNAL_CANCELLED 前向边</span></li>
+        <li><a href="./diagrams/ai-orz-think-path.html">打开专题子图</a><span class="desc">Soma 神经中枢现行口径（2026-12-29 图引擎下线后全图重画）· 两层分工（机制层 soma 不认识业务 / 业务层 soma_business 信号·动作·路由） · 信号进中枢：wake_with_soma 提交 OrganismSignal::Message → 门控 → OrganismRouter 分五路（Lane::Think / Reflex / Settle / ReflexBrain / Voice） · 三条慢通路共用 round_runner 轮次内核，快通路是常驻 ReflexProcessor 会话（ReflexFrameSensor → ReflexProcessor → ReflexOutputEffector）；语音耳器官 VoiceProcessor 是 Lane::Voice 常驻会话（Utterance → Lane::Think） · 动作出效应器：ThinkRound 投影 / Reply 答复路由（落库前补引用）/ VoiceOutputEffector 口（ThinkDelta → 句读 → 流式 TTS） · SomaTraceObserver 写穿 soma_trace → trace_query 归并 → query_soma_traces → 前端轨迹时间线 · 旧七相位 / 十分区 ContextKey / GraphRuntime 共享总线 / ActivationBudget 已随 pkg/think_path 整批删除（commit 03f57681）</span></li>
       </ul>
     </section>
 
@@ -115,7 +115,7 @@
       <h3>专注模式（Reflex） · 组件级</h3>
       <p class="q">快慢双环：三来源（用户 / Agent / 系统）走旁路大脑深思，其余开放来源走规则集快反射；上行刺激 → 纯函数分流 → 常驻 tick 会话 → 决策（gap 够大直返，否则升级小脑）→ 协议翻译成输入步骤 → 工具执行；关键帧只推三型（判定 > 变化 > 3 秒抽样）；三条硬前提：input 同步不排队不重试、会话表封在宿主私有字段、500ms 监督者只补状态不补历史</p>
       <ul>
-        <li><a href="./diagrams/ai-orz-reflex.html">打开专题子图</a><span class="desc">五段主链路 · 脚本主路径与四档阶梯（小脑 / 战术脑都是脚本发起的子调用）· 批量帧协议 · 三型关键帧 · 载体分工 · 主动拉取 · 动作组与元动作 · 对局变量注入 · 反射外层图 reflex_graph（deliberate → compact → archive，context_compaction=true） · 反射上下文隔离判据收紧（routes_to_reflex：binding 存在 + 显式匹配；未声明留常规通路）</span></li>
+        <li><a href="./diagrams/ai-orz-reflex.html">打开专题子图</a><span class="desc">五段主链路 · 脚本主路径与四档阶梯（小脑 / 战术脑都是脚本发起的子调用）· 批量帧协议 · 三型关键帧 · 载体分工 · 主动拉取 · 动作组与元动作 · 对局变量注入 · 反射走 Soma 中枢 Lane::Reflex（ReflexHost 每 Agent 装配一个 SomaSystem：ReflexProcessor 常驻会话 + ReflexFrameSensor + ReflexOutputEffector；2026-12-29 reflex_graph / 旧会话宿主已删） · 反射上下文隔离判据收紧（routes_to_reflex：binding 存在 + 显式匹配；未声明留常规通路）</span></li>
       </ul>
     </section>
 
@@ -161,7 +161,7 @@
       <h3>语音通话 · 耳朵与嘴巴</h3>
       <p class="q">语音怎么进来、怎么出去：上行 ASR（字节嗅探 + 段级调上游）→ 轮次与打断 → 下行 TTS（SSE 分块 + 播放队列）；通话即「专注项目下的新任务」，一次点击完成整链</p>
       <ul>
-        <li><a href="./diagrams/ai-orz-voice-call.html">打开专题子图</a><span class="desc">语音五官：耳朵听（ASR 字节嗅探 + 段级调上游）· 嘴巴说（TTS SSE 分块 + 播放队列）· 通话链路（一次点击完成整链 / 上行只发二进制 / 声音开关走 GainNode）· 资源生命周期托管（WS + 周期器 + SSE 三类「创建即需配对销毁」统一走 hooks 基建）· 语音面板仅 call: 场景可见 · 器官即工具（listen_audio / speak_text）+ 器官绑定 ear/mouth provider + 标准音色档位（协议层翻译）· 语音消息一等类型 Audio（60 秒 / 仅一个音频附件）· 转写划区（description = 人工说明 + [语音转写] 段）+ listen_audio 缓存复用（force 才重听）+ 资源行注入转写全文（正文已含只指路） · 拨号在飞离场 DialFlight + 通话结束三出口 on_call_ended → 清 URL 场景后缀</span></li>
+        <li><a href="./diagrams/ai-orz-voice-call.html">打开专题子图</a><span class="desc">语音五官：耳朵听（ASR 字节嗅探 + 段级调上游；2026-12-31 起耳/口器官入驻 soma：VoiceProcessor 常驻 Lane::Voice · Utterance → Lane::Think · VoiceOutputEffector 吃 ThinkDelta → 句读 → 复用 tts_stream 流式 TTS · barge-in 取消 Think 通道）· 嘴巴说（TTS SSE 分块 + 播放队列）· 通话链路（一次点击完成整链 / 上行只发二进制 / 声音开关走 GainNode）· 资源生命周期托管（WS + 周期器 + SSE 三类「创建即需配对销毁」统一走 hooks 基建）· 语音面板仅 call: 场景可见 · 器官即工具（listen_audio / speak_text）+ 器官绑定 ear/mouth provider + 标准音色档位（协议层翻译）· 语音消息一等类型 Audio（60 秒 / 仅一个音频附件）· 转写划区（description = 人工说明 + [语音转写] 段）+ listen_audio 缓存复用（force 才重听）+ 资源行注入转写全文（正文已含只指路） · 拨号在飞离场 DialFlight + 通话结束三出口 on_call_ended → 清 URL 场景后缀</span></li>
       </ul>
     </section>
     <section class="card ">

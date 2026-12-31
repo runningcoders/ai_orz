@@ -4,17 +4,16 @@
 //!
 //! - **本文件（mod.rs）**：[`AgentDal`] 总 trait + [`AgentFetchOptions`] + [`AgentDalImpl`] 结构 + 单例管理
 //! - [`r#impl`]：`AgentDalImpl` 的 CRUD / 搜索 / 统计 / 唤醒 / 向量索引实现
-//! - [`builder`]：Prompt 构建器（[`DefaultPromptBuilder`] Local / [`FlatPromptBuilder`] 外部 Agent）
-//! - [`a2a`]：A2A Remote Agent 派生 Dal（[`A2aAgentDal`]）
-//! - [`codex`]：Codex / CLI Agent 派生 Dal（[`CodexAgentDal`]）
+//! - [`builder`]：Prompt 构建器（[`DefaultPromptBuilder`] Local / [`ExternalPromptBuilder`] 外包 Agent）
+//! - [`external`]：外部 Agent 派生 Dal（[`ExternalAgentDal`]），组合外包任务书 Builder
+//!   与 `ExternalSessionDao`（`dao/agent_runtime`）完成一次性派单
 //! - [`runtime`]：Agent 运行时出站 Dal（[`AgentRuntimeDal`]，按运行时配置构造 A2A 出站客户端）
 //!
-//! 测试文件随模块内聚：`agent_test.rs`（DAL 集成）/ `a2a_test.rs` / `codex_test.rs` /
-//! `builder/prompt_builder_test.rs`（Builder 单元测试）。
+//! 测试文件随模块内聚：`agent_test.rs`（DAL 集成）/ `external_test.rs` /
+//! `builder/prompt_builder_test.rs`。
 
-mod a2a;
 mod builder;
-mod codex;
+mod external;
 mod r#impl;
 mod runtime;
 
@@ -33,17 +32,15 @@ use common::error::Result;
 use common::models::{AgentStats, ModelCallStats, StatsFetchOptions, StatsInterval};
 use std::sync::{Arc, OnceLock};
 
-pub use a2a::A2aAgentDal;
-pub use builder::{DefaultPromptBuilder, FlatPromptBuilder};
-pub use codex::CodexAgentDal;
+pub use builder::{ContextSection, DefaultPromptBuilder, ExternalPromptBuilder, FlatPromptBuilder};
+pub use external::ExternalAgentDal;
 pub use runtime::{AgentRuntimeDal, AgentRuntimeDalImpl};
 
 #[cfg(test)]
-mod a2a_test;
-#[cfg(test)]
 mod agent_test;
 #[cfg(test)]
-mod codex_test;
+#[path = "external_test.rs"]
+mod external_test;
 
 // ==================== 单例管理 ====================
 
@@ -210,7 +207,7 @@ pub trait AgentDal: Send + Sync {
     /// 返回该 Dal 对应 Agent 类型的 PromptBuilder
     ///
     /// 基础实现返回 DefaultPromptBuilder（Local Agent 使用）。
-    /// 派生 Dal（CodexAgentDal/A2aAgentDal）可重写此方法返回专属 builder。
+    /// 派生 Dal（ExternalAgentDal）可重写此方法返回专属 builder。
     fn prompt_builder(&self) -> Box<dyn crate::models::prompt_builder::PromptBuilder> {
         Box::new(DefaultPromptBuilder::new())
     }

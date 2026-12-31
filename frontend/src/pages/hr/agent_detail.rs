@@ -34,13 +34,14 @@ use crate::utils::{
 };
 use common::api::{
     AgentListItem, AgentRuntimeConfigInfo, BindToolToAgentRequest, CompleteAgentOffboardRequest,
-    GetAgentRequest, InstallSkillPackRequest, InstallSkillToAgentRequest, InstallToolPackRequest,
-    ListExpiredAgentSkillsRequest, ListMessagesRequest, ListModelProvidersResponseItem,
-    MessageListItem, PaginationParams, ProjectListItem, ProjectQueryRequest, RestoreSkillRequest,
-    RuntimeReady, SearchSkillsRequest, SearchToolsRequest, SelectAgentCareerRequest, SkillListItem,
-    StartAgentOffboardRequest, TaskListItem, TaskQueryRequest, ToolListItem,
-    UnbindToolFromAgentRequest, UninstallSkillFromAgentRequest, UninstallSkillPackRequest,
-    UninstallToolPackRequest, UpdateAgentRequest, UpdateAgentStatusRequest,
+    ExternalCliOptions, GetAgentRequest, InstallSkillPackRequest, InstallSkillToAgentRequest,
+    InstallToolPackRequest, ListExpiredAgentSkillsRequest, ListMessagesRequest,
+    ListModelProvidersResponseItem, MessageListItem, PaginationParams, ProjectListItem,
+    ProjectQueryRequest, RestoreSkillRequest, RuntimeReady, SearchSkillsRequest,
+    SearchToolsRequest, SelectAgentCareerRequest, SkillListItem, StartAgentOffboardRequest,
+    TaskListItem, TaskQueryRequest, ToolListItem, UnbindToolFromAgentRequest,
+    UninstallSkillFromAgentRequest, UninstallSkillPackRequest, UninstallToolPackRequest,
+    UpdateAgentRequest, UpdateAgentStatusRequest,
 };
 use common::enums::{AgentStatus, AssigneeType, SkillStatus, ThinkingIntensity};
 use dioxus::dioxus_core::{Runtime, current_scope_id};
@@ -311,6 +312,38 @@ fn kind_label(kind: &str) -> String {
         "remote" => "远程 Agent".to_string(),
         _ => kind.to_string(),
     }
+}
+
+/// 外部 CLI 归一化选项的可读摘要（仅列出已配置字段）
+fn cli_option_rows(o: &ExternalCliOptions) -> Vec<(String, String)> {
+    let mut rows = Vec::new();
+    let push_opt = |rows: &mut Vec<(String, String)>, label: &str, v: &Option<String>| {
+        if let Some(v) = v.as_deref().filter(|s| !s.trim().is_empty()) {
+            rows.push((label.to_string(), v.to_string()));
+        }
+    };
+    push_opt(&mut rows, "模型", &o.model);
+    push_opt(&mut rows, "推理强度", &o.reasoning_effort);
+    push_opt(&mut rows, "权限模式", &o.permission_mode);
+    push_opt(&mut rows, "沙箱策略", &o.sandbox);
+    push_opt(&mut rows, "审批策略", &o.approval_policy);
+    push_opt(&mut rows, "输出格式", &o.output_format);
+    if let Some(v) = o.max_turns {
+        rows.push(("最大轮次".into(), v.to_string()));
+    }
+    if let Some(v) = o.max_budget_usd {
+        rows.push(("预算上限（USD）".into(), v.to_string()));
+    }
+    if let Some(dirs) = o.add_dirs.as_ref().filter(|d| !d.is_empty()) {
+        rows.push(("额外目录".into(), dirs.join(", ")));
+    }
+    if o.skip_git_repo_check == Some(true) {
+        rows.push(("非 Git 仓库".into(), "允许".into()));
+    }
+    if o.dangerously_skip_permissions == Some(true) {
+        rows.push(("跳过权限确认".into(), "是（高危）".into()));
+    }
+    rows
 }
 
 /// 生命周期引导：按当前状态给出「下一步该做什么」
@@ -1237,6 +1270,12 @@ pub fn HrAgentDetail(id: String) -> Element {
                                     if let Some(ext_cfg) = &a.external_config {
                                         div { class: "mb-6",
                                             h3 { class: "text-lg font-semibold mb-3", "运行时配置" }
+                                            if let Some(protocol) = a.external_protocol.as_deref() {
+                                                div { class: "mb-3",
+                                                    span { class: "block text-sm text-base-content/70 mb-1", "下游协议" }
+                                                    span { class: "badge orz-tag badge-sm", "{protocol}" }
+                                                }
+                                            }
                                             if let Some(cli_cfg) = &ext_cfg.cli {
                                                 div { class: "grid grid-cols-1 md:grid-cols-2 gap-4",
                                                     div {
@@ -1263,6 +1302,12 @@ pub fn HrAgentDetail(id: String) -> Element {
                                                         div { class: "md:col-span-2",
                                                             span { class: "block text-sm text-base-content/70 mb-1", "Prompt 模板" }
                                                             div { class: "p-3 bg-base-200 rounded-lg font-mono text-sm", "{template}" }
+                                                        }
+                                                    }
+                                                    for (label, value) in cli_option_rows(&cli_cfg.options) {
+                                                        div { class: "md:col-span-2",
+                                                            span { class: "block text-sm text-base-content/70 mb-1", "{label}" }
+                                                            span { class: "font-mono text-sm", "{value}" }
                                                         }
                                                     }
                                                 }

@@ -25,6 +25,7 @@
 
 pub mod audio;
 pub mod audio_transport;
+pub mod neural;
 pub mod openai;
 pub mod responses;
 pub mod systemone;
@@ -33,6 +34,7 @@ use crate::models::cortex_types::{ChatMessage, ModelCallOptions, ThinkResult, To
 use crate::models::model_provider::ModelProviderPo;
 use crate::pkg::RequestContext;
 use crate::pkg::adapter::audio::{AsrTranscript, AudioChunk};
+use crate::pkg::neuro::NeuralExecutor;
 use crate::pkg::provider::audio::AudioChunkStream;
 use crate::pkg::provider::audio_transport::AudioTransport;
 use async_trait::async_trait;
@@ -67,6 +69,19 @@ pub trait ChatProvider: Send + Sync {
         options: &ModelCallOptions,
     ) -> Result<ThinkResult> {
         openai::call_chat_completions(ctx, client, provider, messages, tools, options).await
+    }
+
+    /// 神经通路入口：从执行端读 `Start`，逐 SSE chunk 回填信号与终态
+    ///
+    /// 与 [`Self::chat`] 共用请求构建、SSE 解析与结果装配，仅消费路径不同。
+    async fn chat_channel(
+        &self,
+        ctx: RequestContext,
+        client: &reqwest::Client,
+        provider: &ModelProviderPo,
+        executor: NeuralExecutor,
+    ) {
+        neural::call_chat_completions_channel(ctx, client, provider, executor).await
     }
 
     /// 该 provider 在此能力下的 wire 协议口味（DAO 只按此分发，不认识 vendor）
@@ -228,6 +243,30 @@ impl ChatProvider for ResponsesProvider {
         options: &ModelCallOptions,
     ) -> Result<ThinkResult> {
         responses::call_responses(ctx, client, provider, messages, tools, options).await
+    }
+
+    /// Responses 协议第一阶段走「仅终态」兼容态：仍打 `/responses` 端点，
+    /// 避免错落到 Chat Completions；增量事件解析留待后续演进。
+    async fn chat_channel(
+        &self,
+        ctx: RequestContext,
+        client: &reqwest::Client,
+        provider: &ModelProviderPo,
+        executor: NeuralExecutor,
+    ) {
+        let Some((start, control_rx, signal_tx)) = crate::pkg::neuro::accept_start(executor).await
+        else {
+            return;
+        };
+        let fut = self.chat(
+            ctx,
+            client,
+            provider,
+            &start.messages,
+            &start.tools,
+            &start.options,
+        );
+        crate::pkg::neuro::complete_unary(control_rx, signal_tx, fut).await;
     }
 
     fn protocol_tag(&self) -> &'static str {

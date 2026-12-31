@@ -92,7 +92,6 @@ async fn test_wake_brain_local(pool: SqlitePool) {
 
     assert!(result.is_ok());
     let brain = result.unwrap();
-    assert!(brain.is_local());
     assert!(brain.model_provider().is_some());
     assert_eq!(brain.agent_id, "test-agent");
     assert_eq!(brain.agent_name, "Test Agent");
@@ -228,12 +227,10 @@ async fn test_wake_brain_external_cerebellum_none(pool: SqlitePool) {
         .unwrap();
 
     let agent = create_test_cli_agent();
-    let brain = brain_dal.wake_brain(ctx, &agent, Vec::new()).await.unwrap();
-
-    assert!(brain.is_external());
+    let result = brain_dal.wake_brain(ctx, &agent, Vec::new()).await;
     assert!(
-        brain.cerebellum.is_none(),
-        "Cli brain 不注入小脑（外部 Agent 小脑接入列后续可选，不在本期）"
+        result.is_err(),
+        "外部 Agent 不装配 Brain，应走 ExternalSessionDao 一次性派单"
     );
 }
 

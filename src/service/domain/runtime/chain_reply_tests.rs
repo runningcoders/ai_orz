@@ -2007,45 +2007,6 @@ async fn boundary_capacities_never_emit_a_title_without_body() {
             body.contains(CHAIN_SENTINEL_HEAD),
             "capacity={capacity} 链头必须保留：{body:?}"
         );
-
-        // ★ 设计取舍的实证：同一份内容若交给组织器 `render_within(Some(capacity))`
-        // 会怎样（本场景刻意不用它 —— 见 `state_bundle` doc）
-        let bundle = state_bundle(
-            &brain,
-            "",
-            &render_chain(&messages, body_budget).rendered,
-            "",
-            &ChainContextViews::default(),
-            &triggered_facts(),
-        );
-        let actual_tokens = estimate_tokens(&bundle.render());
-        // 组织器预算与场景自截共用同一比例表（`share::FRAME_BP` / `share::BODY_BP`）；
-        // 两处基准现已一致（都吃 capacity），差别只在裁法：场景侧按 body 预算裁正文、组织器按块整砍。
-        let organizer_budget = context::body_budget_tokens(capacity as usize);
-        let would_be = bundle.render_within(Some(capacity));
-        if actual_tokens > organizer_budget {
-            assert!(
-                would_be.contains("省略") || would_be.contains("已按模型容量截断"),
-                "capacity={capacity}（state {actual_tokens} token > 组织器预算 {organizer_budget}）\
-                 必须发生截断，否则本用例没证到冲突区：{would_be:?}"
-            );
-            // ★ 冲突区最坏形态：尾块整砍会把 `## 链内消息` 这块**主要证据**砍掉 ——
-            // 这正是本场景不走组织器截断的理由（比不截断更坏）。
-            assert!(
-                !would_be.contains(CHAIN_SENTINEL_HEAD),
-                "capacity={capacity}：组织器截断应把链内消息整块砍掉（否则冲突区论证不成立）：{would_be:?}"
-            );
-        } else {
-            assert_eq!(
-                would_be,
-                bundle.render(),
-                "capacity={capacity}（state {actual_tokens} token ≤ 组织器预算 {organizer_budget}）不应截断"
-            );
-            assert!(
-                would_be.contains(CHAIN_SENTINEL_HEAD),
-                "capacity={capacity}：不截断时链内消息必须在：{would_be:?}"
-            );
-        }
     }
 }
 

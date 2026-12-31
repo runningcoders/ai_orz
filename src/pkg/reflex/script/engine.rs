@@ -189,7 +189,7 @@ pub struct ScriptOutput {
     /// 等待小脑回答的上限；`None` = [`DEFAULT_ASK_TIMEOUT_MS`]。
     ///
     /// ⚠️ 只约束 `route=cerebellum` 的小脑。战术脑 / 战略脑是大模型推理，本就耗时
-    /// 几十秒，不设调用级短超时——只靠底层 LLM 超时兜底（空闲 60s / 总时长 MAX_TIMEOUT），
+    /// 几十秒，不设调用级短超时——只靠底层 LLM 超时兜底（空闲 120s / 总时长 MAX_TIMEOUT），
     /// 在本回合内返回即可，等待窗口由上层回合节奏负责。
     /// 实时游戏的小脑应压低（等不如直接执行兜底动作）；低于 [`MIN_ASK_TIMEOUT_MS`] 的请求
     /// 会大面积作废，故钳到 [`MIN_ASK_TIMEOUT_MS`]..[`MAX_ASK_TIMEOUT_MS`]。

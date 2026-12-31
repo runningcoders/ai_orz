@@ -3,7 +3,7 @@ kind: 设计决策
 module: 02-Agent运行时
 name: think_lifecycle_design
 title: 思考生命周期设计（Think Lifecycle）
-status: 现行
+status: 已废弃
 scope:
 - src/pkg/think_path/
 - src/service/domain/runtime/
@@ -11,6 +11,8 @@ scope:
 related: []
 ---
 # 思考生命周期设计（Think Lifecycle）
+
+> **⚠️ 已废弃（2026-12-29）**：本文描述的 `pkg/think_path` / `think_loop` / `think_round` / `graph_runtime` / `legacy_awaken` / `legacy_settle` / `lifecycle` / `reflex_graph` 已于 commit `03f57681` 整批删除，本文仅作历史留档（写的时候是对的，现在会误导读者）。现行实现见 [Soma 神经中枢：信号通路 · 器官端口 · 三慢通路](<docs/modules/02-Agent运行时/C-知识/Soma 神经中枢：信号通路 · 器官端口 · 三慢通路.md>)。
 
 > 定位：把「Agent 怎么想一次」从散落在 `awakening` / `think_loop` / `consumer` 三处的平铺代码，
 > 收敛为一个**图引擎**：节点 + 边 + 策略随配置组合，一次运行 = 一个独一无二的执行实例。

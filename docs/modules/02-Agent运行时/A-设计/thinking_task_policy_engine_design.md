@@ -3,7 +3,7 @@ kind: 设计决策
 module: 02-Agent运行时
 name: thinking_task_policy_engine_design
 title: Agent 思考运行时 + 策略引擎设计
-status: 现行
+status: 已废弃
 scope:
 - common/src/api/runtime.rs
 - frontend/src/pages/agent
@@ -24,6 +24,8 @@ related:
 > - `src/service/domain/runtime/policy_engine.rs`：策略引擎已重构
 
 # Agent 思考运行时 + 策略引擎设计
+
+> **⚠️ 已废弃（2026-12-29）**：本文描述的 `pkg/think_path` / `think_loop` / `think_round` / `graph_runtime` / `legacy_awaken` / `legacy_settle` / `lifecycle` / `reflex_graph` 已于 commit `03f57681` 整批删除，本文仅作历史留档（写的时候是对的，现在会误导读者）。现行实现见 [Soma 神经中枢：信号通路 · 器官端口 · 三慢通路](<docs/modules/02-Agent运行时/C-知识/Soma 神经中枢：信号通路 · 器官端口 · 三慢通路.md>)。
 
 > 🎯 **本文档定位**：Agent 思考运行时（AgentThinkRuntime）收敛 + 策略引擎组件（pkg/policy/）的整体设计大纲与关键决策思路；设计评审定稿快照，接口细节与宏展开以实际代码为准。
 > 状态：v2.0（2026-08-14 已评审，2026-08-15 整理，2026-08-17 wiki/RAG 互引回填）

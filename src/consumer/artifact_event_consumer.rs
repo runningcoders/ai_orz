@@ -16,7 +16,7 @@ use crate::models::events::ArtifactEvent;
 use crate::models::reflex_artifact::{REFLEX_ARTIFACT_NAME, ReflexArtifactScope};
 use crate::pkg::RequestContext;
 use crate::pkg::aop::{Consumer, Subscription};
-use crate::pkg::reflex::ReflexHost;
+use crate::service::domain::runtime::soma_business::ReflexHost;
 
 pub struct ArtifactEventConsumer;
 

@@ -1,6 +1,6 @@
 //! Agent 运行时出站 DAL——按 Agent 运行时配置构造外部运行时客户端并执行出站调用
 //!
-//! 与 `a2a.rs` / `codex.rs`（数据面派生 Dal）不同，本模块封装
+//! 与 `dao/agent_runtime/external_session.rs`（外部派单出站 DAO）不同，本模块封装
 //! 「Agent 运行时配置 → 出站客户端」的构造 + 调用，供 Domain 层消费：
 //! Producer / Consumer 等组装层不再直捅 `dao/agent_runtime`。
 

@@ -13,6 +13,9 @@
 //! [`with_context_fields`] 是两种轨迹（think / memory）共用的校验内核：
 //! memory trace 没有 project 维度（`MemoryTrace` 不带 project_id），调用方传
 //! `allow_project = false`，否则「只有 project 作用域」的请求会退化成全量查询。
+// 旧思考链路（legacy_awaken / think_loop / settle / 旧反射）尚未删除，本模块的
+// 查询入口已随前端面板下线；这些类型暂留到旧链路整体清理时一并删除。
+#![allow(dead_code)]
 
 use super::think_trace::{MAX_THINK_TRACE_QUERY_LIMIT, ThinkTraceQuery};
 use crate::pkg::request_context::RequestContext;

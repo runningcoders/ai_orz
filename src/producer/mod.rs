@@ -22,7 +22,7 @@ pub async fn init() -> Result<()> {
 
     // 反射快通道：input 网关（同时是路由消费者）+ output 生产者。
     // 同一 input Arc 双身份，与 cron producer 的同构范式一致。
-    let reflex_host = crate::pkg::reflex::ReflexHost::global();
+    let reflex_host = crate::service::domain::runtime::soma_business::ReflexHost::global();
     let reflex_input = Arc::new(reflex::ReflexInputProducer::new(Arc::clone(&reflex_host)));
     aop::registry().register_producer(reflex_input.clone())?;
     aop::registry().register_consumer(reflex_input)?;

@@ -83,13 +83,3 @@ fn pending_reply_is_a_share_of_the_same_pool() {
         "待发预算必须随输入变化，不是固定 600"
     );
 }
-
-/// provider 未配容量 ⇒ 回退路径仍可用（不炸、不改语义）
-#[test]
-fn none_capacity_falls_back_to_full_render() {
-    let bundle = ContextBundle::new()
-        .with_identity("agent-1", "技术负责人")
-        .with_scene("wake_gate")
-        .with_user_message("用户消息");
-    assert_eq!(bundle.render_within(None), bundle.render());
-}

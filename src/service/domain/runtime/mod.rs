@@ -14,15 +14,13 @@ use std::fmt::Debug;
 use std::sync::Arc;
 
 use crate::models::agent::Agent;
-use crate::models::cortex_types::ChatMessage;
 use crate::models::memory::{
     KnowledgePropertyPo, Memory, MemoryCreateParams, MemoryTrace, MemoryTracePosition,
 };
 use crate::models::message::Message;
-use crate::models::prompt_builder::PromptBuilder;
 use crate::pkg::request_context::RequestContext;
 use crate::pkg::tool_tracing::logger::ToolCallLogger;
-use crate::service::dal::agent::{A2aAgentDal, AgentDal, CodexAgentDal};
+use crate::service::dal::agent::{AgentDal, ExternalAgentDal};
 use crate::service::dal::brain::BrainDal;
 use crate::service::dal::lark::LarkCredentialDal;
 use crate::service::dal::mcp_tool::McpToolDal;
@@ -133,15 +131,15 @@ pub trait RuntimeDomain: Send + Sync + Debug {
         project_id_filter: Option<&str>,
     ) -> Vec<(String, crate::pkg::agent_runtime_state::AgentRuntimeInfo)>;
 
-    /// 分页查询轮级思考轨迹（Agent 维度可观测性）
+    /// 分页查询 Soma 运行轨迹（Agent 维度可观测性）
     ///
     /// `agent_id` 缺省时跨 Agent 聚合（对话页多 Agent 列表）；作用域收窄在
-    /// Domain 层统一完成，REST 与神经工具共用（见 `think_trace_query`）。
-    async fn query_think_traces(
+    /// Domain 层统一完成，REST 与神经工具共用（见 `soma_business::trace_query`）。
+    async fn query_soma_traces(
         &self,
         ctx: RequestContext,
-        query: think_trace::ThinkTraceQuery,
-    ) -> Result<common::api::PagedResult<think_trace::ThinkTraceEntry>>;
+        query: soma_business::SomaTraceQuery,
+    ) -> Result<common::api::PagedResult<common::api::SomaTraceListItem>>;
 
     /// 分页查询记忆轨迹（原始思考闭环的 input/output）
     ///
@@ -344,18 +342,13 @@ pub trait RuntimeAwakening: Send + Sync {
 
     /// 唤醒 Agent 并执行一次思考
     ///
+    /// 现在**仅服务外部 Agent 的一次性派单**（组织 prompt → 派单 → 组织响应）；
+    /// 内部 Agent 的唤醒走 Soma 有机体（`soma_business`），传入内部 Agent 会返回
+    /// Internal 错误。
+    ///
     /// 【分层原则】
     /// - 外部传入：Agent、Message、ThinkingOptions（由上层 Domain 加载好传入）
     /// - 内部获取：Memory、工具、技能（Runtime Domain 内部直接访问）
-    ///
-    /// 【流程】
-    /// 1. 读取最近短期记忆
-    /// 2. 收集关联的 Trace ID 列表
-    /// 3. 拼装 Prompt（含 options 中的 project/task 上下文）
-    /// 4. 记录输入 Trace
-    /// 5. 调用模型推理
-    /// 6. 记录输出 Trace
-    /// 7. 返回结果
     async fn awaken(
         &self,
         ctx: RequestContext,
@@ -393,19 +386,6 @@ pub trait RuntimeAwakening: Send + Sync {
         options: &crate::service::domain::runtime::awakening::ThinkingOptions,
         settle_limit: usize,
     ) -> Result<usize>;
-
-    /// 专用输入分析函数：跑一轮 IntentAnalyze 小循环，
-    /// 产出结构化意图理解结果，**不执行任何业务动作**
-    ///
-    /// 典型调用方：awaken 的前置阶段（两阶段唤醒流程）
-    /// 也可复用在：外部消息入站、澄清追问、Agent 间协作消息路由前的理解等
-    async fn analyze_input_intent(
-        &self,
-        ctx: RequestContext,
-        agent: &Agent,
-        message: &Message,
-        options: &crate::service::domain::runtime::awakening::ThinkingOptions,
-    ) -> Result<crate::models::intent_analysis::IntentAnalysis>;
 }
 
 /// 工具执行 trait
@@ -510,9 +490,6 @@ pub trait RuntimeToolExecution: Send + Sync {
 /// 与轮次原文记账。继承 `RuntimeMemory`，复用其搜索、图谱、Trace 写入能力。
 #[async_trait]
 pub(crate) trait RuntimeMemoryContext: RuntimeMemory {
-    /// 基础记忆能力句柄（供需要 `&dyn RuntimeMemory` 的 helper 透传）
-    fn memory(&self) -> &dyn RuntimeMemory;
-
     /// 压缩后下一轮补充的「更早记忆」摘要
     async fn query_past_memories(
         &self,
@@ -520,9 +497,6 @@ pub(crate) trait RuntimeMemoryContext: RuntimeMemory {
         agent_id: &str,
         exclude_id: Option<&str>,
     ) -> Vec<String>;
-
-    /// 沉淀 Prompt 的「近期已沉淀记忆」参考
-    async fn query_settled_reference(&self, ctx: RequestContext, agent_id: &str) -> Vec<String>;
 
     /// 正常唤醒按当前消息 + 前序消息语义召回的短期记忆摘要
     async fn recall_message_memories(
@@ -546,74 +520,9 @@ pub(crate) trait RuntimeMemoryContext: RuntimeMemory {
     ) -> Option<String>;
 }
 
-/// Prompt 装配 trait
-///
-/// 按 Agent 类型选择 Local / Cli / Remote 的 PromptBuilder。
-pub(crate) trait RuntimePrompt: Send + Sync {
-    fn prompt_builder(&self, agent: &Agent) -> Box<dyn PromptBuilder>;
-}
-
-/// 轮级思考循环 trait
-///
-/// 只暴露「跑一次思考循环」这一能力；轮级图与工具执行封装在实现内部。
-#[async_trait]
-pub(crate) trait RuntimeThink: Send + Sync {
-    async fn run_think_loop(
-        &self,
-        params: types::ThinkLoopParams<'_>,
-    ) -> Result<types::ThinkLoopResult>;
-}
-
-/// 上下文压缩 trait
-#[async_trait]
-pub(crate) trait RuntimeCompaction: Send + Sync {
-    #[allow(clippy::too_many_arguments)]
-    async fn compact_context(
-        &self,
-        ctx: RequestContext,
-        work_messages: &[ChatMessage],
-        agent: &Agent,
-        parent_trace_id: &str,
-        trace_ids: &[String],
-        mode: compaction::CompactMode,
-        strength_slot: &crate::service::domain::runtime::thinking_strength::StrengthSlot,
-    ) -> Result<compaction::CompactOutcome>;
-}
-
-/// 意图分析 trait
-#[async_trait]
-pub(crate) trait RuntimeIntent: Send + Sync {
-    async fn analyze_input_intent_inner(
-        &self,
-        ctx: RequestContext,
-        agent: &Agent,
-        message: &Message,
-        options: &types::ThinkingOptions,
-        trace_id: &str,
-        extra: intent_analyze::IntentPhaseInput<'_>,
-    ) -> Result<intent_analyze::IntentOutcome>;
-}
-
-/// 中止收尾 trait
-#[async_trait]
-pub(crate) trait RuntimeAbort: Send + Sync {
-    async fn finalize_abort(
-        &self,
-        params: abort_summary::AbortFinalizeParams<'_>,
-    ) -> abort_summary::AbortOutcome;
-}
-
-impl RuntimePrompt for RuntimeDomainImpl {
-    fn prompt_builder(&self, agent: &Agent) -> Box<dyn PromptBuilder> {
-        RuntimeDomainImpl::prompt_builder(self, agent)
-    }
-}
-
 // ==================== 子模块  ====================
 // 注意：子模块必须在 trait 定义之后导入，这样子模块才能看到这些 trait
 
-// abort_summary 需要 pub(crate)：其中的 ABORT_NOTICE_FIELD 由 consumer 侧读取
-pub(crate) mod abort_summary;
 pub mod awakening;
 // busy_guard 需要 pub：消费侧（消息 / 沉淀消费者）在「自己抢占 Agent」后
 // 必须挂一个 RAII 兜底释放，否则中途 ? 提早返回会把 Agent 永久留在 Busy/Resting
@@ -623,18 +532,8 @@ pub mod busy_guard;
 pub mod cancel;
 // 取消提示消息：consolidate 的 EXIT_CANCELLED 分支用它拼文案 + 发 Agent→User 消息
 pub(crate) mod cancel_notice;
-// 思考图观测者：pkg 引擎 → AOP 事件的唯一桥接点（供三条 runner 复用）
-pub(crate) mod focus_graph;
-// ── run 级句柄家族：图前由调用方构造、图内写、图后读（所有权显式，非进程级表）──
-//   `ThinkLoopProgress` / `WakeUsage` → `types.rs`（属入参契约，四个场景通用）
-//   `InboxState`                      → `inbox.rs`（三挂点 + 独立设计文档）
-//   `RoundCollected`                  → 下方 `collected.rs`（业务产出的品类挂载点）
-// 分文件与否**不按「是不是同一族」**，按「是否需要独立契约 / 是否会持续长胖」；
-// 四者都不提供按 run_id 索引的全局访问，读者一律由创建者显式转交。
-// ⚠️ 同目录 `think_trace::TraceSink` **不属于**本族：它写穿落盘、图后不读回，
-// 归属判据见 runtime_data_bus_design.md 的四格表。
 pub(crate) mod collected;
-// 小脑上下文组织器（笔④）：state 分块正文的唯一装配点，`pub(crate)` 供 legacy_awaken 侧接入
+// 小脑上下文组织器（笔④）：state 分块正文的唯一装配点
 pub(crate) mod cerebellum_context;
 pub(crate) mod chain_reply;
 // token 估算/截断与份额表都是**跨层共用**的纯文本工具（DAL 的 prompt 组装、
@@ -642,22 +541,11 @@ pub(crate) mod chain_reply;
 // `pkg::tokens`（estimate_tokens / truncate_to_tokens）、`pkg::text_budget`（份额表）。
 // 本模块只保留压缩流程本身（拆分点、分流策略），不再自持算法。
 pub(crate) mod compaction;
-mod graph_runtime;
-mod inbox;
-mod inbox_intent_shift;
-mod inbox_relevance;
-mod intent_analyze;
-mod thinking_strength;
-// `pub(crate)`：尚未接入调用方，先作为内部可用的**影子链路**存在；
-// 影子对比通过后再决定是否抬为对外入口。
-pub(crate) mod legacy_awaken;
-// 沉淀链路与 awaken 共用同一套图引擎（`pkg::think_path`），单向依赖
-pub(crate) mod legacy_settle;
-// 思考生命周期协议：`AgentLifecycle` 钩子 + `TurnRunner` 模板，标准唤醒 / 反射旁路
-// 作为默认实现接入。上层仍走各自入口，公开签名不变。
-mod lifecycle;
+mod external_dispatch;
+mod external_workspace;
 mod memory;
 mod memory_trace_query;
+mod thinking_strength;
 // 运行模式切换（正交状态位，不在这里装配常驻反射会话）
 pub mod mode;
 mod relevance_gate;
@@ -670,21 +558,17 @@ pub(crate) mod reflex_publish;
 mod reflex_context_pack;
 // Reflex 增量收件箱：以触发消息为锚点、按游标从 messages 表拉增量指导
 mod reflex_decision;
-mod reflex_inbox;
-// 反射旁路大脑：Reflex 场景的一次唤醒（与 awakening/legacy_settle 平级的编排），
-// 复用同一套思考底座，只换场景词与产物落盘。
-pub(crate) mod reflex_graph;
 mod reflex_guidance;
+mod reflex_inbox;
 // 语音打断接线（V4）：内容面走消息、控制面走自建入口直连 cancel hook。
 // ⚠️ 这一行是**新增模块声明**，不是对既有 runtime 逻辑的改动（W6 回报口径）。
 // 取 `pub` 而非 `mod`：入站入口（控制帧解码 + 分发）由 Adapter 层持有调用，
 // 与 `awakening` / `cancel` / `mode` 同为对外入口形态。
 pub mod reflex_audio_bridge;
-mod think_loop;
-// think_loop 退出裁决的动态脚本实现（已切生产；旧 policy_set! 仅测试影子对照）
-mod think_loop_policy_rules;
-// 轮级环图：think → dispatch → evaluate，由 think_loop 驱动（单向依赖）
-mod think_round;
+// 新人体系统（Soma）：脊柱中枢 + 器官端口（显式注册），常规唤醒 / 沉淀 / 反射旁路
+// 三条慢通路均经 Soma 信号与处理器承载。
+pub mod soma;
+pub mod soma_business;
 // 思考轨迹的格式与落盘（写穿 `TraceSink` + 查询 + 合并）。归 runtime 而非 `pkg`：
 // 轨迹 schema（run/round/cerebellum/close）是 Agent 运行时的领域模型，
 // `pkg::jsonl` 只提供通用通道；`think_trace_query` 在本域内做查询作用域校验。
@@ -696,8 +580,6 @@ mod types;
 
 #[cfg(test)]
 mod cancel_test;
-#[cfg(test)]
-mod cerebellum_log_tests;
 #[cfg(test)]
 #[path = "reflex_audio_bridge_tests.rs"]
 mod reflex_audio_bridge_tests;
@@ -719,7 +601,7 @@ pub(crate) use tool_call_query::status_from_dto;
 /// Runtime Domain 实现
 ///
 /// 聚合所有运行时子功能实现
-/// ⚠️ `pub(crate)` 而非私有：`legacy_awaken` 编排要调用 `impl` 级方法
+/// ⚠️ `pub(crate)` 而非私有：旧链路编排（`legacy_settle` / `reflex_graph`）要调用 `impl` 级方法
 ///（`run_think_loop` / `query_past_memories`），必须能指名具体类型。
 /// 对外仍然只有 `RuntimeDomain` trait —— `domain()` 返回的是 trait object。
 pub(crate) struct RuntimeDomainImpl {
@@ -727,10 +609,8 @@ pub(crate) struct RuntimeDomainImpl {
     tool_dal: Arc<dyn ToolDal>,
     mcp_tool_dal: Arc<dyn McpToolDal + Send + Sync>,
     agent_dal: Arc<dyn AgentDal>,
-    /// CLI 类型外部 Agent Dal（提供 CliPromptBuilder）
-    codex_agent_dal: Arc<CodexAgentDal>,
-    /// A2A 远程类型外部 Agent Dal（提供 RemotePromptBuilder）
-    a2a_agent_dal: Arc<A2aAgentDal>,
+    /// 外部 Agent Dal（统一派单会话 + 外包任务书 Builder）
+    external_agent_dal: Arc<ExternalAgentDal>,
     tool_call_logger: Arc<ToolCallLogger>,
     /// 用户 DAL（工具凭据编排取数：find_default_credential 生产路由，D17）
     user_dal: Arc<dyn UserDal + Send + Sync>,
@@ -749,8 +629,7 @@ impl std::fmt::Debug for RuntimeDomainImpl {
             .field("tool_dal", &"<ToolDal>")
             .field("mcp_tool_dal", &"<McpToolDal>")
             .field("agent_dal", &"<AgentDal>")
-            .field("codex_agent_dal", &"<CodexAgentDal>")
-            .field("a2a_agent_dal", &"<A2aAgentDal>")
+            .field("external_agent_dal", &"<ExternalAgentDal>")
             .field("tool_call_logger", &"<ToolCallLogger>")
             .field("user_dal", &"<UserDal>")
             .field("lark_credentials", &"<LarkCredentialDal>")
@@ -767,8 +646,7 @@ impl Clone for RuntimeDomainImpl {
             tool_dal: self.tool_dal.clone(),
             mcp_tool_dal: self.mcp_tool_dal.clone(),
             agent_dal: self.agent_dal.clone(),
-            codex_agent_dal: self.codex_agent_dal.clone(),
-            a2a_agent_dal: self.a2a_agent_dal.clone(),
+            external_agent_dal: self.external_agent_dal.clone(),
             tool_call_logger: self.tool_call_logger.clone(),
             user_dal: self.user_dal.clone(),
             lark_credentials: self.lark_credentials.clone(),
@@ -779,17 +657,25 @@ impl Clone for RuntimeDomainImpl {
 }
 
 impl RuntimeDomainImpl {
+    /// 外部 Agent 派单入口（不经 Brain 链路）
+    pub(crate) fn external_agent_dal(&self) -> &ExternalAgentDal {
+        &self.external_agent_dal
+    }
+
+    /// 记忆 DAL 引用（外包派单装配记忆与知识上下文）
+    pub(crate) fn memory_dal(&self) -> &dyn crate::service::dal::memory::MemoryDal {
+        &*self.memory_dal
+    }
+
     fn new(brain_dal: Arc<dyn BrainDal>) -> Self {
         let agent_dal = crate::service::dal::agent::dal();
-        let codex_agent_dal = Arc::new(CodexAgentDal::new(agent_dal.clone()));
-        let a2a_agent_dal = Arc::new(A2aAgentDal::new(agent_dal.clone()));
+        let external_agent_dal = Arc::new(ExternalAgentDal::new(agent_dal.clone()));
         Self {
             brain_dal,
             tool_dal: crate::service::dal::tool::dal(),
             mcp_tool_dal: crate::service::dal::mcp_tool::dal(),
             agent_dal,
-            codex_agent_dal,
-            a2a_agent_dal,
+            external_agent_dal,
             tool_call_logger: Arc::new(ToolCallLogger::get().clone()),
             user_dal: crate::service::dal::user::dal(),
             lark_credentials: crate::service::dal::lark::dal(),
@@ -810,15 +696,13 @@ impl RuntimeDomainImpl {
         user_dal: Arc<dyn UserDal + Send + Sync>,
         lark_credentials: Arc<dyn LarkCredentialDal + Send + Sync>,
     ) -> Self {
-        let codex_agent_dal = Arc::new(CodexAgentDal::new(agent_dal.clone()));
-        let a2a_agent_dal = Arc::new(A2aAgentDal::new(agent_dal.clone()));
+        let external_agent_dal = Arc::new(ExternalAgentDal::new(agent_dal.clone()));
         Self {
             brain_dal,
             tool_dal,
             mcp_tool_dal,
             agent_dal,
-            codex_agent_dal,
-            a2a_agent_dal,
+            external_agent_dal,
             tool_call_logger: Arc::new(ToolCallLogger::get().clone()),
             user_dal,
             lark_credentials,
@@ -837,15 +721,13 @@ impl RuntimeDomainImpl {
         user_dal: Arc<dyn UserDal + Send + Sync>,
         lark_credentials: Arc<dyn LarkCredentialDal + Send + Sync>,
     ) -> Self {
-        let codex_agent_dal = Arc::new(CodexAgentDal::new(agent_dal.clone()));
-        let a2a_agent_dal = Arc::new(A2aAgentDal::new(agent_dal.clone()));
+        let external_agent_dal = Arc::new(ExternalAgentDal::new(agent_dal.clone()));
         Self {
             brain_dal,
             tool_dal,
             mcp_tool_dal,
             agent_dal,
-            codex_agent_dal,
-            a2a_agent_dal,
+            external_agent_dal,
             tool_call_logger,
             user_dal,
             lark_credentials,
@@ -872,8 +754,7 @@ impl RuntimeDomainImpl {
     /// 工厂方法：awakening 组装 prompt 时调用此方法获取 builder。
     /// 三种 Agent 类型都通过各自 Dal 的 prompt_builder() 方法获取，保持对齐：
     /// Local → AgentDal.prompt_builder() → DefaultPromptBuilder
-    /// Cli   → CodexAgentDal.prompt_builder() → CliPromptBuilder（未来实现）
-    /// Remote → A2aAgentDal.prompt_builder() → RemotePromptBuilder（未来实现）
+    /// Cli / Remote → ExternalAgentDal.prompt_builder() → ExternalPromptBuilder（外包模式）
     fn prompt_builder(
         &self,
         agent: &Agent,
@@ -882,8 +763,7 @@ impl RuntimeDomainImpl {
         let mut builder: Box<dyn crate::models::prompt_builder::PromptBuilder> = match agent.po.kind
         {
             AgentKind::Local => self.agent_dal.prompt_builder(),
-            AgentKind::Cli => self.codex_agent_dal.prompt_builder(),
-            AgentKind::Remote => self.a2a_agent_dal.prompt_builder(),
+            AgentKind::Cli | AgentKind::Remote => self.external_agent_dal.prompt_builder(),
         };
         // 上下文容量在**唯一 builder 生产点**注入：所有场景（intent / awaken /
         // C 路径 / settle）都从这里拿 builder，装配点无需各自记得注入 —— 漏一处
@@ -969,7 +849,7 @@ impl RuntimeDomain for RuntimeDomainImpl {
                 project_id: project_id.to_string(),
                 task_id: task_id.to_string(),
             };
-            crate::pkg::reflex::ReflexHost::global()
+            crate::service::domain::runtime::soma_business::ReflexHost::global()
                 .refresh_artifact_scoped(&ctx, agent_id, &scope)
                 .await;
         }
@@ -993,13 +873,13 @@ impl RuntimeDomain for RuntimeDomainImpl {
         )
     }
 
-    async fn query_think_traces(
+    async fn query_soma_traces(
         &self,
         ctx: RequestContext,
-        query: think_trace::ThinkTraceQuery,
-    ) -> Result<common::api::PagedResult<think_trace::ThinkTraceEntry>> {
-        let query = think_trace_query::with_context_scope(ctx, query)?;
-        Ok(think_trace::query(query)?)
+        query: soma_business::SomaTraceQuery,
+    ) -> Result<common::api::PagedResult<common::api::SomaTraceListItem>> {
+        let query = soma_business::trace_query::with_context_scope(ctx, query)?;
+        Ok(soma_business::trace_query::query(query)?)
     }
 
     async fn query_memory_traces(
@@ -1043,6 +923,14 @@ static RUNTIME_DOMAIN: OnceLock<Arc<RuntimeDomainImpl>> = OnceLock::new();
 /// 获取 Runtime Domain 单例
 pub fn domain() -> Arc<dyn RuntimeDomain> {
     RUNTIME_DOMAIN.get().cloned().unwrap()
+}
+
+/// 获取 Runtime Domain 具体实现（供有机体装配直接绑定端口实现）
+pub(crate) fn domain_impl() -> Arc<RuntimeDomainImpl> {
+    RUNTIME_DOMAIN
+        .get()
+        .cloned()
+        .expect("Runtime Domain 未初始化")
 }
 
 /// 创建新的 Runtime Domain 实例（用于测试，每次测试创建独立实例保证隔离）
@@ -1102,7 +990,7 @@ pub fn init() {
     // 构造时注入具体 impl，bridge 直连 reflex_guidance 实现，不经 RuntimeAwakening 门面。
     let bridge = Arc::new(reflex_brain::ReflexBridgeImpl::new(runtime_domain.clone()));
     let decision = Arc::new(reflex_decision::ReflexDecisionImpl::new(runtime_domain));
-    let host = crate::pkg::reflex::ReflexHost::global();
+    let host = crate::service::domain::runtime::soma_business::ReflexHost::global();
     host.bind_brain_hook(bridge.clone());
     host.bind_artifact_store(bridge);
     host.bind_decision_hook(decision.clone());
@@ -1111,6 +999,7 @@ pub fn init() {
     // 从 `pkg::init_all` 迁来：pkg 是底层，不该反向依赖 domain。
     if let Some(config) = crate::config::try_get() {
         think_trace::init(config.base_data_path());
+        soma_business::init_trace(config.base_data_path());
     }
 }
 

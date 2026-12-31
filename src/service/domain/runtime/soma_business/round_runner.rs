@@ -1,0 +1,220 @@
+//! 慢通路共享轮次内核：一次流式模型调用 + 轮次动作投影 + 工具调用消息回填
+//!
+//! 常规思考、沉睡沉淀、反射旁路大脑三条慢通路共用同一份轮次语义：
+//! - 调 [`ThinkBrain::stream`]，流式增量经中枢 `ThinkDelta` 动作实时投出；
+//! - 终态经 `ThinkRound` 动作投影（轨迹 / 运行态 / AOP 监控同口径）；
+//! - 工具调用轮把推理项与助手消息回填到对话，再把工具调用清单交给会话，
+//!   由会话通过中枢 `ToolPort` 派发并等待回执；
+//! - 最终答复轮回填助手正文，由会话决定交付方式（回复 / 结果 / 归档）。
+
+use crate::models::cortex_types::{
+    ChatMessage, ModelCallOptions, ThinkResult, TokenUsage, ToolCallRequest, ToolDescriptor,
+};
+use crate::service::domain::runtime::soma::{CancelToken, RunContext, SomaRun};
+use crate::service::domain::runtime::soma_business::{
+    OrganismAction, OrganismSignal, ThinkBrain, ThinkDelta, ThinkError, ThinkRequest,
+};
+use common::error::Result;
+
+/// 一轮模型调用的走向
+pub(crate) enum RoundTurn {
+    /// 最终答复（正文已回填对话）
+    Final { content: String },
+    /// 需要派发的工具调用（助手消息已回填对话，等待会话派发并收集回执）
+    ToolCalls { tool_calls: Vec<ToolCallRequest> },
+    /// 被取消
+    Cancelled,
+    /// 模型调用失败
+    Failed(String),
+}
+
+/// 一轮调用的结果 + 用量
+pub(crate) struct RoundStep {
+    pub turn: RoundTurn,
+    /// 本轮输入 token（上下文溢出判定口径）
+    pub input_tokens: u64,
+}
+
+/// 执行一轮流式模型调用
+///
+/// `round` 是本 Run 内 0 基轮次编号（用于轮次投影）。若取消令牌已翻位，直接返回
+/// [`RoundTurn::Cancelled`]；调用期间被取消同样归为取消，不再产出色块副作用之外的
+/// 轮次动作。
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_round(
+    brain: &dyn ThinkBrain,
+    options: &ModelCallOptions,
+    tools: Vec<ToolDescriptor>,
+    cx: &RunContext<OrganismSignal, OrganismAction>,
+    run: &SomaRun,
+    messages: &mut Vec<ChatMessage>,
+    round: usize,
+    cancel: &CancelToken,
+) -> Result<RoundStep> {
+    if cancel.is_cancelled() {
+        return Ok(RoundStep {
+            turn: RoundTurn::Cancelled,
+            input_tokens: 0,
+        });
+    }
+    let request = ThinkRequest {
+        messages: messages.clone(),
+        tools,
+        options: options.clone(),
+    };
+    let reasoning_acc = std::sync::Mutex::new(String::new());
+    let round_started = std::time::Instant::now();
+    let result = {
+        let on_delta = |delta: ThinkDelta| {
+            if !delta.reasoning.is_empty()
+                && let Ok(mut acc) = reasoning_acc.lock()
+            {
+                acc.push_str(&delta.reasoning);
+            }
+            let action = OrganismAction::ThinkDelta {
+                content: delta.content,
+                reasoning: delta.reasoning,
+            };
+            if let Err(e) = cx.emit_action(action) {
+                crate::log_warn!(&run.ctx, "soma.think", error = %e, "思考增量投递失败");
+            }
+        };
+        brain.stream(run, request, &on_delta, cancel.clone()).await
+    };
+    if cancel.is_cancelled() {
+        return Ok(RoundStep {
+            turn: RoundTurn::Cancelled,
+            input_tokens: 0,
+        });
+    }
+    let streamed_reasoning = match reasoning_acc.into_inner() {
+        Ok(text) => text,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let reasoning = match &result {
+        Ok(result) => {
+            let summaries = reasoning_summaries(result);
+            if summaries.is_empty() {
+                streamed_reasoning
+            } else {
+                summaries.join("\n")
+            }
+        }
+        Err(_) => streamed_reasoning,
+    };
+    let thinking_intensity = options.thinking_intensity.map(|v| v.score());
+    let duration_ms = round_started.elapsed().as_millis() as u64;
+    let usage = match &result {
+        Ok(ok) => ok.usage().clone(),
+        Err(_) => TokenUsage::default(),
+    };
+    let input_tokens = usage.input_tokens;
+    match result {
+        Err(ThinkError::Cancelled) => Ok(RoundStep {
+            turn: RoundTurn::Cancelled,
+            input_tokens: 0,
+        }),
+        Err(ThinkError::Failed(reason)) => Ok(RoundStep {
+            turn: RoundTurn::Failed(reason),
+            input_tokens: 0,
+        }),
+        Ok(ThinkResult::Final { content, .. }) => {
+            emit_round(
+                cx,
+                round,
+                reasoning,
+                &content,
+                thinking_intensity,
+                0,
+                usage,
+                duration_ms,
+            )?;
+            push_assistant(messages, &content);
+            Ok(RoundStep {
+                turn: RoundTurn::Final { content },
+                input_tokens,
+            })
+        }
+        Ok(ThinkResult::ToolCall {
+            content,
+            tool_calls,
+            reasoning_items,
+            ..
+        }) => {
+            let round_content = content.clone().unwrap_or_default();
+            let tool_call_count = tool_calls.len();
+            emit_round(
+                cx,
+                round,
+                reasoning,
+                &round_content,
+                thinking_intensity,
+                tool_call_count,
+                usage,
+                duration_ms,
+            )?;
+            if tool_calls.is_empty() {
+                push_assistant(messages, &round_content);
+                return Ok(RoundStep {
+                    turn: RoundTurn::Final {
+                        content: round_content,
+                    },
+                    input_tokens,
+                });
+            }
+            // Responses 协议：推理项必须原样回传下一轮，顺序在助手消息之前
+            for item in reasoning_items {
+                messages.push(ChatMessage::reasoning(item));
+            }
+            messages.push(ChatMessage::Assistant {
+                content: content.filter(|c| !c.trim().is_empty()),
+                tool_calls: Some(tool_calls.clone()),
+            });
+            Ok(RoundStep {
+                turn: RoundTurn::ToolCalls { tool_calls },
+                input_tokens,
+            })
+        }
+    }
+}
+
+/// 最终答复正文回填对话（空正文不落一条空助手消息）
+fn push_assistant(messages: &mut Vec<ChatMessage>, content: &str) {
+    if !content.trim().is_empty() {
+        messages.push(ChatMessage::assistant(content));
+    }
+}
+
+/// 发出一条轮次级思考输出动作（投影效应器据此发布 AOP 事件）
+#[allow(clippy::too_many_arguments)]
+fn emit_round(
+    cx: &RunContext<OrganismSignal, OrganismAction>,
+    round: usize,
+    reasoning: String,
+    content: &str,
+    thinking_intensity: Option<u8>,
+    tool_call_count: usize,
+    usage: TokenUsage,
+    duration_ms: u64,
+) -> Result<()> {
+    cx.emit_action(OrganismAction::ThinkRound {
+        round,
+        reasoning,
+        content: content.to_string(),
+        thinking_intensity,
+        tool_call_count,
+        usage,
+        duration_ms,
+    })
+}
+
+/// 提取模型返回的可读推理摘要（`encrypted_content` 绝不进入投影/轨迹）
+fn reasoning_summaries(result: &ThinkResult) -> Vec<String> {
+    result
+        .reasoning_items()
+        .iter()
+        .flat_map(|item| item.summary.iter())
+        .filter(|summary| !summary.is_empty())
+        .cloned()
+        .collect()
+}

@@ -2,8 +2,8 @@
   "generated_by": "tools/wiki_index.py",
   "schema": 1,
   "note": "机器可读知识库索引，由 `make wiki-index` 重建，请勿手工编辑。path 相对 docs/modules/；status 只从文档显式信号推导，未标注表示需人工确认。",
-  "total": 689,
-  "total_bytes": 14667385,
+  "total": 690,
+  "total_bytes": 14693660,
   "modules": [
     {
       "id": "00-总览与架构",
@@ -123,7 +123,7 @@
           "path": "00-总览与架构/C-知识/Runtime 领域编排.md",
           "name": "Runtime 领域编排",
           "title": "Runtime 领域编排",
-          "bytes": 39586
+          "bytes": 40144
         },
         {
           "tier": "C-知识",
@@ -193,7 +193,7 @@
           "path": "00-总览与架构/C-知识/思维轨迹架构.md",
           "name": "思维轨迹架构",
           "title": "思维轨迹架构",
-          "bytes": 5435
+          "bytes": 5993
         },
         {
           "tier": "C-知识",
@@ -263,7 +263,7 @@
           "path": "00-总览与架构/C-知识/统一工具调用架构.md",
           "name": "统一工具调用架构",
           "title": "统一工具调用架构",
-          "bytes": 24008
+          "bytes": 24566
         },
         {
           "tier": "C-知识",
@@ -689,9 +689,9 @@
       "counts": {
         "A-设计": 13,
         "B-落地方案": 18,
-        "C-知识": 19
+        "C-知识": 20
       },
-      "total": 50,
+      "total": 51,
       "docs": [
         {
           "tier": "A-设计",
@@ -729,8 +729,8 @@
           "path": "02-Agent运行时/A-设计/inbox_poll_and_intent_revision_design.md",
           "name": "inbox_poll_and_intent_revision_design",
           "title": "思考循环中的新输入收集与意图回退设计（可中断唤醒）",
-          "bytes": 30521,
-          "status": "现行",
+          "bytes": 31030,
+          "status": "已废弃",
           "scope": [
             "src/service/domain/runtime/inbox.rs",
             "src/service/domain/runtime/legacy_awaken/blueprint.rs",
@@ -914,8 +914,8 @@
           "path": "02-Agent运行时/A-设计/think_lifecycle_design.md",
           "name": "think_lifecycle_design",
           "title": "思考生命周期设计（Think Lifecycle）",
-          "bytes": 43584,
-          "status": "现行",
+          "bytes": 44093,
+          "status": "已废弃",
           "scope": [
             "src/pkg/think_path/",
             "src/service/domain/runtime/",
@@ -928,8 +928,8 @@
           "path": "02-Agent运行时/A-设计/thinking_graph_engine_design.md",
           "name": "thinking_graph_engine_design",
           "title": "思考图引擎改造设计（Awaken 主思考路径节点化）",
-          "bytes": 10531,
-          "status": "落地中",
+          "bytes": 11037,
+          "status": "已废弃",
           "scope": [],
           "related": []
         },
@@ -938,8 +938,8 @@
           "path": "02-Agent运行时/A-设计/thinking_task_policy_engine_design.md",
           "name": "thinking_task_policy_engine_design",
           "title": "Agent 思考运行时 + 策略引擎设计",
-          "bytes": 47942,
-          "status": "现行",
+          "bytes": 48451,
+          "status": "已废弃",
           "scope": [
             "common/src/api/runtime.rs",
             "frontend/src/pages/agent",
@@ -993,8 +993,8 @@
           "path": "02-Agent运行时/B-落地方案/Agent Loop Alignment + AOP Sync Hooks（执行蓝图）.md",
           "name": "Agent Loop Alignment + AOP Sync Hooks（执行蓝图）",
           "title": "Agent Loop Alignment + AOP Sync Hooks Implementation Plan",
-          "bytes": 62565,
-          "status": "已完成",
+          "bytes": 63071,
+          "status": "已废弃",
           "scope": [],
           "related": []
         },
@@ -1112,8 +1112,8 @@
           "path": "02-Agent运行时/B-落地方案/思考图引擎改造.md",
           "name": "思考图引擎改造",
           "title": "思考图引擎改造实施计划",
-          "bytes": 35447,
-          "status": "进行中",
+          "bytes": 35953,
+          "status": "已废弃",
           "scope": [],
           "related": []
         },
@@ -1142,8 +1142,8 @@
           "path": "02-Agent运行时/B-落地方案/策略引擎 + AgentThinkRuntime（执行蓝图）.md",
           "name": "策略引擎 + AgentThinkRuntime（执行蓝图）",
           "title": "策略引擎 + AgentThinkRuntime Implementation Plan",
-          "bytes": 37226,
-          "status": "已完成",
+          "bytes": 37732,
+          "status": "已废弃",
           "scope": [],
           "related": []
         },
@@ -1153,7 +1153,7 @@
           "name": "策略引擎与思考运行时策略增强",
           "title": "策略引擎与思考运行时策略增强",
           "bytes": 14329,
-          "status": "已完成",
+          "status": "已废弃",
           "scope": [],
           "related": []
         },
@@ -1196,7 +1196,7 @@
           "path": "02-Agent运行时/C-知识/Agent 思考运行时 AgentThinkRuntime：挂载清理取消与每轮快照上报/Agent 思考运行时 AgentThinkRuntime：挂载清理取消与每轮快照上报.md",
           "name": "Agent 思考运行时 AgentThinkRuntime：挂载清理取消与每轮快照上报",
           "title": "Agent 思考运行时 AgentThinkRuntime：挂载清理取消与每轮快照上报",
-          "bytes": 9567
+          "bytes": 10125
         },
         {
           "tier": "C-知识",
@@ -1224,7 +1224,14 @@
           "path": "02-Agent运行时/C-知识/Intent 感知两阶段唤醒：IntentAnalyze Phase1 七字段意图分析 + 6 级 JSON 降级兜底 + Awaken Phase2 正式执行串联/Intent 感知两阶段唤醒：IntentAnalyze Phase1 七字段意图分析 + 6 级 JSON 降级兜底 + Awaken Phase2 正式执行串联.md",
           "name": "Intent 感知两阶段唤醒：IntentAnalyze Phase1 七字段意图分析 + 6 级 JSON 降级兜底 + Awaken Phase2 正式执行串联",
           "title": "Intent 感知两阶段唤醒：IntentAnalyze Phase1 七字段意图分析 + 6 级 JSON 降级兜底 + Awaken Phase2",
-          "bytes": 28290
+          "bytes": 28848
+        },
+        {
+          "tier": "C-知识",
+          "path": "02-Agent运行时/C-知识/Soma 神经中枢：信号通路 · 器官端口 · 三慢通路.md",
+          "name": "Soma 神经中枢：信号通路 · 器官端口 · 三慢通路",
+          "title": "Soma 神经中枢：信号通路 · 器官端口 · 三慢通路",
+          "bytes": 11930
         },
         {
           "tier": "C-知识",
@@ -1245,7 +1252,7 @@
           "path": "02-Agent运行时/C-知识/小脑快判断（System One）.md",
           "name": "小脑快判断（System One）",
           "title": "小脑快判断（System One）",
-          "bytes": 63950
+          "bytes": 64508
         },
         {
           "tier": "C-知识",
@@ -1280,14 +1287,14 @@
           "path": "02-Agent运行时/C-知识/策略引擎与 Shell 拦截层.md",
           "name": "策略引擎与 Shell 拦截层",
           "title": "策略引擎与 Shell 拦截层",
-          "bytes": 42103
+          "bytes": 42661
         },
         {
           "tier": "C-知识",
           "path": "02-Agent运行时/C-知识/策略引擎：Policy trait + PolicyGroup 嵌套组合 + policy_set! 宏声明式写法 + PolicyAction 动作上浮 + Shell 拦截层/策略引擎：Policy trait + PolicyGroup 嵌套组合 + policy_set! 宏声明式写法 + PolicyAction 动作上浮 + Shell 拦截层.md",
           "name": "策略引擎：Policy trait + PolicyGroup 嵌套组合 + policy_set! 宏声明式写法 + PolicyAction 动作上浮 + Shell 拦截层",
           "title": "策略引擎：Policy trait + PolicyGroup 嵌套组合 + policy_set! 宏声明式写法 + PolicyAction 动作上浮 + Shell 拦截层 + PolicyAction 动作上浮 + Shell 拦截层",
-          "bytes": 17139
+          "bytes": 17697
         },
         {
           "tier": "C-知识",
@@ -1308,7 +1315,7 @@
           "path": "02-Agent运行时/C-知识/运行时领域.md",
           "name": "运行时领域",
           "title": "运行时领域",
-          "bytes": 64282
+          "bytes": 65590
         }
       ]
     },
@@ -2270,14 +2277,14 @@
           "path": "05-任务与项目/C-知识/Agent 维度统计.md",
           "name": "Agent 维度统计",
           "title": "Agent 维度统计",
-          "bytes": 16573
+          "bytes": 17131
         },
         {
           "tier": "C-知识",
           "path": "05-任务与项目/C-知识/AgentRuntimeInfo 三态状态机 + BusyGuard RAII：Idle Busy Resting 转换 + task_id project_id 业务上下文透视/AgentRuntimeInfo 三态状态机 + BusyGuard RAII：Idle Busy Resting 转换 + task_id project_id 业务上下文透视.md",
           "name": "AgentRuntimeInfo 三态状态机 + BusyGuard RAII：Idle Busy Resting 转换 + task_id project_id 业务上下文透视",
           "title": "AgentRuntimeInfo 三态状态机 + BusyGuard RAII：Idle Busy Resting 转换 + task_id project_id 业务上下文透视",
-          "bytes": 28372
+          "bytes": 28930
         },
         {
           "tier": "C-知识",
@@ -4042,7 +4049,7 @@
           "path": "09-统计与监控/C-知识/统计与监控.md",
           "name": "统计与监控",
           "title": "统计与监控",
-          "bytes": 25399
+          "bytes": 25957
         },
         {
           "tier": "C-知识",
@@ -4166,7 +4173,7 @@
           "path": "10-异步基建(AOP)/C-知识/Agent 循环消费者.md",
           "name": "Agent 循环消费者",
           "title": "Agent 循环消费者（代码落地层）",
-          "bytes": 18847
+          "bytes": 19405
         },
         {
           "tier": "C-知识",
@@ -4278,14 +4285,14 @@
           "path": "10-异步基建(AOP)/C-知识/工具执行消费者.md",
           "name": "工具执行消费者",
           "title": "工具执行消费者",
-          "bytes": 18661
+          "bytes": 19219
         },
         {
           "tier": "C-知识",
           "path": "10-异步基建(AOP)/C-知识/思考退出原因 exit_reason 统计与 ThinkRoundEvent AOP 事件链路/思考退出原因 exit_reason 统计与 ThinkRoundEvent AOP 事件链路.md",
           "name": "思考退出原因 exit_reason 统计与 ThinkRoundEvent AOP 事件链路",
           "title": "思考退出原因 exit_reason 统计与 ThinkRoundEvent AOP 事件链路",
-          "bytes": 7340
+          "bytes": 7898
         },
         {
           "tier": "C-知识",
@@ -4355,7 +4362,7 @@
           "path": "10-异步基建(AOP)/C-知识/监控与统计集成.md",
           "name": "监控与统计集成",
           "title": "监控与统计集成",
-          "bytes": 21542
+          "bytes": 22100
         },
         {
           "tier": "C-知识",
@@ -5299,7 +5306,7 @@
           "path": "12-基础设施与部署/C-知识/Agent 循环消费者.md",
           "name": "Agent 循环消费者",
           "title": "Agent 循环消费者（框架层）",
-          "bytes": 14369
+          "bytes": 14927
         },
         {
           "tier": "C-知识",
@@ -5565,7 +5572,7 @@
           "path": "12-基础设施与部署/C-知识/思考轮次统计消费者.md",
           "name": "思考轮次统计消费者",
           "title": "思考轮次统计消费者",
-          "bytes": 17703
+          "bytes": 18261
         },
         {
           "tier": "C-知识",

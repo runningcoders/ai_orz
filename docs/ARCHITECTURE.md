@@ -16,12 +16,12 @@
 > - [docs/modules/](./modules/) — 15 个能力域知识库，字段级实现细节以 modules/源文件为准
 > - [docs/diagrams/ai-orz-architecture.html](docs/diagrams/ai-orz-architecture.html) — 容器级架构总图（模块清单 + 专题子图索引）
 > - [docs/diagrams/ai-orz-ontology.html](docs/diagrams/ai-orz-ontology.html) — 本体子系统专题图
-> - [docs/diagrams/ai-orz-think-path.html](docs/diagrams/ai-orz-think-path.html) — 思维轨迹 / 思考图专题图（含 awaken 思考强度改由意图识别直出；取消思考只抢占等待 + 压缩/总结豁免）
+> - [docs/diagrams/ai-orz-think-path.html](docs/diagrams/ai-orz-think-path.html) — Soma 神经中枢与轨迹专题图（2026-12-29 图引擎下线后重画：信号 → 中枢路由 → 五 Lane（含 Voice 耳器官）→ round_runner 轮次内核 → 动作效应器 → VoiceOutputEffector 口器官（ThinkDelta → 句读 → 流式 TTS）→ soma_trace 写穿 → query_soma_traces 归并 → 前端时间线）
 > - [docs/diagrams/ai-orz-memory.html](docs/diagrams/ai-orz-memory.html) — 记忆子系统专题图
 > - [docs/diagrams/ai-orz-tools.html](docs/diagrams/ai-orz-tools.html) — 工具与技能专题图（三层调用 / 工具壳与子命令 / 动态注入模板 / 策略判定与授权 / 技能装配）
 > - [docs/diagrams/ai-orz-tool-context.html](docs/diagrams/ai-orz-tool-context.html) — 工具调用上下文（身份）数据流转专题图（声明 / 解析 / 注入 / 使用四层 + 对局变量注入）
 > - [docs/diagrams/ai-orz-aop.html](docs/diagrams/ai-orz-aop.html) — 异步基建专题图（AOP 生产消费事件中心 · 23 个消费者注册）
-> - [docs/diagrams/ai-orz-reflex.html](docs/diagrams/ai-orz-reflex.html) — 专注模式专题图（五段主链路 / 脚本主路径与四档决策阶梯 act·cerebellum·tactic·brain / 批量帧协议 / 三型关键帧 / 载体分工 / 主动拉取 / 动作组与元动作 / 对局变量注入 / 反射外层图 reflex_graph：deliberate → compact → archive；反射上下文隔离判据收紧：routes_to_reflex 要求 binding 存在且显式匹配）
+> - [docs/diagrams/ai-orz-reflex.html](docs/diagrams/ai-orz-reflex.html) — 专注模式专题图（五段主链路 / 脚本主路径与四档决策阶梯 act·cerebellum·tactic·brain / 批量帧协议 / 三型关键帧 / 载体分工 / 主动拉取 / 动作组与元动作 / 对局变量注入 / 反射走 Soma 中枢 Lane::Reflex：ReflexHost 每 Agent 装配 SomaSystem（ReflexProcessor + ReflexFrameSensor + ReflexOutputEffector）；2026-12-29 reflex_graph 已删）
 > - [docs/diagrams/ai-orz-org-federation.html](docs/diagrams/ai-orz-org-federation.html) — 组织与权限专题图（含联邦组网）
 > - [docs/diagrams/ai-orz-task-project.html](docs/diagrams/ai-orz-task-project.html) — 任务与项目专题图（六态状态机 / 验收闭环 / DAG 依赖就绪判定 / 入口存在性校验 / 制品 / `projects.kind` 项目类型）
 > - [docs/diagrams/ai-orz-messaging.html](docs/diagrams/ai-orz-messaging.html) — 对话与消息专题图（渠道入站 / 入站过滤 / 消息编排 / SSE / @ 绑定上下文 / 哨兵单点判定 / 读侧收窄与分页一律下推 SQL / 语音消息一等类型 Audio：仅 1 个音频附件 + 正文 1 条引用，入站不自动 ASR / 消息 SSE 增量更新 message_update：转写回写后按 target_id 通知前端重拉，写入即上屏 / 转写划区（description = 人工说明 + [语音转写] 段）+ listen_audio 缓存复用（force 才重听）+ 资源行注入转写全文（正文已含则只指路） / 项目 ↔ 群会话绑定（message_channel_conversations.project_id / chat_type / display_name，入站 upsert 不覆盖用户绑定）+ 入站「会话绑定优先、渠道 scope_project 兜底」+ 入站身份三级归属（会话绑定行 user_id → 专属渠道 (app_id, open_id) → 渠道归属者；专属渠道拒非绑定发送者）+ 私聊绑用户（message_channel_conversations.user_id，p2p-only、与 project_id 互斥、会话优先覆盖；出站无群目标无引用回复时按 user_id 定向 p2p 会话绑定直发）+ 出站「引用回复 → 来源群（chat_id 反查本 Agent 活跃群渠道）→ 跨渠道唯一值派生 → 项目绑群（逐候选 continue）→ 私聊兜底」（群直发前过渠道 Agent 归属门闩：渠道 agent_id 须等于产出方，不一致降级私聊 / 投影跳过，查渠道失败不放行）+ Agent↔Agent 消息统一在 send_to_agent 里镜像进群（来源群优先，无群上下文不投影；external_key 去重）+ PUT /message-channels/{id}/conversations 对 Agent 开放；投递上下文继承 resolve_message_context（未填继承 ctx · 缺侧仅同项目/同任务补齐 · 空串折叠） / 机器人进群 im.chat.member.bot.added_v1 → lark.bot.added → 群会话记录自动建档（bind_bot_added_conversation）；消息上下文三期（2026-12-26）：链根 trigger 继承（无 reply_to 时从 ctx.trigger_message_id 继承 root/thread/chat，不设 reply_to）+ 知会/框架直发补 reply_to 锚（notify_message_source / notify_agent_failure → message.po.id；A2A 回投 → task.trigger_message_id）+ 发消息工具 / 协作沟通技能 / 提示词补「有明确上下文就补齐 project_id / task_id」；出站引用回复链根兜底（2026-12-27）：`resolve_reply_target` 在父消息无 `external_key`（站内消息）时沿 `root_id` 上溯一次链根（guard：无 root / `root == message.id` / `root == parent_id` → `None`），链根带 `external_key` → 用链根三元组（`external_key` / `thread_id` / `chat_id`）构造 `ReplyTarget`（仍 reply 端点 + `in_thread=true` 落回原话题），链根也无键 → `None` 降级，父有键走原路不变 · 取消思考（2026-12-27）：MessageStatus::Cancelled=5 终态·照常展示（不复活）+ 取消提示消息 cancel_notice 进消息链（to_role=User）+ 前序消息〔用户已取消〕标记与「已取消消息」引导 + 前端「已取消」角标
@@ -33,7 +33,7 @@
 > - [docs/diagrams/ai-orz-infra.html](docs/diagrams/ai-orz-infra.html) — 基础设施与部署专题图（启动装配 / 存储 / 发布）
 > - [docs/diagrams/ai-orz-data-model.html](docs/diagrams/ai-orz-data-model.html) — 数据模型 ER 图（三族九表 / 字段来自现网 schema / `projects.kind` 项目类型列 / `agents` 三列器官 provider 绑定：cerebellum·ear·mouth）
 > - [docs/diagrams/ai-orz-testing.html](docs/diagrams/ai-orz-testing.html) — 测试与门禁专题图（五道关 / 测试分层 / 文档机检）
-> - [docs/diagrams/ai-orz-voice-call.html](docs/diagrams/ai-orz-voice-call.html) — 语音五官专题图（ASR / TTS / 通话 WS 双向流 / 资源生命周期基建 / 面板可见判据 / 器官绑定 ear·mouth provider + 标准音色档位（协议层翻译）/ 器官即工具 listen_audio·speak_text / 语音消息一等类型 Audio / 转写划区（description = 人工说明 + [语音转写] 段）+ listen_audio 缓存复用（force 才重听）+ 资源行注入转写全文（正文已含则只指路）；拨号在飞离场 DialFlight + 通话结束三出口 on_call_ended 清 URL 后缀）
+> - [docs/diagrams/ai-orz-voice-call.html](docs/diagrams/ai-orz-voice-call.html) — 语音五官专题图（ASR / TTS / 通话 WS 双向流 / 资源生命周期基建 / 面板可见判据 / 2026-12-31 耳·口器官入驻 soma：VoiceProcessor 常驻 Lane::Voice + Utterance → Lane::Think + VoiceOutputEffector 吃 ThinkDelta → 句读 → 复用 tts_stream 流式 TTS + barge-in 取消 Think 通道 / 器官绑定 ear·mouth provider + 标准音色档位（协议层翻译）/ 器官即工具 listen_audio·speak_text / 语音消息一等类型 Audio / 转写划区（description = 人工说明 + [语音转写] 段）+ listen_audio 缓存复用（force 才重听）+ 资源行注入转写全文（正文已含则只指路）；拨号在飞离场 DialFlight + 通话结束三出口 on_call_ended 清 URL 后缀）
 >
 //! > 最后更新：2026-10-31
 
@@ -239,7 +239,7 @@ data/
 | **Brain（容器）** | 聚合根：把「模型能力 + 思考编排 + 记忆」装配成一次可执行的思考环境 | [src/models/brain.rs](src/models/brain.rs#L16-L31) | 持有 model_provider（外部 Cli/Remote 型为 Option）、cerebellum、memories |
 | **Cortex（慢思考 / System Two）** | 多轮工具调用 + 上下文装配 + 收敛判断，真正的「想清楚再动手」 | [src/service/dao/cortex/](src/service/dao/cortex/)（3,797 行 / 9 文件） | 受三层思考预算约束；每轮产出可观测的阶段轨迹 |
 | **Cerebellum（快思考 / System One）** | 亚秒级结构化判断，按场景给受约束结论（思考强度 / 记忆精选 / 收件箱相关性 / 链深收口） | [src/service/dao/cerebellum/](src/service/dao/cerebellum/)（563 行）、[src/pkg/policy/forms/](src/pkg/policy/forms/) | 场景以 `DecisionPolicy` 形态声明「问什么」，统一走 `BrainDal::decide`；决策超时缺省 **3000ms**（`chain_reply` 场景级覆盖 5000ms）；降级一律**静默走原逻辑** |
-| **Reflex（反射弧）** | 零 I/O 短路：命中即返回，不装载上下文、不调模型 | [src/pkg/think_path/types.rs](src/pkg/think_path/types.rs)（PhaseId） | 七相位之一，属「不思考也能答」的最廉价通道 |
+| **Reflex（反射弧）** | 零 I/O 短路：命中即返回，不装载上下文、不调模型 | [src/pkg/reflex/route.rs](src/pkg/reflex/route.rs)（route_signal 来源分流）、[src/service/domain/runtime/soma_business/reflex/processor.rs](src/service/domain/runtime/soma_business/reflex/processor.rs)（ReflexProcessor） | 快通路：`OrganismSignal::ReflexFrame` → `Lane::Reflex` → 脚本 `decide` 每批唯一决策 → 四档决策阶梯（act / cerebellum / tactic / brain） |
 
 **三层思考预算**（2026-10-31 重构）是这套分层的时间刻度，分别约束三个不同量级的轮次：
 
@@ -247,7 +247,7 @@ data/
 - `max_thinking_depth` —— 单任务跨唤醒的累计轮次（达到即停止唤醒并通知来源方）
 - `summary_max_rounds` —— 轮次耗尽后「收尾总结」的轮次
 
-> ⚠️ 常见误读：把七个相位（Stimulus / Reflex / Triage / Prepare / Deliberate / Consolidate / Review）当成流水线步骤。**相位是「被观测到的阶段标签」，不是执行顺序**——一次思考可以跳过多个相位，也可以在 Deliberate 里反复进出。同理，十分区 ContextKey（memory / tools / skills / runtime / business / prompt / budget / intent / knowledge / artifacts）是**上下文分区口径**，不是存储分区。
+> ⚠️ **2026-12-29 起本节半数口径已废**：旧图引擎 `pkg/think_path` 与旧编排层（`think_loop` / `think_round` / `graph_runtime` / `legacy_awaken` / `legacy_settle` / `lifecycle` / `reflex_graph`）已整批删除（commit `03f57681`）。「七相位」「十分区 ContextKey」「ActivationBudget 回环预算」这些词**不再存在**；现行口径见 [Soma 神经中枢：信号通路 · 器官端口 · 三慢通路](docs/modules/02-Agent运行时/C-知识/Soma 神经中枢：信号通路 · 器官端口 · 三慢通路.md)。本节保留「三层认知分层（Cortex / Cerebellum / Reflex）+ 三层思考预算」这两条仍然成立的结论。
 
 专题图：[docs/diagrams/ai-orz-think-path.html](docs/diagrams/ai-orz-think-path.html)（视图「认知分层」）
 
@@ -297,40 +297,44 @@ data/
 
 ---
 
-## 🌀 思维轨迹子系统：Runtime 的一等产物（2026-10-31 新增）
+## 🌀 思维轨迹子系统：Runtime 的一等产物（2026-10-31 新增，2026-12-29 按 soma 口径重写）
 
 > 定位：思考轨迹**不是日志副产品**，而是与记忆并列的 Runtime 一等产物——它回答「这一轮到底怎么想的」，可回放、可统计、可前端可视化。
+>
+> 2026-12-29：旧图编排链（`think_loop` / `think_round` / `pkg/think_path` / `graph_runtime`）已删；轨迹改由**神经中枢 `SomaTraceObserver` 写穿 `soma_trace`**。一节一句结论：**信号进来 → 中枢路由 → 通路会话跑轮次 → 动作出效应器（投影 / 运行态 / 答复）→ 事件行落盘 → 查询侧归并**。
 
 ### 一次唤醒的轨迹链路
 
-触发（QQ / 飞书 / REST / A2A / 定时）→ 两阶段唤醒 → 小脑思考强度判断 → `think_loop` 轮次循环 → `think_path` 阶段编排（七相位 + 十分区）→ **轮级落盘** → `query_think_traces` 读回 → 前端时间线与轨迹图。
+触发（QQ / 飞书 / REST / A2A / 定时）→ 消费层 `wake_with_soma` → `OrganismHost` 取常驻 `SomaSystem` → 提交 `OrganismSignal::Message` → `OrganismRouter` 派 `Lane::Think` → `ThinkProcessor`（`think_session.rs`）循环 `round_runner::run_round` → 动作 `ThinkDelta` / `ThinkRound` 经 `ThinkOutputEffector` 投影 → 中枢事件经 `SomaTraceObserver` 写穿 `agents/{agent_id}/soma_trace/{YYYYMMDD}.jsonl` → `query_soma_traces` 读回归并 → 前端时间线。
 
 | 环节 | 落点 | 备注 |
 |------|------|------|
-| 轮次编排 | [src/service/domain/runtime/think_loop.rs](src/service/domain/runtime/think_loop.rs) | 851 行；一轮 = 一次完整的「思考 → 动作 → 再思考」循环 |
-| 阶段编排引擎 | [src/pkg/think_path/](src/pkg/think_path/) | 13 个文件 / 2,499 行（engine / arbiter / blueprint / policy / run / strategy） |
-| 落盘出口 | [src/service/domain/runtime/think_trace.rs](src/service/domain/runtime/think_trace.rs) | 轮级 append-only，两段式（partial 增量行 + 收尾全量行）；查询走单文件旁车索引 `index.idx`（记录带分片键，索引过滤 + 按字节偏移 seek 只读命中行） |
-| 查询入口 | [src/handlers/hr/agent/query_think_traces.rs](src/handlers/hr/agent/query_think_traces.rs) | 作用域守门：按 agent / project / task 维度收口 |
-| 统计消费 | [src/consumer/think_round_stats_consumer.rs](src/consumer/think_round_stats_consumer.rs) | 订阅轮次事件做用量统计 |
-| 前端消费 | [frontend/src/utils/think_path_graph.rs](frontend/src/utils/think_path_graph.rs)、`frontend/src/components/chat/` 下的轨迹时间线、轨迹面板与小脑轨迹表 | 五文件合计 4,114 行（886 + 607 + 1,809 + 504 + 308） |
+| 中枢机制 | [src/service/domain/runtime/soma/](src/service/domain/runtime/soma/) | 13 文件 / 3,684 行：信号通路、收件箱（`DEFAULT_INBOX_CAPACITY=64`）、按 Run 调度、`CancelToken`、观察者 |
+| 业务器官 | [src/service/domain/runtime/soma_business/](src/service/domain/runtime/soma_business/) | 约 40 文件 / 13,675 行：`OrganismSignal` / `OrganismAction` / `OrganismRouter` / `assembly` / `host` |
+| 轮次内核 | [src/service/domain/runtime/soma_business/round_runner.rs](src/service/domain/runtime/soma_business/round_runner.rs) | 一次流式模型调用 → `RoundTurn::{Final, ToolCalls, Cancelled, Failed}`；三条慢通路共用 |
+| 慢通路会话 | `think_session.rs`（Awaken）/ `settle.rs`（沉睡沉淀）/ `reflex_brain.rs`（反射旁路大脑） | 各自持状态，共用轮次内核 |
+| 落盘出口 | [src/service/domain/runtime/soma/trace.rs](src/service/domain/runtime/soma/trace.rs)（`SomaTraceObserver`） | 事件粒度（`run_started` / `action_emitted` / `tool_dispatched` / `tool_replied` / `run_finished`），同步写穿 |
+| 查询入口 | [src/handlers/hr/agent/query_soma_traces.rs](src/handlers/hr/agent/query_soma_traces.rs) | `GET /api/v1/hr/agents/soma-traces`，也注册为工具 `query_soma_traces`；`soma_business/trace_query.rs` 按 `(agent_id, run_id)` 归并成「一次 Run 一条」 |
+| 统计消费 | [src/consumer/think_round_stats_consumer.rs](src/consumer/think_round_stats_consumer.rs) | 订阅轮次事件做用量统计（事件名沿用，口径未变） |
+| 前端消费 | `frontend/src/components/chat/` 下的轨迹时间线、轨迹面板与小脑轨迹表 | 旧的 `frontend/src/utils/think_path_graph.rs` 已删 |
 
 ### 两条 JSONL、两棵目录树（易混点）
 
 | 产物 | 路径 | 内容 | 语义 |
 |------|------|------|------|
 | 记忆原始细节 | `agents/{agent_id}/memory/{YYYYMMDD}.jsonl` | 记忆写入、图谱变更等事件 | 「我记了什么」 |
-| 思考轨迹 | `agents/{agent_id}/think_trace/{YYYYMMDD}.jsonl` | 轮级阶段、预算、工具调用、收敛结果 | 「我怎么想的」 |
+| 思考轨迹 | `agents/{agent_id}/soma_trace/{YYYYMMDD}.jsonl` | 中枢事件行（run_started / action_emitted / tool_dispatched / tool_replied / run_finished） | 「我怎么想的」 |
 
-两者共用同一套按天 JSONL 写入设施（`pkg/jsonl/writer`），但**目录树不同、语义不同、生命周期不同**——不要按「记忆文件」一个口径去统计（路径常量见 [src/pkg/paths.rs](src/pkg/paths.rs)）。
+两者共用同一套按天 JSONL 写入设施（`pkg/jsonl/writer`），但**目录树不同、语义不同、生命周期不同**——不要按「记忆文件」一个口径去统计（路径常量见 [src/pkg/paths.rs](src/pkg/paths.rs)）。旧的 `think_trace/{YYYYMMDD}.jsonl` 与 `query_think_traces` 已随旧思考链路下线（`think_trace.rs` 仅剩 `#[allow(dead_code)]` 的类型留档）。
 
 ### 设计取向
 
 - **append-only**：轨迹只追加不改写，保证历史可回放；纠错靠新增而非覆写。
-- **轮级粒度**：以 thinking round 为最小可观测单元，跨轮次汇总交给消费者。
+- **事件粒度落盘 + 查询侧归并**：落盘行是事件，不是「一次 Run 一条」；归并在 `trace_query` 做（行序即事件序）。
 - **落盘不阻塞主流程**：写轨迹失败不影响本轮回答（可观测性优先于强一致）。
 - **作用域即权限**：查询入口按 agent / project / task 收口，不做「全库随便翻」。
 
-专题图：[docs/diagrams/ai-orz-think-path.html](docs/diagrams/ai-orz-think-path.html)；长文见 [docs/wiki/zh/content/架构设计/思维轨迹架构.md](docs/modules/00-总览与架构/C-知识/思维轨迹架构.md)
+专题图：[docs/diagrams/ai-orz-think-path.html](docs/diagrams/ai-orz-think-path.html)（2026-12-29 已按 soma 口径重画）；长文见 [Soma 神经中枢：信号通路 · 器官端口 · 三慢通路](docs/modules/02-Agent运行时/C-知识/Soma 神经中枢：信号通路 · 器官端口 · 三慢通路.md)
 
 ---
 
@@ -342,11 +346,11 @@ data/
 |--------|--------|------|
 | [docs/diagrams/ai-orz-architecture.html](docs/diagrams/ai-orz-architecture.html) | 总图：三级 workspace、四层单向调用、存储与外部系统、认知架构分层 | 主请求路径 / 异步与 Agent 运行时 / 持久化 |
 | [docs/diagrams/ai-orz-ontology.html](docs/diagrams/ai-orz-ontology.html) | 本体子系统：四条能力线 + 五道门闩 + 治理看板 | 读侧 / 写入门闩 / 治理面 |
-| [docs/diagrams/ai-orz-think-path.html](docs/diagrams/ai-orz-think-path.html) | 思维轨迹：两阶段唤醒（注入面＝前序消息 + 语义召回记忆摘要；整块历史对话索引与 `MemoryIndexPlan` 阶梯已退场） → 快判断 → 输入注入（两层判据：结构同上下文（2026-12-26 判据 v3 三档：有 task 严格同 project+task ｜ 无 task 有 project 同链+同 project ｜ 无 project 同链且候选无 project，`chain_root`/`same_chain`）+ 小脑 Choice 多选相关性 → 再 Pick 二选一判意图偏移，循环分批 + token 预算总账，无时间窗、双向缓存、降级放行；跨节点共享状态收在图级运行总线 GraphRuntime）→ 轮次（跨周期收集 + 收尾守卫）→ 相位 → 两段式落盘 → 查询（旁车索引 + seek，PagedResult 分页 + 无项目口径）→ 前端（专注浮层可读到可读思考：Responses 索取 summary、Chat 合成 reasoning_content 展示项）；含思考强度判相对偏移、先验与兜底分离（awaken 主链改由意图识别直出 IntentAnalysis.thinking_intensity_offset，Reflex / Summary / Compact 仍走小脑），强度随 think.output 事件下发；图引擎激活预算 = 1 + Σ 所在回环上限（declared_loops 推导）+ 总线公开面 30 方法登记；小脑判定全程留痕（inbox_relevance 七类出口各写一条，detail 承接平表装不下的场景上下文）；2026-12-12 删除 intent_gate（意图前置门）与 wake_gate（唤醒浅答门）两个成本门及其唯一产物 force_intensity，决策点收敛为七场景取消思考（2026-12-27）：watch 通道广播 + race_cancel 抢占在飞 await（thinking_strength / think / 工具 / 跨周期收集 / compact await）；取消出口 EXIT_CANCELLED；压缩/总结豁免取消（局部 think_runtime 不注册全局；compact await 期间取消 → 主链不等它，tokio::spawn detach 后台跑完）；取消提示消息 cancel_notice 写消息链（to_role=User 只投递不唤醒） | 一轮思考 / 两阶段唤醒 / 轨迹链路 / 认知分层 |
+| [docs/diagrams/ai-orz-think-path.html](docs/diagrams/ai-orz-think-path.html) | 思维轨迹（2026-12-29 按 soma 神经中枢重画：信号 → 中枢路由 → 三条慢通路共用轮次内核 → 动作投影 → soma_trace 写穿 → query_soma_traces；旧图引擎七相位/十分区口径已废。以下为 2026-12-27 前的历史描述）：两阶段唤醒（注入面＝前序消息 + 语义召回记忆摘要；整块历史对话索引与 `MemoryIndexPlan` 阶梯已退场） → 快判断 → 输入注入（两层判据：结构同上下文（2026-12-26 判据 v3 三档：有 task 严格同 project+task ｜ 无 task 有 project 同链+同 project ｜ 无 project 同链且候选无 project，`chain_root`/`same_chain`）+ 小脑 Choice 多选相关性 → 再 Pick 二选一判意图偏移，循环分批 + token 预算总账，无时间窗、双向缓存、降级放行；跨节点共享状态收在图级运行总线 GraphRuntime）→ 轮次（跨周期收集 + 收尾守卫）→ 相位 → 两段式落盘 → 查询（旁车索引 + seek，PagedResult 分页 + 无项目口径）→ 前端（专注浮层可读到可读思考：Responses 索取 summary、Chat 合成 reasoning_content 展示项）；含思考强度判相对偏移、先验与兜底分离（awaken 主链改由意图识别直出 IntentAnalysis.thinking_intensity_offset，Reflex / Summary / Compact 仍走小脑），强度随 think.output 事件下发；图引擎激活预算 = 1 + Σ 所在回环上限（declared_loops 推导）+ 总线公开面 30 方法登记；小脑判定全程留痕（inbox_relevance 七类出口各写一条，detail 承接平表装不下的场景上下文）；2026-12-12 删除 intent_gate（意图前置门）与 wake_gate（唤醒浅答门）两个成本门及其唯一产物 force_intensity，决策点收敛为七场景取消思考（2026-12-27）：watch 通道广播 + race_cancel 抢占在飞 await（thinking_strength / think / 工具 / 跨周期收集 / compact await）；取消出口 EXIT_CANCELLED；压缩/总结豁免取消（局部 think_runtime 不注册全局；compact await 期间取消 → 主链不等它，tokio::spawn detach 后台跑完）；取消提示消息 cancel_notice 写消息链（to_role=User 只投递不唤醒） | 五条 Lane（含 Voice）+ 动作与效应器 / 轨迹链路（2026-12-31 重渲染：18 组件 / 19 连线 / 4 视图 / 17 卡片，evidence revision 62de85d3） |
 | [docs/diagrams/ai-orz-memory.html](docs/diagrams/ai-orz-memory.html) | 记忆子系统：四层记忆 + 两条 JSONL + 融合分排序 + 三层沉淀（图谱 / 技能 / Soul）；唤醒注入面＝前序消息（链头+N-1 / 同会话最近 N）+ 语义召回记忆摘要（top_k），旧四档索引阶梯已退场 | 四层 / 存储面 / 检索与沉淀 |
 | [docs/diagrams/ai-orz-tools.html](docs/diagrams/ai-orz-tools.html) | 工具与技能：三层调用 + **工具壳与子命令**（HTTP / MCP 收敛为「一个壳 + 一组 action」：模型只见 `{action, arguments}`；`help` 本地渲染不落库不依赖远端；壳级共享项不可被 action 覆盖；schema 为派生字段，create / update 双入口必重算；MCP 壳 id = `mcp.{server_id}`，sync 命名冲突整批不写、带别名重放）+ 凭据编排 + **动态注入模板**（HTTP `header_injections` / Shell `env_injections`，`{{match.<key>}}` / `{{args.<key>}}`，静态 headers 收窄为纯字面量）+ 策略判定（脚本注册表）与六态授权 + 技能包 | 三层调用 / 策略与授权 / 注册与装配 |
 | [docs/diagrams/ai-orz-tool-context.html](docs/diagrams/ai-orz-tool-context.html) | 工具调用上下文（身份）数据流转：声明（CredentialKind 的 UserInfo / AgentInfo + field 白名单 + binding）→ 解析（is_identity 二元分派 + 失败语义按来源分叉）→ 注入（check + base_env 九键末位 insert）→ 使用（git 子进程 / commit-msg hook）；另有**对局变量注入** `{{match.<key>}}` / `{{args.<key>}}`（`RequestContext.match_vars`，不进 base_env / 上下文载体） | 四层主链路 / 失败语义分叉 / 注入与优先级 |
-| [docs/diagrams/ai-orz-reflex.html](docs/diagrams/ai-orz-reflex.html) | 专注模式：五段主链路（上行刺激 → 来源分流 → 常驻 tick 会话 → 动态脚本 `decide` 每批唯一决策 → 断言式协议查表）→ 四档决策阶梯（act · cerebellum · tactic · brain）→ Reflex 生命周期（与标准唤醒共用同一套规格与上下文；外层图 reflex_graph：deliberate → compact → archive，context_compaction=true）→ 对局变量 `artifact.match` → `RequestContext.match_vars` → 工具注入（`{{match.<key>}}`），动作项可带 `args`；反射上下文隔离判据收紧（routes_to_reflex：binding 存在 + 显式匹配；未声明留常规通路） | 五段主链路 / 四档决策阶梯 / 三型关键帧 / 载体分工 |
+| [docs/diagrams/ai-orz-reflex.html](docs/diagrams/ai-orz-reflex.html) | 专注模式：五段主链路（上行刺激 → 来源分流 → 常驻 ReflexProcessor 会话 → 动态脚本 `decide` 每批唯一决策 → 断言式协议查表）→ 四档决策阶梯（act · cerebellum · tactic · brain）→ Reflex 生命周期（与标准唤醒共用同一套规格与上下文；**2026-12-29 起外层图 `reflex_graph` 已删，反射帧走 `OrganismSignal::ReflexFrame` → `Lane::Reflex` → `ReflexProcessor`，旁路大脑走 `Lane::ReflexBrain` → `reflex_brain::run_guidance`**）→ 对局变量 `artifact.match` → `RequestContext.match_vars` → 工具注入（`{{match.<key>}}`），动作项可带 `args`；反射上下文隔离判据收紧（routes_to_reflex：binding 存在 + 显式匹配；未声明留常规通路） | 五段主链路 / 快慢双环 / 会话与监督 / 载体分工 / 主动拉取与帧记忆（2026-12-30 重渲染：17 组件 / 16 连线 / 5 视图 / 15 卡片，evidence revision ae54d4f8） |
 | [docs/diagrams/ai-orz-aop.html](docs/diagrams/ai-orz-aop.html) | 异步基建：pkg/aop 六 Trait + Registry + 23 个消费者注册（10 Sync + 11 Async + 2 个走 trait 默认 Sync）+ 3 类 tick 生产者 | 一次事件流转 / 启动顺序 / 生产者与兜底 |
 | [docs/diagrams/ai-orz-org-federation.html](docs/diagrams/ai-orz-org-federation.html) | 组织与权限：多级组织 + 角色继承 + 双模式认证 + 联邦组网 | 组织与角色 / 认证与凭证 / 联邦组网 |
 | [docs/diagrams/ai-orz-task-project.html](docs/diagrams/ai-orz-task-project.html) | 任务与项目：六态状态机（含 PendingReview）+ 验收闭环 + DAG 唤醒（依赖就绪判定下沉 project domain，创建/门闩/补发共用同一口径；门闩判定外置成策略脚本，脚本缺失即放行并告警）+ 入口承接 Agent 存在性校验（拒绝即零落库）+ 制品聚合 + `projects.kind` 项目类型字段（创建时定、更新接口不改）；看板/工作台落 `pages/workspace/`（三栏 + 固定席位场） | 任务状态机 / DAG 与唤醒 / 项目聚合 |
@@ -359,7 +363,7 @@ data/
 | [docs/diagrams/ai-orz-infra.html](docs/diagrams/ai-orz-infra.html) | 基础设施：配置 → 连接池与迁移 → 路径与 JSONL → 后台任务 → 发布；Cron 纯计算住在 common/schedule（前后端共用，含失控扫描护栏） | 启动与配置 / 运行期资源 / 构建与发布 |
 | [docs/diagrams/ai-orz-data-model.html](docs/diagrams/ai-orz-data-model.html) | 数据模型（ER 图）：三族九表，字段取自现网 SQLite schema；`agents` 增 cerebellum_provider_id / ear_provider_id / mouth_provider_id 三列（器官 provider 绑定，NULL = 跟随全局默认） | 身份与组织 / 任务与消息 / 知识图谱三件套 |
 | [docs/diagrams/ai-orz-testing.html](docs/diagrams/ai-orz-testing.html) | 测试与门禁：fmt / clippy / test / docs_lint / inline-lint 五道关 | 门禁组合 / 测试分层 / 文档与索引 |
-| [docs/diagrams/ai-orz-voice-call.html](docs/diagrams/ai-orz-voice-call.html) | 语音五官：耳朵听（ASR 字节嗅探 + 段级调上游）/ 嘴巴说（TTS SSE 分块 + 播放队列 + GainNode 静音）/ 口条第一人称播报（internal_intent）/ 通话=专注项目下的新任务（一次点击完成整链：拿麦→拨号→建 WS→连续采集；上行只发二进制、下行只收文本；转写 final 才落消息触发下游）/ 资源生命周期托管（WS / 周期器 / SSE 三类「创建即需配对销毁」统一走 hooks 基建：单例 + 卸载取消 + 幂等 close + Drop 兜底；两类关闭区分握手失败与连上后掉线）/ **语音面板只对 `call:` 场景可见**（专注 `reflex:` 保留文字输入区），场景快捷按钮态按运行时 mode 校正 / **器官即工具**：耳朵 `listen_audio`（转写回写附件 description，来源 asr）· 嘴巴 `speak_text`（落 mp3 附件，朗读文本写 description，来源 tts）· 器官绑定 ear·mouth provider + 标准音色档位 `VoiceStyle`（协议层 `resolve_tts_voice` 翻译）· 语音消息一等类型 `Audio`（60 秒 / 仅一个音频附件）· 转写划区（`description` = 人工说明 + `[语音转写]` 段）+ `listen_audio` 缓存复用（`force=true` 才重听）+ 资源行注入转写全文（正文已含则只指路）；拨号在飞离场 `DialFlight`（Dialing 期 abandon → 落地侧补 /call/end）+ 通话结束三出口 `on_call_ended` → 页面壳 replace 清 URL `call:` 后缀 | 通话主链路 / 音频数据面 / 资源生命周期 |
+| [docs/diagrams/ai-orz-voice-call.html](docs/diagrams/ai-orz-voice-call.html) | 语音五官：耳朵听（ASR 字节嗅探 + 段级调上游）/ 嘴巴说（TTS SSE 分块 + 播放队列 + GainNode 静音）/ 口条第一人称播报（internal_intent）/ 通话=专注项目下的新任务（一次点击完成整链：拿麦→拨号→建 WS→连续采集；上行只发二进制、下行只收文本；转写 final 才落消息触发下游）/ 资源生命周期托管（WS / 周期器 / SSE 三类「创建即需配对销毁」统一走 hooks 基建：单例 + 卸载取消 + 幂等 close + Drop 兜底；两类关闭区分握手失败与连上后掉线）/ **语音面板只对 `call:` 场景可见**（专注 `reflex:` 保留文字输入区），场景快捷按钮态按运行时 mode 校正 / **器官即工具**：耳朵 `listen_audio`（转写回写附件 description，来源 asr）· 嘴巴 `speak_text`（落 mp3 附件，朗读文本写 description，来源 tts）· 器官绑定 ear·mouth provider + 标准音色档位 `VoiceStyle`（协议层 `resolve_tts_voice` 翻译）· 语音消息一等类型 `Audio`（60 秒 / 仅一个音频附件）· 转写划区（`description` = 人工说明 + `[语音转写]` 段）+ `listen_audio` 缓存复用（`force=true` 才重听）+ 资源行注入转写全文（正文已含则只指路）；拨号在飞离场 `DialFlight`（Dialing 期 abandon → 落地侧补 /call/end）+ 通话结束三出口 `on_call_ended` → 页面壳 replace 清 URL `call:` 后缀；**2026-12-31 耳·口器官入驻 soma**：VoiceProcessor（Lane::Voice 常驻）+ Utterance 信号 → Lane::Think + VoiceTurn 一次发言提交 + barge-in 取消 Think 通道 + VoiceOutputEffector（ThinkDelta → 句读 → 复用 tts_stream 流式 TTS）| 通话主链路 / 音频数据面 / 资源生命周期 |
 
 ---
 

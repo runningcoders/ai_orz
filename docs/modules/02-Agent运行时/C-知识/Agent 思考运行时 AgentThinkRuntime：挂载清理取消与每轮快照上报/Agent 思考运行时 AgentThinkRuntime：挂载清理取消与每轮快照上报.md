@@ -22,6 +22,9 @@ source_files:
 
 # Agent 思考运行时 AgentThinkRuntime
 
+> **⚠️ 部分内容已随图引擎下线作废（2026-12-29）**：本文涉及 `pkg/think_path` / `think_loop` / `think_round` / `graph_runtime` / `legacy_awaken` / `legacy_settle` / `lifecycle` / `reflex_graph` 的描述属旧编排层，已于 commit `03f57681` 整批删除。现行实现见 [Soma 神经中枢：信号通路 · 器官端口 · 三慢通路](<docs/modules/02-Agent运行时/C-知识/Soma 神经中枢：信号通路 · 器官端口 · 三慢通路.md>)（相对路径按当前文件层级调整）。原文保留作历史留档。
+
+
 ## §1 整体方案
 
 AgentThinkRuntime 解决三个问题：(a) 前端/API 无法观测「正在思考的 Agent 当前第几轮/用了多少 token/当前在执行什么工具」(b) 无法取消正在思考的 Agent，只能等超时或轮次耗尽 (c) 状态清理路径分散（panic/early return 漏清理）。设计上 ThinkRuntime 作为**每条通路（lane）运行态槽**的扩展字段（2026-12 起常规槽在 `AgentRuntimeInfo.think_runtime`、反射槽在 `AgentRuntimeInfo.reflex.think_runtime`；该通路 Busy 时存在、Idle/Resting 时清理），与策略引擎配合每轮更新快照、暴露 cancel 原子信号。

@@ -1,7 +1,8 @@
 //! Agent 唤醒消费者（业务层）
 //!
 //! 作为 AOP 事件中心的订阅者，消费两类事件：
-//! - `message.created` → 按 `to_role` 分发：Agent → `RuntimeDomain.awaken()`、
+//! - `message.created` → 按 `to_role` 分发：Agent → Soma 有机体宿主（外部 Agent
+//!   仍走 `RuntimeDomain.awaken()` 一次性派单）、
 //!   User → `MessageDomain.deliver_message()`、System → `RuntimeDomain.tool_execution()`
 //! - `agent.settle.requested` → 睡眠沉淀（`settle_agent_exclusive`）
 //!
@@ -43,13 +44,13 @@ use super::wake_gate_policy::{
 };
 
 use crate::handlers::hr::agent::settle_memory::{SettleAttempt, settle_agent_exclusive};
-use crate::models::events::{AgentSettleEvent, MessageCreatedEvent};
+use crate::models::events::{AgentLoopEvent, AgentSettleEvent, MessageCreatedEvent};
 use crate::models::message::{Message, ToolCallMessage};
 use crate::pkg::RequestContext;
 use crate::pkg::agent_runtime_state::AgentRuntimeStateManager;
 use crate::pkg::aop::{ConsumeMode, Consumer, Subscription};
 use crate::pkg::collaboration_pressure::{ChainHop, ChainPressure, Novelty, PressureConfig};
-use crate::pkg::reflex::ReflexHost;
+use crate::pkg::stats::AgentAwakeEvent;
 use crate::service::dal::agent::AgentFetchOptions;
 use crate::service::domain::hr::{self as hr_domain, HrDomain};
 use crate::service::domain::message::{
@@ -58,6 +59,10 @@ use crate::service::domain::message::{
 };
 use crate::service::domain::organization::{self as organization_domain, OrganizationDomain};
 use crate::service::domain::project::{self as project_domain, ProjectDomain};
+use crate::service::domain::runtime::busy_guard::BusyGuard;
+use crate::service::domain::runtime::soma::RunEnd;
+use crate::service::domain::runtime::soma_business::ReflexHost;
+use crate::service::domain::runtime::soma_business::{OrganismHost, RunReport};
 use crate::service::domain::runtime::{
     self as runtime_domain, RuntimeDomain, awakening::ThinkingOptions,
 };
@@ -626,7 +631,8 @@ impl MessageConsumer {
         // `handle_guidance` 置 `Processed`。
         {
             let states = AgentRuntimeStateManager::global();
-            let binding = crate::pkg::reflex::ReflexHost::global().context(agent_id);
+            let binding = crate::service::domain::runtime::soma_business::ReflexHost::global()
+                .context(agent_id);
             let to_reflex = crate::pkg::reflex::routes_to_reflex(
                 &states,
                 agent_id,
@@ -786,7 +792,7 @@ impl MessageConsumer {
         // 确保 Agent 有 Brain
         // wake_agent_brain 内部会查询 ModelProvider 并 enrich ctx
         // （补充 model_provider_id / model_name 字段），返回的新 ctx 用于后续 awaken
-        if agent.brain.is_none() {
+        if agent.brain.is_none() && !agent.po.kind.is_external() {
             log_info!(
                 &ctx,
                 "handle_agent_message",
@@ -1017,7 +1023,14 @@ impl MessageConsumer {
             None => (None, None, None),
         };
 
-        // 调用 RuntimeDomain 唤醒 Agent
+        // 内部 Agent 走 Soma 有机体新链路（外部 Agent 仍走既有一次性派单）
+        if !agent.po.kind.is_external() {
+            return self
+                .wake_with_soma(ctx, &agent, message, work_root_user_id.clone())
+                .await;
+        }
+
+        // 调用 RuntimeDomain 唤醒 Agent（外部 Agent 一次性派单）
         let awaken_result = match self
             .runtime_domain
             .awakening()
@@ -1159,7 +1172,11 @@ impl MessageConsumer {
 
             // 协作压力策略执行留痕：命中 / 未命中都发；压力数据缺失时按
             // resolve_auto_reply_route 的语义放行 Peer，无策略可归因故不发。
-            if let Some(pressure) = chain_pressure.as_ref() {
+            // 外包 Agent 不进内部 turn_guidance / 协作施压链路（任务书里没有这些话术），
+            // 因此不发布「已施压」事件，避免观测与真实提示不一致。
+            if !agent.po.kind.is_external()
+                && let Some(pressure) = chain_pressure.as_ref()
+            {
                 crate::pkg::aop::publish(&ctx, pressure.exec_event()).await;
             }
 
@@ -1571,6 +1588,286 @@ impl MessageConsumer {
         Ok(())
     }
 
+    /// 内部 Agent 的 Soma 有机体唤醒：提交消息 → 等待 Run 结束 → 收尾
+    ///
+    /// 回答、工具、轮次投影、小脑判定与 A2A 收口已由有机体内部组件完成；消费层只负责
+    /// 运行态释放（[`BusyGuard`] 兜底）与消息终态提交（正常 `Processed` / 取消 `Cancelled` /
+    /// 失败通知后 `Processed` / 实例关闭保持 `Pending` 等启动恢复）。
+    async fn wake_with_soma(
+        &self,
+        ctx: RequestContext,
+        agent: &crate::models::agent::Agent,
+        message: &Message,
+        work_root_user_id: Option<String>,
+    ) -> Result<()> {
+        let agent_id = agent.po.id.clone();
+        let _busy_guard = BusyGuard::new(agent_id.clone());
+        let started_at = std::time::Instant::now();
+        let report = match OrganismHost::global()
+            .wake(
+                agent.clone(),
+                crate::models::cortex_types::ModelCallOptions::default(),
+                ctx.clone(),
+                message.clone(),
+            )
+            .await
+        {
+            Ok(report) => report,
+            Err(e) => {
+                log_error!(
+                    &ctx,
+                    "handle_agent_message",
+                    "Agent {} 有机体唤醒失败: {}",
+                    agent_id,
+                    e
+                );
+                return Err(e);
+            }
+        };
+        let duration_ms = started_at.elapsed().as_millis() as u64;
+        log_info!(
+            &ctx,
+            "handle_agent_message",
+            agent_id = %agent_id,
+            run_id = %report.run_id,
+            end = ?report.end,
+            "soma run finished"
+        );
+        self.record_soma_run_telemetry(&ctx, &agent_id, message, &report, duration_ms)
+            .await;
+        match report.end {
+            RunEnd::Completed => {
+                self.commit_wake_outcome(&ctx, &message.po.id, false, &[])
+                    .await;
+            }
+            RunEnd::Cancelled => {
+                self.send_cancel_notice(&ctx, message, &agent_id).await;
+                self.commit_wake_outcome(&ctx, &message.po.id, true, &[])
+                    .await;
+            }
+            RunEnd::Failed => {
+                let reason = report.error.unwrap_or_else(|| "思考执行失败".to_string());
+                log_error!(
+                    &ctx,
+                    "handle_agent_message",
+                    agent_id = %agent_id,
+                    run_id = %report.run_id,
+                    reason = %reason,
+                    "Agent 思考失败，通知用户并置终态"
+                );
+                if let Err(notify_err) = self
+                    .notify_agent_failure_text(
+                        &ctx,
+                        message,
+                        &agent_id,
+                        &reason,
+                        work_root_user_id.clone(),
+                    )
+                    .await
+                {
+                    log_warn!(
+                        &ctx,
+                        "handle_agent_message",
+                        "通知用户 Agent 执行失败信息失败（不阻塞）: {}",
+                        notify_err
+                    );
+                }
+                self.commit_wake_outcome(&ctx, &message.po.id, false, &[])
+                    .await;
+            }
+            RunEnd::Aborted => {
+                // 实例关闭中止：保持 Pending，交给启动恢复 / 事件重投重新唤醒
+                log_warn!(
+                    &ctx,
+                    "handle_agent_message",
+                    agent_id = %agent_id,
+                    run_id = %report.run_id,
+                    "有机体实例关闭，消息保持待处理等待恢复"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// 上报 Soma 运行生命周期事件（循环起止 + 唤醒统计，口径对齐旧 `legacy_awaken`）
+    async fn record_soma_run_telemetry(
+        &self,
+        ctx: &RequestContext,
+        agent_id: &str,
+        message: &Message,
+        report: &RunReport,
+        duration_ms: u64,
+    ) {
+        let trace_id = report.run_id.as_str();
+        let message_id = Some(message.po.id.as_str());
+        let (status, exit_reason, loop_status) = match report.end {
+            RunEnd::Completed => (
+                "success".to_string(),
+                "final".to_string(),
+                "success".to_string(),
+            ),
+            RunEnd::Cancelled => (
+                "cancelled".to_string(),
+                "cancelled".to_string(),
+                "cancelled".to_string(),
+            ),
+            RunEnd::Aborted => (
+                "aborted".to_string(),
+                "aborted".to_string(),
+                "aborted".to_string(),
+            ),
+            RunEnd::Failed => {
+                let reason = report
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "思考执行失败".to_string());
+                let truncated = runtime_domain::awakening::truncate_reason(
+                    &reason,
+                    runtime_domain::awakening::AGENT_AWAKE_REASON_LIMIT,
+                );
+                ("failed".to_string(), truncated, format!("failed: {reason}"))
+            }
+        };
+        let _ = crate::pkg::aop::publish(
+            ctx,
+            AgentLoopEvent::started(agent_id, trace_id, "awaken", message_id),
+        )
+        .await;
+        let _ = crate::pkg::aop::publish(
+            ctx,
+            AgentLoopEvent::finished(
+                agent_id,
+                trace_id,
+                "awaken",
+                &loop_status,
+                duration_ms,
+                message_id,
+            ),
+        )
+        .await;
+        let _ = crate::record_event!(
+            ctx,
+            AgentAwakeEvent {
+                agent_id: agent_id.to_string(),
+                project_id: ctx.project_id().cloned(),
+                task_id: ctx.task_id().cloned(),
+                organization_id: ctx.organization_id().cloned(),
+                user_id: Some(ctx.uid()),
+                message_id: Some(message.po.id.clone()),
+                call_count: 1,
+                duration_ms: duration_ms,
+                status: status,
+                exit_reason: exit_reason,
+            }
+        );
+    }
+
+    /// 取消提示消息：以 Agent→User 普通消息写进消息链（`to_role=User`：只投递，不唤醒）
+    ///
+    /// 文案口径复用 [`cancel_notice`](runtime_domain::cancel_notice)：停在哪一轮 / 在飞工具 /
+    /// 仍在跑的进程 / 之后怎么处理。运行态快照尚在（`BusyGuard` 未释放）时读取轮次与
+    /// 在飞行动；发送失败只记 warn，不阻断终态提交。
+    async fn send_cancel_notice(&self, ctx: &RequestContext, message: &Message, agent_id: &str) {
+        let info = AgentRuntimeStateManager::global().get(agent_id);
+        let runtime = info.and_then(|info| info.think_runtime);
+        let rounds = runtime
+            .as_ref()
+            .map(|rt| rt.snapshot().round)
+            .unwrap_or_default();
+        let now_ms = common::constants::utils::current_timestamp_ms() as u64;
+        let notice = match runtime.as_ref() {
+            Some(rt) => runtime_domain::cancel_notice::notice_from_runtime(rt, rounds, now_ms),
+            None => runtime_domain::cancel_notice::notice_from_parts(0, None, now_ms),
+        };
+        let to_user_id = if !message.po.root_user_id.is_empty() {
+            message.po.root_user_id.clone()
+        } else {
+            ctx.user_id().cloned().unwrap_or_else(|| ctx.uid())
+        };
+        if to_user_id.is_empty() {
+            log_warn!(
+                ctx,
+                "handle_agent_message",
+                "取消提示跳过：无法确定通知对象（agent={}, msg={}）",
+                agent_id,
+                message.po.id
+            );
+            return;
+        }
+        let sent = self
+            .message_domain
+            .delivery()
+            .send_to_user(
+                ctx.clone(),
+                SendToUserCommand {
+                    from_agent_id: agent_id,
+                    to_user_id: &to_user_id,
+                    content: &notice,
+                    project_id: ctx.project_id().map(String::as_str),
+                    task_id: ctx.task_id().map(String::as_str),
+                    reply_to_id: Some(message.po.id.as_str()),
+                },
+            )
+            .await;
+        match sent {
+            Ok(sent) => log_info!(
+                ctx,
+                "handle_agent_message",
+                agent_id = %agent_id,
+                notice_message_id = %sent.po.id,
+                "已发送取消提示消息"
+            ),
+            Err(e) => log_warn!(
+                ctx,
+                "handle_agent_message",
+                agent_id = %agent_id,
+                "取消提示消息发送失败（不阻塞）: {}",
+                e
+            ),
+        }
+    }
+
+    /// 按失败原因文本通知用户（Soma 链路，文案口径与旧通知一致）
+    async fn notify_agent_failure_text(
+        &self,
+        ctx: &RequestContext,
+        message: &Message,
+        agent_id: &str,
+        reason: &str,
+        fallback_user_id: Option<String>,
+    ) -> Result<()> {
+        let user_id = match message.from_role() {
+            MessageRole::User => message.po.from_id.clone(),
+            _ => fallback_user_id.unwrap_or_default(),
+        };
+        if user_id.is_empty() {
+            log_warn!(
+                ctx,
+                "notify_agent_failure",
+                "无法确定通知对象（agent={}, msg={}），跳过用户通知",
+                agent_id,
+                message.po.id
+            );
+            return Ok(());
+        }
+        let content = format!("⚠️ Agent 执行失败：{}", reason);
+        self.message_domain
+            .delivery()
+            .send_to_user(
+                ctx.clone(),
+                SendToUserCommand {
+                    from_agent_id: agent_id,
+                    to_user_id: &user_id,
+                    content: &content,
+                    project_id: message.po.project_id.as_deref(),
+                    task_id: message.po.task_id.as_deref(),
+                    reply_to_id: Some(message.po.id.as_str()),
+                },
+            )
+            .await?;
+        Ok(())
+    }
+
     /// 唤醒结束后的状态提交：触发消息 + 本轮吸收的补充消息一起落终态
     ///
     /// - 正常跑完 → `Processed`
@@ -1750,21 +2047,7 @@ impl MessageConsumer {
 
         // 用户可见文案统一由错误系统（ErrorCode.message）维护：
         // 模型类错误返回人话提示，其它错误回退到错误详情。
-        let mut content = format!("⚠️ Agent 执行失败：{}", err.user_message());
-
-        // 中断兜底进度概览：domain 层异常收尾（abort_summary）时挂在错误 field 上，
-        // 告知用户「做到哪一步、已记入记忆」，避免失败通知显得工作全部白费。
-        if let Some(notice) = err
-            .field()
-            .and_then(|f| {
-                f.extra
-                    .get(crate::service::domain::runtime::abort_summary::ABORT_NOTICE_FIELD)
-            })
-            .and_then(|v| v.as_str())
-        {
-            content.push_str("\n\n");
-            content.push_str(notice);
-        }
+        let content = format!("⚠️ Agent 执行失败：{}", err.user_message());
 
         self.message_domain
             .delivery()

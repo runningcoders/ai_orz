@@ -218,36 +218,36 @@ pub struct RuntimeListResponse {
     pub total: usize,
 }
 
-/// GET /agents/think-traces 请求
+/// 单次查询允许的最大条数（JSONL 扫描开销控制）
+pub const MAX_SOMA_TRACE_QUERY_LIMIT: usize = 100;
+
+/// 未显式指定 limit 时的默认页大小
+pub const DEFAULT_SOMA_TRACE_QUERY_LIMIT: usize = 20;
+
+/// GET /agents/soma-traces 请求
 ///
 /// `agent_id` 省略时跨 Agent 聚合（对话页多 Agent 思考流）；`agent_ids`
 /// 用逗号分隔的集合进一步圈定范围（默认对话按当前任务出现过的 Agent 过滤）；
 /// `project_id` / `task_id` 按轨迹条目字段过滤。
 #[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema, Params)]
-pub struct QueryThinkTracesRequest {
+pub struct QuerySomaTracesRequest {
     /// 按 Agent 过滤；省略则遍历全部 Agent
     #[param(source = "query")]
     #[serde(default)]
     pub agent_id: Option<String>,
     /// 按 Agent 集合过滤（逗号分隔的 Agent ID，如 `a,b,c`）
-    ///
-    /// 用于对话页「当前任务出现过的 Agent」聚合视角。GET query 不支持重复键，
-    /// 故用单键逗号拼接；与 `agent_id` 同时出现时两者都生效（交集）。
     #[param(source = "query")]
     #[serde(default)]
     pub agent_ids: Option<String>,
-    /// 按项目过滤（仅 2026-10-22 之后写入的轨迹带该字段）
+    /// 按项目过滤
     #[param(source = "query")]
     #[serde(default)]
     pub project_id: Option<String>,
-    /// 仅返回未归属项目的轨迹（`project_id` 为空）
-    ///
-    /// 默认对话没有项目维度，右侧「思考」Tab 用它聚合全部游离轨迹
-    /// （与 `project_id` 同时给出时结果必为空，前端不会这样传）。
+    /// 仅返回未归属项目的轨迹（默认对话右侧「思考」Tab 的游离视角）
     #[param(source = "query")]
     #[serde(default)]
     pub without_project: Option<bool>,
-    /// 按任务过滤（仅 2026-10-22 之后写入的轨迹带该字段）
+    /// 按任务过滤
     #[param(source = "query")]
     #[serde(default)]
     pub task_id: Option<String>,
@@ -255,15 +255,15 @@ pub struct QueryThinkTracesRequest {
     #[param(source = "query")]
     #[serde(default)]
     pub run_id: Option<String>,
-    /// 思考场景（awaken / settle / summary / compact / intent-analyze）
+    /// 思考场景（awaken / reflex / ...）
     #[param(source = "query")]
     #[serde(default)]
     pub scene: Option<String>,
-    /// created_at 下界（毫秒，含）
+    /// 开始时间下界（毫秒，含）
     #[param(source = "query")]
     #[serde(default)]
     pub started_after: Option<u64>,
-    /// created_at 上界（毫秒，含）
+    /// 开始时间上界（毫秒，含）
     #[param(source = "query")]
     #[serde(default)]
     pub started_before: Option<u64>,
@@ -273,152 +273,81 @@ pub struct QueryThinkTracesRequest {
     pub pagination: PaginationParams,
 }
 
-/// 思考轨迹分页响应
-pub type QueryThinkTracesResponse = PagedResult<ThinkTraceListItem>;
+/// Soma 轨迹分页响应
+pub type QuerySomaTracesResponse = PagedResult<SomaTraceListItem>;
 
-/// 思考轨迹条目（含节点 occurrence 与选路记录，展开即用，不再二次请求）
-///
-/// 注意：**不实现 `Eq`** —— `cerebellum` 里的 `confidence` 是 `f32`（小脑返回的
-/// 概率），浮点不满足 `Eq`。`PartialEq` 足够测试断言与前端比较。
+/// 一次 Soma Run 的轨迹条目（轮次 + 工具调用全量内联，展开即用）
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct ThinkTraceListItem {
-    /// 本次 run 的唯一 ID（awaken / settle / compact 下同时是 MemoryTrace.id）
+pub struct SomaTraceListItem {
+    /// 本次 run 的唯一 ID
     pub run_id: String,
-    /// 发起思考的 Agent
+    /// 发起本次运行的 Agent
     pub agent_id: String,
-    /// 思考场景
+    /// 运行场景
     pub scene: String,
-    /// 轨迹蓝图 ID
-    pub path: String,
-    /// 图执行步数
-    pub steps: usize,
-    /// advisor 介入次数
-    pub advisor_calls: usize,
-    /// 轨迹指纹
-    pub fingerprint: String,
-    /// 落盘时间戳（毫秒）
-    pub created_at: u64,
-    /// 该 run 是否已收尾（对外只回答「这条轨迹还在跑吗」）
-    ///
-    /// 与落盘契约的 `partial` 是同一个事实的两面：`partial` 标记「逐轮增量行 vs
-    /// 收尾全量行」这个内部粒度，对外不暴露该二分语义，只给一个布尔。
-    ///
-    /// `finished=false`（进行中）时 `rounds` 只到已完成的最新一轮，且 `steps` /
-    /// `occurrences` / `routes` 可能为空 —— 这些只有收尾行才带。前端据此显示
-    /// 「进行中」，不必再靠最后一条 `decision` 反推是否还在跑。
-    pub finished: bool,
-    /// 收尾原因：异常中断带 `reflex_session_interrupted` 前缀与具体原因
-    ///
-    /// `None` = 未收尾或历史数据；正常收尾的原因只对排障有意义，前端默认不展示。
+    /// 执行通路（think / reflex）
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub close_reason: Option<String>,
-    /// reflex 会话实际决策总次数；普通帧抽样后 `rounds.len()` 只是样本数，
-    /// 前端显示「判了几次」必须读这里（历史数据为 None）。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reflex_total_decisions: Option<usize>,
-    /// reflex 规则命中聚合（会话收尾 fact 落盘；未抽中普通帧也计入）
-    ///
-    /// 历史数据或普通场景为 None。`hits` key 为 `action_key`（协议 binding key），
-    /// value 为命中帧数；`avg_qps = decisions / (elapsed_ms / 1000)`。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reflex_hit_stats: Option<ReflexHitStatsDto>,
+    pub lane: Option<String>,
     /// 关联项目 ID
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
     /// 关联任务 ID
-    pub task_id: Option<String>,
-    /// run 级小脑决策留痕（可能来自多段：收尾行 + chain_reply 补丁行）
-    ///
-    /// 空数组 = 本 run 没有小脑留痕。**前端不要把「空」解读成「未装配」**：
-    /// 装配缺失由 `scene = bootstrap` / `decision = not_assembled` 的那一条显式
-    /// 表达（第 0 案），空数组只说明「没有任何记录」。
-    #[serde(default)]
-    pub cerebellum: Vec<ThinkTraceCerebellumDto>,
-    /// 轮级明细（思考文本 / 推理摘要 / 工具调用 / 裁决）
-    pub rounds: Vec<ThinkTraceRoundDto>,
-    /// 节点 occurrence 序列
-    pub occurrences: Vec<ThinkTraceOccurrenceDto>,
-    /// 选路记录
-    pub routes: Vec<ThinkTraceRouteDto>,
-}
-
-/// reflex 会话规则命中聚合（对应 `ThinkTraceEntry::reflex_hit_stats`）
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct ReflexHitStatsDto {
-    /// 反射会话 ID
-    pub session_id: String,
-    /// 参与统计的决策帧数（含未抽中的普通帧）
-    pub decisions: usize,
-    /// 会话耗时（毫秒）
-    pub elapsed_ms: u64,
-    /// 会话平均 QPS（可能为 None：耗时 0 或历史数据）
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub avg_qps: Option<f64>,
-    /// action_key -> 命中帧数（同帧去重）
-    #[serde(default)]
-    pub hits: std::collections::BTreeMap<String, usize>,
+    pub task_id: Option<String>,
+    /// 开始时间戳（毫秒）
+    pub started_at: u64,
+    /// 结束时间戳（毫秒；未结束为 None）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<u64>,
+    /// 该 run 是否已收尾
+    pub finished: bool,
+    /// 结束原因：completed / cancelled / failed / aborted
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end: Option<String>,
+    /// 失败原因（end=failed 时有值）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// 运行总耗时（毫秒；未结束为 None）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    /// 最终答复正文（Reply 动作；空串表示静默收尾）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_reply: Option<String>,
+    /// 轮级明细（思考文本 / 推理 / 工具调用 / 用量）
+    pub rounds: Vec<SomaTraceRoundDto>,
 }
 
-/// 轨迹条目的展示 / 合并标识：`(agent_id, run_id, scene)`
-///
-/// `run_id` 只在同一个图 run 内唯一：Phase1 意图分析与 Phase2 唤醒**共享**
-/// 主 `run_id`。因此单用 `run_id` 做合并键会把两个场景并成一条，做前端 DOM
-/// key / 展开态又会把两张卡片一起展开。后端查询合并与前端列表都走这里，
-/// 保证「合并键 = 展示标识」同源。
+impl SomaTraceListItem {
+    /// 本条轨迹的展示标识
+    pub fn entry_key(&self) -> String {
+        format!("{}|{}|{}", self.agent_id, self.run_id, self.scene)
+    }
+}
+
+/// 该场景的轨迹是否对应一条可回查的记忆条目（input / output）
+pub fn soma_trace_has_memory_entry(scene: &str) -> bool {
+    matches!(scene, "awaken" | "settle" | "compact" | "summary")
+}
+
+/// 轨迹条目的展示 / 合并标识：`(agent_id, run_id, scene)`（旧轨迹内部合并键，保留）
 pub fn think_trace_entry_key(agent_id: &str, run_id: &str, scene: &str) -> String {
     format!("{agent_id}|{run_id}|{scene}")
 }
 
-impl ThinkTraceListItem {
-    /// 本条轨迹的展示 / 合并标识，见 [`think_trace_entry_key`]
-    pub fn entry_key(&self) -> String {
-        think_trace_entry_key(&self.agent_id, &self.run_id, &self.scene)
-    }
-}
-
-/// 该场景的思考轨迹是否对应一条可回查的记忆条目（input / output）
-///
-/// 只有这四类场景的 `run_id` 与 `MemoryTrace.id` 同值：唤醒 / 沉淀 / 压缩
-/// 由唤醒主流程写记忆，总结退出由收尾路径写记忆；意图识别只落思考轨迹，
-/// 没有可回查的条目。
-pub fn think_trace_has_memory_entry(scene: &str) -> bool {
-    matches!(scene, "awaken" | "settle" | "compact" | "summary")
-}
-
-/// run 级小脑决策留痕的一条记录
-///
-/// 与 `ThinkTraceCerebellum`（后端落盘结构）字段一一对应，不做裁剪：
-/// `scene` × `decision` × `degraded` 是三维平表的三个维度，`applied` 区分
-/// 「判了但没改变下游」，`latency_ms` 是 p95 时延的唯一回收点。
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct ThinkTraceCerebellumDto {
-    /// 场景（thinking_strength.* / memory_relevance /
-    /// skill_relevance / inbox_relevance / chain_reply / bootstrap）
-    pub scene: String,
-    /// 决策结论（选中的选项 / 分数 / fallback / not_assembled）
-    pub decision: String,
-    /// 置信度（Pick 的概率；未产出结论时为 None）
-    pub confidence: Option<f32>,
-    /// 降级原因（None = 正常出结论）
-    pub degraded: Option<String>,
-    /// 是否真正影响了下游行为（false = 判了但未生效，如 Provider 未启用强度能力）
-    pub applied: bool,
-    /// 本次判定的真实调用耗时（毫秒）；未发生调用时为 None
-    pub latency_ms: Option<u64>,
-    /// 场景专属详情（与后端落盘字段一一对应；平表只读前六字段）
-    pub detail: Option<serde_json::Value>,
-}
-
 /// 单轮思考明细
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct ThinkTraceRoundDto {
+pub struct SomaTraceRoundDto {
     /// 轮次编号（1-based）
     pub round: usize,
-    /// 本轮模型可见文本
+    /// 本轮模型可见文本（工具轮里的思考说明或最终答复）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assistant_text: Option<String>,
-    /// 本轮推理摘要（仅 provider 返回的可读 summary）
-    pub reasoning: Vec<String>,
+    /// 本轮推理摘要 / 推理正文（空串 = 无推理输出）
+    #[serde(default)]
+    pub reasoning: String,
     /// 本轮工具调用
-    pub tool_calls: Vec<ThinkTraceToolCallDto>,
+    #[serde(default)]
+    pub tool_calls: Vec<SomaTraceToolCallDto>,
     /// 本轮输入 token
     pub input_tokens: u64,
     /// 本轮输出 token
@@ -426,65 +355,36 @@ pub struct ThinkTraceRoundDto {
     /// 本轮提示缓存命中的输入 token（provider 未上报时为 0）
     #[serde(default)]
     pub cached_tokens: u64,
-    /// 本轮思考/推理消耗的输出 token（`output_tokens` 的子集；未上报时为 0）
+    /// 本轮思考/推理消耗的输出 token（未上报时为 0）
     #[serde(default)]
     pub reasoning_tokens: u64,
-    /// 本轮 LLM 调用耗时（毫秒）
+    /// 本轮模型调用耗时（毫秒）
     pub duration_ms: u64,
-    /// 裁决结果：final / continue / reflect / exit
-    pub decision: Option<String>,
-    /// 本轮调用模型时实际下发的思考强度（0–100 分）；None = Provider 未启用该能力
+    /// 本轮实际下发的思考强度（0–100 分）；None = Provider 未启用该能力
     #[serde(default)]
     pub thinking_intensity: Option<ThinkingIntensity>,
-    /// 反射快通道一轮决策的留痕（规则集摘要 / 小脑详情）
+    /// 附加结构化细节（反射决策等非模型轮次）
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reflex: Option<serde_json::Value>,
+    pub detail: Option<serde_json::Value>,
 }
 
 /// 单轮内的一次工具调用
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct ThinkTraceToolCallDto {
-    /// 工具调用 trace ID（可据此查 tool_tracing 的完整入参/出参）
+pub struct SomaTraceToolCallDto {
+    /// 工具调用 trace ID
     pub call_id: Option<String>,
     /// 工具 wire name
     pub name: String,
-    /// 模型自述的调用意图（`internal_intent` 附注；缺失为 None）
+    /// 入参（JSON 文本，已剥离 `internal_intent` 键）
+    pub arguments: String,
+    /// 模型自述的调用意图（取自入参里的 `internal_intent`；模型没写时为 None）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub intent: Option<String>,
-    /// 入参预览（截断）
-    pub arguments: String,
-    /// 结果预览（截断）
+    /// 结果文本（未回执为 None）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<String>,
-    /// 执行状态：ok / error / blocked / not_found / pending
+    /// 执行状态：ok / error / pending
     pub status: String,
-}
-
-/// 单节点执行记录
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct ThinkTraceOccurrenceDto {
-    /// 节点名
-    pub node: String,
-    /// 同节点执行序号
-    pub seq: usize,
-    /// 图步编号
-    pub step: usize,
-    /// 节点产出信号
-    pub signal: Option<String>,
-}
-
-/// 单次选路记录
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct ThinkTraceRouteDto {
-    /// 图步编号
-    pub step: usize,
-    /// 候选节点
-    pub candidates: Vec<String>,
-    /// 实际选择节点
-    pub chosen: String,
-    /// 选路来源（unique / deterministic / advisor / fallback）
-    pub via: String,
-    /// 选择原因
-    pub reason: Option<String>,
 }
 
 // ==================== 记忆轨迹 ====================
@@ -657,8 +557,8 @@ pub struct SpeechEvent {
 mod tests {
     use super::*;
 
-    fn item(agent_id: &str, run_id: &str, scene: &str) -> ThinkTraceListItem {
-        ThinkTraceListItem {
+    fn item(agent_id: &str, run_id: &str, scene: &str) -> SomaTraceListItem {
+        SomaTraceListItem {
             agent_id: agent_id.to_string(),
             run_id: run_id.to_string(),
             scene: scene.to_string(),
@@ -667,13 +567,10 @@ mod tests {
     }
 
     #[test]
-    fn entry_key_keeps_shared_run_id_apart_across_scenes() {
-        // Phase1 意图与 Phase2 唤醒共享 run_id，展示 / 合并键必须按 scene 区分
+    fn entry_key_distinguishes_scenes_sharing_run_id() {
         let intent = item("agent-a", "run-1", "intent-analyze");
         let awaken = item("agent-a", "run-1", "awaken");
         assert_ne!(intent.entry_key(), awaken.entry_key());
-
-        // 同一 (agent, run, scene) 的重跑必须落到同一个键，后端才能合并片段
         assert_eq!(
             intent.entry_key(),
             item("agent-a", "run-1", "intent-analyze").entry_key()
@@ -681,11 +578,9 @@ mod tests {
     }
 
     #[test]
-    fn memory_entry_scenes_cover_both_compact_and_summary() {
-        // 压缩与总结退出都会写记忆条目，轨迹面板两者都要能回查 input / output
-        assert!(think_trace_has_memory_entry("compact"));
-        assert!(think_trace_has_memory_entry("summary"));
-        // 意图识别只落思考轨迹，没有可回查的条目
-        assert!(!think_trace_has_memory_entry("intent-analyze"));
+    fn memory_entry_scenes_cover_compact_and_summary() {
+        assert!(soma_trace_has_memory_entry("compact"));
+        assert!(soma_trace_has_memory_entry("summary"));
+        assert!(!soma_trace_has_memory_entry("intent-analyze"));
     }
 }

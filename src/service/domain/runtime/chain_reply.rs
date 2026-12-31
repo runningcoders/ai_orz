@@ -323,9 +323,8 @@ pub(crate) const HEAD_KEEP: usize = 3;
 
 /// 本场景的「最近对话」条数
 ///
-/// 通用口径 [`context::RECENT_DIALOGUE_LIMIT`] = 3 是给另外六个接入点的保守值；
-/// 本场景要判「这条消息有没有新信息」，3 条短期记忆摘要常常不够覆盖链起点前后
-/// 的语义，故单列 8 条（同一份 `Brain.memories`，零额外 IO）。
+/// 本场景要判「这条消息有没有新信息」，条数太少常常不够覆盖链起点前后的语义，
+/// 故单列 8 条（同一份 `Brain.memories`，零额外 IO）。
 pub(crate) const CHAIN_RECENT_DIALOGUE_LIMIT: usize = 8;
 
 /// 本次判据的输入 token 预算 = **provider 推荐上下文长度**（容量即预算）

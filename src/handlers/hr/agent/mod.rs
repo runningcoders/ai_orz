@@ -25,7 +25,7 @@ pub mod property_attach;
 pub mod query_agents;
 pub mod query_memory;
 pub mod query_memory_traces;
-pub mod query_think_traces;
+pub mod query_soma_traces;
 pub mod recommend_seed_nodes;
 pub mod reflex_tools;
 pub mod runtime_dto;
@@ -68,7 +68,7 @@ pub use onboard_agent::onboard_agent_handler;
 pub use query_agents::query_agents_handler;
 pub use query_memory::query_memory_handler;
 pub use query_memory_traces::{get_memory_trace_handler, query_memory_traces_handler};
-pub use query_think_traces::query_think_traces_handler;
+pub use query_soma_traces::query_soma_traces_handler;
 pub use recommend_seed_nodes::recommend_seed_nodes_handler;
 pub use runtime_list::runtime_list_handler;
 pub use runtime_status::runtime_status_handler;
@@ -166,6 +166,7 @@ pub fn build_status_response(agent: &Agent) -> UpdateAgentStatusResponse {
                     env: _,
                     timeout_secs,
                     prompt_template,
+                    options,
                 }) => Some(AgentExternalConfigInfo {
                     cli: Some(AgentCliConfig {
                         command,
@@ -173,6 +174,7 @@ pub fn build_status_response(agent: &Agent) -> UpdateAgentStatusResponse {
                         work_dir,
                         timeout_secs,
                         prompt_template,
+                        options: *options,
                     }),
                     remote: None,
                 }),
@@ -248,6 +250,9 @@ pub fn build_status_response(agent: &Agent) -> UpdateAgentStatusResponse {
         ear_provider_id: agent.po.ear_provider_id.clone(),
         mouth_provider_id: agent.po.mouth_provider_id.clone(),
         external_config,
+        external_protocol: kind
+            .is_external()
+            .then(|| agent.po.external_protocol().to_string()),
         runtime_config,
         status: agent.po.status as i32,
         created_at: agent.po.created_at,

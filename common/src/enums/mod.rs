@@ -6,6 +6,7 @@ pub mod artifact;
 pub mod caller_type;
 pub mod cron_trigger;
 pub mod event_topic;
+pub mod external_agent_protocol;
 pub mod file;
 pub mod mcp_server;
 pub mod memory;
@@ -35,6 +36,7 @@ pub use cron_trigger::{
     CreatorType, ScheduleDateTerm, TriggerBehavior, TriggerExecStatus, TriggerStatus, TriggerType,
 };
 pub use event_topic::EventTopic;
+pub use external_agent_protocol::ExternalAgentProtocol;
 pub use file::FileType;
 pub use mcp_server::{McpServerStatus, McpTransport};
 pub use memory::{

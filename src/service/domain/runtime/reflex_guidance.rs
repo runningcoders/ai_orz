@@ -24,18 +24,38 @@
 //! 入口：`ReflexBridgeImpl::handle_guidance` → `run_reflex_guidance_impl`。
 
 use std::sync::Arc;
+use std::time::Duration;
 
+use crate::models::agent::Agent;
+use crate::models::message::{Message, MessagePo};
 use crate::models::prompt_builder::ReflexPromptScene;
+use crate::models::reflex_artifact::{ReflexArtifact, ReflexArtifactScope};
+use crate::models::skill::{Skill, SkillPo};
+use crate::models::tool::Tool;
 use crate::pkg::RequestContext;
+use crate::pkg::agent_runtime_state::AgentRuntimeStateManager;
+use crate::pkg::reflex::{REFLEX_GUIDANCE_BUSY_ID, REFLEX_REVIEW_BUSY_ID};
+use crate::service::domain::runtime::RuntimeAwakening;
 use crate::service::domain::runtime::RuntimeDomainImpl;
-use crate::service::domain::runtime::lifecycle;
-use crate::service::domain::runtime::lifecycle::reflex::ReflexLifecycle;
+use crate::service::domain::runtime::awakening::build_scene_tool_descriptors;
+use crate::service::domain::runtime::busy_guard::BusyGuard;
+use crate::service::domain::runtime::reflex_context_pack::collect_keywords;
+use crate::service::domain::runtime::soma_business::reflex_brain::{
+    ReflexBrainInput, ReflexPromptSeed,
+};
+use crate::service::domain::runtime::types::ThinkingOptions;
+use crate::service::domain::runtime::types::config_resolve;
 use common::constants::reply::is_no_reply_sentinel;
-use common::enums::{MessageRole, MessageType, ThinkingScene};
-use common::error::Result;
+use common::enums::{AgentRuntimeMode, MessageRole, MessageType, ThinkingScene};
+use common::error::{Result, err};
 
 /// 指导正文送入 Prompt 前的长度上限（防止一条巨消息撑爆旁路上下文）。
 const MAX_GUIDANCE_CHARS: usize = 4000;
+
+/// 反射通路抢占等待上限：抢不到（全局静默沉淀中 / 本通路已有在飞 run）时等待释放，
+/// 超时则中止本次思考（绝不无 guard 地并发跑同一通路）。
+const REFLEX_LANE_WAIT_TIMEOUT: Duration = Duration::from_secs(600);
+const REFLEX_LANE_WAIT_INTERVAL: Duration = Duration::from_millis(200);
 
 /// 触发本次旁路思考的来源消息身份（Final 自动回写用）。
 ///
@@ -96,13 +116,13 @@ pub(crate) struct ReflexGuidanceInput<'a> {
 }
 
 impl RuntimeDomainImpl {
-    /// 跑一次 Reflex 场景的思考生命周期。
+    /// 跑一次 Reflex 场景的旁路思考（Soma `Lane::ReflexBrain`）。
     ///
     /// 产物文件由 Agent 经 FS 工具写到固定锚点、经产物工具注册为任务产物；
     /// 框架不手写产物，也不从 Final 兜底写入。
     ///
     /// 返回 Final 正文交给 bridge 回写触发者（`None` = 未产出 Final / 内部指令
-    /// 无需回写）。回写判定与投递不放在生命周期里，保持「思考只产出结论」。
+    /// 无需回写）。回写判定与投递不放在思考链路里，保持「思考只产出结论」。
     pub(crate) async fn run_reflex_guidance_impl(
         &self,
         ctx: RequestContext,
@@ -125,27 +145,209 @@ impl RuntimeDomainImpl {
             return Ok(None);
         }
 
-        // 借用视角 → 生命周期需要的所有权；之后由 runner 统一驱动。
-        // ⚠️ 上层 HR domain 已装配 tools + skills，这里只把结果透传进去。
-        let turn = lifecycle::LifecycleTurn::new(ctx, ThinkingScene::Reflex)
-            .with_run_id(run_id.to_string())
-            .with_agent(agent);
-        let mut lifecycle = ReflexLifecycle::new(
-            Arc::new(self.clone()),
-            agent_id.to_string(),
+        // 反射通路独立 Busy 槽：本 run 只抢反射通路的槽，不碰常规通路。
+        // 道内串行（idle 才抢得到）；全局 Resting（沉淀）期间抢不到时等待释放，
+        // 超时则中止本次思考，绝不无 guard 并发跑同一通路。
+        let busy_id = busy_message_id.map(str::to_string).unwrap_or_else(|| {
+            match scene {
+                ReflexPromptScene::Review => REFLEX_REVIEW_BUSY_ID,
+                ReflexPromptScene::Guidance => REFLEX_GUIDANCE_BUSY_ID,
+            }
+            .to_string()
+        });
+        let mgr = AgentRuntimeStateManager::global();
+        let deadline = tokio::time::Instant::now() + REFLEX_LANE_WAIT_TIMEOUT;
+        loop {
+            if mgr.try_set_busy_in(
+                agent_id,
+                AgentRuntimeMode::Reflex,
+                &busy_id,
+                Some(task_id),
+                Some(project_id),
+            ) {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(err!(
+                    Conflict,
+                    "反射通路不可用（全局静默或本通路已有 run 在跑），跳过本次思考"
+                ));
+            }
+            tokio::time::sleep(REFLEX_LANE_WAIT_INTERVAL).await;
+        }
+        let _scene_busy = BusyGuard::for_lane(agent_id.to_string(), AgentRuntimeMode::Reflex);
+
+        self.execute_reflex_brain(
+            ctx,
+            agent_id,
             guidance,
-            project_id.to_string(),
-            task_id.to_string(),
+            agent,
+            project_id,
+            task_id,
             inbox.cloned(),
             scene,
-            images.to_vec(),
-            busy_message_id.map(str::to_string),
-        );
-        lifecycle::TurnRunner::new(&mut lifecycle, turn)
-            .run()
-            .await?;
-        Ok(lifecycle.take_final_content())
+            run_id,
+            images,
+        )
+        .await
     }
+
+    /// 准备素材并交给 Soma 反射旁路会话执行
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_reflex_brain(
+        &self,
+        ctx: RequestContext,
+        agent_id: &str,
+        guidance: String,
+        agent: Agent,
+        project_id: &str,
+        task_id: &str,
+        inbox: Option<crate::service::domain::runtime::reflex_inbox::ReflexInbox>,
+        scene: ReflexPromptScene,
+        run_id: &str,
+        images: &[crate::models::cortex_types::ImagePart],
+    ) -> Result<Option<String>> {
+        // 1. 装配 Brain（内部解析 ModelProvider），并把补充后的 ctx 写回
+        let mut agent = agent;
+        let ctx = self.wake_agent_brain(ctx, &mut agent).await?;
+
+        // 2. 反射专属上下文：产物索引 + 技能索引 + 同上下文消息与记忆
+        let artifact = load_artifact_snapshot(&ctx, agent_id, project_id, task_id).await;
+        let artifact_index = artifact
+            .as_ref()
+            .map(|a| a.render_index())
+            .unwrap_or_default();
+        let (skill_names, skill_index) = {
+            let selected = selected_reflex_skills(&agent, artifact.as_ref());
+            let names: Vec<String> = selected.iter().map(|s| s.name().to_string()).collect();
+            let index = reflex_skill_index(&selected);
+            (names, index)
+        };
+        let keywords = collect_keywords(
+            artifact
+                .as_ref()
+                .map(|a| a.game_name.as_str())
+                .unwrap_or_default(),
+            &skill_names,
+            &guidance,
+        );
+        let pack = self
+            .collect_reflex_context_pack(&ctx, agent_id, project_id, task_id, &keywords)
+            .await;
+
+        // 3. 项目 / 任务实体：让 base 渲染真实上下文；失败只降级为不带实体
+        let project = crate::service::dal::project::dal()
+            .find_by_id(ctx.clone(), project_id)
+            .await
+            .ok()
+            .flatten();
+        let task = crate::service::dal::task::dal()
+            .find_by_id(ctx.clone(), task_id)
+            .await
+            .ok()
+            .flatten();
+        let options = ThinkingOptions {
+            scene: ThinkingScene::Reflex,
+            project,
+            task,
+            ..Default::default()
+        };
+        // 构造仅用于 Prompt 公共区块渲染的最小指导消息
+        let message = reflex_guidance_message(agent_id, &guidance);
+
+        // 4. 公共 base 素材只取一次，溢出压缩回环复用同一份素材重建 prompt
+        let skills: Vec<SkillPo> = agent.skills().iter().map(|s| s.po.clone()).collect();
+        let seed = ReflexPromptSeed {
+            pack,
+            artifact_index,
+            skill_index,
+            skills,
+        };
+
+        // 5. 场景工具集：FS 写锚点 + 产物注册 + 项目任务上下文 + 神经工具
+        let tool_descriptors = build_scene_tool_descriptors(&agent, ThinkingScene::Reflex);
+        let tools: Vec<Tool> = agent
+            .tools()
+            .iter()
+            .filter(|t| ThinkingScene::Reflex.is_tool_allowed(&t.po.get_tags()))
+            .cloned()
+            .collect();
+        let max_rounds = config_resolve::max_thinking_rounds(&agent);
+
+        let input = ReflexBrainInput {
+            domain: Arc::new(self.clone()),
+            ctx,
+            agent: Arc::new(agent),
+            message,
+            options,
+            run_id: run_id.to_string(),
+            tool_descriptors,
+            tools,
+            inbox,
+            max_rounds,
+            scene,
+            guidance,
+            project_id: project_id.to_string(),
+            task_id: task_id.to_string(),
+            images: images.to_vec(),
+            seed,
+        };
+        crate::service::domain::runtime::soma_business::reflex_brain::run_guidance(input).await
+    }
+}
+
+/// 读取已有 Reflex 产物：任务产物是权威源，新任务尚未发布时回退工作区暂存。
+async fn load_artifact_snapshot(
+    ctx: &RequestContext,
+    agent_id: &str,
+    project_id: &str,
+    task_id: &str,
+) -> Option<ReflexArtifact> {
+    let scope = ReflexArtifactScope {
+        project_id: project_id.to_string(),
+        task_id: task_id.to_string(),
+    };
+    crate::service::domain::runtime::reflex_brain::load_from_task(ctx, agent_id, &scope)
+        .await
+        .ok()
+}
+
+/// 本次参与快判的技能：产物声明优先，未声明时用 Agent 已安装技能
+fn selected_reflex_skills<'a>(
+    agent: &'a Agent,
+    artifact: Option<&ReflexArtifact>,
+) -> Vec<&'a Skill> {
+    let declared = artifact.filter(|a| !a.skills.is_empty());
+    agent
+        .skills()
+        .iter()
+        .filter(|skill| {
+            declared.is_none_or(|a| a.skills.iter().any(|name| name.as_str() == skill.name()))
+        })
+        .collect()
+}
+
+/// 已装 Reflex 技能的 name / id 索引（复盘写回用）
+fn reflex_skill_index(skills: &[&Skill]) -> String {
+    let mut out = String::new();
+    for skill in skills {
+        out.push_str(&format!("- {}（id: {}）\n", skill.name(), skill.po.id));
+    }
+    out
+}
+
+/// 构造仅用于 Prompt 公共区块渲染的最小指导消息
+fn reflex_guidance_message(agent_id: &str, guidance: &str) -> Message {
+    let po = MessagePo {
+        id: format!("reflex-guidance-{}", agent_id),
+        to_id: agent_id.to_string(),
+        from_role: MessageRole::User,
+        to_role: MessageRole::Agent,
+        message_type: MessageType::Text,
+        content: guidance.to_string(),
+        ..Default::default()
+    };
+    Message::from_po(po)
 }
 
 #[cfg(test)]

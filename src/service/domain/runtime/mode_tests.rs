@@ -122,7 +122,7 @@ async fn runtime_status_top_level_equals_reflex_binding_contract(pool: sqlx::sql
         "前置：首次进入必须是 Entered"
     );
 
-    let binding = crate::pkg::reflex::ReflexHost::global()
+    let binding = crate::service::domain::runtime::soma_business::ReflexHost::global()
         .context(&agent_id)
         .expect("前置：enter_reflex 必须写入 ReflexContext binding");
 
@@ -167,7 +167,7 @@ async fn runtime_status_top_level_equals_reflex_binding_contract(pool: sqlx::sql
         "反证：不匹配的上下文不得判 true"
     );
 
-    crate::pkg::reflex::ReflexHost::global()
+    crate::service::domain::runtime::soma_business::ReflexHost::global()
         .stop(&agent_id)
         .await;
     manager.remove(&agent_id);
@@ -189,7 +189,7 @@ async fn runtime_status_stays_aligned_with_binding_after_switch_required_and_exi
 
     let manager = crate::pkg::agent_runtime_state::AgentRuntimeStateManager::global();
     manager.remove(&agent_id);
-    let host = crate::pkg::reflex::ReflexHost::global();
+    let host = crate::service::domain::runtime::soma_business::ReflexHost::global();
 
     let runtime = crate::service::domain::runtime::domain();
     let entered = runtime

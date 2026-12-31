@@ -1,16 +1,13 @@
 //! Runtime Awakening 具体实现
 //!
-//! 本文件只保留 `RuntimeAwakening` trait 的四大入口方法：
+//! 本文件保留 `RuntimeAwakening` trait 的三个入口方法：
 //! - `wake_agent_brain`：装配 Brain
-//! - `awaken`：唤醒并跑完一次思考生命周期（**编排在 `lifecycle::standard`，
-//!   图执行仍走 `legacy_awaken`**；这里只做入口转发，见方法注释）
+//! - `awaken`：外部 Agent 一次性派单（内部 Agent 已迁至 Soma 有机体）
 //! - `settle_pending`：沉睡沉淀记忆（**编排在 `lifecycle::settle`，图执行走
 //!   `legacy_settle`**）
-//! - `analyze_input_intent`：意图分析（**编排在 `lifecycle::intent`**，核心委托
-//!   `intent_analyze`）
 //!
-//! 共享类型在 `types.rs`，think loop 引擎在 `think_loop.rs`，
-//! 意图分析核心 + JSON 解析在 `intent_analyze.rs`，总结退出在 `summary.rs`。
+//! 共享类型在 `types.rs`，think loop 引擎在 `think_loop.rs`。
+//! 旧常规唤醒图（`legacy_awaken`）与意图分析链路已随内部 Agent 迁移下线。
 
 use crate::enrich_ctx;
 use crate::models::agent::Agent;
@@ -19,7 +16,6 @@ use crate::models::cortex_types::{ImagePart, ToolDescriptor};
 use crate::models::message::Message;
 use crate::models::prompt_builder::{PriorMessageScope, PromptBuilder};
 use crate::models::skill::SkillPo;
-use crate::pkg::agent_runtime_state::{AgentRuntimeStateManager, AgentThinkRuntime};
 use crate::pkg::paths;
 use crate::pkg::request_context::RequestContext;
 use crate::service::dao::memory::{MemoryQuery, MemorySortOrder};
@@ -31,7 +27,17 @@ use common::enums::{MemoryStatus, MemoryType};
 use common::error::Result;
 use std::sync::Arc;
 
-use super::think_loop::context_overflow_threshold;
+/// 上下文溢出阈值（token）：取模型提供方的推荐上下文长度；未配置时返回 None（不启用阈值）。
+///
+/// 取值链只有一处实现（`ModelProviderConfig::recommended_context_length_tokens`），
+/// 各慢通路（唤醒 / 沉淀 / 反射旁路 / 压缩）共用同一口径，禁止各处再算一份比例。
+pub(crate) fn context_overflow_threshold(agent: &Agent) -> Option<u64> {
+    agent
+        .brain
+        .as_ref()
+        .and_then(|brain| brain.model_provider())
+        .and_then(|po| po.recommended_context_length_tokens())
+}
 
 /// 单条多模态用户消息的视觉 part 上限（锚点 + 本批注入消息共用）
 ///
@@ -41,49 +47,9 @@ pub(crate) const MAX_IMAGES_PER_MESSAGE: usize = common::mime::MAX_VISION_IMAGES
 // ==================== re-export（保持外部引用路径不变）====================
 // pub use 同时完成导入（供本文件内部使用）和 re-export（供外部 awakening::xxx 访问）
 
-pub use super::intent_analyze::{extract_first_json_object, parse_intent_analysis_json};
-pub use super::types::{IntentAnalysis, ThinkLoopResult, ThinkingOptions};
+pub use super::types::ThinkingOptions;
 
 // ==================== 场景辅助函数（消除重复逻辑）====================
-
-/// 创建思考运行时并注册到 StateManager。
-///
-/// 在 awaken / sleep_and_settle / intent_analyze / summary 中重复出现的初始化逻辑：
-/// 1. 创建 AgentThinkRuntime（绑定 trace_id）
-/// 2. 注册到 AgentRuntimeStateManager（供 cancel-thinking / runtime-status 查询）
-/// 3. 把上下文压缩阈值同步进运行时内存（纯内存不入库），供前端渲染进度
-///
-/// 退出裁决脚本不在这里构造：`run_think_loop` 会按名从策略配置中心装载。
-pub(super) fn init_think_runtime(agent: &Agent, trace_id: &str) -> Arc<AgentThinkRuntime> {
-    init_think_runtime_in(agent, trace_id, common::enums::AgentRuntimeMode::Standard)
-}
-
-/// 创建思考运行时并按通路归属注册到 StateManager（常规 run / 反射 run 各自挂自己的槽）。
-///
-/// 2. 注册到 `AgentRuntimeStateManager` 对应通路的槽（供 cancel-thinking / 前端按通路查询）；
-/// 3. 把上下文压缩阈值同步进**该通路**的运行态内存，供前端渲染进度。
-pub(super) fn init_think_runtime_in(
-    agent: &Agent,
-    trace_id: &str,
-    lane: common::enums::AgentRuntimeMode,
-) -> Arc<AgentThinkRuntime> {
-    let think_runtime = Arc::new(AgentThinkRuntime::new(
-        agent.po.id.clone(),
-        trace_id.to_string(),
-    ));
-    AgentRuntimeStateManager::global().set_think_runtime_in(
-        &agent.po.id,
-        lane,
-        think_runtime.clone(),
-    );
-    let overflow_threshold = context_overflow_threshold(agent).unwrap_or(0);
-    AgentRuntimeStateManager::global().record_context_length_threshold_in(
-        &agent.po.id,
-        lane,
-        overflow_threshold,
-    );
-    think_runtime
-}
 
 /// 按场景过滤工具，构建 ToolDescriptor 列表
 ///
@@ -252,23 +218,23 @@ pub(super) async fn mount_ontology_lexicon(
 /// 视觉 part 在这里一次性解析，共用同一张 4 张上限的白名单。返回的第三项是
 /// 「仅注入消息贡献的图像」，供 Phase 2 seed / 续跑追加去重合并（Phase 1 修订
 /// 可能已经把它们放进同一条多模态消息，重复追加会撑爆上限）。
-async fn resolve_message_resources(
+pub(crate) async fn resolve_message_resources(
     ctx: &RequestContext,
     message: &Message,
     extra_attachment_ids: &[String],
-) -> (Vec<String>, Vec<ImagePart>, Vec<ImagePart>) {
+) -> (Vec<String>, Vec<ImagePart>) {
     let mut lines: Vec<String> = Vec::new();
     let mut images: Vec<ImagePart> = Vec::new();
 
     // 仅用户发来的当前消息注入（token 裁剪口径：历史/系统消息零图像 part）
     if message.from_role() != common::enums::MessageRole::User {
-        return (lines, images, Vec::new());
+        return (lines, images);
     }
 
     let att_ids = message.attachment_ref_ids();
     let (_, ref_arts) = message.resource_ref_ids();
     if att_ids.is_empty() && ref_arts.is_empty() && extra_attachment_ids.is_empty() {
-        return (lines, images, Vec::new());
+        return (lines, images);
     }
 
     let artifact_dal = crate::service::dal::artifact::dal();
@@ -276,7 +242,6 @@ async fn resolve_message_resources(
     for att_id in &att_ids {
         append_attachment_resource(ctx, att_id, "附件", Some(body), &mut images, &mut lines).await;
     }
-    let injected_from = images.len();
     // 与锚点引用去重：同一附件既被锚点引用又被补充消息引用时只注入一次。
     let mut seen: std::collections::HashSet<String> = att_ids.iter().cloned().collect();
     for att_id in extra_attachment_ids {
@@ -293,7 +258,6 @@ async fn resolve_message_resources(
         )
         .await;
     }
-    let injected_images = images[injected_from..].to_vec();
 
     for art_id in &ref_arts {
         match artifact_dal.find_by_id(ctx.clone(), art_id).await {
@@ -319,7 +283,7 @@ async fn resolve_message_resources(
         }
     }
 
-    (lines, images, injected_images)
+    (lines, images)
 }
 
 /// 把一组附件引用解析成视觉 part（供轮级 `poll_round` 尾插带图补充消息用）。
@@ -521,6 +485,11 @@ impl RuntimeAwakening for RuntimeDomainImpl {
         ctx: RequestContext,
         agent: &mut Agent,
     ) -> Result<RequestContext> {
+        // 外部 Agent 是独立外包个体，没有我们的大脑：不装配 Brain、不进思考循环
+        if agent.po.kind.is_external() {
+            return Ok(ctx);
+        }
+
         // 幂等：brain 已装配则直接返回原 ctx（无需再 enrich provider 字段）
         if agent.brain.is_some() {
             return Ok(ctx);
@@ -562,9 +531,8 @@ impl RuntimeAwakening for RuntimeDomainImpl {
         crate::log_info!(
             &ctx,
             "wake_agent_brain",
-            "brain woken, agent_id={}, kind={:?}, model_provider={}",
+            "brain woken, agent_id={}, model_provider={}",
             agent.po.id,
-            brain.kind,
             brain
                 .model_provider
                 .as_ref()
@@ -577,14 +545,10 @@ impl RuntimeAwakening for RuntimeDomainImpl {
         Ok(ctx)
     }
 
-    /// 唤醒 Agent：一次完整思考生命周期的执行入口
+    /// 唤醒 Agent：**仅服务外部 Agent 的一次性派单**
     ///
-    /// 编排已收敛到 [`lifecycle::standard::StandardLifecycle`]：Trace 准备 / 图依赖
-    /// 装配 / 结果映射都在生命周期钩子里，由 [`TurnRunner`] 保证
-    /// `prepare → execute → finish` 的顺序与「收尾恰好一次」。
-    ///
-    /// ⚠️ 忙碌状态 / 压缩回环 / 统计上报 / 异常兜底仍在 [`legacy_awaken`] 图编排内，
-    /// 这里只做「输入 → 生命周期 → 结果」的转换。
+    /// 内部 Agent 的唤醒已迁移到 Soma 有机体（`soma_business`，由消息消费者
+    /// 经 `wake_with_soma` 驱动），不再经过本方法。
     async fn awaken(
         &self,
         ctx: RequestContext,
@@ -592,18 +556,13 @@ impl RuntimeAwakening for RuntimeDomainImpl {
         message: &Message,
         options: &ThinkingOptions,
     ) -> Result<AwakeningResult> {
-        let turn = super::lifecycle::LifecycleTurn::new(ctx, ThinkingScene::Awaken)
-            .with_agent(agent.clone())
-            .with_message(message.clone())
-            .with_options(options.clone());
-        let mut lifecycle =
-            super::lifecycle::standard::StandardLifecycle::new(Arc::new(self.clone()));
-        super::lifecycle::TurnRunner::new(&mut lifecycle, turn)
-            .run()
-            .await?;
-        lifecycle
-            .take_outcome()
-            .ok_or_else(|| common::error::err!(Internal, "awaken 生命周期未产出结果"))
+        if !agent.po.kind.is_external() {
+            return Err(common::error::err!(
+                Internal,
+                "内部 Agent 的唤醒由 Soma 有机体承接，RuntimeAwakening::awaken 仅服务外部 Agent 一次性派单"
+            ));
+        }
+        super::external_dispatch::run_external_dispatch(self, ctx, agent, message, options).await
     }
 
     /// 扫描全部未沉淀短期记忆，按上下文预算分批沉淀（与 awaken 对称）
@@ -623,35 +582,36 @@ impl RuntimeAwakening for RuntimeDomainImpl {
         options: &ThinkingOptions,
         settle_limit: usize,
     ) -> Result<usize> {
-        let turn = super::lifecycle::LifecycleTurn::new(ctx, ThinkingScene::Settle)
-            .with_agent(agent.clone())
-            .with_options(options.clone());
-        let mut lifecycle =
-            super::lifecycle::settle::SettleLifecycle::new(Arc::new(self.clone()), settle_limit);
-        super::lifecycle::TurnRunner::new(&mut lifecycle, turn)
-            .run()
-            .await?;
-        Ok(lifecycle.take_settled_count().unwrap_or_default())
-    }
-
-    async fn analyze_input_intent(
-        &self,
-        ctx: RequestContext,
-        agent: &Agent,
-        message: &Message,
-        options: &ThinkingOptions,
-    ) -> Result<IntentAnalysis> {
-        let turn = super::lifecycle::LifecycleTurn::new(ctx, ThinkingScene::IntentAnalyze)
-            .with_agent(agent.clone())
-            .with_message(message.clone())
-            .with_options(options.clone());
-        let mut lifecycle = super::lifecycle::intent::IntentLifecycle::new(Arc::new(self.clone()));
-        super::lifecycle::TurnRunner::new(&mut lifecycle, turn)
-            .run()
-            .await?;
-        lifecycle
-            .take_result()
-            .ok_or_else(|| common::error::err!(Internal, "intent 生命周期未产出结果"))
+        let ctx = crate::enrich_ctx!(&ctx, agent);
+        crate::log_info!(
+            &ctx,
+            "settle_pending",
+            "settle entered, agent_id={}, settle_limit={}, has_project={}",
+            agent.po.id,
+            settle_limit,
+            options.project.is_some()
+        );
+        let input = crate::service::domain::runtime::soma_business::settle::SettleInput {
+            domain: Arc::new(self.clone()),
+            ctx: ctx.clone(),
+            agent: agent.clone(),
+            options: options.clone(),
+            trace_ids: Vec::new(),
+            settle_limit,
+        };
+        let outcome =
+            crate::service::domain::runtime::soma_business::settle::run_settle(input).await?;
+        crate::log_info!(
+            &ctx,
+            "settle_pending",
+            "settle finished, agent_id={}, batches={}, attempts={}, settled={}, blocked={:?}",
+            outcome.agent_id,
+            outcome.batches,
+            outcome.attempts,
+            outcome.settled_count,
+            outcome.blocked
+        );
+        Ok(outcome.settled_count)
     }
 }
 
@@ -821,8 +781,6 @@ pub(crate) struct MessageBusinessBlocks {
     pub resource_lines: Vec<String>,
     /// 锚点 + 本批吸收消息的视觉 parts（共用 4 张上限）
     pub vision_parts: Vec<ImagePart>,
-    /// 仅本批吸收消息贡献的视觉 parts（Phase 2 seed / 续跑追加去重合并用）
-    pub injected_vision_parts: Vec<ImagePart>,
 }
 
 /// `extra_attachment_ids` 来自 [`super::inbox::InboxState::absorbed_attachment_ids`]：
@@ -835,14 +793,13 @@ pub(crate) async fn fetch_message_business_blocks(
     prior_limit: usize,
 ) -> MessageBusinessBlocks {
     let prior = fetch_prior_messages(ctx, message, agent_id, prior_limit).await;
-    let (mut resource_lines, vision_parts, injected_vision_parts) =
+    let (mut resource_lines, vision_parts) =
         resolve_message_resources(ctx, message, extra_attachment_ids).await;
     append_attachment_description_guidance(message, &mut resource_lines);
     MessageBusinessBlocks {
         prior,
         resource_lines,
         vision_parts,
-        injected_vision_parts,
     }
 }
 

@@ -6,7 +6,8 @@ use crate::models::tool::Tool;
 use crate::models::vector::{SearchMatchInfo, VectorPayload, Vectorizable};
 use crate::pkg::agent_runtime_state::AgentRuntimeInfo;
 use crate::pkg::request_context::{EnrichContext, RequestContextBuilder};
-use common::enums::{AgentStatus, ThinkingIntensity, VoiceStyle};
+use common::api::ExternalCliOptions;
+use common::enums::{AgentStatus, ExternalAgentProtocol, ThinkingIntensity, VoiceStyle};
 use common::models::{AgentStats, ModelCallStats};
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
@@ -108,6 +109,10 @@ pub struct AgentRuntimeConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_config: Option<ExternalAgentConfig>,
 
+    /// 外部 Agent 下游协议（None = 按 command / kind 推断，兼容历史配置）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_protocol: Option<ExternalAgentProtocol>,
+
     /// 思考强度覆盖（0–100 分，None = 跟随 Provider 基准）
     ///
     /// 仅在 Provider 已配置 `thinking_intensity` 时生效（Provider 侧未配置视为
@@ -156,6 +161,9 @@ pub enum ExternalAgentConfig {
         /// 自定义 prompt 模板（None 用默认模板）
         /// 使用 {prompt} 占位符标记 prompt 位置
         prompt_template: Option<String>,
+        /// 归一化运行选项（由 `pkg::external_agent::presets` 按协议翻译）
+        #[serde(default)]
+        options: Box<ExternalCliOptions>,
     },
     /// A2A 远程执行器配置
     Remote {
@@ -185,6 +193,7 @@ impl Default for AgentRuntimeConfig {
             memory_recall_top_k: 0,
             enable_round_reflect: false,
             external_config: None,
+            external_protocol: None,
             thinking_intensity: None,
             voice: None,
         }
@@ -578,6 +587,21 @@ impl AgentPo {
         self.set_runtime_config(&runtime_config);
     }
 
+    /// 解析外部 Agent 下游协议：显式声明优先，否则按配置推断（兼容历史数据）
+    pub fn external_protocol(&self) -> ExternalAgentProtocol {
+        let config = self.get_runtime_config();
+        if let Some(protocol) = config.external_protocol {
+            return protocol;
+        }
+        match config.external_config {
+            Some(ExternalAgentConfig::Remote { .. }) => ExternalAgentProtocol::A2a,
+            Some(ExternalAgentConfig::Cli { command, .. }) => {
+                ExternalAgentProtocol::infer_from_command(&command)
+            }
+            None => ExternalAgentProtocol::GenericCli,
+        }
+    }
+
     /// 获取 CLI 配置（仅当 Agent 是 CLI 类型且配置正确时返回拥有所有权的值）
     pub fn get_cli_config(&self) -> Option<CliAgentConfig> {
         let config = self.get_runtime_config();
@@ -589,6 +613,7 @@ impl AgentPo {
                 env,
                 timeout_secs,
                 prompt_template,
+                options: _,
             } => {
                 if !self.kind.is_cli() {
                     return None;

@@ -66,10 +66,14 @@ impl RuntimeDomainImpl {
             return Err(err!(NotFound, "Agent {} 不存在", agent_id));
         }
 
-        // ② 投递取消信号：`cancel()` 同步翻 AtomicBool（快照读）并广播 watch ——
-        //    在飞的 LLM / 小脑 await 由 `select!` 竞争立即抢占（`race_cancel`）。
-        //    注意：被抢占用的是「我们不再等它」，已派出去的工具调用不会被中断（T2 口径）。
-        let cancelled = AgentRuntimeStateManager::global().cancel_thinking(agent_id);
+        // ② 投递取消信号：两条路都要打——
+        //    - 状态管理器：同步翻运行态 `cancel_flag` + 广播 watch（旧链/运行态展示口径）；
+        //    - 有机体宿主：取消 Soma Think 通路的取消令牌（新链路会话据此打断等待）。
+        //    ⚠️ 不能用 `||` 短路：运行态已登记时前者恒返回 true，短路会让中枢永远收不到取消。
+        let state_cancelled = AgentRuntimeStateManager::global().cancel_thinking(agent_id);
+        let organism_cancelled =
+            crate::service::domain::runtime::soma_business::OrganismHost::global().cancel(agent_id);
+        let cancelled = state_cancelled || organism_cancelled;
 
         log_info!(
             &ctx,

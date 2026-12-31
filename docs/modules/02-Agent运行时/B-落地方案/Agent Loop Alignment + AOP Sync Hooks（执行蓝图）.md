@@ -3,12 +3,14 @@ kind: 落地方案
 module: 02-Agent运行时
 name: Agent Loop Alignment + AOP Sync Hooks（执行蓝图）
 title: Agent Loop Alignment + AOP Sync Hooks Implementation Plan
-status: 已完成
+status: 已废弃
 scope: []
 related: []
 ---
 
 # Agent Loop Alignment + AOP Sync Hooks Implementation Plan
+
+> **⚠️ 已废弃（2026-12-29）**：本文描述的 `pkg/think_path` / `think_loop` / `think_round` / `graph_runtime` / `legacy_awaken` / `legacy_settle` / `lifecycle` / `reflex_graph` 已于 commit `03f57681` 整批删除，本文仅作历史留档（写的时候是对的，现在会误导读者）。现行实现见 [Soma 神经中枢：信号通路 · 器官端口 · 三慢通路](<docs/modules/02-Agent运行时/C-知识/Soma 神经中枢：信号通路 · 器官端口 · 三慢通路.md>)。
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
