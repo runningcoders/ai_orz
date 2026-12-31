@@ -1025,8 +1025,10 @@ pub fn Workspace(view: Option<String>) -> Element {
     // - 进入专注 = 跳 `reflex:<id>`：与名片入口同一条路（上面的 reflex effect 先查
     //   运行时状态，未在专注时才弹统一启动窗；已在专注则直接展示视图，不重复弹窗）。
     // - 进入通话 = 跳 `call:<id>`：语音面板挂在输入区，场景由前缀定。
-    // - 退出 = 回 `agent:<id>`：专注先调 `exit_reflex` 清状态位；通话的「挂断」由
-    //   `VoicePanel` 卸载兜底（判据是拨号器已接通，未拨号不发），这里只负责离场。
+    // - 退出 = 回 `agent:<id>`：专注先调 `exit_reflex` 清状态位；通话**无条件**补发
+    //   `POST /api/v1/voice/call/end`（后端 `end_call` → `exit_reflex_impl` 幂等）
+    //   —— 不再只依赖 `VoicePanel` 卸载 `use_drop` + `begin_hang_up()`（仅 Connected
+    //   才 true）：面板定格时卸载钩子可能拿不到借用，且 Dialing 期也不该残留 reflex。
     //   用 `replace` 而非 `push`：否则「退出 → 浏览器后退」会退回 `reflex:` 深链，
     //   被 reflex effect 立刻再弹一次启动窗。
     let scene_mode_agent = focus_agent_id.clone();
@@ -1070,8 +1072,18 @@ pub fn Workspace(view: Option<String>) -> Element {
                 navigator.replace(message_view());
             }
             dock::SceneModeAction::ExitCall => {
-                // 只离场：若通话已接通，`VoicePanel` 卸载时会按拨号器判据补发
-                // `/call/end`（退出 = 先挂断再离场，见 components/voice 的卸载兜底）。
+                // 退出通话 = 先挂断再离场（A4）：**无条件**发 `/call/end` —— 后端
+                // `end_call` 幂等（不在 reflex 也返回 Ok），成功即退出 reflex 会话；
+                // 不依赖 `VoicePanel::use_drop` 那条脆链（它要过 `begin_hang_up()`
+                // 的 Connected 判据，面板定格 / Dialing 期都不生效）。
+                // 用 `spawn_local` 而非 dioxus `spawn`：`spawn` 随组件 scope 取消，
+                // 而本回调紧接着 `navigator.replace()` 会让页面切视图。
+                let exit_id = aid.clone();
+                wasm_bindgen_futures::spawn_local(async move {
+                    if let Err(e) = crate::components::voice::call::http_call_end(&exit_id).await {
+                        tracing::warn!(error = ?e, "退出通话场景时通知后端结束通话失败");
+                    }
+                });
                 navigator.replace(message_view());
             }
         }
@@ -1809,5 +1821,48 @@ mod f1_url_suffix_cleanup_tests {
             "anchor_ready_for_feed 必须由 task_anchor_ready 派生"
         );
         assert!(mprod.contains("anchor_ready: anchor_ready_for_feed,"));
+    }
+
+    /// A4：`ExitCall` 离场必须**无条件**先发 `POST /api/v1/voice/call/end`（幂等），
+    /// 再 `navigator.replace` 回消息场景 —— 不再只依赖 `VoicePanel::use_drop`
+    /// + `begin_hang_up()`（仅 Connected 才发）的脆链。
+    ///
+    /// 断的是「退出通话不清 reflex → 徽标残留专注模式 / 再拨号 409」的前端侧根因。
+    #[test]
+    fn a4_exit_call_always_posts_call_end_before_leaving() {
+        let src = include_str!("mod.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or("");
+        let at = prod
+            .find("let on_scene_mode = Callback::new(")
+            .expect("场景快捷入口回调必须存在");
+        let end = prod[at..]
+            .find("// 场景快捷入口动作：")
+            .map(|i| at + i)
+            .unwrap_or_else(|| at + 12_000);
+        let block = &prod[at..end];
+        let exit_at = block
+            .find("dock::SceneModeAction::ExitCall =>")
+            .expect("ExitCall 分支必须存在");
+        let exit_block = &block[exit_at..];
+        assert!(
+            exit_block.contains("http_call_end(&exit_id)"),
+            "ExitCall 必须无条件发起 http_call_end（幂等，不再看 DialState）"
+        );
+        assert!(
+            exit_block.contains("wasm_bindgen_futures::spawn_local"),
+            "必须用 spawn_local：紧随其后的 navigator.replace 会切视图，dioxus spawn 会被取消"
+        );
+        let post_at = exit_block.find("http_call_end(&exit_id)").unwrap();
+        let replace_at = exit_block
+            .find("navigator.replace(message_view())")
+            .expect("ExitCall 仍须回消息场景");
+        assert!(
+            post_at < replace_at,
+            "先发 /call/end 再导航（顺序：先挂断、再离场）"
+        );
+        assert!(
+            exit_block.contains("crate::components::voice::call::http_call_end"),
+            "页面壳不得直接碰音频 API，只调 voice::call 的 HTTP 薄壳（判据 P7）"
+        );
     }
 }

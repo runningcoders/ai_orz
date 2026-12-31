@@ -61,9 +61,9 @@
 //!
 //! | 原未接线项 | 现在的调用方 |
 //! |---|---|
-//! | `PlayQueue::{push,next,len,is_empty}` | `stream::PlaybackDriver` 的 `feed` / `next_chunk` / `enqueued` / `is_finished`；`push` 另由本文件 `play_one` 直接调用 |
+//! | `PlayQueue::{push,next,len,is_empty}` | `runtime::Player::begin_next`（出队一块）/ `clear` / `queued`；`stream::PlaybackDriver` 的 `feed` / `next_chunk` / `enqueued` / `is_finished`（旧 HTTP TTS 流路径，A6 后仅测试用） |
 //! | `PlayQueue::peek` | 经 `runtime::Player::peek_seq` 间接消费：打断时用它报出「被丢掉的第一块 seq」，只看队首不取出 |
-//! | `runtime::Player::{push,queued,is_idle,play_next}` | 下行通道：`fetch_tts_stream` → `PlaybackDriver::feed` → `next_chunk` → `play_one`（`push` + `play_next().await`）→ `queued()` 回写 `VoiceBus::set_tts_playing` |
+//! | `runtime::Player::{push,queued,is_idle,begin_next,install_decoded}` | 下行通道（A6）：WS `speech` 帧 → `play_one`（`play_chunk` 两段式：同步取块 → 无借用 decode → 同步装 source）→ `queued()` 回写 `VoiceBus::set_tts_playing` |
 //! | `runtime::MicCapture::{start_recorder,stop_recorder,stream}` | 上行通道：`start_recorder` 的回调里走 `api::voice::upload_asr`（容器断言 → 上行）；`stop_recorder` 由停止按钮与退出聚焦调用 |
 //! | `runtime::RECORDER_TIMESLICE_MS` | 随 `start_recorder` 一起接入 |
 //! | `RuntimeError::{DecodeFailed,RecorderStartFailed}` | 上面两条通道的错误路径现在都会构造它们 |
@@ -73,6 +73,16 @@
 //! | `stream::PlaybackDriver::{clear,is_finished,stream_ended,enqueued}` | 停止复位 + 观测日志 |
 //!
 //! 结论：**两条网络通道都已接线**，本地闭环与上下行都不再缺调用方。
+//!
+//! ## 2026-12-31 语音回归修复（A 定格 / C 无声）口径变更
+//!
+//! - `play_one` 不再跨 `decodeAudioData` await 持 `RefMut`（改两段式，见 [`play_chunk`]）：
+//!   旧写法在解码 await 期间任何一次重渲染走到渲染体 `player.borrow()` 就
+//!   `already mutably borrowed` panic，被 dioxus 0.7 `catch_unwind` 吞成组件定格。
+//! - 下行 `transcript` 帧只做字幕（`subtitle` 信号），**不再送 HTTP TTS 复读**；
+//!   Agent 声音走 WS `speech` 帧（`call::pump_downlink` → [`play_one`]）。
+//! - `fetch_tts_stream` / `speak_text` 链路已从生产拆除（`api::voice` 的 TTS 流解析层
+//!   保留为 `#[allow(dead_code)]`，`TTS_STREAM_PATH` 字面量被后端测试 include_str! 钉住）。
 //!
 //! ⚠️ 但**「接线完成」不等于「跑通了」**，两档必须分开读（**2026-12-13 校准**）：
 //! 服务端两个端点**都已存在并注册**（`POST /api/v1/voice/asr`、`GET /api/v1/voice/tts/stream`，
@@ -254,6 +264,11 @@ impl VoiceBus {
         }
     }
 
+    /// 当前是否在播（A15：由播放层按真实 `onended` 计数同步写入，非「队列剩几块」）
+    pub fn is_tts_playing(&self) -> bool {
+        self.tts_playing
+    }
+
     /// 喂一帧麦克风能量（**每帧一次**，由 `AnalyserNode` 采样循环驱动）。
     ///
     /// 返回本帧需要执行的动作序列（多数帧为空；只有边沿那几帧非空）。
@@ -395,29 +410,53 @@ pub fn dispatch_actions(actions: &[BusAction], sink: &mut impl BusSink) {
     }
 }
 
-/// 播一块（下行通道的单块驱动）。
+/// 播一块的**借用纪律唯一实现**（[`play_one`] 是它的薄封装）。
 ///
-/// # 为什么这里允许 `await_holding_refcell_ref`
+/// # 为什么是两段式（2026-12-31 定格缺陷的结构性修复）
 ///
-/// 下行**必须**按块解码播放，而 [`runtime::Player::play_next`] 内部要
-/// `decodeAudioData().await` ⇒ 借用天然跨越 await 点，没有「先释放再 await」
-/// 的写法能保住「取一块、解一块、播一块」的原子性。
+/// 旧写法 `let mut p = player.borrow_mut(); p.push(chunk); p.play_next().await?;`
+/// 把 `RefMut` 跨 `decodeAudioData` 的 await 持有 —— 期间任何一次重渲染
+/// （1s ticker / bus.write / notice.set 都会）走到渲染体的 `player.borrow()`
+/// 就是 `already mutably borrowed` panic；dioxus 0.7 `catch_unwind` 在 wasm 上把
+/// 渲染 panic 吞成 `Element::Err(CapturedPanic)`，表现就是「整个面板永久定格」。
 ///
-/// 并发风险不是靠忽略它解决的，而是在**另一侧**兜住：打断路径
-/// （[`PanelSink::stop_playing`]）用 `try_borrow_mut`，取不到借用就跳过本帧、
-/// 下个 `ENERGY_TICK_MS` 再试。wasm 单线程也不存在数据竞争。
-/// 换句话说：允许的是「借用短暂跨越 await」，不是「两个线程同时改」。
-#[allow(clippy::await_holding_refcell_ref)]
+/// 现在拆成三个窗口，**await 全程不持有任何 `RefCell` 借用**：
+/// 1. 同步窗口①：`borrow_mut` → 入队 + 出队一块（`enqueue_and_take`）→ 块结束即释放；
+/// 2. 无借用窗口：`decode().await`（`decodeAudioData`）；
+/// 3. 同步窗口②：`borrow_mut` → `install_decoded`（打断代数不符则丢弃不起播）→ `queued_len`。
+async fn play_chunk<S, D, Fut>(
+    shared: &std::rc::Rc<std::cell::RefCell<S>>,
+    chunk: common::api::voice::AudioChunk,
+    decode: D,
+) -> Result<usize, runtime::RuntimeError>
+where
+    S: runtime::PlaybackSeam,
+    D: FnOnce(S::Pending) -> Fut,
+    Fut: std::future::Future<Output = Result<S::Decoded, runtime::RuntimeError>>,
+{
+    // 窗口①：不可含 await（块结束即释放借用）
+    let pending = {
+        let mut p = shared.borrow_mut();
+        p.enqueue_and_take(chunk)
+    };
+    let Some(pending) = pending else {
+        return Ok(shared.borrow().queued_len());
+    };
+    // 无借用窗口：decodeAudioData 的 await 期间 `try_borrow` 必然成功
+    let decoded = decode(pending).await?;
+    // 窗口②：同步装 source 起播
+    let mut p = shared.borrow_mut();
+    p.install_decoded(decoded)?;
+    Ok(p.queued_len())
+}
+
+/// 播一块（下行通道的单块驱动）：[`play_chunk`] 的具体化 ——
+/// `PendingPlayback::decode` 就是真实的 `decodeAudioData`。
 async fn play_one(
     player: &std::rc::Rc<std::cell::RefCell<runtime::Player>>,
     chunk: common::api::voice::AudioChunk,
 ) -> Result<usize, runtime::RuntimeError> {
-    let mut p = player.borrow_mut();
-    let accepted = p.push(chunk);
-    debug_assert!(accepted, "非终结帧必须被 Player 接收入队");
-    p.play_next().await?;
-    // 「还剩几块待播」是 TTS 播放态的唯一真实读数
-    Ok(p.queued())
+    play_chunk(player, chunk, runtime::PendingPlayback::decode).await
 }
 
 /// 组件级 [`BusSink`]：把总线动作落到真实的播放器上。
@@ -490,104 +529,137 @@ impl BusSink for PanelSink {
 
 // ─────────────────── 五期 C6：通话链路的三个 helper ───────────────────
 
-/// 念一段文本：拉流 → [`call::speak_once`]（同一份分发代码）→ 逐块播放。
+/// 消费通话 WS 下行帧：**`speech` → 播放；`transcript` → 只做字幕**（A6）。
 ///
-/// ⚠️ 必须在 `spawn_local` 里跑（红线 1）：WS 的 `onmessage` 回调里**不许**
-/// await 拉流，否则上行音频与控制帧会被一起堵在后面。
+/// 旧链路把 `transcript`（用户转写）送 `fetch_tts_stream` 复读 —— 方向错了：
+/// 服务端 T9 之后 `emit_transcript` 发的是**用户**说的话，Agent 的声音走
+/// `{"kind":"speech","sentence","audio","seq","last"}`（`voice/output.rs:499-510`）。
+/// 编排本身在 [`call::pump_downlink`]（host 单测跑的就是这份代码），这里只做注入：
+/// 字幕写 `subtitle` 信号，每一块 speech 音频交给 [`play_one`]，整句串接重试走
+/// 同一条「无借用 decode → 同步装 source」通道（[`play_bytes`]）。
 ///
-/// ⚠️ 本函数**不碰闸门**：闸门的两个返回值由 [`call::pump_transcripts`] 统一接住。
-/// 上一版在这里 `gate.borrow_mut().finish();` 丢掉返回值，与 `consume_transcripts`
-/// 里丢掉 `submit` 的返回值一起，把闸门永久卡在 `active = true` —— 生产路径上
-/// 一句话都念不出来（验收驳回的致命项）。现在闸门的持有者是编排函数本身，
-/// 单次播放只负责「把这一段念完」。
-async fn speak_text(
-    text: String,
+/// 单飞是天然的：`pump_downlink` 串行 await `on_speech`，同一时刻只有一条
+/// `play_one` 在跑（旧版 `RefMut` 跨 await 的并发风险已由两段式借用纪律消除）。
+///
+/// A17：收到 speech 时 `AudioContext` 仍是 `suspended`（autoplay 未解锁）⇒ 落
+/// notice「点一下页面以解锁声音」，不静默无声也不卡住（挂断按钮照常可用）。
+async fn consume_downlink(
+    receiver: futures_channel::mpsc::UnboundedReceiver<String>,
     player: std::rc::Rc<std::cell::RefCell<runtime::Player>>,
     mut bus: Signal<VoiceBus>,
-    mut notice: Signal<Option<String>>,
+    notice: Signal<Option<String>>,
+    mut subtitle: Signal<Option<String>>,
     stop: std::rc::Rc<std::cell::Cell<bool>>,
-    agent_id: String,
-) -> call::SpeakOutcome {
-    let endpoint = crate::api::voice::VoiceStreamEndpoint::new(crate::api::voice::TTS_STREAM_PATH);
-    let fetch_text = text.clone();
-    let fetch_agent = agent_id;
-    let play_player = std::rc::Rc::clone(&player);
-    let play_bus = bus;
-    let stop_for_fetch = std::rc::Rc::clone(&stop);
-
-    let (outcome, error) = call::speak_once(
-        text,
-        &move || stop_for_fetch.get(),
-        async move {
-            match crate::api::voice::fetch_tts_stream(&endpoint, &fetch_text, &fetch_agent).await {
-                Ok(chunks) => Ok(chunks),
-                Err(e) => Err(format!("{e}")),
+) {
+    let boundary_player = std::rc::Rc::clone(&player);
+    // 上一次读到的代数：`try_borrow` 偶发失败时沿用它（回落 0 会被误判成「代数变了」
+    // 而误丢正常句）。代数只在 `clear()` 时单调自增，沿用旧值只会晚一拍发现打断。
+    let last_generation = std::rc::Rc::new(std::cell::Cell::new(0u64));
+    let boundary = move || {
+        if let Ok(p) = boundary_player.try_borrow() {
+            let g = p.generation();
+            last_generation.set(g);
+            g
+        } else {
+            last_generation.get()
+        }
+    };
+    let player_for_speech = std::rc::Rc::clone(&player);
+    let player_for_retry = std::rc::Rc::clone(&player);
+    let stats = call::pump_downlink(
+        receiver,
+        boundary,
+        move |frame: call::TranscriptFrame| {
+            // transcript 只做字幕（interim / final 都刷最新一行），**绝不送 TTS**
+            if !frame.text.trim().is_empty() {
+                subtitle.set(Some(frame.text));
             }
         },
-        move |chunk| {
-            let play_player = std::rc::Rc::clone(&play_player);
-            let mut play_bus = play_bus;
+        move |frame: call::SpeechFrame| {
+            let player = std::rc::Rc::clone(&player_for_speech);
+            let mut bus = bus;
+            let mut notice = notice;
+            let stop = std::rc::Rc::clone(&stop);
             async move {
-                let remaining = play_one(&play_player, chunk)
-                    .await
-                    .map_err(|e| format!("{e}"))?;
-                play_bus.write().set_tts_playing(remaining > 0);
-                Ok::<(), String>(())
+                if stop.get() {
+                    return true;
+                }
+                // A17：解锁态检查（只提示、不阻断：播放照常尝试）
+                let unlocked = player.try_borrow().map(|p| p.is_unlocked()).unwrap_or(true);
+                if !unlocked {
+                    notice.set(Some("声音尚未解锁：点一下页面以解锁声音".to_string()));
+                }
+                match play_one(&player, frame.chunk).await {
+                    Ok(_) => {
+                        // A15：播放态由真实的「在播计数 + 队列」决定（不是「队列剩 0」）
+                        let playing = player
+                            .try_borrow()
+                            .map(|p| p.is_playing())
+                            .unwrap_or(false);
+                        bus.write().set_tts_playing(playing);
+                        true
+                    }
+                    Err(e) => {
+                        // 本块解码失败：不立刻报错，交给句尾整句串接重试（A13）
+                        tracing::warn!(error = %e, sentence = frame.sentence, "speech 块解码失败，等句尾整句重试");
+                        false
+                    }
+                }
+            }
+        },
+        move |bytes: Vec<u8>| {
+            let player = std::rc::Rc::clone(&player_for_retry);
+            let mut notice = notice;
+            async move {
+                // A13：整句串接重试一次（同一条 play_chunk 通道，不经队列）
+                let pending = match player.try_borrow() {
+                    Ok(p) => p.pending_bytes(bytes),
+                    Err(_) => {
+                        notice.set(Some("语音播放失败：播放器正忙，已跳过一句".to_string()));
+                        return false;
+                    }
+                };
+                let decoded = pending.decode().await;
+                let applied = match decoded {
+                    Ok(decoded) => match player.try_borrow_mut() {
+                        Ok(mut p) => p.install_decoded(decoded),
+                        Err(_) => {
+                            notice.set(Some("语音播放失败：播放器正忙，已跳过一句".to_string()));
+                            return false;
+                        }
+                    },
+                    Err(e) => Err(e),
+                };
+                match applied {
+                    Ok(true) => {
+                        let playing = player
+                            .try_borrow()
+                            .map(|p| p.is_playing())
+                            .unwrap_or(false);
+                        bus.write().set_tts_playing(playing);
+                        true
+                    }
+                    Ok(false) => true, // 已打断：丢弃不算失败
+                    Err(e) => {
+                        notice.set(Some(format!("语音播放失败（已跳过一句）：{e}")));
+                        false
+                    }
+                }
             }
         },
     )
     .await;
-
     bus.write().set_tts_playing(false);
-    if let Some(e) = error {
-        // 拉流 / 播放失败只进 notice：**不断连、不重试**（R6-3）
-        notice.set(Some(e));
-    }
     tracing::debug!(
-        enqueued = outcome.enqueued,
-        played = outcome.played,
-        stopped_early = outcome.stopped_early,
-        "单段 TTS 播放结束（单段口径，多段累计由编排层累加）"
-    );
-    outcome
-}
-
-/// 消费下行转写帧：**只 final 触发**，经单飞闸排队后逐段播放（R14 / R15 / R6-1）。
-///
-/// 编排本身在 [`call::pump_transcripts`]（host 单测跑的就是这份代码），这里只做
-/// **注入**：把「念一段」换成本文件里的 [`speak_text`]（真拉流 + 真 `play_one`），
-/// 其余（何时念、念哪段、丢哪段）一行都不在本文件重写。
-///
-/// 单飞不是优化而是硬要求：`play_one` 里的 `RefMut` 跨越 `play_next().await`，
-/// 两个 speak 并发走到 `borrow_mut()` 就是 `already mutably borrowed` panic。
-async fn consume_transcripts(
-    receiver: futures_channel::mpsc::UnboundedReceiver<String>,
-    player: std::rc::Rc<std::cell::RefCell<runtime::Player>>,
-    bus: Signal<VoiceBus>,
-    notice: Signal<Option<String>>,
-    stop: std::rc::Rc<std::cell::Cell<bool>>,
-    agent_id: String,
-) {
-    // 计数**不由闭包自己数**（闭包里的 `move` 会复制出去，数出来恒 0 —— 上一版
-    // 就在这里有一个假计数器）。权威口径是编排层返回的 `stats.spoken`：
-    // 它就是 `speak` 闭包被调用的次数，两者共用同一个来源。
-    let stats = call::pump_transcripts(receiver, call::SpeakGate::new(), move |text| {
-        let player = std::rc::Rc::clone(&player);
-        let stop = std::rc::Rc::clone(&stop);
-        let agent_id = agent_id.clone();
-        async move {
-            let _ = speak_text(text, player, bus, notice, stop, agent_id).await;
-        }
-    })
-    .await;
-    // starts 与 spoken 必须相等：不等就是「闸门自己涨数但没真念」（上一版的缺陷形态）
-    tracing::debug!(
-        spoken = stats.spoken,
-        starts = stats.starts,
-        left_queued = stats.left_queued,
-        ignored = stats.ignored,
-        drain_ok = stats.starts == stats.spoken && stats.left_queued == 0,
-        "下行编排结束（starts == spoken 且队列已空才算接线正确）"
+        speeches = stats.speeches,
+        sentence_ends = stats.sentence_ends,
+        transcriptions = stats.transcriptions,
+        unknown = stats.unknown,
+        stale = stats.stale,
+        deferred = stats.deferred,
+        retried = stats.retried,
+        skipped = stats.skipped,
+        "通话下行编排结束（speech → 播放；transcript → 字幕；未知帧计数不再静默丢）"
     );
 }
 
@@ -753,6 +825,7 @@ async fn run_start_chain(
     mut dialer: Signal<call::Dialer>,
     mut ws_router: Signal<Option<std::rc::Rc<std::cell::RefCell<WsRouter>>>>,
     ws: crate::hooks::UseWebSocket,
+    subtitle: Signal<Option<String>>,
     mut badge: Signal<call::CallBadge>,
     stop_all: std::rc::Rc<std::cell::RefCell<dyn FnMut()>>,
     // 只在 wasm 档的能量循环里被写（vad_end 重启决策）；host 档该块整体
@@ -955,16 +1028,16 @@ async fn run_start_chain(
             Some((router, receiver)) => {
                 call_active = true;
                 ws_router.set(Some(std::rc::Rc::clone(&router)));
-                // 下行转写消费：**只 final 触发 TTS**，一次 spawn 出消费者。
-                // 闸门由 `pump_transcripts` 持有，这里不建也不传 —— 少一个
-                // 可以被「创建了但没接返回值」的中间对象，就少一处静默失效。
-                spawn(consume_transcripts(
+                // 下行帧消费：`speech` → 播放（A6）；`transcript` → 只做字幕。
+                // 编排在 `call::pump_downlink`（host 单测覆盖同一份代码），
+                // 这里只注入「播一块」与「刷一行字幕」。
+                spawn(consume_downlink(
                     receiver,
                     std::rc::Rc::clone(&stream_player),
                     bus,
                     notice,
+                    subtitle,
                     std::rc::Rc::clone(&stream_ticker_stop),
-                    upstream_agent.clone(),
                 ));
             }
             None => {
@@ -1138,6 +1211,8 @@ pub fn VoicePanel(
     let mut bus = use_signal(|| VoiceBus::new(String::new()));
     let mut running = use_signal(|| false);
     let notice = use_signal(|| Option::<String>::None);
+    // 下行字幕：transcript 帧只刷这一行，**不再送 TTS 复读**（A6）
+    let subtitle = use_signal(|| Option::<String>::None);
     // 播放器与采集器必须**跨渲染持有**：`Player` 一旦 drop，AudioContext 与
     // 已排队的音源会被回收（听感表现为「点了开启但一句都放不出来」）。
     // V3 交付时这里把句柄丢给 `_player` 直接丢弃，正是「判据全绿但不出声」
@@ -1353,6 +1428,7 @@ pub fn VoicePanel(
                     dialer,
                     ws_router,
                     ws,
+                    subtitle,
                     badge,
                     stop_all_for_start,
                     restart_policy,
@@ -1388,12 +1464,16 @@ pub fn VoicePanel(
         "静"
     };
 
+    // ⚠️ 渲染期**只用 `try_borrow`**：另一侧（`push_audio` 回调 / 下行 `play_one`）
+    // 若恰好在同一帧里持有该 RefCell，裸 `borrow()` 会 panic —— dioxus 0.7 在 wasm
+    // 上把渲染 panic 吞成 `Element::Err(CapturedPanic)`，面板就此永久定格。
+    // 取不到借用只是这一帧读数回落 (0,0)，下一帧重渲染自然恢复。
     let ws_uplink_counts = ws_router
         .read()
         .as_ref()
-        .map(|r| {
-            let router = r.borrow();
-            (router.audio_frames(), router.control_frames())
+        .and_then(|r| {
+            let router = r.try_borrow().ok()?;
+            Some((router.audio_frames(), router.control_frames()))
         })
         .unwrap_or((0, 0));
     let mic_segment = mic
@@ -1420,14 +1500,15 @@ pub fn VoicePanel(
         .call_binding()
         .map(|(p, t)| (p.to_string(), t.to_string()));
     let controls_now = *controls.read();
-    // 下行静音态**从播放器读**，不与 `controls_now.speaker_on()` 平行存在：
-    // 开关点击后若 gain 没真的改（播放器还没建），这里会如实显示「开」——
-    // 两处都对不上时，那才是接线缺陷。
+    // 下行静音态**优先从播放器读**（GainNode 真值），但渲染期绝不裸 `borrow()`：
+    // 解码异步窗口（`decodeAudioData`）虽已不再持有 `RefMut`，仍用 `try_borrow`
+    // 兜底 —— 取不到时回落 `controls_now.speaker_on()` 镜像，任何情况下都不 panic。
+    // 开关点击走同步路径（`toggle_speaker`），该窗口内 gain 不会被改，回落值不失真。
     let output_muted = player
         .read()
         .as_ref()
-        .map(|p| p.borrow().is_output_muted())
-        .unwrap_or(false);
+        .and_then(|p| p.try_borrow().ok().map(|p| p.is_output_muted()))
+        .unwrap_or(!controls_now.speaker_on());
     let badge_label = badge.read().label().map(str::to_string);
     let duration_label = call::format_call_duration(*elapsed.read());
     let outcome_label = start_outcome
@@ -1452,6 +1533,23 @@ pub fn VoicePanel(
         let state = tick_dialer.read().state().clone();
         let current = *tick_elapsed.read();
         tick_elapsed.set(call::advance_elapsed(&state, current));
+    });
+
+    // A15：播放态的权威读数是播放器的真实在播计数（每块 source 的 `onended`
+    // 维护），不是「队列剩 0」—— 最后一块出队后仍在响。每 500ms 把真实态同步进
+    // `VoiceBus::tts_playing`（回声保护与打断判定读它）；只在变化时写，避免无谓重渲染。
+    // 读播放器走 `try_borrow`（渲染/周期回调一律不裸 borrow）：取不到就跳过本拍。
+    let tick_player = player;
+    let mut tick_bus = bus;
+    crate::hooks::use_ticker(500, move || {
+        let playing = tick_player
+            .read()
+            .as_ref()
+            .and_then(|p| p.try_borrow().ok().map(|p| p.is_playing()))
+            .unwrap_or(false);
+        if tick_bus.peek().is_tts_playing() != playing {
+            tick_bus.write().set_tts_playing(playing);
+        }
     });
 
     // 控制按钮：麦克风 / 声音 / 挂断
@@ -1497,6 +1595,8 @@ pub fn VoicePanel(
     let mut notice_for_hangup = notice;
     let agent_for_hangup = agent_id.clone();
     let dial_flight_hangup = std::rc::Rc::clone(&dial_flight);
+    let player_for_hangup = player;
+    let mut bus_for_hangup = bus;
     let hang_up = move |_| {
         let should_send = dialer_for_hangup.write().begin_hang_up();
         let agent = agent_for_hangup.clone();
@@ -1506,6 +1606,22 @@ pub fn VoicePanel(
         let mut running_after = running_for_hangup;
         let mut controls_after = controls_for_hangup;
         let mut notice_after = notice_for_hangup;
+        // A19：挂断必须**立即停声**（由 `clear()` 承担：停掉全部已排程源 + 清队列 +
+        // 打断代数自增 ⇒ 在途解码的块回来也不会再起播）。
+        // `borrow_mut()` 在本事件处理里是安全的：`play_chunk` 的借用窗口全是同步块
+        // （不再跨 await），JS 单线程下不会与事件回调交错。
+        if let Some(shared) = player_for_hangup.read().as_ref() {
+            // `try_borrow_mut` 而非 `borrow_mut`：理论上此刻无人持借用（借用不再跨
+            // await），但事件回调里宁可退一档也不许 panic 打死整个面板。
+            match shared.try_borrow_mut() {
+                Ok(mut p) => {
+                    let dropped = p.clear();
+                    tracing::debug!(dropped, "挂断：已立即停声并清空播放队列");
+                }
+                Err(_) => tracing::warn!("挂断：播放器正被占用，未能立即停声"),
+            }
+        }
+        bus_for_hangup.write().set_tts_playing(false);
         if should_send {
             // ⚠️ 在 HTTP 往返**之前**同步断开 WS：先丢上行 router，再调基建
             // close()（解绑 onclose / drop sender / ws.close）。这样后端收到
@@ -1595,6 +1711,13 @@ pub fn VoicePanel(
                     span { class: "text-sm font-medium text-zinc-100", "{dial_state_label}" }
                 }
                 span { class: "font-mono text-sm text-zinc-300", "{duration_label}" }
+            }
+
+            // ── 下行字幕（transcript 帧只做字幕，不送 TTS）──
+            if let Some(text) = subtitle.read().as_ref() {
+                div { class: "rounded-lg border border-zinc-700/60 bg-zinc-800/50 px-3 py-1.5 text-xs text-zinc-300",
+                    "{text}"
+                }
             }
 
             // ── 已挂断徽标（展示层事实，与 DialState 联动清空）──
@@ -2222,6 +2345,194 @@ mod tests {
         assert!(
             call_block.contains("on_call_ended,"),
             "start_call 必须把 on_call_ended 传给 run_start_chain"
+        );
+    }
+
+    // ── A1/A2：播放借用纪律（2026-12-31 通话页定格缺陷的守卫） ──
+
+    /// 假播放器（host，不碰 web_sys）：只记「装了什么」，借用纪律由调用方探针验。
+    #[derive(Default)]
+    struct FakeSeam {
+        installed: Vec<u32>,
+    }
+
+    struct FakePending(u32);
+    struct FakeDecoded(u32);
+
+    impl runtime::PlaybackSeam for FakeSeam {
+        type Pending = FakePending;
+        type Decoded = FakeDecoded;
+
+        fn enqueue_and_take(
+            &mut self,
+            chunk: common::api::voice::AudioChunk,
+        ) -> Option<FakePending> {
+            if chunk.last {
+                return None;
+            }
+            Some(FakePending(chunk.seq))
+        }
+
+        fn install_decoded(&mut self, decoded: FakeDecoded) -> Result<bool, runtime::RuntimeError> {
+            self.installed.push(decoded.0);
+            Ok(true)
+        }
+
+        fn queued_len(&self) -> usize {
+            self.installed.len()
+        }
+    }
+
+    /// 最小 block_on（假 trait 全部立即就绪，不会 Pending）。
+    fn poll_now<F: std::future::Future>(fut: F) -> F::Output {
+        use std::task::{Context, Poll, Waker};
+        let mut fut = Box::pin(fut);
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(v) => v,
+            Poll::Pending => panic!("测例 future 不应 pending"),
+        }
+    }
+
+    /// A1/A3：`play_chunk` 在 `decode().await` 期间**不持有任何 RefCell 借用**。
+    ///
+    /// 断的是「`RefMut` 跨 `decodeAudioData` await 持有」的旧病灶（`voice/mod.rs:410-426`
+    /// 旧 `play_one`）：若把实现改回「decode 前 `borrow_mut()` 并保持到 await 之后」，
+    /// 本用例 decode 闭包里的 `try_borrow()` 探针会变 false → 断言红。
+    /// （旧写法下渲染体 `borrow()` 同时会命中 `already mutably borrowed` panic → 面板定格。）
+    #[test]
+    fn a1_play_chunk_holds_no_refcell_borrow_across_decode_await() {
+        let shared = std::rc::Rc::new(std::cell::RefCell::new(FakeSeam::default()));
+        let probe = std::rc::Rc::new(std::cell::Cell::new(false));
+        let shared_for_decode = std::rc::Rc::clone(&shared);
+        let probe_for_decode = std::rc::Rc::clone(&probe);
+        let chunk = common::api::voice::AudioChunk {
+            bytes: vec![1, 2, 3],
+            seq: 7,
+            last: false,
+        };
+        let res = poll_now(play_chunk(
+            &shared,
+            chunk,
+            move |pending: FakePending| async move {
+                // await 点上必须能 try_borrow：没有跨 await 的 RefMut 持有
+                probe_for_decode.set(shared_for_decode.try_borrow().is_ok());
+                Ok::<FakeDecoded, runtime::RuntimeError>(FakeDecoded(pending.0))
+            },
+        ));
+        assert_eq!(res, Ok(1));
+        assert!(
+            probe.get(),
+            "decode await 期间仍持有 RefMut（旧 play_one 形态）→ 渲染期 borrow 会 panic"
+        );
+        assert_eq!(shared.borrow().installed, vec![7], "解码结果必须被装入起播");
+    }
+
+    /// A1：`last=true` 的句终结帧不入队、不 decode，`queued_len` 原样返回。
+    #[test]
+    fn a1_play_chunk_ignores_terminator_frame() {
+        let shared = std::rc::Rc::new(std::cell::RefCell::new(FakeSeam::default()));
+        let chunk = common::api::voice::AudioChunk {
+            bytes: Vec::new(),
+            seq: 9,
+            last: true,
+        };
+        let res = poll_now(play_chunk(
+            &shared,
+            chunk,
+            move |_: FakePending| async move {
+                panic!("终结帧不得进入 decode");
+                #[allow(unreachable_code)]
+                Ok::<FakeDecoded, runtime::RuntimeError>(FakeDecoded(0))
+            },
+        ));
+        assert_eq!(res, Ok(0));
+        assert!(shared.borrow().installed.is_empty());
+    }
+
+    /// A1/A2 源码守卫：生产区不得再出现 `await_holding_refcell_ref`（旧豁免已删），
+    /// 渲染体 `output_muted` 必须走 `try_borrow`，不得裸 `p.borrow().is_output_muted()`。
+    #[test]
+    fn a2_render_never_bare_borrows_player() {
+        let src = include_str!("mod.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or("");
+        assert!(
+            !prod.contains("await_holding_refcell_ref"),
+            "play_one 不得靠 #[allow(await_holding_refcell_ref)] 跨 await 持 RefMut"
+        );
+        assert!(
+            !prod.contains("p.borrow().is_output_muted()"),
+            "渲染体不得裸 borrow 播放器（应 try_borrow，取不到回落 controls 镜像）"
+        );
+        assert!(
+            prod.contains("try_borrow().ok().map(|p| p.is_output_muted())"),
+            "渲染体 output_muted 必须用 try_borrow 读播放器"
+        );
+        // WS 计数读数（渲染期）同样改成 try_borrow
+        assert!(
+            prod.contains("let router = r.try_borrow().ok()?;"),
+            "渲染期读 ws_router 必须用 try_borrow"
+        );
+    }
+
+    /// A6 接线守卫：run_start_chain 的下行消费必须是 `consume_downlink`（speech→播放，
+    /// transcript→字幕），不得回退成旧的 `consume_transcripts` / `speak_text` 链路。
+    #[test]
+    fn a6_downlink_consumer_is_speech_not_transcript_tts() {
+        let src = include_str!("mod.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or("");
+        assert!(
+            prod.contains("spawn(consume_downlink("),
+            "下行消费必须接 consume_downlink"
+        );
+        assert!(
+            !prod.contains("fn speak_text(") && !prod.contains("fetch_tts_stream("),
+            "不得回退「把用户转写送 TTS 复读」的旧链路"
+        );
+        assert!(
+            prod.contains("call::pump_downlink("),
+            "编排必须是 call::pump_downlink"
+        );
+        assert!(
+            prod.contains("subtitle.set(Some(frame.text));"),
+            "transcript 只回写字幕"
+        );
+    }
+
+    /// A17：收到 speech 时 `AudioContext` 仍 suspended ⇒ 落可见 notice
+    /// （「点一下页面以解锁声音」），不静默无声也不阻断播放/挂断。
+    /// A15：`tts_playing` 必须由播放器真实在播态（onended 计数）同步，不得只看队列。
+    /// A19：挂断必须立即停声（clear()）；打断策略默认语义（回声保护优先）不动。
+    #[test]
+    fn a15_a17_a19_voice_panel_wires_unlock_notice_real_playing_and_hangup_clear() {
+        let src = include_str!("mod.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or("");
+        assert!(
+            prod.contains("is_unlocked()"),
+            "A17：收到 speech 必须检查 AudioContext 解锁态"
+        );
+        assert!(
+            prod.contains("点一下页面以解锁声音"),
+            "A17：未解锁必须给可见提示（不静默无声）"
+        );
+        assert!(
+            prod.contains("p.is_playing()"),
+            "A15：播放态必须读播放器真实在播计数（is_playing = 队列非空或 onended 计数>0）"
+        );
+        assert!(
+            prod.contains("挂断：已立即停声并清空播放队列"),
+            "A19：挂断必须立即 stop 声音（由 clear() 承担）"
+        );
+        // 打断策略默认语义未动：interrupt_during_tts 默认 false（回声保护优先）
+        assert!(
+            prod.contains("pub interrupt_during_tts: bool")
+                && prod.contains("#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]"),
+            "A19：VoicePolicy 默认 derive 不变（interrupt_during_tts 默认 false）"
+        );
+        assert!(
+            !prod.contains("检测到声音就停播"),
+            "A19：不得新增「检测到声音就停播」"
         );
     }
 }

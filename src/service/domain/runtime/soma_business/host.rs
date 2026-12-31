@@ -201,6 +201,20 @@ impl OrganismHost {
         }
     }
 
+    /// 当前在途的语音耳槽位（无实例 / 无在途通话 → None）
+    ///
+    /// 只读访问口：`handlers::voice` 的 WS 收尾用它判断「本次 voice_id 是否仍是
+    /// 当前通话锚」，避免旧连接的 `on_closed` 误清新通话的 reflex。
+    pub fn current_voice_slot(&self, agent_id: &str) -> Option<Arc<VoiceEarSlot>> {
+        let entry = self
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(agent_id)
+            .cloned()?;
+        entry.voice.current()
+    }
+
     /// 取消指定 Agent 的活跃思考 Run（返回是否确有活跃 Run 被取消）
     pub fn cancel(&self, agent_id: &str) -> bool {
         let entry = self

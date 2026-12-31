@@ -78,11 +78,26 @@ fn js_err(e: impl Into<JsValue>) -> String {
 ///
 /// 队列语义全在 [`PlayQueue`]（纯数据结构，可单测）；本结构只负责
 /// 「把队首那块喂给浏览器」和「打断时立刻 stop」。
+///
+/// # A14 / A15：排程不叠音 + 真实 ended 计态（2026-12-31 v2 修订）
+///
+/// - 每块按 `AudioContext` 时钟顺序排程（`start(when = 上一块结束点)`），不再
+///   「解码完就立刻 `start()`」—— 旧写法会让同一句的多块同时出声；
+/// - `scheduled` 记住本轮**所有**已排程 source（正在播的 + 排在未来的），
+///   `clear()` 一并 `stop()` —— 只停 `current` 会漏掉已排程未到点的源；
+/// - 在播态由每块 source 的 `onended` 维护 `live` 计数：队列出空不等于播完
+///   （最后一块出队后仍在响），只按「队列剩几块」判 `tts_playing` 会提前转静默。
 pub struct Player {
     ctx: AudioContext,
     queue: PlayQueue,
-    /// 正在发声的 source。打断时就是它被 `stop()`
-    current: Option<AudioBufferSourceNode>,
+    /// 本轮已排程、尚未被 `clear()` 停掉的 source（正在播 + 排在未来的 when）。
+    /// 在播计数归零时清空（都已 ended）。
+    scheduled: Vec<AudioBufferSourceNode>,
+    /// 真实在播计数：`install_decoded` 加一，每块 source 的 `onended` 减一。
+    /// `clear()` 换成一个新计数器（旧回调只减旧计数器，不会误扣新一轮）。
+    live: std::rc::Rc<std::cell::Cell<u32>>,
+    /// 排程游标：下一块的 `when` 不早于它（= 上一块的结束时刻，AudioContext 时钟秒）
+    next_start_at: f64,
     /// 输出增益节点（五期 C8 声音开关）：`source → gain → destination`。
     ///
     /// ⚠️ 这里是**唯一**能让下行「本地无声但播放继续」的落点：把 gain 设 0.0
@@ -90,6 +105,11 @@ pub struct Player {
     gain: GainNode,
     /// 当前是否静音（与 `gain` 的实际取值同源，不另存第二份真值）
     muted: bool,
+    /// 打断代数：`clear()` 每次自增。异步解码跨 await 回来时代数已变 ⇒ 丢弃 buffer
+    /// 不起播（旧实现把 `RefMut` 跨 await 持有，打断拿不到借用只能跳过本帧；现在
+    /// 借用不再跨 await，用代数把「解码期间被打断」这件事显式判定掉）。
+    /// A16：下行消费者也读它识别「期间发生过打断」，据此丢弃同一句的迟到帧。
+    generation: u64,
 }
 
 impl Player {
@@ -107,7 +127,7 @@ impl Player {
     pub fn new() -> Result<Self, RuntimeError> {
         let ctx =
             AudioContext::new().map_err(|e| RuntimeError::AudioContextUnavailable(js_err(e)))?;
-        // gain 现在就建好并接上 destination：这样 `play_next` 只需 source→gain，
+        // gain 现在就建好并接上 destination：这样装 source 时只需 source→gain，
         // 开关声音不必重建音频图，也就不可能在某次切换时漏接一段音频。
         let gain = ctx
             .create_gain()
@@ -118,9 +138,12 @@ impl Player {
         Ok(Self {
             ctx,
             queue: PlayQueue::new(),
-            current: None,
+            scheduled: Vec::new(),
+            live: std::rc::Rc::new(std::cell::Cell::new(0)),
+            next_start_at: 0.0,
             gain,
             muted: false,
+            generation: 0,
         })
     }
 
@@ -160,10 +183,21 @@ impl Player {
         self.ctx.state()
     }
 
+    /// 音频 context 是否已解锁（`running`）。`suspended` 时收到 speech 要提示用户
+    /// 「点一下页面以解锁声音」（A17）—— 既不静默无声也不卡死。
+    pub fn is_unlocked(&self) -> bool {
+        self.ctx.state() == web_sys::AudioContextState::Running
+    }
+
+    /// 打断代数（A16 迟到帧边界读它：值变了 = 期间发生过一次 `clear()`）
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
     /// 声音开关：`true` = 静音，`false` = 正常出声。
     ///
-    /// **只改 gain，不碰队列与 current** —— 这就是 AC4「下行不中断、不丢块」
-    /// 的实现口径：静音期间 `queued()` 与播放计数必须连续。
+    /// **只改 gain，不碰队列与在播源** —— 这就是 AC4「下行不中断、不丢块」的
+    /// 实现口径：静音期间 `queued()` 与播放计数必须连续。
     /// 返回切换后的静音态（与内部字段同源）。
     pub fn set_output_muted(&mut self, muted: bool) -> bool {
         self.gain.gain().set_value(if muted { 0.0 } else { 1.0 });
@@ -187,51 +221,104 @@ impl Player {
         self.queue.peek().map(|c| c.seq)
     }
 
-    /// 队列里还剩几块（不含正在播的那块——它在 `current` 里）
+    /// 队列里还剩几块（不含已出队、正在播/待播的 source）
     pub fn queued(&self) -> usize {
         self.queue.len()
     }
 
-    /// 空闲判定：队列空且没有正在播的 source
+    /// 空闲判定：队列空**且**真实在播计数为 0（A15：最后一块出队后仍在响）
     pub fn is_idle(&self) -> bool {
-        self.queue.is_empty() && self.current.is_none()
+        self.queue.is_empty() && self.live.get() == 0
     }
 
-    /// 播放队首一块（`decodeAudioData` 是异步的，因此这里是 async）。
-    ///
-    /// ⚠️ **打断路径绝不走这里**：打断不 await 解码、不等播放——那是
-    /// [`Player::clear`]，同步一步到位的 `stop()`（红线 1 的零延迟）。
-    pub async fn play_next(&mut self) -> Result<bool, RuntimeError> {
-        let Some(chunk) = self.queue.next() else {
-            return Ok(false);
-        };
-        let array = js_sys::Uint8Array::from(chunk.bytes.as_slice());
-        let buffer = wasm_bindgen_futures::JsFuture::from(
-            self.ctx
-                .decode_audio_data(&array.buffer())
-                .map_err(|e| RuntimeError::DecodeFailed(js_err(e)))?,
-        )
-        .await
-        .map_err(|e| RuntimeError::DecodeFailed(js_err(e)))?
-        .dyn_into::<AudioBuffer>()
-        .map_err(|e| RuntimeError::DecodeFailed(js_err(e)))?;
+    /// 是否正在出声或有待播块 —— 以 `onended` 维护的真实在播计数为准（A15）
+    pub fn is_playing(&self) -> bool {
+        !self.queue.is_empty() || self.live.get() > 0
+    }
 
+    /// 第一段（同步）：出队一块并快照播放所需句柄 —— **不 await、不跨借用**。
+    ///
+    /// 返回 `None` 表示队列已空。返回的 [`PendingPlayback`] 自己持有
+    /// `AudioContext` / `GainNode` 的克隆（web-sys 句柄是 `Clone` 的 JS 引用），
+    /// 因此 [`PendingPlayback::decode`] 的 `await` **不碰 `Player`** —— 这正是
+    /// 修掉「`RefMut` 跨 `decodeAudioData` await 持有」的结构性改动：解码期间
+    /// 渲染体取 `try_borrow` 必成功，`clear()`（打断）也拿得到借用。
+    pub fn begin_next(&mut self) -> Option<PendingPlayback> {
+        let chunk = self.queue.next()?;
+        Some(PendingPlayback {
+            ctx: self.ctx.clone(),
+            gain: self.gain.clone(),
+            bytes: chunk.bytes,
+            generation: self.generation,
+        })
+    }
+
+    /// 为「整句串接重试」（A13）构造一份**不经队列**的待解码载荷：
+    /// 复用同一条「无借用 decode → 同步装 source」通道，不引入第二条解码路径。
+    pub fn pending_bytes(&self, bytes: Vec<u8>) -> PendingPlayback {
+        PendingPlayback {
+            ctx: self.ctx.clone(),
+            gain: self.gain.clone(),
+            bytes,
+            generation: self.generation,
+        }
+    }
+
+    /// 第二段（同步）：把已解码的 buffer 装成 source，**按 AudioContext 时钟顺序排程**。
+    ///
+    /// - 返回 `Ok(false)` 表示解码期间发生过打断（generation 已变）⇒ 丢弃不起播
+    ///   （打断后仍把旧块放出来 = 人耳听到「打断没用」）；
+    /// - 起播点 `when = max(上一块结束点, 当前时钟)`（A14）：同一句的多块顺次咬合，
+    ///   不叠音；`onended` 回调把 `live` 减一（A15：真实在播状态）。
+    pub fn install_decoded(&mut self, decoded: DecodedPlayback) -> Result<bool, RuntimeError> {
+        if decoded.generation != self.generation {
+            tracing::debug!(
+                decoded_generation = decoded.generation,
+                generation = self.generation,
+                "解码期间已打断：丢弃该块不起播"
+            );
+            return Ok(false);
+        }
+        // 上一批已全部 ended ⇒ 句柄可释放（避免 source 列表随通话时长无限增长）
+        if self.live.get() == 0 && !self.scheduled.is_empty() {
+            self.scheduled.clear();
+        }
         let source = self
             .ctx
             .create_buffer_source()
             .map_err(|e| RuntimeError::GraphBuildFailed(js_err(e)))?;
-        source.set_buffer(Some(&buffer));
+        source.set_buffer(Some(&decoded.buffer));
         // 接 gain 而不是直接接 destination（五期 C8 声音开关的唯一接线点）。
         // gain 本身已常驻接在 destination 上（见 `Player::new`），所以这一行
         // 既不重建图也不改任何状态：改一次静态接线，换来运行时可静音。
         source
-            .connect_with_audio_node(&self.gain)
+            .connect_with_audio_node(&decoded.gain)
             .map_err(|e| RuntimeError::GraphBuildFailed(js_err(e)))?;
-        // AudioScheduledSourceNode::start 由 AudioBufferSourceNode 转发
-        source
-            .start()
-            .map_err(|e| RuntimeError::GraphBuildFailed(js_err(e)))?;
-        self.current = Some(source);
+        // A14：排程到上一块的结束点上（首块或已断档时 = 当前时钟），不叠音
+        let now = self.ctx.current_time();
+        let start_at = self.next_start_at.max(now);
+        let started = if start_at > now {
+            source.start_with_when(start_at)
+        } else {
+            source.start()
+        };
+        started.map_err(|e| RuntimeError::GraphBuildFailed(js_err(e)))?;
+        self.next_start_at = start_at + decoded.buffer.duration();
+
+        // A15：真实在播计数 —— install 加一，ended 减一（不看「队列剩几块」）
+        let live = std::rc::Rc::clone(&self.live);
+        live.set(live.get().saturating_add(1));
+        let onended = wasm_bindgen::closure::Closure::once_into_js(move || {
+            live.set(live.get().saturating_sub(1));
+        });
+        // 走 AudioScheduledSourceNode 的 set_onended（AudioBufferSourceNode 上的同名
+        // 方法被 web-sys 标 deprecated，但绑定的是同一个 JS 属性）
+        let scheduled: &web_sys::AudioScheduledSourceNode = source.unchecked_ref();
+        web_sys::AudioScheduledSourceNode::set_onended(
+            scheduled,
+            Some(onended.unchecked_ref::<js_sys::Function>()),
+        );
+        self.scheduled.push(source);
         Ok(true)
     }
 
@@ -241,21 +328,103 @@ impl Player {
     /// 若这里改成渐弱（`gain.linear_ramp_to_value_at_time`），人耳仍会听到
     /// 「还在说」，打断就不再像打断。
     ///
-    /// 返回被丢弃的排队块数（不含正在播的那块），供上报。
+    /// A14：停掉**全部**已排程源（正在播的 + 排在未来的 when），不只正在播那块。
+    /// 返回被丢弃的排队块数（不含已出队/已排程的那几块），供上报。
     pub fn clear(&mut self) -> usize {
-        if let Some(source) = self.current.take() {
-            // 已停止的 source 再 stop 会抛 InvalidStateError；这里丢弃错误是**有意的**：
-            // 打断的语义是「确保静音」，本来就可能重复触发。
-            #[allow(deprecated)] // web-sys 把 stop 标 deprecated（建议 AudioScheduledSourceNode），
-            // 但打断要的就是「同步一步停」，不引转换层
+        // 打断代数自增：正在 await 解码的块回来时看到代数变了 ⇒ 丢弃不起播
+        self.generation = self.generation.wrapping_add(1);
+        // A14：停掉全部已排程源（含已排程未到点的）—— 旧实现只停 current，
+        // 排程在未来的源到点仍会出声。「已停止的 source 再 stop 会抛
+        // InvalidStateError」：这里丢弃错误是**有意的**（打断语义是「确保静音」）。
+        #[allow(deprecated)] // web-sys 把 stop 标 deprecated（建议 AudioScheduledSourceNode），
+        // 但打断要的就是「同步一步停」，不引转换层
+        for source in self.scheduled.drain(..) {
             let _ = source.stop();
         }
+        // A15：换一个新计数器 —— 旧 source 的 onended 只减旧计数器，不会误扣新一轮
+        self.live = std::rc::Rc::new(std::cell::Cell::new(0));
+        self.next_start_at = 0.0;
         self.queue.clear()
     }
 
     /// 底层 AudioContext（需要采样率等参数时用）
     pub fn context(&self) -> &AudioContext {
         &self.ctx
+    }
+}
+
+/// 播放第一段的产物：一块待解码音频 + 解码所需句柄快照（**不持有 `Player` 借用**）。
+pub struct PendingPlayback {
+    ctx: AudioContext,
+    gain: GainNode,
+    bytes: Vec<u8>,
+    generation: u64,
+}
+
+impl PendingPlayback {
+    /// 异步解码（`decodeAudioData`）。**本 await 期间不持有任何 `RefCell` 借用。**
+    pub async fn decode(self) -> Result<DecodedPlayback, RuntimeError> {
+        let array = js_sys::Uint8Array::from(self.bytes.as_slice());
+        let buffer = wasm_bindgen_futures::JsFuture::from(
+            self.ctx
+                .decode_audio_data(&array.buffer())
+                .map_err(|e| RuntimeError::DecodeFailed(js_err(e)))?,
+        )
+        .await
+        .map_err(|e| RuntimeError::DecodeFailed(js_err(e)))?;
+        let buffer = buffer
+            .dyn_into::<AudioBuffer>()
+            .map_err(|e| RuntimeError::DecodeFailed(js_err(e)))?;
+        Ok(DecodedPlayback {
+            buffer,
+            gain: self.gain,
+            generation: self.generation,
+        })
+    }
+}
+
+/// 已解码产物：交给 [`Player::install_decoded`] 同步装 source。
+pub struct DecodedPlayback {
+    buffer: AudioBuffer,
+    gain: GainNode,
+    generation: u64,
+}
+
+/// 播放器借用纪律的契约面（`play_chunk` 的 host 单测靠它：假播放入口在
+/// decode 的 await 点上探 `try_borrow` 必须成功）。
+///
+/// 三段方法都是**同步**的：实现方不得在其中 await —— 这条纪律由
+/// [`play_chunk`] 的调用形态保证（每个方法各自包在独立块里，块结束即释放借用）。
+pub trait PlaybackSeam {
+    /// 第一段产物类型（脱离借用后用于 decode）
+    type Pending;
+    /// 第二段产物类型（decode 结果）
+    type Decoded;
+
+    /// 同步窗口①：入队一块并取队首（不得 await）
+    fn enqueue_and_take(&mut self, chunk: AudioChunk) -> Option<Self::Pending>;
+    /// 同步窗口②：装入解码结果（打断代数不符时丢弃，返回 `Ok(false)`）
+    fn install_decoded(&mut self, decoded: Self::Decoded) -> Result<bool, RuntimeError>;
+    /// 队列里还剩几块
+    fn queued_len(&self) -> usize;
+}
+
+impl PlaybackSeam for Player {
+    type Pending = PendingPlayback;
+    type Decoded = DecodedPlayback;
+
+    fn enqueue_and_take(&mut self, chunk: AudioChunk) -> Option<PendingPlayback> {
+        let accepted = self.push(chunk);
+        debug_assert!(accepted, "非终结帧必须被 Player 接收入队");
+        self.begin_next()
+    }
+
+    fn install_decoded(&mut self, decoded: DecodedPlayback) -> Result<bool, RuntimeError> {
+        Player::install_decoded(self, decoded)
+    }
+
+    fn queued_len(&self) -> usize {
+        self.queued()
     }
 }
 
@@ -623,5 +792,52 @@ fn stop_stream_tracks(stream: &MediaStream) {
         if let Ok(track) = tracks.get(i).dyn_into::<MediaStreamTrack>() {
             track.stop();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// A14：播放器必须**按 AudioContext 时钟顺序排程**（`start_with_when(start_at)`，
+    /// `start_at = next_start_at.max(now)`，`next_start_at = start_at + buffer.duration()`），
+    /// 不得回退成「解码完就在当前时刻立刻 start()」（多块同句会同时出声）。
+    /// A14：`clear()` 必须停掉**全部**已排程源（`self.scheduled.drain(..)`），
+    /// 不得只停某一块（旧实现只 stop `current`，已排程未到点的源到点仍会出声）。
+    /// A15：`is_idle` / 在播态必须以 `onended` 维护的 `live` 计数为准，
+    /// 不得只看「队列剩 0」（最后一块出队后仍在响）。
+    #[test]
+    fn a14_a15_player_schedules_in_order_and_tracks_real_ended() {
+        let prod = include_str!("runtime.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or("");
+        assert!(
+            prod.contains("source.start_with_when(start_at)"),
+            "多块必须按 when 顺序排程（不叠音）"
+        );
+        assert!(
+            prod.contains("let start_at = self.next_start_at.max(now);"),
+            "起播点 = 上一块结束点与当前时钟的较大者"
+        );
+        assert!(
+            prod.contains("self.next_start_at = start_at + decoded.buffer.duration();"),
+            "排程游标必须推进到本块结束时刻"
+        );
+        assert!(
+            prod.contains("for source in self.scheduled.drain(..)"),
+            "clear() 必须停掉全部已排程源（含已排程未到点的）"
+        );
+        assert!(
+            prod.contains("set_onended(")
+                && prod.contains("live.set(live.get().saturating_sub(1))"),
+            "在播计数必须由每块 source 的 onended 维护"
+        );
+        assert!(
+            prod.contains("self.queue.is_empty() && self.live.get() == 0"),
+            "is_idle 必须以真实在播计数为准，而非仅队列长度"
+        );
+        assert!(
+            prod.contains("!self.queue.is_empty() || self.live.get() > 0"),
+            "is_playing 必须以真实在播计数为准（最后一块出队后仍在响）"
+        );
     }
 }

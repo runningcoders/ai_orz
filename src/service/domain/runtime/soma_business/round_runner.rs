@@ -63,6 +63,9 @@ pub(crate) async fn run_round(
         options: options.clone(),
     };
     let reasoning_acc = std::sync::Mutex::new(String::new());
+    // 本轮流式通道是否回过「正文」增量：终态正文兜底的唯一判据
+    // （不看 provider / api_flavor——任何只发终态、不发增量的通道都要被兜住）
+    let saw_content_delta = std::sync::atomic::AtomicBool::new(false);
     let round_started = std::time::Instant::now();
     let result = {
         let on_delta = |delta: ThinkDelta| {
@@ -70,6 +73,9 @@ pub(crate) async fn run_round(
                 && let Ok(mut acc) = reasoning_acc.lock()
             {
                 acc.push_str(&delta.reasoning);
+            }
+            if !delta.content.is_empty() {
+                saw_content_delta.store(true, std::sync::atomic::Ordering::Relaxed);
             }
             let action = OrganismAction::ThinkDelta {
                 content: delta.content,
@@ -81,6 +87,7 @@ pub(crate) async fn run_round(
         };
         brain.stream(run, request, &on_delta, cancel.clone()).await
     };
+    let saw_content_delta = saw_content_delta.load(std::sync::atomic::Ordering::Relaxed);
     if cancel.is_cancelled() {
         return Ok(RoundStep {
             turn: RoundTurn::Cancelled,
@@ -119,6 +126,11 @@ pub(crate) async fn run_round(
             input_tokens: 0,
         }),
         Ok(ThinkResult::Final { content, .. }) => {
+            // 终态正文兜底：本轮流式一条正文增量都没回过 ⇒ 把 Final 全文补成一条
+            // ThinkDelta（在轮次投影 / VoiceSpeechEnd 之前），让语音下行口器官能切句
+            // 合成。已有增量就不补（否则整段读两遍）；非语音 Run 不补（文本对话
+            // ThinkDelta 行为不变）。
+            emit_fallback_delta(cx, run, &content, saw_content_delta)?;
             emit_round(
                 cx,
                 round,
@@ -142,6 +154,9 @@ pub(crate) async fn run_round(
             ..
         }) => {
             let round_content = content.clone().unwrap_or_default();
+            // 工具调用轮同判据：前导正文没流过增量也要补（与流式通道口径一致：
+            // 正文一旦产生就会被语音念出来）；content 为空不补。
+            emit_fallback_delta(cx, run, &round_content, saw_content_delta)?;
             let tool_call_count = tool_calls.len();
             emit_round(
                 cx,
@@ -183,6 +198,31 @@ fn push_assistant(messages: &mut Vec<ChatMessage>, content: &str) {
     if !content.trim().is_empty() {
         messages.push(ChatMessage::assistant(content));
     }
+}
+
+/// 终态正文兜底：语音 Run 在本轮没收到过任何正文增量 ⇒ 把终态正文补成一条
+/// [`OrganismAction::ThinkDelta`]
+///
+/// 判据只有两项，**不含 provider / api_flavor 分支**：
+/// 1. `run.voice_id.is_some()`（语音 Run 才补——文本对话的 ThinkDelta 行为不变）；
+/// 2. `saw_content_delta == false`（本轮没见过非空 `content` 的增量——已流过就
+///    不补，否则整段读两遍）。
+///
+/// 空正文（`trim()` 后为空）不补：没有可念的话，补一条空 delta 只会让口器官
+/// 建一个空 turn。
+fn emit_fallback_delta(
+    cx: &RunContext<OrganismSignal, OrganismAction>,
+    run: &SomaRun,
+    content: &str,
+    saw_content_delta: bool,
+) -> Result<()> {
+    if run.voice_id.is_none() || saw_content_delta || content.trim().is_empty() {
+        return Ok(());
+    }
+    cx.emit_action(OrganismAction::ThinkDelta {
+        content: content.to_string(),
+        reasoning: String::new(),
+    })
 }
 
 /// 发出一条轮次级思考输出动作（投影效应器据此发布 AOP 事件）

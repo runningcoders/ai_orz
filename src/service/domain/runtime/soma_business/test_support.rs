@@ -54,6 +54,9 @@ pub async fn wait_until(mut cond: impl FnMut() -> bool) {
 pub enum Step {
     /// 推两条增量后返回最终回答
     Final(String),
+    /// 不推任何增量、只回终态（模拟「只发终态」的通道：Responses 旧行为 /
+    /// non_stream / 降级聚合——终态正文兜底用例用）
+    FinalSilent(String),
     /// 返回工具调用请求（可带助手文本）
     ToolCall(Vec<ToolCallRequest>, Option<String>),
     /// 返回带指定 token 用量的工具调用请求（上下文溢出判定用）
@@ -126,6 +129,11 @@ impl ThinkBrain for ScriptBrain {
                     reasoning_items: Vec::new(),
                 })
             }
+            Step::FinalSilent(content) => Ok(ThinkResult::Final {
+                content,
+                usage: TokenUsage::default(),
+                reasoning_items: Vec::new(),
+            }),
             Step::ToolCall(tool_calls, content) => Ok(ThinkResult::ToolCall {
                 content,
                 tool_calls,

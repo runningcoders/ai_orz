@@ -458,12 +458,13 @@ async fn reasoning_items_are_collected() {
 // ==================== SSE 事件 ====================
 
 #[test]
-fn sse_delta_events_are_ignored() {
+fn sse_non_semantic_events_are_ignored() {
     for data in [
         r#"{"type":"response.created","response":{}}"#,
-        r#"{"type":"response.output_text.delta","delta":"你"}"#,
         r#"{"type":"response.function_call_arguments.delta","delta":"{\"a\":"}"#,
         r#"{"type":"response.output_item.done","item":{}}"#,
+        r#"{"type":"response.reasoning_summary_part.added"}"#,
+        r#"{"type":"response.in_progress","response":{}}"#,
     ] {
         let line = format!("data: {data}\n");
         assert!(
@@ -471,13 +472,46 @@ fn sse_delta_events_are_ignored() {
                 parse_responses_sse_line(&line).expect("parse"),
                 ResponsesSse::Ignore
             ),
-            "delta/非终态事件应被忽略：{data}"
+            "非语义事件应被忽略：{data}"
         );
     }
     assert!(matches!(
         parse_responses_sse_line("data: [DONE]\n").expect("parse"),
         ResponsesSse::Ignore
     ));
+}
+
+/// 语义增量：正文 delta → content；推理摘要 delta → reasoning（两者都不进终态）
+#[test]
+fn sse_semantic_delta_events_map_to_increment() {
+    let line = r#"data: {"type":"response.output_text.delta","delta":"你好"}"#;
+    match parse_responses_sse_line(line).expect("parse") {
+        ResponsesSse::Delta { content, reasoning } => {
+            assert_eq!(content, "你好");
+            assert!(reasoning.is_empty());
+        }
+        other => panic!(
+            "output_text.delta 必须产出 Delta，实际 Ignore={} Terminal={}",
+            matches!(other, ResponsesSse::Ignore),
+            matches!(other, ResponsesSse::Terminal(_))
+        ),
+    }
+    for kind in [
+        "response.reasoning_summary_text.delta",
+        "response.reasoning_text.delta",
+    ] {
+        let line = format!(r#"data: {{"type":"{kind}","delta":"想一想"}}"#);
+        match parse_responses_sse_line(&line).expect("parse") {
+            ResponsesSse::Delta { content, reasoning } => {
+                assert!(content.is_empty(), "推理增量不得混进正文");
+                assert_eq!(reasoning, "想一想", "{kind}");
+            }
+            other => panic!(
+                "{kind} 必须产出 Delta，Ignore={}",
+                matches!(other, ResponsesSse::Ignore)
+            ),
+        }
+    }
 }
 
 #[test]
@@ -626,4 +660,294 @@ async fn stream_failed_event_fails() {
         .await
         .expect_err("failed 事件必须失败");
     assert!(format!("{e}").contains("y"), "{e}");
+}
+
+// ==================== 神经通路：逐条回填 Delta ====================
+
+/// 语义增量逐条回调（含推理摘要）；终态仍返回 envelope
+#[tokio::test]
+async fn stream_with_emits_semantic_deltas_and_returns_terminal() {
+    let s = stream_of(vec![
+        "data: {\"type\":\"response.created\",\"response\":{}}\n".to_string(),
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"你\"}\n".to_string(),
+        "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"想\"}\n".to_string(),
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"好\"}\n".to_string(),
+        "data: {\"type\":\"response.function_call_arguments.delta\",\"delta\":\"{}\"}\n"
+            .to_string(),
+        concat!(
+            r#"data: {"type":"response.completed","response":{"status":"completed","#,
+            r#""output":[{"type":"message","content":[{"type":"output_text","text":"你好"}]}],"#,
+            r#""usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}"#,
+            "\n"
+        )
+        .to_string(),
+        "data: [DONE]\n".to_string(),
+    ]);
+    let mut deltas: Vec<(String, String)> = Vec::new();
+    let end = consume_responses_stream_with(s, IDLE, None, &mut |content, reasoning| {
+        deltas.push((content, reasoning));
+    })
+    .await;
+    match end {
+        ResponsesStreamEnd::Done(obj) => {
+            assert_eq!(obj.status.as_deref(), Some("completed"));
+            match parse_response_object(&ctx(), obj).expect("终态可装配") {
+                ThinkResult::Final { content, .. } => assert_eq!(content, "你好"),
+                other => panic!("期望 Final，实际 {other:?}"),
+            }
+        }
+        _ => panic!("应收到终态 envelope"),
+    }
+    assert_eq!(
+        deltas,
+        vec![
+            ("你".to_string(), String::new()),
+            (String::new(), "想".to_string()),
+            ("好".to_string(), String::new()),
+        ],
+        "只有语义增量回调：created / tool_call_arguments.delta / [DONE] 不回调"
+    );
+}
+
+/// 流里没有终态就断开 → Failed（携带 terminal 文案）；已到达的增量仍回调
+#[tokio::test]
+async fn stream_with_connection_cut_is_failed() {
+    let s = stream_of(vec![
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"半截\"}\n".to_string(),
+    ]);
+    let mut seen = 0usize;
+    let end = consume_responses_stream_with(s, IDLE, None, &mut |_, _| seen += 1).await;
+    match end {
+        ResponsesStreamEnd::Failed(e) => {
+            assert!(format!("{e}").contains("terminal"), "{e}");
+        }
+        _ => panic!("连接中途断开必须 Failed"),
+    }
+    assert_eq!(
+        seen, 1,
+        "已到达的增量仍要回调（增量是展示流，不是终态承诺）"
+    );
+}
+
+// ==================== Responses 神经通路端到端 ====================
+
+use crate::pkg::neuro::{NeuralCenter, NeuralControl, NeuralSignal, SignalKind};
+
+fn provider_with_base(base_url: String) -> ModelProviderPo {
+    ModelProviderPo {
+        id: "prov_resp".to_string(),
+        name: "resp".to_string(),
+        provider_type: common::enums::ProviderType::OpenAI,
+        model_name: "gpt-responses".to_string(),
+        capability: common::enums::ModelCapability::Agent,
+        api_key: "sk-test".to_string(),
+        base_url: Some(base_url),
+        description: None,
+        config: "{}".to_string(),
+        status: common::enums::ModelProviderStatus::Normal,
+        created_by: "tester".to_string(),
+        modified_by: "tester".to_string(),
+        created_at: 0,
+        updated_at: 0,
+    }
+}
+
+fn responses_client() -> reqwest::Client {
+    reqwest::Client::builder().no_proxy().build().unwrap()
+}
+
+/// 单连接本地 HTTP 服务：回一段固定的 Responses SSE 流
+fn spawn_responses_sse_server(body: String) -> (String, std::thread::JoinHandle<()>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = std::thread::spawn(move || {
+        let Ok((mut stream, _)) = listener.accept() else {
+            return;
+        };
+        let mut buf = [0u8; 4096];
+        let _ = stream.read(&mut buf);
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = stream.write_all(head.as_bytes());
+        let _ = stream.write_all(body.as_bytes());
+        let _ = stream.flush();
+    });
+    (format!("http://{addr}"), handle)
+}
+
+fn responses_sse_body() -> String {
+    concat!(
+        "data: {\"type\":\"response.created\",\"response\":{}}\n\n",
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"你好\"}\n\n",
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"，世界\"}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",",
+        "\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"你好，世界\"}]}],",
+        "\"usage\":{\"input_tokens\":3,\"output_tokens\":4,\"total_tokens\":7}}}\n\n",
+        "data: [DONE]\n\n",
+    )
+    .to_string()
+}
+
+fn start_control() -> NeuralControl {
+    NeuralControl::Start {
+        messages: Vec::new(),
+        tools: Vec::new(),
+        options: crate::models::cortex_types::ModelCallOptions::default(),
+    }
+}
+
+/// **核心守卫（B2a）**：Responses 神经通道逐条回填 Delta；终态与聚合路径逐字段等价
+#[tokio::test]
+async fn responses_channel_emits_deltas_and_matches_aggregate_result() {
+    // 同一段 SSE 流：第一条连接走聚合 call_responses，第二条走神经通道
+    let body = responses_sse_body();
+    let (base_url, server_agg) = spawn_responses_sse_server(body.clone());
+    let provider_agg = provider_with_base(base_url);
+    let aggregate = call_responses(
+        ctx(),
+        &responses_client(),
+        &provider_agg,
+        &[],
+        &[],
+        &crate::models::cortex_types::ModelCallOptions::default(),
+    )
+    .await
+    .expect("聚合路径应成功");
+    server_agg.join().unwrap();
+
+    let (base_url, server_chan) = spawn_responses_sse_server(body);
+    let provider_chan = provider_with_base(base_url);
+    let (mut center, executor) = NeuralCenter::new();
+    let mut all_rx = center.subscribe(&[]);
+    let control_tx = center.control_sender();
+    let worker = tokio::spawn(async move {
+        call_responses_channel_with_idle(
+            ctx(),
+            &responses_client(),
+            &provider_chan,
+            executor,
+            IDLE,
+        )
+        .await;
+    });
+    control_tx.send(start_control()).await.unwrap();
+    let result = center.run().await.expect("通道应返回 Completed");
+    worker.await.unwrap();
+    server_chan.join().unwrap();
+
+    let mut kinds = Vec::new();
+    let mut content = String::new();
+    while let Some(signal) = all_rx.recv().await {
+        kinds.push(signal.kind());
+        if let NeuralSignal::Delta { content: c, .. } = signal {
+            content.push_str(&c);
+        }
+    }
+    assert_eq!(kinds.first(), Some(&SignalKind::Started));
+    assert!(kinds.contains(&SignalKind::Delta), "必须回填 Delta 增量");
+    assert_eq!(kinds.last(), Some(&SignalKind::Completed));
+    assert_eq!(content, "你好，世界", "增量拼接后等于完整正文");
+    assert_eq!(
+        format!("{aggregate:?}"),
+        format!("{result:?}"),
+        "终态结果必须与改造前（聚合路径）逐字段等价"
+    );
+}
+
+/// 取消：`Cancel` 后通道回填 Failed(Cancelled)，不再等终态
+#[tokio::test]
+async fn responses_channel_cancel_emits_failed_cancelled() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let Ok((mut stream, _)) = listener.accept() else {
+            return;
+        };
+        let mut buf = [0u8; 4096];
+        let _ = stream.read(&mut buf);
+        let head =
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+        let _ = stream.write_all(head.as_bytes());
+        let _ = stream
+            .write_all(b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"first\"}\n\n");
+        let _ = stream.flush();
+        // 挂住不回终态：让取消先到
+        std::thread::sleep(Duration::from_millis(600));
+    });
+    let provider = provider_with_base(format!("http://{addr}"));
+    let (mut center, executor) = NeuralCenter::new();
+    let control_tx = center.control_sender();
+    let mut delta_rx = center.subscribe(&[SignalKind::Delta]);
+    let worker = tokio::spawn(async move {
+        call_responses_channel_with_idle(
+            ctx(),
+            &responses_client(),
+            &provider,
+            executor,
+            Duration::from_secs(5),
+        )
+        .await;
+    });
+    control_tx.send(start_control()).await.unwrap();
+    let cancel = async {
+        assert!(delta_rx.recv().await.is_some(), "应收到首个 Delta");
+        control_tx.send(NeuralControl::Cancel).await.unwrap();
+    };
+    let (_, run) = tokio::join!(cancel, center.run());
+    worker.await.unwrap();
+    server.join().unwrap();
+    assert!(
+        matches!(run, Err(crate::pkg::neuro::NeuralFailure::Cancelled)),
+        "取消后必须收敛为 Cancelled，实际 {run:?}"
+    );
+}
+
+/// 空闲超时：流挂住超过 idle ⇒ Failed(Timeout)，带 provider/model 现场
+#[tokio::test]
+async fn responses_channel_idle_timeout_emits_timeout() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let Ok((mut stream, _)) = listener.accept() else {
+            return;
+        };
+        let mut buf = [0u8; 4096];
+        let _ = stream.read(&mut buf);
+        let _ = stream.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+        );
+        let _ = stream
+            .write_all(b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"x\"}\n\n");
+        let _ = stream.flush();
+        std::thread::sleep(Duration::from_millis(300));
+    });
+    let provider = provider_with_base(format!("http://{addr}"));
+    let (center, executor) = NeuralCenter::new();
+    let control_tx = center.control_sender();
+    let worker = tokio::spawn(async move {
+        call_responses_channel_with_idle(
+            ctx(),
+            &responses_client(),
+            &provider,
+            executor,
+            Duration::from_millis(80),
+        )
+        .await;
+    });
+    control_tx.send(start_control()).await.unwrap();
+    let run = center.run().await;
+    worker.await.unwrap();
+    server.join().unwrap();
+    match run {
+        Err(crate::pkg::neuro::NeuralFailure::Timeout(info)) => {
+            assert_eq!(info.source, crate::pkg::neuro::TimeoutSource::Protocol);
+            assert_eq!(info.last_signal, Some(SignalKind::Delta));
+        }
+        other => panic!("应判空闲超时，实际 {other:?}"),
+    }
 }

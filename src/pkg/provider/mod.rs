@@ -245,8 +245,11 @@ impl ChatProvider for ResponsesProvider {
         responses::call_responses(ctx, client, provider, messages, tools, options).await
     }
 
-    /// Responses 协议第一阶段走「仅终态」兼容态：仍打 `/responses` 端点，
-    /// 避免错落到 Chat Completions；增量事件解析留待后续演进。
+    /// Responses 神经通路：逐条回填正文 / 推理增量，终态仍从 envelope 装配
+    ///
+    /// 聚合路径 [`Self::chat`]（只读终态 envelope）保持不变；本方法在流式响应上
+    /// 额外把 `response.output_text.delta` 等语义事件转成 `NeuralSignal::Delta`，
+    /// 让「边生成边消费正文」的上层（语音下行口器官、流式 UI）真正拿到增量。
     async fn chat_channel(
         &self,
         ctx: RequestContext,
@@ -254,21 +257,8 @@ impl ChatProvider for ResponsesProvider {
         provider: &ModelProviderPo,
         executor: NeuralExecutor,
     ) {
-        let Some((start, control_rx, signal_tx)) = crate::pkg::neuro::accept_start(executor).await
-        else {
-            return;
-        };
-        let fut = self.chat(
-            ctx,
-            client,
-            provider,
-            &start.messages,
-            &start.tools,
-            &start.options,
-        );
-        crate::pkg::neuro::complete_unary(control_rx, signal_tx, fut).await;
+        responses::call_responses_channel(ctx, client, provider, executor).await;
     }
-
     fn protocol_tag(&self) -> &'static str {
         "openai_responses"
     }

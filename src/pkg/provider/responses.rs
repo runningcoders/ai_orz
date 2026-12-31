@@ -9,19 +9,21 @@
 //!   `response.completed` …）。
 //! - 终态：没有 `finish_reason`，改由顶层 `status` + `incomplete_details.reason` 表达。
 //!
-//! ## 关键设计：不逐 delta 累加，改读终态 envelope
+//! ## 关键设计：不逐 delta 累加，终态读 envelope；神经通路逐条回填 Delta
 //!
-//! `CortexDao::think()` **不是增量接口**——它收完整轮结果后一次性返回 `ThinkResult`，
-//! 流式在这里只用于空闲超时检测（长生成不被总时长误杀），并不向调用方渐进吐字。
-//! 因此本实现**只消费终态事件**（`response.completed` / `response.incomplete` /
-//! `response.failed` / `error`），再解析其 `response.output` 数组。收益有三：
+//! 聚合路径 [`call_responses`] **不逐 delta 累加**：流式只用于空闲超时检测，终态从
+//! `response.completed` / `response.incomplete` / `response.failed` / `error` envelope
+//! 的 `response.output` 数组解析。收益有三：
 //! 1. 流式与非流式**共用同一条解析路径**，消除两份实现逐渐分歧的风险；
 //! 2. 绕开 delta 拼接状态机——「工具参数被拼成半截 JSON → 整包退化 null」那类
 //!    静默 bug 在本协议下不复存在；
 //! 3. 终态缺失即显式失败，绝不返回半截结果。
 //!
-//! 代价：失去未来做渐进式 UI 的可能。届时再加 delta 聚合，不影响本文件的对外契约。
-
+//! 神经通路 [`call_responses_channel`] 在此之上**逐条回填展示增量**（`NeuralSignal::Delta`）：
+//! `response.output_text.delta` → `content`，`response.reasoning_summary_text.delta` /
+//! `response.reasoning_text.delta` → `reasoning_content`。增量**不进终态结果**（终态仍由
+//! [`parse_response_object`] 从 envelope 装配，与聚合路径逐字段等价），它只服务「需要
+//! 边生成边消费正文」的上层（语音下行口器官、流式 UI）。
 use super::openai::{
     AccumToolCall, CompletionTokensDetails, PromptTokensDetails, StreamAccumulator, Usage,
     finish_think_result, model_call_error, resolve_access_mode, resolve_base_url,
@@ -31,6 +33,10 @@ use crate::models::cortex_types::{ChatMessage, ReasoningItem, ThinkResult, ToolD
 use crate::models::model_provider::ModelProviderPo;
 use crate::pkg::RequestContext;
 use crate::pkg::http::presets;
+use crate::pkg::neuro::{
+    NeuralControl, NeuralControlRx, NeuralFailure, NeuralSignal, SignalKind, TimeoutInfo,
+    TimeoutSource,
+};
 use common::enums::ModelAccessMode;
 use common::error::{Error, ErrorCode, Result, err};
 use futures_util::{Stream, StreamExt};
@@ -39,7 +45,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-/// 调用 Responses API 并组装 [`ThinkResult`]
+/// 调用 Responses API 并组装 [`ThinkResult`]（聚合路径：只取终态 envelope）
 pub async fn call_responses(
     ctx: RequestContext,
     client: &reqwest::Client,
@@ -48,12 +54,34 @@ pub async fn call_responses(
     tools: &[ToolDescriptor],
     options: &crate::models::cortex_types::ModelCallOptions,
 ) -> Result<ThinkResult> {
+    let (resp, access_mode) =
+        send_responses_request(&ctx, client, provider, messages, tools, options).await?;
+
+    let response_obj = match access_mode {
+        ModelAccessMode::Stream => {
+            consume_responses_stream(resp.bytes_stream(), presets::LLM_STREAM_IDLE_TIMEOUT).await?
+        }
+        ModelAccessMode::NonStream => parse_responses_non_stream_response(resp).await?,
+    };
+
+    parse_response_object(&ctx, response_obj)
+}
+
+/// 构建并发出 `/responses` 请求；聚合路径与神经通路共用，避免请求口径分叉
+async fn send_responses_request(
+    ctx: &RequestContext,
+    client: &reqwest::Client,
+    provider: &ModelProviderPo,
+    messages: &[ChatMessage],
+    tools: &[ToolDescriptor],
+    options: &crate::models::cortex_types::ModelCallOptions,
+) -> Result<(reqwest::Response, ModelAccessMode)> {
     validate_provider_for_request(provider)?;
     let base_url = resolve_base_url(provider)?;
     let url = format!("{}/responses", base_url);
 
     // 与 chat 侧同源：缺省/脏 config 兜底 stream，不中断推理
-    let access_mode = resolve_access_mode(&ctx, provider);
+    let access_mode = resolve_access_mode(ctx, provider);
     let body = build_responses_body(provider, messages, tools, access_mode, options);
 
     log_debug!(
@@ -83,22 +111,165 @@ pub async fn call_responses(
             .unwrap_or_else(|_| "<no body>".to_string());
         return Err(model_call_error("responses", status, &text));
     }
+    Ok((resp, access_mode))
+}
 
-    let response_obj = match access_mode {
-        ModelAccessMode::Stream => {
-            consume_responses_stream(resp.bytes_stream(), presets::LLM_STREAM_IDLE_TIMEOUT).await?
-        }
-        ModelAccessMode::NonStream => {
-            let text = resp
-                .text()
-                .await
-                .map_err(|e| transport_error("responses body", e))?;
-            serde_json::from_str::<ResponseObject>(&text)
-                .map_err(|e| err!(Internal, "responses body parse failed: {e}"))?
-        }
+/// 非流式响应体 → 终态 [`ResponseObject`]（聚合与神经通路共用）
+async fn parse_responses_non_stream_response(resp: reqwest::Response) -> Result<ResponseObject> {
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| transport_error("responses body", e))?;
+    serde_json::from_str::<ResponseObject>(&text)
+        .map_err(|e| err!(Internal, "responses body parse failed: {e}"))
+}
+
+/// 神经通路入口：从执行端读 `Start`，**逐条回填 Delta**，终态仍从 envelope 装配
+///
+/// 与聚合路径 [`call_responses`] 共用请求构建（[`send_responses_request`]）与终态装配
+/// （[`parse_response_object`]），唯一差别是消费路径：流式响应在等终态的同时把
+/// `response.output_text.delta` / `response.reasoning_summary_text.delta` 逐条回填
+/// `NeuralSignal::Delta`（不做 delta 累加——终态结果不依赖增量，二者不会出现两套口径）。
+pub(crate) async fn call_responses_channel(
+    ctx: RequestContext,
+    client: &reqwest::Client,
+    provider: &ModelProviderPo,
+    executor: crate::pkg::neuro::NeuralExecutor,
+) {
+    call_responses_channel_with_idle(
+        ctx,
+        client,
+        provider,
+        executor,
+        presets::LLM_STREAM_IDLE_TIMEOUT,
+    )
+    .await;
+}
+
+/// 同 [`call_responses_channel`]，但显式指定流空闲阈值（测试缩放用，生产不传）
+pub(crate) async fn call_responses_channel_with_idle(
+    ctx: RequestContext,
+    client: &reqwest::Client,
+    provider: &ModelProviderPo,
+    executor: crate::pkg::neuro::NeuralExecutor,
+    idle_timeout: Duration,
+) {
+    let Some((start, mut control_rx, signal_tx)) = crate::pkg::neuro::accept_start(executor).await
+    else {
+        return;
     };
 
-    parse_response_object(&ctx, response_obj)
+    // 等待响应头期间也要响应取消，否则首字节慢的模型会把取消挂到总超时
+    let send = send_responses_request(
+        &ctx,
+        client,
+        provider,
+        &start.messages,
+        &start.tools,
+        &start.options,
+    );
+    tokio::pin!(send);
+    let (resp, access_mode) = tokio::select! {
+        biased;
+        _ = control_rx.recv() => {
+            signal_tx.emit_terminal(NeuralSignal::Failed(NeuralFailure::Cancelled));
+            return;
+        }
+        result = &mut send => match result {
+            Ok(value) => value,
+            Err(e) => {
+                signal_tx.emit_terminal(NeuralSignal::Failed(NeuralFailure::Error(
+                    std::sync::Arc::new(e),
+                )));
+                return;
+            }
+        },
+    };
+
+    // 最后一条已发出的非终态信号（超时现场用）：accept_start 已发 Started
+    let mut last_signal = Some(SignalKind::Started);
+    let end = match access_mode {
+        ModelAccessMode::Stream => {
+            consume_responses_stream_with(
+                resp.bytes_stream(),
+                idle_timeout,
+                Some(&mut control_rx),
+                &mut |content, reasoning| {
+                    if content.is_empty() && reasoning.is_empty() {
+                        return;
+                    }
+                    signal_tx.emit_delta(content, reasoning);
+                    last_signal = Some(SignalKind::Delta);
+                },
+            )
+            .await
+        }
+        // non_stream：无空闲判定（协议层没有流可读），兜底是 HTTP 总时长 600s
+        // （LLM_STREAM_TOTAL_TIMEOUT）+ 下方控制端取消竞速
+        ModelAccessMode::NonStream => {
+            let parse = parse_responses_non_stream_response(resp);
+            tokio::pin!(parse);
+            tokio::select! {
+                biased;
+                _ = control_rx.recv() => ResponsesStreamEnd::Cancelled,
+                result = &mut parse => match result {
+                    Ok(obj) => ResponsesStreamEnd::Done(obj),
+                    Err(e) => ResponsesStreamEnd::Failed(e),
+                },
+            }
+        }
+    };
+    finish_responses_channel(
+        &ctx,
+        provider,
+        &signal_tx,
+        &mut control_rx,
+        end,
+        last_signal,
+    );
+}
+
+/// 神经通路收尾：先关控制端，再回填恰好一个终态（与 `neural::finish_channel` 同口径）
+fn finish_responses_channel(
+    ctx: &RequestContext,
+    provider: &ModelProviderPo,
+    signal_tx: &crate::pkg::neuro::NeuralSignalTx,
+    control_rx: &mut crate::pkg::neuro::NeuralControlRx,
+    end: ResponsesStreamEnd,
+    last_signal: Option<SignalKind>,
+) {
+    let signal = match end {
+        ResponsesStreamEnd::Done(obj) => match parse_response_object(ctx, obj) {
+            Ok(result) => NeuralSignal::Completed(result),
+            Err(e) => NeuralSignal::Failed(NeuralFailure::Error(std::sync::Arc::new(e))),
+        },
+        ResponsesStreamEnd::Cancelled => NeuralSignal::Failed(NeuralFailure::Cancelled),
+        ResponsesStreamEnd::Timeout(idle) => {
+            let info = TimeoutInfo {
+                idle,
+                source: TimeoutSource::Protocol,
+                last_signal,
+                provider_id: Some(provider.id.clone()),
+                model: Some(provider.model_name.clone()),
+            };
+            log_warn!(
+                ctx,
+                "cortex_neural_timeout",
+                "neural path idle timeout: source={}, idle_ms={}, last_signal={}, provider_id={}, model={}",
+                info.source.as_str(),
+                info.idle.as_millis(),
+                info.last_signal.map(SignalKind::as_str).unwrap_or("无"),
+                provider.id,
+                provider.model_name
+            );
+            NeuralSignal::Failed(NeuralFailure::Timeout(info))
+        }
+        ResponsesStreamEnd::Failed(e) => {
+            NeuralSignal::Failed(NeuralFailure::Error(std::sync::Arc::new(e)))
+        }
+    };
+    control_rx.close();
+    signal_tx.emit_terminal(signal);
 }
 
 /// 构建 Responses API 请求体
@@ -498,8 +669,17 @@ fn responses_usage_to_usage(u: &ResponsesUsage) -> Usage {
 
 /// 单条 SSE 行的解析结果
 enum ResponsesSse {
-    /// 非终态事件（created / in_progress / 各种 delta / output_item.*）——忽略
+    /// 非语义事件（created / in_progress / function_call_arguments.delta /
+    /// output_item.* / reasoning_summary_part.*）——忽略
     Ignore,
+    /// 正文 / 推理摘要增量（只供神经通路回填 `NeuralSignal::Delta`，不进终态结果）
+    Delta {
+        /// 助手正文增量（`response.output_text.delta`）
+        content: String,
+        /// 推理摘要增量（`response.reasoning_summary_text.delta` /
+        /// `response.reasoning_text.delta`）
+        reasoning: String,
+    },
     /// 终态事件，携带响应对象
     Terminal(ResponseObject),
     /// 失败终态，携带**已分类**的错误（限流 → `ModelRateLimited`，否则 `Internal`）
@@ -509,49 +689,110 @@ enum ResponsesSse {
     Failed(Error),
 }
 
-/// 消费 Responses 事件流，**只取终态 envelope**（见模块级注释）
+/// 带取消与增量的 SSE 消费结果（神经通路用；聚合路径见 [`consume_responses_stream`]）
+enum ResponsesStreamEnd {
+    /// 收到终态 envelope
+    Done(ResponseObject),
+    /// 上层发来 `Cancel`（或控制端已关闭）
+    Cancelled,
+    /// 相邻 chunk 空闲超时（携带实测空闲时长）
+    Timeout(Duration),
+    /// 协议 / 传输失败
+    Failed(Error),
+}
+
+/// 消费 Responses 事件流，**只取终态 envelope**（聚合路径，见模块级注释）
 async fn consume_responses_stream<S, B>(stream: S, idle_timeout: Duration) -> Result<ResponseObject>
+where
+    S: Stream<Item = reqwest::Result<B>>,
+    B: AsRef<[u8]>,
+{
+    match consume_responses_stream_with(stream, idle_timeout, None, &mut |_, _| {}).await {
+        ResponsesStreamEnd::Done(obj) => Ok(obj),
+        ResponsesStreamEnd::Cancelled => Err(err!(Conflict, "神经通路已取消")),
+        ResponsesStreamEnd::Timeout(idle) => Err(err!(
+            Internal,
+            "responses stream idle timeout: no data for {idle_timeout:?} (measured idle {idle:?})"
+        )),
+        ResponsesStreamEnd::Failed(e) => Err(e),
+    }
+}
+
+/// 带取消监听与增量回调的 SSE 消费（神经通路协议入口）
+///
+/// 与 [`openai::consume_think_stream_with`] 同形：`idle_timeout` 包住 `stream.next()`
+/// （相邻 chunk 间隔），任何字节到达都会续命；`cancel_rx` 有值时可被 `Cancel` 打断。
+/// `on_delta` 对每条语义增量回调一次（**不做跨 chunk 拼接**，拼接/合并由上层邮箱完成）。
+async fn consume_responses_stream_with<S, B>(
+    stream: S,
+    idle_timeout: Duration,
+    mut cancel_rx: Option<&mut NeuralControlRx>,
+    on_delta: &mut impl FnMut(String, String),
+) -> ResponsesStreamEnd
 where
     S: Stream<Item = reqwest::Result<B>>,
     B: AsRef<[u8]>,
 {
     let mut stream = Box::pin(stream);
     let mut buf: Vec<u8> = Vec::new();
+    // 最后一次收到字节的时刻：空闲判定看的是「流有没有在动」
+    let mut last_activity = std::time::Instant::now();
     loop {
-        let chunk = match tokio::time::timeout(idle_timeout, stream.next()).await {
-            Ok(None) => break,
-            Err(_) => {
-                return Err(err!(
-                    Internal,
-                    "responses stream idle timeout: no data for {idle_timeout:?}"
-                ));
+        let chunk = tokio::select! {
+            biased;
+            control = async {
+                match cancel_rx.as_deref_mut() {
+                    Some(rx) => NeuralControlRx::recv(rx).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if matches!(control, Some(NeuralControl::Cancel) | None) {
+                    return ResponsesStreamEnd::Cancelled;
+                }
+                continue;
             }
-            Ok(Some(item)) => item.map_err(|e| transport_error("responses stream", e))?,
+            next = tokio::time::timeout(idle_timeout, stream.next()) => match next {
+                Ok(None) => break,
+                Err(_) => return ResponsesStreamEnd::Timeout(last_activity.elapsed()),
+                Ok(Some(item)) => match item {
+                    Ok(item) => item,
+                    Err(e) => {
+                        return ResponsesStreamEnd::Failed(transport_error("responses stream", e));
+                    }
+                },
+            }
         };
+        last_activity = std::time::Instant::now();
         buf.extend_from_slice(chunk.as_ref());
         while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
             let line_bytes: Vec<u8> = buf.drain(..=pos).collect();
             let line = String::from_utf8_lossy(&line_bytes);
-            match parse_responses_sse_line(&line)? {
-                ResponsesSse::Ignore => {}
-                ResponsesSse::Terminal(obj) => return Ok(obj),
-                ResponsesSse::Failed(e) => return Err(e),
+            match parse_responses_sse_line(&line) {
+                Ok(ResponsesSse::Ignore) => {}
+                Ok(ResponsesSse::Delta { content, reasoning }) => on_delta(content, reasoning),
+                Ok(ResponsesSse::Terminal(obj)) => {
+                    return ResponsesStreamEnd::Done(obj);
+                }
+                Ok(ResponsesSse::Failed(e)) => return ResponsesStreamEnd::Failed(e),
+                Err(e) => return ResponsesStreamEnd::Failed(e),
             }
         }
     }
     // 容忍服务端未以换行收尾的最后一行
     if !buf.is_empty() {
         let line = String::from_utf8_lossy(&buf);
-        match parse_responses_sse_line(&line)? {
-            ResponsesSse::Terminal(obj) => return Ok(obj),
-            ResponsesSse::Failed(e) => return Err(e),
-            ResponsesSse::Ignore => {}
+        match parse_responses_sse_line(&line) {
+            Ok(ResponsesSse::Ignore) => {}
+            Ok(ResponsesSse::Delta { content, reasoning }) => on_delta(content, reasoning),
+            Ok(ResponsesSse::Terminal(obj)) => return ResponsesStreamEnd::Done(obj),
+            Ok(ResponsesSse::Failed(e)) => return ResponsesStreamEnd::Failed(e),
+            Err(e) => return ResponsesStreamEnd::Failed(e),
         }
     }
     // 走到这里说明连接在中途被切断且**没有任何终态事件**。
     // 显式失败：半截结果一旦当成功返回，下游只会看到「工具参数整包为 null」
     // 这种与病因完全无关的错误。
-    Err(err!(
+    ResponsesStreamEnd::Failed(err!(
         Internal,
         "responses stream ended without a terminal event \
          (completed/incomplete/failed): connection cut mid-stream"
@@ -573,7 +814,26 @@ fn parse_responses_sse_line(line: &str) -> Result<ResponsesSse> {
     let value: Value = serde_json::from_str(data)
         .map_err(|e| err!(Internal, "responses sse event parse failed: {e}"))?;
     let kind = value.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    let delta_text = || {
+        value
+            .get("delta")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string()
+    };
     match kind {
+        // 正文增量（语义事件）：供神经通路实时回填，终态仍以 envelope 为准
+        "response.output_text.delta" => Ok(ResponsesSse::Delta {
+            content: delta_text(),
+            reasoning: String::new(),
+        }),
+        // 推理摘要增量（OpenAI / 方舟）：只回填 reasoning_content，不进终态结果
+        "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
+            Ok(ResponsesSse::Delta {
+                content: String::new(),
+                reasoning: delta_text(),
+            })
+        }
         // 终态：payload 里的 `response` 含完整 output 数组 + usage
         "response.completed" | "response.incomplete" => {
             Ok(ResponsesSse::Terminal(terminal_object(&value, kind)?))
@@ -605,7 +865,8 @@ fn parse_responses_sse_line(line: &str) -> Result<ResponsesSse> {
                 &message,
             )))
         }
-        // 其余事件一律忽略：终态 envelope 已含完整 output，delta 在本实现里无消费者。
+        // 其余事件一律忽略：created / in_progress / function_call_arguments.delta /
+        // output_item.* / reasoning_summary_part.* 等（终态 envelope 已含完整 output）。
         _ => Ok(ResponsesSse::Ignore),
     }
 }

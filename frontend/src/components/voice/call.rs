@@ -12,7 +12,8 @@
 //! | 块 | 内容 | 判据 |
 //! |---|---|---|
 //! | [`UplinkRouter`] | 上行分流：音频走二进制、控制帧走文本 | C6-1（帧类型不混 + 键集恰 `{kind}`）|
-//! | [`speak_once`] | 下行块 → `PlaybackDriver::feed` → 播 | C6-2（真 `enqueued()` 计数）|
+//! | [`pump_downlink`] | 下行帧分流：`speech` → 播放，`transcript` → 字幕（A6） | A6 |
+//! | [`speak_once`] | HTTP TTS 流逐块分发（旧链路，A6 后生产不调用） | C6-2 |
 //! | [`build_call_ws_url`] | 拨号回填 → WS 握手 URL 的 query | C6-3 |
 //! | [`Dialer`] | 拨号 / 挂断 + 冲突零重试 | C6-4 |
 //! | [`RecorderRestartPolicy`] | `vad_end` 后是否重启采集 | C6-R1 / R12 |
@@ -22,9 +23,11 @@
 //! - **只按 `provisional` 分流**（R14）：`segment` / `call` 只用于日志留痕对齐，
 //!   **不做去重键**——服务端 interim 与 final 用**同一对** `(segment, call)`、
 //!   **同一份**文本，拿它去重会把 final 一起丢掉，结果是整段不播。
-//! - **突发串行闸**（R15）：`play_one` 内部 `player.borrow_mut()` 跨 `await`
-//!   存活，第二个 speak 同时进来会直接 `already mutably borrowed` panic。
-//!   [`SpeakGate`] 保证同一时刻至多一个 speak 在跑。
+//! - **下行帧分走两条路**（A6，2026-12-31 语音回归修复）：`speech` → 音频块播放；
+//!   `transcript` → 只做字幕。旧链路把 `transcript`（用户转写）送 TTS 复读且
+//!   静默丢 `speech` 帧 ⇒ Agent 永远无声。编排在 [`pump_downlink`]。
+//!   旧的 `SpeakGate` 串行闸随 `play_one` 两段式借用纪律（`RefMut` 不再跨 await）
+//!   一并退场 —— 串行由 [`pump_downlink`] 串行 await `on_speech` 天然保证。
 //! - **scheme 跟随 origin**（R16）：`http:` → `ws:`、`https:` → `wss:`。
 //!   硬编码 `wss` 会让本地 `http://localhost` 直接握手失败，而失败表现是
 //!   无状态码 `onerror`，会被误归因成「登录过期」。
@@ -35,6 +38,9 @@
 // 段号读 `MicCapture::segment`）。把这些读数删掉就等于删掉 C6-1/R15 的证据形态
 // （红线 5：删覆盖点属门禁红线），所以在这里精准 allow 而不是删。
 #![allow(dead_code)]
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 
 use common::api::voice::AudioChunk;
 
@@ -393,209 +399,327 @@ pub fn parse_transcript_frame(raw: &str) -> Option<TranscriptFrame> {
     })
 }
 
+/// 下行语音帧（服务端 `speech_frame`：`voice/output.rs:499-510`）
+///
+/// 线上形状：`{"kind":"speech","sentence":n,"audio":"<b64>","seq":k,"last":bool}`。
+/// `audio` 是 STANDARD base64；`last=true` 是**句终结帧**（`bytes` 为空，只作冲尾）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpeechFrame {
+    /// 句序号（服务端 `sentence_no`，1 起；逐块共用同一句号）
+    pub sentence: u32,
+    /// 解码后的音频块（`last=true` 时 `bytes` 为空）
+    pub chunk: AudioChunk,
+}
+
+/// 解析一条 `speech` 下行帧；非 `speech` 或形状不对一律 `None`（不猜）
+pub fn parse_speech_frame(raw: &str) -> Option<SpeechFrame> {
+    let value: serde_json::Value = serde_json::from_str(raw).ok()?;
+    if value.get("kind")?.as_str()? != "speech" {
+        return None;
+    }
+    let sentence = u32::try_from(value.get("sentence")?.as_u64()?).ok()?;
+    let audio = value.get("audio")?.as_str()?;
+    let bytes = BASE64.decode(audio).ok()?;
+    let seq = u32::try_from(value.get("seq")?.as_u64()?).ok()?;
+    let last = value.get("last")?.as_bool()?;
+    Some(SpeechFrame {
+        sentence,
+        chunk: AudioChunk { bytes, seq, last },
+    })
+}
+
+/// 一条通话 WS 下行帧的分类结果（**未知 kind 不再静默丢**：返回 `Unknown` 供计数）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DownlinkFrame {
+    /// 用户转写（只做字幕，不送 TTS）
+    Transcript(TranscriptFrame),
+    /// Agent 语音块（要播放）
+    Speech(SpeechFrame),
+    /// 非 JSON / 未知 kind / 形状不符
+    Unknown,
+}
+
+/// 下行帧分类：`transcript` → 字幕；`speech` → 播放；其余 → `Unknown`
+pub fn classify_downlink_frame(raw: &str) -> DownlinkFrame {
+    if let Some(t) = parse_transcript_frame(raw) {
+        return DownlinkFrame::Transcript(t);
+    }
+    if let Some(s) = parse_speech_frame(raw) {
+        return DownlinkFrame::Speech(s);
+    }
+    DownlinkFrame::Unknown
+}
+
+/// 一次下行编排的统计（观测口径：`unknown` 是旧链路静默丢掉的帧数）
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DownlinkStats {
+    /// 收到的 transcript 帧数（interim 与 final 都算；只看字幕不看次数）
+    pub transcriptions: u32,
+    /// 真正交给播放的 speech 块数（不含 `last=true` 的句终结帧、迟到帧与本句已失败后的延迟块）
+    pub speeches: u32,
+    /// 句终结帧（`last=true`）数量
+    pub sentence_ends: u32,
+    /// 未知帧数（非 JSON / 未知 kind / 形状不符）
+    pub unknown: u32,
+    /// A16：被打断后迟到的旧句帧（已拒收，未播放）
+    pub stale: u32,
+    /// A13：本句已失败后只缓存、等句尾整句重试的延迟块
+    pub deferred: u32,
+    /// A13：触发「整句串接重试一次」的次数
+    pub retried: u32,
+    /// A13：重试仍失败而被跳过的句子数
+    pub skipped: u32,
+}
+
+/// A16 迟到帧守卫：barge-in 清队列后，旧句在途的 speech 帧不得串入新通话。
+///
+/// 判据是「播放代数」（`Player::generation`，每次 `clear()` 自增一次）：
+/// - 当前句起始时快照代数；同一句内代数没变 ⇒ 正常收；
+/// - 代数变了（期间发生过打断 / 挂断清队列）⇒ 该句余帧全部拒收（`discarding`），
+///   直到看到该句的 `last=true` **或** 收到一条 transcript（用户新一句开始，
+///   新 turn 的 speech 随之而来）；
+/// - 不在句中时来帧 —— 直接开新句并重新快照代数（句间打断不会误杀新句）。
+#[derive(Debug, Clone)]
+pub struct LateFrameGuard {
+    sentence: Option<u32>,
+    gen_at_sentence: u64,
+    discarding: bool,
+}
+
+impl LateFrameGuard {
+    /// 用当前播放代数建守卫
+    pub fn new(generation: u64) -> Self {
+        Self {
+            sentence: None,
+            gen_at_sentence: generation,
+            discarding: false,
+        }
+    }
+
+    /// 收到 transcript：用户新一句开始 ⇒ 结束丢弃态（新 turn 的 speech 可以进来）
+    pub fn observe_transcript(&mut self) {
+        if self.discarding {
+            self.discarding = false;
+            self.sentence = None;
+        }
+    }
+
+    /// 是否能收下这一块；`false` = 迟到帧，拒收
+    pub fn admit(&mut self, frame: &SpeechFrame, generation: u64) -> bool {
+        if self.discarding {
+            if frame.chunk.last {
+                self.discarding = false;
+                self.sentence = None;
+            }
+            return false;
+        }
+        match self.sentence {
+            None => {
+                // 句间：开新句（独立终结帧只记账，不算开句）
+                if frame.chunk.last {
+                    return true;
+                }
+                self.sentence = Some(frame.sentence);
+                self.gen_at_sentence = generation;
+                true
+            }
+            Some(s) => {
+                if generation != self.gen_at_sentence {
+                    // 期间打断过：本句余帧是旧轮迟到帧
+                    self.discarding = true;
+                    if frame.chunk.last {
+                        self.discarding = false;
+                        self.sentence = None;
+                    }
+                    return false;
+                }
+                if frame.sentence != s {
+                    // 没等到 last 就换句（流内错误 / 无终结帧）：按新句重开
+                    self.sentence = if frame.chunk.last {
+                        None
+                    } else {
+                        Some(frame.sentence)
+                    };
+                    self.gen_at_sentence = generation;
+                    return true;
+                }
+                if frame.chunk.last {
+                    self.sentence = None;
+                }
+                true
+            }
+        }
+    }
+}
+
+/// A13 句子缓冲：一句的字节先攒齐（逐块解码失败时句尾整句串接重试一次用）。
+#[derive(Debug, Default)]
+pub struct SentenceBuffer {
+    sentence: Option<u32>,
+    bytes: Vec<u8>,
+    failed: bool,
+}
+
+impl SentenceBuffer {
+    /// 本句是否已有块解码失败（后续块只缓存不逐块播，等句尾整句重试）
+    pub fn is_failed(&self) -> bool {
+        self.failed
+    }
+
+    /// 记入一块；若跨句则先返回上一句「需要串接重试的整句字节」（没失败过则 None）
+    pub fn push(&mut self, sentence: u32, bytes: &[u8]) -> Option<Vec<u8>> {
+        let mut flush = None;
+        if self.sentence != Some(sentence) {
+            flush = self.take_retry();
+            self.sentence = Some(sentence);
+            self.bytes.clear();
+            self.failed = false;
+        }
+        self.bytes.extend_from_slice(bytes);
+        flush
+    }
+
+    /// 标记本句有块解码失败（句尾需要整句串接重试）
+    pub fn mark_failed(&mut self) {
+        self.failed = true;
+    }
+
+    /// 取走整句串接字节（仅当有块失败过）；无论成败都清掉失败标记
+    pub fn take_retry(&mut self) -> Option<Vec<u8>> {
+        let failed = std::mem::take(&mut self.failed);
+        if failed && self.sentence.is_some() && !self.bytes.is_empty() {
+            Some(std::mem::take(&mut self.bytes))
+        } else {
+            None
+        }
+    }
+
+    /// 句子结束：重置当前句状态
+    pub fn end_sentence(&mut self) {
+        self.sentence = None;
+        self.bytes.clear();
+        self.failed = false;
+    }
+}
+
+/// 通话 WS 下行编排：**`speech` 逐块播放、`transcript` 只做字幕**（A6）
+///
+/// 旧链路（`pump_transcripts`）把 `transcript`（用户转写）当成要念的话送 TTS
+/// 复读 —— 方向错了，且 `speech` 帧被静默丢弃（`parse_transcript_frame` 只认
+/// `kind == "transcript"`）⇒ Agent 永远无声。本函数是修好后的唯一编排：
+///
+/// - `speech` 且 `last == false` ⇒ 打分（A16 迟到帧拒收）后入句缓冲，
+///   `await on_speech(frame)`（返回 `false` = 该块解码失败 → 本句余块只缓存，
+///   句尾整句串接重试一次）；本句已失败后到达的块只缓存不逐块播（`deferred`）；
+/// - `speech` 且 `last == true` ⇒ 只计 `sentence_ends`（**本句**结束，不是通话结束；
+///   后续句的帧继续来，仍照常播放）；若本句有失败块 ⇒ `on_sentence_retry(bytes)`
+///   串接整句重试一次，仍失败计 `skipped`（调用方在回调里落 notice）；
+/// - `transcript` ⇒ `on_transcript(frame)`（调用方只刷字幕，**不送 TTS**），
+///   并通知迟到守卫「用户新一句开始」；
+/// - 其余 ⇒ `unknown += 1` + warn（不再静默丢，日志可查）。
+///
+/// `boundary` 是「播放代数」读取口（`Player::generation`）：每次 `clear()`
+/// 自增 ⇒ 守卫据此识别打断后的迟到帧。
+///
+/// 串行 await 保证同一时刻只有一条 `play_one` 在跑；回调是注入的，
+/// host 单测跑的就是这份编排。
+pub async fn pump_downlink<S, SFut, R, RFut, T, G>(
+    mut receiver: futures_channel::mpsc::UnboundedReceiver<String>,
+    mut boundary: G,
+    mut on_transcript: T,
+    mut on_speech: S,
+    mut on_sentence_retry: R,
+) -> DownlinkStats
+where
+    T: FnMut(TranscriptFrame),
+    S: FnMut(SpeechFrame) -> SFut,
+    SFut: std::future::Future<Output = bool>,
+    R: FnMut(Vec<u8>) -> RFut,
+    RFut: std::future::Future<Output = bool>,
+    G: FnMut() -> u64,
+{
+    let mut stats = DownlinkStats::default();
+    let mut guard = LateFrameGuard::new(boundary());
+    let mut buffer = SentenceBuffer::default();
+    // A12：未知 kind 只 warn 一次（可观测但不刷屏），计数照旧逐帧累加
+    let mut warned_unknown = false;
+    loop {
+        // 非阻塞排空 + 阻塞等下一帧：`try_recv` 失败就是 Empty 或 Disconnected，
+        // 后者 `recv().await` 立刻返回 Err ⇒ 收尾（剩余失败句仍要重试一次）。
+        let raw = match receiver.try_recv() {
+            Ok(raw) => raw,
+            Err(_) => match receiver.recv().await {
+                Ok(raw) => raw,
+                Err(_) => break,
+            },
+        };
+        let generation = boundary();
+        match classify_downlink_frame(&raw) {
+            DownlinkFrame::Transcript(frame) => {
+                stats.transcriptions += 1;
+                guard.observe_transcript();
+                on_transcript(frame);
+            }
+            DownlinkFrame::Speech(frame) => {
+                if !guard.admit(&frame, generation) {
+                    stats.stale += 1;
+                    continue;
+                }
+                if frame.chunk.last {
+                    // 句终结帧：本句结束（不是通话结束），后续句照常收
+                    stats.sentence_ends += 1;
+                    if let Some(bytes) = buffer.take_retry() {
+                        stats.retried += 1;
+                        if !on_sentence_retry(bytes).await {
+                            stats.skipped += 1;
+                        }
+                    }
+                    buffer.end_sentence();
+                    continue;
+                }
+                // A13：先缓冲整句字节；块级解码失败只标记，句尾整句串接重试一次
+                if let Some(prev) = buffer.push(frame.sentence, &frame.chunk.bytes) {
+                    stats.retried += 1;
+                    if !on_sentence_retry(prev).await {
+                        stats.skipped += 1;
+                    }
+                }
+                if buffer.is_failed() {
+                    // 本句已失败过：余块只缓冲不逐块播（等句尾整句重试）
+                    stats.deferred += 1;
+                    continue;
+                }
+                stats.speeches += 1;
+                let played = on_speech(frame).await;
+                if !played {
+                    buffer.mark_failed();
+                }
+            }
+            DownlinkFrame::Unknown => {
+                stats.unknown += 1;
+                if !warned_unknown {
+                    warned_unknown = true;
+                    tracing::warn!(bytes = raw.len(), "下行未知帧（kind 不识别），已计数不中断");
+                }
+            }
+        }
+    }
+    // 流断了但末句有失败块：仍试一次整句串接
+    if let Some(bytes) = buffer.take_retry() {
+        stats.retried += 1;
+        if !on_sentence_retry(bytes).await {
+            stats.skipped += 1;
+        }
+    }
+    stats
+}
+
 /// 这一帧该不该念（R6-1 / R14：**只按 `provisional` 分流**）
 ///
 /// interim 直接丢弃：服务端同一段会先发 interim 再发 final，两者 `(segment, call)`
 /// 与文本都相同，interim 触发就是同一句话念两遍。空文本也不念。
 pub fn should_speak(frame: &TranscriptFrame) -> bool {
     !frame.provisional && !frame.text.trim().is_empty()
-}
-
-// ───────────────────── R15：speak 串行闸（单飞） ─────────────────────
-
-/// speak 串行闸：**同一时刻至多一个 speak 在执行**
-///
-/// 为什么是硬要求（R15）：`play_one` 里 `player.borrow_mut()` 是 `RefMut`，它
-/// **跨越 `play_next().await` 存活**。wasm 单线程下第二个 speak 同时进来走到
-/// `borrow_mut()` 就是 `already mutably borrowed` panic —— 不是交错播放，
-/// 是整个任务直接死。
-///
-/// # 为什么只有两个入口（验收驳回的返工点）
-///
-/// 上一版把「接下来该念什么」拆散到 `submit` / `next_ready` / `finish` 三个
-/// **返回值**里，接线处丢掉了 `submit` 的返回值 —— 首个 final 的文本只存在于
-/// 那个返回值里（`active` 已被置 true，`next_ready` 从此恒 `None`，`finish`
-/// 只在 `speak_text` 里调而 `speak_text` 永不执行）⇒ 闸门永久卡在 `active`，
-/// 生产路径上一句话都念不出来，而 `starts` 还会 ++ 让人误以为念过。
-///
-/// 所以现在收成两个**必须被用掉**的入口：
-/// - [`Self::on_final`]：一个 final 到达 ⇒ 空闲则返回「现在就念这句」；
-/// - [`Self::on_finished`]：一段念完 ⇒ 返回「接着该念的下一段」（没有则 `None`，
-///   同时闸门回到空闲）。
-///
-/// 唯一的调用方是 [`pump_transcripts`]（host 单测覆盖同一条路径），
-/// 它把两个返回值都用进 `carry`，不需要调用方自觉。
-///
-/// # 排队策略：**按序全念（FIFO），一段不丢**
-///
-/// 上一版申报的是「只保留最新一段」。返工实测证明那条策略在真实编排里
-/// **根本不可达**：`pump_transcripts` 只在空闲时才 drain channel，念的期间
-/// 到达的 final 会留在 channel 里，念完再逐条取 —— 于是「覆盖旧 pending」
-/// 那条分支永不执行。**申报一条不执行的策略，就是把不可达代码当承诺**
-/// （正是这次驳回的同类问题），所以策略改成 FIFO：
-///
-/// - 服务端 `for segment in outcome.segments { consume_segment(..).await }` 是
-///   **串行**的，final 天然按序到达；
-/// - 丢整段话比晚一点念更糟；积压会在念完一段后立刻消费，不会越拖越远。
-///
-/// 队列无容量上限是**刻意的**：设上限就得再引入一套丢弃规则，那正是本轮
-/// 要消灭的「规则没人验」形态。真机上若发现积压异常，先看 `starts` 与
-/// `spoken` 的比值（编排层日志已打），而不是先加丢弃。
-#[derive(Debug, Default)]
-pub struct SpeakGate {
-    active: bool,
-    /// 等待开念的文本，**按到达顺序排列，不丢弃**
-    pending: std::collections::VecDeque<String>,
-    starts: u32,
-}
-
-impl SpeakGate {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// 一个 final 到达。
-    ///
-    /// - 闸门空闲 ⇒ `Some(text)`：调用方**必须**立刻念它（这是该文本的唯一载体）；
-    /// - 有 speak 在跑 ⇒ `None`：已按序入队，念完由 [`Self::on_finished`] 放出。
-    pub fn on_final(&mut self, text: String) -> Option<String> {
-        if self.active {
-            self.pending.push_back(text);
-            None
-        } else {
-            self.active = true;
-            self.starts += 1;
-            Some(text)
-        }
-    }
-
-    /// 一段念完（**成功与失败都必须调**，否则闸门永远关着）。
-    ///
-    /// 返回接着该念的下一段（按到达顺序），同时把 `active` 重新置真；
-    /// 队列空则闸门回到空闲并返回 `None`。
-    pub fn on_finished(&mut self) -> Option<String> {
-        self.active = false;
-        let next = self.pending.pop_front();
-        if next.is_some() {
-            self.active = true;
-            self.starts += 1;
-        }
-        next
-    }
-
-    pub fn is_active(&self) -> bool {
-        self.active
-    }
-
-    /// 实际开念次数（用来核对「没有并发」与「闸门没卡死」）
-    pub fn starts(&self) -> u32 {
-        self.starts
-    }
-
-    /// 还在排队的段数（观测用；FIFO 下它只会被消费，不会被覆盖）
-    pub fn queued(&self) -> usize {
-        self.pending.len()
-    }
-}
-
-/// 一次下行编排的统计（**编排口径**；单段 `enqueued` 由 [`speak_once`] 自己报）
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct PumpStats {
-    /// 真正开念的段数（== `speak` 闭包被调用次数）
-    pub spoken: u32,
-    /// 闸门 `starts` 快照：**必须恒等于 `spoken`**，不等就说明闸门与实际播放脱节
-    /// （上一版的卡死缺陷正是 `starts == 1` 而 `spoken == 0`）
-    pub starts: u32,
-    /// 收尾时仍排在闸门队列里的段数（正常收尾应为 0；非 0 说明 channel 先关、
-    /// 还有话没来得及念 —— 这是「丢话」的唯一可观测出口）
-    pub left_queued: usize,
-    /// 被丢弃的帧数（非 transcript 形状 / interim / 空文本）
-    pub ignored: u32,
-}
-
-/// 一帧进闸后的去路（只有三态，没有第四种可能）
-enum Intake {
-    /// 现在就念（闸门空闲）
-    Speak(String),
-    /// 已排队（有 speak 在跑，等 `on_finished` 取）
-    Queued,
-    /// 不念（非 transcript / interim / 空文本）
-    Ignored,
-}
-
-/// 解析 + 分流 + 入闸：**「这帧该不该念」的唯一判定点**（R14：只按 `provisional`）
-fn intake(raw: &str, gate: &mut SpeakGate) -> Intake {
-    let Some(frame) = parse_transcript_frame(raw) else {
-        return Intake::Ignored;
-    };
-    if !should_speak(&frame) {
-        return Intake::Ignored;
-    }
-    match gate.on_final(frame.text) {
-        Some(text) => Intake::Speak(text),
-        None => Intake::Queued,
-    }
-}
-
-/// 下行编排：**「收到帧 → 该念什么 → 念」的唯一实现**（C6-2 的编排层证据）
-///
-/// 三处关键性质，都是验收驳回直接命中过的：
-/// 1. **`on_final` / `on_finished` 的返回值都被用进 `carry`** —— 不存在「返回了
-///    但没人接」的静默失效（上一版的致命缺陷）；
-/// 2. **念完必然调 `on_finished`**，闸门不会停在 `active` 上（卡死回归用例守着）；
-/// 3. `speak` 是注入的：wasm 侧注入真拉流 + 真 `play_one`，host 侧注入计数闭包，
-///    **两边跑的是同一份编排代码**（不是「测纯逻辑、跑另一套接线」）。
-///
-/// 与 [`speak_once`] 的分工：`speak_once` 负责「一段文本 → 若干块 → 真入队」，
-/// 本函数负责「多段之间谁先谁后、要不要丢」。两者都不碰 `web_sys`。
-pub async fn pump_transcripts<S, Fut>(
-    mut receiver: futures_channel::mpsc::UnboundedReceiver<String>,
-    mut gate: SpeakGate,
-    mut speak: S,
-) -> PumpStats
-where
-    S: FnMut(String) -> Fut,
-    Fut: std::future::Future<Output = ()>,
-{
-    let mut stats = PumpStats::default();
-    // `carry` 是「手里已经该念、但还没念」的那一句。两个返回值都只能进这里。
-    let mut carry: Option<String> = None;
-    loop {
-        // ① 手里有货就念；念完把闸门的「接着念」结果接回 carry（不许丢）
-        if let Some(text) = carry.take() {
-            stats.spoken += 1;
-            speak(text).await;
-            carry = gate.on_finished();
-            continue;
-        }
-
-        // ② 把**已经到达**的帧一次性收进闸：在跑期间攒下的多段 final 会在这里
-        //    按到达顺序入队（FIFO：不丢弃任何一段，服务端 final 本身就是串行的）
-        let mut drained = false;
-        while let Ok(raw) = receiver.try_recv() {
-            drained = true;
-            match intake(&raw, &mut gate) {
-                Intake::Speak(text) => carry = Some(text),
-                Intake::Queued => {}
-                Intake::Ignored => stats.ignored += 1,
-            }
-        }
-        if drained {
-            continue;
-        }
-
-        // ③ 缓冲空：阻塞等下一帧（等的时候不持有任何借用，也不持有闸门）
-        let Ok(raw) = receiver.recv().await else {
-            stats.starts = gate.starts();
-            stats.left_queued = gate.queued();
-            return stats;
-        };
-        match intake(&raw, &mut gate) {
-            Intake::Speak(text) => carry = Some(text),
-            Intake::Queued => {}
-            Intake::Ignored => stats.ignored += 1,
-        }
-    }
 }
 
 // ──────────────────── C6-4 / R8：拨号与挂断（可计数） ────────────────────
@@ -1557,200 +1681,288 @@ mod tests {
         assert_eq!(calls.get(), 0, "停止标志置位后一块都不许播");
     }
 
-    // ── R15：串行闸（不重叠）与「闸门不卡死」 ──
+    // ── A6：speech 下行帧解析 + pump_downlink（speech→播放，transcript→字幕） ──
 
-    /// 旧 API 的等价形态：空闲 ⇒ 立刻念，在跑 ⇒ 排队，念完接着念最新一段。
-    #[test]
-    fn c6_r15_speak_gate_never_runs_two_at_once() {
-        let mut gate = SpeakGate::new();
-        assert_eq!(
-            gate.on_final("第一段".to_string()),
-            Some("第一段".to_string())
-        );
-        assert_eq!(gate.starts(), 1, "同一时刻只有一个 speak 真正开跑");
-
-        // 在跑期间任何新 final 都进不来（返回 None == 已排队）
-        assert_eq!(gate.on_final("第二段".to_string()), None);
-        assert_eq!(gate.on_final("第三段".to_string()), None);
-        assert_eq!(gate.starts(), 1);
-        assert_eq!(gate.queued(), 2, "在跑期间的 final 按序入队（FIFO 不丢）");
-
-        // 念完按**到达顺序**放行（FIFO：先第二段，再第三段）
-        assert_eq!(gate.on_finished(), Some("第二段".to_string()));
-        assert_eq!(gate.starts(), 2);
-        assert_eq!(gate.on_finished(), Some("第三段".to_string()));
-        assert_eq!(gate.starts(), 3);
-        assert_eq!(gate.on_finished(), None);
-        assert!(!gate.is_active(), "没有排队项时闸门必须回到空闲");
-    }
-
-    /// 闸门卡死回归（验收驳回直接命中过的缺陷形态）：
-    /// 连续 3 轮 on_final / on_finished 交替，`starts` 必须等于实际开念次数。
-    ///
-    /// 上一版把 `submit` 的返回值丢掉后，`starts` 会 1、2、3 地涨而实际念 0 次，
-    /// 这条用例就是那个数字的判别器：**它只认「返回值被接住」的写法**。
-    #[test]
-    fn c6_r15_gate_never_latches_shut() {
-        let mut gate = SpeakGate::new();
-        let mut spoken: Vec<String> = Vec::new();
-        for round in 0..3 {
-            let text = format!("第{round}段");
-            if let Some(t) = gate.on_final(text.clone()) {
-                spoken.push(t);
-            }
-            // 念完必须能放出下一句（不卡死）
-            if let Some(t) = gate.on_finished() {
-                spoken.push(t);
-            }
-            assert!(!gate.is_active(), "第 {round} 轮结束闸门应是空闲");
-        }
-        assert_eq!(spoken, vec!["第0段", "第1段", "第2段"], "每轮都要真念出去");
-        assert_eq!(
-            gate.starts(),
-            spoken.len() as u32,
-            "starts 必须等于实际开念次数，不能自己空涨"
-        );
-    }
-
-    // ── C6-2 编排层：pump_transcripts（不是绕过去的纯逻辑调用） ──
-
-    /// 造一条下行帧（服务端 `emit_transcript` 的五个键，一字不差）
+    /// 造一条 transcript 下行帧（服务端 `emit_transcript` 的五个键，一字不差）
     fn transcript(segment: u32, call_idx: u32, provisional: bool, text: &str) -> String {
         format!(
             r#"{{"kind":"transcript","segment":{segment},"call":{call_idx},"provisional":{provisional},"text":"{text}"}}"#
         )
     }
 
-    /// 1 个 final ⇒ speak 恰好 1 次，且念的就是那段文本。
+    fn speech(seq: u32, last: bool, sentence: u32) -> String {
+        let payload = if last { Vec::new() } else { vec![seq as u8; 3] };
+        let b64 = BASE64.encode(&payload);
+        format!(
+            r#"{{"kind":"speech","sentence":{sentence},"audio":"{b64}","seq":{seq},"last":{last}}}"#
+        )
+    }
+
+    /// speech 帧解析：`audio` base64 还原成原字节，`sentence`/`seq`/`last` 三字段对齐。
+    /// 断的是「后端 `voice/output.rs` `speech_frame` 的契约字段没被前端认全」——
+    /// 旧版 `parse_transcript_frame` 只认 kind=transcript，speech 帧静默丢 = Agent 无声。
     #[test]
-    fn c6_2_pump_speaks_each_final_once() {
+    fn a6_speech_frame_parses_into_audio_chunk() {
+        let frame = parse_speech_frame(&speech(7, false, 2)).expect("合法 speech 帧必须能解析");
+        assert_eq!(frame.sentence, 2);
+        assert_eq!(frame.chunk.bytes, vec![7u8; 3], "base64 必须还原成原始字节");
+        assert_eq!(frame.chunk.seq, 7);
+        assert!(!frame.chunk.last);
+    }
+
+    /// 句终结帧（`last=true`，`audio` 空串）：照常解析，`bytes` 空 + `last` 真。
+    #[test]
+    fn a6_speech_terminator_keeps_last_true_and_empty_bytes() {
+        let frame = parse_speech_frame(&speech(9, true, 2)).expect("终结帧必须能解析");
+        assert!(frame.chunk.bytes.is_empty());
+        assert!(frame.chunk.last);
+        assert_eq!(frame.chunk.seq, 9);
+    }
+
+    /// 非 speech / 坏 base64 / 缺字段：一律 None（不猜、不 panic）。
+    #[test]
+    fn a6_speech_frame_rejects_wrong_kind_and_bad_base64() {
+        assert!(parse_speech_frame(r#"{"kind":"transcript","text":"你好"}"#).is_none());
+        assert!(
+            parse_speech_frame(
+                r#"{"kind":"speech","sentence":1,"audio":"!!!","seq":0,"last":false}"#
+            )
+            .is_none()
+        );
+        assert!(parse_speech_frame(r#"{"kind":"speech","sentence":1}"#).is_none());
+        assert!(parse_speech_frame("not json").is_none());
+    }
+
+    /// 分类：transcript / speech / 其余→Unknown（**未知 kind 不再静默丢**，
+    /// 旧链路把 speech 当 Unknown 丢掉，这条断言钉的就是那个缺陷形态）。
+    #[test]
+    fn a6_classify_downlink_never_silently_drops_speech() {
+        assert!(matches!(
+            classify_downlink_frame(&transcript(1, 1, false, "你好")),
+            DownlinkFrame::Transcript(_)
+        ));
+        assert!(matches!(
+            classify_downlink_frame(&speech(0, false, 1)),
+            DownlinkFrame::Speech(_)
+        ));
+        assert_eq!(
+            classify_downlink_frame(r#"{"kind":"other"}"#),
+            DownlinkFrame::Unknown
+        );
+        assert_eq!(classify_downlink_frame("not json"), DownlinkFrame::Unknown);
+    }
+
+    /// 编排：speech 块按到达顺序逐块进 `on_speech`（带句子号/序号），
+    /// transcript 只进 `on_transcript`（**绝不触发 on_speech** —— 停掉「用户转写送 TTS 复读」）。
+    /// A11：`last=true` 只表示**本句**结束（不是通话结束），后续句的帧照常进播放。
+    #[test]
+    fn a6_pump_downlink_plays_speech_and_only_subtitles_transcript() {
         let (tx, rx) = futures_channel::mpsc::unbounded::<String>();
-        tx.unbounded_send(transcript(1, 1, false, "你好")).unwrap();
+        tx.unbounded_send(transcript(1, 1, false, "你说的话"))
+            .unwrap();
+        tx.unbounded_send(speech(0, false, 1)).unwrap();
+        tx.unbounded_send(transcript(2, 2, true, "中间转写"))
+            .unwrap();
+        tx.unbounded_send(speech(1, false, 1)).unwrap();
+        tx.unbounded_send(speech(2, true, 1)).unwrap();
+        tx.unbounded_send(speech(0, false, 2)).unwrap();
+        tx.unbounded_send(speech(0, true, 2)).unwrap();
         drop(tx);
 
-        let spoken: std::rc::Rc<std::cell::RefCell<Vec<String>>> = Default::default();
-        let seen = std::rc::Rc::clone(&spoken);
-        let stats = block_on(pump_transcripts(
+        let subtitles: std::rc::Rc<std::cell::RefCell<Vec<String>>> = Default::default();
+        let sub_seen = std::rc::Rc::clone(&subtitles);
+        let played: std::rc::Rc<std::cell::RefCell<Vec<(u32, u32)>>> = Default::default();
+        let play_seen = std::rc::Rc::clone(&played);
+        let stats = block_on(pump_downlink(
             rx,
-            SpeakGate::new(),
-            move |text: String| {
-                let seen = std::rc::Rc::clone(&seen);
+            || 0u64,
+            move |frame: TranscriptFrame| sub_seen.borrow_mut().push(frame.text),
+            move |frame: SpeechFrame| {
+                let seen = std::rc::Rc::clone(&play_seen);
                 async move {
-                    seen.borrow_mut().push(text);
+                    seen.borrow_mut().push((frame.sentence, frame.chunk.seq));
+                    true
                 }
             },
+            |_bytes: Vec<u8>| async { true },
         ));
 
-        assert_eq!(*spoken.borrow(), vec!["你好".to_string()]);
-        assert_eq!(stats.spoken, 1);
-        assert_eq!(stats.starts, 1, "闸门计数必须与实际开念次数一致");
+        assert_eq!(
+            *subtitles.borrow(),
+            vec!["你说的话".to_string(), "中间转写".to_string()]
+        );
+        assert_eq!(
+            *played.borrow(),
+            vec![(1, 0), (1, 1), (2, 0)],
+            "只有 speech 非终结块进播放，且按到达顺序；句1 last 之后句2 照常播（A11）"
+        );
+        assert_eq!(stats.speeches, 3);
+        assert_eq!(stats.sentence_ends, 2, "last=true 只冲尾本句，不入队不播放");
+        assert_eq!(stats.transcriptions, 2);
+        assert_eq!(stats.unknown, 0);
+        assert_eq!(stats.stale, 0);
     }
 
-    /// interim 进不来（R6-1）：N 条 interim ⇒ speak 调用 0 次。
+    /// 未知帧 / 非法 JSON 只计数，不影响后续 speech 正常播放（不再静默丢）。
     #[test]
-    fn c6_2_pump_never_speaks_interim() {
+    fn a6_pump_downlink_counts_unknown_and_keeps_going() {
         let (tx, rx) = futures_channel::mpsc::unbounded::<String>();
-        for seg in 1..=3 {
-            tx.unbounded_send(transcript(seg, seg, true, "你好"))
-                .unwrap();
-        }
+        tx.unbounded_send(r#"{"kind":"other"}"#.to_string())
+            .unwrap();
+        tx.unbounded_send("not json".to_string()).unwrap();
+        tx.unbounded_send(speech(0, false, 1)).unwrap();
         drop(tx);
 
-        let calls = std::rc::Rc::new(std::cell::Cell::new(0u32));
-        let seen = std::rc::Rc::clone(&calls);
-        let stats = block_on(pump_transcripts(rx, SpeakGate::new(), move |_: String| {
-            let seen = std::rc::Rc::clone(&seen);
-            async move {
-                seen.set(seen.get() + 1);
-            }
-        }));
-
-        assert_eq!(calls.get(), 0, "interim 触发 TTS 次数必须为 0");
-        assert_eq!(stats.spoken, 0);
-        assert_eq!(stats.ignored, 3, "三条 interim 都要被记成 ignored");
+        let plays = std::rc::Rc::new(std::cell::Cell::new(0u32));
+        let seen = std::rc::Rc::clone(&plays);
+        let stats = block_on(pump_downlink(
+            rx,
+            || 0u64,
+            |_frame: TranscriptFrame| {},
+            move |_frame: SpeechFrame| {
+                let seen = std::rc::Rc::clone(&seen);
+                async move {
+                    seen.set(seen.get() + 1);
+                    true
+                }
+            },
+            |_bytes: Vec<u8>| async { true },
+        ));
+        assert_eq!(stats.unknown, 2, "未知帧必须被计数，不许静默吞");
+        assert_eq!(stats.speeches, 1);
+        assert_eq!(plays.get(), 1);
     }
 
-    /// 一段在念期间来了 2 个 final ⇒ **按到达顺序全念，一段不丢**（FIFO 策略）。
-    ///
-    /// 这条用例同时守着两件事：
-    /// ① 编排层真的消费了队列（念的期间到达的帧不会烂在 channel 里）；
-    /// ② 顺序是到达顺序（服务端 `consume_segment(..).await` 串行 ⇒ final 天然有序，
-    ///    前端没有理由打乱它）。
+    /// A13：块级解码失败 → 同句余块只缓存不逐块播（`deferred`）→ 句尾整句串接重试一次；
+    /// 重试成功 `retried == 1` 且 `skipped == 0`；下一句照常逐块播放。
     #[test]
-    fn c6_2_pump_drains_queued_finals_in_order() {
+    fn a13_block_decode_failure_retries_once_with_whole_sentence() {
         let (tx, rx) = futures_channel::mpsc::unbounded::<String>();
-        tx.unbounded_send(transcript(1, 1, false, "第一段"))
-            .unwrap();
-        // 发送端放进 `Rc<RefCell<Option<_>>>`：第 1 段开念时才塞第 2/3 段
-        // （模拟「念的时候又来 final」），随后 drop 掉它让 channel 关闭 ——
-        // 否则编排循环的 `recv()` 永远等不到下一帧（测试自己死锁）。
-        let sender = std::rc::Rc::new(std::cell::RefCell::new(Some(tx)));
+        tx.unbounded_send(speech(0, false, 1)).unwrap();
+        tx.unbounded_send(speech(1, false, 1)).unwrap();
+        tx.unbounded_send(speech(2, true, 1)).unwrap();
+        tx.unbounded_send(speech(0, false, 2)).unwrap();
+        drop(tx);
 
-        let spoken: std::rc::Rc<std::cell::RefCell<Vec<String>>> = Default::default();
-        let seen = std::rc::Rc::clone(&spoken);
-        let stats = block_on(pump_transcripts(
+        let attempted: std::rc::Rc<std::cell::RefCell<Vec<u32>>> = Default::default();
+        let attempt_seen = std::rc::Rc::clone(&attempted);
+        let retried_bytes: std::rc::Rc<std::cell::RefCell<Vec<Vec<u8>>>> = Default::default();
+        let retry_seen = std::rc::Rc::clone(&retried_bytes);
+        let stats = block_on(pump_downlink(
             rx,
-            SpeakGate::new(),
-            move |text: String| {
-                let seen = std::rc::Rc::clone(&seen);
-                let sender = std::rc::Rc::clone(&sender);
+            || 0u64,
+            |_frame: TranscriptFrame| {},
+            move |frame: SpeechFrame| {
+                let seen = std::rc::Rc::clone(&attempt_seen);
                 async move {
-                    seen.borrow_mut().push(text.clone());
-                    if text == "第一段"
-                        && let Some(tx) = sender.borrow_mut().take()
-                    {
-                        tx.unbounded_send(transcript(2, 2, false, "第二段"))
-                            .unwrap();
-                        tx.unbounded_send(transcript(3, 3, false, "第三段"))
-                            .unwrap();
-                        // tx 在此 drop ⇒ channel 关闭，编排循环能收尾
-                    }
+                    seen.borrow_mut().push(frame.chunk.seq);
+                    // 句1 首块失败（模拟 decodeAudioData 失败）
+                    frame.sentence != 1
+                }
+            },
+            move |bytes: Vec<u8>| {
+                let seen = std::rc::Rc::clone(&retry_seen);
+                async move {
+                    seen.borrow_mut().push(bytes);
+                    true
                 }
             },
         ));
 
         assert_eq!(
-            *spoken.borrow(),
-            vec![
-                "第一段".to_string(),
-                "第二段".to_string(),
-                "第三段".to_string()
-            ],
-            "FIFO：三段按到达顺序全念，一段不丢"
+            *attempted.borrow(),
+            vec![0, 0],
+            "句1 首块失败后句内余块只缓存不逐块播（deferred 1 个）；句2 照常逐块播"
         );
-        assert_eq!(stats.spoken, 3);
-        assert_eq!(stats.starts, 3, "starts == spoken ⇒ 闸门没卡也没虚涨");
-        assert_eq!(stats.left_queued, 0, "收尾时队列必须已排空（否则就是丢话）");
+        assert_eq!(
+            *retried_bytes.borrow(),
+            vec![vec![0, 0, 0, 1, 1, 1]],
+            "句尾整句串接 = 句1 全部块（块0 字节 + 块1 字节）串成一个整句载荷"
+        );
+        assert_eq!(stats.retried, 1);
+        assert_eq!(stats.skipped, 0);
+        assert_eq!(stats.deferred, 1);
     }
 
-    /// 非 transcript 形状 / 空文本一律不念，也不影响后续正常念。
+    /// A13：整句串接重试仍失败 → `skipped == 1`（调用方落 notice + 跳过该句），
+    /// 且不影响下一句继续播（不 panic / 不卡死）。
     #[test]
-    fn c6_2_pump_ignores_noise_and_keeps_going() {
+    fn a13_sentence_retry_failure_skips_sentence_and_keeps_playing() {
         let (tx, rx) = futures_channel::mpsc::unbounded::<String>();
-        tx.unbounded_send(r#"{"kind":"other"}"#.to_string())
-            .unwrap();
-        tx.unbounded_send("not json".to_string()).unwrap();
-        tx.unbounded_send(transcript(1, 1, false, "   ")).unwrap();
-        tx.unbounded_send(transcript(1, 1, false, "真的话"))
-            .unwrap();
+        tx.unbounded_send(speech(0, false, 1)).unwrap();
+        tx.unbounded_send(speech(1, true, 1)).unwrap();
+        tx.unbounded_send(speech(0, false, 2)).unwrap();
         drop(tx);
 
-        let spoken: std::rc::Rc<std::cell::RefCell<Vec<String>>> = Default::default();
-        let seen = std::rc::Rc::clone(&spoken);
-        let stats = block_on(pump_transcripts(
+        let plays = std::rc::Rc::new(std::cell::Cell::new(0u32));
+        let play_seen = std::rc::Rc::clone(&plays);
+        let stats = block_on(pump_downlink(
             rx,
-            SpeakGate::new(),
-            move |text: String| {
-                let seen = std::rc::Rc::clone(&seen);
+            || 0u64,
+            |_frame: TranscriptFrame| {},
+            move |frame: SpeechFrame| {
+                let seen = std::rc::Rc::clone(&play_seen);
                 async move {
-                    seen.borrow_mut().push(text);
+                    if frame.sentence == 1 {
+                        return false;
+                    }
+                    seen.set(seen.get() + 1);
+                    true
                 }
             },
+            |_bytes: Vec<u8>| async { false },
+        ));
+        assert_eq!(stats.retried, 1);
+        assert_eq!(stats.skipped, 1);
+        assert_eq!(plays.get(), 1, "跳过句1 后句2 仍要播放（不卡死）");
+    }
+
+    /// A16：打断后（播放代数变化）旧句在途帧不得串入新通话 ——
+    /// 同句余帧拒收（`stale`），直到该句 `last` 或用户新一句 transcript 到来；
+    /// 下一句（代数一致的新句）照常播。
+    #[test]
+    fn a16_stale_sentence_frames_after_barge_in_are_dropped() {
+        let (tx, rx) = futures_channel::mpsc::unbounded::<String>();
+        // 句1 首块到达时代数 0；随后打断让代数变 1
+        tx.unbounded_send(speech(0, false, 1)).unwrap();
+        tx.unbounded_send(speech(1, false, 1)).unwrap();
+        tx.unbounded_send(speech(2, true, 1)).unwrap();
+        // 新一句：用户在打断后说的话 → transcript，再是新的 speech 句 2
+        tx.unbounded_send(transcript(2, 2, false, "新一句"))
+            .unwrap();
+        tx.unbounded_send(speech(0, false, 2)).unwrap();
+        drop(tx);
+
+        let generation = std::rc::Rc::new(std::cell::Cell::new(0u64));
+        let gen_for_boundary = std::rc::Rc::clone(&generation);
+        let played: std::rc::Rc<std::cell::RefCell<Vec<(u32, u32)>>> = Default::default();
+        let play_seen = std::rc::Rc::clone(&played);
+        let generation_for_play = std::rc::Rc::clone(&generation);
+        let stats = block_on(pump_downlink(
+            rx,
+            move || gen_for_boundary.get(),
+            |_frame: TranscriptFrame| {},
+            move |frame: SpeechFrame| {
+                let seen = std::rc::Rc::clone(&play_seen);
+                let gen_after = std::rc::Rc::clone(&generation_for_play);
+                async move {
+                    seen.borrow_mut().push((frame.sentence, frame.chunk.seq));
+                    // 模拟：播完句1 首块后用户抢话（barge-in → clear → 代数自增）
+                    if frame.sentence == 1 && frame.chunk.seq == 0 {
+                        gen_after.set(gen_after.get() + 1);
+                    }
+                    true
+                }
+            },
+            |_bytes: Vec<u8>| async { true },
         ));
 
-        assert_eq!(*spoken.borrow(), vec!["真的话".to_string()]);
-        assert_eq!(stats.ignored, 3, "两条噪声 + 一条空文本");
-        assert_eq!(stats.spoken, 1);
+        assert_eq!(
+            *played.borrow(),
+            vec![(1, 0), (2, 0)],
+            "打断后句1 余帧被拒收；transcript 之后的新句 2 照常播"
+        );
+        assert_eq!(stats.stale, 2, "句1 的 seq1 + last 帧都算迟到帧");
     }
 
     // ── C6-4 / R8：拨号与挂断 ──

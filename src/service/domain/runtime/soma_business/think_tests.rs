@@ -1515,3 +1515,158 @@ async fn utterance_left_in_inbox_after_voice_final_is_replayed_as_new_run() {
     wait_until(|| !sys.is_active(Lane::Think)).await;
     sys.shutdown();
 }
+
+// ==================== F3：终态正文兜底（只发终态、不发增量的通道） ====================
+
+/// F3 / B4：大脑只回终态、一条增量都不推 → 语音 Run 仍把终态正文补成 `ThinkDelta`
+/// （且补在 `VoiceSpeechEnd` 之前，口器官才收得到）
+#[tokio::test]
+async fn silent_channel_voice_run_emits_delta_before_speech_end() {
+    let brain = Arc::new(ScriptBrain::new(vec![Step::FinalSilent(
+        "终态正文直接念。".into(),
+    )]));
+    let (effector, actions) = RecordingEffector::new();
+    let sys = start_system(brain, None, Arc::new(effector)).await;
+
+    let ctx = test_ctx().await;
+    assert_eq!(
+        sys.submit(utterance_signal(&ctx, "voice-1", 1, "你好")),
+        SubmitOutcome::Woken(Lane::Think)
+    );
+    wait_until(|| !voice_turns(&actions).is_empty()).await;
+
+    let recorded = summarize(&actions);
+    let delta_at = recorded
+        .iter()
+        .position(|action| {
+            matches!(
+                action,
+                RecordedAction::Delta { content, reasoning }
+                    if content == "终态正文直接念。" && reasoning.is_empty()
+            )
+        })
+        .expect("终态正文必须补成一条 ThinkDelta");
+    let end_at = recorded
+        .iter()
+        .position(|action| matches!(action, RecordedAction::VoiceSpeechEnd { .. }))
+        .expect("语音 Run 必须发 VoiceSpeechEnd");
+    assert!(
+        delta_at < end_at,
+        "兜底 ThinkDelta 必须在 VoiceSpeechEnd 之前（口器官靠它建 turn）：{recorded:?}"
+    );
+    assert_eq!(
+        voice_turns(&actions),
+        vec![RecordedAction::VoiceTurn {
+            voice_id: "voice-1".into(),
+            transcript: "你好".into(),
+            reply: "终态正文直接念。".into(),
+        }]
+    );
+    wait_until(|| !sys.is_active(Lane::Think)).await;
+    sys.shutdown();
+}
+
+/// F3：轮次耗尽的总结走 `run_compact_loop`（空回调、从不产增量）→ 语音 Run 的
+/// 总结正文仍要经 `ThinkDelta` 抵达口器官（否则最后一句只有文字、没有声音）
+#[tokio::test]
+async fn exhausted_voice_run_speaks_summary_through_delta() {
+    let brain = Arc::new(ScriptBrain::new(vec![Step::Final(
+        "<compacted_summary>阶段摘要</compacted_summary>\n\
+         <user_reply>先停在这里</user_reply>"
+            .into(),
+    )]));
+    let (effector, actions) = RecordingEffector::new();
+    let processor = ThinkProcessor::new(Arc::new(TestContext::new()), brain, Default::default())
+        .with_max_rounds(0);
+    let sys = start_with_processor(processor, None, Arc::new(effector)).await;
+
+    let ctx = test_ctx().await;
+    assert_eq!(
+        sys.submit(utterance_signal(&ctx, "voice-1", 1, "你好")),
+        SubmitOutcome::Woken(Lane::Think)
+    );
+    wait_until(|| !voice_turns(&actions).is_empty()).await;
+
+    let expected_reply = format!("{}先停在这里", exhausted_final_notice(0));
+    let recorded = summarize(&actions);
+    let delta_at = recorded
+        .iter()
+        .position(|action| {
+            matches!(
+                action,
+                RecordedAction::Delta { content, .. } if content == &expected_reply
+            )
+        })
+        .expect("轮次耗尽的总结正文必须补成一条 ThinkDelta");
+    let end_at = recorded
+        .iter()
+        .position(|action| matches!(action, RecordedAction::VoiceSpeechEnd { .. }))
+        .expect("语音 Run 必须发 VoiceSpeechEnd");
+    assert!(
+        delta_at < end_at,
+        "总结兜底 ThinkDelta 必须在 VoiceSpeechEnd 之前：{recorded:?}"
+    );
+    assert_eq!(
+        voice_turns(&actions),
+        vec![RecordedAction::VoiceTurn {
+            voice_id: "voice-1".into(),
+            transcript: "你好".into(),
+            reply: expected_reply,
+        }]
+    );
+    wait_until(|| !sys.is_active(Lane::Think)).await;
+    sys.shutdown();
+}
+
+/// F3：工具调用轮——前导正文（非空、且本轮没有任何增量）同样按兜底补一条
+/// `ThinkDelta`，下一轮 Final 的终态正文也补（每轮独立判定 `saw_content_delta`）
+#[tokio::test]
+async fn silent_tool_call_round_content_emits_delta() {
+    let brain = Arc::new(ScriptBrain::new(vec![
+        Step::ToolCall(
+            vec![ToolCallRequest {
+                id: "c1".into(),
+                name: "echo".into(),
+                arguments: json!({}),
+            }],
+            Some("先查一下".into()),
+        ),
+        Step::FinalSilent("查好了。".into()),
+    ]));
+    let (tool, _calls) = EchoToolPort::new();
+    let (effector, actions) = RecordingEffector::new();
+    let sys = start_system(brain, Some(Arc::new(tool)), Arc::new(effector)).await;
+
+    let ctx = test_ctx().await;
+    assert_eq!(
+        sys.submit(utterance_signal(&ctx, "voice-1", 1, "帮我查")),
+        SubmitOutcome::Woken(Lane::Think)
+    );
+    wait_until(|| !voice_turns(&actions).is_empty()).await;
+
+    let deltas: Vec<String> = summarize(&actions)
+        .into_iter()
+        .filter_map(|action| match action {
+            RecordedAction::Delta { content, .. } => Some(content),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        deltas.iter().any(|text| text == "先查一下"),
+        "工具调用轮的前导正文也必须补成 ThinkDelta：{deltas:?}"
+    );
+    assert!(
+        deltas.iter().any(|text| text == "查好了。"),
+        "下一轮 Final 的终态正文同样要补：{deltas:?}"
+    );
+    assert_eq!(
+        voice_turns(&actions),
+        vec![RecordedAction::VoiceTurn {
+            voice_id: "voice-1".into(),
+            transcript: "帮我查".into(),
+            reply: "查好了。".into(),
+        }]
+    );
+    wait_until(|| !sys.is_active(Lane::Think)).await;
+    sys.shutdown();
+}

@@ -41,6 +41,31 @@
 //! 挂断 ≠ 活干完。用户说完话挂电话，任务里的活可能才刚开始（旁路大脑还要接着干）。
 //! 自动把任务置 `Completed` 会跳过项目 Owner 的验收，等于替别人宣布「这活做完了」。
 //! 所以 `/call/end` 只做两件事：退出反射模式 + 日志留痕（`voice_call_end`）。
+//!
+//! # 挂断有两个入口，语义同一份
+//!
+//! - HTTP `POST /voice/call/end` → [`end_call`]；
+//! - 通话 WS 断开 → `call_session.rs` 的 `on_closed`（WS 是通话的连接本体，断了就该收尾）。
+//!
+//! 两者都走同一条 `domain().exit_reflex(...)`（`mode.rs::exit_reflex_impl`，幂等：第二次
+//! `changed=false`、`stopped=false`，不重复入队退出复盘），都**不改任务状态**。
+//! 前端一炸 / 网络断没发 `/call/end` 时，`on_closed` 兜住 reflex，不会留下「永远专注模式 +
+//! 再拨号永远 409」的死局。
+//!
+//! # 拨号撞 409 时的可判别信息（不自愈）
+//!
+//! `SwitchRequired` 的 409 响应除既有 `kind=switch_required` + `conflict` 外，还带两个
+//! **现算的判别量**（不落库、不加状态位）：
+//!
+//! - `stale_call`：当前 reflex 绑定的任务是一通**语音通话**、且该通话已无在途 WS
+//!   （`OrganismHost` 没有对应槽位 / 槽位 voice_id 对不上）⇒ `true`，说明是残留 reflex，
+//!   走一次幂等的 `/voice/call/end` 即可恢复；`false` ⇒ 确有一通在途通话。
+//! - `inflight_voice_id`：当前在途通话的 voice_id（无在途则为 `null`）。
+//!
+//! 为什么不自动清掉残留再重拨：`SwitchRequired` 是 `enter_reflex_impl` 「不静默重绑、
+//! 先退出再重进」的唯一判据点；拨号自动 exit 等于在用户不知情时关掉一个专注会话，
+//! 且 `/call/start` 返回 → WS 握手之间 `current_voice_slot` 恒为 `None`，并发双击拨号
+//! 会把「刚拨号、WS 还没连上」误判成死通话。
 
 use crate::pkg::RequestContext;
 use crate::service::domain::runtime::domain;
@@ -139,8 +164,72 @@ fn resolve_agent_id(raw: Option<&str>) -> Result<String> {
 ///
 /// 但**结构不重造**：`bound/target` 两对 id 直接复用
 /// [`ReflexSwitchConflict::to_dto`]（判据源唯一，不在这里拼第二份）。
+/// 拨号撞冲突时附带的**现算判别量**（不落库、不引入新状态位）
+///
+/// 见模块文档「拨号撞 409 时的可判别信息」：`stale_call=true` 表示绑定的是一通已经没有
+/// 在途 WS 的语音通话（残留 reflex），调用方据此可与「真有一通在途通话」区分开。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ConflictDiagnostics {
+    /// 绑定的任务是不是**语音通话**任务（描述锚判据，见 `is_voice_call_task`）
+    bound_is_call: bool,
+    /// 当前在途通话的 voice_id（`OrganismHost` 当前槽位；无在途 / 槽位已作废为 `None`）
+    inflight_voice_id: Option<String>,
+    /// 绑定的是一通已无在途会话的语音通话（判据见 [`stale_call_reflex`]）
+    stale_call: bool,
+}
+
+/// 「reflex 绑的是一通死通话」判据：**绑定的是语音通话任务** 且 **没有在途槽位对上它**
+///
+/// `inflight_voice_id` 取 `OrganismHost::current_voice_slot` 的 voice_id，但排除已 retired
+/// 的槽位（被顶替的旧槽位不再算「在途」，见 `VoiceEarState::install`）。
+/// 非通话任务（普通专注会话）恒 `false`——不误判。
+pub(super) fn stale_call_reflex(
+    bound_is_call: bool,
+    bound_task_id: Option<&str>,
+    inflight_voice_id: Option<&str>,
+) -> bool {
+    if !bound_is_call {
+        return false;
+    }
+    inflight_voice_id != bound_task_id
+}
+
+/// 读当前在途通话的 voice_id（`OrganismHost` 当前槽位且未 retired）
+fn inflight_voice_id(agent_id: &str) -> Option<String> {
+    crate::service::domain::runtime::soma_business::OrganismHost::global()
+        .current_voice_slot(agent_id)
+        .filter(|slot| !slot.is_retired())
+        .map(|slot| slot.voice_id().to_string())
+}
+
+/// 算冲突时的判别量（只读两次：任务行 + 在途槽位）
+async fn conflict_diagnostics(
+    ctx: &RequestContext,
+    agent_id: &str,
+    conflict: &crate::service::domain::runtime::mode::ReflexSwitchConflict,
+) -> ConflictDiagnostics {
+    let bound_task_id = conflict.bound_task_id.as_deref();
+    let bound_is_call = match bound_task_id {
+        Some(task_id) => crate::service::dal::task::dal()
+            .find_by_id(ctx.clone(), task_id)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|task| crate::service::domain::runtime::is_voice_call_task(&task)),
+        None => false,
+    };
+    let inflight = inflight_voice_id(agent_id);
+    let stale_call = stale_call_reflex(bound_is_call, bound_task_id, inflight.as_deref());
+    ConflictDiagnostics {
+        bound_is_call,
+        inflight_voice_id: inflight,
+        stale_call,
+    }
+}
+
 fn switch_conflict_error(
     conflict: &crate::service::domain::runtime::mode::ReflexSwitchConflict,
+    diagnostics: &ConflictDiagnostics,
 ) -> Error {
     let mut field = ErrorField::new();
     field.insert(
@@ -151,11 +240,29 @@ fn switch_conflict_error(
         "conflict".to_string(),
         serde_json::to_value(conflict.to_dto()).unwrap_or(serde_json::Value::Null),
     );
-    Error::new(
-        ErrorCode::Conflict,
-        "该 Agent 正在专注中，先退出再拨号：本次拨号没有做任何会话变更".to_string(),
-    )
-    .with_field(field)
+    field.insert(
+        "stale_call".to_string(),
+        serde_json::Value::Bool(diagnostics.stale_call),
+    );
+    field.insert(
+        "inflight_voice_id".to_string(),
+        match &diagnostics.inflight_voice_id {
+            Some(id) => serde_json::Value::String(id.clone()),
+            None => serde_json::Value::Null,
+        },
+    );
+    field.insert(
+        "bound_is_call".to_string(),
+        serde_json::Value::Bool(diagnostics.bound_is_call),
+    );
+    let message = if diagnostics.stale_call {
+        "该 Agent 正在专注中：当前绑定的是一通已结束（没有在途 WS）的语音通话，\
+         先退出再拨号（或直接 POST /api/v1/voice/call/end，幂等）；本次拨号没有做任何会话变更"
+            .to_string()
+    } else {
+        "该 Agent 正在专注中，先退出再拨号：本次拨号没有做任何会话变更".to_string()
+    };
+    Error::new(ErrorCode::Conflict, message).with_field(field)
 }
 
 /// 取消这一步已经建出来的通话任务（失败分支的补偿）
@@ -229,7 +336,19 @@ pub async fn start_call(
             // 冲突：会话绑定与状态位**零变更**（`enter_reflex_impl` 提前返回，
             // 没翻状态位、没动宿主）。只剩第 1 步那个任务要收拾。
             cancel_call_task(ctx, agent_id, &context.task_id).await;
-            Err(switch_conflict_error(&conflict))
+            // 判别量现算（只读）：绑定的任务是不是语音通话 + 有没有在途 WS。不自愈（理由见模块文档）
+            let diagnostics = conflict_diagnostics(ctx, agent_id, &conflict).await;
+            log_info!(
+                ctx,
+                "voice_call_start_conflict",
+                agent_id = %agent_id,
+                bound_task_id = ?conflict.bound_task_id,
+                bound_is_call = diagnostics.bound_is_call,
+                stale_call = diagnostics.stale_call,
+                inflight_voice_id = ?diagnostics.inflight_voice_id,
+                "拨号撞 switch_required：会话绑定与状态位零变更；stale_call=true 表示绑定的是一通已无在途 WS 的通话"
+            );
+            Err(switch_conflict_error(&conflict, &diagnostics))
         }
         Ok(outcome) => {
             log_info!(

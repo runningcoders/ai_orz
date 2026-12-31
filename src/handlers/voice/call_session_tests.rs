@@ -861,13 +861,16 @@ async fn on_closed_sends_close_once_and_is_idempotent() {
         8,
     );
     let mut rx = slot.take_receiver().expect("读端只取一次");
+    // 注入「已被新通话顶替」的读取口：本用例只打「Close 发一次 + 幂等」，
+    // 不触 reflex 退出（那条在 voice_tests.rs 的 sqlx 用例里打）。
     let pipe = CallWsPipe::new(
         test_ctx(),
         "agent-1".to_string(),
         handle,
         None,
         Arc::new(|| 0),
-    );
+    )
+    .with_current_voice_probe(Arc::new(|_| Some("voice-new".to_string())));
 
     pipe.on_closed().await;
     assert!(
@@ -1024,5 +1027,57 @@ fn r16_3_timeout_branch_logs_once_and_does_not_persist() {
     assert!(
         !branch.contains("timeout("),
         "超时分支内不得再套一层 timeout（单一上界点）"
+    );
+}
+
+// ==================== F2：WS 断开收尾 reflex 的判据（纯函数 + 源码接线） ====================
+
+/// F2-B2 判据真值表：只有「未作废 + 当前锚对上」才算本次通话仍在生效
+#[test]
+fn f2_call_still_current_truth_table() {
+    use super::call_still_current;
+
+    // 正常现场：槽位未作废、当前在途 voice_id 就是本次
+    assert!(call_still_current("v1", false, Some("v1")));
+    // 无在途槽位（OrganismHost 无实例）：残留 reflex 正是要清的对象
+    assert!(call_still_current("v1", false, None));
+    // 被新通话顶替（当前在途是另一个 voice_id）
+    assert!(!call_still_current("v1", false, Some("v2")));
+    // 槽位已 retired（被顶替 / 作废；同一 voice_id 重连也走这条）
+    assert!(!call_still_current("v1", true, Some("v1")));
+    assert!(!call_still_current("v1", true, None));
+}
+
+/// F2 源码接线：`on_closed` 里必须真的调了 reflex 退出，且 `ear.close()` 失败不再早退
+#[test]
+fn f2_on_closed_calls_exit_reflex_and_does_not_early_return_on_close_error() {
+    let source = include_str!("call_session.rs");
+    assert!(
+        source.contains("voice_call_ws_closed_exit_reflex"),
+        "收尾留痕事件名必须可 grep（带 changed / superseded 字段）"
+    );
+    assert!(
+        source.contains("domain().exit_reflex("),
+        "WS 断开必须走 domain().exit_reflex（幂等源唯一）"
+    );
+
+    let start = source
+        .find("async fn on_closed(&self)")
+        .expect("on_closed 必须存在");
+    let body = &source[start..];
+    let close_err = body
+        .find("Err(error) => log_warn!(")
+        .expect("ear.close 失败分支必须存在");
+    let exit_call = body
+        .find("self.exit_reflex_on_close(&voice_id).await")
+        .expect("ear.close 之后必须调用 reflex 收尾");
+    assert!(
+        exit_call > close_err,
+        "reflex 收尾必须在 ear.close 失败分支之后（顺序：先 Close，再清 reflex）"
+    );
+    // 失败分支到 reflex 收尾之间不得出现 `return`（早退会让 reflex 残留）
+    assert!(
+        !body[close_err..exit_call].contains("return"),
+        "ear.close 失败分支不得 return 早退（耳已退出恰是要清 reflex 的现场）"
     );
 }
