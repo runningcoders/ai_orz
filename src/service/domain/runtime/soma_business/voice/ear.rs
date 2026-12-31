@@ -134,7 +134,12 @@ impl Processor<OrganismSignal, OrganismAction> for VoiceProcessor {
     fn open(&self, _run: &SomaRun) -> Result<Box<dyn Session<OrganismSignal, OrganismAction>>> {
         let Some(slot) = self.state.current() else {
             // 没有在途通话（例如上一通电话的 VoiceTurnCommitted 在耳退出后才被投递）：
-            // 打开一个立刻返回的空会话，不产生任何副作用。
+            // 打开一个立刻返回的空会话。
+            //
+            // ⚠️ 「空会话」必须自己排空收件箱（见 `IdleSession::run`）——**它并不是
+            // 无副作用的**：不消费初始唤醒信号时，`RunDriver::drive` 会把该信号
+            // re-submit 给自己，立刻又开一个空 Run，形成空转死循环（2027-01-01
+            // soma_trace 写到 66.5 GiB 的线上事故根因）。
             return Ok(Box::new(IdleSession));
         };
         let Some(rx) = slot.take_receiver() else {
@@ -156,17 +161,31 @@ impl Processor<OrganismSignal, OrganismAction> for VoiceProcessor {
         }))
     }
 }
-
-/// 无通话可听时的空会话（立即返回）
+/// 无通话可听时的空会话：**先排空收件箱再返回**
+///
+/// 这里的「排空」是自循环的切断点：中枢在会话返回后会把收件箱里剩余的
+/// 信号 re-submit 回自己（`RunDriver::drive`）。如果空会话什么都不消费，
+/// 那条唤醒信号就被原样重投 → 又唤醒一个空会话 → 无限循环。
 struct IdleSession;
 
 #[async_trait]
 impl Session<OrganismSignal, OrganismAction> for IdleSession {
-    async fn run(&mut self, _cx: RunContext<OrganismSignal, OrganismAction>) -> Result<()> {
+    async fn run(&mut self, cx: RunContext<OrganismSignal, OrganismAction>) -> Result<()> {
+        let mut drained = 0usize;
+        while cx.inbox().try_recv().is_some() {
+            drained += 1;
+        }
+        crate::log_debug!(
+            &cx.run().ctx,
+            "voice_idle_session_drained",
+            agent_id = %cx.run().agent_id,
+            run_id = %cx.run().run_id,
+            drained = drained,
+            "空耳会话排空收件箱后返回（无在途通话）"
+        );
         Ok(())
     }
 }
-
 /// `Lane::Voice` 常驻会话：一次通话一条，跨 N 个 turn
 pub struct VoiceSession {
     state: Arc<VoiceEarState>,

@@ -382,3 +382,50 @@ async fn utterance_is_lossless_rejected_when_inbox_full() {
     assert_eq!(sys.stats().inbox_rejected, 1, "拒绝计数 +1");
     sys.shutdown();
 }
+
+/// A1 回归：耳会话已退出（`VoiceEarState` 无在途槽位）后投一条 `VoiceTurnCommitted`
+/// 到 `Lane::Voice` —— Run 数必须在有限步内收敛，不得进入「空 Run 自循环」。
+///
+/// 事故根因：`IdleSession::run` 不消费收件箱就返回 → `RunDriver::drive` 把同一条
+/// 唤醒信号 re-submit 给自己 → 立刻又开一个 Run → 无限循环（峰值 ~1.3 万对/秒，
+/// 把 soma_trace 写到 66.5 GiB）。修前此用例必失败（woken 失控增长）。
+#[tokio::test]
+async fn voice_turn_committed_without_active_call_converges_without_self_loop() {
+    let ctx = crate::service::domain::runtime::soma_business::test_support::test_ctx().await;
+    let state =
+        Arc::new(crate::service::domain::runtime::soma_business::voice::VoiceEarState::new());
+    let soma = Arc::new(
+        Soma::<OrganismSignal, OrganismAction>::builder()
+            .router(Arc::new(OrganismRouter))
+            .processor(
+                Lane::Voice,
+                Arc::new(
+                    crate::service::domain::runtime::soma_business::voice::VoiceProcessor::new(
+                        state,
+                    ),
+                ),
+            )
+            .build()
+            .expect("soma 应构建成功"),
+    );
+    let sys = SomaSystem::start("agent-1", "awaken", ctx, soma).expect("实例应启动成功");
+
+    let outcome = sys.submit(OrganismSignal::voice_turn_committed("voice-1", 1));
+    assert_eq!(
+        outcome,
+        SubmitOutcome::Woken(Lane::Voice),
+        "无在途通话时 VoiceTurnCommitted 仍会唤醒一次 Voice Run"
+    );
+
+    // 给足时间让 re-submit 链跑完：若存在自激，woken 会疯涨（修前实测上千）
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let stats = sys.stats();
+    assert!(
+        stats.woken <= 3,
+        "Run 数必须有界（有限步收敛）：woken={} runs_finished={}",
+        stats.woken,
+        stats.runs_finished
+    );
+    assert!(!sys.is_active(Lane::Voice), "收敛后不应仍有活跃 Voice Run");
+    sys.shutdown();
+}

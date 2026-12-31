@@ -41,13 +41,22 @@ struct InboxState<S> {
     closed: bool,
     overflowed: u64,
     rejected: u64,
+    /// 会话经 `recv` / `try_recv` 真实取走的信号条数（`drain` 不计：那是中枢在
+    /// 会话返回后回收剩余信号，不是会话消费）。用于识别「零消费会话」——
+    /// 它会触发中枢 re-submit 自激（见 `system.rs` 的 `MAX_ZERO_CONSUME_RESUBMIT_STREAK`）。
+    consumed: u64,
 }
 
 impl<S> InboxState<S> {
     fn pop_next(&mut self) -> Option<S> {
-        self.priority
+        let popped = self
+            .priority
             .pop_front()
-            .or_else(|| self.regular.pop_front())
+            .or_else(|| self.regular.pop_front());
+        if popped.is_some() {
+            self.consumed += 1;
+        }
+        popped
     }
 
     fn is_empty(&self) -> bool {
@@ -83,6 +92,7 @@ impl<S: Send> RunInbox<S> {
                     closed: false,
                     overflowed: 0,
                     rejected: 0,
+                    consumed: 0,
                 }),
                 notify: Notify::new(),
             }),
@@ -208,6 +218,18 @@ impl<S: Send> RunInbox<S> {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .rejected
+    }
+
+    /// 会话经 `recv` / `try_recv` 真实消费的信号条数（`drain` 不计）
+    ///
+    /// 中枢在会话返回后对比「消费数是否增长」识别零消费会话（它会触发
+    /// re-submit 自激），见 `system.rs::MAX_ZERO_CONSUME_RESUBMIT_STREAK`。
+    pub fn consumed(&self) -> u64 {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .consumed
     }
 }
 
