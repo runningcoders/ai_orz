@@ -3129,7 +3129,7 @@ frontend 几何：`properCrossings=0 / resolvedCrossovers=1 / maxBends=3 / route
 | ai-orz-voice-call.html | 3 | **真需刷** | 命中本图主角组件「通话会话」：`handlers/voice/call_session.rs` 由 1105 行切句状态机退化为 CallWsPipe（T9，删改 1012 行）；新增 `soma_business/voice/ear.rs`（耳）与 `voice/output.rs`（口，T10）。改：session 节点 label「通话会话 · 耳/口器官」、sublabel「call_session.rs → CallWsPipe」、sources 增 ear.rs / output.rs；subtitle 补耳/口器官入驻 soma 一段；views.audio note 补口器官；卡 7 补一条（VoiceProcessor / Utterance / VoiceTurn / barge-in / VoiceOutputEffector）。结构数不变 19 组件 / 22 连线 / 3 视图 / 8 卡。 |
 | ai-orz-reflex.html | 2 | 机械适配 | 两处命中均为注释文字 `60s → 120s`（`pkg/reflex/script/engine.rs`、`reflex_decision.rs` 的文档注释），无行为语义；Lane::Reflex 快通路未变。 |
 | ai-orz-infra.html | 2 | 机械适配 | `.github/workflows/rust.yml` +7 行（workflow_dispatch + coverage job if 条件）；`common/src/config.rs` +42 行（新增 `[voice]` VoiceConfig 配置段）。「配置装载」讲装载机制、新增一个配置段不改机制。 |
-| ai-orz-frontend.html | 1 | 机械适配 | `think_rounds_timeline.rs` +42/−2 加「工具意图行」文本（T8 残留）；「轮次时间线渲染」节点仅路径证据，图上未写该文案。 |
+| ai-orz-frontend.html | 1 | 机械适配 | `think_rounds_timeline.rs` +42/−2 加「工具意图行」文本（T7 `e9ba1a5d` 的读侧适配）；「轮次时间线渲染」节点仅路径证据，图上未写该文案。 |
 | ai-orz-memory.html | 1 | 机械适配 | 命中 `think_session.rs`（T9 语音 turn 的 voice_turn / voice_pending）；memory 图 agent 节点仅引该路径作「Agent 思考会话」证据，四层记忆 / 召回机制未动。 |
 | ai-orz-tools.html | 1 | 机械适配 | 同上 `think_session.rs`；tools 图 think 节点仅引该路径（ThinkProcessor → ToolCall），ToolPort 机制未变。 |
 | ai-orz-testing.html | 1 | 机械适配 | 命中 `.github/workflows/rust.yml`（coverage job 摘出自动触发）；图讲「五道门禁 fmt/clippy/test/docs_lint/inline-lint」，coverage 不在五道之内、图上未写。 |
