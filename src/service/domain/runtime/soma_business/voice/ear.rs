@@ -83,6 +83,12 @@ pub struct CallStats {
     pub(crate) asr_calls: AtomicUsize,
     /// 残余缓冲超限被丢弃的次数（不计数上游调用）
     pub(crate) residual_dropped: AtomicUsize,
+    /// 收到的上行视觉帧数（已写入帧槽）
+    pub(crate) vision_frames_in: AtomicUsize,
+    /// 被丢弃的上行视觉帧数（空 payload / 未知 kind / 超内存护栏）
+    pub(crate) vision_dropped: AtomicUsize,
+    /// 真正注入 Think 的视觉帧张数（经 `image_part_admission` 准入后）
+    pub(crate) vision_injected: AtomicUsize,
 }
 
 impl CallStats {
@@ -109,6 +115,30 @@ impl CallStats {
     /// 残余超限丢弃次数
     pub fn residual_dropped(&self) -> usize {
         self.residual_dropped.load(Ordering::SeqCst)
+    }
+    /// 收到的上行视觉帧数
+    pub fn vision_frames_in(&self) -> usize {
+        self.vision_frames_in.load(Ordering::SeqCst)
+    }
+    /// 被丢弃的上行视觉帧数
+    pub fn vision_dropped(&self) -> usize {
+        self.vision_dropped.load(Ordering::SeqCst)
+    }
+    /// 注入 Think 的视觉帧张数
+    pub fn vision_injected(&self) -> usize {
+        self.vision_injected.load(Ordering::SeqCst)
+    }
+    /// 累加收到的上行视觉帧数
+    pub(crate) fn add_vision_frames_in(&self, n: usize) {
+        self.vision_frames_in.fetch_add(n, Ordering::SeqCst);
+    }
+    /// 累加被丢弃的上行视觉帧数
+    pub(crate) fn add_vision_dropped(&self, n: usize) {
+        self.vision_dropped.fetch_add(n, Ordering::SeqCst);
+    }
+    /// 累加注入 Think 的视觉帧张数
+    pub(crate) fn add_vision_injected(&self, n: usize) {
+        self.vision_injected.fetch_add(n, Ordering::SeqCst);
     }
 }
 
@@ -293,6 +323,8 @@ impl VoiceSession {
             }
         }
         self.slot.set_phase(CallPhase::Ended);
+        // 通话结束即清槽：视觉帧是过程量，不跨会话残留（下轮对话不该看到上轮画面）
+        self.slot.vision_frames().clear();
         let stats = self.slot.stats();
         crate::log_info!(
             ctx,
@@ -302,6 +334,9 @@ impl VoiceSession {
             segments_skipped = stats.segments_skipped(),
             asr_calls = stats.asr_calls(),
             residual_dropped = stats.residual_dropped(),
+            vision_frames_in = stats.vision_frames_in(),
+            vision_dropped = stats.vision_dropped(),
+            vision_injected = stats.vision_injected(),
             "通话 WS 会话结束"
         );
         Ok(())

@@ -35,6 +35,7 @@ pub mod think_session;
 pub mod tool_port;
 pub mod trace_query;
 pub mod turn_context;
+pub(crate) mod vision_frame;
 pub mod voice;
 
 pub use action::OrganismAction;

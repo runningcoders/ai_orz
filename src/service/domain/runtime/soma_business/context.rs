@@ -23,8 +23,12 @@ use crate::service::domain::runtime::awakening::{
     PromptBaseInput, build_scene_tool_descriptors, fetch_message_business_blocks, fill_prompt_base,
 };
 use crate::service::domain::runtime::soma::SomaRun;
+use crate::service::domain::runtime::soma_business::OrganismHost;
 use crate::service::domain::runtime::soma_business::ThinkContext;
 use crate::service::domain::runtime::soma_business::think::CompactedTurn;
+use crate::service::domain::runtime::soma_business::vision_frame::{
+    describe_frames, frames_to_image_parts,
+};
 use crate::service::domain::runtime::types::{ThinkingOptions, config_resolve};
 use crate::service::domain::runtime::{RuntimeDomainImpl, RuntimeMemoryContext};
 use async_trait::async_trait;
@@ -206,8 +210,24 @@ impl ThinkContext for RuntimeThinkContext {
             options = options.with_turn_guidance_lines(turn.turn_guidance_lines);
         }
         let prior_limit = config_resolve::prior_messages_limit(agent);
-        let blocks =
+        let mut blocks =
             fetch_message_business_blocks(&ctx, &agent.po.id, message, &[], prior_limit).await;
+        // 视觉帧直注（今天的兼容实现：把帧当图片信号传入大脑）：
+        // 通话帧槽 → ImagePart，复用 `image_part_admission` 做准入（mime 白名单 / 10MB / 4 张）。
+        // 槽空 → 零注入、零额外 token，行为与现状一致。快照在装配开始前 clone 一次，
+        // 本轮不因中途新帧而变（帧槽是 latest-wins 状态流）。
+        if let Some(slot) = OrganismHost::global().current_voice_slot(&agent.po.id) {
+            let frames = slot.vision_frames().snapshot();
+            if !frames.is_empty() {
+                let parts = frames_to_image_parts(&frames, blocks.vision_parts.len());
+                if !parts.is_empty() {
+                    slot.stats().add_vision_injected(parts.len());
+                    // 资源行只记张数 + 来源 + 字节数，base64 不进 trace / 提示词
+                    blocks.resource_lines.push(describe_frames(&frames));
+                    blocks.vision_parts.extend(parts);
+                }
+            }
+        }
         let recalled = self
             .prompt
             .recall_memories(
@@ -241,20 +261,48 @@ impl ThinkContext for RuntimeThinkContext {
     }
 
     async fn render(&self, run: &SomaRun, message: &Message) -> ChatMessage {
-        // 历史 / 系统消息零图像 part（与 `open` 的 token 裁剪口径一致）；无附件直接纯文本
+        // 历史 / 系统消息零图像 part（与 `open` 的 token 裁剪口径一致）
+        if message.from_role() != common::enums::MessageRole::User {
+            return ChatMessage::user(message.content().to_string());
+        }
         let att_ids = message.attachment_ref_ids();
-        if message.from_role() != common::enums::MessageRole::User || att_ids.is_empty() {
+        // 视觉帧快照：装配开始前 clone 一次（不跨 await 持锁），本轮不因中途新帧而变
+        let slot = run
+            .ctx
+            .agent_id()
+            .and_then(|agent_id| OrganismHost::global().current_voice_slot(agent_id));
+        let frames = slot
+            .as_ref()
+            .map(|slot| slot.vision_frames().snapshot())
+            .unwrap_or_default();
+        // 无附件且无视觉帧 → 逐字纯文本（槽空 = 零注入零额外 token）
+        if att_ids.is_empty() && frames.is_empty() {
             return ChatMessage::user(message.content().to_string());
         }
         // 与首轮装配同源：4 张上限 / 10MB / 视觉白名单，超限降级成文本资源行；
         // 非图片附件（PDF / 文本等）只进资源行文本，不能静默消失。
-        let (images, resource_lines) =
+        let (mut images, resource_lines) = if att_ids.is_empty() {
+            (Vec::new(), Vec::new())
+        } else {
             crate::service::domain::runtime::awakening::resolve_injected_images(&run.ctx, &att_ids)
-                .await;
+                .await
+        };
         let mut text = message.content().to_string();
         if !resource_lines.is_empty() {
             text.push_str("\n\n");
             text.push_str(&resource_lines.join("\n"));
+        }
+        if !frames.is_empty() {
+            // 附件图片先、视觉帧后，共享同一个 4 张预算（image_part_admission 内部判）
+            let parts = frames_to_image_parts(&frames, images.len());
+            if !parts.is_empty() {
+                if let Some(slot) = slot.as_ref() {
+                    slot.stats().add_vision_injected(parts.len());
+                }
+                text.push_str("\n\n");
+                text.push_str(&describe_frames(&frames));
+                images.extend(parts);
+            }
         }
         if images.is_empty() {
             ChatMessage::user(text)
