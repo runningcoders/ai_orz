@@ -98,6 +98,7 @@ pub mod recorder;
 pub mod runtime;
 pub mod stream;
 pub mod vad;
+pub mod vision;
 
 // 播放队列经 `voice::player::PlayQueue` 路径引用；TTS 流消费侧见 `stream`
 pub use recorder::{EchoDetector, EchoMark, Recorder, RecorderState};
