@@ -1,7 +1,7 @@
 //! 技能向量：文本口径、单条重索引、全量重建。
 //!
-//! ⚠️ 口径（`SKILL_VECTOR_TEXT_VERSION = 2`）：向量化文本 = `name + description +
-//! tags` **再加主文件正文**（截断到 `MAX_VECTOR_BODY_CHARS`）。正文在磁盘上、不在
+//! ⚠️ 口径（`SKILL_VECTOR_TEXT_VERSION = 3`）：向量化文本 = `name + description +
+//! tags` **再加主文件正文**（截断到 `MAX_VECTOR_BODY_TOKENS`）。正文在磁盘上、不在
 //! PO 里，所以不能把 PO 直接交给 `embed_entity` —— 用 `SkillVectorDoc` 包装把拼好的
 //! 文本喂给统一 embedding 通道，`content_hash` 也随之变成整段文本的哈希。
 //!
@@ -22,12 +22,12 @@ use common::error::Result;
 /// 主文件正文进入向量的最大字符数。
 ///
 /// embedding 模型的输入有 token 上限（常见 8192），技能正文动辄上万字，整段塞进去
-/// 会被服务端截断或直接 400。取前 4000 **字符**（按 `chars()` 数，不按字节，避免把
-/// 中文 / emoji 从中间劈开）：技能的方法论与适用场景基本都在开头，尾部多为例句、
-/// 变更记录，截掉对语义召回影响最小。
-pub(crate) const MAX_VECTOR_BODY_CHARS: usize = 4000;
+/// 会被服务端截断或直接 400。按 token 预算取前 2000 token（走
+/// [`crate::pkg::tokens::truncate_to_tokens`]，按字符边界切，避免把中文 / emoji 劈开）：
+/// 技能的方法论与适用场景基本都在开头，尾部多为例句、变更记录，截掉对语义召回影响最小。
+pub(crate) const MAX_VECTOR_BODY_TOKENS: usize = 2000;
 
-/// 技能向量化文本 = 元信息 + 主文件正文（正文截断到 [`MAX_VECTOR_BODY_CHARS`]）。
+/// 技能向量化文本 = 元信息 + 主文件正文（正文截断到 [`MAX_VECTOR_BODY_TOKENS`]）。
 ///
 /// 抽成纯函数便于单测截断与空正文拼接口径；读盘由调用方负责。
 pub(crate) fn compose_vector_text(meta: &str, body: Option<&str>) -> String {
@@ -38,10 +38,7 @@ pub(crate) fn compose_vector_text(meta: &str, body: Option<&str>) -> String {
     if body.is_empty() {
         return meta.to_string();
     }
-    let mut truncated: String = body.chars().take(MAX_VECTOR_BODY_CHARS).collect();
-    if body.chars().count() > MAX_VECTOR_BODY_CHARS {
-        truncated.push('…');
-    }
+    let truncated = crate::pkg::tokens::truncate_to_tokens(body, MAX_VECTOR_BODY_TOKENS, "…");
     format!("{meta}\n{truncated}")
 }
 
@@ -50,7 +47,7 @@ pub(crate) fn compose_vector_text(meta: &str, body: Option<&str>) -> String {
 /// 它参与 collection 元数据比较。否则 `rebuild_vectors` 会因「provider 没变」直接
 /// 短路，存量技能就永远停在旧口径上 —— 例如 2026-11-12 之前向量只含
 /// `name + description + tags`，不含主文件正文。
-pub(crate) const SKILL_VECTOR_TEXT_VERSION: u32 = 2;
+pub(crate) const SKILL_VECTOR_TEXT_VERSION: u32 = 3;
 
 /// collection 元数据标识：`{provider_id}#vt{N}`。
 ///

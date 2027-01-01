@@ -49,8 +49,8 @@ use common::constants::reply::is_no_reply_sentinel;
 use common::enums::{AgentRuntimeMode, MessageRole, MessageType, ThinkingScene};
 use common::error::{Result, err};
 
-/// 指导正文送入 Prompt 前的长度上限（防止一条巨消息撑爆旁路上下文）。
-const MAX_GUIDANCE_CHARS: usize = 4000;
+/// 指导正文送入 Prompt 前的 token 上限（防止一条巨消息撑爆旁路上下文）。
+const MAX_GUIDANCE_TOKENS: usize = 4000;
 
 /// 反射通路抢占等待上限：抢不到（全局静默沉淀中 / 本通路已有在飞 run）时等待释放，
 /// 超时则中止本次思考（绝不无 guard 地并发跑同一通路）。
@@ -140,7 +140,7 @@ impl RuntimeDomainImpl {
             images,
             busy_message_id,
         } = input;
-        let guidance: String = guidance.chars().take(MAX_GUIDANCE_CHARS).collect();
+        let guidance = crate::pkg::tokens::truncate_to_tokens(guidance, MAX_GUIDANCE_TOKENS, "…");
         if guidance.trim().is_empty() {
             return Ok(None);
         }

@@ -250,7 +250,10 @@ fn artifact_summary_truncates_long_description() {
     let s = artifact_summary(FileType::Document, &long).unwrap();
     assert!(s.starts_with("文档 · "));
     assert!(s.ends_with('…'));
-    assert!(s.chars().count() < 100, "截断生效：{s}");
+    assert!(
+        crate::pkg::tokens::estimate_tokens(&s) < 100,
+        "截断生效：{s}"
+    );
 
     // 空 description：仅文件类型标签
     assert_eq!(artifact_summary(FileType::Image, "  ").unwrap(), "图片");
