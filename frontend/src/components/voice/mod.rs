@@ -92,6 +92,7 @@
 //! 联调打一行日志即可闭合）。细节见 `api::voice` 与 `stream` 的模块文档，
 //! 别把「顺序对」读成「真的播了」。
 pub mod call;
+pub mod capture;
 pub mod player;
 pub mod recorder;
 pub mod runtime;

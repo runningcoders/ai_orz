@@ -1026,23 +1026,32 @@ pub fn advance_elapsed(state: &DialState, current: u64) -> u64 {
     }
 }
 
-/// 通话控制面板的两个开关（AC2：**都默认开**）。
+/// 通话控制面板的四个开关（v2：**默认纯语音** —— 说与听开，视觉两路关）。
 ///
 /// 只管「开关的期望状态」，不管落点：麦克风落 `MediaStreamTrack::enabled`、
-/// 声音落 `GainNode::gain`（都在 `runtime.rs`）。分开的理由与 P7 同源——
+/// 声音落 `GainNode::gain`、摄像头/共享屏幕落 `getUserMedia`/`getDisplayMedia`
+/// 拿到的轨道（都在 `runtime.rs`）。分开的理由与 P7 同源——
 /// 纯逻辑在 host 上真跑单测，媒体调用只在真机路径上发生一次。
+///
+/// 视觉两路**互斥**：同一时刻最多一路开着。视觉预算（4 张 / 10MB）是同一条消息
+/// 共享的，两路各出帧会很快把它占满；而且 `getDisplayMedia` 必须在用户手势里
+/// 直调，「默认关 + 用户主动点开」既是产品口径也是浏览器硬要求。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CallControls {
     mic_on: bool,
     speaker_on: bool,
+    camera_on: bool,
+    screen_on: bool,
 }
 
 impl Default for CallControls {
-    /// 默认全开：进通话要先能说能听，用户想关才关。
+    /// 默认纯语音：麦克风与声音开（进通话要先能说能听），摄像头与共享屏幕关。
     fn default() -> Self {
         Self {
             mic_on: true,
             speaker_on: true,
+            camera_on: false,
+            screen_on: false,
         }
     }
 }
@@ -1064,6 +1073,29 @@ impl CallControls {
         self.speaker_on
     }
 
+    /// 切换摄像头，返回切换后的状态（`true` = 现在开着）。
+    ///
+    /// 互斥：开摄像头自动把 `screen_on` 置 `false`（同时最多一路）。
+    /// 关摄像头不碰 `screen_on`（它本来就是 false，或本来就是用户在用的那一路）。
+    pub fn toggle_camera(&mut self) -> bool {
+        self.camera_on = !self.camera_on;
+        if self.camera_on {
+            self.screen_on = false;
+        }
+        self.camera_on
+    }
+
+    /// 切换共享屏幕，返回切换后的状态（`true` = 现在开着）。
+    ///
+    /// 互斥：开共享屏幕自动把 `camera_on` 置 `false`（同时最多一路）。
+    pub fn toggle_screen(&mut self) -> bool {
+        self.screen_on = !self.screen_on;
+        if self.screen_on {
+            self.camera_on = false;
+        }
+        self.screen_on
+    }
+
     pub fn mic_on(&self) -> bool {
         self.mic_on
     }
@@ -1072,8 +1104,40 @@ impl CallControls {
         self.speaker_on
     }
 
-    /// 重新开始一次通话时复位成默认（全开）：上一轮的静音不该被带进新通话
-    /// ——「开新通话却听不见」是比「忘记关麦」更难查的一类缺陷。
+    /// 摄像头期望状态（默认关）。
+    pub fn camera_on(&self) -> bool {
+        self.camera_on
+    }
+
+    /// 共享屏幕期望状态（默认关）。
+    pub fn screen_on(&self) -> bool {
+        self.screen_on
+    }
+
+    /// 单路强制设置摄像头状态，不碰其他三路。
+    ///
+    /// 给「浏览器侧把轨道掐了」的场景用（`track.onended` → 状态机回 Idle →
+    /// UI 必须跟着回关态）。**不能调 `reset()`**——那会把麦克风/声音一起复位，
+    /// 把一次浏览器侧的结束变成「用户突然听不见」。开摄像头时同 `toggle_camera`
+    /// 一样把 `screen_on` 置 false（保持两路互斥）。
+    pub fn set_camera_on(&mut self, on: bool) {
+        self.camera_on = on;
+        if on {
+            self.screen_on = false;
+        }
+    }
+
+    /// 单路强制设置共享屏幕状态，不碰其他两路（理由同 `set_camera_on`）。
+    pub fn set_screen_on(&mut self, on: bool) {
+        self.screen_on = on;
+        if on {
+            self.camera_on = false;
+        }
+    }
+
+    /// 重新开始一次通话时复位成默认（纯语音）：上一轮的静音与视觉开关
+    /// 都不该被带进新通话——「开新通话却听不见」是比「忘记关麦」更难查的
+    /// 一类缺陷，摄像头/共享屏幕同样不能悄悄开着进新通话。
     pub fn reset(&mut self) {
         *self = Self::default();
     }
@@ -2140,13 +2204,18 @@ mod tests {
         assert_eq!(advance_elapsed(&connected, u64::MAX), u64::MAX);
     }
 
+    /// 断什么：默认值回归成「全开」时，进通话的第一次帧就会带摄像头画面。
     #[test]
     fn c8_controls_default_to_on() {
         let controls = CallControls::new();
         assert!(controls.mic_on(), "麦克风默认开——进通话要先能说");
         assert!(controls.speaker_on(), "声音默认开——进通话要先能听");
+        // v2：默认纯语音，视觉两路必须关（摄像头不得在用户未点开前采集）
+        assert!(!controls.camera_on(), "摄像头默认关——默认是纯语音");
+        assert!(!controls.screen_on(), "共享屏幕默认关——需用户手势主动发起");
     }
 
+    /// 断什么：可视化开关的往返翻转与「互不影响」边界。
     #[test]
     fn c8_controls_toggle_round_trip() {
         let mut controls = CallControls::new();
@@ -2160,18 +2229,91 @@ mod tests {
         assert!(!controls.speaker_on());
         assert!(controls.mic_on(), "切声音不影响麦克风开关");
         assert!(controls.toggle_speaker());
+
+        // 视觉：从默认关出发，第一次切换应为开，再切回关
+        assert!(controls.toggle_camera(), "摄像头第一次切换后应为开");
+        assert!(controls.camera_on());
+        assert!(controls.speaker_on(), "切摄像头不影响声音开关");
+        assert!(!controls.toggle_camera(), "再切一次应回到关");
+        assert!(!controls.camera_on());
+
+        assert!(controls.toggle_screen(), "共享屏幕第一次切换后应为开");
+        assert!(controls.screen_on());
+        assert!(controls.mic_on(), "切共享屏幕不影响麦克风开关");
+        assert!(!controls.toggle_screen(), "再切一次应回到关");
+        assert!(!controls.screen_on());
     }
 
+    /// 断什么：reset 只复位麦克风/声音、把视觉开关留在上一通的状态。
     #[test]
     fn c8_controls_reset_clears_previous_mute() {
         let mut controls = CallControls::new();
         controls.toggle_mic();
         controls.toggle_speaker();
+        controls.toggle_camera();
         assert!(!controls.mic_on() && !controls.speaker_on());
+        assert!(controls.camera_on());
         controls.reset();
         // 「开新通话却听不见」比「忘记关麦」更难查，所以复位必须真的全开
         assert!(controls.mic_on(), "新通话必须回到默认开");
         assert!(controls.speaker_on(), "新通话必须回到默认开");
+        // 视觉两路必须回默认关：上一通的摄像头不能悄悄被带进新通话
+        assert!(!controls.camera_on(), "新通话摄像头必须回到默认关");
+        assert!(!controls.screen_on(), "新通话共享屏幕必须回到默认关");
+    }
+
+    /// 断什么：两路视觉能同时为开（互斥失效）——视觉预算会被两路帧占满。
+    #[test]
+    fn c8_controls_camera_and_screen_are_mutually_exclusive() {
+        let mut controls = CallControls::new();
+        assert!(controls.toggle_camera(), "先开摄像头");
+        assert!(controls.camera_on() && !controls.screen_on());
+        assert!(controls.toggle_screen(), "再开共享屏幕");
+        assert!(controls.screen_on(), "共享屏幕现在是开");
+        assert!(!controls.camera_on(), "开共享屏幕必须自动关摄像头");
+        assert!(controls.toggle_camera(), "再开摄像头");
+        assert!(controls.camera_on());
+        assert!(!controls.screen_on(), "开摄像头必须自动关共享屏幕");
+
+        // 关掉一路不会把另一路带开
+        assert!(!controls.toggle_camera(), "关摄像头");
+        assert!(!controls.camera_on() && !controls.screen_on());
+    }
+
+    /// 断什么：浏览器侧掐掉轨道后，UI 用 reset() 回关态会把麦克风/声音
+    /// 一起复位（用户突然听不见）；或单路 setter 漏掉互斥/串改别的开关。
+    #[test]
+    fn c8_controls_single_switch_setters_do_not_touch_the_others() {
+        let mut controls = CallControls::new();
+        controls.set_camera_on(true);
+        assert!(controls.camera_on());
+        assert!(
+            controls.mic_on() && controls.speaker_on(),
+            "设摄像头不能碰麦克风/声音"
+        );
+        assert!(!controls.screen_on());
+
+        // onended 回关态走的就是这条
+        controls.set_camera_on(false);
+        assert!(!controls.camera_on());
+        assert!(
+            controls.mic_on() && controls.speaker_on(),
+            "回关态不能把说与听一起复位"
+        );
+
+        // 置 true 仍守两路互斥
+        controls.set_screen_on(true);
+        assert!(controls.screen_on() && !controls.camera_on());
+        controls.set_camera_on(true);
+        assert!(
+            controls.camera_on() && !controls.screen_on(),
+            "单路置开也必须守互斥"
+        );
+        controls.set_screen_on(false);
+        assert!(
+            !controls.screen_on() && controls.camera_on(),
+            "关一路不带关另一路"
+        );
     }
 
     #[test]
