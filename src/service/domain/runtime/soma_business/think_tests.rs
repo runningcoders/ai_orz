@@ -13,7 +13,7 @@ use crate::service::domain::runtime::soma_business::compaction::{
     FORCED_REPLY_FALLBACK, TurnMemory,
 };
 use crate::service::domain::runtime::soma_business::test_support::*;
-use crate::service::domain::runtime::soma_business::{ThinkDelta, ThinkError, ThinkRequest};
+use crate::service::domain::runtime::soma_business::{ThinkError, ThinkRequest, ThinkStreamEvent};
 use serde_json::json;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -1440,7 +1440,7 @@ impl ThinkBrain for GatedFinalBrain {
         &self,
         _run: &SomaRun,
         request: ThinkRequest,
-        _on_delta: &(dyn Fn(ThinkDelta) + Send + Sync),
+        _on_event: &(dyn Fn(ThinkStreamEvent) + Send + Sync),
         _cancel: CancelToken,
     ) -> std::result::Result<ThinkResult, ThinkError> {
         self.requests.lock().unwrap().push(request);

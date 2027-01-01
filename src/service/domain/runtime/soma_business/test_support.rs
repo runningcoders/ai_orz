@@ -9,7 +9,7 @@ use crate::pkg::storage::test_support::init_for_test;
 use crate::service::domain::runtime::soma::{CancelToken, Effector, SomaRun, ToolPort};
 use crate::service::domain::runtime::soma_business::{
     CompactedTurn, OrganismAction, OrganismSignal, ThinkBrain, ThinkContext, ThinkDelta,
-    ThinkError, ThinkRequest,
+    ThinkError, ThinkRequest, ThinkStreamEvent,
 };
 use async_trait::async_trait;
 use common::error::Result;
@@ -103,7 +103,7 @@ impl ThinkBrain for ScriptBrain {
         &self,
         _run: &SomaRun,
         request: ThinkRequest,
-        on_delta: &(dyn Fn(ThinkDelta) + Send + Sync),
+        on_event: &(dyn Fn(ThinkStreamEvent) + Send + Sync),
         cancel: CancelToken,
     ) -> std::result::Result<ThinkResult, ThinkError> {
         self.requests.lock().unwrap().push(request);
@@ -115,14 +115,14 @@ impl ThinkBrain for ScriptBrain {
             .unwrap_or_else(|| Step::Fail("脚本步骤用尽".to_string()));
         match step {
             Step::Final(content) => {
-                on_delta(ThinkDelta {
+                on_event(ThinkStreamEvent::Delta(ThinkDelta {
                     content: "do".into(),
                     reasoning: "think".into(),
-                });
-                on_delta(ThinkDelta {
+                }));
+                on_event(ThinkStreamEvent::Delta(ThinkDelta {
                     content: "ne".into(),
                     reasoning: String::new(),
-                });
+                }));
                 Ok(ThinkResult::Final {
                     content,
                     usage: TokenUsage::default(),
