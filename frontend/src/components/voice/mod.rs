@@ -788,6 +788,112 @@ fn release_mic_after_tail(capture: Option<runtime::MicCapture>) {
     });
 }
 
+/// 立即停视觉采集（摄像头 / 共享屏幕）：状态机回 `Idle` → 取走句柄并停掉所有
+/// video 轨 → UI 摄像头 / 共享屏幕两路回关态。幂等：重复调用不 panic、不重复 stop。
+///
+/// # 与 `release_mic_after_tail` 的差别（为什么这里不等）
+///
+/// 视觉没有尾片要 settle，挂断时必须在**同一帧**就停轨（摄像头 / 屏幕共享的
+/// 指示灯不许等麦克风 tail 的 `RESTART_SETTLE_MS`）。`VisionCapture::release_tracks`
+/// 自带 `tracks_released` 幂等闸（照 `MicCapture` 范式），`Drop` 也走同一个函数。
+///
+/// 媒体键四态（方案 v2 §2 的四态表）：关 / 开 / 请求中 / 不可用
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MediaKeyState {
+    Off,
+    On,
+    Requesting,
+    Unavailable,
+}
+
+/// 视觉键的状态派生：**以状态机为准**（`Active(source)` 才算开），
+/// 避免「controls 显示已开、其实轨道早就断了」的假开态。
+fn vision_key_state(source: capture::CaptureSource, state: capture::CaptureState) -> MediaKeyState {
+    use capture::CaptureState;
+    match state {
+        CaptureState::Active(s) if s == source => MediaKeyState::On,
+        CaptureState::Requesting(s) if s == source => MediaKeyState::Requesting,
+        // 另一路正在请求中（互斥）：这一路此刻不可用
+        CaptureState::Requesting(_) => MediaKeyState::Unavailable,
+        _ => MediaKeyState::Off,
+    }
+}
+
+/// 媒体键的 Tailwind class（四态，方案 v2 §2 原表）
+fn media_key_class(state: MediaKeyState) -> &'static str {
+    match state {
+        MediaKeyState::On => {
+            "rounded-lg border border-emerald-600/70 bg-emerald-600/15 text-emerald-300 hover:bg-emerald-600/25 py-2 flex flex-col items-center gap-0.5"
+        }
+        MediaKeyState::Requesting => {
+            "rounded-lg border border-zinc-600/70 bg-zinc-800/60 text-zinc-400 hover:bg-zinc-700/60 py-2 flex flex-col items-center gap-0.5 opacity-60 cursor-not-allowed"
+        }
+        MediaKeyState::Off | MediaKeyState::Unavailable => {
+            "rounded-lg border border-zinc-600/70 bg-zinc-800/60 text-zinc-400 hover:bg-zinc-700/60 py-2 flex flex-col items-center gap-0.5"
+        }
+    }
+}
+
+/// 请求中 / 不可用 → 按钮 disabled（不许连点拉起第二路 Promise）
+fn media_key_disabled(state: MediaKeyState) -> bool {
+    matches!(
+        state,
+        MediaKeyState::Requesting | MediaKeyState::Unavailable
+    )
+}
+
+/// 麦克风键两行文案（emoji, 名称）
+fn mic_key_label(on: bool) -> (&'static str, &'static str) {
+    if on {
+        ("🎤", "麦克风")
+    } else {
+        ("🔇", "麦克风")
+    }
+}
+
+/// 声音键两行文案（emoji, 名称）
+fn speaker_key_label(on: bool) -> (&'static str, &'static str) {
+    if on {
+        ("🔊", "声音")
+    } else {
+        ("🔈", "声音")
+    }
+}
+
+/// 视觉键两行文案（四态表：关/开/请求中/不可用）
+fn vision_key_label(
+    source: capture::CaptureSource,
+    state: MediaKeyState,
+) -> (&'static str, &'static str) {
+    use capture::CaptureSource;
+    match (source, state) {
+        (CaptureSource::Camera, MediaKeyState::Requesting) => ("⏳", "授权中"),
+        (CaptureSource::Screen, MediaKeyState::Requesting) => ("⏳", "选择中"),
+        (CaptureSource::Camera, MediaKeyState::On) => ("📹", "摄像头"),
+        (CaptureSource::Camera, _) => ("📷", "摄像头"),
+        (CaptureSource::Screen, MediaKeyState::On) => ("🖥️", "共享中"),
+        (CaptureSource::Screen, _) => ("🖥️", "共享屏幕"),
+    }
+}
+
+/// # 三条来源共用这一条收尾
+///
+/// 1. 点「关闭」按钮（`toggle_camera` / `toggle_screen` 的关方向）；
+/// 2. 浏览器「停止共享」系统条 / 设备拔出 → `track.onended` → `on_ended` 回调；
+/// 3. 挂断 / `release_mic_after_tail` 三调用点 / `use_drop` 的收尾。
+fn release_vision(
+    mut vision: Signal<Option<runtime::VisionCapture>>,
+    mut controls: Signal<call::CallControls>,
+    mut machine: Signal<capture::CaptureMachine>,
+) {
+    machine.write().on_stopped();
+    if let Some(mut v) = vision.write().take() {
+        v.release_tracks();
+    }
+    controls.write().set_camera_on(false);
+    controls.write().set_screen_on(false);
+}
+
 // ═══════════ 五期 C8：启动链（一次手势完成整链，返回值必被消费） ═══════════
 
 /// 启动链终态。
@@ -857,6 +963,9 @@ async fn run_start_chain(
     mut notice: Signal<Option<String>>,
     mut player: Signal<Option<std::rc::Rc<std::cell::RefCell<runtime::Player>>>>,
     mut mic: Signal<Option<runtime::MicCapture>>,
+    mut vision: Signal<Option<runtime::VisionCapture>>,
+    mut capture_machine: Signal<capture::CaptureMachine>,
+    mut vision_controls: Signal<call::CallControls>,
     mut running: Signal<bool>,
     ticker_stop: std::rc::Rc<std::cell::Cell<bool>>,
     mut dialer: Signal<call::Dialer>,
@@ -1024,6 +1133,9 @@ async fn run_start_chain(
         let mut dc_notice = notice;
         let mut dc_bus = bus;
         let mut dc_mic = mic;
+        let mut dc_vision = vision;
+        let mut dc_vision_controls = vision_controls;
+        let mut dc_capture_machine = capture_machine;
         let dc_ticker = std::rc::Rc::clone(&ticker_stop);
         let dc_agent = upstream_agent.clone();
         let on_ws_close = EventHandler::new(move |kind: crate::hooks::WsCloseKind| {
@@ -1049,6 +1161,8 @@ async fn run_start_chain(
             // F1：被动断线同样走统一收口（停采集器 → 等尾片 settle → 释放轨道）
             let capture = dc_mic.write().take();
             release_mic_after_tail(capture);
+            // 视觉采集同帧停轨（摄像头 / 共享屏幕不许等麦克风 tail 的 settle）
+            release_vision(dc_vision, dc_vision_controls, dc_capture_machine);
             dc_ws_router.set(None);
             dc_badge.write().mark_hang_up("连接已断开");
             // R9-2：从未 OPEN 的握手失败，on_error 已写好「登录过期」具体文案，
@@ -1260,6 +1374,9 @@ pub fn VoicePanel(
     // 编排层仍以为「还有块要播」，下一帧又把旧状态接上去。
     let mut driver_signal = use_signal(PlaybackDriver::new);
     let mut mic = use_signal(|| Option::<runtime::MicCapture>::None);
+    let vision = use_signal(|| Option::<runtime::VisionCapture>::None);
+    let capture_machine = use_signal(capture::CaptureMachine::new);
+    let mut controls = use_signal(call::CallControls::new);
     // 能量采样循环的停止标志：置 true 后下一帧自行 break。
     // 不用 Coroutine/句柄持有：spawn 出去的 future 无法从外部 drop，
     // 用共享原子标志是唯一可靠且可跨渲染保持的停止手段。
@@ -1300,6 +1417,9 @@ pub fn VoicePanel(
         let mut dialer = dialer;
         let mut ws = ws;
         let mut mic_unmount = mic;
+        let vision_unmount = vision;
+        let capture_machine_unmount = capture_machine;
+        let controls_unmount = controls;
         let unmount_agent = agent_id.clone();
         // P0-5：Dialing 期卸载 —— 拨号请求还在飞（`http_call_start` 的落地任务
         // 是 detached 的，卸载后仍会跑完）；这里打「放弃」标，成功落地时由落地侧
@@ -1311,6 +1431,8 @@ pub fn VoicePanel(
             // 就退出」会把麦克风留在常亮。
             let capture = mic_unmount.write().take();
             release_mic_after_tail(capture);
+            // 视觉采集同帧停轨（早于下方拨号判据的早退）
+            release_vision(vision_unmount, controls_unmount, capture_machine_unmount);
             // P0-5：Dialing 期卸载 → `abandon()` 打「放弃」标（Pending：等落地侧补发）；
             // `Now` = 结果已成功落地但链路还没消费 → 现在就补发（与 Connected 的挂断
             // 走同一个 spawn_local 出口）。
@@ -1381,6 +1503,8 @@ pub fn VoicePanel(
             // use_drop）共用同一份，不再各自只 stop_recorder 或只 `mic.set(None)`。
             let capture = mic.write().take();
             release_mic_after_tail(capture);
+            // 视觉采集同帧停轨（摄像头 / 共享屏幕不许等麦克风 tail 的 settle）
+            release_vision(vision, controls, capture_machine);
             // 编排层同步作废这一轮（`clear` 同时复位 `stream_ended`）：
             // 只清播放器队列而留着「流已结束」的标记，会让 UI 误报「播完了」。
             let dropped_in_driver = driver_signal.write().clear();
@@ -1406,7 +1530,6 @@ pub fn VoicePanel(
     // `stop_all` 保留（停止/挂断共用）；启动侧改由下面的 `start_call` 调
     // `run_start_chain`，链路本体与 UI 事件彻底分开 —— 面板不再持有一条
     // 400 行的内联异步链，也就不会出现「改 UI 顺手改坏启动顺序」。
-    let mut controls = use_signal(call::CallControls::new);
     let mut badge = use_signal(call::CallBadge::new);
     let mut elapsed = use_signal(|| 0u64);
     let mut start_outcome = use_signal(|| Option::<StartOutcome>::None);
@@ -1442,6 +1565,8 @@ pub fn VoicePanel(
             let notice = notice;
             let player = player;
             let mic = mic;
+            let vision = vision;
+            let capture_machine = capture_machine;
             let ticker_stop = ticker_stop.read().clone();
             let panel_agent = agent_for_start.clone();
             let stop_all_for_start = std::rc::Rc::clone(&stop_all);
@@ -1461,6 +1586,9 @@ pub fn VoicePanel(
                     notice,
                     player,
                     mic,
+                    vision,
+                    capture_machine,
+                    controls,
                     running,
                     ticker_stop,
                     dialer,
@@ -1538,6 +1666,10 @@ pub fn VoicePanel(
         .call_binding()
         .map(|(p, t)| (p.to_string(), t.to_string()));
     let controls_now = *controls.read();
+    // 视觉采集状态机快照（四态渲染用；读一次，渲染期不再 borrow）
+    let capture_state = capture_machine.read().state();
+    let camera_key_state = vision_key_state(capture::CaptureSource::Camera, capture_state);
+    let screen_key_state = vision_key_state(capture::CaptureSource::Screen, capture_state);
     // 下行静音态**优先从播放器读**（GainNode 真值），但渲染期绝不裸 `borrow()`：
     // 解码异步窗口（`decodeAudioData`）虽已不再持有 `RefMut`，仍用 `try_borrow`
     // 兜底 —— 取不到时回落 `controls_now.speaker_on()` 镜像，任何情况下都不 panic。
@@ -1621,6 +1753,128 @@ pub fn VoicePanel(
         }
     };
 
+    // 视觉采集开关（摄像头 / 共享屏幕）：
+    // - **互斥**：同一时刻最多一路（开这一路前先用同一条 `release_vision` 停掉另一路）
+    // - **设不到轨道不许在 UI 上假装已开**（照 `toggle_mic` 的纪律）：授权被拒 /
+    //   采集失败 / 迟到的回调都必须把期望态回滚回关态并落 notice。
+    // - 关方向、浏览器「停止共享」系统条（track.onended）、挂断收尾**共用同一条**
+    //   `release_vision`（状态机 Idle + stop 所有轨 + UI 回关态）。
+    let mut controls_camera = controls;
+    let vision_for_camera = vision;
+    let mut machine_for_camera = capture_machine;
+    let mut notice_for_camera = notice;
+    let toggle_camera = move |_| {
+        // 互斥：共享屏幕还开着 → 先幂等停掉它（同时把两路期望态清零）
+        if controls_camera.read().screen_on() {
+            release_vision(vision_for_camera, controls_camera, machine_for_camera);
+        }
+        let now_on = controls_camera.write().toggle_camera();
+        if !now_on {
+            // 关：与 track.onended / 挂断走同一条收尾
+            release_vision(vision_for_camera, controls_camera, machine_for_camera);
+            return;
+        }
+        if machine_for_camera
+            .write()
+            .begin(capture::CaptureSource::Camera)
+            .is_none()
+        {
+            // 状态机不是 Idle（另一路在请求中 / 已在采集）→ 不接受这次 begin，回滚不假装
+            controls_camera.write().set_camera_on(false);
+            notice_for_camera.set(Some("摄像头开启失败：视觉采集正忙".to_string()));
+            return;
+        }
+        // 用户手势内直接发起（getUserMedia 需要手势上下文）
+        let mut controls_async = controls_camera;
+        let mut vision_async = vision_for_camera;
+        let mut machine_async = machine_for_camera;
+        let mut notice_async = notice_for_camera;
+        let on_ended = move || {
+            // 迟到的旧流 onended 不许打死新一路：只在「当前正是摄像头在采」时收尾
+            if machine_async.read().active() == Some(capture::CaptureSource::Camera) {
+                release_vision(vision_async, controls_async, machine_async);
+            }
+        };
+        wasm_bindgen_futures::spawn_local(async move {
+            match runtime::VisionCapture::start_camera(on_ended).await {
+                Ok(mut vc) => {
+                    if machine_async.read().requesting() == Some(capture::CaptureSource::Camera) {
+                        vision_async.set(Some(vc));
+                        machine_async.write().on_ok(capture::CaptureSource::Camera);
+                        controls_async.write().set_camera_on(true);
+                    } else {
+                        // 迟到的成功（已挂断 / 已切换）→ 立刻停轨，不假装开
+                        vc.release_tracks();
+                    }
+                }
+                Err(e) => {
+                    if machine_async.read().requesting() == Some(capture::CaptureSource::Camera) {
+                        machine_async
+                            .write()
+                            .on_fail(capture::CaptureSource::Camera);
+                        controls_async.write().set_camera_on(false);
+                        notice_async.set(Some(format!("摄像头开启失败：{e}")));
+                    }
+                }
+            }
+        });
+    };
+
+    let mut controls_screen = controls;
+    let vision_for_screen = vision;
+    let mut machine_for_screen = capture_machine;
+    let mut notice_for_screen = notice;
+    let toggle_screen = move |_| {
+        if controls_screen.read().camera_on() {
+            release_vision(vision_for_screen, controls_screen, machine_for_screen);
+        }
+        let now_on = controls_screen.write().toggle_screen();
+        if !now_on {
+            release_vision(vision_for_screen, controls_screen, machine_for_screen);
+            return;
+        }
+        if machine_for_screen
+            .write()
+            .begin(capture::CaptureSource::Screen)
+            .is_none()
+        {
+            controls_screen.write().set_screen_on(false);
+            notice_for_screen.set(Some("共享屏幕开启失败：视觉采集正忙".to_string()));
+            return;
+        }
+        let mut controls_async = controls_screen;
+        let mut vision_async = vision_for_screen;
+        let mut machine_async = machine_for_screen;
+        let mut notice_async = notice_for_screen;
+        let on_ended = move || {
+            if machine_async.read().active() == Some(capture::CaptureSource::Screen) {
+                release_vision(vision_async, controls_async, machine_async);
+            }
+        };
+        wasm_bindgen_futures::spawn_local(async move {
+            match runtime::VisionCapture::start_screen(on_ended).await {
+                Ok(mut vc) => {
+                    if machine_async.read().requesting() == Some(capture::CaptureSource::Screen) {
+                        vision_async.set(Some(vc));
+                        machine_async.write().on_ok(capture::CaptureSource::Screen);
+                        controls_async.write().set_screen_on(true);
+                    } else {
+                        vc.release_tracks();
+                    }
+                }
+                Err(e) => {
+                    if machine_async.read().requesting() == Some(capture::CaptureSource::Screen) {
+                        machine_async
+                            .write()
+                            .on_fail(capture::CaptureSource::Screen);
+                        controls_async.write().set_screen_on(false);
+                        notice_async.set(Some(format!("共享屏幕开启失败：{e}")));
+                    }
+                }
+            }
+        });
+    };
+
     // 挂断：**独立于停止采集**（AC2）。走 `stop_all` 会连播放器一起收掉，
     // 所以这里不复用它 —— 挂断只结束通话、保留本地语音能力。
     let mut dialer_for_hangup = dialer;
@@ -1635,6 +1889,8 @@ pub fn VoicePanel(
     let dial_flight_hangup = std::rc::Rc::clone(&dial_flight);
     let player_for_hangup = player;
     let mut bus_for_hangup = bus;
+    let vision_for_hangup = vision;
+    let capture_machine_for_hangup = capture_machine;
     let hang_up = move |_| {
         let should_send = dialer_for_hangup.write().begin_hang_up();
         let agent = agent_for_hangup.clone();
@@ -1660,6 +1916,13 @@ pub fn VoicePanel(
             }
         }
         bus_for_hangup.write().set_tts_playing(false);
+        // AMan 2027-01-01 强化口径：挂断**同帧**停视觉采集（不挂在麦克风 tail 之后）。
+        // 两个分支（should_send 真/假）都覆盖，幂等。
+        release_vision(
+            vision_for_hangup,
+            controls_for_hangup,
+            capture_machine_for_hangup,
+        );
         if should_send {
             // ⚠️ 在 HTTP 往返**之前**同步断开 WS：先丢上行 router，再调基建
             // close()（解绑 onclose / drop sender / ws.close）。这样后端收到
@@ -1780,28 +2043,43 @@ pub fn VoicePanel(
                     "开始通话"
                 }
             } else {
-                // ── 控制面板：麦克风 / 声音 / 挂断 ──
-                div { class: "grid grid-cols-3 gap-2",
-                    button {
-                        class: if controls_now.mic_on() {
-                            "rounded-lg border border-emerald-600/70 bg-emerald-600/15 py-2 text-xs text-emerald-300 hover:bg-emerald-600/25"
-                        } else {
-                            "rounded-lg border border-zinc-600/70 bg-zinc-800/60 py-2 text-xs text-zinc-400 hover:bg-zinc-700/60"
-                        },
-                        onclick: toggle_mic,
-                        if controls_now.mic_on() { "🎤 麦克风开" } else { "🔇 麦克风关" }
+                // ── 控制面板（方案 v2 §2）：媒体组 4 键一行 + 挂断独立整行 ──
+                // 只改内容区 grid；两档容器（`panel_class`）与组件边界不动。
+                div { class: "flex flex-col gap-2",
+                    div { class: "grid grid-cols-4 gap-2",
+                        button {
+                            class: media_key_class(if controls_now.mic_on() { MediaKeyState::On } else { MediaKeyState::Off }),
+                            aria_pressed: "{controls_now.mic_on()}",
+                            onclick: toggle_mic,
+                            span { class: "text-sm leading-none", {mic_key_label(controls_now.mic_on()).0} }
+                            span { class: "text-[11px] leading-tight", {mic_key_label(controls_now.mic_on()).1} }
+                        }
+                        button {
+                            class: media_key_class(if controls_now.speaker_on() { MediaKeyState::On } else { MediaKeyState::Off }),
+                            aria_pressed: "{controls_now.speaker_on()}",
+                            onclick: toggle_speaker,
+                            span { class: "text-sm leading-none", {speaker_key_label(controls_now.speaker_on()).0} }
+                            span { class: "text-[11px] leading-tight", {speaker_key_label(controls_now.speaker_on()).1} }
+                        }
+                        button {
+                            class: media_key_class(camera_key_state),
+                            aria_pressed: "{controls_now.camera_on()}",
+                            disabled: media_key_disabled(camera_key_state),
+                            onclick: toggle_camera,
+                            span { class: "text-sm leading-none", {vision_key_label(capture::CaptureSource::Camera, camera_key_state).0} }
+                            span { class: "text-[11px] leading-tight", {vision_key_label(capture::CaptureSource::Camera, camera_key_state).1} }
+                        }
+                        button {
+                            class: media_key_class(screen_key_state),
+                            aria_pressed: "{controls_now.screen_on()}",
+                            disabled: media_key_disabled(screen_key_state),
+                            onclick: toggle_screen,
+                            span { class: "text-sm leading-none", {vision_key_label(capture::CaptureSource::Screen, screen_key_state).0} }
+                            span { class: "text-[11px] leading-tight", {vision_key_label(capture::CaptureSource::Screen, screen_key_state).1} }
+                        }
                     }
                     button {
-                        class: if controls_now.speaker_on() {
-                            "rounded-lg border border-emerald-600/70 bg-emerald-600/15 py-2 text-xs text-emerald-300 hover:bg-emerald-600/25"
-                        } else {
-                            "rounded-lg border border-zinc-600/70 bg-zinc-800/60 py-2 text-xs text-zinc-400 hover:bg-zinc-700/60"
-                        },
-                        onclick: toggle_speaker,
-                        if controls_now.speaker_on() { "🔊 声音开" } else { "🔈 声音关" }
-                    }
-                    button {
-                        class: "rounded-lg border border-rose-600/70 bg-rose-600/15 py-2 text-xs text-rose-300 hover:bg-rose-600/25",
+                        class: "w-full rounded-lg border border-rose-600/70 bg-rose-600/15 py-2 text-xs text-rose-300 hover:bg-rose-600/25",
                         onclick: hang_up,
                         "挂断"
                     }
@@ -2620,9 +2898,7 @@ mod tests {
             .expect("use_drop 收尾路径必须在场");
         // 窗口 3000 字节：锚点到早退判据之间夹着中文注释块（中文 3 字节/字，
         // 窗口不够就加宽，不许靠删注释迁就断言）
-        let ud_block = prod
-            .get(ud_at..(ud_at + 3_000).min(prod.len()))
-            .unwrap_or(prod);
+        let ud_block = head_bytes(&prod[ud_at..], 3_000);
         let rel_at = ud_block
             .find("release_mic_after_tail(capture)")
             .expect("use_drop 必须走统一收口收麦克风");
@@ -2644,5 +2920,287 @@ mod tests {
             !prod.contains("mic.set(None);"),
             "不得只靠 mic.set(None) 收尾——必须经 release_mic_after_tail 真正停轨"
         );
+    }
+
+    /// 方案 v2 §7 收尾断言（视觉侧）：**挂断同帧断视觉**，且四条收尾路径都覆盖视觉释放。
+    ///
+    /// 断的是五件具体的事：
+    /// ① 挂断闭包里 `release_vision(` 在 `set_tts_playing(false);` 之后、`if should_send {` 之前
+    ///    （两个分支都覆盖，且**早于**麦克风 tail —— tail 只管语音尾巴）；
+    /// ② 每个 `release_mic_after_tail(capture);` 后面 300 字节内都跟着 `release_vision(`；
+    /// ③ `use_drop` 里的视觉释放同样早于挂断判据早退；
+    /// ④ 面板已改成 4 键一行 + 挂断独立整行，旧 `grid-cols-3` 不再出现；
+    /// ⑤ 四态 helper 与幂等收口函数都在场（不是把收尾散落在各处）。
+    /// 取前缀至多 `max_bytes` 字节，且必然停在字符边界上（中文 3 字节/字）。
+    fn head_bytes(s: &str, max_bytes: usize) -> &str {
+        let mut end = max_bytes.min(s.len());
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        &s[..end]
+    }
+
+    #[test]
+    fn v2_vision_finish_paths_release_vision_now() {
+        let src = include_str!("mod.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or("");
+
+        // ⑤ 幂等收口函数 + 四态 helper 必须在场
+        assert!(
+            prod.contains("fn release_vision("),
+            "必须有统一视觉收口函数 release_vision（幂等：重复调用无副作用）"
+        );
+        assert!(
+            prod.contains("fn vision_key_state("),
+            "必须有四态判定 helper vision_key_state（以状态机为准）"
+        );
+        assert!(
+            prod.contains("fn media_key_class("),
+            "必须有四态样式 helper media_key_class"
+        );
+        assert!(
+            prod.contains("fn media_key_disabled("),
+            "必须有四态禁用判定 helper media_key_disabled"
+        );
+        assert!(
+            prod.contains("fn vision_key_label("),
+            "必须有四态文案 helper vision_key_label"
+        );
+        // 收口函数体内必须真的停轨（不是只改状态位）
+        let rv_at = prod
+            .find("fn release_vision(")
+            .expect("release_vision 必须在场");
+        let rv_block = head_bytes(&prod[rv_at..], 1_200);
+        assert!(
+            rv_block.contains("on_stopped()"),
+            "release_vision 必须把状态机切回 Idle（on_stopped）"
+        );
+        assert!(
+            rv_block.contains("release_tracks()"),
+            "release_vision 必须真的停轨（release_tracks）"
+        );
+        assert!(
+            rv_block.contains("set_camera_on(false)") && rv_block.contains("set_screen_on(false)"),
+            "release_vision 必须把两路视觉开关都复位回关态"
+        );
+
+        // ①②③ 收尾路径覆盖：调用点计数 + 每个 tail 点后紧跟视觉释放
+        let rv_calls = prod.matches("release_vision(").count();
+        assert!(
+            rv_calls >= 10,
+            "release_vision 调用点应 >= 10（3 tail 点 + 挂断同帧 + 互斥先手 x2 + 关方向 x2 + 异步 on_ended x2），实际 {rv_calls}"
+        );
+        assert_eq!(
+            prod.matches("release_mic_after_tail(capture)").count(),
+            3,
+            "麦克风 tail 收口仍是三条路径各一次（不得新增/回退 #58 机制）"
+        );
+        let mut cursor = 0usize;
+        let mut seen = 0usize;
+        while let Some(rel) = prod[cursor..].find("release_mic_after_tail(capture);") {
+            let abs = cursor + rel;
+            // 按字节距离断：tail 收口点之后 300 字节内必须出现 release_vision(
+            // （不做按字节切片，避免切片落在中文字符中间导致静默取空）
+            let tail_after = &prod[abs..];
+            let gap = tail_after
+                .find("release_vision(")
+                .unwrap_or_else(|| panic!("第 {} 个 tail 收口点之后必须跟着视觉释放", seen + 1));
+            assert!(
+                gap <= 300,
+                "每个 release_mic_after_tail(capture); 之后 300 字节内必须有 release_vision(（第 {} 处，偏移 {abs}，实测 {gap} 字节）",
+                seen + 1
+            );
+            seen += 1;
+            cursor = abs + "release_mic_after_tail(capture);".len();
+        }
+        assert_eq!(seen, 3, "必须扫到恰好 3 个麦克风 tail 收口点");
+
+        // ① 挂断：同帧断视觉（在 set_tts_playing(false) 之后、if should_send 之前）
+        let ha_at = prod
+            .find("let hang_up = move |_| {")
+            .expect("挂断闭包必须在场");
+        let ha_block = head_bytes(&prod[ha_at..], 6_000);
+        let tts_at = ha_block
+            .find("set_tts_playing(false);")
+            .expect("挂断闭包里必须 set_tts_playing(false)");
+        let vis_at = ha_block
+            .find("release_vision(")
+            .expect("挂断闭包里必须同帧调 release_vision（视觉采集同帧收尾）");
+        assert!(
+            ha_block[vis_at..(vis_at + 240).min(ha_block.len())].contains("vision_for_hangup"),
+            "挂断闭包里这次 release_vision 必须传 vision_for_hangup（视觉句柄信号）"
+        );
+        let send_at = ha_block
+            .find("if should_send {")
+            .expect("挂断闭包里必须有 if should_send { 分支");
+        assert!(
+            tts_at < vis_at && vis_at < send_at,
+            "顺序必须是 set_tts_playing(false) → release_vision → if should_send（挂断动作内同帧停视觉，不得等到麦克风 tail）"
+        );
+
+        // ③ use_drop：视觉释放早于挂断判据早退
+        let ud_at = prod
+            .find("use_drop(move || {")
+            .expect("use_drop 收尾路径必须在场");
+        let ud_block = prod
+            .get(ud_at..(ud_at + 3_000).min(prod.len()))
+            .unwrap_or(prod);
+        let ud_vis = ud_block
+            .find("release_vision(")
+            .expect("use_drop 必须覆盖视觉释放");
+        let ud_early = ud_block
+            .find("if !dialer.write().begin_hang_up() && !abandoned_now {")
+            .expect("use_drop 的挂断判据早退必须在场");
+        assert!(
+            ud_vis < ud_early,
+            "use_drop 视觉释放必须放在挂断判据早退之前（拨号中/未接通退出同样要停轨）"
+        );
+
+        // ④ 面板重排：4 键一行 + 挂断独立整行，旧 3 列 grid 不再出现
+        assert!(
+            prod.contains("grid grid-cols-4 gap-2"),
+            "面板媒体组必须是 4 键一行（grid grid-cols-4 gap-2）"
+        );
+        assert!(
+            !prod.contains("grid grid-cols-3 gap-2"),
+            "旧的三键一行 grid grid-cols-3 gap-2 必须已删除"
+        );
+        for needle in [
+            "📷",
+            "📹",
+            "⏳",
+            "授权中",
+            "选择中",
+            "🖥️",
+            "共享中",
+            "w-full rounded-lg border border-rose-600/70",
+        ] {
+            assert!(
+                prod.contains(needle),
+                "面板四态文案/挂断整行缺少必备片段：{needle}"
+            );
+        }
+    }
+
+    /// 四态判定的纯逻辑单测（断的是：四态映射与 Tailwind class 跟方案 v2 §2 表格一致）。
+    #[test]
+    fn v2_media_key_state_and_class_follow_spec() {
+        use capture::{CaptureSource, CaptureState};
+
+        // Idle → 两路都是 Off
+        assert_eq!(
+            vision_key_state(CaptureSource::Camera, CaptureState::Idle),
+            MediaKeyState::Off
+        );
+        assert_eq!(
+            vision_key_state(CaptureSource::Screen, CaptureState::Idle),
+            MediaKeyState::Off
+        );
+        // Active(Camera) → 摄像头 On、屏幕 Off
+        assert_eq!(
+            vision_key_state(
+                CaptureSource::Camera,
+                CaptureState::Active(CaptureSource::Camera)
+            ),
+            MediaKeyState::On
+        );
+        assert_eq!(
+            vision_key_state(
+                CaptureSource::Screen,
+                CaptureState::Active(CaptureSource::Camera)
+            ),
+            MediaKeyState::Off
+        );
+        // Requesting(Screen) → 屏幕 Requesting、摄像头 Unavailable（互斥：同一时刻只许一路）
+        assert_eq!(
+            vision_key_state(
+                CaptureSource::Screen,
+                CaptureState::Requesting(CaptureSource::Screen)
+            ),
+            MediaKeyState::Requesting
+        );
+        assert_eq!(
+            vision_key_state(
+                CaptureSource::Camera,
+                CaptureState::Requesting(CaptureSource::Screen)
+            ),
+            MediaKeyState::Unavailable
+        );
+
+        // 禁用态：只有 Requesting / Unavailable 禁用
+        assert!(!media_key_disabled(MediaKeyState::Off));
+        assert!(!media_key_disabled(MediaKeyState::On));
+        assert!(media_key_disabled(MediaKeyState::Requesting));
+        assert!(media_key_disabled(MediaKeyState::Unavailable));
+
+        // class：开态 emerald、关态 zinc、请求中带 opacity-60 + cursor-not-allowed
+        let on = media_key_class(MediaKeyState::On);
+        assert!(
+            on.contains("border-emerald-600/70") && on.contains("bg-emerald-600/15"),
+            "开态必须是 emerald 描边"
+        );
+        assert!(
+            on.contains("flex flex-col items-center gap-0.5"),
+            "四态共用两行结构（flex flex-col items-center gap-0.5）"
+        );
+        let off = media_key_class(MediaKeyState::Off);
+        assert!(
+            off.contains("border-zinc-600/70") && off.contains("text-zinc-400"),
+            "关态必须是 zinc 描边"
+        );
+        assert!(
+            !off.contains("cursor-not-allowed"),
+            "关态不该带 cursor-not-allowed"
+        );
+        let req = media_key_class(MediaKeyState::Requesting);
+        assert!(
+            req.contains("opacity-60") && req.contains("cursor-not-allowed"),
+            "请求中必须 disabled 外观（opacity-60 + cursor-not-allowed）"
+        );
+        assert_eq!(
+            media_key_class(MediaKeyState::Unavailable),
+            off,
+            "不可用态外观与关态一致（差异在 disabled 上）"
+        );
+
+        // 文案：四态
+        assert_eq!(
+            vision_key_label(CaptureSource::Camera, MediaKeyState::Off),
+            ("📷", "摄像头")
+        );
+        assert_eq!(
+            vision_key_label(CaptureSource::Camera, MediaKeyState::On),
+            ("📹", "摄像头")
+        );
+        assert_eq!(
+            vision_key_label(CaptureSource::Camera, MediaKeyState::Requesting),
+            ("⏳", "授权中")
+        );
+        assert_eq!(
+            vision_key_label(CaptureSource::Camera, MediaKeyState::Unavailable),
+            ("📷", "摄像头")
+        );
+        assert_eq!(
+            vision_key_label(CaptureSource::Screen, MediaKeyState::Off),
+            ("🖥️", "共享屏幕")
+        );
+        assert_eq!(
+            vision_key_label(CaptureSource::Screen, MediaKeyState::On),
+            ("🖥️", "共享中")
+        );
+        assert_eq!(
+            vision_key_label(CaptureSource::Screen, MediaKeyState::Requesting),
+            ("⏳", "选择中")
+        );
+        assert_eq!(
+            vision_key_label(CaptureSource::Screen, MediaKeyState::Unavailable),
+            ("🖥️", "共享屏幕")
+        );
+
+        // 麦克风 / 声音文案
+        assert_eq!(mic_key_label(true), ("🎤", "麦克风"));
+        assert_eq!(mic_key_label(false), ("🔇", "麦克风"));
+        assert_eq!(speaker_key_label(true), ("🔊", "声音"));
+        assert_eq!(speaker_key_label(false), ("🔈", "声音"));
     }
 }

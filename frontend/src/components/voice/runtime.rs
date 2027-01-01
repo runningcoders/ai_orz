@@ -791,11 +791,6 @@ impl VisionCapture {
         }
     }
 
-    /// 这一路属于哪路（摄像头 / 共享屏幕）。
-    pub fn source(&self) -> super::capture::CaptureSource {
-        self.source
-    }
-
     /// 停掉流里的全部 video track（释放摄像头 / 共享屏幕占用）。**幂等**：已释放过是 no-op。
     ///
     /// 先摘 `onended` 回调再 stop —— 否则 stop 触发的 `ended` 事件会回调状态机，
