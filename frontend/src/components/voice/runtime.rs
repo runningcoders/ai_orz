@@ -966,27 +966,25 @@ impl VisionFramePump {
         Ok(Some(js_sys::Uint8Array::new(&buf).to_vec()))
     }
 
-    /// `canvas.toBlob(cb, 'image/jpeg', { quality: 0.5 })` 包成 Promise。
+    /// `canvas.toBlob(cb, 'image/jpeg', 0.5)` 包成 Promise。
+    ///
+    /// 第三参按 WebIDL 是**数字**（`unrestricted double` quality），不是
+    /// `{ quality }` 选项对象 —— 传对象会被静默忽略，编码回落到浏览器默认
+    /// 质量 0.92（帧体积约 3 倍）。故这里直传 `JsValue::from_f64(...)`。
     ///
     /// `toBlob` 失败时浏览器回调 `cb(null)` —— 我们 `resolve(null)`，由调用方
     /// 判 `is_instance_of::<Blob>()` 转成错误（不静默当空帧上行）。
     async fn to_blob_jpeg(&self) -> Result<web_sys::Blob, RuntimeError> {
         let canvas = self.canvas.clone();
         let promise = js_sys::Promise::new(&mut |resolve, _reject| {
-            let options = js_sys::Object::new();
-            let _ = js_sys::Reflect::set(
-                options.as_ref(),
-                &JsValue::from_str("quality"),
-                &JsValue::from_f64(VISION_JPEG_QUALITY),
-            );
-            let options_value: JsValue = options.into();
             let cb = wasm_bindgen::closure::Closure::once_into_js(move |blob: JsValue| {
                 let _ = resolve.call1(&JsValue::NULL, &blob);
             });
+            // 第三参是数字 quality（不是 { quality } 对象）：传对象会被忽略。
             let _ = canvas.to_blob_with_type_and_encoder_options(
                 cb.unchecked_ref::<js_sys::Function>(),
                 "image/jpeg",
-                &options_value,
+                &JsValue::from_f64(VISION_JPEG_QUALITY),
             );
         });
         let value = wasm_bindgen_futures::JsFuture::from(promise)
@@ -1242,6 +1240,8 @@ mod tests {
 
 #[cfg(test)]
 mod tests_vision {
+    use super::VISION_JPEG_QUALITY;
+
     /// 视觉采集句柄（VisionCapture）必须与 MicCapture 同构：
     /// 显式 release_tracks() + `tracks_released` 幂等闸 + `impl Drop` 走同一个 release 函数。
     /// 另断言：先摘 onended 回调再停轨（避免 stop 触发的 ended 回调把主动关闭和系统结束混起来）。
@@ -1315,6 +1315,75 @@ mod tests_vision {
         assert!(
             vc.contains("track.set_onended(Some("),
             "video track 必须挂 onended 回调（浏览器停止共享 / 设备拔出 → 状态机）"
+        );
+    }
+
+    /// JPEG 质量必须真的生效：`HTMLCanvasElement.toBlob(cb, type, quality)` 的
+    /// 第三参按 WebIDL 是**数字**（unrestricted double），传 `{ quality }`
+    /// 选项对象会被静默忽略 → 编码回落浏览器默认 0.92（帧体积约 3 倍）。
+    /// 曾把对象拼装写进来，被验收探针实测证伪（q0.5 34.3KB vs 对象/省略 98.6KB），
+    /// 这条文字断言锁住「第三参是 `f64`」防止再写回对象。
+    #[test]
+    fn v22_vision_to_blob_passes_numeric_quality_not_options_object() {
+        // 质量常量就是 0.5（验收标准 1：toBlob('image/jpeg', 0.5)）
+        assert_eq!(VISION_JPEG_QUALITY, 0.5, "JPEG 质量必须为 0.5");
+
+        let prod = include_str!("runtime.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or("");
+        let at = prod
+            .find("async fn to_blob_jpeg")
+            .expect("必须有 to_blob_jpeg（canvas → JPEG Blob）");
+        let rest = prod.get(at..).expect("at 必在字符边界（ASCII 字面量命中）");
+        let want = rest.len().min(1400);
+        // 中文 3 字节/字：窗口末尾回退到最近的字符边界，别切在字中间
+        let end = (0..=want)
+            .rev()
+            .find(|&i| rest.is_char_boundary(i))
+            .unwrap_or(0);
+        let block = &rest[..end];
+
+        assert!(
+            block.contains("to_blob_with_type_and_encoder_options("),
+            "必须走 to_blob_with_type_and_encoder_options 传 JPEG 质量"
+        );
+        assert!(block.contains("\"image/jpeg\""), "MIME 必须是 image/jpeg");
+        assert!(
+            block.contains("&JsValue::from_f64(VISION_JPEG_QUALITY)"),
+            "第三参必须是数字 quality（JsValue::from_f64），WebIDL 上对象会被忽略"
+        );
+
+        // 反例锁：不得再把质量塞进 { quality } 选项对象
+        assert!(
+            !block.contains("js_sys::Object::new()"),
+            "不得用 js_sys::Object 拼选项对象（toBlob 第三参不是字典）"
+        );
+        assert!(
+            !block.contains("\"quality\""),
+            "不得写 Reflect::set(..., \"quality\", ...) 这种对象拼装"
+        );
+        assert!(
+            !block.contains("Reflect::set("),
+            "to_blob_jpeg 内不得出现 Reflect::set（质量参数不是对象字段）"
+        );
+        assert!(
+            !block.contains("options_value"),
+            "不得再出现 options 拼装变量"
+        );
+
+        // 顺序：type 与 quality 都必须在调用实参里、quality 紧随其后
+        let call_at = block
+            .find("to_blob_with_type_and_encoder_options(")
+            .expect("上面已断言");
+        let call = block.get(call_at..).unwrap_or(block);
+        let type_pos = call.find("\"image/jpeg\"").expect("上面已断言");
+        let quality_pos = call
+            .find("&JsValue::from_f64(VISION_JPEG_QUALITY)")
+            .expect("上面已断言");
+        assert!(
+            type_pos < quality_pos,
+            "实参顺序必须是 (cb, \"image/jpeg\", from_f64(quality))"
         );
     }
 }
