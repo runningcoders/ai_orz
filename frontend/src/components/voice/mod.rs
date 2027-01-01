@@ -963,9 +963,9 @@ async fn run_start_chain(
     mut notice: Signal<Option<String>>,
     mut player: Signal<Option<std::rc::Rc<std::cell::RefCell<runtime::Player>>>>,
     mut mic: Signal<Option<runtime::MicCapture>>,
-    mut vision: Signal<Option<runtime::VisionCapture>>,
-    mut capture_machine: Signal<capture::CaptureMachine>,
-    mut vision_controls: Signal<call::CallControls>,
+    vision: Signal<Option<runtime::VisionCapture>>,
+    capture_machine: Signal<capture::CaptureMachine>,
+    vision_controls: Signal<call::CallControls>,
     mut running: Signal<bool>,
     ticker_stop: std::rc::Rc<std::cell::Cell<bool>>,
     mut dialer: Signal<call::Dialer>,
@@ -1133,9 +1133,9 @@ async fn run_start_chain(
         let mut dc_notice = notice;
         let mut dc_bus = bus;
         let mut dc_mic = mic;
-        let mut dc_vision = vision;
-        let mut dc_vision_controls = vision_controls;
-        let mut dc_capture_machine = capture_machine;
+        let dc_vision = vision;
+        let dc_vision_controls = vision_controls;
+        let dc_capture_machine = capture_machine;
         let dc_ticker = std::rc::Rc::clone(&ticker_stop);
         let dc_agent = upstream_agent.clone();
         let on_ws_close = EventHandler::new(move |kind: crate::hooks::WsCloseKind| {

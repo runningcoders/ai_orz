@@ -776,7 +776,7 @@ impl VisionCapture {
         source: super::capture::CaptureSource,
         on_ended: impl Fn() + 'static,
     ) -> Self {
-        let cb: Closure<dyn FnMut()> = Closure::new(move || on_ended());
+        let cb: Closure<dyn FnMut()> = Closure::new(on_ended);
         let tracks = stream.get_video_tracks();
         for i in 0..tracks.length() {
             if let Ok(track) = tracks.get(i).dyn_into::<MediaStreamTrack>() {

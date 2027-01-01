@@ -128,11 +128,6 @@ impl CaptureMachine {
             _ => None,
         }
     }
-
-    /// 复位成空闲（挂断 / 强制收尾用）
-    pub fn reset(&mut self) {
-        self.state = CaptureState::Idle;
-    }
 }
 
 #[cfg(test)]
@@ -216,13 +211,13 @@ mod tests {
         assert_eq!(m.state(), CaptureState::Idle);
     }
 
-    /// 断什么：reset 后仍残留请求中/采集中。
+    /// 断什么：Active 态被外部停掉（挂断 / onended）后仍残留采集中。
     #[test]
-    fn v2_capture_reset_clears() {
+    fn v2_capture_on_stopped_clears_active() {
         let mut m = CaptureMachine::new();
         m.begin(CaptureSource::Camera);
         m.on_ok(CaptureSource::Camera);
-        m.reset();
+        m.on_stopped();
         assert_eq!(m.state(), CaptureState::Idle);
         assert!(m.active().is_none());
     }
