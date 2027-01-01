@@ -16,7 +16,7 @@
 > - [docs/modules/](./modules/) — 15 个能力域知识库，字段级实现细节以 modules/源文件为准
 > - [docs/diagrams/ai-orz-architecture.html](docs/diagrams/ai-orz-architecture.html) — 容器级架构总图（模块清单 + 专题子图索引）
 > - [docs/diagrams/ai-orz-ontology.html](docs/diagrams/ai-orz-ontology.html) — 本体子系统专题图
-> - [docs/diagrams/ai-orz-think-path.html](docs/diagrams/ai-orz-think-path.html) — Soma 神经中枢与轨迹专题图（2026-12-29 图引擎下线后重画：信号 → 中枢路由 → 五 Lane（含 Voice 耳器官）→ round_runner 轮次内核 → 动作效应器 → VoiceOutputEffector 口器官（ThinkDelta → 句读 → 流式 TTS）→ soma_trace 写穿 → query_soma_traces 归并 → 前端时间线；2027-01-01 补工具就绪即派（ThinkStreamEvent::ToolCallReady → emit ToolCall → 中枢直投 ToolPort））
+> - [docs/diagrams/ai-orz-think-path.html](docs/diagrams/ai-orz-think-path.html) — Soma 神经中枢与轨迹专题图（2026-12-29 图引擎下线后重画：信号 → 中枢路由 → 五 Lane（含 Voice 耳器官）→ round_runner 轮次内核 → 动作效应器 → VoiceOutputEffector 口器官（ThinkDelta → 句读 → 流式 TTS）→ soma_trace 写穿 → query_soma_traces 归并 → 前端时间线；2027-01-01 补工具就绪即派（ThinkStreamEvent::ToolCallReady → emit ToolCall → 中枢直投 ToolPort）；2027-01-01 补瞬时失败有界重试（ThinkError::Transient · THINK_MAX_RETRIES=2 指数退避+抖动 · streamed=正文增量||已早派）与输入字符水位（先于 token 水位 · 单一真相源 text_budget 份额表 · 压缩请求自身同受上界））
 > - [docs/diagrams/ai-orz-memory.html](docs/diagrams/ai-orz-memory.html) — 记忆子系统专题图
 > - [docs/diagrams/ai-orz-tools.html](docs/diagrams/ai-orz-tools.html) — 工具与技能专题图（三层调用 / 工具壳与子命令 / 动态注入模板 / 策略判定与授权 / 技能装配）
 > - [docs/diagrams/ai-orz-tool-context.html](docs/diagrams/ai-orz-tool-context.html) — 工具调用上下文（身份）数据流转专题图（声明 / 解析 / 注入 / 使用四层 + 对局变量注入）
@@ -33,7 +33,7 @@
 > - [docs/diagrams/ai-orz-infra.html](docs/diagrams/ai-orz-infra.html) — 基础设施与部署专题图（启动装配 / 存储 / 发布）
 > - [docs/diagrams/ai-orz-data-model.html](docs/diagrams/ai-orz-data-model.html) — 数据模型 ER 图（三族九表 / 字段来自现网 schema / `projects.kind` 项目类型列 / `agents` 三列器官 provider 绑定：cerebellum·ear·mouth）
 > - [docs/diagrams/ai-orz-testing.html](docs/diagrams/ai-orz-testing.html) — 测试与门禁专题图（五道关 / 测试分层 / 文档机检）
-> - [docs/diagrams/ai-orz-voice-call.html](docs/diagrams/ai-orz-voice-call.html) — 语音五官专题图（ASR / TTS / 通话 WS 双向流 / 资源生命周期基建 / 面板可见判据 / 2026-12-31 耳·口器官入驻 soma：VoiceProcessor 常驻 Lane::Voice + Utterance → Lane::Think + VoiceOutputEffector 吃 ThinkDelta → 句读 → 复用 tts_stream 流式 TTS + barge-in 取消 Think 通道 / 器官绑定 ear·mouth provider + 标准音色档位（协议层翻译）/ 器官即工具 listen_audio·speak_text / 语音消息一等类型 Audio / 转写划区（description = 人工说明 + [语音转写] 段）+ listen_audio 缓存复用（force 才重听）+ 资源行注入转写全文（正文已含则只指路）；拨号在飞离场 DialFlight + 通话结束三出口 on_call_ended 清 URL 后缀）
+> - [docs/diagrams/ai-orz-voice-call.html](docs/diagrams/ai-orz-voice-call.html) — 语音五官专题图（ASR / TTS / 通话 WS 双向流 / 资源生命周期基建 / 面板可见判据 / 2026-12-31 耳·口器官入驻 soma：VoiceProcessor 常驻 Lane::Voice + Utterance → Lane::Think + VoiceOutputEffector 吃 ThinkDelta → 句读 → 复用 tts_stream 流式 TTS + barge-in 取消 Think 通道 / 器官绑定 ear·mouth provider + 标准音色档位（协议层翻译）/ 器官即工具 listen_audio·speak_text / 语音消息一等类型 Audio / 转写划区（description = 人工说明 + [语音转写] 段）+ listen_audio 缓存复用（force 才重听）+ 资源行注入转写全文（正文已含则只指路）；拨号在飞离场 DialFlight + 通话结束三出口 on_call_ended 清 URL 后缀；2027-01-01 事故修复：Voice 空 Run 自循环切断（IdleSession 排空 inbox + 零消费 re-submit 有界止损 MAX=3）· 挂断释放麦克风轨道（MicCapture Drop/release_tracks）· soma_trace MaxBytes 64 MiB 分片 + 查询按 (日期, 分片序号) 保序）
 >
 //! > 最后更新：2026-10-31
 
