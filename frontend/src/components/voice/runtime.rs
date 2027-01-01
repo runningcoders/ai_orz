@@ -22,8 +22,9 @@ use common::api::voice::AudioChunk;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 use web_sys::{
-    AnalyserNode, AudioBuffer, AudioBufferSourceNode, AudioContext, GainNode, MediaRecorder,
-    MediaRecorderOptions, MediaStream, MediaStreamAudioSourceNode, MediaStreamTrack,
+    AnalyserNode, AudioBuffer, AudioBufferSourceNode, AudioContext, DisplayMediaStreamConstraints,
+    GainNode, MediaRecorder, MediaRecorderOptions, MediaStream, MediaStreamAudioSourceNode,
+    MediaStreamTrack,
 };
 
 use super::player::PlayQueue;
@@ -50,6 +51,10 @@ pub enum RuntimeError {
     RecorderStopFailed(String),
     /// 读取录制好的音频数据失败
     ClipCollectFailed(String),
+    /// 摄像头授权被拒或设备不可用（视觉采集一路）
+    CameraUnavailable(String),
+    /// 共享屏幕被拒 / 不可用 / 用户取消选择
+    ScreenUnavailable(String),
 }
 
 impl std::fmt::Display for RuntimeError {
@@ -62,6 +67,8 @@ impl std::fmt::Display for RuntimeError {
             Self::RecorderStartFailed(m) => write!(f, "采集器启动失败：{m}"),
             Self::RecorderStopFailed(m) => write!(f, "采集器停止失败：{m}"),
             Self::ClipCollectFailed(m) => write!(f, "音频数据读取失败：{m}"),
+            Self::CameraUnavailable(m) => write!(f, "摄像头不可用：{m}"),
+            Self::ScreenUnavailable(m) => write!(f, "共享屏幕不可用：{m}"),
         }
     }
 }
@@ -685,6 +692,141 @@ impl Drop for MicCapture {
     }
 }
 
+// ─────────────────────────── 视觉采集（摄像头 / 共享屏幕） ───────────────────────────
+
+/// 视觉采集句柄（摄像头或共享屏幕，一路；同时最多一路）。
+///
+/// 范式与 `MicCapture` 同构：显式 `release_tracks()` + `tracks_released` 幂等闸 +
+/// `impl Drop` 兜底（Drop 走**同一个** `release_tracks`）。
+/// 与麦克风不同：视觉**没有尾片要等**，释放必须立即（挂断同帧），
+/// 不挂在 `release_mic_after_tail` 的 `RESTART_SETTLE_MS` 之后。
+///
+/// 全部浏览器 API 只在本文件（判据 P8：`capture.rs` 只放纯逻辑状态机）。
+pub struct VisionCapture {
+    stream: MediaStream,
+    source: super::capture::CaptureSource,
+    tracks_released: bool,
+    /// 所有 video track 共用的 `ended` 回调持有者（不 forget：句柄丢弃即释放）
+    onended: Option<Closure<dyn FnMut()>>,
+}
+
+impl VisionCapture {
+    /// 开启摄像头（`getUserMedia({ video: true, audio: false })`）。
+    ///
+    /// ⚠️ 必须在**用户手势**（click）里调用：浏览器权限策略要求。
+    /// `on_ended` 在浏览器侧挂起摄像头 / 拔出设备时触发（每条 video track 都挂）。
+    pub async fn start_camera(on_ended: impl Fn() + 'static) -> Result<Self, RuntimeError> {
+        let window = web_sys::window()
+            .ok_or_else(|| RuntimeError::CameraUnavailable("无 window".to_string()))?;
+        let devices = window
+            .navigator()
+            .media_devices()
+            .map_err(|e| RuntimeError::CameraUnavailable(js_err(e)))?;
+        let constraints = web_sys::MediaStreamConstraints::new();
+        constraints.set_audio(&JsValue::from_bool(false));
+        constraints.set_video(&JsValue::from_bool(true));
+        let stream = wasm_bindgen_futures::JsFuture::from(
+            devices
+                .get_user_media_with_constraints(&constraints)
+                .map_err(|e| RuntimeError::CameraUnavailable(js_err(e)))?,
+        )
+        .await
+        .map_err(|e| RuntimeError::CameraUnavailable(js_err(e)))?
+        .dyn_into::<MediaStream>()
+        .map_err(|e| RuntimeError::CameraUnavailable(js_err(e)))?;
+        Ok(Self::attach(
+            stream,
+            super::capture::CaptureSource::Camera,
+            on_ended,
+        ))
+    }
+
+    /// 开启屏幕共享（`getDisplayMedia({ video: true })`）。
+    ///
+    /// ⚠️ `getDisplayMedia` 必须在**用户手势**内直接调用（不能先 await 别的异步）。
+    /// 用户点浏览器「停止共享」系统条时由 `track.onended` 通知。
+    pub async fn start_screen(on_ended: impl Fn() + 'static) -> Result<Self, RuntimeError> {
+        let window = web_sys::window()
+            .ok_or_else(|| RuntimeError::ScreenUnavailable("无 window".to_string()))?;
+        let devices = window
+            .navigator()
+            .media_devices()
+            .map_err(|e| RuntimeError::ScreenUnavailable(js_err(e)))?;
+        let constraints = DisplayMediaStreamConstraints::new();
+        constraints.set_video(&JsValue::from_bool(true));
+        let stream = wasm_bindgen_futures::JsFuture::from(
+            devices
+                .get_display_media_with_constraints(&constraints)
+                .map_err(|e| RuntimeError::ScreenUnavailable(js_err(e)))?,
+        )
+        .await
+        .map_err(|e| RuntimeError::ScreenUnavailable(js_err(e)))?
+        .dyn_into::<MediaStream>()
+        .map_err(|e| RuntimeError::ScreenUnavailable(js_err(e)))?;
+        Ok(Self::attach(
+            stream,
+            super::capture::CaptureSource::Screen,
+            on_ended,
+        ))
+    }
+
+    /// 拿到流后给每条 video track 挂 `ended` 回调（浏览器停止共享 / 设备拔出）。
+    fn attach(
+        stream: MediaStream,
+        source: super::capture::CaptureSource,
+        on_ended: impl Fn() + 'static,
+    ) -> Self {
+        let cb: Closure<dyn FnMut()> = Closure::new(move || on_ended());
+        let tracks = stream.get_video_tracks();
+        for i in 0..tracks.length() {
+            if let Ok(track) = tracks.get(i).dyn_into::<MediaStreamTrack>() {
+                track.set_onended(Some(cb.as_ref().unchecked_ref()));
+            }
+        }
+        Self {
+            stream,
+            source,
+            tracks_released: false,
+            onended: Some(cb),
+        }
+    }
+
+    /// 这一路属于哪路（摄像头 / 共享屏幕）。
+    pub fn source(&self) -> super::capture::CaptureSource {
+        self.source
+    }
+
+    /// 停掉流里的全部 video track（释放摄像头 / 共享屏幕占用）。**幂等**：已释放过是 no-op。
+    ///
+    /// 先摘 `onended` 回调再 stop —— 否则 stop 触发的 `ended` 事件会回调状态机，
+    /// 走一遍多余的收尾（虽然幂等，但会把「主动关闭」和「浏览器侧结束」混在一起）。
+    pub fn release_tracks(&mut self) {
+        if self.tracks_released {
+            return;
+        }
+        self.tracks_released = true;
+        let tracks = self.stream.get_video_tracks();
+        for i in 0..tracks.length() {
+            if let Ok(track) = tracks.get(i).dyn_into::<MediaStreamTrack>() {
+                track.set_onended(None);
+            }
+        }
+        self.onended = None;
+        stop_video_tracks(&self.stream);
+        tracing::debug!(
+            source = self.source.label(),
+            "视觉轨道已 stop（摄像头 / 共享屏幕已断开）"
+        );
+    }
+}
+
+impl Drop for VisionCapture {
+    fn drop(&mut self) {
+        // 兜底：任何路径丢弃 `VisionCapture` 都释放轨道（与 MicCapture 同构）
+        self.release_tracks();
+    }
+}
+
 // ─────────────────────────── 语音消息整段录制 ───────────────────────────
 
 /// 单段语音消息录制器（聊天输入区「语音消息」按钮用）。
@@ -822,6 +964,16 @@ fn stop_stream_tracks(stream: &MediaStream) {
     }
 }
 
+/// 停掉流里的视频轨（立即释放摄像头 / 屏幕共享）
+fn stop_video_tracks(stream: &MediaStream) {
+    let tracks = stream.get_video_tracks();
+    for i in 0..tracks.length() {
+        if let Ok(track) = tracks.get(i).dyn_into::<MediaStreamTrack>() {
+            track.stop();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     /// A14：播放器必须**按 AudioContext 时钟顺序排程**（`start_with_when(start_at)`，
@@ -910,6 +1062,85 @@ mod tests {
         assert!(
             prod.contains("tracks_released: false"),
             "start() 构造的 MicCapture 必须把 tracks_released 初始化为 false"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests_vision {
+    /// 视觉采集句柄（VisionCapture）必须与 MicCapture 同构：
+    /// 显式 release_tracks() + `tracks_released` 幂等闸 + `impl Drop` 走同一个 release 函数。
+    /// 另断言：先摘 onended 回调再停轨（避免 stop 触发的 ended 回调把主动关闭和系统结束混起来）。
+    #[test]
+    fn v2_vision_capture_releases_video_tracks_via_drop_and_release() {
+        let prod = include_str!("runtime.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or("");
+        let vc_at = prod
+            .find("pub struct VisionCapture")
+            .expect("必须有 VisionCapture 结构体（视觉采集句柄）");
+        let vc = prod.get(vc_at..).expect("切片必有效");
+
+        // Drop 走同一个 release 函数
+        let drop_at = vc
+            .find("impl Drop for VisionCapture")
+            .expect("VisionCapture 必须有 impl Drop 兜底释放视频轨道");
+        let drop_block = vc.get(drop_at..(drop_at + 300).min(vc.len())).unwrap_or(vc);
+        assert!(
+            drop_block.contains("self.release_tracks()"),
+            "Drop 必须走 release_tracks()（同一份停轨实现 + 幂等闸）"
+        );
+
+        // release_tracks：幂等闸 + 先摘回调再 stop
+        let rel_at = vc
+            .find("pub fn release_tracks(&mut self)")
+            .expect("VisionCapture 必须有显式停轨出口 release_tracks()");
+        let rel_block = vc.get(rel_at..(rel_at + 900).min(vc.len())).unwrap_or(vc);
+        assert!(
+            rel_block.contains("self.tracks_released") && rel_block.contains("return"),
+            "release_tracks 必须有 tracks_released 幂等闸（重复调用不 panic、不重复 stop）"
+        );
+        assert!(
+            rel_block.contains("stop_video_tracks(&self.stream)"),
+            "release_tracks 必须停掉全部 video track（stop_video_tracks）"
+        );
+        let unhook_at = rel_block
+            .find("set_onended(None)")
+            .expect("release_tracks 必须先摘 onended 回调");
+        let stop_at = rel_block
+            .find("stop_video_tracks(&self.stream)")
+            .expect("上面已断言");
+        assert!(
+            unhook_at < stop_at,
+            "必须先摘 onended 回调再 stop（否则 stop 触发的 ended 会回调状态机）"
+        );
+        assert!(
+            vc.contains("tracks_released: false"),
+            "attach() 构造的 VisionCapture 必须把 tracks_released 初始化为 false"
+        );
+
+        // 浏览器 API 落点只在 runtime.rs：getUserMedia(video) / getDisplayMedia
+        let cam_at = vc
+            .find("pub async fn start_camera")
+            .expect("必须有 start_camera（getUserMedia video）");
+        let cam_block = vc.get(cam_at..(cam_at + 1400).min(vc.len())).unwrap_or(vc);
+        assert!(
+            cam_block.contains("set_audio(&JsValue::from_bool(false))")
+                && cam_block.contains("set_video(&JsValue::from_bool(true))"),
+            "start_camera 必须 getUserMedia({{video:true, audio:false}})"
+        );
+        assert!(
+            vc.contains("get_display_media_with_constraints"),
+            "start_screen 必须走 getDisplayMedia（共享屏幕）"
+        );
+        assert!(
+            vc.contains("get_video_tracks()"),
+            "必须遍历 video tracks 挂 onended / 停轨"
+        );
+        assert!(
+            vc.contains("track.set_onended(Some("),
+            "video track 必须挂 onended 回调（浏览器停止共享 / 设备拔出 → 状态机）"
         );
     }
 }
