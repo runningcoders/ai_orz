@@ -679,12 +679,16 @@ where
 ///    与病因无关的错；在此直接失败，并把截断现场的规模信息带出去。
 fn check_stream_end(acc: &StreamAccumulator) -> Result<()> {
     if !acc.saw_done && acc.finish_reason.is_none() {
-        return Err(err!(
+        // 打「传输层瞬态」标（见 `mark_transient`）：缺结束证据＝连接在生成中途
+        // 被切断，与 transport_error 同族；`ErrorCode` 仍是 Internal、
+        // `Error::is_retryable()` 口径不变。finish_reason=length（下面那条）是
+        // max_tokens 截断，属确定性失败，不打标。
+        return Err(super::mark_transient(err!(
             Internal,
             "chat completions stream ended unexpectedly: no `[DONE]` and no finish_reason \
              (connection cut mid-stream), content_len={}",
             acc.content.len()
-        ));
+        )));
     }
     if acc.finish_reason.as_deref() == Some("length") {
         let pending: Vec<&str> = acc.tool_calls.values().map(|t| t.name.as_str()).collect();

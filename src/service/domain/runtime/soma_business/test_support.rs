@@ -71,6 +71,8 @@ pub enum Step {
     TransientFail(String),
     /// 先吐一条正文增量再瞬时失败（已产生可见输出 ⇒ 不得重试）
     TransientAfterDelta(String),
+    /// 先吐一条推理摘要增量再瞬时失败（不进用户可见面 ⇒ 仍应重试）
+    TransientAfterReasoningDelta(String),
 }
 
 /// 按脚本回放的大脑替身（记录每次请求）
@@ -169,6 +171,13 @@ impl ThinkBrain for ScriptBrain {
                 on_event(ThinkStreamEvent::Delta(ThinkDelta {
                     content: "partial".into(),
                     reasoning: String::new(),
+                }));
+                Err(ThinkError::Transient(reason))
+            }
+            Step::TransientAfterReasoningDelta(reason) => {
+                on_event(ThinkStreamEvent::Delta(ThinkDelta {
+                    content: String::new(),
+                    reasoning: "let me think".into(),
                 }));
                 Err(ThinkError::Transient(reason))
             }

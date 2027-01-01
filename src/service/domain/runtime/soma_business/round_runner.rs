@@ -41,12 +41,15 @@ pub(crate) struct RoundStep {
     ///
     /// 仅 `Err(ThinkError::Transient(_))` 时为 `true`；`Cancelled` / `Failed` 恒 `false`。
     pub retryable: bool,
-    /// 本轮流式通道是否已产生过任何**可见/已派出**的输出
+    /// 本轮流式通道是否已产生过**用户可见 / 已派出**的输出
     ///
-    /// 判据三项，任一为真即 `true`：
-    /// 1. 已回过非空正文增量（`saw_content_delta`）或多轮 `ThinkDelta` 已投出；
-    /// 2. 已「就绪即派」过工具调用（`early_dispatched` 非空）；
-    /// 3. 已回过非空推理增量（`reasoning_acc` 非空）。
+    /// 判据两项，任一为真即 `true`：
+    /// 1. 已回过非空正文增量（`saw_content_delta`）或 `ThinkDelta` 已投出；
+    /// 2. 已「就绪即派」过工具调用（`early_dispatched` 非空）。
+    ///
+    /// **推理（reasoning）增量不计入**：它不进用户可见面（口器官只读 content、
+    /// 投影只吸收 no-op、前端不消费），不构成幂等障碍；事故主形态（responses 流
+    /// 先吐 `response.reasoning_summary_text.delta` 再中途 EOF）必须仍可重试。
     ///
     /// 重试门槛：`retryable && !streamed` —— 已吐字或已派工具后不重试，
     /// 避免重复投递可见文本 / 重复派同一 `tool_call_id`（判据 R3）。
@@ -179,8 +182,9 @@ pub(crate) async fn run_round(
     };
     let thinking_intensity = options.thinking_intensity.map(|v| v.score());
     let duration_ms = round_started.elapsed().as_millis() as u64;
-    // 本轮是否已产生可见/已派出输出：任一为真 ⇒ 不可重试（判据 R3）
-    let streamed = saw_content_delta || !reasoning.is_empty() || !early_dispatched.is_empty();
+    // 本轮是否已产生用户可见 / 已派出输出：任一为真 ⇒ 不可重试（判据 R3；
+    // 推理增量不入此判据——它不进用户可见面，见字段注释）
+    let streamed = saw_content_delta || !early_dispatched.is_empty();
     let usage = match &result {
         Ok(ok) => ok.usage().clone(),
         Err(_) => TokenUsage::default(),

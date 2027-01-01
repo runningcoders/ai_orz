@@ -258,6 +258,45 @@ async fn streamed_delta_disables_retry() {
     sys.shutdown();
 }
 
+/// 只流过推理摘要增量后瞬时失败 ⇒ 仍应重试（推理不入用户可见面，不构成幂等门槛）
+///
+/// 事故主形态：responses 流先吐 `response.reasoning_summary_text.delta`、
+/// 再中途 EOF（content_deltas=0 / tool_dispatched=0）。旧口径把 reasoning 计入
+/// `streamed` 会使这类失败一次也不重试，零重试放大故障未被修掉。
+#[tokio::test]
+async fn reasoning_delta_only_still_retries() {
+    let brain = Arc::new(ScriptBrain::new(vec![
+        Step::TransientAfterReasoningDelta("eof after reasoning".into()),
+        Step::Final("recovered".into()),
+    ]));
+    let requests = brain.requests();
+    let memory = Arc::new(MemStub::new());
+    let (sys, actions) = start_sys(brain, |p| p, memory.clone()).await;
+    assert_eq!(
+        sys.submit(OrganismSignal::message(message("m1"))),
+        SubmitOutcome::Woken(Lane::Think)
+    );
+    wait_long(|| has_reply_since(&actions, 0)).await;
+    wait_long(|| !sys.is_active(Lane::Think)).await;
+
+    assert_eq!(
+        requests.lock().unwrap().len(),
+        2,
+        "只流过推理增量不得阻断重试"
+    );
+    assert_eq!(rounds_of(&actions), 1, "只写一条 Round 事件");
+    let replies = summarize(&actions)
+        .into_iter()
+        .filter(|a| matches!(a, RecordedAction::Reply { .. }))
+        .count();
+    assert_eq!(replies, 1, "用户可见 Reply 只落一次");
+    assert!(
+        memory.aborts.lock().unwrap().is_empty(),
+        "重试成功不得写 abort 存档"
+    );
+    sys.shutdown();
+}
+
 /// 大脑替身：发一条 ToolCallReady（就绪即派），等工具端口真的被调用后再返回瞬时失败
 ///
 /// 这样才真实验证「已派出过工具调用 ⇒ 重试不得重派同一 tool_call id」。
