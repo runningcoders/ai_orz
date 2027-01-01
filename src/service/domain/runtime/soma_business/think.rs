@@ -37,19 +37,36 @@ pub struct ThinkDelta {
 }
 
 /// 大脑一次调用失败的分类（业务视角，不暴露具体协议错误类型）
+///
+/// 三个变体表达「能不能在同一轮内重试」这一条分类位：
+/// - [`Self::Transient`]：传输层断流 / 空闲超时等瞬时故障，**可重试**（同上轮同请求）；
+/// - [`Self::Failed`]：鉴权 / 400 / 内容过滤 / 流截断 / 限流等，**不可在本层重试**
+///   （限流与 5xx 由既有 consumer nack / AOP 重投通道处理，不叠第二层）；
+/// - [`Self::Cancelled`]：主动取消，语义不变（不重试、不进 abort 存档）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ThinkError {
     /// 本次 Run 被取消 / 神经通路已取消
     Cancelled,
     /// 模型 / 传输 / 超时 / 截断等失败（附可读原因）
     Failed(String),
+    /// 可重试的瞬时失败（传输层断连 / 空闲超时；附可读原因）
+    Transient(String),
+}
+
+impl ThinkError {
+    /// 是否属于「瞬时故障、可在同一轮内重试」的分类
+    ///
+    /// 分类位在类型层（载体是本枚举），**不靠字符串嗅探**。
+    pub fn is_retryable(&self) -> bool {
+        matches!(self, Self::Transient(_))
+    }
 }
 
 impl fmt::Display for ThinkError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Cancelled => f.write_str("思考已取消"),
-            Self::Failed(reason) => f.write_str(reason),
+            Self::Failed(reason) | Self::Transient(reason) => f.write_str(reason),
         }
     }
 }

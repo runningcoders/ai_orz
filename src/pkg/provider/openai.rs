@@ -875,10 +875,12 @@ pub(crate) fn transport_error(kind: &str, e: reqwest::Error) -> Error {
     };
     let root = error_root_cause(&e);
     let root = if root.is_empty() { "<no cause>" } else { &root };
-    err!(
+    // 打「传输层瞬态」标（见 `mark_transient`）：`ErrorCode` 仍是 Internal，
+    // 只有同轮重试策略读这个标记；nack 通道的 is_retryable() 口径不受影响。
+    super::mark_transient(err!(
         Internal,
         "{kind} request failed ({tag}): {e}; root cause: {root}"
-    )
+    ))
 }
 
 /// 沿 error source 链走到最底层，取根因文本。

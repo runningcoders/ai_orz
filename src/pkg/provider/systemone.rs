@@ -188,10 +188,10 @@ fn transport_error(kind: &str, e: reqwest::Error) -> Error {
     } else {
         root
     };
-    err!(
+    super::mark_transient(err!(
         Internal,
         "{kind} request failed ({tag}): {e}; root cause: {root}"
-    )
+    ))
 }
 
 /// 沿 error source 链走到最底层，取根因文本

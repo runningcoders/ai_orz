@@ -183,6 +183,34 @@ struct ThinkSession {
     voice_pending: Option<OrganismSignal>,
 }
 
+/// 同一轮同一请求的最大重试次数（≤2；总尝试 ≤3）——判据 R2
+pub(crate) const THINK_MAX_RETRIES: u32 = 2;
+/// 重试退避基数（毫秒）：第 1 次重试 200ms、第 2 次 400ms（指数）
+pub(crate) const THINK_RETRY_BASE_BACKOFF_MS: u64 = 200;
+/// 重试退避指数部分的硬上限（毫秒）
+pub(crate) const THINK_RETRY_MAX_BACKOFF_MS: u64 = 1_000;
+
+/// 第 `attempt` 次重试（1 基）的退避毫秒：指数 + 抖动（0..=BASE/2）
+///
+/// 纯函数：`jitter_nanos` 由调用方取自时钟低位，便于单测钉上下界。
+/// 上界 = `MAX_BACKOFF + BASE/2` = 1100ms（两次重试总和 ≤ 1.5s，不拖长思考）。
+pub(crate) fn think_retry_backoff_ms(attempt: u32, jitter_nanos: u64) -> u64 {
+    let shift = attempt.saturating_sub(1).min(16);
+    let exp = THINK_RETRY_BASE_BACKOFF_MS.saturating_mul(1u64 << shift);
+    let capped = exp.min(THINK_RETRY_MAX_BACKOFF_MS);
+    let jitter = jitter_nanos % (THINK_RETRY_BASE_BACKOFF_MS / 2 + 1);
+    capped.saturating_add(jitter)
+}
+
+/// 取本机时钟低位作抖动源（零新依赖；不要求高质量随机）
+fn retry_jitter_nanos(attempt: u32) -> u64 {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0);
+    nanos ^ (u64::from(attempt).wrapping_mul(0x9E37_79B9))
+}
+
 /// 会话主循环的两种正常出口（异常出口走 `Result::Err`）
 enum LoopEnd {
     /// 正常收尾（Final / 轮次耗尽总结）
@@ -678,6 +706,68 @@ impl ThinkSession {
         }
     }
 
+    /// 一轮流式思考 + 有界重试（判据 R2/R3/R4/R5）
+    ///
+    /// 重试门槛严格：`retryable && !streamed`。
+    /// - `retryable` 只对 [`ThinkError::Transient`] 为真（传输层断流 / 空闲超时）；
+    ///   鉴权 / 400 / 内容过滤 / 截断 / 限流（429）/ 5xx 均不是 `Transient` ⇒ 本层 0 次重试
+    ///   （限流与 5xx 交既有 consumer nack / AOP 重投通道，不叠第二层）。
+    /// - `streamed` 为真（已吐正文/推理增量，或已「就绪即派」出工具调用）⇒ 不重试，
+    ///   避免重复投递可见文本、重复派同一 `tool_call_id`。
+    /// - 最多重试 [`THINK_MAX_RETRIES`] 次（总尝试 ≤ 3），指数退避 + 抖动；
+    ///   每次重试打一条 warn（attempt / max / backoff_ms / reason 四要素）。
+    /// - 失败轮不 `emit_round`、不写 `self.rounds`、不动 `self.messages` ⇒
+    ///   重试不重跑已完成轮次、不重复写 round 事件；`save_abort` / `abort_brief`
+    ///   只在重试耗尽后由 `Session::run` 走首次失败的同一路径。
+    async fn think_round_with_retry(
+        &mut self,
+        cx: &RunContext<OrganismSignal, OrganismAction>,
+        run: &SomaRun,
+        cancel: &CancelToken,
+    ) -> Result<super::round_runner::RoundStep> {
+        let mut retries: u32 = 0;
+        loop {
+            let step = super::round_runner::run_round(
+                self.brain.as_ref(),
+                &self.options,
+                self.context.tools(),
+                cx,
+                run,
+                &mut self.messages,
+                self.rounds,
+                cancel,
+                // 本会话持有 awaiting 并对账终态 ⇒ 开启「工具就绪即派」
+                true,
+            )
+            .await?;
+            let reason = match &step.turn {
+                super::round_runner::RoundTurn::Failed(reason) => Some(reason.as_str()),
+                _ => None,
+            };
+            let can_retry = step.retryable
+                && !step.streamed
+                && retries < THINK_MAX_RETRIES
+                && !cancel.is_cancelled();
+            let (Some(reason), true) = (reason, can_retry) else {
+                return Ok(step);
+            };
+            retries += 1;
+            let backoff_ms = think_retry_backoff_ms(retries, retry_jitter_nanos(retries));
+            crate::log_warn!(
+                &run.ctx,
+                "soma.think",
+                agent_id = %run.agent_id,
+                run_id = %run.run_id,
+                attempt = retries,
+                max = THINK_MAX_RETRIES,
+                backoff_ms = backoff_ms,
+                reason = %reason,
+                "思考瞬态失败，本轮内重试"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+        }
+    }
+
     /// 发起一轮流式思考并按终态更新对话状态
     async fn think_round(
         &mut self,
@@ -685,19 +775,7 @@ impl ThinkSession {
         run: &SomaRun,
         cancel: &CancelToken,
     ) -> Result<RoundOutcome> {
-        let step = super::round_runner::run_round(
-            self.brain.as_ref(),
-            &self.options,
-            self.context.tools(),
-            cx,
-            run,
-            &mut self.messages,
-            self.rounds,
-            cancel,
-            // 本会话持有 awaiting 并对账终态 ⇒ 开启「工具就绪即派」
-            true,
-        )
-        .await?;
+        let step = self.think_round_with_retry(cx, run, cancel).await?;
         let early_dispatched = step.early_dispatched;
         match step.turn {
             super::round_runner::RoundTurn::Cancelled => Ok(RoundOutcome::Cancelled),
@@ -882,3 +960,7 @@ mod tests;
 #[cfg(test)]
 #[path = "think_early_dispatch_tests.rs"]
 mod early_dispatch_tests;
+
+#[cfg(test)]
+#[path = "think_retry_tests.rs"]
+mod retry_tests;

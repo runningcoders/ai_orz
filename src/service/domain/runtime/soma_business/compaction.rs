@@ -295,7 +295,7 @@ pub(crate) async fn run_compact_loop(
                 );
                 break;
             }
-            Err(ThinkError::Failed(reason)) => {
+            Err(ThinkError::Failed(reason) | ThinkError::Transient(reason)) => {
                 crate::log_warn!(
                     ctx,
                     "soma.compact",

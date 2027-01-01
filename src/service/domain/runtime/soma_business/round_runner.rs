@@ -37,6 +37,20 @@ pub(crate) struct RoundStep {
     ///
     /// 只有开启 `early_dispatch` 的通路（Think 会话）才可能非空；无就绪事件时恒为空。
     pub early_dispatched: Vec<ToolCallRequest>,
+    /// 本轮失败是否属于「瞬时、可在同一轮内重试」分类（见 [`ThinkError`]）
+    ///
+    /// 仅 `Err(ThinkError::Transient(_))` 时为 `true`；`Cancelled` / `Failed` 恒 `false`。
+    pub retryable: bool,
+    /// 本轮流式通道是否已产生过任何**可见/已派出**的输出
+    ///
+    /// 判据三项，任一为真即 `true`：
+    /// 1. 已回过非空正文增量（`saw_content_delta`）或多轮 `ThinkDelta` 已投出；
+    /// 2. 已「就绪即派」过工具调用（`early_dispatched` 非空）；
+    /// 3. 已回过非空推理增量（`reasoning_acc` 非空）。
+    ///
+    /// 重试门槛：`retryable && !streamed` —— 已吐字或已派工具后不重试，
+    /// 避免重复投递可见文本 / 重复派同一 `tool_call_id`（判据 R3）。
+    pub streamed: bool,
 }
 
 /// 执行一轮流式模型调用
@@ -67,6 +81,8 @@ pub(crate) async fn run_round(
             turn: RoundTurn::Cancelled,
             input_tokens: 0,
             early_dispatched: Vec::new(),
+            retryable: false,
+            streamed: false,
         });
     }
     let request = ThinkRequest {
@@ -142,6 +158,8 @@ pub(crate) async fn run_round(
             turn: RoundTurn::Cancelled,
             input_tokens: 0,
             early_dispatched,
+            retryable: false,
+            streamed: true,
         });
     }
     let streamed_reasoning = match reasoning_acc.into_inner() {
@@ -161,6 +179,8 @@ pub(crate) async fn run_round(
     };
     let thinking_intensity = options.thinking_intensity.map(|v| v.score());
     let duration_ms = round_started.elapsed().as_millis() as u64;
+    // 本轮是否已产生可见/已派出输出：任一为真 ⇒ 不可重试（判据 R3）
+    let streamed = saw_content_delta || !reasoning.is_empty() || !early_dispatched.is_empty();
     let usage = match &result {
         Ok(ok) => ok.usage().clone(),
         Err(_) => TokenUsage::default(),
@@ -171,11 +191,22 @@ pub(crate) async fn run_round(
             turn: RoundTurn::Cancelled,
             input_tokens: 0,
             early_dispatched,
+            retryable: false,
+            streamed,
         }),
         Err(ThinkError::Failed(reason)) => Ok(RoundStep {
             turn: RoundTurn::Failed(reason),
             input_tokens: 0,
             early_dispatched,
+            retryable: false,
+            streamed,
+        }),
+        Err(ThinkError::Transient(reason)) => Ok(RoundStep {
+            turn: RoundTurn::Failed(reason),
+            input_tokens: 0,
+            early_dispatched,
+            retryable: true,
+            streamed,
         }),
         Ok(ThinkResult::Final { content, .. }) => {
             // 终态正文兜底：本轮流式一条正文增量都没回过 ⇒ 把 Final 全文补成一条
@@ -198,6 +229,8 @@ pub(crate) async fn run_round(
                 turn: RoundTurn::Final { content },
                 input_tokens,
                 early_dispatched,
+                retryable: false,
+                streamed,
             })
         }
         Ok(ThinkResult::ToolCall {
@@ -229,6 +262,8 @@ pub(crate) async fn run_round(
                     },
                     input_tokens,
                     early_dispatched,
+                    retryable: false,
+                    streamed,
                 });
             }
             // Responses 协议：推理项必须原样回传下一轮，顺序在助手消息之前
@@ -243,6 +278,8 @@ pub(crate) async fn run_round(
                 turn: RoundTurn::ToolCalls { tool_calls },
                 input_tokens,
                 early_dispatched,
+                retryable: false,
+                streamed,
             })
         }
     }
