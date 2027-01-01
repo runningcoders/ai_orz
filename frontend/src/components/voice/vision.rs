@@ -191,6 +191,8 @@ pub struct FrameScheduler {
     policy: VisionPolicy,
     running: bool,
     next_due_ms: u64,
+    /// 会话代号：每次「停 → 启」自增，抽帧循环拿它认「我还是不是当前那一轮」
+    generation: u64,
 }
 
 impl FrameScheduler {
@@ -200,6 +202,7 @@ impl FrameScheduler {
             policy,
             running: false,
             next_due_ms: 0,
+            generation: 0,
         }
     }
 
@@ -210,8 +213,15 @@ impl FrameScheduler {
             return false;
         }
         self.running = true;
+        self.generation = self.generation.wrapping_add(1);
         self.next_due_ms = now_ms;
         true
+    }
+
+    /// 会话代号：抽帧循环在启动时取一次，每拍校验。
+    /// 换代后旧循环的代号对不上 → 自行退出（不会与新循环重复抽帧）。
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// 停止节拍（幂等）。返回是否真的从运行转为停止。
@@ -247,6 +257,23 @@ impl FrameScheduler {
         self.next_due_ms = now_ms.saturating_add(interval);
         true
     }
+}
+
+/// 抽帧调度的一拍（纯逻辑）：**到期且当前有活跃源** → 返回该抽哪一路的帧，否则 `None`。
+/// （到点了但没在采时，节拍照样推进 —— 不把「没采」攒成事后补拍。）
+///
+/// 停止后（`stop()`）恒 `None` —— 「停止后不再抽帧」的可测形态。
+/// 活跃源用 `Option<CaptureSource>`（`None` = Idle / 请求中，没在采）。
+pub fn poll_due_frame(
+    scheduler: &mut FrameScheduler,
+    now_ms: u64,
+    active: Option<CaptureSource>,
+) -> Option<VisionKind> {
+    // 先轮到点：节拍照走（有源没源都推进下一拍），再决定这一拍有没有源可抽
+    if !scheduler.poll(now_ms) {
+        return None;
+    }
+    active.map(VisionKind::from_source)
 }
 
 #[cfg(test)]
@@ -444,5 +471,51 @@ mod tests {
         assert!(payload_within_limit(&vec![0u8; max]), "恰好上限应放行");
         assert!(!payload_within_limit(&vec![0u8; max + 1]), "超 1 字节应拒");
         assert!(payload_within_limit(&[]));
+    }
+
+    /// 断什么：停止后仍按到期吐帧（挂断 / 点关闭后还在抽帧）。
+    #[test]
+    fn v22_poll_due_frame_returns_none_after_stop() {
+        let mut s = FrameScheduler::new(DEFAULT_VISION_POLICY);
+        s.start(0);
+        assert_eq!(
+            poll_due_frame(&mut s, 0, Some(CaptureSource::Camera)),
+            Some(VisionKind::Camera),
+            "到期 + 有活跃源 → 该抽摄像头帧"
+        );
+        assert_eq!(
+            poll_due_frame(&mut s, 3_000, Some(CaptureSource::Screen)),
+            Some(VisionKind::Screen),
+            "屏幕源同一路，kind 跟着源走"
+        );
+        s.stop();
+        assert_eq!(
+            poll_due_frame(&mut s, 6_000, Some(CaptureSource::Screen)),
+            None
+        );
+        // 有源但没到期 → 不抽
+        let mut s2 = FrameScheduler::new(DEFAULT_VISION_POLICY);
+        s2.start(0);
+        assert_eq!(poll_due_frame(&mut s2, 0, None), None, "没活跃源不抽");
+        assert_eq!(
+            poll_due_frame(&mut s2, 10, Some(CaptureSource::Camera)),
+            None
+        );
+    }
+
+    /// 断什么：换代后旧循环还能继续抽帧（stop 后立刻再 start，旧循环凭旧代号
+    /// 与新循环同时到期 → 双倍抽帧 / 双倍上行）。
+    #[test]
+    fn v22_generation_advances_on_restart_so_stale_pump_exits() {
+        let mut s = FrameScheduler::new(DEFAULT_VISION_POLICY);
+        s.start(0);
+        let gen1 = s.generation();
+        s.stop();
+        s.start(100);
+        let gen2 = s.generation();
+        assert_ne!(gen1, gen2, "重新 start 必须换代（旧循环凭旧代号退出）");
+        // 未 stop 的重复 start 不换代
+        assert!(!s.start(200));
+        assert_eq!(s.generation(), gen2, "运行中重复 start 是 no-op，不换代");
     }
 }
