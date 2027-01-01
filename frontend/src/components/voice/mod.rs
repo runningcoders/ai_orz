@@ -1158,11 +1158,11 @@ async fn run_start_chain(
             }
             dc_ticker.set(true);
             dc_bus.write().stop_capture();
+            // 视觉采集同帧停轨（先于麦克风 tail：tail 只管语音尾片，视觉没有尾片要等）
+            release_vision(dc_vision, dc_vision_controls, dc_capture_machine);
             // F1：被动断线同样走统一收口（停采集器 → 等尾片 settle → 释放轨道）
             let capture = dc_mic.write().take();
             release_mic_after_tail(capture);
-            // 视觉采集同帧停轨（摄像头 / 共享屏幕不许等麦克风 tail 的 settle）
-            release_vision(dc_vision, dc_vision_controls, dc_capture_machine);
             dc_ws_router.set(None);
             dc_badge.write().mark_hang_up("连接已断开");
             // R9-2：从未 OPEN 的握手失败，on_error 已写好「登录过期」具体文案，
@@ -1429,10 +1429,10 @@ pub fn VoicePanel(
             // F1：卸载 = 挂断 —— 麦克风必须无条件收（不管有没有拨号成功：采着音没接通
             // 就退出同样要释放轨道）。放在拨号判据的早退**之前**，否则「刚进通话场景
             // 就退出」会把麦克风留在常亮。
+            // 视觉采集同帧停轨（先于麦克风 tail，且早于下方拨号判据的早退）
+            release_vision(vision_unmount, controls_unmount, capture_machine_unmount);
             let capture = mic_unmount.write().take();
             release_mic_after_tail(capture);
-            // 视觉采集同帧停轨（早于下方拨号判据的早退）
-            release_vision(vision_unmount, controls_unmount, capture_machine_unmount);
             // P0-5：Dialing 期卸载 → `abandon()` 打「放弃」标（Pending：等落地侧补发）；
             // `Now` = 结果已成功落地但链路还没消费 → 现在就补发（与 Connected 的挂断
             // 走同一个 spawn_local 出口）。
@@ -1501,10 +1501,10 @@ pub fn VoicePanel(
             // F1：停止语音 = 收麦克风。take 出 capture 交给统一收口（停采集器 →
             // 等尾片 settle → drop → 停轨），三条收尾路径（stop_all / on_ws_close /
             // use_drop）共用同一份，不再各自只 stop_recorder 或只 `mic.set(None)`。
+            // 视觉采集同帧停轨（先于麦克风 tail：不允许等 tail 的 settle）
+            release_vision(vision, controls, capture_machine);
             let capture = mic.write().take();
             release_mic_after_tail(capture);
-            // 视觉采集同帧停轨（摄像头 / 共享屏幕不许等麦克风 tail 的 settle）
-            release_vision(vision, controls, capture_machine);
             // 编排层同步作废这一轮（`clear` 同时复位 `stream_ended`）：
             // 只清播放器队列而留着「流已结束」的标记，会让 UI 误报「播完了」。
             let dropped_in_driver = driver_signal.write().clear();
@@ -2926,8 +2926,9 @@ mod tests {
     ///
     /// 断的是五件具体的事：
     /// ① 挂断闭包里 `release_vision(` 在 `set_tts_playing(false);` 之后、`if should_send {` 之前
-    ///    （两个分支都覆盖，且**早于**麦克风 tail —— tail 只管语音尾巴）；
-    /// ② 每个 `release_mic_after_tail(capture);` 后面 300 字节内都跟着 `release_vision(`；
+    ///    （两个分支都覆盖，且**早于**麦克风 tail 的 `release_mic_after_tail` —— tail 只管语音尾巴）；
+    /// ② 每个 `release_mic_after_tail(capture);` **前面** 300 字节内都有 `release_vision(`
+    ///    （视觉释放先于麦克风 tail，不许挂在 tail 之后）；
     /// ③ `use_drop` 里的视觉释放同样早于挂断判据早退；
     /// ④ 面板已改成 4 键一行 + 挂断独立整行，旧 `grid-cols-3` 不再出现；
     /// ⑤ 四态 helper 与幂等收口函数都在场（不是把收尾散落在各处）。
@@ -2999,15 +3000,18 @@ mod tests {
         let mut seen = 0usize;
         while let Some(rel) = prod[cursor..].find("release_mic_after_tail(capture);") {
             let abs = cursor + rel;
-            // 按字节距离断：tail 收口点之后 300 字节内必须出现 release_vision(
-            // （不做按字节切片，避免切片落在中文字符中间导致静默取空）
-            let tail_after = &prod[abs..];
-            let gap = tail_after
-                .find("release_vision(")
-                .unwrap_or_else(|| panic!("第 {} 个 tail 收口点之后必须跟着视觉释放", seen + 1));
+            // AMan 2027-01-01 强化口径：视觉释放必须在麦克风 tail **之前**
+            // （不得挂在 release_mic_after_tail 之后 —— tail 只管语音尾片）。
+            // 按字节距离断：tail 收口点之前 300 字节内必须出现 release_vision(。
+            let start = abs.saturating_sub(300);
+            let mut win_start = start;
+            while win_start < abs && !prod.is_char_boundary(win_start) {
+                win_start += 1;
+            }
+            let tail_before = &prod[win_start..abs];
             assert!(
-                gap <= 300,
-                "每个 release_mic_after_tail(capture); 之后 300 字节内必须有 release_vision(（第 {} 处，偏移 {abs}，实测 {gap} 字节）",
+                tail_before.contains("release_vision("),
+                "每个 release_mic_after_tail(capture); 之前 300 字节内必须有 release_vision(（第 {} 处，偏移 {abs}）",
                 seen + 1
             );
             seen += 1;
