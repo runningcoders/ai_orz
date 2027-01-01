@@ -30,6 +30,8 @@ pub struct ThinkProcessor {
     options: ModelCallOptions,
     max_rounds: Option<usize>,
     context_threshold: u64,
+    /// 输入字符水位（0 = 不启用；由 `text_budget::think_input_char_threshold` 派生）
+    context_char_threshold: usize,
     summary_max_rounds: Option<usize>,
     turn_memory: Option<Arc<dyn TurnMemory>>,
 }
@@ -47,6 +49,7 @@ impl ThinkProcessor {
             options,
             max_rounds: None,
             context_threshold: 0,
+            context_char_threshold: 0,
             summary_max_rounds: None,
             turn_memory: None,
         }
@@ -59,8 +62,16 @@ impl ThinkProcessor {
     }
 
     /// 设置上下文溢出压缩阈值（输入 token；0 = 不启用）
+    ///
+    /// 同时按同一容量派生**字符水位**（`text_budget::think_input_char_threshold`，
+    /// 单一真相源）；0 / 未配 ⇒ 字符水位也不启用（不裁）。
     pub(crate) fn with_context_threshold(mut self, threshold: u64) -> Self {
         self.context_threshold = threshold;
+        self.context_char_threshold = if threshold == 0 {
+            0
+        } else {
+            crate::pkg::text_budget::think_input_char_threshold(Some(threshold)).unwrap_or(0)
+        };
         self
     }
 
@@ -93,6 +104,7 @@ impl Processor<OrganismSignal, OrganismAction> for ThinkProcessor {
                     .unwrap_or(365)
             }),
             context_threshold: self.context_threshold,
+            context_char_threshold: self.context_char_threshold,
             summary_max_rounds: self.summary_max_rounds.unwrap_or(3),
             turn_memory: self.turn_memory.clone(),
             messages: Vec::new(),
@@ -145,6 +157,8 @@ struct ThinkSession {
     options: ModelCallOptions,
     max_rounds: usize,
     context_threshold: u64,
+    /// 输入字符水位（0 = 不启用），**先于** token 水位判定
+    context_char_threshold: usize,
     summary_max_rounds: usize,
     turn_memory: Option<Arc<dyn TurnMemory>>,
     /// 当前对话（随工具往返与补充消息增长）
@@ -181,6 +195,11 @@ struct ThinkSession {
     /// 不丢弃而是暂存于此，Run 结束时原样重投（`take` 后 `emit_signal` → 新 Run）。
     /// 只留最新一条：耳侧每次发来的都是「本 turn 至此刻的全文」，最新即最全。
     voice_pending: Option<OrganismSignal>,
+}
+
+/// 字符水位 → 压缩请求字符预算（0 = 未配 ⇒ `None` ⇒ 不裁）
+fn char_budget_of(char_threshold: usize) -> Option<usize> {
+    (char_threshold > 0).then_some(char_threshold)
 }
 
 /// 同一轮同一请求的最大重试次数（≤2；总尝试 ≤3）——判据 R2
@@ -390,8 +409,28 @@ impl ThinkSession {
 
 impl ThinkSession {
     /// 是否已到上下文溢出阈值（需先压缩再进入下一轮）
+    ///
+    /// **字符水位先于 token 水位**（判据 R6）：
+    /// - 字符维：估算本轮请求输入字符量（messages + tools），与 `context_char_threshold`
+    ///   比较。它是「请求先把上游撞爆、last_input_tokens 来不及涨」的那道闸。
+    /// - token 维：沿用原口径（`last_input_tokens >= context_threshold`）。
+    ///
+    /// 两维都遵循「0 = 不启用」；容量未配时字符阈值 = 0 ⇒ 不裁。
     fn needs_overflow_compaction(&self) -> bool {
+        if self.needs_char_overflow_compaction() {
+            return true;
+        }
         self.context_threshold > 0 && self.last_input_tokens >= self.context_threshold
+    }
+
+    /// 字符维水位：本轮请求输入字符估算是否已到阈值
+    fn needs_char_overflow_compaction(&self) -> bool {
+        if self.context_char_threshold == 0 {
+            return false;
+        }
+        let tools = self.context.tools();
+        let chars = super::think_budget::estimate_think_input_chars(&self.messages, &tools);
+        chars >= self.context_char_threshold
     }
 
     /// 溢出压缩回环：压缩当前工作对话并重建首轮对话，随后继续主循环
@@ -413,6 +452,7 @@ impl ThinkSession {
             agent_id = %run.agent_id,
             run_id = %run.run_id,
             threshold = self.context_threshold,
+            char_threshold = self.context_char_threshold,
             compaction = self.overflow_compactions,
             "上下文接近上限，执行溢出压缩"
         );
@@ -431,6 +471,7 @@ impl ThinkSession {
             &self.messages,
             ARCHIVE_MAX_ROUNDS,
             self.turn_memory.as_deref(),
+            char_budget_of(self.context_char_threshold),
         )
         .await
     }
@@ -496,6 +537,7 @@ impl ThinkSession {
             &self.messages,
             self.summary_max_rounds,
             self.turn_memory.as_deref(),
+            char_budget_of(self.context_char_threshold),
         )
         .await;
         let content = format!("{}{summary}", exhausted_final_notice(self.max_rounds));
@@ -559,6 +601,7 @@ impl ThinkSession {
         let tools = self.context.tools();
         let messages = self.messages.clone();
         let run = run.clone();
+        let char_budget = char_budget_of(self.context_char_threshold);
         tokio::spawn(async move {
             let outcome = run_compact_loop(
                 brain.as_ref(),
@@ -569,6 +612,7 @@ impl ThinkSession {
                 &messages,
                 ARCHIVE_MAX_ROUNDS,
                 Some(memory.as_ref()),
+                char_budget,
             )
             .await;
             if outcome.compacted_summary.is_some() {
