@@ -54,7 +54,7 @@ pub use ports::{
 pub use run::SomaRun;
 pub use signal::{Delivery, Destination, Lane, SomaSignal, SubmitOutcome};
 pub use system::{
-    DEFAULT_INBOX_CAPACITY, DEFAULT_LOSSLESS_INBOX_CAPACITY, Soma, SomaBuilder, SomaSystem,
-    SystemStats,
+    DEFAULT_INBOX_CAPACITY, DEFAULT_LOSSLESS_INBOX_CAPACITY, MAX_ZERO_CONSUME_RESUBMIT_STREAK,
+    Soma, SomaBuilder, SomaSystem, SystemStats,
 };
 pub use trace::SomaTraceObserver;

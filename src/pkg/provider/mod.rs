@@ -44,6 +44,39 @@ use common::error::Result;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
+/// 错误字段键：传输层瞬态故障（断连 / 超时 / 读流中断）标记
+///
+/// 挂在 `Error.field.extra["transient"] = true` 上。这是**附加信息**：
+/// - 不改 `ErrorCode` 语义（`transport_error` 仍是 `ErrorCode::Internal`）；
+/// - 不改 `Error::is_retryable()` 的既有消费者（限流 / 5xx → consumer nack 重投通道）；
+/// - 只有 `soma_business` 的同轮重试策略读它（`is_transient_error`）。
+pub(crate) const ERROR_FIELD_TRANSIENT: &str = "transient";
+
+/// 给错误打上「传输层瞬态故障」标记（`transport_error` 统一走这里）
+///
+/// 用 `ErrorField.extra` 而非新增 ErrorCode：新增/改动错误码会位移
+/// `is_model_error` / HTTP 状态映射 / `code_str` 稳定性，并让 nack 通道开始
+/// 重投传输断流（本单要避免的「叠第二层」）。`extra` 是既有公开通道，
+/// 对既有读者零影响。
+pub(crate) fn mark_transient(mut e: common::error::Error) -> common::error::Error {
+    let mut field = e.field.take().map(|f| *f).unwrap_or_default();
+    field.insert(
+        ERROR_FIELD_TRANSIENT.to_string(),
+        serde_json::Value::Bool(true),
+    );
+    e.field = Some(Box::new(field));
+    e
+}
+
+/// 该错误是否带「传输层瞬态故障」标记（同轮重试策略的唯一判据）
+pub(crate) fn is_transient_error(e: &common::error::Error) -> bool {
+    e.field
+        .as_ref()
+        .and_then(|f| f.get(ERROR_FIELD_TRANSIENT))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
 /// 小脑快判断默认超时（毫秒）
 ///
 /// 从 `service::dao::cerebellum` 下沉至此：systemone 协议实现要用它，而 pkg 不能反向依赖

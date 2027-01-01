@@ -1156,6 +1156,7 @@ async fn exhausted_without_reply_target_does_not_panic() {
         options: Default::default(),
         max_rounds: 0,
         context_threshold: 0,
+        context_char_threshold: 0,
         summary_max_rounds: 1,
         turn_memory: None,
         messages: Vec::new(),

@@ -79,9 +79,15 @@ pub struct SystemOneCerebellumDao {
 
 impl SystemOneCerebellumDao {
     fn new() -> Self {
-        let client = crate::pkg::http::presets::llm()
+        let bypass_system_proxy = crate::pkg::http::presets::model_no_proxy_enabled();
+        let client = crate::pkg::http::presets::llm_with_proxy_policy(bypass_system_proxy)
             .build()
             .expect("Failed to build reqwest client for SystemOneCerebellumDao");
+        crate::log_info!(
+            "模型出站客户端已构建: kind=cerebellum bypass_system_proxy={} env={}",
+            bypass_system_proxy,
+            crate::pkg::http::presets::MODEL_NO_PROXY_ENV
+        );
         Self { client }
     }
 }

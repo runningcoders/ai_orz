@@ -751,6 +751,42 @@ fn current_api_base() -> String {
     crate::config::current_config().api_base_url.clone()
 }
 
+/// 收麦克风：停采集器 → 等尾片 settle → drop（`MicCapture::drop` → `release_tracks`
+/// → `stop_stream_tracks`）。`stop_all` / `on_ws_close` / `use_drop` 三条收尾路径共用。
+///
+/// # 顺序（F2：不丢尾片，与 `vad_end` 重启同款纪律）
+///
+/// 1. `stop_recorder()` —— 触发补发尾片（R10-2：尾片属于正在结束的那一段，
+///    必须照常经 `on_slice` 推上去）；
+/// 2. 等 `RESTART_SETTLE_MS` —— 尾片的 `ondataavailable` → `blob.array_buffer()`
+///    微任务跑完（`ondata` 闭包仍由 `capture` 持有）；
+/// 3. `drop(capture)` —— `MicCapture::drop` → `release_tracks()` →
+///    `stop_stream_tracks(&self.stream)`，轨道 `stop()` 后浏览器才熄灭麦克风指示灯。
+///
+/// 若在第 1 步同一同步块里就停轨，轨道立刻 `ended`，尾片可能被截断。
+///
+/// # 为什么先 `take()` 出 Signal 再延迟 drop
+///
+/// 若把 `mic.set(None)` 延后到 settle 之后，50ms 内新开的一通通话会被旧收尾的
+/// `set(None)` 清掉（串扰）。take 出来交给本函数的 detached `spawn_local` 自己
+/// 持有、settle 后 drop，signal 立刻归 `None` 且不影响新通话。
+///
+/// `spawn_local` 而非 `spawn`：组件卸载（`use_drop`）路径里后者的 future 已被取消。
+fn release_mic_after_tail(capture: Option<runtime::MicCapture>) {
+    let Some(mut capture) = capture else {
+        return;
+    };
+    if capture.stream().active() {
+        capture.stop_recorder();
+    } else {
+        tracing::warn!("释放麦克风时 MediaStream 已非 active（可能被浏览器回收）");
+    }
+    wasm_bindgen_futures::spawn_local(async move {
+        gloo_timers::future::TimeoutFuture::new(RESTART_SETTLE_MS).await;
+        drop(capture);
+    });
+}
+
 // ═══════════ 五期 C8：启动链（一次手势完成整链，返回值必被消费） ═══════════
 
 /// 启动链终态。
@@ -1009,9 +1045,9 @@ async fn run_start_chain(
             }
             dc_ticker.set(true);
             dc_bus.write().stop_capture();
-            if let Some(capture) = dc_mic.write().as_mut() {
-                capture.stop_recorder();
-            }
+            // F1：被动断线同样走统一收口（停采集器 → 等尾片 settle → 释放轨道）
+            let capture = dc_mic.write().take();
+            release_mic_after_tail(capture);
             dc_ws_router.set(None);
             dc_badge.write().mark_hang_up("连接已断开");
             // R9-2：从未 OPEN 的握手失败，on_error 已写好「登录过期」具体文案，
@@ -1262,12 +1298,18 @@ pub fn VoicePanel(
     {
         let mut dialer = dialer;
         let mut ws = ws;
+        let mut mic_unmount = mic;
         let unmount_agent = agent_id.clone();
         // P0-5：Dialing 期卸载 —— 拨号请求还在飞（`http_call_start` 的落地任务
         // 是 detached 的，卸载后仍会跑完）；这里打「放弃」标，成功落地时由落地侧
         // 补发 `/call/end`（失败落地不补，见 `DialFlight::land_err`）。
         let dial_flight_unmount = std::rc::Rc::clone(&dial_flight);
         use_drop(move || {
+            // F1：卸载 = 挂断 —— 麦克风必须无条件收（不管有没有拨号成功：采着音没接通
+            // 就退出同样要释放轨道）。放在拨号判据的早退**之前**，否则「刚进通话场景
+            // 就退出」会把麦克风留在常亮。
+            let capture = mic_unmount.write().take();
+            release_mic_after_tail(capture);
             // P0-5：Dialing 期卸载 → `abandon()` 打「放弃」标（Pending：等落地侧补发）；
             // `Now` = 结果已成功落地但链路还没消费 → 现在就补发（与 Connected 的挂断
             // 走同一个 spawn_local 出口）。
@@ -1333,18 +1375,11 @@ pub fn VoicePanel(
                 }
             }
             bus.write().stop_capture();
-            // 显式停采集器：只 drop `MicCapture` 依赖 Drop 顺序，而 `MediaRecorder`
-            // 自己不 stop 时浏览器可能继续吐分片（上行通道已开）⇒ 停止后仍发请求。
-            if let Some(capture) = mic.write().as_mut() {
-                // `stream()` 读的是底层 MediaStream：停止前确认它仍 active，
-                // 才能区分「用户点了停止」与「浏览器已经把流掐了」（如系统级权限回收）。
-                let still_active = capture.stream().active();
-                if still_active {
-                    capture.stop_recorder();
-                } else {
-                    tracing::warn!("停止语音时 MediaStream 已非 active（可能被浏览器回收）");
-                }
-            }
+            // F1：停止语音 = 收麦克风。take 出 capture 交给统一收口（停采集器 →
+            // 等尾片 settle → drop → 停轨），三条收尾路径（stop_all / on_ws_close /
+            // use_drop）共用同一份，不再各自只 stop_recorder 或只 `mic.set(None)`。
+            let capture = mic.write().take();
+            release_mic_after_tail(capture);
             // 编排层同步作废这一轮（`clear` 同时复位 `stream_ended`）：
             // 只清播放器队列而留着「流已结束」的标记，会让 UI 误报「播完了」。
             let dropped_in_driver = driver_signal.write().clear();
@@ -1359,8 +1394,10 @@ pub fn VoicePanel(
                 shared.borrow_mut().clear();
                 tracing::debug!(was_idle, "语音停止：已清空播放队列");
             }
-            // MicCapture drop 会释放 MediaStream（浏览器随后关闭麦克风指示灯）
-            mic.set(None);
+            // 麦克风已由上面的 `release_mic_after_tail` 收口：真正停轨发生在
+            // `MicCapture::drop` → `release_tracks()` → `stop_stream_tracks` 里
+            // （浏览器据此关闭麦克风指示灯）。只把 Signal 置 `None` 是不够的——
+            // 那仅释放 Rust 句柄，JS 侧仍被持有的 track 不会自己 stop。
         }));
 
     // ── 五期 C8：启动链抽成独立函数 + 面板本地控制态 ──
@@ -2533,6 +2570,78 @@ mod tests {
         assert!(
             !prod.contains("检测到声音就停播"),
             "A19：不得新增「检测到声音就停播」"
+        );
+    }
+
+    /// F1/F2：三条收尾路径（stop_all / on_ws_close / use_drop）统一走
+    /// `release_mic_after_tail`：停采集器 → 等尾片 settle（RESTART_SETTLE_MS）→
+    /// drop（`MicCapture::drop` → `release_tracks` → `stop_stream_tracks`）。
+    ///
+    /// 断的是三件具体的事：① 停轨不早于尾片 settle（否则用户最后一句话被截断）；
+    /// ② 三条路径都真的走到统一收口（不是只有 `mic.set(None)`）；
+    /// ③ 那句错的「MicCapture drop 会释放 MediaStream」注释不再存在。
+    #[test]
+    fn f1_three_finish_paths_release_mic_after_tail_settle() {
+        let src = include_str!("mod.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or("");
+
+        let fn_at = prod
+            .find("fn release_mic_after_tail(")
+            .expect("必须存在统一收口函数 release_mic_after_tail");
+        let fn_block = prod
+            .get(fn_at..(fn_at + 1_400).min(prod.len()))
+            .unwrap_or(prod);
+        // 顺序：stop_recorder（触发尾片）→ settle → drop（drop 才停轨）
+        let stop_at = fn_block
+            .find("capture.stop_recorder()")
+            .expect("统一收口里必须 stop_recorder()（触发补发尾片）");
+        let settle_at = fn_block
+            .find("TimeoutFuture::new(RESTART_SETTLE_MS).await")
+            .expect("统一收口里必须等 RESTART_SETTLE_MS 的 settle（与 vad_end 同款）");
+        let drop_at = fn_block
+            .find("drop(capture)")
+            .expect("settle 之后必须 drop(capture) 触发 MicCapture::drop → 停轨");
+        assert!(
+            stop_at < settle_at && settle_at < drop_at,
+            "顺序必须是 stop_recorder → 等 settle → drop；早于 settle 停轨会截断尾片"
+        );
+
+        // 三条收尾路径各调一次（合计恰好 3 处调用点）
+        assert_eq!(
+            prod.matches("release_mic_after_tail(capture)").count(),
+            3,
+            "stop_all / on_ws_close / use_drop 三条收尾路径必须各走一次统一收口"
+        );
+
+        // use_drop：收麦克风必须在挂断判据早退之前（未接通就退出也要停轨）
+        let ud_at = prod
+            .find("use_drop(move || {")
+            .expect("use_drop 收尾路径必须在场");
+        // 窗口 3000 字节：锚点到早退判据之间夹着中文注释块（中文 3 字节/字，
+        // 窗口不够就加宽，不许靠删注释迁就断言）
+        let ud_block = prod
+            .get(ud_at..(ud_at + 3_000).min(prod.len()))
+            .unwrap_or(prod);
+        let rel_at = ud_block
+            .find("release_mic_after_tail(capture)")
+            .expect("use_drop 必须走统一收口收麦克风");
+        let early_at = ud_block
+            .find("if !dialer.write().begin_hang_up() && !abandoned_now {")
+            .expect("use_drop 的挂断判据早退必须在场");
+        assert!(
+            rel_at < early_at,
+            "use_drop 收麦克风必须放在挂断判据早退之前（拨号中/未接通退出同样要停轨）"
+        );
+
+        // 错注释与只 set(None) 的旧写法都不许再出现
+        assert!(
+            !prod.contains("MicCapture drop 会释放 MediaStream"),
+            "stop_all 那句错注释（drop 就释放 MediaStream）必须改对"
+        );
+        // 断言的是「代码形态」（带分号）：注释里提到 `mic.set(None)` 做对比是允许的
+        assert!(
+            !prod.contains("mic.set(None);"),
+            "不得只靠 mic.set(None) 收尾——必须经 release_mic_after_tail 真正停轨"
         );
     }
 }

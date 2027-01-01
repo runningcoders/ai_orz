@@ -450,6 +450,8 @@ pub struct MicCapture {
     ondata: Option<Closure<dyn FnMut(web_sys::BlobEvent)>>,
     /// 段号：每次 `start_recorder` 自增。两段字节交错时，日志里的段号能看出来。
     segment: u32,
+    /// 轨道是否已 stop（幂等闸：`release_tracks` 与 `Drop` 可能先后各调一次）
+    tracks_released: bool,
     /// 必须持有：一旦 drop，`create_media_stream_source` 建立的连接会被回收
     _source: MediaStreamAudioSourceNode,
 }
@@ -503,6 +505,7 @@ impl MicCapture {
             recorder: None,
             ondata: None,
             segment: 0,
+            tracks_released: false,
             _source: source,
         })
     }
@@ -655,6 +658,30 @@ impl MicCapture {
     /// 底层流（调试 / 后续接 AEC 时用）
     pub fn stream(&self) -> &MediaStream {
         &self.stream
+    }
+
+    /// 停掉流里的全部音频轨（释放麦克风占用与浏览器录音指示）。**幂等**：已释放过是 no-op。
+    ///
+    /// ⚠️ 调用时序（F1/F2）：`stop_recorder()` 会补发一片尾片（R10-2），那片属于
+    /// 正在结束的那一段，必须等它经 `on_slice` 推完**之后**才调这里 —— 立刻停轨
+    /// 会让轨道 `ended`，尾片可能被截断。收口顺序见 `mod.rs::release_mic_after_tail`。
+    pub fn release_tracks(&mut self) {
+        if self.tracks_released {
+            return;
+        }
+        self.tracks_released = true;
+        stop_stream_tracks(&self.stream);
+        tracing::debug!(
+            segment = self.segment,
+            "麦克风轨道已 stop（释放浏览器录音指示）"
+        );
+    }
+}
+
+impl Drop for MicCapture {
+    fn drop(&mut self) {
+        // 兜底：任何路径丢弃 `MicCapture` 都释放轨道（此前没有 Drop ⇒ 挂断后指示灯常亮）
+        self.release_tracks();
     }
 }
 
@@ -838,6 +865,51 @@ mod tests {
         assert!(
             prod.contains("!self.queue.is_empty() || self.live.get() > 0"),
             "is_playing 必须以真实在播计数为准（最后一块出队后仍在响）"
+        );
+    }
+
+    /// F1：`MicCapture` 必须有停轨出口 —— `impl Drop` 兜底 + 显式 `release_tracks()`，
+    /// 内部复用既有 `stop_stream_tracks(&self.stream)`，并有 `tracks_released` 幂等闸。
+    /// 断的是「挂断后麦克风轨道真的被 stop」的结构前提（此前结构体连 Drop 都没有）。
+    #[test]
+    fn f1_mic_capture_releases_tracks_via_drop_and_release() {
+        let prod = include_str!("runtime.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or("");
+        assert!(
+            prod.contains("impl Drop for MicCapture"),
+            "MicCapture 必须有 impl Drop 兜底释放麦克风轨道"
+        );
+        let drop_at = prod.find("impl Drop for MicCapture").expect("上面已断言");
+        let drop_block = prod
+            .get(drop_at..(drop_at + 300).min(prod.len()))
+            .unwrap_or(prod);
+        assert!(
+            drop_block.contains("self.release_tracks()"),
+            "Drop 必须走 release_tracks()（同一份停轨实现 + 幂等闸）"
+        );
+        assert!(
+            prod.contains("pub fn release_tracks(&mut self)"),
+            "MicCapture 必须有显式停轨出口 release_tracks()"
+        );
+        let rel_at = prod
+            .find("pub fn release_tracks(&mut self)")
+            .expect("上面已断言");
+        let rel_block = prod
+            .get(rel_at..(rel_at + 500).min(prod.len()))
+            .unwrap_or(prod);
+        assert!(
+            rel_block.contains("stop_stream_tracks(&self.stream)"),
+            "release_tracks 必须复用既有 stop_stream_tracks(&self.stream)（不另写一份停轨遍历）"
+        );
+        assert!(
+            rel_block.contains("self.tracks_released") && rel_block.contains("return"),
+            "release_tracks 必须有 tracks_released 幂等闸（重复调用不 panic）"
+        );
+        assert!(
+            prod.contains("tracks_released: false"),
+            "start() 构造的 MicCapture 必须把 tracks_released 初始化为 false"
         );
     }
 }

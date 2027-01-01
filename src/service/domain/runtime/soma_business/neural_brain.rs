@@ -126,8 +126,7 @@ impl ThinkBrain for NeuralBrain {
         driver.abort();
         match outcome {
             Some(Ok(result)) => Ok(result),
-            Some(Err(NeuralFailure::Cancelled)) => Err(ThinkError::Cancelled),
-            Some(Err(failure)) => Err(ThinkError::Failed(failure.to_string())),
+            Some(Err(failure)) => Err(classify_failure(&failure)),
             None => Err(ThinkError::Failed("神经通路未返回终态".to_string())),
         }
     }
@@ -136,3 +135,27 @@ impl ThinkBrain for NeuralBrain {
 #[cfg(test)]
 #[path = "neural_brain_tests.rs"]
 mod tests;
+
+/// 把神经通路的失败分类映射成思考契约的失败分类（**保留可重试位**）
+///
+/// 映射表（与验收判据 R1 两侧一致）：
+/// - `Cancelled` → [`ThinkError::Cancelled`]（语义不变）
+/// - `Timeout(_)` → [`ThinkError::Transient`]（空闲超时 = 瞬时，可重试）
+/// - `Truncated(_)` → [`ThinkError::Failed`]（流截断 / max_tokens 截断：重试不会变好）
+/// - `Error(e)` → 带传输层瞬态标记（`transport_error` 打的 `extra["transient"]`）→
+///   `Transient`；其余（鉴权 / 400 / 内容过滤 / 限流 / 5xx）→ `Failed`
+fn classify_failure(failure: &NeuralFailure) -> ThinkError {
+    let reason = failure.to_string();
+    match failure {
+        NeuralFailure::Cancelled => ThinkError::Cancelled,
+        NeuralFailure::Timeout(_) => ThinkError::Transient(reason),
+        NeuralFailure::Truncated(_) => ThinkError::Failed(reason),
+        NeuralFailure::Error(e) => {
+            if crate::pkg::provider::is_transient_error(e) {
+                ThinkError::Transient(reason)
+            } else {
+                ThinkError::Failed(reason)
+            }
+        }
+    }
+}

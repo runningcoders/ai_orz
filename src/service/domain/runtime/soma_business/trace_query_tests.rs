@@ -355,3 +355,111 @@ fn malformed_string_arguments_degrade_to_raw_without_panic() {
     assert_eq!(tool.intent, None, "解析失败不得误读 intent");
     assert_eq!(tool.arguments, raw, "解析失败应退化保留原文");
 }
+
+/// A5 回归：同名 Run 的事件被大小分片切开后，必须仍聚合正确。
+///
+/// 字典序 `files.sort()` 会把 `20270101-002.jsonl` 排到 `20270101.jsonl` **之前**
+/// （`'-'` 0x2D < `'.'` 0x2E），而 `RunAcc::apply` 依赖「行序即事件序」——读乱后
+/// 轮次会被倒序、`run_started` 也可能晚于 `run_finished`。这里把同一 Run 的事件
+/// 切到两个分片里（首片 run_started + 第 1 轮，次片第 2 轮 + run_finished），
+/// 断言聚合结果与「同一文件里按序写」完全一致。
+#[test]
+fn aggregates_same_run_across_shards_in_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let rows = sample_rows();
+    // 切点：首片只放 run_started + 第一轮（2 条），其余进 -002
+    let (head, tail) = rows.split_at(2);
+
+    write_lines(dir.path(), "agent-a", "20270101.jsonl", head);
+    write_lines(dir.path(), "agent-a", "20270101-002.jsonl", tail);
+
+    let page = query_at(dir.path(), &SomaTraceQuery::default()).unwrap();
+    assert_eq!(page.total, 1, "同一 run_id 跨分片必须合并成一条");
+    let item = &page.items[0];
+    assert_eq!(item.run_id, "run-1");
+    assert_eq!(item.started_at, 1000, "run_started 必须从首片读到");
+    assert!(item.finished, "run_finished 在次片，仍应判定为已结束");
+    assert_eq!(item.end.as_deref(), Some("completed"));
+    assert_eq!(item.duration_ms, Some(400));
+
+    // 轮次顺序必须按事件序（字典序会让次片的第 2 轮跑到前面）
+    assert_eq!(item.rounds.len(), 2, "两片各 1 轮，必须都聚合进来");
+    assert_eq!(
+        item.rounds[0].round, 1,
+        "首轮必须来自首片（字典序会把 -002 排前面导致读乱）"
+    );
+    assert_eq!(item.rounds[0].assistant_text.as_deref(), Some("我查一下"));
+    assert_eq!(item.rounds[0].tool_calls.len(), 1, "工具调用挂到第 1 轮");
+    assert_eq!(item.rounds[1].round, 2, "次轮的轮次号必须接在后面");
+    assert_eq!(item.rounds[1].assistant_text.as_deref(), Some("答案在这里"));
+    // 与「同一文件按序写」的既有基线完全一致（rounds 的内容不因分片漂移）
+    assert_eq!(item.final_reply.as_deref(), Some("答案在这里"));
+}
+
+/// A5 回归：多天 + 多分片混在一起时，排序键必须是 (日期, 分片序号)，
+/// 而不是字典序（`-002` 不能跑到同一天主文件前面，也不能跑到别的天前面）。
+#[test]
+fn sharded_files_are_scanned_by_date_then_shard_sequence() {
+    let dir = tempfile::tempdir().unwrap();
+    let date_only = json!({
+        "ts": 3000, "kind": "soma_event", "event": "run_started",
+        "agent_id": "agent-a", "run_id": "run-2", "scene": "awaken", "lane": "think",
+    });
+    write_lines(
+        dir.path(),
+        "agent-a",
+        "20261231.jsonl",
+        std::slice::from_ref(&date_only),
+    );
+    let day1_head = json!({
+        "ts": 1000, "kind": "soma_event", "event": "run_started",
+        "agent_id": "agent-a", "run_id": "run-1", "scene": "awaken", "lane": "think",
+    });
+    let day1_tail = json!({
+        "ts": 1400, "kind": "soma_event", "event": "run_finished",
+        "agent_id": "agent-a", "run_id": "run-1", "scene": "awaken", "lane": "think",
+        "end": "completed",
+    });
+    write_lines(dir.path(), "agent-a", "20270101.jsonl", &[day1_head]);
+    write_lines(dir.path(), "agent-a", "20270101-002.jsonl", &[day1_tail]);
+
+    let page = query_at(dir.path(), &SomaTraceQuery::default()).unwrap();
+    assert_eq!(page.total, 2, "两个 run：一个跨分片、一个单文件");
+    // 结果按 started_at 倒序（最新在前）：run-1(1000) 早于 run-2(3000)
+    let ids: Vec<&str> = page.items.iter().map(|i| i.run_id.as_str()).collect();
+    assert_eq!(ids, vec!["run-2", "run-1"]);
+    let run1 = &page.items[1];
+    assert!(
+        run1.finished,
+        "run-1 的 run_finished 在 -002 分片里，必须聚合到"
+    );
+    assert_eq!(run1.duration_ms, Some(400));
+}
+
+/// 排序键本身（纯单元）：字典序会把 `-002` 排到主文件前，本函数必须纠正。
+#[test]
+fn sort_key_puts_main_file_before_its_shards() {
+    let mut files = vec![
+        PathBuf::from("/t/20270101-002.jsonl"),
+        PathBuf::from("/t/20270101.jsonl"),
+        PathBuf::from("/t/20261231.jsonl"),
+        PathBuf::from("/t/20270101-010.jsonl"),
+        PathBuf::from("/t/20270101-003.jsonl"),
+    ];
+    sort_trace_files(&mut files);
+    let names: Vec<String> = files
+        .iter()
+        .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            "20261231.jsonl",
+            "20270101.jsonl",
+            "20270101-002.jsonl",
+            "20270101-003.jsonl",
+            "20270101-010.jsonl",
+        ],
+        "必须按 (日期, 分片序号) 排序，且数字序号按数值比较（010 在 003 之后）"
+    );
+}

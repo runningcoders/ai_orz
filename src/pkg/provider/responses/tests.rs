@@ -625,6 +625,11 @@ async fn stream_without_terminal_event_fails() {
         .await
         .expect_err("连接中途断开必须显式失败");
     assert!(format!("{e}").contains("terminal"), "错误需说明缺终态：{e}");
+    // 缺口态＝中途断流：打 transient 标（可同轮重试），ErrorCode 仍是 Internal
+    assert!(
+        crate::pkg::provider::is_transient_error(&e),
+        "responses mid-stream cut must be marked transient: {e}"
+    );
 }
 
 #[tokio::test]

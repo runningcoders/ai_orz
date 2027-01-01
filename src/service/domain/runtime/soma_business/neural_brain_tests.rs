@@ -14,6 +14,12 @@ enum Reply {
     ToolCallReadyThenToolCall(crate::models::cortex_types::ToolCallRequest),
     WaitCancel,
     Timeout,
+    /// 流截断（`NeuralFailure::Truncated`）—— 不可重试
+    Truncated,
+    /// 带传输层瞬态标记的错误（`transport_error` 产物）—— 可重试
+    ErrorTransient,
+    /// 不带瞬态标记的错误（鉴权 / 400 类）—— 不可重试
+    ErrorPermanent,
 }
 
 type SeenStart = Arc<Mutex<Option<(Vec<ChatMessage>, Vec<ToolDescriptor>)>>>;
@@ -64,6 +70,26 @@ impl BrainChannel for FakeChannel {
                         provider_id: Some("prov_1".into()),
                         model: Some("gpt-4o".into()),
                     },
+                )));
+            }
+            Reply::Truncated => {
+                signal_tx.emit_terminal(NeuralSignal::Failed(NeuralFailure::Truncated(
+                    "流未留下终止证据".into(),
+                )));
+            }
+            Reply::ErrorTransient => {
+                signal_tx.emit_terminal(NeuralSignal::Failed(NeuralFailure::Error(
+                    std::sync::Arc::new(crate::pkg::provider::mark_transient(
+                        common::error::Error::internal("responses request failed (send): EOF"),
+                    )),
+                )));
+            }
+            Reply::ErrorPermanent => {
+                signal_tx.emit_terminal(NeuralSignal::Failed(NeuralFailure::Error(
+                    std::sync::Arc::new(common::error::Error::new(
+                        common::error::ErrorCode::ModelAuth,
+                        "responses failed (401): invalid api key",
+                    )),
                 )));
             }
         }
@@ -158,7 +184,100 @@ async fn failed_terminal_maps_to_failed_error() {
     let result = brain
         .stream(&run, request(), &noop, CancelToken::new())
         .await;
-    assert!(matches!(result, Err(ThinkError::Failed(reason)) if reason.contains("超时")));
+    // 空闲超时 = 瞬时故障 ⇒ Transient（判据 R1：超时可重试）
+    assert!(
+        matches!(&result, Err(ThinkError::Transient(reason)) if reason.contains("超时")),
+        "超时应映射为 Transient：{result:?}"
+    );
+    assert!(result.err().is_some_and(|e| e.is_retryable()));
+}
+
+/// R1 分类矩阵：Truncated / 鉴权 → 不可重试；带瞬态标记的传输错 → 可重试
+#[tokio::test]
+async fn failure_classification_matrix_preserves_retryable_bit() {
+    let run = SomaRun::new("agent-1", "awaken", test_ctx().await);
+    let noop = |_: ThinkStreamEvent| {};
+
+    // Truncated → Failed（不可重试）
+    let brain = NeuralBrain::new(Arc::new(FakeChannel {
+        reply: Reply::Truncated,
+        started: Arc::new(Notify::new()),
+        seen: Arc::new(Mutex::new(None)),
+    }));
+    let r = brain
+        .stream(&run, request(), &noop, CancelToken::new())
+        .await;
+    assert!(
+        matches!(&r, Err(ThinkError::Failed(_))),
+        "Truncated 应为 Failed：{r:?}"
+    );
+    assert!(!r.err().is_some_and(|e| e.is_retryable()));
+
+    // 鉴权错误（无瞬态标记）→ Failed（不可重试）
+    let brain = NeuralBrain::new(Arc::new(FakeChannel {
+        reply: Reply::ErrorPermanent,
+        started: Arc::new(Notify::new()),
+        seen: Arc::new(Mutex::new(None)),
+    }));
+    let r = brain
+        .stream(&run, request(), &noop, CancelToken::new())
+        .await;
+    assert!(
+        matches!(&r, Err(ThinkError::Failed(_))),
+        "鉴权错误应为 Failed：{r:?}"
+    );
+    assert!(!r.err().is_some_and(|e| e.is_retryable()));
+
+    // 带 transient 标记的传输错误 → Transient（可重试）
+    let brain = NeuralBrain::new(Arc::new(FakeChannel {
+        reply: Reply::ErrorTransient,
+        started: Arc::new(Notify::new()),
+        seen: Arc::new(Mutex::new(None)),
+    }));
+    let r = brain
+        .stream(&run, request(), &noop, CancelToken::new())
+        .await;
+    assert!(
+        matches!(&r, Err(ThinkError::Transient(_))),
+        "带瞬态标的传输错应为 Transient：{r:?}"
+    );
+    assert!(r.err().is_some_and(|e| e.is_retryable()));
+}
+
+/// R1：`transport_error` 的产物仍保留 `ErrorCode::Internal` 语义，但带 transient 标记
+#[test]
+fn transport_error_marks_transient_without_changing_code() {
+    use crate::pkg::http::HttpClientOptions;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    let e = rt.block_on(async {
+        let client = HttpClientOptions::new()
+            .no_proxy()
+            .timeout_ms(2_000)
+            .build()
+            .expect("client");
+        client
+            .post("http://127.0.0.1:1/chat/completions")
+            .send()
+            .await
+            .expect_err("connect refused")
+    });
+    let err = crate::pkg::provider::openai::transport_error("chat completions", e);
+    assert_eq!(
+        err.code,
+        common::error::ErrorCode::Internal,
+        "ErrorCode 不变"
+    );
+    assert!(
+        crate::pkg::provider::is_transient_error(&err),
+        "传输错应带 transient 标记"
+    );
+    assert!(
+        !err.is_retryable(),
+        "is_retryable()（nack 通道口径）不受影响，仍不认 Internal"
+    );
 }
 
 /// ToolCallReady 信号必须被转成 `ThinkStreamEvent::ToolCallReady` 回调（不再被吞）

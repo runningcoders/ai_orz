@@ -108,10 +108,11 @@ pub(super) async fn think_fast(
     log_debug!(
         ctx,
         "cerebellum_think_fast",
-        "POST {} model={} questions={}",
+        "POST {} model={} questions={} bypass_system_proxy={}",
         url,
         body.model,
-        body.questions.len()
+        body.questions.len(),
+        crate::pkg::http::presets::model_no_proxy_enabled()
     );
 
     let resp = client
@@ -188,10 +189,10 @@ fn transport_error(kind: &str, e: reqwest::Error) -> Error {
     } else {
         root
     };
-    err!(
+    super::mark_transient(err!(
         Internal,
         "{kind} request failed ({tag}): {e}; root cause: {root}"
-    )
+    ))
 }
 
 /// 沿 error source 链走到最底层，取根因文本
