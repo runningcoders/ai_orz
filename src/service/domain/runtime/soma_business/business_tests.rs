@@ -420,11 +420,16 @@ async fn voice_turn_committed_without_active_call_converges_without_self_loop() 
     // 给足时间让 re-submit 链跑完：若存在自激，woken 会疯涨（修前实测上千）
     tokio::time::sleep(Duration::from_millis(200)).await;
     let stats = sys.stats();
-    assert!(
-        stats.woken <= 3,
-        "Run 数必须有界（有限步收敛）：woken={} runs_finished={}",
-        stats.woken,
-        stats.runs_finished
+    // 收紧到「源头切断」而非「被止损兜住」：空会话自己排空收件箱 ⇒ 不会有可重投的信号，
+    // 因此既不该多开 Run，也不该触发框架止损（否则测的是 A2 兜底、不是 ear 的修复）。
+    assert_eq!(
+        stats.woken, 1,
+        "源头切断：只应开 1 个 Run（空会话排空后不再重投）：woken={} runs_finished={}",
+        stats.woken, stats.runs_finished
+    );
+    assert_eq!(
+        stats.resubmit_aborted, 0,
+        "耳空会话应在源头收敛，不应依赖框架止损兜底"
     );
     assert!(!sys.is_active(Lane::Voice), "收敛后不应仍有活跃 Voice Run");
     sys.shutdown();

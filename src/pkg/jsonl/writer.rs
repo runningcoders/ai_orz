@@ -5,7 +5,7 @@
 //!
 //! 两种追加语义（按需选择）：
 //! - `append`：写完返回 (日期, 行号)，代价是先数一遍当日行数 —— 只在需要行号定位时用。
-//! - `append_no_position`：只返回日期，O(1) 追加 —— 按业务键检索的流水/审计场景用。
+//! - `append_no_position`：返回分片键（`YYYYMMDD` 或 `YYYYMMDD-NNN`），O(1) 追加 —— 按业务键检索的流水/审计场景用。
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, Write};
@@ -215,7 +215,8 @@ impl DailyJsonlWriter {
         Ok(lines)
     }
 
-    /// Serialize entries and append them, one per line, in a single open/flush
+    /// 不加锁的写盘内核。仅供已持有 `APPEND_LOCK` 的调用方使用（如
+    /// [`Self::append_with_index`] / [`Self::append_no_position`]），避免 Mutex 重入死锁。
     ///
     /// 【不变量】「一条记录 = 一次 `write`」。`writeln!(file, "{json}")` 会把 JSON
     /// 载荷与结尾换行拆成**两次** `write` 系统调用；多个写入方并发追加同一文件时，
@@ -226,15 +227,6 @@ impl DailyJsonlWriter {
     ///
     /// `APPEND_LOCK` 是兜底：万一内核返回短写（`write_all` 需要拆成多次系统调用），
     /// 进程内串行化仍能保证行完整；跨进程则依赖上面的单次 `write` 原子性。
-    fn write_lines<T: Serialize>(&self, path: &Path, entries: &[T]) -> Result<()> {
-        let _guard = APPEND_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        self.write_lines_inner(path, entries)
-    }
-
-    /// 不加锁的写盘内核。仅供已持有 `APPEND_LOCK` 的调用方使用（如
-    /// [`Self::append_with_index`]），避免 Mutex 重入死锁。
     fn write_lines_inner<T: Serialize>(&self, path: &Path, entries: &[T]) -> Result<()> {
         // Open file in append mode, create if it doesn't exist
         let mut file = OpenOptions::new().create(true).append(true).open(path)?;
@@ -274,17 +266,24 @@ impl DailyJsonlWriter {
 
     /// Append an entry **without** computing its line number.
     ///
-    /// 只返回日期。不读既有文件、不数行，写入成本恒为 O(1) 且与当日累计行数无关
-    /// —— 拉平后的 call trace、审计流水这类「只追加、按业务键（`call_id` 等）检索」
-    /// 的场景应当走这里；`append` 的行号对它们毫无用处，却会让每条记录都重扫一遍
-    /// 当日文件。
+    /// 返回本次写入的分片键（`YYYYMMDD`，`MaxBytes` 滚动后为 `YYYYMMDD-NNN`）。
+    /// 不读既有文件、不数行，写入成本恒为 O(1) 且与当日累计行数无关 —— 拉平后的
+    /// call trace、审计流水、soma 轨迹这类「只追加、按业务键检索」的场景应当走这里；
+    /// `append` 的行号对它们毫无用处，却会让每条记录都重扫一遍当日文件。
+    ///
+    /// 分片必须与写入在同一把 `APPEND_LOCK` 临界区内完成（同 `append_with_index`）：
+    /// 若先算 shard 再另起锁写入，并发时两个线程会同时认定「当前分片已满」而写进
+    /// 同一个新分片。
     ///
     /// 注意：本方法不产出行号，因此不要在需要 `read_line` 定位的写入路径上使用。
     pub fn append_no_position<T: Serialize>(&self, entry: &T) -> Result<String> {
-        let date = self.current_date_path();
-        let path = self.file_path_for_date(&date);
-        self.write_lines(&path, std::slice::from_ref(entry))?;
-        Ok(date)
+        let _guard = APPEND_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let shard = self.resolve_shard()?;
+        let path = self.file_path_for_date(&shard);
+        self.write_lines_inner(&path, std::slice::from_ref(entry))?;
+        Ok(shard)
     }
 
     /// Append a batch of entries with a **single** line count.
