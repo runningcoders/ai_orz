@@ -665,6 +665,30 @@ async fn consume_downlink(
     );
 }
 
+/// 视觉下行帧消费（v2.1 §10）：判 `ORZV` 魔数 + kind，**v1 不出图**。
+///
+/// 解析走纯逻辑 [`vision::parse_downlink`]（host 单测覆盖同一份代码）：
+/// - `Cloud`（0x01 云端画面）→ 计数（**预留**：不实现出图）；
+/// - `UnknownKind` / `Malformed`（长度 < 5 / 魔数不符）→ 丢弃 + 计数，**不 panic**。
+///
+/// 与音频上行完全无关：视觉走二进制帧的上行侧在 [`run_vision_pump`]，
+/// 本函数只消费**下行**（服务端今天为零调用，通道先接好）。
+async fn consume_downlink_binary(
+    mut receiver: futures_channel::mpsc::UnboundedReceiver<Vec<u8>>,
+) -> vision::DownlinkStats {
+    let mut stats = vision::DownlinkStats::default();
+    while let Ok(bytes) = receiver.recv().await {
+        stats.record(vision::parse_downlink(&bytes));
+    }
+    tracing::debug!(
+        cloud = stats.cloud_frames,
+        unknown = stats.unknown_kind,
+        malformed = stats.malformed,
+        "视觉下行帧消费结束（ORZV 解析；v1 只计数、不出图）"
+    );
+    stats
+}
+
 /// 上行路由的具体 socket 类型：浏览器档是真 `WebSocket`，其余档是 `NullSocket`
 /// （不建连、但类型一致，所以上层代码只有一套）。
 #[cfg(target_arch = "wasm32")]
@@ -679,6 +703,8 @@ type WsRouter = call::UplinkRouter<call::NullSocket>;
 type CallWsHandles = (
     std::rc::Rc<std::cell::RefCell<WsRouter>>,
     futures_channel::mpsc::UnboundedReceiver<String>,
+    // 下行二进制帧（ORZV 视觉帧，v2.1 §10）：与文本帧同一条 onmessage 分流
+    futures_channel::mpsc::UnboundedReceiver<Vec<u8>>,
 );
 
 /// 建立通话 WS 并就绪上行路由。
@@ -720,6 +746,7 @@ fn connect_call_ws(
             Some((
                 std::rc::Rc::new(std::cell::RefCell::new(call::UplinkRouter::new(sink))),
                 opened.receiver,
+                opened.binary_receiver,
             ))
         }
         Err(e) => {
@@ -886,13 +913,124 @@ fn release_vision(
     mut vision: Signal<Option<runtime::VisionCapture>>,
     mut controls: Signal<call::CallControls>,
     mut machine: Signal<capture::CaptureMachine>,
+    mut pump: Signal<Option<std::rc::Rc<std::cell::RefCell<vision::FrameScheduler>>>>,
 ) {
+    // 同帧停抽帧（幂等）：take 出调度器 → stop；抽帧循环下一拍见 !is_running 自断。
+    // 与视轨释放同一同步块：挂断 / 点关闭 / track.onended 三条路径都走这里。
+    if let Some(scheduler) = pump.write().take() {
+        scheduler.borrow_mut().stop();
+    }
     machine.write().on_stopped();
     if let Some(mut v) = vision.write().take() {
         v.release_tracks();
     }
     controls.write().set_camera_on(false);
     controls.write().set_screen_on(false);
+}
+
+/// 视觉抽帧上行循环（浏览器落点）：到期 → 抽一帧 JPEG → 拼 `[ORZV][kind]` → 走
+/// `UplinkRouter::push_vision_frame`（同一条 `send_binary` 出口）。
+///
+/// 节拍由纯逻辑 [`vision::FrameScheduler`] 决定（默认 3s/帧、一处可调）；
+/// 停止由 [`release_vision`] 调 `scheduler.stop()` 同帧生效（循环下一拍见
+/// `!is_running` 或换代即退出，不重复抽帧）。
+///
+/// - 摄像头与屏幕**同一路**：只有 `kind`（0x02 / 0x03）随活跃源变；
+/// - 没有通话 WS（`ws_router` 为空）时**不抽帧**（无出口可发，空抽是浪费）；
+/// - `grab_jpeg` 返回 `None`（视频未出帧 / 上一拍在飞）→ 本拍跳过。
+fn spawn_vision_pump(
+    vision: Signal<Option<runtime::VisionCapture>>,
+    mut pump: Signal<Option<std::rc::Rc<std::cell::RefCell<vision::FrameScheduler>>>>,
+    ws_router: Signal<Option<std::rc::Rc<std::cell::RefCell<WsRouter>>>>,
+    capture_machine: Signal<capture::CaptureMachine>,
+) {
+    let scheduler = std::rc::Rc::new(std::cell::RefCell::new(vision::FrameScheduler::new(
+        vision::DEFAULT_VISION_POLICY,
+    )));
+    scheduler.borrow_mut().start(js_sys::Date::now() as u64);
+    let generation = scheduler.borrow().generation();
+    pump.set(Some(std::rc::Rc::clone(&scheduler)));
+    tracing::info!(
+        interval_ms = scheduler.borrow().interval_ms(),
+        "视觉抽帧节拍启动（默认 3s/帧）"
+    );
+    wasm_bindgen_futures::spawn_local(async move {
+        let mut frame_pump: Option<runtime::VisionFramePump> = None;
+        loop {
+            gloo_timers::future::TimeoutFuture::new(vision::SCHEDULER_TICK_MS).await;
+            // 停 / 换代 → 本循环退出（同帧停抽帧：stop() 已由 release_vision 做过）
+            let alive = scheduler
+                .try_borrow()
+                .map(|s| s.is_running() && s.generation() == generation)
+                .unwrap_or(false);
+            if !alive {
+                break;
+            }
+            // 活跃源（摄像头 / 屏幕；None = 没在采）
+            let active = capture_machine.try_read().ok().and_then(|m| m.active());
+            let due = {
+                let Ok(mut s) = scheduler.try_borrow_mut() else {
+                    continue;
+                };
+                vision::poll_due_frame(&mut s, js_sys::Date::now() as u64, active)
+            };
+            let Some(kind) = due else { continue };
+            let Some(source) = active else { continue };
+            // 没有通话 WS 出口不抽帧
+            let router = ws_router.try_read().ok().and_then(|r| r.clone());
+            let Some(router) = router else { continue };
+            if frame_pump.is_none() {
+                let stream = vision
+                    .try_read()
+                    .ok()
+                    .and_then(|v| v.as_ref().map(|vc| vc.stream().clone()));
+                let Some(stream) = stream else { continue };
+                match runtime::VisionFramePump::attach(&stream, source) {
+                    Ok(attached) => frame_pump = Some(attached),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "视觉抽帧器搭建失败，本拍跳过");
+                        continue;
+                    }
+                }
+            }
+            let Some(pump_ref) = frame_pump.as_ref() else {
+                continue;
+            };
+            let jpeg = match pump_ref.grab_jpeg().await {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => continue,
+                Err(e) => {
+                    tracing::warn!(error = %e, "视觉抽帧失败，本拍跳过");
+                    continue;
+                }
+            };
+            // 变化门控接口位（v2.2 §3：默认 None = 固定节拍全通；开 MAD 时在这挂）
+            let policy = scheduler
+                .try_borrow()
+                .map(|s| s.policy())
+                .unwrap_or(vision::DEFAULT_VISION_POLICY);
+            if !policy.gate_allows(&jpeg) {
+                continue;
+            }
+            if let Ok(mut r) = router.try_borrow_mut() {
+                match r.push_vision_frame(kind, &jpeg) {
+                    call::VisionUplinkOutcome::Sent { bytes } => tracing::info!(
+                        kind = kind.wire_byte(),
+                        source = pump_ref.source().label(),
+                        bytes,
+                        "[ORZV][0x{:02X}] 视觉帧已上行",
+                        kind.wire_byte()
+                    ),
+                    other => tracing::warn!(
+                        kind = kind.wire_byte(),
+                        outcome = ?other,
+                        "视觉帧未上行（丢弃计数）"
+                    ),
+                }
+            }
+        }
+        tracing::info!("视觉抽帧循环结束（已停止）");
+    });
 }
 
 // ═══════════ 五期 C8：启动链（一次手势完成整链，返回值必被消费） ═══════════
@@ -965,6 +1103,7 @@ async fn run_start_chain(
     mut player: Signal<Option<std::rc::Rc<std::cell::RefCell<runtime::Player>>>>,
     mut mic: Signal<Option<runtime::MicCapture>>,
     vision: Signal<Option<runtime::VisionCapture>>,
+    vision_pump: Signal<Option<std::rc::Rc<std::cell::RefCell<vision::FrameScheduler>>>>,
     capture_machine: Signal<capture::CaptureMachine>,
     vision_controls: Signal<call::CallControls>,
     mut running: Signal<bool>,
@@ -1135,6 +1274,7 @@ async fn run_start_chain(
         let mut dc_bus = bus;
         let mut dc_mic = mic;
         let dc_vision = vision;
+        let dc_vision_pump = vision_pump;
         let dc_vision_controls = vision_controls;
         let dc_capture_machine = capture_machine;
         let dc_ticker = std::rc::Rc::clone(&ticker_stop);
@@ -1159,8 +1299,13 @@ async fn run_start_chain(
             }
             dc_ticker.set(true);
             dc_bus.write().stop_capture();
-            // 视觉采集同帧停轨（先于麦克风 tail：tail 只管语音尾片，视觉没有尾片要等）
-            release_vision(dc_vision, dc_vision_controls, dc_capture_machine);
+            // 视觉同帧停轨（先于麦克风 tail）
+            release_vision(
+                dc_vision,
+                dc_vision_controls,
+                dc_capture_machine,
+                dc_vision_pump,
+            );
             // F1：被动断线同样走统一收口（停采集器 → 等尾片 settle → 释放轨道）
             let capture = dc_mic.write().take();
             release_mic_after_tail(capture);
@@ -1177,7 +1322,7 @@ async fn run_start_chain(
         });
 
         match connect_call_ws(&params, notice, ws, on_ws_close) {
-            Some((router, receiver)) => {
+            Some((router, receiver, binary_receiver)) => {
                 call_active = true;
                 ws_router.set(Some(std::rc::Rc::clone(&router)));
                 // 下行帧消费：`speech` → 播放（A6）；`transcript` → 只做字幕。
@@ -1191,6 +1336,10 @@ async fn run_start_chain(
                     subtitle,
                     std::rc::Rc::clone(&stream_ticker_stop),
                 ));
+                // 视觉下行帧（ORZV，v2.1 §10）：判魔数 + kind，只计数，**v1 不出图**。
+                spawn(async move {
+                    consume_downlink_binary(binary_receiver).await;
+                });
             }
             None => {
                 // 握手建不起来：本地不能停在「以为在通话」
@@ -1376,6 +1525,10 @@ pub fn VoicePanel(
     let mut driver_signal = use_signal(PlaybackDriver::new);
     let mut mic = use_signal(|| Option::<runtime::MicCapture>::None);
     let vision = use_signal(|| Option::<runtime::VisionCapture>::None);
+    // 抽帧节拍器（纯逻辑 FrameScheduler）：在视觉采集 on_ok 时启动，
+    // release_vision 里 take + stop 同帧停抽帧（幂等）。
+    let vision_pump =
+        use_signal(|| Option::<std::rc::Rc<std::cell::RefCell<vision::FrameScheduler>>>::None);
     let capture_machine = use_signal(capture::CaptureMachine::new);
     let mut controls = use_signal(call::CallControls::new);
     // 能量采样循环的停止标志：置 true 后下一帧自行 break。
@@ -1419,6 +1572,7 @@ pub fn VoicePanel(
         let mut ws = ws;
         let mut mic_unmount = mic;
         let vision_unmount = vision;
+        let vision_pump_unmount = vision_pump;
         let capture_machine_unmount = capture_machine;
         let controls_unmount = controls;
         let unmount_agent = agent_id.clone();
@@ -1431,7 +1585,12 @@ pub fn VoicePanel(
             // 就退出同样要释放轨道）。放在拨号判据的早退**之前**，否则「刚进通话场景
             // 就退出」会把麦克风留在常亮。
             // 视觉采集同帧停轨（先于麦克风 tail，且早于下方拨号判据的早退）
-            release_vision(vision_unmount, controls_unmount, capture_machine_unmount);
+            release_vision(
+                vision_unmount,
+                controls_unmount,
+                capture_machine_unmount,
+                vision_pump_unmount,
+            );
             let capture = mic_unmount.write().take();
             release_mic_after_tail(capture);
             // P0-5：Dialing 期卸载 → `abandon()` 打「放弃」标（Pending：等落地侧补发）；
@@ -1503,7 +1662,7 @@ pub fn VoicePanel(
             // 等尾片 settle → drop → 停轨），三条收尾路径（stop_all / on_ws_close /
             // use_drop）共用同一份，不再各自只 stop_recorder 或只 `mic.set(None)`。
             // 视觉采集同帧停轨（先于麦克风 tail：不允许等 tail 的 settle）
-            release_vision(vision, controls, capture_machine);
+            release_vision(vision, controls, capture_machine, vision_pump);
             let capture = mic.write().take();
             release_mic_after_tail(capture);
             // 编排层同步作废这一轮（`clear` 同时复位 `stream_ended`）：
@@ -1588,6 +1747,7 @@ pub fn VoicePanel(
                     player,
                     mic,
                     vision,
+                    vision_pump,
                     capture_machine,
                     controls,
                     running,
@@ -1763,16 +1923,27 @@ pub fn VoicePanel(
     let mut controls_camera = controls;
     let vision_for_camera = vision;
     let mut machine_for_camera = capture_machine;
+    let pump_for_camera = vision_pump;
     let mut notice_for_camera = notice;
     let toggle_camera = move |_| {
         // 互斥：共享屏幕还开着 → 先幂等停掉它（同时把两路期望态清零）
         if controls_camera.read().screen_on() {
-            release_vision(vision_for_camera, controls_camera, machine_for_camera);
+            release_vision(
+                vision_for_camera,
+                controls_camera,
+                machine_for_camera,
+                pump_for_camera,
+            );
         }
         let now_on = controls_camera.write().toggle_camera();
         if !now_on {
             // 关：与 track.onended / 挂断走同一条收尾
-            release_vision(vision_for_camera, controls_camera, machine_for_camera);
+            release_vision(
+                vision_for_camera,
+                controls_camera,
+                machine_for_camera,
+                pump_for_camera,
+            );
             return;
         }
         if machine_for_camera
@@ -1789,11 +1960,20 @@ pub fn VoicePanel(
         let mut controls_async = controls_camera;
         let mut vision_async = vision_for_camera;
         let mut machine_async = machine_for_camera;
+        let pump_async = pump_for_camera;
+        let ws_router_for_pump = ws_router;
         let mut notice_async = notice_for_camera;
+        let machine_for_ended = machine_for_camera;
+        let pump_for_ended = pump_for_camera;
         let on_ended = move || {
             // 迟到的旧流 onended 不许打死新一路：只在「当前正是摄像头在采」时收尾
-            if machine_async.read().active() == Some(capture::CaptureSource::Camera) {
-                release_vision(vision_async, controls_async, machine_async);
+            if machine_for_ended.read().active() == Some(capture::CaptureSource::Camera) {
+                release_vision(
+                    vision_for_camera,
+                    controls_camera,
+                    machine_for_ended,
+                    pump_for_ended,
+                );
             }
         };
         wasm_bindgen_futures::spawn_local(async move {
@@ -1803,6 +1983,13 @@ pub fn VoicePanel(
                         vision_async.set(Some(vc));
                         machine_async.write().on_ok(capture::CaptureSource::Camera);
                         controls_async.write().set_camera_on(true);
+                        // 节拍启动：on_ok 这一刻起开始抽帧（默认 3s/帧）
+                        spawn_vision_pump(
+                            vision_async,
+                            pump_async,
+                            ws_router_for_pump,
+                            machine_async,
+                        );
                     } else {
                         // 迟到的成功（已挂断 / 已切换）→ 立刻停轨，不假装开
                         vc.release_tracks();
@@ -1824,14 +2011,25 @@ pub fn VoicePanel(
     let mut controls_screen = controls;
     let vision_for_screen = vision;
     let mut machine_for_screen = capture_machine;
+    let pump_for_screen = vision_pump;
     let mut notice_for_screen = notice;
     let toggle_screen = move |_| {
         if controls_screen.read().camera_on() {
-            release_vision(vision_for_screen, controls_screen, machine_for_screen);
+            release_vision(
+                vision_for_screen,
+                controls_screen,
+                machine_for_screen,
+                pump_for_screen,
+            );
         }
         let now_on = controls_screen.write().toggle_screen();
         if !now_on {
-            release_vision(vision_for_screen, controls_screen, machine_for_screen);
+            release_vision(
+                vision_for_screen,
+                controls_screen,
+                machine_for_screen,
+                pump_for_screen,
+            );
             return;
         }
         if machine_for_screen
@@ -1846,10 +2044,19 @@ pub fn VoicePanel(
         let mut controls_async = controls_screen;
         let mut vision_async = vision_for_screen;
         let mut machine_async = machine_for_screen;
+        let pump_async = pump_for_screen;
+        let ws_router_for_pump = ws_router;
         let mut notice_async = notice_for_screen;
+        let machine_for_ended = machine_for_screen;
+        let pump_for_ended = pump_for_screen;
         let on_ended = move || {
-            if machine_async.read().active() == Some(capture::CaptureSource::Screen) {
-                release_vision(vision_async, controls_async, machine_async);
+            if machine_for_ended.read().active() == Some(capture::CaptureSource::Screen) {
+                release_vision(
+                    vision_for_screen,
+                    controls_screen,
+                    machine_for_ended,
+                    pump_for_ended,
+                );
             }
         };
         wasm_bindgen_futures::spawn_local(async move {
@@ -1859,6 +2066,12 @@ pub fn VoicePanel(
                         vision_async.set(Some(vc));
                         machine_async.write().on_ok(capture::CaptureSource::Screen);
                         controls_async.write().set_screen_on(true);
+                        spawn_vision_pump(
+                            vision_for_screen,
+                            pump_async,
+                            ws_router_for_pump,
+                            machine_async,
+                        );
                     } else {
                         vc.release_tracks();
                     }
@@ -1891,6 +2104,7 @@ pub fn VoicePanel(
     let player_for_hangup = player;
     let mut bus_for_hangup = bus;
     let vision_for_hangup = vision;
+    let vision_pump_for_hangup = vision_pump;
     let capture_machine_for_hangup = capture_machine;
     let hang_up = move |_| {
         let should_send = dialer_for_hangup.write().begin_hang_up();
@@ -1923,6 +2137,7 @@ pub fn VoicePanel(
             vision_for_hangup,
             controls_for_hangup,
             capture_machine_for_hangup,
+            vision_pump_for_hangup,
         );
         if should_send {
             // ⚠️ 在 HTTP 往返**之前**同步断开 WS：先丢上行 router，再调基建
@@ -2928,8 +3143,9 @@ mod tests {
     /// 断的是五件具体的事：
     /// ① 挂断闭包里 `release_vision(` 在 `set_tts_playing(false);` 之后、`if should_send {` 之前
     ///    （两个分支都覆盖，且**早于**麦克风 tail 的 `release_mic_after_tail` —— tail 只管语音尾巴）；
-    /// ② 每个 `release_mic_after_tail(capture);` **前面** 300 字节内都有 `release_vision(`
-    ///    （视觉释放先于麦克风 tail，不许挂在 tail 之后）；
+    /// ② 每个 `release_mic_after_tail(capture);` **前面** 600 字节内都有 `release_vision(`
+    ///    （视觉释放先于麦克风 tail，不许挂在 tail 之后；600 而非 300 是因为加了
+    ///    `vision_pump` 第 4 参后 rustfmt 把调用展开成 6 行 ≈ 200B）；
     /// ③ `use_drop` 里的视觉释放同样早于挂断判据早退；
     /// ④ 面板已改成 4 键一行 + 挂断独立整行，旧 `grid-cols-3` 不再出现；
     /// ⑤ 四态 helper 与幂等收口函数都在场（不是把收尾散落在各处）。
@@ -3003,8 +3219,10 @@ mod tests {
             let abs = cursor + rel;
             // AMan 2027-01-01 强化口径：视觉释放必须在麦克风 tail **之前**
             // （不得挂在 release_mic_after_tail 之后 —— tail 只管语音尾片）。
-            // 按字节距离断：tail 收口点之前 300 字节内必须出现 release_vision(。
-            let start = abs.saturating_sub(300);
+            // 按字节距离断：tail 收口点之前 600 字节内必须出现 release_vision(。
+            // （T3 加 vision_pump 第 4 参后 rustfmt 把调用展开为 6 行 ≈ 200B，窗口 300→600，
+            //  只放大窗口、不删断言，语义仍是「视觉释放必须先于麦克风 tail」。）
+            let start = abs.saturating_sub(600);
             let mut win_start = start;
             while win_start < abs && !prod.is_char_boundary(win_start) {
                 win_start += 1;
@@ -3012,7 +3230,7 @@ mod tests {
             let tail_before = &prod[win_start..abs];
             assert!(
                 tail_before.contains("release_vision("),
-                "每个 release_mic_after_tail(capture); 之前 300 字节内必须有 release_vision(（第 {} 处，偏移 {abs}）",
+                "每个 release_mic_after_tail(capture); 之前 600 字节内必须有 release_vision(（第 {} 处，偏移 {abs}）",
                 seen + 1
             );
             seen += 1;
@@ -3032,7 +3250,7 @@ mod tests {
             .find("release_vision(")
             .expect("挂断闭包里必须同帧调 release_vision（视觉采集同帧收尾）");
         assert!(
-            ha_block[vis_at..(vis_at + 240).min(ha_block.len())].contains("vision_for_hangup"),
+            head_bytes(&ha_block[vis_at..], 240).contains("vision_for_hangup"),
             "挂断闭包里这次 release_vision 必须传 vision_for_hangup（视觉句柄信号）"
         );
         let send_at = ha_block
@@ -3047,9 +3265,7 @@ mod tests {
         let ud_at = prod
             .find("use_drop(move || {")
             .expect("use_drop 收尾路径必须在场");
-        let ud_block = prod
-            .get(ud_at..(ud_at + 3_000).min(prod.len()))
-            .unwrap_or(prod);
+        let ud_block = head_bytes(&prod[ud_at..], 3_000);
         let ud_vis = ud_block
             .find("release_vision(")
             .expect("use_drop 必须覆盖视觉释放");

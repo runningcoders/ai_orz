@@ -22,9 +22,9 @@ use common::api::voice::AudioChunk;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 use web_sys::{
-    AnalyserNode, AudioBuffer, AudioBufferSourceNode, AudioContext, DisplayMediaStreamConstraints,
-    GainNode, MediaRecorder, MediaRecorderOptions, MediaStream, MediaStreamAudioSourceNode,
-    MediaStreamTrack,
+    AnalyserNode, AudioBuffer, AudioBufferSourceNode, AudioContext, CanvasRenderingContext2d,
+    DisplayMediaStreamConstraints, GainNode, HtmlCanvasElement, HtmlVideoElement, MediaRecorder,
+    MediaRecorderOptions, MediaStream, MediaStreamAudioSourceNode, MediaStreamTrack,
 };
 
 use super::player::PlayQueue;
@@ -55,6 +55,10 @@ pub enum RuntimeError {
     CameraUnavailable(String),
     /// 共享屏幕被拒 / 不可用 / 用户取消选择
     ScreenUnavailable(String),
+    /// 抽帧器搭建失败（创建 video/canvas 元素或拿到 2d 上下文失败）
+    FramePumpFailed(String),
+    /// 单帧抓取失败（drawImage / toBlob 失败）
+    FrameGrabFailed(String),
 }
 
 impl std::fmt::Display for RuntimeError {
@@ -69,6 +73,8 @@ impl std::fmt::Display for RuntimeError {
             Self::ClipCollectFailed(m) => write!(f, "音频数据读取失败：{m}"),
             Self::CameraUnavailable(m) => write!(f, "摄像头不可用：{m}"),
             Self::ScreenUnavailable(m) => write!(f, "共享屏幕不可用：{m}"),
+            Self::FramePumpFailed(m) => write!(f, "抽帧器搭建失败：{m}"),
+            Self::FrameGrabFailed(m) => write!(f, "抽帧失败：{m}"),
         }
     }
 }
@@ -791,6 +797,11 @@ impl VisionCapture {
         }
     }
 
+    /// 采集中的流（抽帧器挂 `<video srcObject>` 用）
+    pub fn stream(&self) -> &MediaStream {
+        &self.stream
+    }
+
     /// 停掉流里的全部 video track（释放摄像头 / 共享屏幕占用）。**幂等**：已释放过是 no-op。
     ///
     /// 先摘 `onended` 回调再 stop —— 否则 stop 触发的 `ended` 事件会回调状态机，
@@ -819,6 +830,174 @@ impl Drop for VisionCapture {
     fn drop(&mut self) {
         // 兜底：任何路径丢弃 `VisionCapture` 都释放轨道（与 MicCapture 同构）
         self.release_tracks();
+    }
+}
+
+// ─────────────────────────── 视觉抽帧（canvas 640×360 → JPEG q0.5） ───────────────────────────
+
+/// 抽帧输出尺寸：640×360 降采样（v2.1 §6 一级压缩）
+pub const VISION_FRAME_WIDTH: u32 = 640;
+/// 抽帧输出尺寸：640×360 降采样（v2.1 §6 一级压缩）
+pub const VISION_FRAME_HEIGHT: u32 = 360;
+/// JPEG 编码质量（`toBlob('image/jpeg', 0.5)` 的 0.5）
+pub const VISION_JPEG_QUALITY: f64 = 0.5;
+
+/// 视觉抽帧器的浏览器落点：**摄像头与屏幕同一路** —— 一个隐藏 `<video>` 挂
+/// `VisionCapture` 的 stream，一个 640×360 的 `<canvas>` 把当前帧重画再压 JPEG。
+///
+/// 节拍（什么时候抽、抽完上不上行）是纯逻辑 [`super::vision::FrameScheduler`] 的事；
+/// 本结构只回答「**现在抽一帧**」这一件事：返回 JPEG 字节（或 `None` = 视频还没出帧）。
+///
+/// 全部浏览器 API（`<video>` / `<canvas>` / `toBlob` / `ArrayBuffer`）只在本文件；
+/// 浏览器 API 只在此文件（判据 P8）。
+pub struct VisionFramePump {
+    video: HtmlVideoElement,
+    canvas: HtmlCanvasElement,
+    ctx: CanvasRenderingContext2d,
+    source: super::capture::CaptureSource,
+    /// 上一拍还在跑（toBlob + array_buffer 未回）→ 本拍跳过，不叠抽帧
+    in_flight: std::cell::Cell<bool>,
+}
+
+/// 抽帧在飞闸门的 RAII 复位（任何出口都把 `in_flight` 放回 false）
+struct InFlightReset<'a>(&'a std::cell::Cell<bool>);
+impl Drop for InFlightReset<'_> {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
+}
+
+impl VisionFramePump {
+    /// 在流上搭抽帧器（必须在拿到 stream 之后、同一处调用）。
+    ///
+    /// `<video>` 不进 DOM：设 `muted + autoplay + playsinline`，`srcObject = stream`
+    /// 后 `play()`（结果忽略 —— 自动播放策略对 muted video 放行；失败时后续
+    /// `grab_jpeg` 会因 `ready_state < 2` 返回 `None`，不会抛错）。
+    pub fn attach(
+        stream: &MediaStream,
+        source: super::capture::CaptureSource,
+    ) -> Result<Self, RuntimeError> {
+        let window = web_sys::window()
+            .ok_or_else(|| RuntimeError::FramePumpFailed("无 window".to_string()))?;
+        let document = window
+            .document()
+            .ok_or_else(|| RuntimeError::FramePumpFailed("无 document".to_string()))?;
+
+        let video = document
+            .create_element("video")
+            .map_err(|e| {
+                RuntimeError::FramePumpFailed(format!("createElement(video): {}", js_err(e)))
+            })?
+            .dyn_into::<HtmlVideoElement>()
+            .map_err(|e| RuntimeError::FramePumpFailed(format!("video 类型不符: {}", js_err(e))))?;
+        video.set_autoplay(true);
+        video.set_muted(true);
+        {
+            // 父类方法走 AsRef（web-sys 的 extends 会生成 AsRef<Element>）
+            let el: &web_sys::Element = video.as_ref();
+            let _ = el.set_attribute("playsinline", "");
+            let _ = el.set_attribute("style", "display:none");
+        }
+        let media: &web_sys::HtmlMediaElement = video.as_ref();
+        media.set_src_object(Some(stream));
+        let _ = media.play();
+
+        let canvas = document
+            .create_element("canvas")
+            .map_err(|e| {
+                RuntimeError::FramePumpFailed(format!("createElement(canvas): {}", js_err(e)))
+            })?
+            .dyn_into::<HtmlCanvasElement>()
+            .map_err(|e| {
+                RuntimeError::FramePumpFailed(format!("canvas 类型不符: {}", js_err(e)))
+            })?;
+        canvas.set_width(VISION_FRAME_WIDTH);
+        canvas.set_height(VISION_FRAME_HEIGHT);
+        let ctx = canvas
+            .get_context("2d")
+            .map_err(|e| RuntimeError::FramePumpFailed(format!("getContext(2d): {}", js_err(e))))?
+            .ok_or_else(|| RuntimeError::FramePumpFailed("2d 上下文为空".to_string()))?
+            .dyn_into::<CanvasRenderingContext2d>()
+            .map_err(|e| {
+                RuntimeError::FramePumpFailed(format!("2d 上下文类型不符: {}", js_err(e)))
+            })?;
+
+        Ok(Self {
+            video,
+            canvas,
+            ctx,
+            source,
+            in_flight: std::cell::Cell::new(false),
+        })
+    }
+
+    /// 这路抽帧器对应的采集源（摄像头 / 屏幕）
+    pub fn source(&self) -> super::capture::CaptureSource {
+        self.source
+    }
+
+    /// 抽一帧：把 `<video>` 当前画面画进 640×360 的 canvas → `toBlob('image/jpeg', 0.5)`
+    /// → `ArrayBuffer` → 字节。`Ok(None)` = 视频还没出帧（`ready_state < 2` /
+    /// `videoWidth == 0`）或上一拍还在飞（不叠抽）。
+    pub async fn grab_jpeg(&self) -> Result<Option<Vec<u8>>, RuntimeError> {
+        if self.in_flight.replace(true) {
+            return Ok(None);
+        }
+        let _reset = InFlightReset(&self.in_flight);
+
+        let media: &web_sys::HtmlMediaElement = self.video.as_ref();
+        if media.ready_state() < 2 || self.video.video_width() == 0 {
+            return Ok(None);
+        }
+        CanvasRenderingContext2d::draw_image_with_html_video_element_and_dw_and_dh(
+            &self.ctx,
+            &self.video,
+            0.0,
+            0.0,
+            VISION_FRAME_WIDTH as f64,
+            VISION_FRAME_HEIGHT as f64,
+        )
+        .map_err(|e| RuntimeError::FrameGrabFailed(format!("drawImage: {}", js_err(e))))?;
+
+        let blob = self.to_blob_jpeg().await?;
+        let buf = wasm_bindgen_futures::JsFuture::from(blob.array_buffer())
+            .await
+            .map_err(|e| RuntimeError::FrameGrabFailed(format!("array_buffer: {}", js_err(e))))?;
+        Ok(Some(js_sys::Uint8Array::new(&buf).to_vec()))
+    }
+
+    /// `canvas.toBlob(cb, 'image/jpeg', { quality: 0.5 })` 包成 Promise。
+    ///
+    /// `toBlob` 失败时浏览器回调 `cb(null)` —— 我们 `resolve(null)`，由调用方
+    /// 判 `is_instance_of::<Blob>()` 转成错误（不静默当空帧上行）。
+    async fn to_blob_jpeg(&self) -> Result<web_sys::Blob, RuntimeError> {
+        let canvas = self.canvas.clone();
+        let promise = js_sys::Promise::new(&mut |resolve, _reject| {
+            let options = js_sys::Object::new();
+            let _ = js_sys::Reflect::set(
+                options.as_ref(),
+                &JsValue::from_str("quality"),
+                &JsValue::from_f64(VISION_JPEG_QUALITY),
+            );
+            let options_value: JsValue = options.into();
+            let cb = wasm_bindgen::closure::Closure::once_into_js(move |blob: JsValue| {
+                let _ = resolve.call1(&JsValue::NULL, &blob);
+            });
+            let _ = canvas.to_blob_with_type_and_encoder_options(
+                cb.unchecked_ref::<js_sys::Function>(),
+                "image/jpeg",
+                &options_value,
+            );
+        });
+        let value = wasm_bindgen_futures::JsFuture::from(promise)
+            .await
+            .map_err(|e| RuntimeError::FrameGrabFailed(format!("toBlob: {}", js_err(e))))?;
+        if !value.is_instance_of::<web_sys::Blob>() {
+            return Err(RuntimeError::FrameGrabFailed(
+                "toBlob 返回 null（JPEG 编码失败）".to_string(),
+            ));
+        }
+        Ok(value.unchecked_into::<web_sys::Blob>())
     }
 }
 

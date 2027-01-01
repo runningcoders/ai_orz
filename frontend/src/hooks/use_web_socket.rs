@@ -91,6 +91,9 @@ pub struct WsOpened {
     pub socket: web_sys::WebSocket,
     /// 下行文本帧：基建的 onmessage 只往这里塞，业务 spawn 一个消费者即可。
     pub receiver: UnboundedReceiver<String>,
+    /// 下行**二进制**帧（`ArrayBuffer` → 字节）：与文本帧同一条 onmessage 分流。
+    /// 通话 WS 里它承载 `[ORZV][kind][payload]` 视觉帧（v2.1 §10）；音频只上行。
+    pub binary_receiver: UnboundedReceiver<Vec<u8>>,
 }
 
 /// 一条 WS 连接的生命周期句柄（RAII）：持有全部回调 Closure。
@@ -127,6 +130,8 @@ mod wasm_impl {
     /// receiver 的 `recv()` 随即返回 `None`。这是「两种关闭路径都收尾」的关键——
     /// 若各处持有独立的 sender clone，就必须等全部 drop，极易漏一个而永久挂起。
     type TxSlot = std::rc::Rc<std::cell::RefCell<Option<UnboundedSender<String>>>>;
+    /// 下行二进制帧的 sender 槽（与文本槽同款语义：`take()` 一次即断流）。
+    type BinTxSlot = std::rc::Rc<std::cell::RefCell<Option<UnboundedSender<Vec<u8>>>>>;
 
     /// 回调 Closure + sender 槽随连接对象存活，主动关闭 / 卸载时才释放。
     pub struct WsConnection {
@@ -138,6 +143,7 @@ mod wasm_impl {
         _on_error: Option<Closure<dyn FnMut(Event)>>,
         _on_close: Option<Closure<dyn FnMut(CloseEvent)>>,
         tx_slot: TxSlot,
+        bin_tx_slot: BinTxSlot,
         closed: bool,
     }
 
@@ -157,15 +163,30 @@ mod wasm_impl {
 
             let (tx, receiver) = unbounded::<String>();
             let tx_slot: TxSlot = std::rc::Rc::new(std::cell::RefCell::new(Some(tx)));
+            let (bin_tx, binary_receiver) = unbounded::<Vec<u8>>();
+            let bin_tx_slot: BinTxSlot = std::rc::Rc::new(std::cell::RefCell::new(Some(bin_tx)));
 
             // 下行文本只往共享槽塞，不在这里 await（回调栈里不能跑异步编排）。
             // 槽被 take 后迟到帧直接丢。
+            //
+            // 二进制帧（`binary_type == Arraybuffer`）与文本帧同一条 onmessage 分流：
+            // 只有真正的 ArrayBuffer 才进 `binary_receiver`（`as_string()` 拿不到就是
+            // None，不会把字符串帧误当二进制）；判别用 `dyn_into::<ArrayBuffer>()`。
             let tx_for_message = std::rc::Rc::clone(&tx_slot);
+            let bin_for_message = std::rc::Rc::clone(&bin_tx_slot);
             let on_message = Closure::<dyn FnMut(MessageEvent)>::new(move |ev: MessageEvent| {
-                if let Some(text) = ev.data().as_string()
-                    && let Some(tx) = tx_for_message.borrow().as_ref()
-                {
-                    let _ = tx.unbounded_send(text);
+                let data = ev.data();
+                if let Some(text) = data.as_string() {
+                    if let Some(tx) = tx_for_message.borrow().as_ref() {
+                        let _ = tx.unbounded_send(text);
+                    }
+                    return;
+                }
+                if let Ok(buf) = data.dyn_into::<js_sys::ArrayBuffer>() {
+                    let bytes = js_sys::Uint8Array::new(&buf).to_vec();
+                    if let Some(tx) = bin_for_message.borrow().as_ref() {
+                        let _ = tx.unbounded_send(bytes);
+                    }
                 }
             });
             ws.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
@@ -188,11 +209,13 @@ mod wasm_impl {
 
             let on_close = callbacks.on_close.map(|cb| {
                 let tx_for_close = std::rc::Rc::clone(&tx_slot);
+                let bin_for_close = std::rc::Rc::clone(&bin_tx_slot);
                 let close_flag = std::rc::Rc::clone(&ever_opened);
                 let closure = Closure::<dyn FnMut(CloseEvent)>::new(move |_ev: CloseEvent| {
                     // 被动断线：take 掉 sender ⇒ 下行消费 task 的 recv() 收 None 收尾。
                     // 主动关闭时槽已在 close() 里取空，这里 take 到 None 是幂等的。
                     let _ = tx_for_close.borrow_mut().take();
+                    let _ = bin_for_close.borrow_mut().take();
                     let kind = if close_flag.get() {
                         WsCloseKind::Established
                     } else {
@@ -207,6 +230,7 @@ mod wasm_impl {
             let opened = WsOpened {
                 socket: ws.clone(),
                 receiver,
+                binary_receiver,
             };
             let connection = Self {
                 ws,
@@ -215,6 +239,7 @@ mod wasm_impl {
                 _on_error: on_error,
                 _on_close: on_close,
                 tx_slot,
+                bin_tx_slot,
                 closed: false,
             };
             Ok((connection, opened))
@@ -233,6 +258,7 @@ mod wasm_impl {
             self.ws.set_onerror(None);
             self.ws.set_onclose(None);
             let _ = self.tx_slot.borrow_mut().take();
+            let _ = self.bin_tx_slot.borrow_mut().take();
             let _ = self.ws.close();
         }
     }

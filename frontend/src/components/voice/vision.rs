@@ -139,7 +139,7 @@ pub const SCHEDULER_TICK_MS: u32 = 250;
 /// 全链路只认 [`DEFAULT_VISION_POLICY`] 这一个常量（v2.2 §3 修订二）：
 /// 想改节拍就改 [`DEFAULT_VISION_INTERVAL_MS`]（或在构造时换 policy），
 /// 不在第二处写死 3000。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 pub struct VisionPolicy {
     /// 抽帧节拍（毫秒）：默认 3000 = 3s/帧
     pub interval_ms: u32,
@@ -179,14 +179,16 @@ impl Default for VisionPolicy {
     }
 }
 
-/// 生产默认策略（单一策略对象）
-pub const DEFAULT_VISION_POLICY: VisionPolicy = VisionPolicy::new();
+/// 生产默认策略（单一策略对象）：节拍取自 [`DEFAULT_VISION_INTERVAL_MS`]，
+/// 改那一个常量即全链路生效（不在第二处写死 3000）。
+pub const DEFAULT_VISION_POLICY: VisionPolicy =
+    VisionPolicy::with_interval_ms(DEFAULT_VISION_INTERVAL_MS);
 
 /// 抽帧调度器（纯逻辑）：决定「这一拍该不该抽」。
 ///
 /// - `start(now)` 后第一拍**立刻到期**（进流即出首帧），之后每 `interval_ms` 一拍；
 /// - `stop()` **幂等**：重复停不 panic、不重复清状态；停止后 `poll` 恒 `false`。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 pub struct FrameScheduler {
     policy: VisionPolicy,
     running: bool,
