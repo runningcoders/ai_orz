@@ -27,6 +27,14 @@ use tokio::task::{AbortHandle, JoinHandle};
 /// 普通收件箱默认容量（`Delivery::Latest`，满时覆盖最旧并计数）
 pub const DEFAULT_INBOX_CAPACITY: usize = 64;
 
+/// 同一 lane 连续「唤醒 → 会话零消费即返回 → 重投同一信号」的止损阈值
+///
+/// 任何「不消费收件箱就返回」的会话都会被 `RunDriver::drive` 的收尾重投打成
+/// 自激死循环（每次收敛不了就再唤醒一个新 Run）：2027-01-01 的线上事故里
+/// `IdleSession` 把 soma_trace 写到 66.5 GiB。达到该阈值即**丢弃这批信号**并
+/// `warn` 留痕（然后计数并在 `SystemStats::resubmit_aborted` 上可见），不静默吞。
+pub const MAX_ZERO_CONSUME_RESUBMIT_STREAK: u32 = 3;
+
 /// 无损收件箱默认容量（`Delivery::Lossless`，满时拒绝新入队并计数）
 ///
 /// 与普通队列同宽：并发工具调用结果、控制类信号同时到达时留足余量，
@@ -223,6 +231,8 @@ pub struct SystemStats {
     pub inbox_rejected: u64,
     /// 已收尾的 Run 数
     pub runs_finished: u64,
+    /// 零消费会话连续重投达到阈值后被丢弃的信号批数（自激止损）
+    pub resubmit_aborted: u64,
 }
 
 /// SomaSystem：某个 Agent 的常驻 Soma 实例（句柄）
@@ -262,6 +272,7 @@ where
                 runs: HashMap::new(),
                 retired: Vec::new(),
                 calls: HashMap::new(),
+                zero_consume_streak: HashMap::new(),
                 sensor_tasks: Vec::new(),
                 closed: false,
             }),
@@ -369,6 +380,8 @@ struct RunState<S> {
     /// 保留 abort 句柄与身份供 `shutdown` / `finish_run` 精确收尾，避免旧任务脱离管理。
     retired: Vec<RunSlot<S>>,
     calls: HashMap<String, RunRef>,
+    /// 每个 lane 连续「会话零消费即返回」的次数（re-submit 自激止损用）
+    zero_consume_streak: HashMap<Lane, u32>,
     sensor_tasks: Vec<JoinHandle<()>>,
     closed: bool,
 }
@@ -482,6 +495,8 @@ where
         let cancel_for_end = cancel.clone();
         // 会话返回后用于回收关闭竞态投递（会话决定退出瞬间仍在箱内的信号）
         let inbox_after = inbox.clone();
+        // 会话消费计数基线：收尾时对比它识别「零消费会话」（见收尾段止损）
+        let consumed_before = inbox.consumed();
         // 每个 Run 一个串行动作 worker：同一 Run 内动作严格按 emit 顺序执行，
         // 避免多个 spawn 并发导致「先发消息后写库」一类顺序依赖错乱。
         let (action_tx, mut action_rx) = mpsc::unbounded_channel::<(Arc<dyn Effector<A>>, A)>();
@@ -522,8 +537,14 @@ where
             sys.mark_closing(&run_ref);
             // 会话返回瞬间仍在收件箱排队的信号（关闭竞态投递）重新交回中枢：
             // 槽位已 closing，同通路信号会唤醒新 Run，不会随旧收件箱关闭丢失。
-            for signal in inbox_after.drain() {
-                let _ = sys.submit(signal);
+            let pending = inbox_after.drain();
+            let consumed = inbox_after.consumed().saturating_sub(consumed_before);
+            // 零消费会话的 re-submit 止损：会话一条都没消费却留下信号，重投就会
+            // 再唤醒一个（同样零消费的）Run → 自激死循环。连续达到阈值即丢弃并 warn。
+            if !sys.resubmit_aborted(run_ref.lane, &run, consumed, pending.len()) {
+                for signal in pending {
+                    let _ = sys.submit(signal);
+                }
             }
         }
         // 会话返回后把已排队的输出（follow-up 信号 / 动作）处理完，避免丢失；
@@ -1084,6 +1105,63 @@ where
         } else {
             self.bump(|s| s.actions_dropped += 1);
         }
+    }
+
+    /// 零消费会话的 re-submit 止损判定
+    ///
+    /// 只有「会话一条没消费（`consumed == 0`）**且**返回时箱里还留着信号」才算
+    /// 自激嫌疑——正常会话消费了初始唤醒信号 (`consumed > 0`)，或箱里本就空，
+    /// 一律不触发（`system_tests.rs::signal_queued_just_before_session_return_is_redelivered_not_lost`
+    /// 那条契约继续成立：会话消费了 1 条 → consumed=1 → 照常重投不丢）。
+    ///
+    /// 同一 lane 连续达到 [`MAX_ZERO_CONSUME_RESUBMIT_STREAK`] 次则丢弃这批信号
+    /// 并 `warn` + `SignalDropped` 留痕，返回 `true` 表示调用方不要重投。
+    fn resubmit_aborted(
+        self: &Arc<Self>,
+        lane: Lane,
+        run: &SomaRun,
+        consumed: u64,
+        pending: usize,
+    ) -> bool {
+        let abort = if consumed > 0 || pending == 0 {
+            self.state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .zero_consume_streak
+                .remove(&lane);
+            false
+        } else {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let streak = state.zero_consume_streak.entry(lane).or_insert(0);
+            *streak += 1;
+            if *streak >= MAX_ZERO_CONSUME_RESUBMIT_STREAK {
+                *streak = 0;
+                true
+            } else {
+                false
+            }
+        };
+        if !abort {
+            return false;
+        }
+        self.bump(|s| {
+            s.dropped += 1;
+            s.resubmit_aborted += 1;
+        });
+        crate::log_warn!(
+            &run.ctx,
+            "soma",
+            agent_id = %run.agent_id,
+            run_id = %run.run_id,
+            lane = %lane,
+            pending = pending,
+            "会话零消费即返回：连续重投达到阈值，已丢弃该批信号（防自激死循环）"
+        );
+        self.notify(SomaEvent::SignalDropped {
+            agent_id: &run.agent_id,
+            reason: "会话零消费即返回：连续重投达到阈值，已丢弃（防自激死循环）",
+        });
+        true
     }
 
     /// 标记槽位进入收尾期：不再接受新投递，新信号将唤醒新 Run

@@ -1339,3 +1339,134 @@ async fn woken_run_uses_signal_context_override() {
     );
     sys.shutdown();
 }
+
+/// 零消费会话：收到唤醒信号后一条都不消费、立刻返回。
+///
+/// 用来复现「任何不消费收件箱的 processor 都会被 re-submit 打成死循环」这一通用机理
+/// （语音的 `IdleSession` 只是它的一个实例）。
+struct ZeroConsumeSession;
+
+#[async_trait]
+impl Session<TestSignal, TestAction> for ZeroConsumeSession {
+    async fn run(&mut self, _cx: RunContext<TestSignal, TestAction>) -> Result<()> {
+        Ok(())
+    }
+}
+
+struct ZeroConsumeProcessor;
+
+impl Processor<TestSignal, TestAction> for ZeroConsumeProcessor {
+    fn open(&self, _run: &SomaRun) -> Result<Box<dyn Session<TestSignal, TestAction>>> {
+        Ok(Box::new(ZeroConsumeSession))
+    }
+}
+
+/// A2 通用防御：会话零消费即返回 → 中枢 re-submit 必须在有限步内被止损。
+///
+/// 断言四件事：① Run 数有界（不会无限增长）② `resubmit_aborted` 计数 +1
+/// ③ `dropped` 计数有留痕 ④ 观察者收到 `signal_dropped`（不是静默吞）。
+#[tokio::test]
+async fn zero_consume_session_resubmit_is_bounded_and_logged() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let soma = Arc::new(
+        Soma::<TestSignal, TestAction>::builder()
+            .router(Arc::new(TestRouter))
+            .processor(Lane::Think, Arc::new(ZeroConsumeProcessor))
+            .observer(Arc::new(RecordingObserver {
+                events: events.clone(),
+            }))
+            .build()
+            .expect("soma 应构建成功"),
+    );
+    let sys = start_system(soma).await;
+
+    assert_eq!(
+        sys.submit(TestSignal::Slow),
+        SubmitOutcome::Woken(Lane::Think)
+    );
+
+    // 若有自激，woken 会一直涨；给足时间让它跑到止损点，再断言它停下了。
+    wait_until(|| sys.stats().resubmit_aborted >= 1).await;
+    let after_abort = sys.stats();
+    assert!(
+        after_abort.woken <= MAX_ZERO_CONSUME_RESUBMIT_STREAK as u64,
+        "Run 数必须有界（连续零消费达阈值即丢弃）：woken={} 阈值={}",
+        after_abort.woken,
+        MAX_ZERO_CONSUME_RESUBMIT_STREAK
+    );
+    assert_eq!(after_abort.resubmit_aborted, 1, "止损计数应 +1");
+    assert!(after_abort.dropped >= 1, "被丢弃的信号必须有 dropped 记账");
+
+    // 观察者留痕（不是静默吞）
+    let dropped_events = events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| *e == "signal_dropped")
+        .count();
+    assert!(
+        dropped_events >= 1,
+        "必须有 signal_dropped 观察者事件留痕，实际：{:?}",
+        events.lock().unwrap()
+    );
+
+    // 关键：止损之后不得再自己长起来
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let settled = sys.stats();
+    assert_eq!(
+        settled.woken, after_abort.woken,
+        "止损后不应再唤醒新 Run（woken {} → {}）",
+        after_abort.woken, settled.woken
+    );
+    assert_eq!(
+        settled.resubmit_aborted, 1,
+        "止损后不应再反复触发止损（否则说明仍在循环）"
+    );
+    sys.shutdown();
+}
+
+/// A2 反例守护：**正常**会话（消费了初始唤醒信号）哪怕在退出瞬间箱内还留着信号，
+/// 也必须照常重投不丢 —— 止损只针对「零消费」，不得把既有契约打成静默丢信号。
+#[tokio::test]
+async fn consuming_session_never_trips_resubmit_abort() {
+    let rec = Arc::new(Mutex::new(Recorder::default()));
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let soma = Arc::new(
+        Soma::<TestSignal, TestAction>::builder()
+            .router(Arc::new(TestRouter))
+            .processor(
+                Lane::Think,
+                Arc::new(LeftoverProcessor {
+                    rec: rec.clone(),
+                    entered: entered.clone(),
+                    release: release.clone(),
+                    first: AtomicBool::new(true),
+                }),
+            )
+            .effector(Arc::new(RecordingEffector { rec: rec.clone() }))
+            .build()
+            .expect("soma 应构建成功"),
+    );
+    let sys = start_system(soma).await;
+
+    assert_eq!(
+        sys.submit(TestSignal::Slow),
+        SubmitOutcome::Woken(Lane::Think)
+    );
+    entered.notified().await;
+    assert_eq!(
+        sys.submit(TestSignal::Slow),
+        SubmitOutcome::Delivered(Lane::Think)
+    );
+    release.notify_one();
+    wait_until(|| {
+        rec.lock().unwrap().actions == vec![TestAction::Reply("slow".into())]
+            && sys.stats().woken == 2
+    })
+    .await;
+    let stats = sys.stats();
+    assert_eq!(stats.resubmit_aborted, 0, "正常会话不得触发止损");
+    assert_eq!(stats.woken, 2, "退出瞬间箱内信号仍应重投并唤醒新 Run");
+    sys.shutdown();
+}

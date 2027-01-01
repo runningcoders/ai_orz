@@ -6,8 +6,9 @@
 //! （入参 / 结果 / 状态）+ 收尾状态。
 //!
 //! 数据来自 [`super::super::soma::SomaTraceObserver`] 的同步写穿（行序即事件序），
-//! 因此工具调用按出现顺序挂到最近的轮次上无需时间戳排序；文件按天分片，
-//! 跨天运行的同一条 Run 也会被合并。
+//! 因此工具调用按出现顺序挂到最近的轮次上无需时间戳排序；文件按天分片（单日内还会
+//! 按大小滚成 `YYYYMMDD-NNN.jsonl`），跨天 / 跨分片的同一条 Run 也会被合并——
+//! 扫描顺序见 [`sort_trace_files`]（必须按 `(日期, 分片序号)`，不能靠字典序）。
 
 use crate::service::domain::runtime::soma_business::trace_base_path;
 use common::api::{
@@ -18,7 +19,7 @@ use common::enums::ThinkingIntensity;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// 单条工具入参 / 结果在轨迹视图里的最大字符数（防止超大工具输出撑爆页面）
 const TOOL_TEXT_LIMIT: usize = 8_000;
@@ -97,7 +98,7 @@ pub(crate) fn query_at(
             .filter_map(|e| e.ok().map(|e| e.path()))
             .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("jsonl"))
             .collect();
-        files.sort();
+        sort_trace_files(&mut files);
         for file in files {
             let Ok(content) = fs::read_to_string(&file) else {
                 continue;
@@ -148,6 +149,47 @@ pub(crate) fn query_at(
     let total = items.len();
     let page = items.into_iter().skip(offset).take(limit).collect();
     Ok(PagedResult { items: page, total })
+}
+
+/// 按 `(日期, 分片序号)` 排序 `soma_trace` 文件
+///
+/// 字典序 `files.sort()` 会把 `20270101-002.jsonl` 排到 `20270101.jsonl` **之前**
+/// （`'-'` 0x2D < `'.'` 0x2E），而 [`RunAcc::apply`] 依赖「行序即事件序」（`rounds`
+/// 按出现顺序 push）→ 分片后的轨迹会被读乱。因此这里显式按
+/// `(8 位日期, 分片序号)` 升序：纯日期名视为第 1 片，`YYYYMMDD-NNN` 取 `NNN`。
+///
+/// 非 `YYYYMMDD(.jsonl)` / `YYYYMMDD-NNN.jsonl` 形态的文件（历史杂文件）排在最后，
+/// 并按文件名稳定排序，避免与分片混序。
+fn sort_trace_files(files: &mut [PathBuf]) {
+    files.sort_by(|a, b| {
+        let ka = trace_file_sort_key(a);
+        let kb = trace_file_sort_key(b);
+        ka.cmp(&kb)
+    });
+}
+
+fn trace_file_sort_key(path: &Path) -> (u8, String, usize, String) {
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_string();
+    let stem = name.strip_suffix(".jsonl").unwrap_or(&name);
+    // 纯日期 YYYYMMDD → 首片（序号 1）
+    if stem.len() == 8 && stem.bytes().all(|b| b.is_ascii_digit()) {
+        return (0, stem.to_string(), 1, name);
+    }
+    // YYYYMMDD-NNN → (日期, 序号)
+    if let Some((date, suffix)) = stem.split_once('-')
+        && date.len() == 8
+        && date.bytes().all(|b| b.is_ascii_digit())
+        && !suffix.is_empty()
+        && suffix.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(seq) = suffix.parse::<usize>()
+    {
+        return (0, date.to_string(), seq, name);
+    }
+    (1, String::new(), usize::MAX, name)
 }
 
 /// 确定要扫描的 `(agent_id, soma_trace 目录)` 列表

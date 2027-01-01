@@ -1,36 +1,61 @@
 //! 神经中枢写穿轨迹骨架（[`Observer`] 的标准实现）
 //!
-//! 新轨迹 schema 以中枢事件为行，落盘到 `{base}/agents/{agent_id}/soma_trace/{YYYYMMDD}.jsonl`。
+//! 新轨迹 schema 以中枢事件为行，落盘到 `{base}/agents/{agent_id}/soma_trace/`：
+//! 首片 `{YYYYMMDD}.jsonl`，写满阈值后滚动到 `{YYYYMMDD}-002.jsonl`、`-003` …
+//! （`JsonlShardPolicy::MaxBytes`，滚动只发生在行边界）。
 //! 不兼容旧图引擎的 `think_trace` 合并规则（新架构没有节点/轮次折叠）；
 //! 读侧按 `run_id` 过滤即可还原一次 Run 的完整事件序列。
+//!
+//! ⚠️ 诚实边界：**分片只把单个文件的大小控住，不限制当日总量**。真出现 runaway
+//! 自激时，总量照样能把磁盘写满——防打满靠中枢侧的自循环切断与有界止损
+//! （见 `voice/ear.rs` 的 `IdleSession` 与 `system.rs` 的
+//! `MAX_ZERO_CONSUME_RESUBMIT_STREAK`），不靠这里。
 
 use super::observer::{Observer, SomaEvent};
 use super::run::SomaRun;
 use super::signal::{Lane, SomaSignal};
-use crate::pkg::jsonl::writer::DailyJsonlWriter;
+use crate::pkg::jsonl::writer::{DailyJsonlWriter, JsonlShardPolicy};
 use serde::Serialize;
 use serde_json::{Map, Value};
 use std::path::PathBuf;
 
+/// soma_trace 单文件滚动阈值（64 MiB），与 `think_trace` 同档。
+///
+/// 取 64 MiB 的权衡与 think trace 一致：再小则分片数暴涨（查询侧要顺序读更多文件），
+/// 再大则单文件过大、滚动不及时。
+pub const SOMA_TRACE_SHARD_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
 /// 写穿轨迹观察者：每条中枢事件同步追加一行 JSONL
 ///
 /// 同步写盘保证行序即事件序（append-only），写失败只告警，绝不影响中枢主流程。
+/// 落盘走 `MaxBytes` 分片策略（见 [`SOMA_TRACE_SHARD_MAX_BYTES`]）。
 pub struct SomaTraceObserver {
     base_data_path: PathBuf,
+    shard_max_bytes: u64,
 }
 
 impl SomaTraceObserver {
     /// 指定基础数据目录（与运行时其它落盘共用同一 `base_data_path`）
     pub fn new(base_data_path: impl Into<PathBuf>) -> Self {
+        Self::with_shard_max_bytes(base_data_path, SOMA_TRACE_SHARD_MAX_BYTES)
+    }
+
+    /// 指定滚动阈值（单测注入小阈值用；生产走 [`Self::new`] 的 64 MiB）
+    pub fn with_shard_max_bytes(base_data_path: impl Into<PathBuf>, shard_max_bytes: u64) -> Self {
         Self {
             base_data_path: base_data_path.into(),
+            shard_max_bytes,
         }
     }
 
     fn write_line(&self, agent_id: &str, entry: &Value) {
         let dir =
             crate::pkg::paths::agent_data_dir(&self.base_data_path, agent_id).join("soma_trace");
-        let writer = DailyJsonlWriter::new(dir);
+        // ⚠️ 分片策略必须走 with_policy + append_no_position 的 resolve_shard 分支：
+        // 前者只换了 policy 不生效（append_no_position 曾在内部写死日期路径），现已在
+        // pkg/jsonl/writer.rs 里与该锁内 resolve_shard 对齐。
+        let writer =
+            DailyJsonlWriter::with_policy(dir, JsonlShardPolicy::MaxBytes(self.shard_max_bytes));
         if let Err(e) = writer.append_no_position(entry) {
             crate::log_warn!("soma 轨迹写穿失败: agent_id={}, err={}", agent_id, e);
         }
@@ -174,3 +199,7 @@ where
         }
     }
 }
+
+#[cfg(test)]
+#[path = "trace_tests.rs"]
+mod tests;
