@@ -233,8 +233,8 @@ pub(crate) async fn run_compact_loop(
     messages: &[ChatMessage],
     max_rounds: usize,
     memory: Option<&dyn TurnMemory>,
-    // 压缩请求自身的输入字符上界（None = 不裁；判据 R7）
-    char_budget: Option<usize>,
+    // 压缩请求自身的输入 token 上界（None = 不裁；判据 R7）
+    token_budget: Option<usize>,
 ) -> CompactOutcome {
     let ctx = &run.ctx;
     let scene = mode.scene();
@@ -250,10 +250,10 @@ pub(crate) async fn run_compact_loop(
     loop_messages.push(ChatMessage::user(compact_instruction(
         mode.with_user_reply(),
     )));
-    // R7：压缩请求自身也受字符上界约束 —— 超限先裁最旧消息 / 工具回执再发
+    // R7：压缩请求自身也受 token 上界约束 —— 超限先裁最旧消息 / 工具回执再发
     // （否则「超限 → 压缩失败 → 下一轮又超限」会在回环里反复撞同一堵墙）
-    if let Some(budget) = char_budget {
-        let trim = super::think_budget::trim_messages_to_char_budget(&mut loop_messages, budget);
+    if let Some(budget) = token_budget {
+        let trim = super::think_budget::trim_messages_to_token_budget(&mut loop_messages, budget);
         if trim.changed() {
             crate::log_warn!(
                 ctx,
@@ -261,12 +261,12 @@ pub(crate) async fn run_compact_loop(
                 agent_id = %run.agent_id,
                 run_id = %run.run_id,
                 scene = scene.as_str(),
-                before_chars = trim.before_chars,
-                after_chars = trim.after_chars,
+                before_tokens = trim.before_tokens,
+                after_tokens = trim.after_tokens,
                 budget = budget,
                 dropped_messages = trim.dropped_messages,
                 truncated_messages = trim.truncated_messages,
-                "压缩请求输入超过字符上界，已按降级路径裁剪"
+                "压缩请求输入超过 token 上界，已按降级路径裁剪"
             );
         }
     }
@@ -390,7 +390,7 @@ pub(crate) async fn forced_reply_compaction(
     messages: &[ChatMessage],
     summary_max_rounds: usize,
     memory: Option<&dyn TurnMemory>,
-    char_budget: Option<usize>,
+    token_budget: Option<usize>,
 ) -> String {
     let outcome = run_compact_loop(
         brain,
@@ -401,7 +401,7 @@ pub(crate) async fn forced_reply_compaction(
         messages,
         summary_max_rounds.max(1),
         memory,
-        char_budget,
+        token_budget,
     )
     .await;
     extract_user_reply(&outcome.final_text).unwrap_or_else(|| FORCED_REPLY_FALLBACK.to_string())

@@ -1,4 +1,4 @@
-//! 思考瞬时故障有界重试（R2/R3/R4/R5）与字符水位（R6）
+//! 思考瞬时故障有界重试（R2/R3/R4/R5）与 token 前置水位（R6）
 //!
 //! 与 `think_tests.rs` 同级（`think_session` 模块的子模块），可直接访问
 //! `ThinkSession` 私有件与 `THINK_MAX_RETRIES` 等常量。
@@ -469,14 +469,14 @@ fn max_retries_constant_is_within_cap() {
     assert_eq!(THINK_MAX_RETRIES, 2, "当前定档 2 次重试 / 总尝试 3");
 }
 
-// ==================== R6：字符水位 ====================
+// ==================== R6：token 水位 ====================
 
-/// 字符水位测试用上下文：无工具（排除 tools 字符干扰），首次 open 给一条很长的
+/// token 水位测试用上下文：无工具（排除 tools 底座干扰），首次 open 给一条很长的
 /// 用户消息；压缩重建（`compacted.is_some()`）后只留一条短消息 ⇒ 水位不再命中。
-struct CharBudgetContext;
+struct TokenBudgetContext;
 
 #[async_trait::async_trait]
-impl crate::service::domain::runtime::soma_business::ThinkContext for CharBudgetContext {
+impl crate::service::domain::runtime::soma_business::ThinkContext for TokenBudgetContext {
     fn tools(&self) -> Vec<crate::models::cortex_types::ToolDescriptor> {
         Vec::new()
     }
@@ -490,7 +490,7 @@ impl crate::service::domain::runtime::soma_business::ThinkContext for CharBudget
         let mut v = vec![ChatMessage::system("sys")];
         match compacted {
             Some(c) => v.push(ChatMessage::system(format!("c:{}", c.summary))),
-            None => v.push(ChatMessage::user("x".repeat(200))),
+            None => v.push(ChatMessage::user("字".repeat(200))),
         }
         Ok(v)
     }
@@ -504,36 +504,31 @@ impl crate::service::domain::runtime::soma_business::ThinkContext for CharBudget
     }
 }
 
-fn char_budget_processor(
-    brain: Arc<dyn ThinkBrain>,
-    char_threshold: Option<usize>,
-) -> ThinkProcessor {
-    let mut p = ThinkProcessor::new(Arc::new(CharBudgetContext), brain, Default::default())
+fn token_budget_processor(brain: Arc<dyn ThinkBrain>, threshold: Option<u64>) -> ThinkProcessor {
+    let mut p = ThinkProcessor::new(Arc::new(TokenBudgetContext), brain, Default::default())
         .with_turn_memory(Arc::new(MemStub::new()));
-    if let Some(chars) = char_threshold {
-        // 通过阈值反推：把 capacity 设为该字符数（份额 100%，< 1MiB）⇒ 派生同一值
-        p = p.with_context_threshold(chars as u64);
+    if let Some(t) = threshold {
+        p = p.with_context_threshold(t);
     }
     p
 }
 
-/// 字符水位：上下文很短但阈值很低 ⇒ 命中字符水位，走一次溢出压缩再继续
+/// token 前置水位：上下文很短但阈值很低 ⇒ 命中 token 水位，走一次溢出压缩再继续
 ///
-/// 同时钉「先于 token 水位」：token 用量极小（从不更新 `last_input_tokens`，
-/// token 水位根本不可能触发），只有字符维能把它拦下来。
+/// 同时钉「先于模型回报」：`last_input_tokens` 恒 0（从未成功过一轮），
+/// 只有发请求前的 `estimate_tokens` 预判能把它拦下来。
 #[tokio::test]
-async fn char_watermark_triggers_compaction_before_token_watermark() {
+async fn preflight_token_watermark_triggers_compaction_before_model_report() {
     let brain = Arc::new(ScriptBrain::new(vec![
-        Step::Final("<compacted_summary>字符水位压缩摘要</compacted_summary>".into()),
-        Step::Final("after char compaction".into()),
+        Step::Final("<compacted_summary>token水位压缩摘要</compacted_summary>".into()),
+        Step::Final("after token compaction".into()),
     ]));
     let requests = brain.requests();
-    // capacity = 150 ⇒ 字符阈值 150（初始 203 字符 ⇒ 命中）；token 阈值 150 但
-    // `last_input_tokens` 恒 0（从未成功过一轮）⇒ token 维不触发
-    let processor = char_budget_processor(brain, Some(150));
+    // capacity = 150 ⇒ token 阈值 150（初始 203 token ⇒ 命中）
+    let processor = token_budget_processor(brain, Some(150));
     assert_eq!(
-        processor.context_char_threshold, 150,
-        "字符阈值由 text_budget::think_input_char_threshold 派生"
+        processor.context_threshold, 150,
+        "token 阈值由 text_budget::think_input_token_threshold 派生"
     );
 
     let (sys, actions) = start_with_processor_for_test(processor).await;
@@ -548,7 +543,7 @@ async fn char_watermark_triggers_compaction_before_token_watermark() {
     assert_eq!(
         requests.len(),
         2,
-        "字符水位命中 ⇒ 先走一次压缩，再重建对话后 Final 一轮"
+        "token 水位命中 ⇒ 先走一次压缩，再重建对话后 Final 一轮"
     );
     assert!(
         matches!(requests[0].messages.last(), Some(ChatMessage::User { content }) if content.contains("【上下文压缩任务】")),
@@ -558,15 +553,15 @@ async fn char_watermark_triggers_compaction_before_token_watermark() {
     sys.shutdown();
 }
 
-/// 容量未配（threshold = 0）⇒ 字符水位不启用，不裁不压缩
+/// 容量未配（threshold = 0）⇒ token 水位不启用，不裁不压缩
 #[tokio::test]
-async fn unset_capacity_means_no_char_compaction() {
+async fn unset_capacity_means_no_token_compaction() {
     let brain = Arc::new(ScriptBrain::new(vec![Step::Final("plain reply".into())]));
     let requests = brain.requests();
-    let processor = char_budget_processor(brain, None);
+    let processor = token_budget_processor(brain, None);
     assert_eq!(
-        processor.context_char_threshold, 0,
-        "未配容量 ⇒ 字符水位字段为 0（不启用）"
+        processor.context_threshold, 0,
+        "未配容量 ⇒ token 水位为 0（不启用）"
     );
 
     let (sys, actions) = start_with_processor_for_test(processor).await;
@@ -584,9 +579,9 @@ async fn unset_capacity_means_no_char_compaction() {
     sys.shutdown();
 }
 
-/// with_context_threshold(Some) 派生的字符阈值与 text_budget 单一入口一致
+/// with_context_threshold(Some) 派生的 token 阈值与 text_budget 单一入口一致
 #[test]
-fn char_threshold_is_derived_from_single_source() {
+fn token_threshold_is_derived_from_single_source() {
     let p = ThinkProcessor::new(
         Arc::new(TestContext::new()),
         Arc::new(ScriptBrain::new(vec![])),
@@ -594,22 +589,101 @@ fn char_threshold_is_derived_from_single_source() {
     )
     .with_context_threshold(300_000);
     assert_eq!(
-        p.context_char_threshold,
-        crate::pkg::text_budget::think_input_char_threshold(Some(300_000)).unwrap(),
-        "必须走 text_budget::think_input_char_threshold 单一真相源"
+        p.context_threshold,
+        crate::pkg::text_budget::think_input_token_threshold(Some(300_000)).unwrap() as u64,
+        "必须走 text_budget::think_input_token_threshold 单一真相源"
     );
-    assert_eq!(p.context_char_threshold, 300_000);
+    assert_eq!(
+        p.context_threshold,
+        crate::pkg::text_budget::share::THINK_INPUT_TOKEN_HARD_CAP as u64
+    );
 }
 
-/// R7：压缩请求自身超字符上界 ⇒ 进入压缩循环前就被裁剪（旧消息不再出现在请求里）
+/// 工具描述符底座（压缩动不了）单独 ≥ 阈值时不得触发溢出压缩
+///
+/// 事故形态：59~125 个工具描述符约 90k~190k 字符，被算进请求估算后每次压缩重建
+/// 都会立刻再次超限，连烧 `MAX_OVERFLOW_COMPACTIONS` 次后误报失败。
 #[tokio::test]
-async fn compact_request_is_trimmed_to_char_budget() {
+async fn tools_baseline_does_not_trigger_overflow_compaction() {
+    struct ToolsBaselineContext;
+    #[async_trait::async_trait]
+    impl crate::service::domain::runtime::soma_business::ThinkContext for ToolsBaselineContext {
+        fn tools(&self) -> Vec<crate::models::cortex_types::ToolDescriptor> {
+            vec![crate::models::cortex_types::ToolDescriptor {
+                name: "big_tool".into(),
+                description: "字".repeat(200),
+                parameters: serde_json::json!({"type": "object"}),
+            }]
+        }
+        async fn open(
+            &self,
+            _run: &SomaRun,
+            _message: &crate::models::message::Message,
+            _compacted: Option<&crate::service::domain::runtime::soma_business::CompactedTurn>,
+        ) -> common::error::Result<Vec<ChatMessage>> {
+            Ok(vec![ChatMessage::system("sys"), ChatMessage::user("hi")])
+        }
+        async fn render(
+            &self,
+            _run: &SomaRun,
+            _message: &crate::models::message::Message,
+        ) -> ChatMessage {
+            ChatMessage::user("r")
+        }
+    }
+    let brain = Arc::new(ScriptBrain::new(vec![Step::Final("ok".into())]));
+    let requests = brain.requests();
+    let processor = ThinkProcessor::new(Arc::new(ToolsBaselineContext), brain, Default::default())
+        .with_context_threshold(150);
+
+    let (sys, actions) = start_with_processor_for_test(processor).await;
+    assert_eq!(
+        sys.submit(OrganismSignal::message(message("m1"))),
+        SubmitOutcome::Woken(Lane::Think)
+    );
+    wait_long(|| has_reply_since(&actions, 0)).await;
+    wait_long(|| !sys.is_active(Lane::Think)).await;
+    assert_eq!(
+        requests.lock().unwrap().len(),
+        1,
+        "工具底座超阈值不得触发压缩空转"
+    );
+    sys.shutdown();
+}
+
+/// 压缩后重建对话仍超容量 ⇒ 立即终态退出，不空烧 8 次压缩
+#[tokio::test]
+async fn compaction_without_progress_terminates_early() {
+    let brain = Arc::new(ScriptBrain::new(vec![Step::Final(format!(
+        "<compacted_summary>{}</compacted_summary>",
+        "字".repeat(200)
+    ))]));
+    let requests = brain.requests();
+    let processor = token_budget_processor(brain, Some(150));
+
+    let (sys, _actions) = start_with_processor_for_test(processor).await;
+    assert_eq!(
+        sys.submit(OrganismSignal::message(message("m1"))),
+        SubmitOutcome::Woken(Lane::Think)
+    );
+    wait_long(|| !sys.is_active(Lane::Think)).await;
+    assert_eq!(
+        requests.lock().unwrap().len(),
+        1,
+        "压缩无进展应一次即止损，不得连烧至上限"
+    );
+    sys.shutdown();
+}
+
+/// R7：压缩请求自身超 token 上界 ⇒ 进入压缩循环前就被裁剪（旧消息不再出现在请求里）
+#[tokio::test]
+async fn compact_request_is_trimmed_to_token_budget() {
     let brain = Arc::new(ScriptBrain::new(vec![
         Step::Final("<compacted_summary>压缩完成</compacted_summary>".into()),
         Step::Final("done".into()),
     ]));
     let requests = brain.requests();
-    let processor = char_budget_processor(brain, Some(150));
+    let processor = token_budget_processor(brain, Some(150));
 
     let (sys, actions) = start_with_processor_for_test(processor).await;
     assert_eq!(
@@ -621,14 +695,14 @@ async fn compact_request_is_trimmed_to_char_budget() {
 
     {
         let reqs = requests.lock().unwrap();
-        assert!(reqs.len() >= 2, "字符水位触发压缩 + Final");
+        assert!(reqs.len() >= 2, "token 水位触发压缩 + Final");
         let compact_req = &reqs[0];
         assert!(
             matches!(compact_req.messages.last(), Some(ChatMessage::User { content }) if content.contains("【上下文压缩任务】")),
             "压缩指令必须保留在最后"
         );
-        // 原始那条 200 字符的旧 user 消息必须先被丢掉（否则请求仍超上界）
-        // 注意排除最后一条压缩指令（它本身就 ~1000 字符，且必须完整保留）
+        // 原始那条 200 token 的旧 user 消息必须先被丢掉（否则请求仍超上界）
+        // 注意排除最后一条压缩指令（它本身很长，且必须完整保留）
         let head = &compact_req.messages[..compact_req.messages.len().saturating_sub(1)];
         assert!(
             !head
@@ -636,14 +710,22 @@ async fn compact_request_is_trimmed_to_char_budget() {
                 .any(|m| matches!(m, ChatMessage::User { content } if content.len() >= 200)),
             "超长的旧 user 消息必须已被裁掉：{head:?}"
         );
-        // chars 估算不再包含那 200 字符
-        let msg_chars =
-            crate::service::domain::runtime::soma_business::think_budget::messages_chars(
+        let before_tokens =
+            crate::service::domain::runtime::soma_business::think_budget::messages_tokens(
                 &compact_req.messages,
             );
+        // 若旧消息未被裁，估算至少多出 200 token
+        let with_old =
+            crate::service::domain::runtime::soma_business::think_budget::messages_tokens(
+                &[
+                    compact_req.messages.clone(),
+                    vec![ChatMessage::user("字".repeat(200))],
+                ]
+                .concat(),
+            );
         assert!(
-            msg_chars < 1300,
-            "裁剪后消息字符（含 ~900 字符压缩指令）不应再背着 200 字符旧消息：{msg_chars}"
+            with_old - before_tokens >= 200,
+            "裁剪后消息 token 不应再背着 200 token 旧消息：{before_tokens}"
         );
     }
     sys.shutdown();
