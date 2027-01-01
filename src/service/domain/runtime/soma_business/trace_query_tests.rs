@@ -409,7 +409,7 @@ fn sharded_files_are_scanned_by_date_then_shard_sequence() {
         dir.path(),
         "agent-a",
         "20261231.jsonl",
-        &[date_only.clone()],
+        std::slice::from_ref(&date_only),
     );
     let day1_head = json!({
         "ts": 1000, "kind": "soma_event", "event": "run_started",
