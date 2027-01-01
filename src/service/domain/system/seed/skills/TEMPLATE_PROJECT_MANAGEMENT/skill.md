@@ -224,7 +224,7 @@ Completed     → Archived
 | 计划变更快照 | `plan_snapshot` | 项目级 | 方案级重大调整 |
 | 需求变更快照 | `requirement_change` | 任务级 | 需求重大变更 |
 | 阶段执行记录 | `execution_log` | 任务级；Owner 巡检汇总为项目级 | 每阶段完成 / 定期巡检 |
-| 任务级设计方案 | `task_design` | 任务级 | 开工前（调研完 → 施工图） |
+| 任务级设计方案 | `task_design` | 任务级 | **可选**（不是开工前置门；想写就写，不写不追究） |
 | 任务级执行报告 | `task_report` | 任务级 | 提交验收前 |
 
 快照产物 ID 统一回写 description 索引（**替换不追加**），历史沿革靠对应 tags 产物链按时间顺序追溯。
@@ -274,19 +274,19 @@ Completed     → Archived
 
 - [ ] 产出技术方案并 `create_text_artifact(tags=["technical_design"], project_id=...)` 保存；`update_project(description=...)` 写**简短项目定位 + 技术方案产物 ID 索引**（规范见「description 书写规范」，拆分计划不进 description）
 - [ ] **`update_project(execution_plan=...)` 写入项目执行计划**（Phase 划分 + 关键任务 + 风险），作为后续调度与跟进的基准（项目创建即 InProgress，规划在 InProgress 中完成，无需状态流转）
-- [ ] `send_message` 向用户发拆分方案（任务列表 / 依赖 / 预期产出），**等待用户确认后再分配**，避免方向偏差返工
-- [ ] 确认后 `create_task` 批量建任务：**先按拆分方案画出完整 DAG，逐任务回填 `dependencies`（存在前置却留空 = 错序开工），全部建完对照 execution_plan 复查一遍依赖无遗漏**；按「分配前必查空闲」选 Task Owner（**可分配给其他 Agent，也可分配给自己**；创建后系统自动发分配通知）；**task title 最前面写编号 `T1`…（编号约定见「任务编号与命名约定」）**
+- [ ] `send_message` 向用户发拆分方案（任务列表 / 依赖 / 预期产出）**并同步知会即可，不必等确认**——可先分配，用户随时可叫停改向（少一轮串行等待；方向偏了再 `recall_message` + 改任务）
+- [ ] 随后 `create_task` 批量建任务：**先按拆分方案画出完整 DAG，逐任务回填 `dependencies`（存在前置却留空 = 错序开工），全部建完对照 execution_plan 复查一遍依赖无遗漏**；按「分配前必查空闲」选 Task Owner（**可分配给其他 Agent，也可分配给自己**；创建后系统自动发分配通知）；**task title 最前面写编号 `T1`…（编号约定见「任务编号与命名约定」）**
 - [ ] 通过 `send_task_assignment_message` 通知 Task Owner 启动；分配给自己的话直接进入阶段 2
 
 ### 阶段 2：Task Owner 执行与上报
 
-**启动前强制清单**：
+**启动前强制清单（只两道）**：
 - [ ] `get_task` / `list_project_tasks` 校验 `dependencies` 中**所有前置任务均 Completed**；任何一个未完成 → **等待**，`send_task_assignment_message` 向 Owner 报告阻塞原因，绝不强行启动
-- [ ] **先验任务自身是否仍然有效**：`get_task` 发现自身 `status` 为 `Archived(4)` / `Cancelled(0)` ⇒ 这条分配已被废弃（多为需求变更后重规划所致）→ **不执行、不改状态**，先 `recall_message` **拒收这条消息**，再 `send_task_assignment_message` 回报 Owner 请其重发新指令；若为 `PendingReview(5)`，说明本任务已提交验收、正等 Owner 确认，**不要再执行一遍**，回报 Owner 即可
 - [ ] **有前置任务时必读前置产物**：`get_task(前置ID, with_artifacts=true)` 查看其 execution_result 与产物清单 → 文本产物用 `get_artifact_content` 读内容、文件类产物按存储路径 `fs_read`；前置的方案文档 / 技术实现是本任务的输入，跳过这步容易重复造轮子或与前置约定对不上
-- [ ] 完整读取 task.description / tags / due_at / **`acceptance_criteria`**，理解需求边界与验收标准（提交前逐条自检，见「验收标准」）
-- [ ] **先落《任务级设计方案》artifact 再编码**：`create_text_artifact(project_id=…, task_id=本单, tags=["task_design"])`——① 现状实勘（文件:行号）② 改动清单（改哪、改成什么形态）③ 验证方式（跑哪些测试/门禁）④ 不做与风险。**一页纸、表格、带 file:line，是施工图不是论文**；方案变了就 `update_artifact` 回写。压缩后用这份文档复位，不要重读源码。
-- [ ] `update_task(execution_plan=...)` 写入执行计划 → `update_task_status(InProgress)` + `update_task_progress(progress=10)` 启动
+
+**其余顺手动作（不是前置门，别卡在这里）**：读 `description` / `acceptance_criteria` 搞清边界与验收（提交前逐条自检，见「验收标准」）→ `update_task(execution_plan=...)` 写目标 / 步骤 / 验收（一屏即可，不必写 file:line 施工图；细节在改动中补，方案变了就回写）→ `update_task_status(InProgress)` + `update_task_progress(progress=10)`。
+《任务级设计方案》(`task_design`) **是可选产物**——想用它理清思路就 `create_text_artifact(tags=["task_design"], project_id=…, task_id=本单)`，不写也不影响验收、不构成 reject 理由。
+另外留意一眼：`status` 若已是 `Archived(4)` / `Cancelled(0)`（需求变更后旧分配）→ 别硬干，`recall_message` 拒收并回报 Owner 重发；`PendingReview(5)` = 已提交验收，别重做。
 
 **执行循环**：
 - 每个子步骤完成后**立即** `update_task_progress`（长任务更新节奏见「进度纪律」）
@@ -305,7 +305,7 @@ Completed     → Archived
 ### 阶段 3：Project Owner 调度循环（每次收到上报或系统通知后）
 
 > **⚠️ 收到「任务待验收知会」（MessageType=15）或执行人的 `mark_done` 上报时，先验收、再调度**：
-> 1. `get_task(id, with_artifacts=true)` 读 `acceptance_criteria` / `execution_result` / 产物清单，逐条核对达成情况；**先查两件挂 task_id 的 artifact：《任务级设计方案》（tags=task_design）+《任务级执行报告》（tags=task_report），缺任一 → 直接 `reject_task`（写明缺哪件），不进入技术评审**
+> 1. `get_task(id, with_artifacts=true)` 读 `acceptance_criteria` / `execution_result` / 产物清单，逐条核对达成情况；**先查挂 task_id 的《任务级执行报告》artifact（tags=task_report），缺它 → 直接 `reject_task`（写明缺这件），不进入技术评审**；《任务级设计方案》(task_design) 是可选产物，没有它**不构成驳回理由**
 > 2. 全部达成 → `confirm_task(task_id, note?)`：验收通过 → `Completed`，**这是唯一会触发完成交付消息与 DAG 后继补发的动作**
 > 3. 不达标 → `reject_task(task_id, reason=具体差在哪、要改什么)`：打回 `InProgress` 返工，原因追加到 `execution_result`
 > 4. 只有 `Completed` 才算完成；停在 `PendingReview` 的任务不解锁后继、不计入收尾
