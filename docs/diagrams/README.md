@@ -65,7 +65,7 @@
 | [ai-orz-infra.html](./ai-orz-infra.html) | 组件级 | 配置 → 连接池与迁移 → 路径与 JSONL（pkg/jsonl：writer + sidecar）→ 向量重建三档 → 后台任务 → 打包发布 | 启动与配置 / 运行期资源 / 构建与发布 | 12-基础设施与部署 |
 | [ai-orz-data-model.html](./ai-orz-data-model.html) | ER 图（表级） | 三族九表：身份 / 工作 / 知识图谱，字段取自现网 SQLite schema（`projects` 含 `kind` 项目类型列：`normal` / `reflex`；`agents` 增 cerebellum_provider_id / ear_provider_id / mouth_provider_id 三列：器官 provider 绑定，NULL 跟随全局默认）| 身份与组织 / 任务与消息 / 知识图谱三件套 | 13-数据模型 |
 | [ai-orz-testing.html](./ai-orz-testing.html) | 组件级 | fmt / clippy / test / docs_lint / inline-test-lint 五道门禁 + 护栏用例 | 门禁组合 / 测试分层 / 文档与索引 | 14-测试 |
-| [ai-orz-voice-call.html](./ai-orz-voice-call.html) | 组件级 | 语音五官：耳朵听（ASR 字节嗅探）· 嘴巴说（TTS SSE 分块）· 2026-12-31 耳/口器官入驻 soma（VoiceProcessor 常驻 Lane::Voice · Utterance → Lane::Think · VoiceOutputEffector 吃 ThinkDelta → 句读 → 复用 tts_stream 流式 TTS · barge-in 取消 Think 通道）· 通话=专注项目下的新任务（一次点击整链 / 上行只发二进制 / 声音开关走 GainNode）· 资源生命周期托管（WS + 周期器 + SSE 统一走 hooks 基建）· **语音面板只对 `call:` 场景可见**（专注 `reflex:` 保留文字输入区），场景快捷按钮态按运行时 mode 校正 · **器官即工具**：耳朵 `listen_audio`（转写回写附件 description，来源 asr）· 嘴巴 `speak_text`（落 mp3 附件，朗读文本写 description，来源 tts）· 器官绑定 ear·mouth provider + 标准音色档位 `VoiceStyle`（协议层 `resolve_tts_voice` 翻译）· 语音消息一等类型 `Audio`（60 秒 / 仅一个音频附件）· 转写划区（`description` = 人工说明 + `[语音转写]` 段）+ `listen_audio` 缓存复用（`force=true` 才重听）+ 资源行注入转写全文（正文已含则只指路） · **拨号在飞离场 `DialFlight`（2026-12-24）**：Dialing 期 abandon → Pending → `land_ok()==true` 落地侧补 `/call/end`；land_err 回 Idle；**通话结束三出口 → `on_call_ended` → 页面壳 replace 回 `agent:<aid>`（清 URL `call:` 后缀）** | 通话主链路 / 音频数据面 / 资源生命周期（2027-01-01 重渲染：19 组件 / 22 连线 / 3 视图 / 9 卡片，evidence revision 4e877b7c；补「空 Run 自循环与资源释放」卡） | 11-前端应用 |
+| [ai-orz-voice-call.html](./ai-orz-voice-call.html) | 组件级 | 语音五官：耳朵听（ASR 字节嗅探）· 嘴巴说（TTS SSE 分块）· 2026-12-31 耳/口器官入驻 soma（VoiceProcessor 常驻 Lane::Voice · Utterance → Lane::Think · VoiceOutputEffector 吃 ThinkDelta → 句读 → 复用 tts_stream 流式 TTS · barge-in 取消 Think 通道）· 通话=专注项目下的新任务（一次点击整链 / 上行只发二进制 / 声音开关走 GainNode）· 资源生命周期托管（WS + 周期器 + SSE 统一走 hooks 基建）· **语音面板只对 `call:` 场景可见**（专注 `reflex:` 保留文字输入区），场景快捷按钮态按运行时 mode 校正 · **器官即工具**：耳朵 `listen_audio`（转写回写附件 description，来源 asr）· 嘴巴 `speak_text`（落 mp3 附件，朗读文本写 description，来源 tts）· 器官绑定 ear·mouth provider + 标准音色档位 `VoiceStyle`（协议层 `resolve_tts_voice` 翻译）· 语音消息一等类型 `Audio`（60 秒 / 仅一个音频附件）· 转写划区（`description` = 人工说明 + `[语音转写]` 段）+ `listen_audio` 缓存复用（`force=true` 才重听）+ 资源行注入转写全文（正文已含则只指路） · **2027-01-02 视觉帧通道（ORZV）**：一条 WS binary 两个魔数分道（前 4B == ORZV → 视觉帧，否则原样走耳 send_audio）· 前端 640×360 q0.5 3s 节拍抽帧 → [ORZV][kind] → 复用 send_binary 出口 · 后端帧槽 latest-wins + Think 直注 ImagePart（不落盘不建 attachment）· 下行 0x01 云端画面预留不实现 · **拨号在飞离场 `DialFlight`（2026-12-24）**：Dialing 期 abandon → Pending → `land_ok()==true` 落地侧补 `/call/end`；land_err 回 Idle；**通话结束三出口 → `on_call_ended` → 页面壳 replace 回 `agent:<aid>`（清 URL `call:` 后缀）** | 通话主链路 / 音频数据面 / 资源生命周期 / 视觉帧通道（2027-01-02 重渲染：19 组件 / 22 连线 / 4 视图 / 10 卡片，evidence revision cae61429；补「视觉帧通道」卡与④视图） | 11-前端应用 |
 
 ## 三、阅读顺序
 
@@ -3239,3 +3239,35 @@ frontend 几何：`properCrossings=0 / resolvedCrossovers=1 / maxBends=3 / route
 **未做人眼视觉复核**：以上结论全部来自自动几何度量与门禁 exit code。
 
 **既有腐坏登记**：20 张中多张 evidence `revision` 仍停在早前批（既有，非本批引入）；本轮刷的 2 张 revision = `4e877b7c` 在 feature 分支上（尚未合入 main，属预期）。
+
+### 2027-01-02 增量同步（1 张重渲染：voice-call，revision → `cae61429`）
+
+**判图基数**：`git diff --no-renames --name-only origin/main...HEAD` = **17 条路径**（无 rename；本 PR 全量），`git status --porcelain` 仅文档未提交（图纸笔将单独提交）。逐张与 20 张图 HTML 的 `archify-source-evidence-data` `nodes{}`（`{node_id: [{path}]}`）求交，**逐图重判全部 20 张、不继承上轮结论**。
+
+本轮 touched（求交实测）：voice-call **6**（`frontend/src/components/voice/{call,mod,runtime}.rs`、`frontend/src/hooks/use_web_socket.rs`、`src/handlers/voice/call_session.rs`、`src/service/domain/runtime/soma_business/voice/ear.rs`）；architecture 1（`awakening.rs`，+1/−1）；messaging 1（`awakening.rs`，+1/−1）；其余 17 张 **0**。
+
+| 图 | touched | 档位 | 理由 |
+|---|---|---|---|
+| ai-orz-voice-call.html | 6 | **真需刷** | 承载域=语音五官 / 通话 WS 双向流 / 资源生命周期，本批在承载域新增一条**视觉帧通道**：一侧 WS binary 通道两个魔数分道（ORZV 视觉帧 vs EBML 音频片）、帧槽 latest-wins、Think 直注 ImagePart、前端 640×360 q0.5 3s 节拍抽帧与释放收口。改：revision → `cae61429`；subtitle 补视觉帧通道段；**新增第 10 张卡「视觉帧通道」6 条**；**新增第 4 个视图「④ 视觉帧通道」**（focus panel/uplink/session/stream/hooks）。**结构数 19 组件 / 22 连线 / 4 视图 / 10 卡片**（组件与连线不变）。 |
+| ai-orz-architecture.html | 1 | 不刷（机械适配） | 命中 `awakening.rs`，diff 仅 `image_part_admission` 由私有提为 `pub(crate)`（+1/−1，函数体零改动）。总图该组件语义未变。 |
+| ai-orz-messaging.html | 1 | 不刷（机械适配） | 同上：`awakening.rs` 仅一行可见性变更，消息链路未动。 |
+| 其余 17 张 | 0 | 不刷 | 本批 17 条路径全在 voice 通话相关（前端 voice/ 组件 + 后端 voice / vision_wire / vision_frame）；无新表 / 无新端点 / 无新配置段；`evidence revision` 距 HEAD 复核均早于本批且无「承载域形态级重写」二次命中。 |
+
+**改动明细（voice-call）**：`meta.repository.revision` → `cae6142999d564c933743b95be024c53b322d5d6`；subtitle 尾追加「2027-01-02 视觉帧通道（ORZV）…」段；views 加第 4 个 `vision` 视图；新增第 10 卡（dot=violet，6 条：魔数分道 / 摄取只协议级校验 / 帧槽 latest-wins 不 await / Think 直注共享 4 张预算 / 下行 0x01 预留不实现 / toBlob 第三参数字 + release_vision 早于 release_mic_after_tail）。
+
+**几何指标（新产物 vs 旧产物，archify check 实测）**：**逐项相等** —— properCrossings 0 / maxBends 2 / routesOverSuggestedBends 0 / maxStretch 1.195 / minSegmentPx 24 / minInteriorSegmentPx 123 / desktopReadabilityIssues 0 / ambiguousCorridors 0。
+
+**体积与 sha256 前 16**：voice-call `885,376 → 888,417` B；sha16 `c41fc91ba0b51ce9 → c76f91616667ed6d`。
+
+**门禁（本地实测 exit code）**
+- `archify validate architecture candidate.json --repo-root` → exit 0（0 errors / 0 warnings）
+- `archify finalize architecture candidate.json <out.html> --browser-check --out-dir diagrams-sync-r88/out --repo-root --json` → gates: validate pass · deliver pass · check pass · browser-check pass，diagnostics 0
+- 装产物后 `archify check docs/diagrams/ai-orz-voice-call.html --json` → ok=true；`docs/diagrams/*.json` 收据实测 **0**
+
+**入口三处已同步**：`docs/diagrams/README.md`（voice-call 清单行 + 本节）、`docs/ARCHITECTURE.md`（导航行 + 图清单行）、`docs/index.html`（voice-call 卡片 desc + 一句视觉帧）。
+
+**未做人眼视觉复核**：以上结论全部来自自动几何度量与门禁 exit code。
+
+**既有腐坏登记**：20 张中多张 evidence `revision` 仍停在早前批（既有，非本批引入）；本轮刷的 voice-call revision = `cae61429` 在 feature 分支上（尚未合入 main，属预期）。
+
+**降粒度说明**：先试过「新增组件 + 2 条边」的 r87 版本（20 组件 / 24 连线），门禁全绿但 advisory 明显劣化（resolvedCrossovers 0→5、maxBends 2→4、routesOverSuggestedBends 0→2）⇒ 按 SOP 4.4 降粒度：放弃新增组件与边，语义由卡片 + 视图承接（r88 版本几何逐项与基线相等）。
