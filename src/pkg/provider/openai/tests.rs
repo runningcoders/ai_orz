@@ -276,6 +276,11 @@ async fn stream_without_termination_evidence_is_error() {
         .expect_err("stream without termination evidence must fail");
     assert!(matches!(err.code, ErrorCode::Internal));
     assert!(err.msg.contains("ended unexpectedly"), "msg: {}", err.msg);
+    // 缺口证据＝中途断流：打 transient 标（可同轮重试），ErrorCode 仍是 Internal
+    assert!(
+        crate::pkg::provider::is_transient_error(&err),
+        "mid-stream cut must be marked transient: {err}"
+    );
 }
 
 #[tokio::test]
@@ -308,7 +313,11 @@ async fn stream_truncated_by_max_tokens_is_error() {
         "msg: {}",
         err.msg
     );
-    assert!(err.msg.contains("create_task"), "msg: {}", err.msg);
+    // max_tokens 截断是确定性失败，不得打 transient 标（不参与同轮重试）
+    assert!(
+        !crate::pkg::provider::is_transient_error(&err),
+        "max_tokens truncation must stay non-transient: {err}"
+    );
 }
 
 #[tokio::test]

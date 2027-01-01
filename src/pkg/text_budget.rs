@@ -71,6 +71,23 @@ pub(crate) mod share {
     /// @200K ⇒ 800 token，对应改造前 `MAX_SUMMARY_CHARS = 800`。
     pub(crate) const INTENT_SUMMARY_BP: u32 = 40;
 
+    /// 思考请求的**输入字符**水位份额（100% of capacity）
+    ///
+    /// 与 token 水位并存、**先于 token 水位**触发上下文溢出压缩。
+    /// 为什么取 100% 而不是某个更小的比例：字符数是 token 数的**上界**
+    /// （CJK 1 字符≈1 token，英文 1 token≈4 字符 ⇒ tokens ≤ chars），
+    /// 所以「字符数 ≥ 容量」是一个**保守的提前量**——它一定不晚于 token 水位。
+    /// 这一维是 2027-01-01 事故后**新增的防护**（此前 `src/` 里对字符硬顶零实现），
+    /// 不是修既有 bug。
+    pub(crate) const THINK_INPUT_CHAR_BP: u32 = BASIS;
+
+    /// 单次模型请求输入字符的**上游硬顶**（1 MiB）
+    ///
+    /// 上游对请求体有字节上限约束；我们按字符数取同一量级做兜底（保守、只松不紧）。
+    /// 与 [`THINK_INPUT_CHAR_BP`] 的关系：`min(capacity 折算, 硬顶)` ——
+    /// 容量未配时返回 `None`（不裁），不是「用硬顶兜底」。
+    pub(crate) const THINK_INPUT_CHAR_HARD_CAP: usize = 1_048_576;
+
     /// 轻量落档（`quick_turn`）的原文记账上限（0.6%）
     ///
     /// @200K ⇒ 1_200 token，对应改造前 `QUICK_TURN_HARD_CAP_CHARS = 1_200`。
@@ -87,6 +104,26 @@ pub(crate) fn tokens_of(capacity: Option<u64>, bp: u32) -> Option<usize> {
     let capacity = capacity?;
     let tokens = ((capacity as u128) * (bp as u128) / (share::BASIS as u128)) as usize;
     Some(tokens.max(1))
+}
+
+/// 按容量占比换算成**字符**预算（容量未配 ⇒ `None` ＝ 不裁）
+///
+/// 与 [`tokens_of`] 同形同口径，只是单位是字符（见 [`share::THINK_INPUT_CHAR_BP`]）。
+pub(crate) fn chars_of(capacity: Option<u64>, bp: u32) -> Option<usize> {
+    let capacity = capacity?;
+    let chars = ((capacity as u128) * (bp as u128) / (share::BASIS as u128)) as usize;
+    Some(chars.max(1))
+}
+
+/// 思考请求输入字符水位的**唯一入口**（判据 R6 的单一真相源）
+///
+/// 口径：`min(容量折算字符数, 1 MiB 硬顶)`；**容量未配 ⇒ `None` ⇒ 不裁**
+/// （与 [`tokens_of`] 的「未配不猜不裁」同一约定）。
+///
+/// 诚实边界：这是**字符数估算**，不是精确 token 数。
+pub(crate) fn think_input_char_threshold(capacity: Option<u64>) -> Option<usize> {
+    let by_share = chars_of(capacity, share::THINK_INPUT_CHAR_BP)?;
+    Some(by_share.min(share::THINK_INPUT_CHAR_HARD_CAP))
 }
 
 /// 同池总和自校验（编译期，零运行时成本）：abort 摘要的四段
@@ -172,6 +209,29 @@ mod tests {
         assert_eq!(tokens_of(Some(1), share::ABORT_ERROR_MESSAGE_BP), Some(1));
     }
 
+    /// R6：字符阈值单一入口 —— 容量未配 ⇒ None（不裁）
+    #[test]
+    fn think_input_char_threshold_none_when_capacity_unset() {
+        assert_eq!(think_input_char_threshold(None), None);
+    }
+
+    /// R6：容量已配 ⇒ 按容量折算；超过 1 MiB 硬顶时封顶
+    #[test]
+    fn think_input_char_threshold_follows_capacity_and_caps_at_one_mib() {
+        assert_eq!(
+            think_input_char_threshold(Some(300_000)),
+            Some(300_000),
+            "份额 100%：300K 容量 ⇒ 300K 字符"
+        );
+        assert_eq!(think_input_char_threshold(Some(1_000_000)), Some(1_000_000));
+        assert_eq!(
+            think_input_char_threshold(Some(5_000_000)),
+            Some(share::THINK_INPUT_CHAR_HARD_CAP),
+            "超过 1 MiB 必须封顶"
+        );
+        assert_eq!(share::THINK_INPUT_CHAR_HARD_CAP, 1_048_576);
+    }
+
     /// 单份额不越 100%（本模块各组是独立字段、不共池，故无总和硬顶；
     /// 但「单份额超过整个容量」一定是算错了）
     #[test]
@@ -185,6 +245,7 @@ mod tests {
             share::LEXICON_PROMPT_BP,
             share::INTENT_ITEM_BP,
             share::INTENT_SUMMARY_BP,
+            share::THINK_INPUT_CHAR_BP,
         ] {
             assert!(bp <= share::BASIS, "share {bp} bp exceeds 100%");
         }

@@ -182,10 +182,11 @@ pub(crate) async fn send_chat_request(
     log_debug!(
         ctx,
         "cortex_chat_request",
-        "POST {} model={} messages={}",
+        "POST {} model={} messages={} bypass_system_proxy={}",
         url,
         provider.model_name,
-        messages.len()
+        messages.len(),
+        presets::model_no_proxy_enabled()
     );
 
     let resp = client
@@ -678,12 +679,16 @@ where
 ///    与病因无关的错；在此直接失败，并把截断现场的规模信息带出去。
 fn check_stream_end(acc: &StreamAccumulator) -> Result<()> {
     if !acc.saw_done && acc.finish_reason.is_none() {
-        return Err(err!(
+        // 打「传输层瞬态」标（见 `mark_transient`）：缺结束证据＝连接在生成中途
+        // 被切断，与 transport_error 同族；`ErrorCode` 仍是 Internal、
+        // `Error::is_retryable()` 口径不变。finish_reason=length（下面那条）是
+        // max_tokens 截断，属确定性失败，不打标。
+        return Err(super::mark_transient(err!(
             Internal,
             "chat completions stream ended unexpectedly: no `[DONE]` and no finish_reason \
              (connection cut mid-stream), content_len={}",
             acc.content.len()
-        ));
+        )));
     }
     if acc.finish_reason.as_deref() == Some("length") {
         let pending: Vec<&str> = acc.tool_calls.values().map(|t| t.name.as_str()).collect();
@@ -875,10 +880,12 @@ pub(crate) fn transport_error(kind: &str, e: reqwest::Error) -> Error {
     };
     let root = error_root_cause(&e);
     let root = if root.is_empty() { "<no cause>" } else { &root };
-    err!(
+    // 打「传输层瞬态」标（见 `mark_transient`）：`ErrorCode` 仍是 Internal，
+    // 只有同轮重试策略读这个标记；nack 通道的 is_retryable() 口径不受影响。
+    super::mark_transient(err!(
         Internal,
         "{kind} request failed ({tag}): {e}; root cause: {root}"
-    )
+    ))
 }
 
 /// 沿 error source 链走到最底层，取根因文本。

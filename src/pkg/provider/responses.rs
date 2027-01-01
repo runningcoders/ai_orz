@@ -92,11 +92,12 @@ async fn send_responses_request(
     log_debug!(
         ctx.clone(),
         "cortex_responses_request",
-        "POST {} model={} messages={} tools={}",
+        "POST {} model={} messages={} tools={} bypass_system_proxy={}",
         url,
         provider.model_name,
         messages.len(),
-        tools.len()
+        tools.len(),
+        presets::model_no_proxy_enabled()
     );
 
     let resp = client
@@ -976,11 +977,15 @@ where
     // 走到这里说明连接在中途被切断且**没有任何终态事件**。
     // 显式失败：半截结果一旦当成功返回，下游只会看到「工具参数整包为 null」
     // 这种与病因完全无关的错误。
-    ResponsesStreamEnd::Failed(err!(
+    //
+    // 打「传输层瞬态」标（见 `mark_transient`）：中途断流是同一族瞬态故障，
+    // 应允许同轮有界重试；`ErrorCode` 仍是 Internal，`Error::is_retryable()`
+    // 不受影响（nack 通道口径不变）。
+    ResponsesStreamEnd::Failed(super::mark_transient(err!(
         Internal,
         "responses stream ended without a terminal event \
          (completed/incomplete/failed): connection cut mid-stream"
-    ))
+    )))
 }
 
 /// 处理一条 SSE 行：语义事件回调出去，终态/失败返回 `Some(end)`，其余返回 `None`

@@ -30,6 +30,8 @@ pub struct ThinkProcessor {
     options: ModelCallOptions,
     max_rounds: Option<usize>,
     context_threshold: u64,
+    /// 输入字符水位（0 = 不启用；由 `text_budget::think_input_char_threshold` 派生）
+    context_char_threshold: usize,
     summary_max_rounds: Option<usize>,
     turn_memory: Option<Arc<dyn TurnMemory>>,
 }
@@ -47,6 +49,7 @@ impl ThinkProcessor {
             options,
             max_rounds: None,
             context_threshold: 0,
+            context_char_threshold: 0,
             summary_max_rounds: None,
             turn_memory: None,
         }
@@ -59,8 +62,16 @@ impl ThinkProcessor {
     }
 
     /// 设置上下文溢出压缩阈值（输入 token；0 = 不启用）
+    ///
+    /// 同时按同一容量派生**字符水位**（`text_budget::think_input_char_threshold`，
+    /// 单一真相源）；0 / 未配 ⇒ 字符水位也不启用（不裁）。
     pub(crate) fn with_context_threshold(mut self, threshold: u64) -> Self {
         self.context_threshold = threshold;
+        self.context_char_threshold = if threshold == 0 {
+            0
+        } else {
+            crate::pkg::text_budget::think_input_char_threshold(Some(threshold)).unwrap_or(0)
+        };
         self
     }
 
@@ -93,6 +104,7 @@ impl Processor<OrganismSignal, OrganismAction> for ThinkProcessor {
                     .unwrap_or(365)
             }),
             context_threshold: self.context_threshold,
+            context_char_threshold: self.context_char_threshold,
             summary_max_rounds: self.summary_max_rounds.unwrap_or(3),
             turn_memory: self.turn_memory.clone(),
             messages: Vec::new(),
@@ -145,6 +157,8 @@ struct ThinkSession {
     options: ModelCallOptions,
     max_rounds: usize,
     context_threshold: u64,
+    /// 输入字符水位（0 = 不启用），**先于** token 水位判定
+    context_char_threshold: usize,
     summary_max_rounds: usize,
     turn_memory: Option<Arc<dyn TurnMemory>>,
     /// 当前对话（随工具往返与补充消息增长）
@@ -181,6 +195,39 @@ struct ThinkSession {
     /// 不丢弃而是暂存于此，Run 结束时原样重投（`take` 后 `emit_signal` → 新 Run）。
     /// 只留最新一条：耳侧每次发来的都是「本 turn 至此刻的全文」，最新即最全。
     voice_pending: Option<OrganismSignal>,
+}
+
+/// 字符水位 → 压缩请求字符预算（0 = 未配 ⇒ `None` ⇒ 不裁）
+fn char_budget_of(char_threshold: usize) -> Option<usize> {
+    (char_threshold > 0).then_some(char_threshold)
+}
+
+/// 同一轮同一请求的最大重试次数（≤2；总尝试 ≤3）——判据 R2
+pub(crate) const THINK_MAX_RETRIES: u32 = 2;
+/// 重试退避基数（毫秒）：第 1 次重试 200ms、第 2 次 400ms（指数）
+pub(crate) const THINK_RETRY_BASE_BACKOFF_MS: u64 = 200;
+/// 重试退避指数部分的硬上限（毫秒）
+pub(crate) const THINK_RETRY_MAX_BACKOFF_MS: u64 = 1_000;
+
+/// 第 `attempt` 次重试（1 基）的退避毫秒：指数 + 抖动（0..=BASE/2）
+///
+/// 纯函数：`jitter_nanos` 由调用方取自时钟低位，便于单测钉上下界。
+/// 上界 = `MAX_BACKOFF + BASE/2` = 1100ms（两次重试总和 ≤ 1.5s，不拖长思考）。
+pub(crate) fn think_retry_backoff_ms(attempt: u32, jitter_nanos: u64) -> u64 {
+    let shift = attempt.saturating_sub(1).min(16);
+    let exp = THINK_RETRY_BASE_BACKOFF_MS.saturating_mul(1u64 << shift);
+    let capped = exp.min(THINK_RETRY_MAX_BACKOFF_MS);
+    let jitter = jitter_nanos % (THINK_RETRY_BASE_BACKOFF_MS / 2 + 1);
+    capped.saturating_add(jitter)
+}
+
+/// 取本机时钟低位作抖动源（零新依赖；不要求高质量随机）
+fn retry_jitter_nanos(attempt: u32) -> u64 {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0);
+    nanos ^ (u64::from(attempt).wrapping_mul(0x9E37_79B9))
 }
 
 /// 会话主循环的两种正常出口（异常出口走 `Result::Err`）
@@ -362,8 +409,28 @@ impl ThinkSession {
 
 impl ThinkSession {
     /// 是否已到上下文溢出阈值（需先压缩再进入下一轮）
+    ///
+    /// **字符水位先于 token 水位**（判据 R6）：
+    /// - 字符维：估算本轮请求输入字符量（messages + tools），与 `context_char_threshold`
+    ///   比较。它是「请求先把上游撞爆、last_input_tokens 来不及涨」的那道闸。
+    /// - token 维：沿用原口径（`last_input_tokens >= context_threshold`）。
+    ///
+    /// 两维都遵循「0 = 不启用」；容量未配时字符阈值 = 0 ⇒ 不裁。
     fn needs_overflow_compaction(&self) -> bool {
+        if self.needs_char_overflow_compaction() {
+            return true;
+        }
         self.context_threshold > 0 && self.last_input_tokens >= self.context_threshold
+    }
+
+    /// 字符维水位：本轮请求输入字符估算是否已到阈值
+    fn needs_char_overflow_compaction(&self) -> bool {
+        if self.context_char_threshold == 0 {
+            return false;
+        }
+        let tools = self.context.tools();
+        let chars = super::think_budget::estimate_think_input_chars(&self.messages, &tools);
+        chars >= self.context_char_threshold
     }
 
     /// 溢出压缩回环：压缩当前工作对话并重建首轮对话，随后继续主循环
@@ -385,6 +452,7 @@ impl ThinkSession {
             agent_id = %run.agent_id,
             run_id = %run.run_id,
             threshold = self.context_threshold,
+            char_threshold = self.context_char_threshold,
             compaction = self.overflow_compactions,
             "上下文接近上限，执行溢出压缩"
         );
@@ -403,6 +471,7 @@ impl ThinkSession {
             &self.messages,
             ARCHIVE_MAX_ROUNDS,
             self.turn_memory.as_deref(),
+            char_budget_of(self.context_char_threshold),
         )
         .await
     }
@@ -468,6 +537,7 @@ impl ThinkSession {
             &self.messages,
             self.summary_max_rounds,
             self.turn_memory.as_deref(),
+            char_budget_of(self.context_char_threshold),
         )
         .await;
         let content = format!("{}{summary}", exhausted_final_notice(self.max_rounds));
@@ -531,6 +601,7 @@ impl ThinkSession {
         let tools = self.context.tools();
         let messages = self.messages.clone();
         let run = run.clone();
+        let char_budget = char_budget_of(self.context_char_threshold);
         tokio::spawn(async move {
             let outcome = run_compact_loop(
                 brain.as_ref(),
@@ -541,6 +612,7 @@ impl ThinkSession {
                 &messages,
                 ARCHIVE_MAX_ROUNDS,
                 Some(memory.as_ref()),
+                char_budget,
             )
             .await;
             if outcome.compacted_summary.is_some() {
@@ -678,6 +750,68 @@ impl ThinkSession {
         }
     }
 
+    /// 一轮流式思考 + 有界重试（判据 R2/R3/R4/R5）
+    ///
+    /// 重试门槛严格：`retryable && !streamed`。
+    /// - `retryable` 只对 [`ThinkError::Transient`] 为真（传输层断流 / 空闲超时）；
+    ///   鉴权 / 400 / 内容过滤 / 截断 / 限流（429）/ 5xx 均不是 `Transient` ⇒ 本层 0 次重试
+    ///   （限流与 5xx 交既有 consumer nack / AOP 重投通道，不叠第二层）。
+    /// - `streamed` 为真（已吐正文/推理增量，或已「就绪即派」出工具调用）⇒ 不重试，
+    ///   避免重复投递可见文本、重复派同一 `tool_call_id`。
+    /// - 最多重试 [`THINK_MAX_RETRIES`] 次（总尝试 ≤ 3），指数退避 + 抖动；
+    ///   每次重试打一条 warn（attempt / max / backoff_ms / reason 四要素）。
+    /// - 失败轮不 `emit_round`、不写 `self.rounds`、不动 `self.messages` ⇒
+    ///   重试不重跑已完成轮次、不重复写 round 事件；`save_abort` / `abort_brief`
+    ///   只在重试耗尽后由 `Session::run` 走首次失败的同一路径。
+    async fn think_round_with_retry(
+        &mut self,
+        cx: &RunContext<OrganismSignal, OrganismAction>,
+        run: &SomaRun,
+        cancel: &CancelToken,
+    ) -> Result<super::round_runner::RoundStep> {
+        let mut retries: u32 = 0;
+        loop {
+            let step = super::round_runner::run_round(
+                self.brain.as_ref(),
+                &self.options,
+                self.context.tools(),
+                cx,
+                run,
+                &mut self.messages,
+                self.rounds,
+                cancel,
+                // 本会话持有 awaiting 并对账终态 ⇒ 开启「工具就绪即派」
+                true,
+            )
+            .await?;
+            let reason = match &step.turn {
+                super::round_runner::RoundTurn::Failed(reason) => Some(reason.as_str()),
+                _ => None,
+            };
+            let can_retry = step.retryable
+                && !step.streamed
+                && retries < THINK_MAX_RETRIES
+                && !cancel.is_cancelled();
+            let (Some(reason), true) = (reason, can_retry) else {
+                return Ok(step);
+            };
+            retries += 1;
+            let backoff_ms = think_retry_backoff_ms(retries, retry_jitter_nanos(retries));
+            crate::log_warn!(
+                &run.ctx,
+                "soma.think",
+                agent_id = %run.agent_id,
+                run_id = %run.run_id,
+                attempt = retries,
+                max = THINK_MAX_RETRIES,
+                backoff_ms = backoff_ms,
+                reason = %reason,
+                "思考瞬态失败，本轮内重试"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+        }
+    }
+
     /// 发起一轮流式思考并按终态更新对话状态
     async fn think_round(
         &mut self,
@@ -685,19 +819,7 @@ impl ThinkSession {
         run: &SomaRun,
         cancel: &CancelToken,
     ) -> Result<RoundOutcome> {
-        let step = super::round_runner::run_round(
-            self.brain.as_ref(),
-            &self.options,
-            self.context.tools(),
-            cx,
-            run,
-            &mut self.messages,
-            self.rounds,
-            cancel,
-            // 本会话持有 awaiting 并对账终态 ⇒ 开启「工具就绪即派」
-            true,
-        )
-        .await?;
+        let step = self.think_round_with_retry(cx, run, cancel).await?;
         let early_dispatched = step.early_dispatched;
         match step.turn {
             super::round_runner::RoundTurn::Cancelled => Ok(RoundOutcome::Cancelled),
@@ -882,3 +1004,7 @@ mod tests;
 #[cfg(test)]
 #[path = "think_early_dispatch_tests.rs"]
 mod early_dispatch_tests;
+
+#[cfg(test)]
+#[path = "think_retry_tests.rs"]
+mod retry_tests;

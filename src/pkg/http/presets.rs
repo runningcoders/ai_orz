@@ -47,9 +47,39 @@ pub fn outbound() -> HttpClientOptions {
     HttpClientOptions::new()
 }
 
+/// 模型出站是否绕过系统代理的环境开关（`true` / `false`，大小写不敏感）
+///
+/// **缺失或非法 ⇒ `false` ⇒ 行为不变**（仍走系统代理，与既有现网连通性一致）。
+/// 设为 `true` 时模型出站客户端显式 `no_proxy()` —— 用于把
+/// 「瞬时断流是不是系统代理引起的」这一假设变成**可验证**的开关，
+/// 不是结论（没有证据表明代理是根因）。
+pub const MODEL_NO_PROXY_ENV: &str = "AI_ORZ_MODEL_NO_PROXY";
+
+/// 读 [`MODEL_NO_PROXY_ENV`]：`true` ⇒ 模型出站绕过系统代理；其余（含缺失）⇒ `false`
+pub fn model_no_proxy_enabled() -> bool {
+    std::env::var(MODEL_NO_PROXY_ENV)
+        .map(|raw| raw.trim().eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
 /// LLM 推理调用（120s）
 pub fn llm() -> HttpClientOptions {
     HttpClientOptions::new().timeout(LLM_TIMEOUT)
+}
+
+/// 模型出站客户端选项：在 [`llm`] 之上按 `bypass_system_proxy` 显式选择代理口径
+///
+/// `false` ⇒ 与 [`llm`] 逐字段等价（**默认行为不变**）；
+/// `true` ⇒ 显式 `no_proxy()`（绕过系统代理）。
+/// `llm()` 自身的签名与行为**零改动**（`pkg/http/client.rs` 的默认值语义与
+/// `#[cfg(test)]` 分支也不动）。
+pub fn llm_with_proxy_policy(bypass_system_proxy: bool) -> HttpClientOptions {
+    let opts = llm();
+    if bypass_system_proxy {
+        opts.no_proxy()
+    } else {
+        opts
+    }
 }
 
 /// SSRF 防护出站：DNS pinning + 禁止重定向 + 禁用系统代理
@@ -138,6 +168,38 @@ mod tests {
         assert_eq!(LLM_STREAM_IDLE_TIMEOUT, LLM_TIMEOUT);
         assert_eq!(LLM_STREAM_IDLE_TIMEOUT, Duration::from_secs(120));
         assert_eq!(LLM_STREAM_TOTAL_TIMEOUT, Duration::from_secs(600));
+    }
+
+    /// R8：开关默认关闭（行为不变）；`llm_with_proxy_policy(false)` 与 `llm()` 等价
+    #[test]
+    fn model_proxy_policy_defaults_to_system_proxy() {
+        // 开关语义：仅当 env 显式为 true 才绕过；缺失/其它值 ⇒ false（行为不变）
+        let expect = std::env::var(MODEL_NO_PROXY_ENV)
+            .map(|v| v.trim().eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        assert_eq!(model_no_proxy_enabled(), expect);
+        assert_eq!(MODEL_NO_PROXY_ENV, "AI_ORZ_MODEL_NO_PROXY");
+        let off = llm_with_proxy_policy(false);
+        assert!(!off.no_proxy, "false ⇒ 仍走系统代理");
+        assert_eq!(off.effective_timeout(), llm().effective_timeout());
+        let on = llm_with_proxy_policy(true);
+        assert!(on.no_proxy, "true ⇒ 显式绕过系统代理");
+        assert_eq!(on.effective_timeout(), llm().effective_timeout());
+    }
+
+    #[test]
+    fn model_no_proxy_env_parses_truthy_only() {
+        // 纯函数式断言：非法值/缺失都落到 false（用等价表达式钉语义）
+        let parse = |raw: Option<&str>| {
+            raw.map(|s| s.trim().eq_ignore_ascii_case("true"))
+                .unwrap_or(false)
+        };
+        assert!(!parse(None));
+        assert!(!parse(Some("1")));
+        assert!(!parse(Some("yes")));
+        assert!(!parse(Some("")));
+        assert!(parse(Some("true")));
+        assert!(parse(Some(" TRUE ")));
     }
 
     #[test]

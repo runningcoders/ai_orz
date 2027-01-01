@@ -65,8 +65,14 @@ pub enum Step {
     ToolCallWithReasoning(Vec<ToolCallRequest>, Option<String>, Vec<ReasoningItem>),
     /// 通知 `entered` 后等取消翻位，返回 `Cancelled`
     WaitCancel,
-    /// 直接失败
+    /// 直接失败（不可重试类：`ThinkError::Failed`）
     Fail(String),
+    /// 瞬时失败（可重试类：`ThinkError::Transient`），不吐任何增量
+    TransientFail(String),
+    /// 先吐一条正文增量再瞬时失败（已产生可见输出 ⇒ 不得重试）
+    TransientAfterDelta(String),
+    /// 先吐一条推理摘要增量再瞬时失败（不进用户可见面 ⇒ 仍应重试）
+    TransientAfterReasoningDelta(String),
 }
 
 /// 按脚本回放的大脑替身（记录每次请求）
@@ -160,6 +166,21 @@ impl ThinkBrain for ScriptBrain {
                 Err(ThinkError::Cancelled)
             }
             Step::Fail(reason) => Err(ThinkError::Failed(reason)),
+            Step::TransientFail(reason) => Err(ThinkError::Transient(reason)),
+            Step::TransientAfterDelta(reason) => {
+                on_event(ThinkStreamEvent::Delta(ThinkDelta {
+                    content: "partial".into(),
+                    reasoning: String::new(),
+                }));
+                Err(ThinkError::Transient(reason))
+            }
+            Step::TransientAfterReasoningDelta(reason) => {
+                on_event(ThinkStreamEvent::Delta(ThinkDelta {
+                    content: String::new(),
+                    reasoning: "let me think".into(),
+                }));
+                Err(ThinkError::Transient(reason))
+            }
         }
     }
 }
