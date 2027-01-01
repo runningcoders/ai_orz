@@ -9,21 +9,26 @@
 //!   `response.completed` …）。
 //! - 终态：没有 `finish_reason`，改由顶层 `status` + `incomplete_details.reason` 表达。
 //!
-//! ## 关键设计：不逐 delta 累加，终态读 envelope；神经通路逐条回填 Delta
+//! ## 关键设计：终态读 envelope；神经通路逐条回填 Delta 与 ToolCallReady
 //!
 //! 聚合路径 [`call_responses`] **不逐 delta 累加**：流式只用于空闲超时检测，终态从
 //! `response.completed` / `response.incomplete` / `response.failed` / `error` envelope
 //! 的 `response.output` 数组解析。收益有三：
 //! 1. 流式与非流式**共用同一条解析路径**，消除两份实现逐渐分歧的风险；
-//! 2. 绕开 delta 拼接状态机——「工具参数被拼成半截 JSON → 整包退化 null」那类
-//!    静默 bug 在本协议下不复存在；
+//! 2. 不依赖 delta 拼接产出的终态结果——拼接状态机只在早发信号那一侧使用，
+//!    且闭合判据与 chat_completions 共用 [`super::openai::tool_call_ready`]；
 //! 3. 终态缺失即显式失败，绝不返回半截结果。
 //!
-//! 神经通路 [`call_responses_channel`] 在此之上**逐条回填展示增量**（`NeuralSignal::Delta`）：
-//! `response.output_text.delta` → `content`，`response.reasoning_summary_text.delta` /
-//! `response.reasoning_text.delta` → `reasoning_content`。增量**不进终态结果**（终态仍由
-//! [`parse_response_object`] 从 envelope 装配，与聚合路径逐字段等价），它只服务「需要
-//! 边生成边消费正文」的上层（语音下行口器官、流式 UI）。
+//! 神经通路 [`call_responses_channel`] 在此之上**逐条回填**两类非终态信号：
+//! - `NeuralSignal::Delta`：`response.output_text.delta` → `content`，
+//!   `response.reasoning_summary_text.delta` / `response.reasoning_text.delta` → `reasoning_content`；
+//! - `NeuralSignal::ToolCallReady`：`response.output_item.added|done`（function_call item）
+//!   起槽 + `response.function_call_arguments.delta|done` 累加，**参数一闭合（id/name 齐备且
+//!   arguments 是合法 JSON）即发**——与 chat_completions 同一判据、同一信号、同一下游链路。
+//!
+//! 两者都**不进终态结果**（终态仍由 [`parse_response_object`] 从 envelope 装配，与聚合路径
+//! 逐字段等价）；Delta 服务「边生成边消费正文」的上层（语音下行口器官、流式 UI），
+//! ToolCallReady 服务「工具就绪即派」的早派发链路。
 use super::openai::{
     AccumToolCall, CompletionTokensDetails, PromptTokensDetails, StreamAccumulator, Usage,
     finish_think_result, model_call_error, resolve_access_mode, resolve_base_url,
@@ -194,12 +199,18 @@ pub(crate) async fn call_responses_channel_with_idle(
                 resp.bytes_stream(),
                 idle_timeout,
                 Some(&mut control_rx),
-                &mut |content, reasoning| {
-                    if content.is_empty() && reasoning.is_empty() {
-                        return;
+                &mut |event| match event {
+                    ResponsesStreamEvent::Delta { content, reasoning } => {
+                        if content.is_empty() && reasoning.is_empty() {
+                            return;
+                        }
+                        signal_tx.emit_delta(content, reasoning);
+                        last_signal = Some(SignalKind::Delta);
                     }
-                    signal_tx.emit_delta(content, reasoning);
-                    last_signal = Some(SignalKind::Delta);
+                    ResponsesStreamEvent::ToolCallReady(call) => {
+                        signal_tx.emit_stage(NeuralSignal::ToolCallReady(call));
+                        last_signal = Some(SignalKind::ToolCall);
+                    }
                 },
             )
             .await
@@ -669,8 +680,8 @@ fn responses_usage_to_usage(u: &ResponsesUsage) -> Usage {
 
 /// 单条 SSE 行的解析结果
 enum ResponsesSse {
-    /// 非语义事件（created / in_progress / function_call_arguments.delta /
-    /// output_item.* / reasoning_summary_part.*）——忽略
+    /// 非语义事件（created / in_progress / reasoning_summary_part.* /
+    /// 非 function_call 的 output_item.*）——忽略
     Ignore,
     /// 正文 / 推理摘要增量（只供神经通路回填 `NeuralSignal::Delta`，不进终态结果）
     Delta {
@@ -680,6 +691,9 @@ enum ResponsesSse {
         /// `response.reasoning_text.delta`）
         reasoning: String,
     },
+    /// function_call 项事件（只供神经通路回填 `NeuralSignal::ToolCallReady`，不进终态结果）；
+    /// 槽位累加与闭合判据在消费侧 [`ResponsesToolCalls`] 里统一做
+    ToolCall(ResponsesToolEvent),
     /// 终态事件，携带响应对象
     Terminal(ResponseObject),
     /// 失败终态，携带**已分类**的错误（限流 → `ModelRateLimited`，否则 `Internal`）
@@ -687,6 +701,179 @@ enum ResponsesSse {
     /// 直接带 [`Error`] 而非格式化字符串：分类逻辑收口在 [`responses_error`]，
     /// 消费侧无条件 `Err(e)`，杜绝「同一故障在不同路径得到不同错误码」。
     Failed(Error),
+}
+
+/// Responses 流里的一条 function_call 事件（解析后的 wire 形状）
+///
+/// Responses 的 function_call item **没有 chat_completions 的 `index` 语义**：
+/// 槽位身份是 `item.id`（`fc_xxx`），事件里走 `item_id`；`output_index` 是它在
+/// output 数组里的位置，作为 `item_id` 缺失时的归并兜底。`call_id`（`call_xxx`）
+/// 才是最终进 `ToolCallRequest.id` 的那个（与终态 `OutputItem.call_id` 同源）。
+enum ResponsesToolEvent {
+    /// `response.output_item.added` / `response.output_item.done`（仅 function_call item）
+    Item {
+        item_id: Option<String>,
+        output_index: Option<u64>,
+        call_id: Option<String>,
+        name: Option<String>,
+        /// done 事件带整段定稿的 arguments（added 通常为空串）
+        arguments: Option<String>,
+    },
+    /// `response.function_call_arguments.delta`：arguments 分片
+    ArgumentsDelta {
+        item_id: Option<String>,
+        output_index: Option<u64>,
+        delta: String,
+    },
+    /// `response.function_call_arguments.done`：arguments 定稿（整段覆盖分片）
+    ArgumentsDone {
+        item_id: Option<String>,
+        output_index: Option<u64>,
+        arguments: String,
+    },
+}
+
+/// 神经通路消费侧拿到的语义事件（与 `neural.rs` 的 `on_think_chunk` 同层）
+pub(crate) enum ResponsesStreamEvent {
+    /// 正文 / 推理摘要增量
+    Delta { content: String, reasoning: String },
+    /// 某个 function_call 的参数已闭合（`ToolCallRequest` 已按唯一判据校验）
+    ToolCallReady(crate::models::cortex_types::ToolCallRequest),
+}
+
+/// function_call 槽位累加器：按 `item_id`（优先）/ `output_index`（兜底）归并
+///
+/// **闭合判据不在这里**：每次吸收后调 [`super::openai::tool_call_ready`]（与
+/// chat_completions 同一处实现）。一个槽位只发一次（`ready` 闸门），后续分片
+/// 不再重发。事件缺 `item_id` 也缺 `output_index` 时无法归并 → 丢弃该事件，
+/// 由终态 envelope 兜底（不丢业务结果）。
+#[derive(Default)]
+struct ResponsesToolCalls {
+    slots: Vec<ResponsesToolSlot>,
+}
+
+struct ResponsesToolSlot {
+    item_id: Option<String>,
+    output_index: Option<u64>,
+    call_id: String,
+    name: String,
+    arguments: String,
+    /// 已发过 ToolCallReady（每槽只发一次）
+    ready: bool,
+}
+
+impl ResponsesToolSlot {
+    /// 该事件是否落在本槽：`item_id` 优先，缺了退回 `output_index`
+    fn accepts(&self, item_id: Option<&str>, output_index: Option<u64>) -> bool {
+        if let Some(item_id) = item_id {
+            return self.item_id.as_deref() == Some(item_id);
+        }
+        if let Some(output_index) = output_index {
+            return self.output_index == Some(output_index);
+        }
+        false
+    }
+
+    /// 补全槽位身份：先到的事件可能只带 `output_index`，后到的事件再补 `item_id`
+    fn fill_identity(&mut self, item_id: Option<&str>, output_index: Option<u64>) {
+        if self.item_id.is_none() {
+            self.item_id = item_id.map(str::to_string);
+        }
+        if self.output_index.is_none() {
+            self.output_index = output_index;
+        }
+    }
+
+    /// 吸收字段后，若参数已闭合且此前未发过 → 返回该 `ToolCallRequest`
+    fn try_ready(&mut self) -> Option<crate::models::cortex_types::ToolCallRequest> {
+        if self.ready {
+            return None;
+        }
+        let call = super::openai::tool_call_ready(&self.call_id, &self.name, &self.arguments)?;
+        self.ready = true;
+        Some(call)
+    }
+}
+
+impl ResponsesToolCalls {
+    fn absorb(
+        &mut self,
+        event: ResponsesToolEvent,
+    ) -> Option<crate::models::cortex_types::ToolCallRequest> {
+        match event {
+            ResponsesToolEvent::Item {
+                item_id,
+                output_index,
+                call_id,
+                name,
+                arguments,
+            } => {
+                let slot = self.slot_mut(item_id.as_deref(), output_index)?;
+                if let Some(call_id) = call_id.filter(|s| !s.is_empty()) {
+                    slot.call_id = call_id;
+                }
+                if let Some(name) = name.filter(|s| !s.is_empty()) {
+                    slot.name = name;
+                }
+                // 空串不覆盖：某些 provider 的 added/done 会带空 arguments
+                if let Some(arguments) = arguments.filter(|s| !s.is_empty()) {
+                    slot.arguments = arguments;
+                }
+                slot.try_ready()
+            }
+            ResponsesToolEvent::ArgumentsDelta {
+                item_id,
+                output_index,
+                delta,
+            } => {
+                let slot = self.slot_mut(item_id.as_deref(), output_index)?;
+                slot.arguments.push_str(&delta);
+                slot.try_ready()
+            }
+            ResponsesToolEvent::ArgumentsDone {
+                item_id,
+                output_index,
+                arguments,
+            } => {
+                let slot = self.slot_mut(item_id.as_deref(), output_index)?;
+                if !arguments.is_empty() {
+                    slot.arguments = arguments;
+                }
+                slot.try_ready()
+            }
+        }
+    }
+
+    fn slot_mut(
+        &mut self,
+        item_id: Option<&str>,
+        output_index: Option<u64>,
+    ) -> Option<&mut ResponsesToolSlot> {
+        if item_id.is_none() && output_index.is_none() {
+            return None;
+        }
+        let pos = match self
+            .slots
+            .iter()
+            .position(|slot| slot.accepts(item_id, output_index))
+        {
+            Some(pos) => pos,
+            None => {
+                self.slots.push(ResponsesToolSlot {
+                    item_id: item_id.map(str::to_string),
+                    output_index,
+                    call_id: String::new(),
+                    name: String::new(),
+                    arguments: String::new(),
+                    ready: false,
+                });
+                self.slots.len() - 1
+            }
+        };
+        let slot = &mut self.slots[pos];
+        slot.fill_identity(item_id, output_index);
+        Some(slot)
+    }
 }
 
 /// 带取消与增量的 SSE 消费结果（神经通路用；聚合路径见 [`consume_responses_stream`]）
@@ -707,7 +894,7 @@ where
     S: Stream<Item = reqwest::Result<B>>,
     B: AsRef<[u8]>,
 {
-    match consume_responses_stream_with(stream, idle_timeout, None, &mut |_, _| {}).await {
+    match consume_responses_stream_with(stream, idle_timeout, None, &mut |_| {}).await {
         ResponsesStreamEnd::Done(obj) => Ok(obj),
         ResponsesStreamEnd::Cancelled => Err(err!(Conflict, "神经通路已取消")),
         ResponsesStreamEnd::Timeout(idle) => Err(err!(
@@ -718,16 +905,18 @@ where
     }
 }
 
-/// 带取消监听与增量回调的 SSE 消费（神经通路协议入口）
+/// 带取消监听与语义事件回调的 SSE 消费（神经通路协议入口）
 ///
 /// 与 [`openai::consume_think_stream_with`] 同形：`idle_timeout` 包住 `stream.next()`
 /// （相邻 chunk 间隔），任何字节到达都会续命；`cancel_rx` 有值时可被 `Cancel` 打断。
-/// `on_delta` 对每条语义增量回调一次（**不做跨 chunk 拼接**，拼接/合并由上层邮箱完成）。
+/// `on_event` 对每条语义事件回调一次：正文 / 推理增量原样转交（**不做跨 chunk 拼接**，
+/// 拼接/合并由上层邮箱完成）；function_call 参数一闭合即按 `NeuralSignal::ToolCallReady`
+/// 同口径产出（闭合判据是 [`super::openai::tool_call_ready`]，与 chat_completions 同一处）。
 async fn consume_responses_stream_with<S, B>(
     stream: S,
     idle_timeout: Duration,
     mut cancel_rx: Option<&mut NeuralControlRx>,
-    on_delta: &mut impl FnMut(String, String),
+    on_event: &mut impl FnMut(ResponsesStreamEvent),
 ) -> ResponsesStreamEnd
 where
     S: Stream<Item = reqwest::Result<B>>,
@@ -735,6 +924,8 @@ where
 {
     let mut stream = Box::pin(stream);
     let mut buf: Vec<u8> = Vec::new();
+    // function_call 槽位累加器（按 item_id / output_index 归并，与 chat 的 index 无关）
+    let mut tool_calls = ResponsesToolCalls::default();
     // 最后一次收到字节的时刻：空闲判定看的是「流有没有在动」
     let mut last_activity = std::time::Instant::now();
     loop {
@@ -767,26 +958,19 @@ where
         while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
             let line_bytes: Vec<u8> = buf.drain(..=pos).collect();
             let line = String::from_utf8_lossy(&line_bytes);
-            match parse_responses_sse_line(&line) {
-                Ok(ResponsesSse::Ignore) => {}
-                Ok(ResponsesSse::Delta { content, reasoning }) => on_delta(content, reasoning),
-                Ok(ResponsesSse::Terminal(obj)) => {
-                    return ResponsesStreamEnd::Done(obj);
-                }
-                Ok(ResponsesSse::Failed(e)) => return ResponsesStreamEnd::Failed(e),
-                Err(e) => return ResponsesStreamEnd::Failed(e),
+            match dispatch_responses_event(&line, &mut tool_calls, on_event) {
+                None => {}
+                Some(ResponsesStreamEnd::Done(obj)) => return ResponsesStreamEnd::Done(obj),
+                Some(ResponsesStreamEnd::Failed(e)) => return ResponsesStreamEnd::Failed(e),
+                Some(other) => return other,
             }
         }
     }
     // 容忍服务端未以换行收尾的最后一行
     if !buf.is_empty() {
         let line = String::from_utf8_lossy(&buf);
-        match parse_responses_sse_line(&line) {
-            Ok(ResponsesSse::Ignore) => {}
-            Ok(ResponsesSse::Delta { content, reasoning }) => on_delta(content, reasoning),
-            Ok(ResponsesSse::Terminal(obj)) => return ResponsesStreamEnd::Done(obj),
-            Ok(ResponsesSse::Failed(e)) => return ResponsesStreamEnd::Failed(e),
-            Err(e) => return ResponsesStreamEnd::Failed(e),
+        if let Some(end) = dispatch_responses_event(&line, &mut tool_calls, on_event) {
+            return end;
         }
     }
     // 走到这里说明连接在中途被切断且**没有任何终态事件**。
@@ -797,6 +981,33 @@ where
         "responses stream ended without a terminal event \
          (completed/incomplete/failed): connection cut mid-stream"
     ))
+}
+
+/// 处理一条 SSE 行：语义事件回调出去，终态/失败返回 `Some(end)`，其余返回 `None`
+///
+/// 抽成函数是为了让「换行循环」与「流尾残行」两处走**同一份**分发逻辑（此前两处
+/// 各写一遍 match，新增事件类型时容易只改一处）。
+fn dispatch_responses_event(
+    line: &str,
+    tool_calls: &mut ResponsesToolCalls,
+    on_event: &mut impl FnMut(ResponsesStreamEvent),
+) -> Option<ResponsesStreamEnd> {
+    match parse_responses_sse_line(line) {
+        Ok(ResponsesSse::Ignore) => None,
+        Ok(ResponsesSse::Delta { content, reasoning }) => {
+            on_event(ResponsesStreamEvent::Delta { content, reasoning });
+            None
+        }
+        Ok(ResponsesSse::ToolCall(event)) => {
+            if let Some(call) = tool_calls.absorb(event) {
+                on_event(ResponsesStreamEvent::ToolCallReady(call));
+            }
+            None
+        }
+        Ok(ResponsesSse::Terminal(obj)) => Some(ResponsesStreamEnd::Done(obj)),
+        Ok(ResponsesSse::Failed(e)) => Some(ResponsesStreamEnd::Failed(e)),
+        Err(e) => Some(ResponsesStreamEnd::Failed(e)),
+    }
 }
 
 fn parse_responses_sse_line(line: &str) -> Result<ResponsesSse> {
@@ -822,7 +1033,6 @@ fn parse_responses_sse_line(line: &str) -> Result<ResponsesSse> {
             .to_string()
     };
     match kind {
-        // 正文增量（语义事件）：供神经通路实时回填，终态仍以 envelope 为准
         "response.output_text.delta" => Ok(ResponsesSse::Delta {
             content: delta_text(),
             reasoning: String::new(),
@@ -865,10 +1075,55 @@ fn parse_responses_sse_line(line: &str) -> Result<ResponsesSse> {
                 &message,
             )))
         }
-        // 其余事件一律忽略：created / in_progress / function_call_arguments.delta /
-        // output_item.* / reasoning_summary_part.* 等（终态 envelope 已含完整 output）。
+        // function_call 项：`output_item.added` 起槽（身份 = item.id）、`output_item.done` 定稿，
+        // 只认 function_call item（message / reasoning 等仍走 Ignore）
+        "response.output_item.added" | "response.output_item.done" => {
+            Ok(parse_function_call_item(&value))
+        }
+        // arguments 续写：流式闭合判据在消费侧统一判定（`ResponsesToolCalls`）
+        "response.function_call_arguments.delta" => {
+            Ok(ResponsesSse::ToolCall(ResponsesToolEvent::ArgumentsDelta {
+                item_id: str_field(&value, "item_id"),
+                output_index: value.get("output_index").and_then(Value::as_u64),
+                delta: delta_text(),
+            }))
+        }
+        // arguments 定稿：整段覆盖已累加的分片
+        "response.function_call_arguments.done" => {
+            Ok(ResponsesSse::ToolCall(ResponsesToolEvent::ArgumentsDone {
+                item_id: str_field(&value, "item_id"),
+                output_index: value.get("output_index").and_then(Value::as_u64),
+                arguments: str_field(&value, "arguments").unwrap_or_default(),
+            }))
+        }
+        // 其余事件一律忽略：created / in_progress / reasoning_summary_part.* 等
+        // （终态 envelope 仍含完整 output，是唯一事实源）。
         _ => Ok(ResponsesSse::Ignore),
     }
+}
+/// 从 JSON 值取字符串字段（非字符串 / 缺失 → `None`）
+fn str_field(value: &Value, key: &str) -> Option<String> {
+    value.get(key).and_then(Value::as_str).map(str::to_string)
+}
+
+/// 解析 `response.output_item.added` / `response.output_item.done`：
+/// 只认 `item.type == "function_call"` 的项，其余（message / reasoning / …）→ `Ignore`。
+///
+/// 槽位身份取 `item.id`（`fc_xxx`）：它是这些事件上稳定的归并键；`output_index`
+/// 作为兜底。`call_id`（`call_xxx`）才是进 `ToolCallRequest.id` 的那个字段。
+fn parse_function_call_item(value: &Value) -> ResponsesSse {
+    let item = value.get("item").unwrap_or(&Value::Null);
+    let is_function_call = item.get("type").and_then(Value::as_str) == Some("function_call");
+    if !is_function_call {
+        return ResponsesSse::Ignore;
+    }
+    ResponsesSse::ToolCall(ResponsesToolEvent::Item {
+        item_id: str_field(item, "id"),
+        output_index: value.get("output_index").and_then(Value::as_u64),
+        call_id: str_field(item, "call_id"),
+        name: str_field(item, "name"),
+        arguments: str_field(item, "arguments"),
+    })
 }
 
 /// 从终态事件里取出 `response` 子对象

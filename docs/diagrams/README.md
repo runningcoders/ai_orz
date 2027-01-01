@@ -47,7 +47,7 @@
 | 文件 | 层级 | 讲什么 | 视图 | 对应知识库模块 |
 |---|---|---|---|---|
 | [ai-orz-architecture.html](./ai-orz-architecture.html) | 容器级总图 | 三级 workspace、四层单向调用、存储与外部系统、认知架构分层 | 主请求路径 / 异步与 Agent 运行时 / 持久化 | 00-总览与架构 |
-| [ai-orz-think-path.html](./ai-orz-think-path.html) | 组件级 | Soma 神经中枢与轨迹（2026-12-29 图引擎下线后重画）：信号进中枢（wake_with_soma 提交 OrganismSignal::Message）→ 门控 → OrganismRouter 分五路（Lane::Think / Reflex / Settle / ReflexBrain / Voice） → 三条慢通路共用 round_runner 轮次内核（ThinkProcessor / run_settle / run_guidance）→ 快通路 ReflexProcessor 常驻会话（ReflexFrameSensor → ReflexProcessor → ReflexOutputEffector）；语音耳器官 VoiceProcessor（Lane::Voice 常驻会话：Utterance → Lane::Think）→ 动作出效应器（ThinkRound 投影 ThinkOutputEffector · Reply 答复路由 RuntimeReplySender 落库前补引用 · VoiceOutputEffector 口：ThinkDelta → 句读 → 流式 TTS）→ SomaTraceObserver 写穿 soma_trace（事件行）→ trace_query 按 (agent, run) 归并 → query_soma_traces → 前端轨迹时间线 · 机制层 soma 不认识业务（8 端口 trait：Guard/Router/Processor/Session/ToolPort/Sensor/Effector/Observer），业务层 soma_business 提供信号·动作·路由 · 旧七相位 / 十分区 ContextKey / GraphRuntime 共享总线 / ActivationBudget 已随 pkg/think_path 整批删除（commit 03f57681） | 五条 Lane（含 Voice）+ 动作与效应器 / 轨迹链路 | 02-Agent运行时 |
+| [ai-orz-think-path.html](./ai-orz-think-path.html) | 组件级 | Soma 神经中枢与轨迹（2026-12-29 图引擎下线后重画）：信号进中枢（wake_with_soma 提交 OrganismSignal::Message）→ 门控 → OrganismRouter 分五路（Lane::Think / Reflex / Settle / ReflexBrain / Voice） → 三条慢通路共用 round_runner 轮次内核（ThinkProcessor / run_settle / run_guidance）→ 快通路 ReflexProcessor 常驻会话（ReflexFrameSensor → ReflexProcessor → ReflexOutputEffector）；语音耳器官 VoiceProcessor（Lane::Voice 常驻会话：Utterance → Lane::Think）→ 动作出效应器（ThinkRound 投影 ThinkOutputEffector · Reply 答复路由 RuntimeReplySender 落库前补引用 · VoiceOutputEffector 口：ThinkDelta → 句读 → 流式 TTS）→ SomaTraceObserver 写穿 soma_trace（事件行）→ trace_query 按 (agent, run) 归并 → query_soma_traces → 前端轨迹时间线 · 机制层 soma 不认识业务（8 端口 trait：Guard/Router/Processor/Session/ToolPort/Sensor/Effector/Observer），业务层 soma_business 提供信号·动作·路由 · 旧七相位 / 十分区 ContextKey / GraphRuntime 共享总线 / ActivationBudget 已随 pkg/think_path 整批删除（commit 03f57681） | 五条 Lane（含 Voice）+ 工具就绪即派 / 动作与效应器 / 轨迹链路（2027-01-01 重渲染：18 组件 / 19 连线 / 4 视图 / 18 卡片，evidence revision aad51630） | 02-Agent运行时 |
 | [ai-orz-tools.html](./ai-orz-tools.html) | 组件级 | CoreTool 三协议路由（Builtin / HTTP / MCP）+ **工具壳与子命令**（HTTP / MCP 收敛为「一个壳 + 一组 action」：模型只见 `{action, arguments}`；`help` 是基础指令、本地渲染、不落库、不依赖远端；壳级共享项不可被单个 action 覆盖；schema 为派生字段，写入口必重算；MCP 壳 id = `mcp.{server_id}`，sync 命名冲突整批不写、带别名重放）+ 工具级凭据契约与身份注入 + **动态注入模板**（HTTP `header_injections` / Shell `env_injections`，占位符只认 `{{match.<key>}}` / `{{args.<key>}}`，静态 headers 收窄为纯字面量，同源头冲突配置期全拒）+ 策略判定（脚本注册表：`policy_sets` / `rule_fragments` 双 `kind='script'`，进程级注册表，无静态兜底）与六态授权 + 技能包装配 | 三层调用 / 策略与授权 / 注册与装配 | 06-工具与技能 |
 | [ai-orz-tool-context.html](./ai-orz-tool-context.html) | 组件级 | 工具调用中的上下文（身份）数据流转：声明（`CredentialKind` 的 `UserInfo` / `AgentInfo` 两个非凭据变体 + `field` 白名单 + `binding` 四注入点）→ 解析（`is_identity` 二元分派 + 未命中按来源分叉）→ 注入（`check` 注入 + `base_env` 九键末位硬 insert）→ 使用（git 子进程 4 个 `GIT_*` / commit-msg hook）；另有**对局变量注入**：`{{match.<key>}}` 取 `RequestContext.match_vars`、`{{args.<key>}}` 取调用入参，**不进 base_env / 上下文载体**（Debug 脱敏），HTTP 缺变量跳过该头 / Shell 硬失败 | 四层主链路 / 失败语义分叉 / 注入与优先级 / 落点实证 | 06-工具与技能 |
 | [ai-orz-aop.html](./ai-orz-aop.html) | 组件级 | pkg/aop 六 Trait + Registry 单例 + 23 处注册（10 Sync + 11 Async + 2 走 trait 默认 Sync）+ 3 类 tick 生产者 + context_carrier 贯穿 | 一次事件流转 / 启动顺序 / 生产者与兜底 | 10-异步基建(AOP) |
@@ -3164,3 +3164,37 @@ frontend 几何：`properCrossings=0 / resolvedCrossovers=1 / maxBends=3 / route
 **未做人眼视觉复核**：以上结论全部来自自动几何度量与门禁 exit code。
 
 **既有腐坏登记（复测，HEAD `f2cc977a` 口径）**：20 张中 **18 张**的 evidence `revision` 不在 origin/main 祖先链（既有，非本批引入）；本轮刷的 2 张 revision = `62de85d3` dist 3（尚未合入 main，故不在 main 祖先链属预期）。其余（`git rev-list --count <rev>..HEAD` 实测）：ae54d4f8 组 7 张 dist 14（architecture / frontend / memory / messaging / reflex / task-project / tools）；a2a 41（16805c01）、aop 47（02f038a0）、data-model 52（a4a3e46a）、infra 59（40d57819）、schedule 55（1c06dc76）、org-federation 70（b5eac4ee）、testing 70（b5eac4ee）、ontology 63（46e93b03）、search 63（46e93b03）、stats 59（40d57819）、tool-context 54（de83de50）。
+
+### 2027-01-01 增量同步（收口轮：工具就绪即派，1 张重渲染 think-path，revision → `aad51630`）
+
+**判图基数**：`git diff --name-only origin/main...HEAD`（本 PR 全量，19 条路径，无 rename）；本批 = 同 19 条（T1 `f47af68b` 14 文件 + T2 `aad51630` 5 文件）。逐张与 20 张图 HTML 的 `archify-source-evidence-data` `nodes{}`（`{node_id: [{path}]}`）求交，**逐图重判全部 20 张、不继承上轮结论**。
+
+本轮 touched：think-path **6**（`openai.rs` / `neural_brain.rs` / `reflex_brain.rs` / `round_runner.rs` / `settle.rs` / `think_session.rs`）；memory 1（`think_session.rs`）；task-project 1（`round_runner.rs`）；tools 1（`think_session.rs`）；其余 16 张 **0**。
+
+| 图 | touched | 档位 | 理由 |
+|---|---|---|---|
+| ai-orz-think-path.html | 6 | **真需刷** | 命中本图主语组件：`round_runner`（`run_round(early_dispatch)` + 就绪事件即 `emit_signal(ToolCall)` 按 id 去重）、`think_session`（终态按 id 对账 / 已派不重派 / 未派补派 / warn）、`cortex`（`neural.rs` 闭合判据抽到 `openai::tool_call_ready`，且 responses 口味同口径）、`reflex_brain` / `settle`（传 `false` 不开早派，其「轮末自行派发」是被本批显式开关钉住的语义）。改：subtitle 加「2027-01-01 工具就绪即派补入」；卡 4（round_runner）加第 5 条（早派 + 开关）；卡 5（ThinkSession 循环语义）第 1 条改写为「就绪即派 + 终态按 id 对账」；views.acts note 改「ToolCall 经 ToolPort（就绪即早派）」；**新增第 18 张卡「工具就绪即派：流式早派」5 条**。结构数 **18 组件 / 19 连线 / 4 视图 / 18 卡**（卡 17→18）。 |
+| ai-orz-memory.html | 1 | 机械适配 | 命中 `think_session.rs`（`ThinkStreamEvent` 回调签名波及）；本图 agent 节点仅引该路径作「Agent 思考会话」证据，四层记忆 / 召回机制未动。 |
+| ai-orz-task-project.html | 1 | 机械适配 | 命中 `round_runner.rs`（`run_round` 多一参 `early_dispatch`）；本图 agent 节点仅引该路径作「Agent 执行」证据，任务六态 / 验收闭环 / DAG 机制未动。 |
+| ai-orz-tools.html | 1 | 机械适配 | 命中 `think_session.rs`；本图 think 节点引该路径作「ThinkProcessor → ToolCall」证据，工具协议路由 / 工具壳 / 凭据契约 / 授权机制未动（早派只改「何时派发」，不改「派什么、怎么执行」）。 |
+| ai-orz-voice-call.html | 0 | 不刷 | 承载域=语音信令 / 音频数据面 / 资源生命周期；本批不碰 voice/，`ThinkDelta` 口器官链路未变（早派发的是 `OrganismSignal::ToolCall` 而非 `ThinkDelta`）。evidence revision `62de85d3` dist 4 批，中间 4 批（T1/T2 2 笔 + 其它）未命中其承载域。 |
+| ai-orz-reflex.html | 0 | 不刷 | `reflex_brain.rs` **不在**本图 `nodes{}` 内（该图引 `reflex/processor.rs` 等）；本批对 `reflex_brain` 只加 `/` 传 `early_dispatch=false`（语义等价，行为不变）。 |
+| 其余 15 张（architecture / messaging / aop / infra / frontend / testing / ontology / search / stats / data-model / schedule / org-federation / a2a / tool-context / …） | 0 | 不刷 | 本批 19 条路径只在 `src/pkg/provider/` 与 `soma_business/` 内，无新包 / 无新表 / 无新配置段 / 无新端点；evidence revision 距 HEAD：ae54d4f8 组 6 批、其他 12~41 批，复核仍未命中「承载域形态级重写」。 |
+
+**改动明细（think-path）**：`meta.repository.revision` → `aad516303783ee06147ec1155ceeb0ecab3154c9`；subtitle 尾加「2027-01-01 工具就绪即派补入」；卡 4 第 5 条 = `run_round(early_dispatch)` 开关 + 就绪即派 + 去重 + 取消门 + 只 Think 传 true；卡 5 第 1 条 = 流式就绪即派 → 终态按 id 对账；views.acts note 补「就绪即早派」；新增第 18 卡「工具就绪即派：流式早派（T1 `f47af68b` + T2 `aad51630`）」5 条（唯一判据 `openai::tool_call_ready`、通路、槽位 index vs item.id、终态事实源与对账、开关只 Think 传 true）。
+
+**几何指标（新产物 vs 旧产物，archify check 实测）**：逐项相等 —— properCrossings 0 / maxBends 2 / routesOverSuggestedBends 0 / maxStretch 1 / minLabelRouteClearance 12 / minSegmentPx 24 / minInteriorSegmentPx 263 / minProjectedNodeTextPx 6.815 / desktopReadabilityIssues 0 / ambiguousCorridors 0。
+
+**体积与 sha256 前 16**：think-path `882,703 → 884,472` B；sha16 `43f2df9bc436b61e → f245f8e1c8d55c45`。
+
+**门禁（本地实测 exit code）**
+- `archify validate architecture candidate.json --repo-root` → exit 0（0 errors / 0 warnings）
+- `archify finalize architecture candidate.json <out.html> --browser-check --out-dir diagrams-sync-r84/res-out-1 --repo-root --json` → exit 0，gates: validate pass · deliver pass · check pass · browser-check pass，diagnostics 0
+- 装产物后 `archify check docs/diagrams/ai-orz-think-path.html --json` → exit 0，ok=true
+- `docs/diagrams/*.json` 收据实测 **0**
+
+**入口三处已同步**：`docs/diagrams/README.md`（think-path 清单行尾注 + 本段）、`docs/ARCHITECTURE.md`（导航行 + 图清单行「17 卡片 → 18 卡片，revision aad51630」）、`docs/index.html`（think-path 卡片 desc 补工具就绪即派一句）。
+
+**未做人眼视觉复核**：以上结论全部来自自动几何度量与门禁 exit code。
+
+**既有腐坏登记（复测，HEAD `aad51630` 口径）**：20 张中 **19 张**的 evidence `revision` 不在 origin/main 祖先链（既有，非本批引入；本轮刷的 think-path `aad51630` dist 0 在 feature 分支上、尚未合入 main，属预期）。`git rev-list --count <rev>..HEAD` 实测：`ae54d4f8` 组 7 张（architecture / frontend / memory / messaging / reflex / task-project / tools）dist 6；voice-call `62de85d3` dist 4；a2a `16805c01` 12；aop `02f038a0` 18；data-model `a4a3e46a` 23；tool-context `de83de50` 25；schedule `1c06dc76` 26；infra / stats `40d57819` 30；org-federation / testing `b5eac4ee` 41。在 main 祖先链的 2 张：ontology / search `46e93b03` dist 34。

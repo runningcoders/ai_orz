@@ -36,6 +36,16 @@
 | 沉睡沉淀（Settle） | `soma_business/settle.rs`（`run_settle` / `SettleRequest`） | `awakening.rs` 调 `soma_business::settle::run_settle` → `Lane::Settle` | 终态 Final 才写 Trace 并标 Settled；溢出/超轮次/取消的批次保持 Active 交给下一次 |
 | 反射旁路大脑（ReflexGuidance） | `soma_business/reflex_brain.rs`（`run_guidance`） | `reflex_guidance.rs` 调 `soma_business::reflex_brain::run_guidance` → `Lane::ReflexBrain` | Final 正文经完成句柄回传；溢出压缩上限沿用旧蓝图 4 次 |
 
+**工具就绪即派（2027-01-01，T1 `f47af68b` + T2 `aad51630`）**：工具调用的派发时机从「轮末拿到完整 `tool_calls` 才派」提前到「流式参数一闭合就派」。
+
+- **端口**：`ThinkBrain::stream` 的第 3 参从 `on_delta` 换成 `on_event: &dyn Fn(ThinkStreamEvent)`；`ThinkStreamEvent::{Delta(ThinkDelta), ToolCallReady(ToolCallRequest)}`（`think.rs`）。`neural_brain.rs` 删掉吞信号的 `Some(_) => {}` 改穷举匹配。
+- **唯一闭合判据**：`openai::tool_call_ready(id, name, arguments)` = id/name 非空 + `arguments` 可 `serde_json::from_str::<Value>`；chat_completions（`neural.rs`）与 responses（`responses.rs`）两个口味共用，不另立第二套。
+- **两个口味的槽位**：chat 按 `index`；responses 按 `item.id`（缺则 `output_index`）归并（Responses 无 chat 的 `index` 语义），每槽 ready 闸门只发一次。双方都发同一个 `NeuralSignal::ToolCallReady`。
+- **内核**：`run_round(..., early_dispatch: bool)` 收到 `ToolCallReady` 就在 `on_event` 里 `emit_signal(OrganismSignal::tool_call(...))`（按 id 去重、`cancel.is_cancelled()` 后不派新调用、`call.id` 空跳过），并把已派 id 放进 `RoundStep.early_dispatched`。
+- **开关只 Think 传 true**：`settle.rs` / `reflex_brain.rs` 传 `false` —— 它们自己轮末 `awaiting.clear()+insert`，开了会二次派发同一 `call_id`（工具重复执行 + 回执落「未在等待中」）。关闭时行为与未引入该能力前一致。
+- **终态才是事实源**：`think_session` 在 `RoundTurn::ToolCalls` 按 id 对账（已派不重派 / 未派补派 / `name` 或 `arguments` 不一致以终态为准并 warn / 早派但终态无的 id warn）；`response.completed` envelope 与 `parse_response_object` 装配零改动。
+- 已知边界：`responses.rs` 的槽位若「added 无 `item.id` 而后到 delta 带 `item_id`」会另起槽（极端上游形态，靠终态兜底）；早派工具批 > `DEFAULT_LOSSLESS_INBOX_CAPACITY`(64) 并发时回执进 inbox 会 Rejected（既有容量语义）。
+
 快通路（反射帧）在 `soma_business/reflex/`：`ReflexFrameSensor` → `ReflexProcessor` → `ReflexOutputEffector`，状态机与宿主在 `reflex/state.rs`、`reflex/host.rs`。
 
 **语音耳/口器官（2026-12-31，T9 `bc48fedc` + T10 `62de85d3`）**：`soma_business/voice/`。

@@ -81,10 +81,10 @@ related: []
 ### 1.2 出站 SSE 事件（只列需处理的）
 
 ```
-response.output_item.added                 建槽位（message / function_call / reasoning）
+response.output_item.added                 建槽位（message / function_call / reasoning）；function_call item 是 ToolCallReady 槽位身份来源（item.id + call_id + name）
 response.output_text.delta                 content 累加
-response.function_call_arguments.delta     arguments 累加
-response.function_call_arguments.done      arguments 定稿
+response.function_call_arguments.delta     arguments 累加（神经通路 → ToolCallReady 早发信号）
+response.function_call_arguments.done      arguments 定稿（同上；整段覆盖已累加分片）
 response.reasoning_summary_text.delta      摘要累加（可选）
 response.output_item.done                  item 定稿
 response.completed                         终态 + usage
@@ -325,7 +325,8 @@ URL 拼接为 `{base_url}/responses`，故两种 Base URL 分别得到 `/api/pla
   - 回传以 **`call_id`** 为键（非 `id`），与 OpenAI 一致，实现已正确取 `call_id`。
 - 终态：`status` = `completed` / `incomplete` / `failed`，`incomplete_details` 同构。
 - SSE 事件名与 OpenAI 一致（`response.created` / `output_text.delta` / `function_call_arguments.delta` / `completed` / `failed` / `incomplete`…）。
-  - 方舟额外发 `response.reasoning_summary_part.added|done`、`response.reasoning_summary_text.delta` 三个事件，**实现忽略即可**（本实现只读终态 envelope，不逐 delta 累加）。
+  - 方舟额外发 `response.reasoning_summary_part.added|done`、`response.reasoning_summary_text.delta` 三个事件：其中 `reasoning_summary_text.delta` 回填 `NeuralSignal::Delta` 的推理增量，**`reasoning_summary_part.added|done` 忽略**。
+  - **终态结果仍只读终态 envelope**（`response.completed` / `incomplete` / `failed`），不逐 delta 拼终态；但神经通路会额外消费两类语义事件回填非终态信号：`output_text.delta` / `reasoning_*_text.delta` → `NeuralSignal::Delta`；`output_item.added|done`（function_call item）+ `function_call_arguments.delta|done` → 参数一闭合即发 `NeuralSignal::ToolCallReady`（闭合判据与 chat_completions 共用 `openai::tool_call_ready`：id/name 齐备且 arguments 是合法 JSON）。槽位按 `item_id`（缺了退回 `output_index`）归并，**没有 chat_completions 的 `index` 语义**。其余事件（`created` / `in_progress` / `reasoning_summary_part.*` / 非 function_call 的 `output_item.*`）仍忽略。
 
 ### A.4 方舟特有字段（暂不启用，YAGNI）
 

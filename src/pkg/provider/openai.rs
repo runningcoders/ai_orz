@@ -382,6 +382,24 @@ fn parse_non_stream_body(text: &str) -> Result<StreamAccumulator> {
     Ok(acc)
 }
 
+/// 工具调用「参数已闭合」的**唯一判据**：`id` / `name` 齐备且 `arguments` 能解析为 JSON。
+///
+/// chat_completions（`neural::on_think_chunk`）与 responses（`responses::ResponsesToolCalls`）
+/// 两个口味共用这一处判据，不另立第二套：流式分片尚未写完 → `None`（不发）；
+/// 完整 JSON 到达 → `Some(ToolCallRequest)` → 调用方发一次 `NeuralSignal::ToolCallReady`。
+/// 返回 `None` 时业务结果不受影响——终态 `ThinkResult` 仍带完整 tool_calls。
+pub(crate) fn tool_call_ready(id: &str, name: &str, arguments: &str) -> Option<ToolCallRequest> {
+    if id.is_empty() || name.is_empty() {
+        return None;
+    }
+    let arguments = serde_json::from_str::<Value>(arguments).ok()?;
+    Some(ToolCallRequest {
+        id: id.to_string(),
+        name: name.to_string(),
+        arguments,
+    })
+}
+
 /// 将流式聚合结果组装为上层 [`ThinkResult`]（与原非流式解析约定一致）。
 ///
 /// 需要 `ctx` 仅为留痕：模型给出的 `arguments` 若不是合法 JSON，原文必须进日志

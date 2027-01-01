@@ -17,7 +17,7 @@ use crate::service::domain::runtime::RuntimeDomain;
 use crate::service::domain::runtime::RuntimeDomainImpl;
 use crate::service::domain::runtime::soma::{CancelToken, SomaRun};
 use crate::service::domain::runtime::soma_business::{
-    ThinkBrain, ThinkDelta, ThinkError, ThinkRequest,
+    ThinkBrain, ThinkDelta, ThinkError, ThinkRequest, ThinkStreamEvent,
 };
 use crate::service::domain::runtime::types::ThinkingOptions;
 use async_trait::async_trait;
@@ -51,7 +51,7 @@ impl ThinkBrain for ScriptedBrain {
         &self,
         _run: &SomaRun,
         request: ThinkRequest,
-        on_delta: &(dyn Fn(ThinkDelta) + Send + Sync),
+        on_event: &(dyn Fn(ThinkStreamEvent) + Send + Sync),
         _cancel: CancelToken,
     ) -> std::result::Result<ThinkResult, ThinkError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
@@ -69,10 +69,10 @@ impl ThinkBrain for ScriptedBrain {
             })
             .inspect(|result| {
                 if let ThinkResult::Final { content, .. } = result {
-                    on_delta(ThinkDelta {
+                    on_event(ThinkStreamEvent::Delta(ThinkDelta {
                         content: content.clone(),
                         reasoning: String::new(),
-                    });
+                    }));
                 }
             })
     }
@@ -111,7 +111,7 @@ impl ThinkBrain for PreSettledBrain {
         &self,
         run: &SomaRun,
         _request: ThinkRequest,
-        _on_delta: &(dyn Fn(ThinkDelta) + Send + Sync),
+        _on_event: &(dyn Fn(ThinkStreamEvent) + Send + Sync),
         _cancel: CancelToken,
     ) -> std::result::Result<ThinkResult, ThinkError> {
         self.calls.fetch_add(1, Ordering::SeqCst);

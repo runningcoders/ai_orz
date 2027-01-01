@@ -500,3 +500,45 @@ async fn timeout_carries_observability_fields() {
     assert!(display.contains("prov_1"), "display: {display}");
     assert!(display.contains("gpt-4o"), "display: {display}");
 }
+
+/// C6：无 index 的 tool_call delta（provider 不规范）⇒ 不发 `ToolCallReady`
+/// （`saw_index_less_tool_call` 保守规则），终态仍完整带回 tool_calls（不回归）
+#[tokio::test]
+async fn index_less_tool_call_deltas_never_emit_tool_call_ready() {
+    // 两个 chunk 的 tool_calls 都不带 index，参数在第二个 chunk 闭合
+    let body = concat!(
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"call_1\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\"}}]}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"call_1\",\"function\":{\"arguments\":\"\\\"SF\\\"}\"}}]}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let (base_url, server) = spawn_sse_server(body.to_string(), 1);
+    let p = provider(base_url);
+    let (mut center, executor) = NeuralCenter::new();
+    let mut all_rx = center.subscribe(&[]);
+    let control_tx = center.control_sender();
+    let worker = tokio::spawn(async move {
+        call_chat_completions_channel(test_ctx(), &client(), &p, executor).await;
+    });
+    control_tx.send(start_control()).await.unwrap();
+    let result = center.run().await.expect("终态应完整");
+    worker.await.unwrap();
+    server.join().unwrap();
+
+    let mut kinds = Vec::new();
+    while let Some(signal) = all_rx.recv().await {
+        kinds.push(signal.kind());
+    }
+    assert!(
+        !kinds.contains(&SignalKind::ToolCall),
+        "无 index 的 tool_call delta 保守跳过就绪信号（saw_index_less_tool_call）：{kinds:?}"
+    );
+    match result {
+        ThinkResult::ToolCall { tool_calls, .. } => {
+            assert_eq!(tool_calls.len(), 1);
+            assert_eq!(tool_calls[0].id, "call_1");
+            assert_eq!(tool_calls[0].arguments, serde_json::json!({"city": "SF"}));
+        }
+        other => panic!("终态应仍为 ToolCall，实际 {other:?}"),
+    }
+}

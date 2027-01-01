@@ -12,7 +12,7 @@ use crate::models::cortex_types::{
 };
 use crate::service::domain::runtime::soma::{CancelToken, RunContext, SomaRun};
 use crate::service::domain::runtime::soma_business::{
-    OrganismAction, OrganismSignal, ThinkBrain, ThinkDelta, ThinkError, ThinkRequest,
+    OrganismAction, OrganismSignal, ThinkBrain, ThinkError, ThinkRequest, ThinkStreamEvent,
 };
 use common::error::Result;
 
@@ -33,6 +33,10 @@ pub(crate) struct RoundStep {
     pub turn: RoundTurn,
     /// 本轮输入 token（上下文溢出判定口径）
     pub input_tokens: u64,
+    /// 本轮流式通道已「就绪即派」出去的工具调用（按 `id` 去重，供会话终态对账）
+    ///
+    /// 只有开启 `early_dispatch` 的通路（Think 会话）才可能非空；无就绪事件时恒为空。
+    pub early_dispatched: Vec<ToolCallRequest>,
 }
 
 /// 执行一轮流式模型调用
@@ -40,6 +44,12 @@ pub(crate) struct RoundStep {
 /// `round` 是本 Run 内 0 基轮次编号（用于轮次投影）。若取消令牌已翻位，直接返回
 /// [`RoundTurn::Cancelled`]；调用期间被取消同样归为取消，不再产出色块副作用之外的
 /// 轮次动作。
+///
+/// `early_dispatch`：是否开启「工具调用就绪即派」——流式回调收到
+/// [`ThinkStreamEvent::ToolCallReady`] 时立刻 `emit_signal(ToolCall)`（不等整轮
+/// 模型调用返回）。**只给持有 `awaiting` 表并做终态对账的通路开启**（Think 会话）：
+/// 其余慢通路（settle / reflex_brain）自有派发时机，开了会二次派发同一 `call_id`。
+/// 关闭时行为与未引入该能力前逐字节一致。
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_round(
     brain: &dyn ThinkBrain,
@@ -50,11 +60,13 @@ pub(crate) async fn run_round(
     messages: &mut Vec<ChatMessage>,
     round: usize,
     cancel: &CancelToken,
+    early_dispatch: bool,
 ) -> Result<RoundStep> {
     if cancel.is_cancelled() {
         return Ok(RoundStep {
             turn: RoundTurn::Cancelled,
             input_tokens: 0,
+            early_dispatched: Vec::new(),
         });
     }
     let request = ThinkRequest {
@@ -66,32 +78,70 @@ pub(crate) async fn run_round(
     // 本轮流式通道是否回过「正文」增量：终态正文兜底的唯一判据
     // （不看 provider / api_flavor——任何只发终态、不发增量的通道都要被兜住）
     let saw_content_delta = std::sync::atomic::AtomicBool::new(false);
+    // 本轮已「就绪即派」出去的工具调用（按 id 去重）
+    let early_acc = std::sync::Mutex::new(Vec::<ToolCallRequest>::new());
     let round_started = std::time::Instant::now();
     let result = {
-        let on_delta = |delta: ThinkDelta| {
-            if !delta.reasoning.is_empty()
-                && let Ok(mut acc) = reasoning_acc.lock()
-            {
-                acc.push_str(&delta.reasoning);
+        let on_event = |event: ThinkStreamEvent| match event {
+            ThinkStreamEvent::Delta(delta) => {
+                if !delta.reasoning.is_empty()
+                    && let Ok(mut acc) = reasoning_acc.lock()
+                {
+                    acc.push_str(&delta.reasoning);
+                }
+                if !delta.content.is_empty() {
+                    saw_content_delta.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                let action = OrganismAction::ThinkDelta {
+                    content: delta.content,
+                    reasoning: delta.reasoning,
+                };
+                if let Err(e) = cx.emit_action(action) {
+                    crate::log_warn!(&run.ctx, "soma.think", error = %e, "思考增量投递失败");
+                }
             }
-            if !delta.content.is_empty() {
-                saw_content_delta.store(true, std::sync::atomic::Ordering::Relaxed);
-            }
-            let action = OrganismAction::ThinkDelta {
-                content: delta.content,
-                reasoning: delta.reasoning,
-            };
-            if let Err(e) = cx.emit_action(action) {
-                crate::log_warn!(&run.ctx, "soma.think", error = %e, "思考增量投递失败");
+            ThinkStreamEvent::ToolCallReady(call) => {
+                // 取消后不再派新调用（PR #50 口径：已派的不杀进程，未派的不再派）
+                if !early_dispatch || cancel.is_cancelled() || call.id.is_empty() {
+                    return;
+                }
+                let Ok(mut acc) = early_acc.lock() else {
+                    return;
+                };
+                if acc.iter().any(|seen| seen.id == call.id) {
+                    return;
+                }
+                let signal = OrganismSignal::tool_call(
+                    call.id.clone(),
+                    call.name.clone(),
+                    call.arguments.clone(),
+                );
+                if let Err(e) = cx.emit_signal(signal) {
+                    crate::log_warn!(
+                        &run.ctx,
+                        "soma.think",
+                        call_id = %call.id,
+                        tool = %call.name,
+                        error = %e,
+                        "工具调用就绪即派信号投递失败"
+                    );
+                    return;
+                }
+                acc.push(call);
             }
         };
-        brain.stream(run, request, &on_delta, cancel.clone()).await
+        brain.stream(run, request, &on_event, cancel.clone()).await
+    };
+    let early_dispatched = match early_acc.into_inner() {
+        Ok(calls) => calls,
+        Err(poisoned) => poisoned.into_inner(),
     };
     let saw_content_delta = saw_content_delta.load(std::sync::atomic::Ordering::Relaxed);
     if cancel.is_cancelled() {
         return Ok(RoundStep {
             turn: RoundTurn::Cancelled,
             input_tokens: 0,
+            early_dispatched,
         });
     }
     let streamed_reasoning = match reasoning_acc.into_inner() {
@@ -120,10 +170,12 @@ pub(crate) async fn run_round(
         Err(ThinkError::Cancelled) => Ok(RoundStep {
             turn: RoundTurn::Cancelled,
             input_tokens: 0,
+            early_dispatched,
         }),
         Err(ThinkError::Failed(reason)) => Ok(RoundStep {
             turn: RoundTurn::Failed(reason),
             input_tokens: 0,
+            early_dispatched,
         }),
         Ok(ThinkResult::Final { content, .. }) => {
             // 终态正文兜底：本轮流式一条正文增量都没回过 ⇒ 把 Final 全文补成一条
@@ -145,6 +197,7 @@ pub(crate) async fn run_round(
             Ok(RoundStep {
                 turn: RoundTurn::Final { content },
                 input_tokens,
+                early_dispatched,
             })
         }
         Ok(ThinkResult::ToolCall {
@@ -175,6 +228,7 @@ pub(crate) async fn run_round(
                         content: round_content,
                     },
                     input_tokens,
+                    early_dispatched,
                 });
             }
             // Responses 协议：推理项必须原样回传下一轮，顺序在助手消息之前
@@ -188,6 +242,7 @@ pub(crate) async fn run_round(
             Ok(RoundStep {
                 turn: RoundTurn::ToolCalls { tool_calls },
                 input_tokens,
+                early_dispatched,
             })
         }
     }
