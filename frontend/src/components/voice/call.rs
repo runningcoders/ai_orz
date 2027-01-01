@@ -225,6 +225,17 @@ impl CallSocket for NullSocket {
     fn send_text(&mut self, _text: &str) {}
 }
 
+/// 视觉帧上行结果（观测 + 测试用）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VisionUplinkOutcome {
+    /// 已发出：`bytes` = 整帧长度（5B 头 + payload）
+    Sent { bytes: usize },
+    /// payload 为空 → 丢弃 + 计数（不发空帧）
+    DroppedEmpty,
+    /// payload 超 `MAX_VISION_IMAGE_BYTES` → 丢弃 + 计数（不上行）
+    DroppedTooLarge { payload_bytes: usize },
+}
+
 /// 上行路由器：**唯一的帧出口**（红线 2 的可测形态）
 ///
 /// 两条路径各走各的方法，**不存在**「音频走文本」或「控制帧走二进制」的入口：
@@ -235,6 +246,9 @@ pub struct UplinkRouter<S: CallSocket> {
     audio_frames: u32,
     audio_bytes: usize,
     control_frames: u32,
+    vision_frames: u32,
+    vision_bytes: usize,
+    vision_dropped: u32,
 }
 
 impl<S: CallSocket> UplinkRouter<S> {
@@ -244,6 +258,9 @@ impl<S: CallSocket> UplinkRouter<S> {
             audio_frames: 0,
             audio_bytes: 0,
             control_frames: 0,
+            vision_frames: 0,
+            vision_bytes: 0,
+            vision_dropped: 0,
         }
     }
 
@@ -271,6 +288,49 @@ impl<S: CallSocket> UplinkRouter<S> {
             // Value 序列化不会失败；真失败了也不许静默——留一行日志
             Err(e) => tracing::warn!(kind = kind.as_str(), error = %e, "控制帧序列化失败"),
         }
+    }
+
+    /// 推一帧视觉（摄像头 0x02 / 屏幕 0x03）：帧头 `[ORZV][kind]` 由
+    /// [`super::vision::build_uplink_frame`] 拼好，走**同一条 `send_binary` 出口**
+    /// （红线 2：音频与视觉都是二进制帧，出口只有一个）。
+    ///
+    /// 两种丢弃都**计数**（不静默）：空 payload 与超
+    /// `common::mime::MAX_VISION_IMAGE_BYTES`（10MB）。超限帧不上行。
+    pub fn push_vision_frame(
+        &mut self,
+        kind: super::vision::VisionKind,
+        payload: &[u8],
+    ) -> VisionUplinkOutcome {
+        if payload.is_empty() {
+            self.vision_dropped += 1;
+            return VisionUplinkOutcome::DroppedEmpty;
+        }
+        if !super::vision::payload_within_limit(payload) {
+            self.vision_dropped += 1;
+            return VisionUplinkOutcome::DroppedTooLarge {
+                payload_bytes: payload.len(),
+            };
+        }
+        let frame = super::vision::build_uplink_frame(kind, payload);
+        self.socket.send_binary(&frame);
+        self.vision_frames += 1;
+        self.vision_bytes += frame.len();
+        VisionUplinkOutcome::Sent { bytes: frame.len() }
+    }
+
+    /// 视觉上行帧计数（只数视觉，不混进 `audio_frames` —— 诊断行分开读数）
+    pub fn vision_frames(&self) -> u32 {
+        self.vision_frames
+    }
+
+    /// 视觉帧丢弃计数（空 / 超限）
+    pub fn vision_dropped(&self) -> u32 {
+        self.vision_dropped
+    }
+
+    /// 视觉上行字节总数（整帧：5B 头 + payload）
+    pub fn vision_bytes(&self) -> usize {
+        self.vision_bytes
     }
 
     /// 二进制帧计数（C6-1 断言「== 音频块上推次数」）
@@ -2398,5 +2458,82 @@ mod tests {
         assert!(badge.sync_with(dialer.state()), "重拨必须清掉上一通的徽标");
         assert!(!badge.is_shown());
         assert_eq!(dialer.start_calls(), 2);
+    }
+
+    // ── v2.1 §2 / §10：视觉帧走同一条 send_binary 出口（含超限丢弃计数）──
+
+    /// 断什么：视觉帧没走 send_binary、帧头 kind 写错、或者被算进 audio_frames
+    /// （诊断行「上行 音频/控制」读数被视觉帧污染）。
+    #[test]
+    fn v21_vision_frame_goes_out_on_send_binary_with_header() {
+        use super::super::vision::{VISION_HEADER_LEN, VisionKind};
+        let mut router = UplinkRouter::new(RecordingSocket::default());
+        let outcome = router.push_vision_frame(VisionKind::Camera, &[0xAB, 0xCD, 0xEF]);
+        assert_eq!(
+            outcome,
+            VisionUplinkOutcome::Sent {
+                bytes: VISION_HEADER_LEN + 3
+            }
+        );
+        let outcome = router.push_vision_frame(VisionKind::Screen, &[0x11]);
+        assert_eq!(
+            outcome,
+            VisionUplinkOutcome::Sent {
+                bytes: VISION_HEADER_LEN + 1
+            }
+        );
+        assert_eq!(
+            router.socket().frames,
+            vec![FrameKind::Binary(8), FrameKind::Binary(6)],
+            "视觉帧必须走 send_binary 出口（不是文本帧）"
+        );
+        assert_eq!(router.vision_frames(), 2);
+        assert_eq!(router.vision_bytes(), 8 + 6);
+        assert_eq!(router.vision_dropped(), 0);
+        // 红线 2 的另一半：视觉帧不许混进音频计数
+        assert_eq!(router.audio_frames(), 0);
+        assert_eq!(router.audio_bytes(), 0);
+        assert_eq!(router.control_frames(), 0);
+    }
+
+    /// 断什么：超 MAX_VISION_IMAGE_BYTES 的帧被真发出去；或丢弃不计数（静默）。
+    #[test]
+    fn v21_vision_frame_over_limit_is_dropped_and_counted() {
+        use super::super::vision::VisionKind;
+        let max = common::mime::MAX_VISION_IMAGE_BYTES as usize;
+        let mut router = UplinkRouter::new(RecordingSocket::default());
+        let outcome = router.push_vision_frame(VisionKind::Camera, &vec![0u8; max + 1]);
+        assert_eq!(
+            outcome,
+            VisionUplinkOutcome::DroppedTooLarge {
+                payload_bytes: max + 1
+            }
+        );
+        assert!(
+            router.socket().frames.is_empty(),
+            "超限帧不得上行（socket 一个字节都不该收到）"
+        );
+        assert_eq!(router.vision_frames(), 0);
+        assert_eq!(router.vision_dropped(), 1);
+
+        // 恰好上限：应放行（边界不许差一）
+        let ok = router.push_vision_frame(VisionKind::Camera, &vec![0u8; max]);
+        assert!(matches!(ok, VisionUplinkOutcome::Sent { .. }));
+        assert_eq!(router.vision_frames(), 1);
+        assert_eq!(router.vision_dropped(), 1);
+    }
+
+    /// 断什么：空 payload 被当成一帧发出去（toBlob 失败时的空 Blob 会变成噪音帧）。
+    #[test]
+    fn v21_vision_frame_empty_payload_is_dropped_and_counted() {
+        use super::super::vision::VisionKind;
+        let mut router = UplinkRouter::new(RecordingSocket::default());
+        assert_eq!(
+            router.push_vision_frame(VisionKind::Screen, &[]),
+            VisionUplinkOutcome::DroppedEmpty
+        );
+        assert!(router.socket().frames.is_empty());
+        assert_eq!(router.vision_dropped(), 1);
+        assert_eq!(router.vision_frames(), 0);
     }
 }
