@@ -423,8 +423,11 @@ fn retry_backoff_is_bounded_and_grows() {
 
 #[test]
 fn max_retries_constant_is_within_cap() {
-    assert!(THINK_MAX_RETRIES <= 2, "重试次数常量必须 ≤2（总尝试 ≤3）");
-    assert!(THINK_MAX_RETRIES >= 1);
+    const {
+        assert!(THINK_MAX_RETRIES <= 2, "重试次数常量必须 ≤2（总尝试 ≤3）");
+        assert!(THINK_MAX_RETRIES >= 1);
+    }
+    assert_eq!(THINK_MAX_RETRIES, 2, "当前定档 2 次重试 / 总尝试 3");
 }
 
 // ==================== R6：字符水位 ====================
@@ -633,4 +636,80 @@ async fn start_with_processor_for_test(
     )
     .expect("start");
     (sys, actions)
+}
+
+// ==================== R4：重试 warn 留痕（attempt/max/backoff_ms/reason） ====================
+
+#[derive(Clone, Default)]
+struct CaptureWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl CaptureWriter {
+    fn text(&self) -> String {
+        let buf = self.0.lock().expect("capture lock");
+        String::from_utf8_lossy(buf.as_slice()).into_owned()
+    }
+}
+
+impl std::io::Write for CaptureWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().expect("capture lock").extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn capture_subscriber(writer: CaptureWriter) -> impl tracing::Subscriber + Send + Sync {
+    tracing_subscriber::fmt()
+        .with_writer(move || writer.clone())
+        .with_max_level(tracing::Level::WARN)
+        .with_ansi(false)
+        .finish()
+}
+
+fn block_on<F: std::future::Future>(fut: F) -> F::Output {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build current-thread runtime")
+        .block_on(fut)
+}
+
+/// 每次重试打一条 warn，四条要素齐（attempt / max / backoff_ms / reason）
+#[test]
+fn retry_emits_warn_with_four_fields() {
+    let writer = CaptureWriter::default();
+    let subscriber = capture_subscriber(writer.clone());
+    tracing::subscriber::with_default(subscriber, || {
+        block_on(async {
+            let brain = Arc::new(ScriptBrain::new(vec![
+                Step::TransientFail("EOF during chunk size line".into()),
+                Step::Final("ok".into()),
+            ]));
+            let memory = Arc::new(MemStub::new());
+            let (sys, actions) = start_sys(brain, |p| p, memory).await;
+            assert_eq!(
+                sys.submit(OrganismSignal::message(message("m1"))),
+                SubmitOutcome::Woken(Lane::Think)
+            );
+            wait_long(|| has_reply_since(&actions, 0)).await;
+            wait_long(|| !sys.is_active(Lane::Think)).await;
+            sys.shutdown();
+        });
+    });
+
+    let text = writer.text();
+    assert!(
+        text.contains("思考瞬态失败，本轮内重试"),
+        "重试必须留 warn 痕：{text}"
+    );
+    for field in ["attempt", "max", "backoff_ms", "reason"] {
+        assert!(text.contains(field), "warn 缺字段 {field}：{text}");
+    }
+    assert!(
+        text.contains("EOF during chunk size line"),
+        "reason 应带原失败原因：{text}"
+    );
 }

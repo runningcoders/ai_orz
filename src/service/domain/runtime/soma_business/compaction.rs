@@ -381,6 +381,7 @@ pub(crate) async fn run_compact_loop(
 ///
 /// 只认 `<user_reply>` 标记；缺失时用 [`FORCED_REPLY_FALLBACK`]，绝不把内部摘要
 /// 泄漏给用户。
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn forced_reply_compaction(
     brain: &dyn ThinkBrain,
     options: &ModelCallOptions,
