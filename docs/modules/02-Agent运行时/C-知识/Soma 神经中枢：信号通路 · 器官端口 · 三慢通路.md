@@ -54,6 +54,16 @@
 - **口（`VoiceOutputEffector`，效应器）**：**只吃 `ThinkDelta`（token 流）** → `SentenceCutter` 句读（终止符优先 → 超 `max_chars` 软停顿优先 → 无标点硬切）→ 整句走**既有 TTS 流**（`dao/audio/tts.rs::synthesize_stream` 逐块吐，**不聚合、不新增第二份 TTS 实现**）→ WS 帧 `{"kind":"speech","sentence":n,"audio":b64,"seq":k,"last":bool}`。**大脑 schema 不加 `speech` 字段**（嘴和耳都是编解码，不污染大脑）。阈值可配：`common::config::VoiceConfig`（`sentence_terminators` 默认 `。！？；.!?;\n` / `speech_max_chars` 默认 120）——「预算不是魔法数」。
 - **三个机制细节**：① 中枢 `enqueue_action` 按「**第一个 supports 独占**」派发 → 口效应器注册顺序必须在 `ThinkOutputEffector` 之前（有回归测试锁住）；② 「think 结束冲尾句」用无正文动作 `OrganismAction::VoiceSpeechEnd{voice_id}`（`think_session` 三连发 `VoiceTurn → VoiceTurnCommitted → VoiceSpeechEnd`）；③ 口只在 `run.voice_id` 为 `Some` 时工作（非语音 run 不误触发）。
 
+**视觉帧通道（2027-01-02，视频通话 v1：后端 `dev/vision-think-inject` + 前端两单）**：`pkg/adapter/vision_wire.rs` + `soma_business/vision_frame.rs`。
+
+- **一条 WS binary 通道，两个魔数分道**：上行 `[4B "ORZV"][1B kind][JPEG payload]`（kind `0x02` 摄像头 / `0x03` 屏幕；`0x01` 下行云端画面**预留不实现**、`0x80+` 扩展位）。为什么用正向魔数判别：同一 binary 通道上行的还有 EBML 音频片（`1A 45 DF A3`，`voice/segmenter.rs` 靠它切段），**首字节不能被 kind 占用**，所以 `call_session.rs::on_binary` 先 `classify_uplink`——帧长 ≥ 5 且前 4B == ORZV 才算视觉帧，否则原样走 `ear.send_audio(bytes, now_ms)`（一行未改，含背压语义）。
+- **摄取层 / 消费层分层：摄取只做协议级校验**（魔数 / 长度 / kind / 槽内存上限，payload > `common::mime::MAX_VISION_IMAGE_BYTES` → dropped 计数丢弃）；**mime 白名单与张数上限属于消费层**（今天＝Think 直注，走 `awakening::image_part_admission`；将来眼器官 `Lane::Vision` 接入判据不同，**摄取层一行不改**）。
+- **帧槽 latest-wins，视频路径绝不 await**：每通话会话 × 每源（摄像头 / 屏幕）一槽 `VisionFrame{source, mime_hint, bytes, captured_at}`，挂在 `VoiceEarSlot` 上；新帧覆盖旧帧、不排队不背压——视觉是**状态流**不是事件流（与音频「丢一片少一个字」相反）。写入是同步方法，**不许 await**（否则帧积压会反压 WS 读循环、阻塞音频）。
+- **消费：Think 装配前快照 → 直注 ImagePart，不落盘、不建 attachment**：`soma_business/context.rs::open()` 先 `snapshot()` 一次（clone 后不持锁跨 await）→ `frames_to_image_parts` 逐帧复用**同一道** `awakening::image_part_admission`（base64 STANDARD → `ImagePart`）→ `render()` 与既有附件图**合并共享同一份预算**（`common::mime::MAX_VISION_IMAGES` = 4 张 / 单帧 `MAX_VISION_IMAGE_BYTES` = 10MB，附件图先、视觉帧后；有图 `user_multimodal` / 无图 `user`）。槽空 ⇒ 零注入零 token，行为与现状一致；trace 只记张数 + 来源 + 字节数（`describe_frames`），**base64 不进 trace**。
+- **收尾与计数**：`on_closed` 在 `ear.close()` 前清槽；`CallStats` 加 `vision_frames_in` / `vision_dropped` / `vision_injected`；前端 `release_vision` 在 `release_mic_after_tail` **之前**同帧停抽帧（摄像头灯 / 屏幕共享条立刻灭，不等麦克风 tail）。
+- **前端侧**：`frontend/src/components/voice/vision.rs`（纯逻辑：帧头打包 / 下行解析 / `VisionPolicy` 3s 节拍 / `FrameScheduler`）、`runtime.rs`（`VisionFramePump`：640×360 canvas + `toBlob('image/jpeg', 0.5)`，**第三参必须是数字 quality**——传 `{quality}` 对象会被 WebIDL 静默忽略、回落 0.92，帧体积约 2.9 倍）、`call.rs`（`push_vision_frame` 复用 `send_binary` 出口 + 超限/空帧丢弃计数）、`hooks/use_web_socket.rs`（下行 binary 分流）。MAD 变化门控只留 `ChangeGate` 接口位（默认 `None` 全通），v1 不开。
+- **眼器官接缝（未建）**：`soma/signal.rs::Lane` 可扩 `Lane::Vision`、`senses.rs` 加 `eye_for`；`UtteranceContent` 已有「内容块」先例。**本轮不做**。
+
 ## 五、装配与宿主
 
 - **组合根**：`assemble_organism` / `assemble_organism_with`（`soma_business/assembly.rs`）把 `RuntimeThinkContext`、`NeuralBrain`（`BrainDalChannel`）、`RuntimeToolPort`、`ThinkOutputEffector`、`ReplyEffector`（`RuntimeReplySender`）等端口绑定成 `Organism`；不含业务策略。
@@ -99,4 +109,5 @@
 - 三条慢通路：`soma_business/think_session.rs`、`soma_business/settle.rs`、`soma_business/reflex_brain.rs`
 - 快通路：`soma_business/reflex/processor.rs`、`reflex/host.rs`
 - 语音耳/口器官：`soma_business/voice/ear.rs`（VoiceProcessor）、`voice/output.rs`（VoiceOutputEffector）、`voice/commit.rs`、`voice/host.rs`、`voice/state.rs`
+- 视觉帧通道：`pkg/adapter/vision_wire.rs`（ORZV 帧头 / 上下行 kind 常量）、`soma_business/vision_frame.rs`（帧槽 latest-wins + `describe_frames` + `frames_to_image_parts`）、`soma_business/context.rs`（装配前快照 + 直注）、`handlers/voice/call_session.rs::on_binary`（分流）、前端 `frontend/src/components/voice/vision.rs`、`voice/runtime.rs`（抽帧泵）、`hooks/use_web_socket.rs`（下行分流）
 - 轨迹：`soma/trace.rs`、`soma_business/trace_query.rs`、`src/handlers/hr/agent/query_soma_traces.rs`
