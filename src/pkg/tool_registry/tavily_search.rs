@@ -38,8 +38,8 @@ const TAVILY_SEARCH_URL: &str = "https://api.tavily.com/search";
 /// 默认返回条数上限
 const DEFAULT_MAX_RESULTS: u64 = 5;
 
-/// 单条 snippet 截断上限（字符）
-const SNIPPET_MAX_CHARS: usize = 1000;
+/// 单条 snippet 截断上限（token；原 1000 字符按 4 字符/token 折算）
+const SNIPPET_MAX_TOKENS: usize = 250;
 
 /// 请求超时缺省（毫秒；可经工具 PO config 的 `timeout_ms` 覆盖）
 const DEFAULT_TIMEOUT_MS: u64 = 15_000;
@@ -196,13 +196,11 @@ fn configured_timeout_ms(config: &Value) -> u64 {
     }
 }
 
-/// 单条结果 snippet 截断（超长尾部加省略标记，返回截断与否）
+/// 单条结果 snippet 截断（按 token 预算，超长尾部加省略标记，返回截断与否）
 fn truncate_snippet(content: &str) -> (String, bool) {
-    if content.chars().count() <= SNIPPET_MAX_CHARS {
-        return (content.to_string(), false);
-    }
-    let truncated: String = content.chars().take(SNIPPET_MAX_CHARS).collect();
-    (format!("{}...", truncated), true)
+    let out = crate::pkg::tokens::truncate_to_tokens(content, SNIPPET_MAX_TOKENS, "...");
+    let truncated = out != content;
+    (out, truncated)
 }
 
 #[async_trait]
@@ -396,11 +394,15 @@ mod tests {
         assert_eq!(out, short);
         assert!(!truncated);
 
-        let long = "x".repeat(SNIPPET_MAX_CHARS + 10);
+        let long = "x".repeat(SNIPPET_MAX_TOKENS * 4 + 40);
         let (out, truncated) = truncate_snippet(&long);
         assert!(truncated);
         assert!(out.ends_with("..."));
-        assert!(out.chars().count() <= SNIPPET_MAX_CHARS + 3);
+        assert!(
+            crate::pkg::tokens::estimate_tokens(&out) <= SNIPPET_MAX_TOKENS,
+            "按 token 预算截断：{}",
+            crate::pkg::tokens::estimate_tokens(&out)
+        );
     }
 
     #[tokio::test]

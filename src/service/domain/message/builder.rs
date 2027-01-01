@@ -73,9 +73,13 @@ pub struct TaskCompletionView<'a> {
     pub artifacts: &'a [ArtifactDetail],
 }
 
-/// `execution_result` 注入上限：任务详情是全文权威，消息只做高效通知
-const COMPLETION_RESULT_LIMIT: usize = 4000;
-const ARTIFACT_DESC_LIMIT: usize = 120;
+/// `execution_result` 注入上限（token）：任务详情是全文权威，消息只做高效通知
+/// （原 4000 / 120 字符按 4 字符/token 折算）
+const COMPLETION_RESULT_LIMIT: usize = 1000;
+// 标注本身约占 20 token，留 ~60 token 给描述正文（≈ 原 120 字符量级）
+const ARTIFACT_DESC_LIMIT: usize = 80;
+/// 超长截断标注（token 计在预算内）
+const TRUNCATED_NOTICE: &str = "\n\n…（内容过长已截断，完整内容见任务详情页）";
 
 /// 构建任务完成**交付消息**正文（直达归属用户）
 ///
@@ -131,7 +135,7 @@ pub fn build_task_completion_content(v: &TaskCompletionView<'_>) -> String {
     out.push_str("\n### 执行结果\n\n");
     match v.execution_result.map(str::trim).filter(|s| !s.is_empty()) {
         Some(result) => {
-            out.push_str(&truncate_chars(result, COMPLETION_RESULT_LIMIT));
+            out.push_str(&truncate_body(result, COMPLETION_RESULT_LIMIT));
             out.push('\n');
         }
         None => out.push_str(
@@ -154,7 +158,7 @@ pub fn build_task_completion_content(v: &TaskCompletionView<'_>) -> String {
             let desc = if a.description.trim().is_empty() {
                 "—".to_string()
             } else {
-                truncate_chars(a.description.trim(), ARTIFACT_DESC_LIMIT)
+                truncate_body(a.description.trim(), ARTIFACT_DESC_LIMIT)
             };
             out.push_str(&format!("- [{}](artifact:{}) — {}\n", a.name, a.id, desc));
         }
@@ -244,7 +248,7 @@ pub fn build_task_pending_review_content(v: &TaskReviewView<'_>) -> String {
     out.push_str("\n### 执行人提交说明\n\n");
     match v.execution_result.map(str::trim).filter(|s| !s.is_empty()) {
         Some(result) => {
-            out.push_str(&truncate_chars(result, COMPLETION_RESULT_LIMIT));
+            out.push_str(&truncate_body(result, COMPLETION_RESULT_LIMIT));
             out.push('\n');
         }
         None => out.push_str(
@@ -260,7 +264,7 @@ pub fn build_task_pending_review_content(v: &TaskReviewView<'_>) -> String {
             let desc = if a.description.trim().is_empty() {
                 "—".to_string()
             } else {
-                truncate_chars(a.description.trim(), ARTIFACT_DESC_LIMIT)
+                truncate_body(a.description.trim(), ARTIFACT_DESC_LIMIT)
             };
             out.push_str(&format!("- [{}](artifact:{}) — {}\n", a.name, a.id, desc));
         }
@@ -279,13 +283,9 @@ pub fn build_task_pending_review_content(v: &TaskReviewView<'_>) -> String {
     out
 }
 
-fn truncate_chars(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        return s.to_string();
-    }
-    let mut out: String = s.chars().take(max).collect();
-    out.push_str("\n\n…（内容过长已截断，完整内容见任务详情页）");
-    out
+/// 按 token 预算截断消息正文，标注本身计入预算
+fn truncate_body(s: &str, max_tokens: usize) -> String {
+    crate::pkg::tokens::truncate_to_tokens(s, max_tokens, TRUNCATED_NOTICE)
 }
 
 /// 构建项目跟进通知消息内容（场景 3：定时补偿触发）

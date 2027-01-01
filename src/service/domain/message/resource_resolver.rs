@@ -35,8 +35,8 @@ use crate::pkg::RequestContext;
 use crate::service::dal::artifact::ArtifactDal;
 use crate::service::dal::attachment::AttachmentDal;
 
-/// 产物摘要截断上限（≤64 字，方案 §3.2）
-const ARTIFACT_SUMMARY_MAX_CHARS: usize = 64;
+/// 产物摘要截断上限（token；原 ≤64 字按 4 字符/token 折算，方案 §3.2）
+const ARTIFACT_SUMMARY_MAX_TOKENS: usize = 16;
 
 // ==================== 纯函数层（注入式单测，不依赖 sqlite） ====================
 
@@ -89,12 +89,7 @@ fn artifact_summary(file_type: FileType, description: &str) -> Option<String> {
         FileType::Binary => "文件",
     };
     let desc = description.trim();
-    let desc = if desc.chars().count() > ARTIFACT_SUMMARY_MAX_CHARS {
-        let truncated: String = desc.chars().take(ARTIFACT_SUMMARY_MAX_CHARS).collect();
-        format!("{truncated}…")
-    } else {
-        desc.to_string()
-    };
+    let desc = crate::pkg::tokens::truncate_to_tokens(desc, ARTIFACT_SUMMARY_MAX_TOKENS, "…");
     if desc.is_empty() {
         Some(label.to_string())
     } else {

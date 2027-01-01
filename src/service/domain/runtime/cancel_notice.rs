@@ -72,13 +72,9 @@ fn elapsed_secs(now_ms: u64, started_at: u64) -> u64 {
     now_ms.saturating_sub(started_at) / 1000
 }
 
-/// 截断过长命令（避免提示消息被超长命令行撑爆）
-fn truncate_chars(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text.to_string();
-    }
-    let cut: String = text.chars().take(max_chars).collect();
-    format!("{cut}…")
+/// 按 token 预算截断过长命令（避免提示消息被超长命令行撑爆）
+fn truncate_notice_text(text: &str, max_tokens: usize) -> String {
+    crate::pkg::tokens::truncate_to_tokens(text, max_tokens, "…")
 }
 
 /// 拼装取消提示消息（纯函数）
@@ -113,7 +109,7 @@ pub(crate) fn build_cancel_notice(input: &CancelNoticeInput<'_>) -> String {
             ));
             out.push_str(&format!(
                 "  入参：{}\n",
-                truncate_chars(&action.args_preview, 200)
+                truncate_notice_text(&action.args_preview, 50)
             ));
             if let Some(first) = input.processes.first() {
                 out.push_str(&format!(
@@ -138,7 +134,7 @@ pub(crate) fn build_cancel_notice(input: &CancelNoticeInput<'_>) -> String {
                     out.push_str(&format!(
                         "- PID {} · {} · 已运行 {running_for} 秒 · 日志：{}\n",
                         entry.pid,
-                        truncate_chars(&entry.command, 120),
+                        truncate_notice_text(&entry.command, 30),
                         entry.log_path
                     ));
                 }

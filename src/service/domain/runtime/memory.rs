@@ -20,7 +20,7 @@ pub(crate) fn recall_keyword_with_prior(
     message: &crate::models::message::Message,
     prior: &[String],
 ) -> String {
-    /// 与入站锚点正文口径一致（`inbox_relevance::ANCHOR_SNIPPET_CHARS = 1000`）：
+    /// 检索词形态上限（非模型输入预算，总量在调用方按 token 计价）：
     /// 正常文本消息远小于此，封顶只防病态长文本把检索词撑爆。
     const MESSAGE_MAX_CHARS: usize = 1000;
     /// 前序只做上下文补充，不必与正文等量，维持 600 避免检索词过长。
