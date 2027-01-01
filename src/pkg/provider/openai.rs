@@ -182,10 +182,11 @@ pub(crate) async fn send_chat_request(
     log_debug!(
         ctx,
         "cortex_chat_request",
-        "POST {} model={} messages={}",
+        "POST {} model={} messages={} bypass_system_proxy={}",
         url,
         provider.model_name,
-        messages.len()
+        messages.len(),
+        presets::model_no_proxy_enabled()
     );
 
     let resp = client

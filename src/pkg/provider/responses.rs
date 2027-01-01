@@ -92,11 +92,12 @@ async fn send_responses_request(
     log_debug!(
         ctx.clone(),
         "cortex_responses_request",
-        "POST {} model={} messages={} tools={}",
+        "POST {} model={} messages={} tools={} bypass_system_proxy={}",
         url,
         provider.model_name,
         messages.len(),
-        tools.len()
+        tools.len(),
+        presets::model_no_proxy_enabled()
     );
 
     let resp = client

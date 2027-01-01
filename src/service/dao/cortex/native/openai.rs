@@ -37,9 +37,17 @@ pub struct OpenAiCompatibleCortexDao {
 
 impl OpenAiCompatibleCortexDao {
     pub fn new() -> Self {
-        let client = crate::pkg::http::presets::llm()
+        let bypass_system_proxy = crate::pkg::http::presets::model_no_proxy_enabled();
+        let client = crate::pkg::http::presets::llm_with_proxy_policy(bypass_system_proxy)
             .build()
             .expect("Failed to build reqwest client for OpenAiCompatibleCortexDao");
+        // R8 可诊断：模型出站代理口径（是否绕过系统代理）在构建处留痕；
+        // 目标 host 随每次请求在 `cortex_chat_request` / `cortex_responses_request` 打。
+        crate::log_info!(
+            "模型出站客户端已构建: kind=cortex_chat bypass_system_proxy={} env={}",
+            bypass_system_proxy,
+            crate::pkg::http::presets::MODEL_NO_PROXY_ENV
+        );
         Self { client }
     }
 }
