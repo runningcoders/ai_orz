@@ -18,7 +18,7 @@
 - **信号契约**：`SomaSignal` = 去向 `Destination`（`Auto` 走门控+路由；`Tool` 直投 ToolPort；`Reply` 按 correlation 回投发起 Run）+ 投递策略 `Delivery` + 关联 `correlation`。`Delivery::Latest` 满覆盖最旧（外部消息 / 反射帧批），`Delivery::Lossless` 独立优先队列、满则拒绝并计数（**工具回执强制无损**）。
 - **收件箱容量**：`DEFAULT_INBOX_CAPACITY = 64`，`DEFAULT_LOSSLESS_INBOX_CAPACITY = 64`。慢会话只影响自己，不反压中枢。
 - **取消**：`CancelToken` 独立于信号队列（即时打断，不排队）。
-- **轨迹**：`SomaTraceObserver` 以中枢事件为行写穿 `{base}/agents/{agent_id}/soma_trace/{YYYYMMDD}.jsonl`（事件粒度：`run_started` / `action_emitted` / `tool_dispatched` / `tool_replied` / `run_finished`）。
+- **轨迹**：`SomaTraceObserver` 以中枢事件为行写穿 `{base}/agents/{agent_id}/soma_trace/{YYYYMMDD}.jsonl`（单文件超 64 MiB 后按行边界滚到 `{YYYYMMDD}-002.jsonl` / `-003` …，查询侧按 (日期, 分片序号) 顺序读；分片只封顶单文件、不限制当日总量）（事件粒度：`run_started` / `action_emitted` / `tool_dispatched` / `tool_replied` / `run_finished`）。
 
 ## 三、业务层：信号、动作、路由
 

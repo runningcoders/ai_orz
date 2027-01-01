@@ -323,7 +323,7 @@ data/
 | 产物 | 路径 | 内容 | 语义 |
 |------|------|------|------|
 | 记忆原始细节 | `agents/{agent_id}/memory/{YYYYMMDD}.jsonl` | 记忆写入、图谱变更等事件 | 「我记了什么」 |
-| 思考轨迹 | `agents/{agent_id}/soma_trace/{YYYYMMDD}.jsonl` | 中枢事件行（run_started / action_emitted / tool_dispatched / tool_replied / run_finished） | 「我怎么想的」 |
+| 思考轨迹 | `agents/{agent_id}/soma_trace/{YYYYMMDD}.jsonl`（64 MiB 滚动到 `{YYYYMMDD}-002.jsonl` …） | 中枢事件行（run_started / action_emitted / tool_dispatched / tool_replied / run_finished） | 「我怎么想的」 |
 
 两者共用同一套按天 JSONL 写入设施（`pkg/jsonl/writer`），但**目录树不同、语义不同、生命周期不同**——不要按「记忆文件」一个口径去统计（路径常量见 [src/pkg/paths.rs](src/pkg/paths.rs)）。旧的 `think_trace/{YYYYMMDD}.jsonl` 与 `query_think_traces` 已随旧思考链路下线（`think_trace.rs` 仅剩 `#[allow(dead_code)]` 的类型留档）。
 

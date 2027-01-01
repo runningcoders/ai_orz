@@ -19,7 +19,7 @@ use serde::Serialize;
 ///
 /// 并发追加时若一条记录被拆成多次 `write`，两条记录会交错粘成一行，读回时
 /// `serde_json` 报 `trailing characters`。机理与主防线（单次 `write`）见
-/// [`DailyJsonlWriter::write_lines`]。
+/// [`DailyJsonlWriter::write_lines_inner`]（单次 `write` 写完整一行）。
 static APPEND_LOCK: Mutex<()> = Mutex::new(());
 
 /// JSONL 分片策略
