@@ -1004,6 +1004,16 @@ fn spawn_vision_pump(
                     continue;
                 }
             };
+            // 抽帧是 await 点（toBlob + array_buffer 要几十毫秒）：等的这段时间里
+            // 很可能已经挂断 / 停止共享 / 换代（release_vision → stop()）。复查一次，
+            // 已停就不许把这一帧再送上行 —— 否则「停止共享」后还会漏出一帧（隐私边界）。
+            let still_alive = scheduler
+                .try_borrow()
+                .map(|s| s.is_running() && s.generation() == generation)
+                .unwrap_or(false);
+            if !still_alive {
+                break;
+            }
             // 变化门控接口位（v2.2 §3：默认 None = 固定节拍全通；开 MAD 时在这挂）
             let policy = scheduler
                 .try_borrow()
@@ -3423,5 +3433,61 @@ mod tests {
         assert_eq!(mic_key_label(false), ("🔇", "麦克风"));
         assert_eq!(speaker_key_label(true), ("🔊", "声音"));
         assert_eq!(speaker_key_label(false), ("🔈", "声音"));
+    }
+
+    /// v2.1 §6/§8 上行链路断言：抽帧循环在 `grab_jpeg` **await 之后**必须复查一次
+    /// 「调度器还在跑、还是同一代」，已停就不许把这一帧再送上行。
+    ///
+    /// 断的是：结束共享 / 挂断发生在抽帧在飞那几十毫秒里时，不会漏出一帧
+    /// （隐私边界：停止之后不再有画面出网）。
+    #[test]
+    fn v21_vision_pump_rechecks_stopped_after_grab_await() {
+        let src = include_str!("mod.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or("");
+
+        let at = prod
+            .find("fn spawn_vision_pump(")
+            .expect("spawn_vision_pump 必须在场");
+        // 窗口取 6000 字节：循环从节拍 await → grab_jpeg await → 复查 → 上行
+        let block = head_bytes(&prod[at..], 6_000);
+        let grab = block
+            .find("grab_jpeg().await")
+            .expect("抽帧循环里必须 await grab_jpeg()");
+        let send = block
+            .find("push_vision_frame(")
+            .expect("抽帧循环里必须调 push_vision_frame(");
+        let recheck = block
+            .find("still_alive")
+            .expect("grab_jpeg await 之后必须复查调度器是否已停（still_alive）");
+        assert!(
+            grab < recheck && recheck < send,
+            "顺序必须是 grab_jpeg().await → 复查 still_alive → push_vision_frame（停后不漏帧）"
+        );
+        assert!(
+            block[recheck..send].contains("is_running()")
+                && block[recheck..send].contains("generation()"),
+            "复查必须同时看 is_running() 与 generation()（换代 / 停止都算死）"
+        );
+
+        // 同帧停抽帧：release_vision 里 scheduler.stop() 必须早于 release_tracks()
+        let rv = prod
+            .find("fn release_vision(")
+            .expect("release_vision 必须在场");
+        let rv_block = head_bytes(&prod[rv..], 1_200);
+        let stop_at = rv_block
+            .find("borrow_mut().stop()")
+            .expect("release_vision 必须 stop 抽帧调度器（同帧停抽帧）");
+        let tracks_at = rv_block
+            .find("release_tracks()")
+            .expect("release_vision 必须 release_tracks()");
+        assert!(
+            stop_at < tracks_at,
+            "必须先把抽帧调度器 stop 掉（同帧停抽帧），再去停轨"
+        );
+        // 幂等：stop() 由 take() 出来的句柄调（第二次 take 得 None，不重复清）
+        assert!(
+            rv_block.contains("pump.write().take()"),
+            "release_vision 必须用 pump.write().take() 拿调度器（幂等：重复停不 panic）"
+        );
     }
 }
