@@ -201,3 +201,19 @@ fn single_json_object_also_parses_as_one_line_stream() {
     let events = parse_event_line(CliEventFamily::Trae, r#"{"result":" 已完成 ","meta":{}}"#);
     assert!(matches!(&events[0], CliEvent::Unknown { .. }));
 }
+
+#[test]
+fn protocol_maps_to_event_family_only_for_phase1_vendors() {
+    use common::enums::ExternalAgentProtocol as P;
+    assert_eq!(
+        CliEventFamily::from_protocol(P::WorkBuddyCodeCli),
+        Some(CliEventFamily::CodeBuddy)
+    );
+    assert_eq!(
+        CliEventFamily::from_protocol(P::TraeCli),
+        Some(CliEventFamily::Trae)
+    );
+    for p in [P::GenericCli, P::CodexCli, P::ClaudeCodeCli, P::A2a] {
+        assert_eq!(CliEventFamily::from_protocol(p), None, "{p:?} 本期不做");
+    }
+}

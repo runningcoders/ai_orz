@@ -39,6 +39,19 @@ pub enum CliEventFamily {
     Trae,
 }
 
+impl CliEventFamily {
+    /// 由协议变体映射到事件家族（**只覆盖一期两家**；其余协议返回 `None`）
+    ///
+    /// `GenericCli` / `CodexCli` / `ClaudeCodeCli` / `A2a` 本期不做流式事件解析。
+    pub fn from_protocol(protocol: common::enums::ExternalAgentProtocol) -> Option<Self> {
+        match protocol {
+            common::enums::ExternalAgentProtocol::WorkBuddyCodeCli => Some(Self::CodeBuddy),
+            common::enums::ExternalAgentProtocol::TraeCli => Some(Self::Trae),
+            _ => None,
+        }
+    }
+}
+
 /// 事件的生命周期相位
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LifecyclePhase {
@@ -136,6 +149,27 @@ pub struct UnknownEventTally {
 pub const UNKNOWN_SAMPLE_CAP: usize = 8;
 
 impl UnknownEventTally {
+    /// 有未知事件时打一条聚合 warn 留痕（**整段只打一条**，不逐行刷屏）
+    ///
+    /// 这是「未知事件记指标」的运行时出口：内容不进错误、不中断解析，
+    /// 只在日志里留「多少次 + 前几条样本」供事后核对 CLI 契约。
+    pub fn warn_if_any(&self, family: CliEventFamily) {
+        if self.count == 0 {
+            return;
+        }
+        let family_name = match family {
+            CliEventFamily::CodeBuddy => "codebuddy",
+            CliEventFamily::Trae => "trae",
+        };
+        let samples = self.samples.join(" | ");
+        sys_warn!(
+            "external_agent events[{}]: 未识别到 {} 条事件（样本：{}）",
+            family_name,
+            self.count,
+            samples
+        );
+    }
+
     /// 记一条未知事件（样本去重 + 封顶）
     fn record(&mut self, raw_type: &str) {
         self.count += 1;
@@ -178,6 +212,7 @@ pub fn parse_event_stream(
         }
         events.push(event);
     }
+    tally.warn_if_any(family);
     (events, tally)
 }
 

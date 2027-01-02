@@ -248,10 +248,16 @@ where
 }
 
 /// 等待取消信号（`None` 则永不触发）
+///
+/// 发送端被丢弃（`changed()` 返回 `Err`）**不等于取消**：此时转为永不就绪，
+/// 避免「调用方只是把发送端丢了」被误判成取消。真正取消是 `send(true)` 或
+/// 发送前已置 `true`（值在 `watch` 里保留，由主循环的值检查捕获）。
 async fn wait_cancel(cancel: &mut Option<CancelSignal>) {
     match cancel {
         Some(rx) => {
-            let _ = rx.changed().await;
+            if rx.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
         }
         None => std::future::pending::<()>().await,
     }
