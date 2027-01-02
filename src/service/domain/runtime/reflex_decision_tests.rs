@@ -502,7 +502,7 @@ fn validate_script_actions_requires_single_tool_step_for_action_args() {
 
 #[test]
 fn reflex_inputs_are_capped_by_model_capacity_share() {
-    let manual = "中".repeat(1000);
+    let manual = "中".repeat((1_000.0 * crate::pkg::tokens::chars_per_token()) as usize + 500);
     assert_eq!(
         within_budget(&manual, None, share::REFLEX_MANUAL_BP),
         manual,

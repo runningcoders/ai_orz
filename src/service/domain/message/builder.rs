@@ -73,10 +73,10 @@ pub struct TaskCompletionView<'a> {
     pub artifacts: &'a [ArtifactDetail],
 }
 
-/// `execution_result` 注入上限（token）：任务详情是全文权威，消息只做高效通知
-/// （原 4000 / 120 字符按 4 字符/token 折算）
+/// `execution_result` 注入上限（token，由 `pkg::tokens::truncate_to_tokens` 按校准比例折算）：
+/// 任务详情是全文权威，消息只做高效通知
 const COMPLETION_RESULT_LIMIT: usize = 1000;
-// 标注本身约占 20 token，留 ~60 token 给描述正文（≈ 原 120 字符量级）
+// 标注本身约占 20 token，留 ~60 token 给描述正文
 const ARTIFACT_DESC_LIMIT: usize = 80;
 /// 超长截断标注（token 计在预算内）
 const TRUNCATED_NOTICE: &str = "\n\n…（内容过长已截断，完整内容见任务详情页）";

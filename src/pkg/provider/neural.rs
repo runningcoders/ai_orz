@@ -75,7 +75,7 @@ pub(crate) async fn call_chat_completions_channel_with_idle(
         &start.options,
     );
     tokio::pin!(send);
-    let (resp, access_mode) = tokio::select! {
+    let (resp, access_mode, request_chars) = tokio::select! {
         biased;
         _ = control_rx.recv() => {
             signal_tx.emit_terminal(NeuralSignal::Failed(NeuralFailure::Cancelled));
@@ -131,6 +131,7 @@ pub(crate) async fn call_chat_completions_channel_with_idle(
         &mut control_rx,
         end,
         last_signal,
+        request_chars,
     );
 }
 
@@ -174,9 +175,14 @@ fn finish_channel(
     control_rx: &mut NeuralControlRx,
     end: StreamEnd,
     last_signal: Option<SignalKind>,
+    request_chars: usize,
 ) {
     let signal = match end {
-        StreamEnd::Done(acc) => NeuralSignal::Completed(finish_think_result(ctx, acc, Vec::new())),
+        StreamEnd::Done(acc) => {
+            let result = finish_think_result(ctx, acc, Vec::new());
+            crate::pkg::tokens::calibrate_from_response(request_chars, result.usage().input_tokens);
+            NeuralSignal::Completed(result)
+        }
         StreamEnd::Cancelled => NeuralSignal::Failed(NeuralFailure::Cancelled),
         StreamEnd::Timeout(idle) => {
             let info = TimeoutInfo {

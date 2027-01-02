@@ -38,7 +38,7 @@ const TAVILY_SEARCH_URL: &str = "https://api.tavily.com/search";
 /// 默认返回条数上限
 const DEFAULT_MAX_RESULTS: u64 = 5;
 
-/// 单条 snippet 截断上限（token；原 1000 字符按 4 字符/token 折算）
+/// 单条 snippet 截断上限（token，由 `pkg::tokens::truncate_to_tokens` 按校准比例折算）
 const SNIPPET_MAX_TOKENS: usize = 250;
 
 /// 请求超时缺省（毫秒；可经工具 PO config 的 `timeout_ms` 覆盖）
@@ -394,7 +394,9 @@ mod tests {
         assert_eq!(out, short);
         assert!(!truncated);
 
-        let long = "x".repeat(SNIPPET_MAX_TOKENS * 4 + 40);
+        let long = "x".repeat(
+            SNIPPET_MAX_TOKENS * (crate::pkg::tokens::chars_per_token().ceil() as usize) + 40,
+        );
         let (out, truncated) = truncate_snippet(&long);
         assert!(truncated);
         assert!(out.ends_with("..."));

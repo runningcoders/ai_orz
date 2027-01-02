@@ -22,14 +22,20 @@ fn compose_vector_text_appends_body_and_truncates_by_tokens() {
     assert_eq!(compose_vector_text("meta", Some("   ")), "meta");
     assert_eq!(compose_vector_text("meta", Some("  正文 ")), "meta\n正文");
 
-    let long_body = "字".repeat(MAX_VECTOR_BODY_TOKENS + 10);
+    let long_body = "字".repeat(
+        (MAX_VECTOR_BODY_TOKENS as f64 * crate::pkg::tokens::chars_per_token()) as usize + 100,
+    );
     let text = compose_vector_text("meta", Some(&long_body));
     assert!(text.starts_with("meta\n"));
     assert!(text.ends_with('…'), "截断后应有省略号标记");
-    assert_eq!(
-        text.chars().count(),
-        "meta".chars().count() + 1 + MAX_VECTOR_BODY_TOKENS,
-        "按 token 截断（CJK 1 字 1 token，省略号计入预算），且保留元信息与分隔换行"
+    assert!(
+        crate::pkg::tokens::estimate_tokens(text.trim_start_matches("meta\n"))
+            <= MAX_VECTOR_BODY_TOKENS,
+        "正文按真实校准比例截断到预算内"
+    );
+    assert!(
+        text.chars().count() < long_body.chars().count(),
+        "超预算正文必须被截短"
     );
 }
 

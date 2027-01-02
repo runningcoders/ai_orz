@@ -308,10 +308,11 @@ mod attachment_resource_tests {
     /// 超长摘要按 16 token 截断并加省略号（与产物行同一口径）。
     #[test]
     fn attachment_line_truncates_long_description() {
-        let long = "很".repeat(80);
+        let kept = (15.0 * crate::pkg::tokens::chars_per_token()).floor() as usize;
+        let long = "很".repeat(kept + 40);
         let line = attachment_resource_line(&make_po(&long), "att_1");
-        assert!(line.ends_with(&format!("摘要：{}…", "很".repeat(15))));
-        assert!(!line.contains(&"很".repeat(16)));
+        assert!(line.ends_with(&format!("摘要：{}…", "很".repeat(kept))));
+        assert!(!line.contains(&"很".repeat(kept + 1)));
     }
 
     /// 空白字符只有 trim 后才判定为空，避免把「空格摘要」当作已识别。
@@ -335,10 +336,11 @@ mod attachment_resource_tests {
     /// 音频但非 asr 来源（如 tts 朗读文本）仍走普通 16 token 截断，不冒充转写。
     #[test]
     fn attachment_line_keeps_truncation_for_non_asr_audio() {
-        let long = "很".repeat(80);
+        let kept = (15.0 * crate::pkg::tokens::chars_per_token()).floor() as usize;
+        let long = "很".repeat(kept + 40);
         let line = attachment_resource_line(&make_po_typed(&long, FileType::Audio, "tts"), "att_1");
         assert!(line.contains("摘要："));
-        assert!(line.ends_with(&format!("摘要：{}…", "很".repeat(15))));
+        assert!(line.ends_with(&format!("摘要：{}…", "很".repeat(kept))));
     }
 
     /// 平台转写：正文已含全文 → 资源行只给「见正文」轻提示，不重复注入全文。

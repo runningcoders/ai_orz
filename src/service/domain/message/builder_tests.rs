@@ -205,7 +205,9 @@ fn completion_delivery_degrades_explicitly_without_artifacts() {
 /// 长 execution_result 被截断且标明全文位置，避免把消息撑爆又不说明来源
 #[test]
 fn completion_delivery_truncates_long_result() {
-    let long = "结".repeat(COMPLETION_RESULT_LIMIT + 100);
+    let cap_chars =
+        (COMPLETION_RESULT_LIMIT as f64 * crate::pkg::tokens::chars_per_token()) as usize;
+    let long = "结".repeat(cap_chars + 400);
     let content = build_task_completion_content(&TaskCompletionView {
         task_id: "t",
         task_title: "长结果",
@@ -219,7 +221,7 @@ fn completion_delivery_truncates_long_result() {
         artifacts: &[],
     });
     assert!(content.contains("内容过长已截断"), "{content}");
-    assert!(content.chars().count() < COMPLETION_RESULT_LIMIT + 400);
+    assert!(content.chars().count() < cap_chars + 400);
 }
 
 /// 知会必须写明「交付已直达用户」，否则收件方会再转发一份、把唯一载体拆成两份

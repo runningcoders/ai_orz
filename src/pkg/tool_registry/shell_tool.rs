@@ -36,7 +36,7 @@ pub const DEFAULT_TIMEOUT_MS: u64 = 60_000;
 /// 硬上限执行超时：10 分钟（对齐 `pkg/process::MAX_EXEC_TIMEOUT`）
 pub const MAX_TIMEOUT_MS: u64 = 600_000;
 /// stdout/stderr 截断上限（token）：保护上下文不被海量输出淹没
-/// （原 100_000 字符按 4 字符/token 折算）
+/// 由 `pkg::tokens::truncate_to_tokens` 按真实响应校准比例折算
 const OUTPUT_TRUNCATE_TOKENS: usize = 25_000;
 
 /// 全局配置未初始化时的 base_root 兜底（测试环境）

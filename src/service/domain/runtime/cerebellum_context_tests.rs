@@ -55,19 +55,21 @@ fn snippet_budget_is_a_share_of_the_input_budget() {
     assert_eq!(share::TOTAL_BP, share::BASIS);
 }
 
-/// 摘要截断按 token 计：CJK 1 token/字、拉丁 4 字符/token —— 同一预算下两者能装的
-/// **字符数**差 4 倍
+/// 摘要截断按真实响应校准的 `chars_per_token` 折算，中英文同口径守住预算
 #[test]
 fn snippet_truncation_counts_tokens_not_chars() {
-    let cjk = "缓".repeat(400);
+    let cjk = "缓".repeat((160.0 * crate::pkg::tokens::chars_per_token()) as usize + 100);
     let cut = truncate_to_tokens(&cjk, 160, "");
     assert!(estimate_tokens(&cut) <= 160, "CJK 截断后必须守住预算");
-    assert_eq!(cut.chars().count(), 160, "CJK：1 字 ≈ 1 token");
+    assert!(cut.chars().count() < cjk.chars().count(), "超预算必须被截");
 
     let latin = "a".repeat(2_000);
     let cut = truncate_to_tokens(&latin, 160, "");
     assert!(estimate_tokens(&cut) <= 160, "拉丁截断后必须守住预算");
-    assert_eq!(cut.chars().count(), 640, "拉丁：4 字符 ≈ 1 token");
+    assert!(
+        cut.chars().count() < latin.chars().count(),
+        "超预算必须被截"
+    );
 }
 
 /// 注册序即渲染序，两次调用逐字节相等

@@ -149,7 +149,7 @@ pub async fn call_chat_completions(
     tools: &[ToolDescriptor],
     options: &crate::models::cortex_types::ModelCallOptions,
 ) -> Result<ThinkResult> {
-    let (resp, access_mode) =
+    let (resp, access_mode, request_chars) =
         send_chat_request(&ctx, client, provider, messages, tools, options).await?;
     // 方案 §四：按访问模式分流响应消费；两路统一经 finish_think_result 组装
     let acc = match access_mode {
@@ -159,7 +159,9 @@ pub async fn call_chat_completions(
         ModelAccessMode::NonStream => parse_non_stream_response(resp).await?,
     };
     // Chat Completions 协议无 reasoning item 概念，恒空
-    Ok(finish_think_result(&ctx, acc, Vec::new()))
+    let result = finish_think_result(&ctx, acc, Vec::new());
+    crate::pkg::tokens::calibrate_from_response(request_chars, result.usage().input_tokens);
+    Ok(result)
 }
 
 /// 构建并发出 chat completions 请求；聚合路径与神经通路共用，避免请求体口径分叉
@@ -170,7 +172,7 @@ pub(crate) async fn send_chat_request(
     messages: &[ChatMessage],
     tools: &[ToolDescriptor],
     options: &crate::models::cortex_types::ModelCallOptions,
-) -> Result<(reqwest::Response, ModelAccessMode)> {
+) -> Result<(reqwest::Response, ModelAccessMode, usize)> {
     validate_provider_for_request(provider)?;
     let base_url = resolve_base_url(provider)?;
     let url = format!("{}/chat/completions", base_url);
@@ -189,6 +191,7 @@ pub(crate) async fn send_chat_request(
         presets::model_no_proxy_enabled()
     );
 
+    let request_chars = body.to_string().chars().count();
     let resp = client
         .post(&url)
         .bearer_auth(&provider.api_key)
@@ -206,7 +209,7 @@ pub(crate) async fn send_chat_request(
             .unwrap_or_else(|_| "<no body>".to_string());
         return Err(model_call_error("chat completions", status, &text));
     }
-    Ok((resp, access_mode))
+    Ok((resp, access_mode, request_chars))
 }
 
 /// SSE 消费终态：区分「主动取消」与「协议/传输失败」，供神经通路回填对应失败分类

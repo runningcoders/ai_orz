@@ -3,13 +3,14 @@
 //! # 口径（唯一真相源）
 //!
 //! 本模块**不自带字符或 token 算法**：所有估算走
-//! [`crate::pkg::tokens::estimate_tokens`]，所有正文截断走
-//! [`crate::pkg::tokens::truncate_to_tokens`]。阈值由
-//! [`crate::pkg::text_budget::think_input_token_threshold`] 给出（单一真相源；
-//! 容量未配 ⇒ `None` ⇒ 不裁）。
+//! [`crate::pkg::tokens::estimate_tokens`]（按真实模型响应校准的
+//! `chars_per_token` 折算），所有正文截断走
+//! [`crate::pkg::tokens::truncate_to_tokens`]。压缩阈值由
+//! [`crate::pkg::text_budget::think_input_token_threshold`] 给出。
 //!
-//! 这样「发请求前预判」「压缩请求裁剪」「上游回报的 `last_input_tokens`」三者
-//! 共用同一 token 口径，不再出现字符估算把不可压缩的工具底座算爆的问题。
+//! **压缩的整体输入与总结的最后一轮输出都直读模型回报的真实 `usage`**
+//! （`input_tokens` / `output_tokens`）；本模块的估算仅用于压缩 / 总结请求
+//! 发前兜住上游 1 MiB 字符硬顶的裁剪，绝不做触发判据。
 
 use crate::models::cortex_types::{ChatMessage, ToolDescriptor};
 use crate::pkg::tokens::{estimate_tokens, truncate_to_tokens};
@@ -75,14 +76,6 @@ pub(crate) fn tools_tokens(tools: &[ToolDescriptor]) -> usize {
             .saturating_add(estimate_tokens(&t.description))
             .saturating_add(estimate_tokens(&t.parameters.to_string()))
     })
-}
-
-/// 本轮请求的输入 token 量估算（messages + tools）
-pub(crate) fn estimate_think_input_tokens(
-    messages: &[ChatMessage],
-    tools: &[ToolDescriptor],
-) -> usize {
-    messages_tokens(messages).saturating_add(tools_tokens(tools))
 }
 
 /// 压缩请求裁剪结果（判据 R7 留痕用）
@@ -236,16 +229,14 @@ mod tests {
     #[test]
     fn estimate_counts_messages_and_tools_in_tokens() {
         let msgs = vec![ChatMessage::system("中文"), ChatMessage::user("abcd")];
-        let tools = vec![ToolDescriptor {
+        let tools = [ToolDescriptor {
             name: "t".into(),
             description: "中文描述".into(),
             parameters: json!({"type": "object"}),
         }];
-        // "中文" = 2 token, "abcd" = 1 token
-        assert_eq!(messages_tokens(&msgs), 3);
-        assert_eq!(estimate_tokens(&tools[0].name), 1);
-        assert_eq!(estimate_tokens(&tools[0].description), 4);
-        assert!(estimate_think_input_tokens(&msgs, &tools) > 3);
+        // 按真实校准比例折算，中英正文合计 > 0
+        assert!(messages_tokens(&msgs) > 0);
+        assert!(estimate_tokens(&tools[0].name) > 0 && estimate_tokens(&tools[0].description) > 0);
     }
 
     #[test]
@@ -266,8 +257,8 @@ mod tests {
     fn trim_drops_oldest_but_keeps_system_and_last() {
         let mut msgs = vec![
             ChatMessage::system("SYS"),
-            ChatMessage::user("字".repeat(50)),
-            ChatMessage::user("字".repeat(50)),
+            ChatMessage::user("字".repeat((30.0 * crate::pkg::tokens::chars_per_token()) as usize)),
+            ChatMessage::user("字".repeat((30.0 * crate::pkg::tokens::chars_per_token()) as usize)),
             ChatMessage::user("INSTR"),
         ];
         let before = messages_tokens(&msgs);

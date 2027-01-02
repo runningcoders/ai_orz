@@ -59,7 +59,7 @@ pub async fn call_responses(
     tools: &[ToolDescriptor],
     options: &crate::models::cortex_types::ModelCallOptions,
 ) -> Result<ThinkResult> {
-    let (resp, access_mode) =
+    let (resp, access_mode, request_chars) =
         send_responses_request(&ctx, client, provider, messages, tools, options).await?;
 
     let response_obj = match access_mode {
@@ -69,7 +69,9 @@ pub async fn call_responses(
         ModelAccessMode::NonStream => parse_responses_non_stream_response(resp).await?,
     };
 
-    parse_response_object(&ctx, response_obj)
+    let result = parse_response_object(&ctx, response_obj)?;
+    crate::pkg::tokens::calibrate_from_response(request_chars, result.usage().input_tokens);
+    Ok(result)
 }
 
 /// 构建并发出 `/responses` 请求；聚合路径与神经通路共用，避免请求口径分叉
@@ -80,7 +82,7 @@ async fn send_responses_request(
     messages: &[ChatMessage],
     tools: &[ToolDescriptor],
     options: &crate::models::cortex_types::ModelCallOptions,
-) -> Result<(reqwest::Response, ModelAccessMode)> {
+) -> Result<(reqwest::Response, ModelAccessMode, usize)> {
     validate_provider_for_request(provider)?;
     let base_url = resolve_base_url(provider)?;
     let url = format!("{}/responses", base_url);
@@ -100,6 +102,7 @@ async fn send_responses_request(
         presets::model_no_proxy_enabled()
     );
 
+    let request_chars = body.to_string().chars().count();
     let resp = client
         .post(&url)
         .bearer_auth(&provider.api_key)
@@ -117,7 +120,7 @@ async fn send_responses_request(
             .unwrap_or_else(|_| "<no body>".to_string());
         return Err(model_call_error("responses", status, &text));
     }
-    Ok((resp, access_mode))
+    Ok((resp, access_mode, request_chars))
 }
 
 /// 非流式响应体 → 终态 [`ResponseObject`]（聚合与神经通路共用）
@@ -175,7 +178,7 @@ pub(crate) async fn call_responses_channel_with_idle(
         &start.options,
     );
     tokio::pin!(send);
-    let (resp, access_mode) = tokio::select! {
+    let (resp, access_mode, request_chars) = tokio::select! {
         biased;
         _ = control_rx.recv() => {
             signal_tx.emit_terminal(NeuralSignal::Failed(NeuralFailure::Cancelled));
@@ -238,6 +241,7 @@ pub(crate) async fn call_responses_channel_with_idle(
         &mut control_rx,
         end,
         last_signal,
+        request_chars,
     );
 }
 
@@ -249,10 +253,17 @@ fn finish_responses_channel(
     control_rx: &mut crate::pkg::neuro::NeuralControlRx,
     end: ResponsesStreamEnd,
     last_signal: Option<SignalKind>,
+    request_chars: usize,
 ) {
     let signal = match end {
         ResponsesStreamEnd::Done(obj) => match parse_response_object(ctx, obj) {
-            Ok(result) => NeuralSignal::Completed(result),
+            Ok(result) => {
+                crate::pkg::tokens::calibrate_from_response(
+                    request_chars,
+                    result.usage().input_tokens,
+                );
+                NeuralSignal::Completed(result)
+            }
             Err(e) => NeuralSignal::Failed(NeuralFailure::Error(std::sync::Arc::new(e))),
         },
         ResponsesStreamEnd::Cancelled => NeuralSignal::Failed(NeuralFailure::Cancelled),
