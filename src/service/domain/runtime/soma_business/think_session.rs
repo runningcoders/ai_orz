@@ -62,7 +62,7 @@ impl ThinkProcessor {
     /// 设置上下文溢出压缩阈值（输入 token；0 = 不启用）
     ///
     /// 统一走 `text_budget::think_input_token_threshold` 单一真相源
-    /// （容量份额 + 上游 1 MiB 字符折算的 token 硬顶）；0 / 未配 ⇒ 不启用。
+    /// （容量份额 100%，不再叠加任何本地硬顶）；0 / 未配 ⇒ 不启用。
     pub(crate) fn with_context_threshold(mut self, threshold: u64) -> Self {
         self.context_threshold = if threshold == 0 {
             0
@@ -191,22 +191,6 @@ struct ThinkSession {
     /// 不丢弃而是暂存于此，Run 结束时原样重投（`take` 后 `emit_signal` → 新 Run）。
     /// 只留最新一条：耳侧每次发来的都是「本 turn 至此刻的全文」，最新即最全。
     voice_pending: Option<OrganismSignal>,
-}
-
-/// 按总 token 水位扣除不可压缩的工具底座，得压缩请求里 messages 的 token 上界
-///
-/// 压缩 / 总结请求发前裁剪的保守上界（仅兜住上游 1 MiB 字符硬顶，不参与压缩触发）
-///
-/// 压缩的整体输入与总结的最后一轮输出都直接取模型回报的真实 `usage`：
-/// `input_tokens` 驱动下一轮压缩、上下文水位与比例校准，`output_tokens` 记账总结长度。
-/// 发请求前只按上游 `Range of input length should be [1, 1048576]` 的
-/// 字符硬顶折算预算裁掉最旧消息，避免请求被上游拒绝；工具底座不可裁，先扣除。
-fn compact_request_budget(tools: &[crate::models::cortex_types::ToolDescriptor]) -> Option<usize> {
-    const UPSTREAM_INPUT_CHAR_LIMIT: usize = 1_048_576;
-    let ceiling =
-        (UPSTREAM_INPUT_CHAR_LIMIT as f64 / crate::pkg::tokens::chars_per_token()).floor() as usize;
-    let budget = ceiling.saturating_sub(super::think_budget::tools_tokens(tools));
-    (budget > 0).then_some(budget)
 }
 
 /// 同一轮同一请求的最大重试次数（≤2；总尝试 ≤3）——判据 R2
@@ -458,7 +442,6 @@ impl ThinkSession {
     /// 运行一次压缩 / 总结循环（返回最终文本与摘要落库结果）
     async fn run_compaction(&self, run: &SomaRun, mode: CompactMode) -> CompactOutcome {
         let tools = self.context.tools();
-        let token_budget = compact_request_budget(&tools);
         run_compact_loop(
             self.brain.as_ref(),
             &self.options,
@@ -468,7 +451,6 @@ impl ThinkSession {
             &self.messages,
             ARCHIVE_MAX_ROUNDS,
             self.turn_memory.as_deref(),
-            token_budget,
         )
         .await
     }
@@ -527,7 +509,6 @@ impl ThinkSession {
             "达到最大思考轮次上限，进入总结收尾"
         );
         let tools = self.context.tools();
-        let token_budget = compact_request_budget(&tools);
         let summary = forced_reply_compaction(
             self.brain.as_ref(),
             &self.options,
@@ -536,7 +517,6 @@ impl ThinkSession {
             &self.messages,
             self.summary_max_rounds,
             self.turn_memory.as_deref(),
-            token_budget,
         )
         .await;
         let content = format!("{}{summary}", exhausted_final_notice(self.max_rounds));
@@ -598,7 +578,6 @@ impl ThinkSession {
         let brain = self.brain.clone();
         let options = self.options.clone();
         let tools = self.context.tools();
-        let token_budget = compact_request_budget(&tools);
         let messages = self.messages.clone();
         let run = run.clone();
         tokio::spawn(async move {
@@ -611,7 +590,6 @@ impl ThinkSession {
                 &messages,
                 ARCHIVE_MAX_ROUNDS,
                 Some(memory.as_ref()),
-                token_budget,
             )
             .await;
             if outcome.compacted_summary.is_some() {
