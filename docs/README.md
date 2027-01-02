@@ -1,6 +1,6 @@
 # docs/ 文档地图（模块化知识库）
 
-> **Agent 实现功能需求 → 从 [AGENT_GUIDE.md](./AGENT_GUIDE.md) 进入**（五步流程 / 模块路由表 / status 语义 / 反模式）。
+> **Agent 实现功能需求 → 从 [AGENT_GUIDE.md](./AGENT_GUIDE.md) 进入**（需求实现指路 / 模块路由表 / status 语义 / 反模式）。
 > **人 → 就用本文件**：怎么查、怎么改、怎么维护、怎么把活儿交给 Agent。
 >
 > 现状规模：**524 篇 / 15 个模块**（其中 `A-设计`+`B-落地方案` 43 篇，`C-知识` 481 篇）。全库清单直接开 [modules/INDEX.md](./modules/INDEX.md)。
@@ -15,7 +15,7 @@
 | 只看某个模块有什么 | `modules/<模块>/00-INDEX.md` |
 | 改某个文件前该读哪篇设计 | §六 配方 3（按代码路径反查 `scope`） |
 | 碰某模块前先看有没有人在改 | §六 配方 6（在途方案） |
-| 新接一个需求（Agent） | [AGENT_GUIDE.md](./AGENT_GUIDE.md) 五步流程 |
+| 新接一个需求（Agent） | [AGENT_GUIDE.md](./AGENT_GUIDE.md) 需求实现指路 |
 | 改完代码了 | §九 场景表 → `make wiki-check` |
 
 ---
@@ -129,7 +129,7 @@ jq -r '.modules[].docs[] | select(.scope and (.scope|tostring|contains("src/mode
        | "\(.tier)\t\(.status)\t\(.path)"' docs/modules/INDEX.json
 ```
 
-输出形如 `A-设计  现行  02-Agent运行时/A-设计/runtime_design.md`。**只把 `现行` 当必读依据**；`进行中`/`草案` 说明这块正有人在改。
+输出形如 `A-设计  现行  02-Agent运行时/A-设计/runtime_design.md`。**只把 `现行` 当权威依据**；`进行中`/`草案` 说明这块正有人在改。
 
 **配方 4 · 只看现行设计**（`A-设计` 里真正生效的）
 
@@ -169,17 +169,17 @@ Agent 的默认行为是「挑几篇看起来最像的读」，通常会**跳过
 需求：<一句话说清要做什么>
 
 知识库约束：
-1. 按 docs/AGENT_GUIDE.md 的五步流程走，第 2 步「读现行设计」不许跳。
+1. 按 docs/AGENT_GUIDE.md 的指路索引找入口：先看该模块 A-设计 里 status=现行 的那篇（按需，不必通读）。
 2. 只有 status=现行 的 A-设计 能当权威；草案 / 落地中 / 未标注 一律先来问我。
 3. 改代码前，用 docs/modules/INDEX.json 的 scope 反查受影响的文档（README §六 配方 3）。
 4. 改完必须回填 C-知识，并跑 make wiki-check；索引产物一起提交。
 5. 发现文档与代码不一致：以代码为准、改文档，并在汇报里单独列出来。
 ```
 
-### 7.2 Agent 的必读顺序
+### 7.2 Agent 的常规阅读顺序（按需，不是检查表）
 
 ```
-AGENT_GUIDE §一（流程）
+AGENT_GUIDE §一（需求实现指路）
   → 本模块 A-设计 中 status=现行 的文档（为什么）
   → 本模块 C-知识 中覆盖同一块的现状长文（是什么）
   → 跨模块规范：CODE_STANDARDS.md / LAYERED_ARCHITECTURE_PRACTICE.md

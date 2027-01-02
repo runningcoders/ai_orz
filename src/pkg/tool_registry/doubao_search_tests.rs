@@ -46,11 +46,15 @@ fn snippet_truncation() {
     assert_eq!(out, short);
     assert!(!truncated);
 
-    let long = "x".repeat(SNIPPET_MAX_CHARS + 10);
+    let long = "x".repeat(SNIPPET_MAX_TOKENS * 4 + 40);
     let (out, truncated) = truncate_snippet(&long);
     assert!(truncated);
     assert!(out.ends_with("..."));
-    assert!(out.chars().count() <= SNIPPET_MAX_CHARS + 3);
+    assert!(
+        crate::pkg::tokens::estimate_tokens(&out) <= SNIPPET_MAX_TOKENS,
+        "按 token 预算截断：{}",
+        crate::pkg::tokens::estimate_tokens(&out)
+    );
 }
 
 #[test]

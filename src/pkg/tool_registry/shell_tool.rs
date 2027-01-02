@@ -35,8 +35,9 @@ use std::time::Duration;
 pub const DEFAULT_TIMEOUT_MS: u64 = 60_000;
 /// 硬上限执行超时：10 分钟（对齐 `pkg/process::MAX_EXEC_TIMEOUT`）
 pub const MAX_TIMEOUT_MS: u64 = 600_000;
-/// stdout/stderr 截断上限（字符）：保护上下文不被海量输出淹没
-const OUTPUT_TRUNCATE_CHARS: usize = 100_000;
+/// stdout/stderr 截断上限（token）：保护上下文不被海量输出淹没
+/// （原 100_000 字符按 4 字符/token 折算）
+const OUTPUT_TRUNCATE_TOKENS: usize = 25_000;
 
 /// 全局配置未初始化时的 base_root 兜底（测试环境）
 pub fn test_fallback_base_root() -> PathBuf {
@@ -266,11 +267,7 @@ async fn execute_shell_call(
 
 fn truncate_lossy(bytes: &[u8]) -> String {
     let text = String::from_utf8_lossy(bytes);
-    if text.chars().count() <= OUTPUT_TRUNCATE_CHARS {
-        return text.into_owned();
-    }
-    let truncated: String = text.chars().take(OUTPUT_TRUNCATE_CHARS).collect();
-    format!("{truncated}\n...[truncated]")
+    crate::pkg::tokens::truncate_to_tokens(&text, OUTPUT_TRUNCATE_TOKENS, "\n...[truncated]")
 }
 
 /// 构造期 + 调用前共用的配置校验

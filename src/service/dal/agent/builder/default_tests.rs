@@ -588,3 +588,56 @@ fn persona_recall_hint_keeps_two_phase_system_identical() {
     }
     assert_eq!(base, builder.awaken_system_part(), "引导段须为静态常量");
 }
+
+/// AGENTS.md 引导行：静态一行，不读文件、不依赖任务内容（两阶段 base 共享同一渲染路径）。
+///
+/// 防静默摘除：这行是「在代码仓库里动手前先读仓库根 AGENTS.md」的唯一提示。
+#[test]
+fn workspace_block_carries_static_agents_md_guide() {
+    const GUIDE: &str = "- 若在代码仓库内工作，动手前先读仓库根的 AGENTS.md（不存在则忽略）。";
+
+    let mut builder = DefaultPromptBuilder::default();
+    builder.workspace_context(
+        "/default".into(),
+        "/home".into(),
+        "/shared".into(),
+        Some("/user_agent".into()),
+        Some("/agent".into()),
+        Some("/project".into()),
+    );
+
+    let block = builder.build_common_context_sections();
+    let header_at = block
+        .find("【工作空间与路径约定】")
+        .expect("应渲染工作空间区块");
+    let guide_at = block
+        .find(GUIDE)
+        .unwrap_or_else(|| panic!("工作空间区块缺 AGENTS.md 引导行: {block}"));
+    assert!(
+        guide_at > header_at,
+        "引导行须落在【工作空间与路径约定】区块内"
+    );
+    assert_eq!(
+        block,
+        builder.build_common_context_sections(),
+        "引导行须为静态常量（连拼两次逐字节一致）"
+    );
+
+    // 不依赖任务 / 项目内容：路径入参全缺省时那行仍原样渲染
+    let bare = {
+        let mut b = DefaultPromptBuilder::default();
+        b.workspace_context(
+            "/default".into(),
+            "/home".into(),
+            "/shared".into(),
+            None,
+            None,
+            None,
+        );
+        b.build_common_context_sections()
+    };
+    assert!(
+        bare.contains(GUIDE),
+        "无 user_agent/agent/project 路径时引导行仍须存在: {bare}"
+    );
+}

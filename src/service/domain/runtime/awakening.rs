@@ -265,10 +265,10 @@ pub(crate) async fn resolve_message_resources(
                 let po = &art.po;
                 // 音频产物已转写 → 注入完整转写（不截断）：description 本身就是
                 // 完整事实源，截断只会让 Agent 每个阶段重拉、再调一次耳朵。
-                // 其余产物摘要仍走 64 字截断（图片/文档描述通常冗长，全文会挤占上下文）。
+                // 其余产物摘要仍走 16 token 截断（图片/文档描述通常冗长，全文会挤占上下文）。
                 let desc = transcript_from_description(&po.description)
                     .map(|t| t.to_string())
-                    .unwrap_or_else(|| prompt_excerpt(&po.description, 64));
+                    .unwrap_or_else(|| prompt_excerpt(&po.description, 16));
                 lines.push(format!(
                     "产物「{}」 · {} · {desc}",
                     po.name, po.file_meta.0.mime_type
@@ -419,20 +419,15 @@ fn attachment_resource_line_with_label(
                 line.push_str(&format!(" · 语音转写全文：{transcript}"));
             }
         } else {
-            line.push_str(&format!(" · 摘要：{}", prompt_excerpt(description, 64)));
+            line.push_str(&format!(" · 摘要：{}", prompt_excerpt(description, 16)));
         }
     }
     line
 }
 
-/// 资源行摘录：trim 后超长截断并加省略号（附件与产物行统一口径）
-fn prompt_excerpt(text: &str, max_chars: usize) -> String {
-    let trimmed = text.trim();
-    if trimmed.chars().count() > max_chars {
-        format!("{}…", trimmed.chars().take(max_chars).collect::<String>())
-    } else {
-        trimmed.to_string()
-    }
+/// 资源行摘录：trim 后按 token 预算截断并加省略号（附件与产物行统一口径）
+fn prompt_excerpt(text: &str, max_tokens: usize) -> String {
+    crate::pkg::tokens::truncate_to_tokens(text.trim(), max_tokens, "…")
 }
 
 /// 图像准入校验（纯函数，供单测）：视觉白名单 + 单图 ≤10MB + 单条 ≤4 张；

@@ -16,7 +16,7 @@
 > - [docs/modules/](./modules/) — 15 个能力域知识库，字段级实现细节以 modules/源文件为准
 > - [docs/diagrams/ai-orz-architecture.html](docs/diagrams/ai-orz-architecture.html) — 容器级架构总图（模块清单 + 专题子图索引）
 > - [docs/diagrams/ai-orz-ontology.html](docs/diagrams/ai-orz-ontology.html) — 本体子系统专题图
-> - [docs/diagrams/ai-orz-think-path.html](docs/diagrams/ai-orz-think-path.html) — Soma 神经中枢与轨迹专题图（2026-12-29 图引擎下线后重画：信号 → 中枢路由 → 五 Lane（含 Voice 耳器官）→ round_runner 轮次内核 → 动作效应器 → VoiceOutputEffector 口器官（ThinkDelta → 句读 → 流式 TTS）→ soma_trace 写穿 → query_soma_traces 归并 → 前端时间线；2027-01-01 补工具就绪即派（ThinkStreamEvent::ToolCallReady → emit ToolCall → 中枢直投 ToolPort）；2027-01-01 补瞬时失败有界重试（ThinkError::Transient · THINK_MAX_RETRIES=2 指数退避+抖动 · streamed=正文增量||已早派）与输入字符水位（先于 token 水位 · 单一真相源 text_budget 份额表 · 压缩请求自身同受上界））
+> - [docs/diagrams/ai-orz-think-path.html](docs/diagrams/ai-orz-think-path.html) — Soma 神经中枢与轨迹专题图（2026-12-29 图引擎下线后重画：信号 → 中枢路由 → 五 Lane（含 Voice 耳器官）→ round_runner 轮次内核 → 动作效应器 → VoiceOutputEffector 口器官（ThinkDelta → 句读 → 流式 TTS）→ soma_trace 写穿 → query_soma_traces 归并 → 前端时间线；2027-01-01 补工具就绪即派（ThinkStreamEvent::ToolCallReady → emit ToolCall → 中枢直投 ToolPort）；2027-01-01 补瞬时失败有界重试（ThinkError::Transient · THINK_MAX_RETRIES=2 指数退避+抖动 · streamed=正文增量||已早派）与输入 token 前置水位（发请求前 estimate_tokens 单一口径 · text_budget 份额表+保守硬顶 · 压缩请求按扣除不可压缩工具底座后的 token 上界裁剪））
 > - [docs/diagrams/ai-orz-memory.html](docs/diagrams/ai-orz-memory.html) — 记忆子系统专题图
 > - [docs/diagrams/ai-orz-tools.html](docs/diagrams/ai-orz-tools.html) — 工具与技能专题图（三层调用 / 工具壳与子命令 / 动态注入模板 / 策略判定与授权 / 技能装配）
 > - [docs/diagrams/ai-orz-tool-context.html](docs/diagrams/ai-orz-tool-context.html) — 工具调用上下文（身份）数据流转专题图（声明 / 解析 / 注入 / 使用四层 + 对局变量注入）

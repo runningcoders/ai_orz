@@ -2,7 +2,8 @@
 
 > 🎯 **本文档的读者是 AI 协作者**（不是项目介绍页）：3 分钟了解项目是什么、代码怎么组织、去哪找规范、改动怎么提。**面向人类读者的项目全景 / 上手说明看 [README.md](./README.md)**；两份文档不重复叙述，各自只对自己那一侧负责。
 >
-> 功能现状以 [docs/modules/](./docs/modules/) 为准；**实现功能需求前先读 [docs/AGENT_GUIDE.md](./docs/AGENT_GUIDE.md)**（流程 / 模块路由表 / 设计 status 语义 / 反模式）；编码规范全文见 [docs/CODE_STANDARDS.md](./docs/CODE_STANDARDS.md)；文档维护细则见 [docs/DOCUMENTATION.md](./docs/DOCUMENTATION.md)。
+> 📌 **定位：本文件是本仓库的「仓库级持久约定」**（架构分层、编码规范、文档索引、贡献流程 —— 长期有效，不随当次任务变化）。**在本仓工作先读本文件**。派单给的是目标与验收：**细节在改动中补，验证交给单测与 CR** —— 本文件是索引，不是开工前的检查表。
+> 功能现状以 [docs/modules/](./docs/modules/) 为准；**实现功能需求时从 [docs/AGENT_GUIDE.md](./docs/AGENT_GUIDE.md) 进入**（需求实现指路 / 模块路由表 / 设计 status 语义 / 反模式）；编码规范全文见 [docs/CODE_STANDARDS.md](./docs/CODE_STANDARDS.md)；文档维护细则见 [docs/DOCUMENTATION.md](./docs/DOCUMENTATION.md)。
 
 ---
 
@@ -100,7 +101,7 @@ Organization ──┬── User
 
 | 分类 | 文档 | 场景 |
 |------|------|------|
-| **实现需求入口** | [AGENT_GUIDE.md](./docs/AGENT_GUIDE.md) | 实现功能需求前的五步流程 + 15 模块路由表 + 设计 status 语义 + 反模式 |
+| **实现需求入口** | [AGENT_GUIDE.md](./docs/AGENT_GUIDE.md) | 需求实现指路（模块路由表 + 文档索引）+ 设计 status 语义 + 反模式 |
 | **知识库运维手册** | [docs/README.md](./docs/README.md) | 常用命令 / 查询配方（按 `scope` 反查设计）/ 维护场景 / 元数据规范 |
 | **知识库机器索引** | [INDEX.json](./docs/modules/INDEX.json) | 全库三层索引（含 status/scope），反查「改这个文件该读哪篇设计」 |
 | **编码规范 SSOT** | [CODE_STANDARDS.md](./docs/CODE_STANDARDS.md) | 所有编码规则（命名/分层/宏/错误/日志等） |
@@ -123,21 +124,22 @@ Organization ──┬── User
 
 ---
 
-## 五、知识库检索操作指令
+## 五、知识库检索指引
 
-**查询前 5 步**（强制执行）：
+**这是一份指路地图，不是检查表 —— 按改动落到哪就把对应入口看一眼，不必每次走全套，也不必通读。**
 
-1. **scope 预过滤** → 用 `docs/modules/INDEX.json` 的 `scope[]`（或知识卡 YAML 的 `scope[]`）匹配当前关注的文件集；`jq` 现成命令见 [docs/README.md §六 查询配方](./docs/README.md)
-2. **读命中 RAG 知识卡**（`C-知识/<卡名>/<卡名>.md`）→ §4 硬约束 → §2 关键文件表 → §3 架构约定 → §1 概述
-3. **强制跳模块长文** → 从卡的 `source_files[]` 找同模块 `C-知识/*.md` 现状长文，读 §5 分析 + §8 故障排查
-4. **跳源码锚点** → 按 `相对路径#Lx-Ly` 读真实代码
-5. **按需补跳** → `A-设计`（为什么，**只认 `status: 现行`**）/ `B-落地方案`（做到哪了，无权威性）
+| 想知道什么 | 去哪看 |
+|-----------|--------|
+| 改这个文件该读哪篇设计 | `docs/modules/INDEX.json` 的 `scope[]`（`jq` 配方见 [docs/README.md §六](./docs/README.md)） |
+| 这块代码现在长什么样 | 该模块 `C-知识/` 的现状长文 + 同名 RAG 卡（`C-知识/<卡名>/<卡名>.md`） |
+| 为什么要这么设计 | 该模块 `A-设计/` —— **只认 `status: 现行`**（语义见 [AGENT_GUIDE.md §三](./docs/AGENT_GUIDE.md)） |
+| 这块是不是有人在改 | 该模块 `B-落地方案/` + [AGENT_GUIDE.md §五 在途清单](./docs/AGENT_GUIDE.md)（无权威性，只作参考） |
+| 真实代码 | 文档里的 `相对路径#Lx-Ly` 锚点，直接跳源码核对 |
 
-**阅读链路**：`RAG 知识卡 → C-知识长文 → 源码 → A-设计 → B-落地方案`（禁止跳过第 3 步）
+**常规阅读顺序**（需要时按它往下找，长文与卡都值得看）：`RAG 知识卡 → C-知识长文 → 源码 → A-设计 → B-落地方案`。
+RAG 卡是原子切片，只看卡容易漏跨切片的调用链与故障排查；所以要看调用链 / 排障时，顺手补一眼同模块长文。
 
-> **第 3 步为什么不能跳**：RAG 卡是原子切片，只看卡会漏掉跨切片的调用链与故障排查；长文是唯一把"局部正确"串成"系统正确"的地方。
-
-**同主题多卡**：全部召回、并行阅读、不做去重。完全重复（scope 互为子集 + §4 重叠率 > 90%）→ 走合并流程（见 [DOCUMENTATION.md §3](./docs/DOCUMENTATION.md)）。
+**同主题多卡**：一并召回、并行阅读，不做去重。完全重复（scope 互为子集 + §4 重叠率 > 90%）→ 走合并流程（见 [DOCUMENTATION.md §3](./docs/DOCUMENTATION.md)）。
 
 **元问题第一跳**：[RAG 知识索引卡](<docs/modules/08-搜索/C-知识/RAG 知识索引：如何使用知识卡片做召回检索、锚定与 scope 匹配/RAG 知识索引：如何使用知识卡片做召回检索、锚定与 scope 匹配.md>)
 
