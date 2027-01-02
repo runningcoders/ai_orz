@@ -153,7 +153,7 @@ struct ThinkSession {
     brain: Arc<dyn ThinkBrain>,
     options: ModelCallOptions,
     max_rounds: usize,
-    /// 输入 token 水位（0 = 不启用；发请求前估算与模型回报共用同一口径）
+    /// 输入 token 水位（0 = 不启用；只与模型回报的真实 `usage.input_tokens` 比较）
     context_threshold: u64,
     summary_max_rounds: usize,
     turn_memory: Option<Arc<dyn TurnMemory>>,
@@ -195,17 +195,17 @@ struct ThinkSession {
 
 /// 按总 token 水位扣除不可压缩的工具底座，得压缩请求里 messages 的 token 上界
 ///
-/// 工具描述符在压缩请求中原样存在、压缩动不了；若把它算进 messages 预算，
-/// 每次重建都会立刻再次超限，连烧 `MAX_OVERFLOW_COMPACTIONS` 次后误报失败。
-/// 底座已超容量 ⇒ `None`（压缩无解，不裁），由 `compact_overflow` 前置守卫终止。
-fn message_token_budget(
-    threshold: u64,
-    tools: &[crate::models::cortex_types::ToolDescriptor],
-) -> Option<usize> {
-    if threshold == 0 {
-        return None;
-    }
-    let budget = (threshold as usize).saturating_sub(super::think_budget::tools_tokens(tools));
+/// 压缩 / 总结请求发前裁剪的保守上界（仅兜住上游 1 MiB 字符硬顶，不参与压缩触发）
+///
+/// 压缩的整体输入与总结的最后一轮输出都直接取模型回报的真实 `usage`：
+/// `input_tokens` 驱动下一轮压缩、上下文水位与比例校准，`output_tokens` 记账总结长度。
+/// 发请求前只按上游 `Range of input length should be [1, 1048576]` 的
+/// 字符硬顶折算预算裁掉最旧消息，避免请求被上游拒绝；工具底座不可裁，先扣除。
+fn compact_request_budget(tools: &[crate::models::cortex_types::ToolDescriptor]) -> Option<usize> {
+    const UPSTREAM_INPUT_CHAR_LIMIT: usize = 1_048_576;
+    let ceiling =
+        (UPSTREAM_INPUT_CHAR_LIMIT as f64 / crate::pkg::tokens::chars_per_token()).floor() as usize;
+    let budget = ceiling.saturating_sub(super::think_budget::tools_tokens(tools));
     (budget > 0).then_some(budget)
 }
 
@@ -415,48 +415,27 @@ impl ThinkSession {
 }
 
 impl ThinkSession {
-    /// 是否已到上下文 token 溢出阈值（需先压缩再进入下一轮）
+    /// 是否已到上下文 token 溢出阈值（仅以模型回报的真实用量为准，判据 R6）
     ///
-    /// 同一 token 口径的两道闸（0 = 不启用）：
-    /// - 发请求前：`estimate_tokens(messages + tools) >= context_threshold`
-    ///   （「请求先把上游撞爆、last_input_tokens 来不及涨」的那道闸，判据 R6）；
-    /// - 发请求后：模型回报的 `last_input_tokens >= context_threshold`。
+    /// 每轮 `think_round` 把模型返回的 `usage.input_tokens` 写入 `last_input_tokens`；
+    /// 主循环在**下一轮模型调用前**据此先压缩再继续，与运行态上下文百分比
+    /// （`ThinkRuntimeObserver::record_context_length_in`）完全同源。
     ///
-    /// 工具底座已单独 ≥ 阈值时跳过前置闸：压缩 messages 解决不了，避免空转。
+    /// 不再用本地估算触发压缩：本地 `estimate_tokens` 只用于裁剪预算，
+    /// 压缩判据一律取模型回报的真实 `usage.input_tokens`。
     fn needs_overflow_compaction(&self) -> bool {
-        if self.context_threshold == 0 {
-            return false;
-        }
-        if self.last_input_tokens >= self.context_threshold {
-            return true;
-        }
-        let tools = self.context.tools();
-        if super::think_budget::tools_tokens(&tools) as u64 >= self.context_threshold {
-            return false;
-        }
-        super::think_budget::estimate_think_input_tokens(&self.messages, &tools) as u64
-            >= self.context_threshold
+        self.context_threshold > 0 && self.last_input_tokens >= self.context_threshold
     }
 
     /// 溢出压缩回环：压缩当前工作对话并重建首轮对话，随后继续主循环
     async fn compact_overflow(&mut self, run: &SomaRun) -> Result<()> {
-        if self.context_threshold > 0 {
-            let tools = self.context.tools();
-            let tools_cost = super::think_budget::tools_tokens(&tools) as u64;
-            if tools_cost >= self.context_threshold {
-                return Err(err!(
-                    Internal,
-                    "工具描述符底座已超上下文容量（{tools_cost} token ≥ {}），压缩无法收敛",
-                    self.context_threshold
-                ));
-            }
-        }
         if self.overflow_compactions >= MAX_OVERFLOW_COMPACTIONS {
             return Err(err!(
                 Internal,
                 "上下文溢出压缩达到上限（{MAX_OVERFLOW_COMPACTIONS} 次），停止本轮回环"
             ));
         }
+        let trigger_tokens = self.last_input_tokens;
         self.overflow_compactions += 1;
         self.last_input_tokens = 0;
         let Some(anchor) = self.anchor.clone() else {
@@ -468,30 +447,18 @@ impl ThinkSession {
             agent_id = %run.agent_id,
             run_id = %run.run_id,
             threshold = self.context_threshold,
+            input_tokens = trigger_tokens,
             compaction = self.overflow_compactions,
             "上下文接近上限，执行溢出压缩"
         );
         let outcome = self.run_compaction(run, CompactMode::Overflow).await;
-        self.reopen_with_compaction(run, &anchor, outcome).await?;
-        if self.context_threshold > 0 {
-            let tools = self.context.tools();
-            let after =
-                super::think_budget::estimate_think_input_tokens(&self.messages, &tools) as u64;
-            if after >= self.context_threshold {
-                return Err(err!(
-                    Internal,
-                    "上下文压缩后仍超容量（{after} token ≥ {}），停止本轮回环",
-                    self.context_threshold
-                ));
-            }
-        }
-        Ok(())
+        self.reopen_with_compaction(run, &anchor, outcome).await
     }
 
     /// 运行一次压缩 / 总结循环（返回最终文本与摘要落库结果）
     async fn run_compaction(&self, run: &SomaRun, mode: CompactMode) -> CompactOutcome {
         let tools = self.context.tools();
-        let token_budget = message_token_budget(self.context_threshold, &tools);
+        let token_budget = compact_request_budget(&tools);
         run_compact_loop(
             self.brain.as_ref(),
             &self.options,
@@ -560,7 +527,7 @@ impl ThinkSession {
             "达到最大思考轮次上限，进入总结收尾"
         );
         let tools = self.context.tools();
-        let token_budget = message_token_budget(self.context_threshold, &tools);
+        let token_budget = compact_request_budget(&tools);
         let summary = forced_reply_compaction(
             self.brain.as_ref(),
             &self.options,
@@ -631,7 +598,7 @@ impl ThinkSession {
         let brain = self.brain.clone();
         let options = self.options.clone();
         let tools = self.context.tools();
-        let token_budget = message_token_budget(self.context_threshold, &tools);
+        let token_budget = compact_request_budget(&tools);
         let messages = self.messages.clone();
         let run = run.clone();
         tokio::spawn(async move {

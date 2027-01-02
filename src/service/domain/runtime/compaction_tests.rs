@@ -30,8 +30,9 @@ fn chain_metrics_capture_long_tool_chain_with_short_reply() {
     assert_eq!(m.rounds_used, 2);
     assert_eq!(m.tool_calls, 2);
     assert_eq!(
-        m.tool_result_tokens, 2800,
-        "1400 个 CJK 字 × 2 条 = 2800 token"
+        m.tool_result_tokens,
+        2 * estimate_tokens(&"结果".repeat(700)) as u64,
+        "工具结果按真实校准比例折算"
     );
     // System 人设 / User 通用上下文是每轮重拼的样板，绝不能计入
     assert!(m.turn_tokens < 20, "首尾文本很短：{m:?}");
@@ -73,7 +74,12 @@ fn compaction_policy_keeps_short_chit_chat_on_quick_turn() {
 /// 极长回复仍由文本维度兜住（调大阈值不等于关掉压缩）
 #[test]
 fn compaction_policy_still_hits_on_very_long_reply() {
-    let chain = measure_turn_chain(&[], 0, "请写一篇长文", &"很长".repeat(600));
+    let chain = measure_turn_chain(
+        &[],
+        0,
+        "请写一篇长文",
+        &"很长".repeat((4_000.0 * crate::pkg::tokens::chars_per_token()) as usize),
+    );
     let hits = compaction_policy_for(1024, 1_200).evaluate(&chain.into_policy_metrics());
     assert!(hits.iter().any(|h| h == "compaction_threshold"));
 }
@@ -163,7 +169,9 @@ fn quick_turn_summary_keeps_short_turn_verbatim() {
 #[test]
 fn quick_turn_summary_caps_extremely_long_turn() {
     let cap = quick_turn_hard_cap_tokens(Some(200_000)).expect("容量已配");
-    let long: String = (0..cap + 50).map(|_| '字').collect();
+    let long: String = (0..(cap as f64 * crate::pkg::tokens::chars_per_token()) as usize + 500)
+        .map(|_| '字')
+        .collect();
     let s = build_quick_turn_summary(&long, "", Some(cap)).expect("非空");
     assert!(s.starts_with("用户："));
     assert!(s.ends_with('…'), "超硬上限应带省略号: {s}");
@@ -198,25 +206,26 @@ fn chain_tool_threshold_is_token_not_chars() {
     let thr = compaction_chain_min_tool_tokens(Some(200_000));
     assert_eq!(thr, 1_200);
 
-    let cjk = vec![ChatMessage::Tool {
+    let ratio = crate::pkg::tokens::chars_per_token();
+    let over = vec![ChatMessage::Tool {
         tool_call_id: "t".into(),
-        content: "字".repeat(1_200),
+        content: "字".repeat((thr as f64 * ratio) as usize + 100),
     }];
-    let m = measure_turn_chain(&cjk, 1, "问", "答");
-    assert_eq!(m.tool_result_tokens, 1_200);
+    let m = measure_turn_chain(&over, 1, "问", "答");
+    assert!(m.tool_result_tokens >= thr);
     let hits = compaction_policy_for(1_000_000, thr).evaluate(&m.into_policy_metrics());
-    assert!(hits.iter().any(|h| h == "compaction_chain"), "CJK 应命中");
+    assert!(hits.iter().any(|h| h == "compaction_chain"), "超阈值应命中");
 
-    let latin = vec![ChatMessage::Tool {
+    let under = vec![ChatMessage::Tool {
         tool_call_id: "t".into(),
-        content: "a".repeat(1_200),
+        content: "字".repeat((thr as f64 * ratio * 0.5) as usize),
     }];
-    let m2 = measure_turn_chain(&latin, 1, "问", "答");
-    assert_eq!(m2.tool_result_tokens, 300);
+    let m2 = measure_turn_chain(&under, 1, "问", "答");
+    assert!(m2.tool_result_tokens < thr);
     let hits2 = compaction_policy_for(1_000_000, thr).evaluate(&m2.into_policy_metrics());
     assert!(
         !hits2.iter().any(|h| h == "compaction_chain"),
-        "同样 1200 个英文只有 300 token，不该命中"
+        "低于阈值不该命中"
     );
 }
 
@@ -225,19 +234,17 @@ fn quick_turn_summary_rejects_all_empty() {
     assert!(build_quick_turn_summary("   ", "\n", None).is_none());
 }
 
-/// 中文按 1 token/字，英文按 4 字符/token，混合文本逐类累加
+/// 估算跟随真实响应校准的 `chars_per_token` 比例（不写死 CJK/拉丁系数）
 #[test]
-fn estimate_tokens_counts_cjk_and_latin_separately() {
-    // 纯中文：一字一 token
-    assert_eq!(estimate_tokens("你好世界"), 4);
-    // 纯英文：4 字符一 token（向上取整）
-    assert_eq!(estimate_tokens("abcd"), 1);
-    assert_eq!(estimate_tokens("abcde"), 2);
-    // 混合：5 汉字 + 8 拉丁字符 = 5 + 2
-    assert_eq!(estimate_tokens("你好世界啊abcdefgh"), 7);
-    // 空白不特殊处理，仍按拉丁字符计入
-    assert_eq!(estimate_tokens("   "), 1);
+fn estimate_tokens_follows_calibrated_ratio() {
+    let ratio = crate::pkg::tokens::chars_per_token();
     assert_eq!(estimate_tokens(""), 0);
+    let mixed = "你好世界啊abcdefgh";
+    assert_eq!(
+        estimate_tokens(mixed),
+        (mixed.chars().count() as f64 / ratio).ceil() as usize
+    );
+    assert!(estimate_tokens("你好世界啊abcdefgh") > estimate_tokens("你好世界"));
 }
 
 /// 分流依据是「用户 + 助手」的合计，不是单侧
@@ -245,7 +252,10 @@ fn estimate_tokens_counts_cjk_and_latin_separately() {
 /// 反例：2000 字报错 + 一句「改第 42 行」，只看回复会被误判成短对话。
 #[test]
 fn estimate_turn_tokens_sums_both_sides() {
-    assert_eq!(estimate_turn_tokens("你好", "世界"), 4);
+    assert_eq!(
+        estimate_turn_tokens("你好", "世界"),
+        estimate_tokens("你好") + estimate_tokens("世界")
+    );
     assert_eq!(estimate_turn_tokens("  ", "  "), 0);
 }
 

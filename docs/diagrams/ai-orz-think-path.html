@@ -5196,7 +5196,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
         <div class="pulse-dot"></div>
         <h1>AI Orz 思维轨迹与 Soma 神经中枢 · 组件级</h1>
       </div>
-      <p class="subtitle">信号进中枢 → 路由分五路（Think / Reflex / Settle / ReflexBrain / Voice）→ 三条慢通路共用 round_runner 轮次内核 → 动作出效应器（投影 / 运行态 / 答复路由 / 语音口）→ soma_trace 写穿 → query_soma_traces 归并 → 前端时间线（2026-12-29 图引擎下线后重画；2026-12-31 语音耳/口器官补入；2027-01-01 工具就绪即派补入；2027-01-01 瞬时失败有界重试 + 输入 token 前置水位补入）</p>
+      <p class="subtitle">信号进中枢 → 路由分五路（Think / Reflex / Settle / ReflexBrain / Voice）→ 三条慢通路共用 round_runner 轮次内核 → 动作出效应器（投影 / 运行态 / 答复路由 / 语音口）→ soma_trace 写穿 → query_soma_traces 归并 → 前端时间线（2026-12-29 图引擎下线后重画；2026-12-31 语音耳/口器官补入；2027-01-01 工具就绪即派补入；2027-01-01 瞬时失败有界重试 + 真实 token 水位补入）</p>
     </div>
 
     <script id="archify-source-evidence-data" type="application/json">{"schemaVersion":1,"verified":true,"repository":{"url":"git@github.com:runningcoders/ai_orz","revision":"4e877b7cd55ac2430453f015e832f80c29e84cb6","shortRevision":"4e877b7","label":"runningcoders/ai_orz","linkMode":"local-only"},"referenceCount":23,"nodes":{"trigger":[{"path":"src/handlers/hr/agent/mod.rs"},{"path":"src/consumer/message.rs"}],"host":[{"path":"src/service/domain/runtime/soma_business/host.rs"}],"soma":[{"path":"src/service/domain/runtime/soma/system.rs"},{"path":"src/service/domain/runtime/soma/signal.rs"}],"router":[{"path":"src/service/domain/runtime/soma_business/router.rs"}],"reflex":[{"path":"src/service/domain/runtime/soma_business/reflex/processor.rs"}],"think_session":[{"path":"src/service/domain/runtime/soma_business/think_session.rs"},{"path":"src/service/domain/runtime/soma_business/think_budget.rs"}],"settle":[{"path":"src/service/domain/runtime/soma_business/settle.rs"}],"reflex_brain":[{"path":"src/service/domain/runtime/soma_business/reflex_brain.rs"}],"round_runner":[{"path":"src/service/domain/runtime/soma_business/round_runner.rs"}],"cortex":[{"path":"src/pkg/provider/openai.rs"},{"path":"src/service/domain/runtime/soma_business/neural_brain.rs"},{"path":"src/pkg/text_budget.rs"}],"tools":[{"path":"src/service/domain/runtime/soma_business/tool_port.rs"}],"effector":[{"path":"src/service/domain/runtime/soma_business/projection.rs"}],"reply":[{"path":"src/service/domain/runtime/soma_business/reply_sender.rs"}],"trace":[{"path":"src/service/domain/runtime/soma/trace.rs"}],"jsonl":[{"path":"src/pkg/paths.rs"}],"query":[{"path":"src/service/domain/runtime/soma_business/trace_query.rs"}],"handlers":[{"path":"src/handlers/hr/agent/query_soma_traces.rs"}],"frontend":[{"path":"frontend/src/components/chat/think_rounds_timeline.rs"}]}}</script>
@@ -5206,7 +5206,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
          data-preset-badge-editorial-plate="ARCHIFY / 图版 04">
       <svg viewBox="0 0 1580 892" role="img" lang="zh-CN" aria-labelledby="archify-diagram-title archify-diagram-description" data-animation="trace" data-preset="classic" data-quality-profile="showcase" data-node-ui="" data-reader-fit="intrinsic-height" data-reader-min-text="7.5" data-reader-primary-text="14">
         <title id="archify-diagram-title">AI Orz 思维轨迹与 Soma 神经中枢 · 组件级</title>
-        <desc id="archify-diagram-description">信号进中枢 → 路由分五路（Think / Reflex / Settle / ReflexBrain / Voice）→ 三条慢通路共用 round_runner 轮次内核 → 动作出效应器（投影 / 运行态 / 答复路由 / 语音口）→ soma_trace 写穿 → query_soma_traces 归并 → 前端时间线（2026-12-29 图引擎下线后重画；2026-12-31 语音耳/口器官补入；2027-01-01 工具就绪即派补入；2027-01-01 瞬时失败有界重试 + 输入 token 前置水位补入）</desc>
+        <desc id="archify-diagram-description">信号进中枢 → 路由分五路（Think / Reflex / Settle / ReflexBrain / Voice）→ 三条慢通路共用 round_runner 轮次内核 → 动作出效应器（投影 / 运行态 / 答复路由 / 语音口）→ soma_trace 写穿 → query_soma_traces 归并 → 前端时间线（2026-12-29 图引擎下线后重画；2026-12-31 语音耳/口器官补入；2027-01-01 工具就绪即派补入；2027-01-01 瞬时失败有界重试 + 真实 token 水位补入）</desc>
         <!-- Definitions -->
         <defs>
           <marker id="arrowhead" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
@@ -6033,7 +6033,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
           <li>run_compact_loop：溢出压缩、外溢次数上限、TurnArchive 归档</li>
           <li>TurnMemory 抽象（RuntimeTurnMemory 实现）：本 run 的压缩结果写回，abort 存档同走这一层</li>
           <li>思考强度：ThinkSession 侧用 strength_base + strength_fallback 兜底，不再由小脑前置判强度</li>
-          <li>token 前置水位（2027-01-01 R6）：发请求前用 pkg/tokens.rs::estimate_tokens 估算 messages+tools，先于模型回报的 last_input_tokens 触发压缩；阈值单一真相源 pkg/text_budget.rs：share::THINK_INPUT_BP=10_000（容量占比）+ THINK_INPUT_TOKEN_HARD_CAP=262_144（上游 1 MiB 字符硬顶按 4 字符/token 折算）→ think_input_token_threshold，容量未配 ⇒ None ⇒ 不裁；工具底座单独 ≥ 阈值或压缩无进展时提前终止；压缩请求的 token 预算先扣不可压缩工具底座，再走 trim_messages_to_token_budget（内含 truncate_to_tokens）先丢最旧非 System</li>
+          <li>真实 token 水位（2027-01-01 R6，2027-01-02 修订）：压缩触发只认模型回报的 usage.input_tokens（每轮写入 last_input_tokens，达标后下一轮主动压缩，与运行态上下文百分比同源）；阈值单一真相源 pkg/text_budget.rs：share::THINK_INPUT_BP=10_000（容量占比）+ THINK_INPUT_TOKEN_HARD_CAP=262_144（保守硬顶）→ think_input_token_threshold，容量未配 ⇒ None ⇒ 不启用；本地 estimate_tokens 改为真实响应校准的 chars_per_token 比例（完整请求体字符数 / usage.input_tokens，进程内 EMA 权重 1/5 更新（不落盘，重启回到初值），初值 4.5 字符/token），压缩整体输入与总结最后一轮输出直读 usage.input_tokens / usage.output_tokens，发前裁剪只兜上游 1 MiB 字符硬顶（先扣工具底座，再走 trim_messages_to_token_budget 先丢最旧非 System），绝不参与压缩触发；连续压缩由 MAX_OVERFLOW_COMPACTIONS 兜底</li>
         </ul>
       </div>
 

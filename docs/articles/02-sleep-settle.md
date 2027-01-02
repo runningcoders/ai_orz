@@ -64,7 +64,7 @@ prepare ──ready──▶ settle ──next──▶ prepare
 
 40% 不是拍脑袋：Prompt 里还有 System（人设 + 技能）、通用上下文、模型输出与多轮工具往返，待沉淀列表吃满整个窗口就会顶到溢出阈值，**溢出批次会被整体阻断，等于白跑一次模型调用**。所以单批封了 8 万 token：够模型认真读完一大批素材，又给工具往返留足余量。
 
-这条也解释了为什么不用字符：「1 字符 ≈ 1 token」对中文成立、对英文低报 4 倍，同一条规则在两种语言下差 4 倍，还没法跟 `ContextOverflowPolicy` 直接比。全项目只有一份 token 估算口径（CJK 1 token/字，其余 4 字符/token）。
+这条也解释了为什么不用字符：「1 字符 ≈ 1 token」对中文成立、对英文低报 4 倍，同一条规则在两种语言下差 4 倍，还没法跟 `ContextOverflowPolicy` 直接比。全项目共用一份 token 估算口径：`pkg::tokens::estimate_tokens`，按真实模型响应校准的 `chars_per_token` 比例（默认 4.5 字符/token 起步，进程内 EMA 更新）折算，仅用于预算与裁剪；压缩触发与运行态上下文百分比一律直读模型回报的真实 `usage.input_tokens`。
 
 ## 沉淀是 Agent 自己的认知行为，不是 JSON 解析
 

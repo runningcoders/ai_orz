@@ -44,7 +44,7 @@ const DEFAULT_COUNT: u64 = 5;
 /// 最大返回条数（web/web_summary 模式）
 const MAX_COUNT: u64 = 50;
 
-/// 单条 snippet 截断上限（token；原 1500 字符按 4 字符/token 折算，防止拉丁文本撑爆上下文）
+/// 单条 snippet 截断上限（token，由 `pkg::tokens::truncate_to_tokens` 按校准比例折算）
 const SNIPPET_MAX_TOKENS: usize = 375;
 
 /// 请求超时缺省（毫秒；可经工具 PO config 的 `timeout_ms` 覆盖）

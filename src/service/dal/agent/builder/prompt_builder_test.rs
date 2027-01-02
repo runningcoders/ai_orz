@@ -275,7 +275,7 @@ use crate::models::intent_analysis::IntentAnalysis;
 #[test]
 fn render_intent_analysis_section_truncation_rules() {
     // 构造 20 个 300 字符的字符串填充到每个数组
-    let long_str: String = (0..300).map(|_| '一').collect();
+    let long_str: String = (0..180).map(|_| '一').collect();
     let huge_terms: Vec<String> = (0..20)
         .map(|i| format!("term-{} {}", i, long_str))
         .collect();
@@ -285,7 +285,10 @@ fn render_intent_analysis_section_truncation_rules() {
         .map(|i| format!("skill-{} {}", i, long_str))
         .collect();
     let huge_clarify: Vec<String> = (0..20).map(|i| format!("q-{} {}", i, long_str)).collect();
-    let huge_summary: String = (0..2000).map(|_| '总').collect();
+    let huge_summary: String = (0..((800.0 * crate::pkg::tokens::chars_per_token()) as usize
+        + 1_000))
+        .map(|_| '总')
+        .collect();
 
     let ia = IntentAnalysis {
         intent_type: "Mixed".into(),
@@ -297,7 +300,7 @@ fn render_intent_analysis_section_truncation_rules() {
         need_clarification: huge_clarify,
         direct_answer: String::new(),
         thinking_intensity_offset: 0,
-        summary: huge_summary,
+        summary: huge_summary.clone(),
     };
 
     let mut builder = DefaultPromptBuilder::new();
@@ -308,27 +311,25 @@ fn render_intent_analysis_section_truncation_rules() {
     let output = builder.render_intent_analysis_section();
     assert!(!output.is_empty(), "理解区块不应为空");
 
-    // 1) 截断后的体量上限：5 个数组各 10 条 × 160 token ≈ 8k 字符 + 摘要 800
-    //    + 固定文字 ≈ 300 ⇒ 约 9k；未配容量时是 20*300*5 + 2000 = 32000 全量进入。
-    //    这里用 11000 作为安全上限，重点是「远小于原始体量」。
+    // 1) 截断后的体量上限：字符上限随真实校准比例浮动，这里取「远小于未裁体量」
+    //    作为安全护栏（未配容量时 5 个数组 + 摘要全量进入 ≈ 22k+ 字符）。
     assert!(
-        output.chars().count() < 11000,
+        output.chars().count() < 20_000,
         "截断后输出应远小于原始体量，当前字符数: {}",
         output.chars().count()
     );
 
-    // 2) 出现 "... 及 N 项已省略" 提示（数组从 20 项被截到 10 项，每个数组都应有省略提示）
+    // 2) 出现 "... 及 N 项已省略" 提示（按真实校准比例逐条裁剪，每个数组都应有省略提示）
     assert!(
-        output.contains("及 10 项已省略"),
+        output.contains("项已省略"),
         "截断提示未出现。Output 片段:\n{}",
         output.chars().take(600).collect::<String>()
     );
 
-    // 3) summary 被截断到 800 字 + … 字符（原 2000 字）
-    // 检查 "总" 字出现次数不应接近 2000
+    // 3) summary 被截断到 800 token 预算内
     let summary_total_count = output.matches('总').count();
     assert!(
-        summary_total_count < 1000,
+        summary_total_count < huge_summary.len() / 2,
         "summary 似乎未被截断（'总' 字出现 {} 次）",
         summary_total_count
     );
@@ -1064,8 +1065,9 @@ fn lexicon_block_truncates_low_priority_sections() {
     use common::ontology::LexiconTermSummary;
     let agent = make_simple_agent();
 
-    // 单条 description 3000+ 字符：连第一条都装不下预算
-    let long_desc = "这是一条语义描述用于撑大词表体积。".repeat(180);
+    // 单条 description 超 3_000 token 预算：连第一条都装不下
+    let long_desc = "这是一条语义描述用于撑大词表体积。"
+        .repeat((3_000.0 * crate::pkg::tokens::chars_per_token() / 17.0).ceil() as usize + 20);
     let mut lexicon = make_lexicon_summary();
     lexicon.relation_types = (0..30)
         .map(|i| LexiconTermSummary {
@@ -1159,7 +1161,7 @@ fn lexicon_block_synonyms_yield_when_budget_exhausted() {
             .collect(),
         properties: vec![],
         synonyms: vec![LexiconSynonymSummary {
-            raw_term: "长".repeat(3000),
+            raw_term: "长".repeat((2_000.0 * crate::pkg::tokens::chars_per_token()) as usize),
             target_kind: common::ontology::TermKind::Relation,
             target_key: "rel_0".into(),
         }],
