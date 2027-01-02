@@ -186,7 +186,7 @@ ai_orz/
 
 | 我是 | 从这进 |
 |---|---|
-| 要改代码 / 接需求（人或 Agent） | [docs/AGENT_GUIDE.md](./docs/AGENT_GUIDE.md) — 五步流程 + 模块路由表 + 反模式 |
+| 要改代码 / 接需求（人或 Agent） | [docs/AGENT_GUIDE.md](./docs/AGENT_GUIDE.md) — 需求实现指路 + 模块路由表 + 反模式 |
 | 要查某个功能的现状 | [docs/modules/INDEX.md](./docs/modules/INDEX.md)（人读）/ [INDEX.json](./docs/modules/INDEX.json)（机读，含 `status`/`scope`） |
 | 要写文档 / 维护索引 | [docs/README.md](./docs/README.md) — 命令速查 + 查询配方 + 维护场景 |
 
@@ -214,7 +214,7 @@ make wiki-stale    # 诊断：文档里引用的失效代码路径
 
 | 文档 | 用途 |
 |---|---|
-| [docs/AGENT_GUIDE.md](./docs/AGENT_GUIDE.md) | **实现需求入口**：五步流程 + 15 模块路由表 + 在途改造清单 + 反模式 |
+| [docs/AGENT_GUIDE.md](./docs/AGENT_GUIDE.md) | **实现需求入口**：需求实现指路 + 15 模块路由表 + 在途改造清单 + 反模式 |
 | [docs/README.md](./docs/README.md) | 知识库地图与运维手册（命令 / 查询配方 / 维护场景 / 元数据规范）|
 | [AGENTS.md](./AGENTS.md) | **面向 AI 协作者**（本文档面向人类读者）：AI 开发规范总览 + 完整文档索引 + **贡献流程（分支与 PR，禁直推 main）** |
 | [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) | 权威架构总纲（实体关系 / 设计哲学 / 核心概念）|

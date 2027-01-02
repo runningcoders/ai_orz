@@ -3,7 +3,7 @@
   "schema": 1,
   "note": "机器可读知识库索引，由 `make wiki-index` 重建，请勿手工编辑。path 相对 docs/modules/；status 只从文档显式信号推导，未标注表示需人工确认。",
   "total": 690,
-  "total_bytes": 14693660,
+  "total_bytes": 14697294,
   "modules": [
     {
       "id": "00-总览与架构",
@@ -1231,7 +1231,7 @@
           "path": "02-Agent运行时/C-知识/Soma 神经中枢：信号通路 · 器官端口 · 三慢通路.md",
           "name": "Soma 神经中枢：信号通路 · 器官端口 · 三慢通路",
           "title": "Soma 神经中枢：信号通路 · 器官端口 · 三慢通路",
-          "bytes": 11930
+          "bytes": 14205
         },
         {
           "tier": "C-知识",
@@ -3159,14 +3159,14 @@
           "path": "06-工具与技能/C-知识/工具输出与安全治理/工具输出与安全治理.md",
           "name": "工具输出与安全治理",
           "title": "工具输出与安全治理",
-          "bytes": 14622
+          "bytes": 14662
         },
         {
           "tier": "C-知识",
           "path": "06-工具与技能/C-知识/工具输出与安全治理.md",
           "name": "工具输出与安全治理",
           "title": "工具输出与安全治理",
-          "bytes": 31400
+          "bytes": 31524
         },
         {
           "tier": "C-知识",
@@ -3187,7 +3187,7 @@
           "path": "06-工具与技能/C-知识/技能系统.md",
           "name": "技能系统",
           "title": "技能系统",
-          "bytes": 36432
+          "bytes": 36464
         },
         {
           "tier": "C-知识",
@@ -3940,7 +3940,7 @@
           "path": "09-统计与监控/B-落地方案/Responses API 接入与推理统计扩展.md",
           "name": "Responses API 接入与推理统计扩展",
           "title": "Responses API 接入与推理统计扩展 实施计划",
-          "bytes": 23905,
+          "bytes": 24902,
           "status": "进行中",
           "scope": [
             "common/src/enums/provider.rs",
@@ -5621,7 +5621,7 @@
           "path": "12-基础设施与部署/C-知识/日志系统.md",
           "name": "日志系统",
           "title": "日志系统",
-          "bytes": 20532
+          "bytes": 20698
         },
         {
           "tier": "C-知识",

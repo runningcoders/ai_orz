@@ -2,7 +2,7 @@
 
 use super::test_support::{create_test_skill_po, init_test, init_test_with_embed_calls, new_ctx};
 use super::vector::{
-    MAX_VECTOR_BODY_CHARS, SKILL_VECTOR_TEXT_VERSION, collection_tag, compose_vector_text,
+    MAX_VECTOR_BODY_TOKENS, SKILL_VECTOR_TEXT_VERSION, collection_tag, compose_vector_text,
 };
 use crate::models::vector::Vectorizable;
 use crate::pkg::background_task::TaskProgressCounter;
@@ -11,25 +11,25 @@ use common::enums::VectorRebuildMode;
 use common::error::Result;
 use sqlx::SqlitePool;
 
-/// 拼接口径：无正文 / 空白正文只留元信息；有正文追加换行；超长按**字符**截断。
+/// 拼接口径：无正文 / 空白正文只留元信息；有正文追加换行；超长按 **token** 截断。
 ///
 /// 反例（曾经的实现）：只拼 `name + description + tags`，正文完全不入向量 ——
 /// 技能的方法论、适用场景都写在正文里，向量却只有标题和一句描述，
 /// 召回时「按内容找技能」根本命中不了。
 #[test]
-fn compose_vector_text_appends_body_and_truncates_by_chars() {
+fn compose_vector_text_appends_body_and_truncates_by_tokens() {
     assert_eq!(compose_vector_text("meta", None), "meta");
     assert_eq!(compose_vector_text("meta", Some("   ")), "meta");
     assert_eq!(compose_vector_text("meta", Some("  正文 ")), "meta\n正文");
 
-    let long_body = "字".repeat(MAX_VECTOR_BODY_CHARS + 10);
+    let long_body = "字".repeat(MAX_VECTOR_BODY_TOKENS + 10);
     let text = compose_vector_text("meta", Some(&long_body));
     assert!(text.starts_with("meta\n"));
     assert!(text.ends_with('…'), "截断后应有省略号标记");
     assert_eq!(
         text.chars().count(),
-        "meta".chars().count() + 1 + MAX_VECTOR_BODY_CHARS + 1,
-        "按字符截断（不是字节），且保留元信息与分隔换行"
+        "meta".chars().count() + 1 + MAX_VECTOR_BODY_TOKENS,
+        "按 token 截断（CJK 1 字 1 token，省略号计入预算），且保留元信息与分隔换行"
     );
 }
 

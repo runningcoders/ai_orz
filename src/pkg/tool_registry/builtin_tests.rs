@@ -345,15 +345,18 @@ fn message_tools_are_neural_reachable() {
     }
 }
 
-/// 护栏：`send_task_assignment_message` 的 description 必须带着「任务级双产物硬门」。
+/// 护栏：`send_task_assignment_message` 的 description 必须带着「任务级单产物硬门」。
 ///
 /// 背景：硬门原先只写在派单方（TL / Owner）每张单的 task.description 里，是「人肉硬门」——
 /// 漏写就失效。把条款提到工具 description 后，每个 Agent 每次唤醒都会看到它（工具描述随
 /// 工具面进 prompt），派单方和接单方同时受约束，不再依赖谁记得手抄。
-/// 条款两件事：开工前《任务级设计方案》(task_design) + 提交验收前《任务级执行报告》(task_report)，
-/// 缺任一 → 验收方 reject_task。
+///
+/// 2027-01-01 AMan 拍板降级：**双产物 → 单产物**（项目 prj_01a2d195f58776c39c521e611fbe29ce / T1）。
+/// · 必交：《任务级执行报告》(task_report)，提交验收前落，缺它 → 验收方 reject_task；
+/// · 可选：《任务级设计方案》(task_design) —— 写了更好，不写不追究，不再是开工前置门。
+/// 本测试同时反向锁住「开工前必须先有设计方案」的旧文案不得回潮。
 #[test]
-fn send_task_assignment_message_description_carries_deliverable_hard_gate() {
+fn send_task_assignment_message_description_carries_task_report_gate() {
     let registry = crate::pkg::tool_registry::get_registry();
     let factory = registry
         .get_builtin_factory("send_task_assignment_message")
@@ -361,16 +364,24 @@ fn send_task_assignment_message_description_carries_deliverable_hard_gate() {
     let po = factory.create_po();
     let desc = po.description.as_str();
     for phrase in [
-        "task_design",
         "task_report",
         "create_text_artifact",
         "with_artifacts=true",
         "reject_task",
+        "task_design",
+        "optional",
     ] {
         assert!(
             desc.contains(phrase),
             "send_task_assignment_message 的 description 缺「{phrase}」——\
-             任务级双产物硬门被摘掉了（它靠工具描述进 prompt，摘掉就等于硬门失效）"
+             任务级交付报告硬门（或「设计方案可选」措辞）被摘掉了（它靠工具描述进 prompt，摘掉就等于硬门失效）"
+        );
+    }
+    for forbidden in ["BEFORE coding", "both artifacts", "missing either"] {
+        assert!(
+            !desc.contains(forbidden),
+            "send_task_assignment_message 的 description 仍含「{forbidden}」——\
+             这是已降级的「双产物 + 开工前前置门」旧文案（2027-01-01 AMan 拍板降级），不得回潮"
         );
     }
 }

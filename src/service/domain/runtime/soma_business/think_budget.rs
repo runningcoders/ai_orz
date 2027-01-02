@@ -1,32 +1,34 @@
-//! 思考请求的输入字符估算与压缩请求的字符上界（判据 R6 / R7）
+//! 思考请求的输入 token 估算与压缩请求的 token 上界（判据 R6 / R7）
 //!
-//! # 口径（诚实边界）
+//! # 口径（唯一真相源）
 //!
-//! 这里算的是**字符数估算**（`chars().count()`），**不是精确 token 数**。
-//! 它的用途是一道**先于 token 水位**的粗粒度闸：事故形态是「请求先把上游撞爆、
-//! `last_input_tokens` 根本来不及涨」（成功分支才更新），所以需要在发请求**之前**
-//! 就用量级口径把上下文拦下来。
+//! 本模块**不自带字符或 token 算法**：所有估算走
+//! [`crate::pkg::tokens::estimate_tokens`]，所有正文截断走
+//! [`crate::pkg::tokens::truncate_to_tokens`]。阈值由
+//! [`crate::pkg::text_budget::think_input_token_threshold`] 给出（单一真相源；
+//! 容量未配 ⇒ `None` ⇒ 不裁）。
 //!
-//! 阈值本身由 [`crate::pkg::text_budget::think_input_char_threshold`] 给出
-//! （份额表 + 1 MiB 上游硬顶，单一真相源；容量未配 ⇒ `None` ⇒ 不裁）。
+//! 这样「发请求前预判」「压缩请求裁剪」「上游回报的 `last_input_tokens`」三者
+//! 共用同一 token 口径，不再出现字符估算把不可压缩的工具底座算爆的问题。
 
 use crate::models::cortex_types::{ChatMessage, ToolDescriptor};
+use crate::pkg::tokens::{estimate_tokens, truncate_to_tokens};
 
-/// 单条消息的字符数（按各变体的文本字段累加；图像按 base64 长度计）
-pub(crate) fn message_chars(m: &ChatMessage) -> usize {
+/// 单条消息的 token 数（按各变体的文本字段累加；图像按 base64 长度计）
+pub(crate) fn message_tokens(m: &ChatMessage) -> usize {
     match m {
-        ChatMessage::System { content } | ChatMessage::User { content } => content.chars().count(),
+        ChatMessage::System { content } | ChatMessage::User { content } => estimate_tokens(content),
         ChatMessage::Assistant {
             content,
             tool_calls,
         } => {
-            let mut n = content.as_deref().map(|s| s.chars().count()).unwrap_or(0);
+            let mut n = content.as_deref().map(estimate_tokens).unwrap_or(0);
             if let Some(calls) = tool_calls {
                 for call in calls {
                     n = n
-                        .saturating_add(call.id.chars().count())
-                        .saturating_add(call.name.chars().count())
-                        .saturating_add(call.arguments.to_string().chars().count());
+                        .saturating_add(estimate_tokens(&call.id))
+                        .saturating_add(estimate_tokens(&call.name))
+                        .saturating_add(estimate_tokens(&call.arguments.to_string()));
                 }
             }
             n
@@ -34,54 +36,53 @@ pub(crate) fn message_chars(m: &ChatMessage) -> usize {
         ChatMessage::Tool {
             tool_call_id,
             content,
-        } => tool_call_id
-            .chars()
-            .count()
-            .saturating_add(content.chars().count()),
+        } => estimate_tokens(tool_call_id).saturating_add(estimate_tokens(content)),
         ChatMessage::UserMultimodal { text, images } => {
-            let mut n = text.chars().count();
+            let mut n = estimate_tokens(text);
             for img in images {
                 n = n
-                    .saturating_add(img.mime_type.chars().count())
-                    .saturating_add(img.data_base64.chars().count());
+                    .saturating_add(estimate_tokens(&img.mime_type))
+                    .saturating_add(estimate_tokens(&img.data_base64));
             }
             n
         }
         ChatMessage::Reasoning { item } => {
             let mut n = 0usize;
             for s in &item.summary {
-                n = n.saturating_add(s.chars().count());
+                n = n.saturating_add(estimate_tokens(s));
             }
             if let Some(enc) = &item.encrypted_content {
-                n = n.saturating_add(enc.chars().count());
+                n = n.saturating_add(estimate_tokens(enc));
             }
             n
         }
     }
 }
 
-/// 一组消息的字符数
-pub(crate) fn messages_chars(messages: &[ChatMessage]) -> usize {
+/// 一组消息的 token 数
+pub(crate) fn messages_tokens(messages: &[ChatMessage]) -> usize {
     messages
         .iter()
-        .fold(0usize, |acc, m| acc.saturating_add(message_chars(m)))
+        .fold(0usize, |acc, m| acc.saturating_add(message_tokens(m)))
 }
 
-/// 工具描述符的字符数（name + description + parameters JSON）
-pub(crate) fn tools_chars(tools: &[ToolDescriptor]) -> usize {
+/// 工具描述符的 token 数（name + description + parameters JSON）
+///
+/// 这块是**压缩动不了的固定底座**，调用方应从总阈值里扣除后再给 messages 定预算。
+pub(crate) fn tools_tokens(tools: &[ToolDescriptor]) -> usize {
     tools.iter().fold(0usize, |acc, t| {
-        acc.saturating_add(t.name.chars().count())
-            .saturating_add(t.description.chars().count())
-            .saturating_add(t.parameters.to_string().chars().count())
+        acc.saturating_add(estimate_tokens(&t.name))
+            .saturating_add(estimate_tokens(&t.description))
+            .saturating_add(estimate_tokens(&t.parameters.to_string()))
     })
 }
 
-/// 本轮请求的输入字符量估算（messages + tools）
-pub(crate) fn estimate_think_input_chars(
+/// 本轮请求的输入 token 量估算（messages + tools）
+pub(crate) fn estimate_think_input_tokens(
     messages: &[ChatMessage],
     tools: &[ToolDescriptor],
 ) -> usize {
-    messages_chars(messages).saturating_add(tools_chars(tools))
+    messages_tokens(messages).saturating_add(tools_tokens(tools))
 }
 
 /// 压缩请求裁剪结果（判据 R7 留痕用）
@@ -91,10 +92,10 @@ pub(crate) struct TrimOutcome {
     pub dropped_messages: usize,
     /// 被截断正文的消息条数（降级第 2 级）
     pub truncated_messages: usize,
-    /// 裁剪前字符数
-    pub before_chars: usize,
-    /// 裁剪后字符数
-    pub after_chars: usize,
+    /// 裁剪前 token 数
+    pub before_tokens: usize,
+    /// 裁剪后 token 数
+    pub after_tokens: usize,
 }
 
 impl TrimOutcome {
@@ -104,26 +105,26 @@ impl TrimOutcome {
     }
 }
 
-/// 把消息集裁到字符上界内（判据 R7：压缩请求自身的字符上界）
+/// 把消息集裁到 token 上界内（判据 R7：压缩请求自身的 token 上界）
 ///
 /// 降级顺序（**不丢** System 前导段与最后一条消息——末条是压缩指令）：
 /// 1. 从最旧开始丢「非 System」的消息；丢掉 `Assistant(tool_calls)` 时连带丢掉
 ///    紧随其后的 `Tool` 回执（避免留下无主的工具回执）；
-/// 2. 还不够（System / 长正文占比过大）⇒ 截断**非末条**消息的正文：
-///    先截非 System 段，再截 System 段；末条压缩指令永不截。
+/// 2. 还不够（System / 长正文占比过大）⇒ 调用 `truncate_to_tokens` 截断
+///    **非末条**消息的正文：先截非 System 段，再截 System 段；末条压缩指令永不截。
 ///
 /// `budget == 0` 或未超限 ⇒ 原样不动（no-op）。
-pub(crate) fn trim_messages_to_char_budget(
+pub(crate) fn trim_messages_to_token_budget(
     messages: &mut Vec<ChatMessage>,
     budget: usize,
 ) -> TrimOutcome {
-    let before_chars = messages_chars(messages);
+    let before_tokens = messages_tokens(messages);
     let mut outcome = TrimOutcome {
-        before_chars,
-        after_chars: before_chars,
+        before_tokens,
+        after_tokens: before_tokens,
         ..Default::default()
     };
-    if budget == 0 || before_chars <= budget {
+    if budget == 0 || before_tokens <= budget {
         return outcome;
     }
 
@@ -135,7 +136,7 @@ pub(crate) fn trim_messages_to_char_budget(
 
     // 1) 从最旧丢到未超限为止；永不丢最后一条（压缩指令）
     loop {
-        if messages_chars(messages) <= budget || messages.len() <= lead + 1 {
+        if messages_tokens(messages) <= budget || messages.len() <= lead + 1 {
             break;
         }
         let idx = lead;
@@ -161,7 +162,7 @@ pub(crate) fn trim_messages_to_char_budget(
     //    （先非 System 段，再 System 段；末条是压缩指令，绝不截）
     let last = messages.len().saturating_sub(1);
     for i in (lead..last).chain(0..lead) {
-        let total = messages_chars(messages);
+        let total = messages_tokens(messages);
         if total <= budget {
             break;
         }
@@ -171,13 +172,13 @@ pub(crate) fn trim_messages_to_char_budget(
         }
     }
 
-    outcome.after_chars = messages_chars(messages);
+    outcome.after_tokens = messages_tokens(messages);
     outcome
 }
 
-/// 把一条消息的文本字段缩短 `reduce` 个字符（保留头部）；返回是否真的缩短了
+/// 把一条消息的文本字段缩短 `reduce` 个 token（保留头部）；返回是否真的缩短了
 ///
-/// 只动「最长的那个文本字段」，一次调用最多缩 `reduce` 字符。
+/// 截断统一委托 [`truncate_to_tokens`]，只动「最长的那个文本字段」。
 fn shrink_message(m: &mut ChatMessage, reduce: usize) -> bool {
     if reduce == 0 {
         return false;
@@ -186,44 +187,36 @@ fn shrink_message(m: &mut ChatMessage, reduce: usize) -> bool {
         ChatMessage::System { content }
         | ChatMessage::User { content }
         | ChatMessage::Tool { content, .. } => {
-            let cur = content.chars().count();
-            let keep = cur.saturating_sub(reduce).max(1);
-            if keep >= cur {
-                return false;
-            }
-            *content = content.chars().take(keep).collect();
-            true
+            let keep = estimate_tokens(content).saturating_sub(reduce).max(1);
+            let next = truncate_to_tokens(content, keep, "");
+            let changed = next != *content;
+            *content = next;
+            changed
         }
         ChatMessage::Assistant { content, .. } => {
-            let cur = content.as_deref().map(|s| s.chars().count()).unwrap_or(0);
-            let keep = cur.saturating_sub(reduce).max(1);
-            if keep >= cur {
+            let Some(text) = content else {
                 return false;
-            }
-            if let Some(text) = content {
-                *text = text.chars().take(keep).collect();
-                return true;
-            }
-            false
+            };
+            let keep = estimate_tokens(text).saturating_sub(reduce).max(1);
+            let next = truncate_to_tokens(text, keep, "");
+            let changed = next != *text;
+            *text = next;
+            changed
         }
         ChatMessage::UserMultimodal { text, .. } => {
-            let cur = text.chars().count();
-            let keep = cur.saturating_sub(reduce).max(1);
-            if keep >= cur {
-                return false;
-            }
-            *text = text.chars().take(keep).collect();
-            true
+            let keep = estimate_tokens(text).saturating_sub(reduce).max(1);
+            let next = truncate_to_tokens(text, keep, "");
+            let changed = next != *text;
+            *text = next;
+            changed
         }
         ChatMessage::Reasoning { item } => {
             let mut changed = false;
             for s in item.summary.iter_mut() {
-                let cur = s.chars().count();
-                let keep = cur.saturating_sub(reduce).max(1);
-                if keep < cur {
-                    *s = s.chars().take(keep).collect();
-                    changed = true;
-                }
+                let keep = estimate_tokens(s).saturating_sub(reduce).max(1);
+                let next = truncate_to_tokens(s, keep, "");
+                changed |= next != *s;
+                *s = next;
             }
             changed
         }
@@ -237,20 +230,22 @@ mod tests {
     use serde_json::json;
 
     fn tool_msg(id: &str, n: usize) -> ChatMessage {
-        ChatMessage::tool(id.to_string(), "x".repeat(n))
+        ChatMessage::tool(id.to_string(), "字".repeat(n))
     }
 
     #[test]
-    fn estimate_counts_messages_and_tools() {
-        let msgs = vec![ChatMessage::system("abc"), ChatMessage::user("de")];
+    fn estimate_counts_messages_and_tools_in_tokens() {
+        let msgs = vec![ChatMessage::system("中文"), ChatMessage::user("abcd")];
         let tools = vec![ToolDescriptor {
             name: "t".into(),
-            description: "desc".into(),
+            description: "中文描述".into(),
             parameters: json!({"type": "object"}),
         }];
-        let n = estimate_think_input_chars(&msgs, &tools);
-        assert!(n > 5, "应把消息与工具都算进去：{n}");
-        assert_eq!(messages_chars(&msgs), 5);
+        // "中文" = 2 token, "abcd" = 1 token
+        assert_eq!(messages_tokens(&msgs), 3);
+        assert_eq!(estimate_tokens(&tools[0].name), 1);
+        assert_eq!(estimate_tokens(&tools[0].description), 4);
+        assert!(estimate_think_input_tokens(&msgs, &tools) > 3);
     }
 
     #[test]
@@ -258,11 +253,11 @@ mod tests {
         let mut msgs = vec![ChatMessage::system("s"), ChatMessage::user("u")];
         let before = msgs.clone();
         // budget == 0 ⇒ 不裁
-        let out = trim_messages_to_char_budget(&mut msgs, 0);
+        let out = trim_messages_to_token_budget(&mut msgs, 0);
         assert!(!out.changed());
-        assert_eq!(messages_chars(&msgs), messages_chars(&before));
+        assert_eq!(messages_tokens(&msgs), messages_tokens(&before));
         // 未超限 ⇒ 不裁
-        let out = trim_messages_to_char_budget(&mut msgs, 10_000);
+        let out = trim_messages_to_token_budget(&mut msgs, 10_000);
         assert!(!out.changed());
         assert_eq!(msgs.len(), 2);
     }
@@ -271,15 +266,15 @@ mod tests {
     fn trim_drops_oldest_but_keeps_system_and_last() {
         let mut msgs = vec![
             ChatMessage::system("SYS"),
-            ChatMessage::user("a".repeat(50)),
-            ChatMessage::user("b".repeat(50)),
+            ChatMessage::user("字".repeat(50)),
+            ChatMessage::user("字".repeat(50)),
             ChatMessage::user("INSTR"),
         ];
-        let before = messages_chars(&msgs);
-        let out = trim_messages_to_char_budget(&mut msgs, 100);
+        let before = messages_tokens(&msgs);
+        let out = trim_messages_to_token_budget(&mut msgs, 40);
         assert!(out.changed());
-        assert!(out.after_chars <= 100, "after={} ", out.after_chars);
-        assert!(out.after_chars < before);
+        assert!(out.after_tokens <= 40, "after={} ", out.after_tokens);
+        assert!(out.after_tokens < before);
         // System 与最后一条（压缩指令）必须保留
         assert!(matches!(&msgs[0], ChatMessage::System { content } if content == "SYS"));
         assert!(
@@ -303,7 +298,7 @@ mod tests {
             tool_msg("c1", 40),
             ChatMessage::user("INSTR"),
         ];
-        let out = trim_messages_to_char_budget(&mut msgs, 20);
+        let out = trim_messages_to_token_budget(&mut msgs, 10);
         assert!(out.changed());
         // assistant 与其 Tool 回执成对消失，不留下无主回执
         assert!(
@@ -325,12 +320,12 @@ mod tests {
             ChatMessage::user("U".repeat(200)),
             ChatMessage::user("INSTR"),
         ];
-        let out = trim_messages_to_char_budget(&mut msgs, 60);
+        let out = trim_messages_to_token_budget(&mut msgs, 20);
         assert!(out.changed());
         assert!(
-            out.after_chars <= 60,
+            out.after_tokens <= 20,
             "必须收敛到预算内：{}",
-            out.after_chars
+            out.after_tokens
         );
         assert!(
             matches!(msgs.last(), Some(ChatMessage::User { content }) if content == "INSTR"),
@@ -346,9 +341,9 @@ mod tests {
             tool_msg("c1", 500),
             ChatMessage::user("INSTR"),
         ];
-        let out = trim_messages_to_char_budget(&mut msgs, 80);
+        let out = trim_messages_to_token_budget(&mut msgs, 30);
         assert!(out.changed());
-        assert!(out.after_chars <= 80, "after={}", out.after_chars);
+        assert!(out.after_tokens <= 30, "after={}", out.after_tokens);
         assert_eq!(out.dropped_messages, 1, "最旧的工具回执先被整条丢弃");
         assert!(
             matches!(msgs.last(), Some(ChatMessage::User { content }) if content == "INSTR"),
@@ -356,11 +351,11 @@ mod tests {
         );
         // 压到只剩 System + 指令且 System 仍超限 ⇒ 必须截断 System 正文
         let mut msgs = vec![
-            ChatMessage::system("S".repeat(500)),
+            ChatMessage::system("字".repeat(500)),
             ChatMessage::user("INSTR"),
         ];
-        let out = trim_messages_to_char_budget(&mut msgs, 80);
+        let out = trim_messages_to_token_budget(&mut msgs, 30);
         assert!(out.truncated_messages >= 1, "System 正文必须被截断");
-        assert!(out.after_chars <= 80, "after={}", out.after_chars);
+        assert!(out.after_tokens <= 30, "after={}", out.after_tokens);
     }
 }

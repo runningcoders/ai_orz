@@ -44,8 +44,8 @@ const DEFAULT_COUNT: u64 = 5;
 /// 最大返回条数（web/web_summary 模式）
 const MAX_COUNT: u64 = 50;
 
-/// 单条 snippet 截断上限（字符）
-const SNIPPET_MAX_CHARS: usize = 1500;
+/// 单条 snippet 截断上限（token；原 1500 字符按 4 字符/token 折算，防止拉丁文本撑爆上下文）
+const SNIPPET_MAX_TOKENS: usize = 375;
 
 /// 请求超时缺省（毫秒；可经工具 PO config 的 `timeout_ms` 覆盖）
 const DEFAULT_TIMEOUT_MS: u64 = 20_000;
@@ -333,13 +333,11 @@ fn configured_timeout_ms(config: &Value) -> u64 {
     }
 }
 
-/// 单条 snippet 截断（超长尾部加省略标记，返回截断与否）
+/// 单条 snippet 截断（按 token 预算，超长尾部加省略标记，返回截断与否）
 fn truncate_snippet(content: &str) -> (String, bool) {
-    if content.chars().count() <= SNIPPET_MAX_CHARS {
-        return (content.to_string(), false);
-    }
-    let truncated: String = content.chars().take(SNIPPET_MAX_CHARS).collect();
-    (format!("{}...", truncated), true)
+    let out = crate::pkg::tokens::truncate_to_tokens(content, SNIPPET_MAX_TOKENS, "...");
+    let truncated = out != content;
+    (out, truncated)
 }
 
 /// LLM 友好的时间范围值 → 豆包 API Range 枚举
