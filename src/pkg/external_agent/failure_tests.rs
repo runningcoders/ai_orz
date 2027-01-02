@@ -146,3 +146,52 @@ fn cli_usage_limit_wording_is_recognized_as_quota() {
     let e2 = non_zero_exit_error("a", Some(1), "", "monthly quota exceeded");
     assert_eq!(e2.code, ErrorCode::ExternalCliAuthOrQuota);
 }
+
+#[test]
+fn trae_real_sample_paywall_is_classified_as_auth_or_quota() {
+    // 2027-01-02 Trae CLI 真机样本（账号无 CLI 会员权益），stderr 原文：
+    // `2027-01-02T12:36:55.402678Z ERROR Trae chat error: 会员可使用 CLI 功能，请升级权益 (<redacted-url>) code=1005`
+    let stderr = "2027-01-02T12:36:55.402678Z ERROR Trae chat error: 会员可使用 CLI 功能，请升级权益 (<redacted-url>) code=1005";
+    // stdout 同一段的 JSONL 原文（自报 error 与 turn.failed 两条）
+    let stdout = concat!(
+        r#"{"type":"error","message":"会员可使用 CLI 功能，请升级权益 (https://www.trae.cn/pricing?utm_source=traecli&utm_content=login_blocked)"}"#,
+        "\n",
+        r#"{"type":"turn.failed","error":{"message":"会员可使用 CLI 功能，请升级权益 (https://www.trae.cn/pricing?utm_source=traecli&utm_content=login_blocked)"}}"#
+    );
+
+    let e = non_zero_exit_error("trae-1", Some(1), stdout, stderr);
+    assert_eq!(
+        e.code,
+        ErrorCode::ExternalCliAuthOrQuota,
+        "真机付费墙提示不许退化成 ExternalCliNonZeroExit"
+    );
+    assert!(e.msg.contains("鉴权或限额"));
+    let field = e.field.as_ref().expect("field");
+    assert_eq!(field.get("exit_code").and_then(Value::as_i64), Some(1));
+    assert_eq!(
+        field.get("category").and_then(Value::as_str),
+        Some("external_cli_auth_or_quota")
+    );
+    assert!(
+        field
+            .get("stderr_snippet")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.contains("请升级权益"))
+    );
+}
+
+#[test]
+fn trae_paywall_also_reclassifies_structured_reported_error() {
+    // 同一句出现在结构化自报失败里（退出码 0 + is_error:true）时同样归鉴权或限额
+    let e = reported_error("会员可使用 CLI 功能，请升级权益 (https://www.trae.cn/pricing)");
+    assert_eq!(e.code, ErrorCode::ExternalCliAuthOrQuota);
+
+    // 只命中 stdout 里的自报 error 行也能判出来（combined = stderr + "\n" + stdout）
+    let e2 = non_zero_exit_error(
+        "trae-1",
+        Some(1),
+        r#"{"type":"error","message":"会员可使用 CLI 功能，请升级权益"}"#,
+        "no signal on stderr here",
+    );
+    assert_eq!(e2.code, ErrorCode::ExternalCliAuthOrQuota);
+}

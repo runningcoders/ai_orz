@@ -171,7 +171,16 @@ pub fn tier_args(flavor: CliFlavor, tier: PermissionTier) -> Vec<String> {
         (CliFlavor::WorkBuddy, PermissionTier::FullAccess) => &["-y"],
         (CliFlavor::Trae, PermissionTier::ReadOnly) => &["-s", "read-only"],
         (CliFlavor::Trae, PermissionTier::WorkspaceWrite) => &["-s", "workspace-write"],
-        // Trae 未实测：`-s` 取值沿用 Codex 同形，待真机验证后修正
+        // Trae 三档取值 argv 层已实测合法（2027-01-02 真机，traecli 0.228.0）：
+        // `-s read-only` / `-s workspace-write` / `-s danger-full-access` 与
+        // `--permission-mode bypass_permissions|auto`、`-y` 均被 traecli 的 argv
+        // 解析器接受（不报 unknown argument / invalid value），之后才撞会员权益墙。
+        // FullAccess 取 `-s danger-full-access` 而非 `-y`：两者按 `exec --help` 语义不同——
+        // `-s/--sandbox` 只设「执行模型生成的 shell 命令时用哪套沙箱策略」，审批由
+        // `--permission-mode` 另行控制；`-y/--dangerously-bypass-approvals-and-sandbox`
+        // 是「跳过全部确认提示且不沙箱执行」。本档要的是放开沙箱、不额外放弃审批闸门，
+        // 故沿用与 Codex 同形的 `-s`。**权限行为是否如预期仍待权益恢复后用成功整轮实测
+        // 确认**（届时若 `-s danger-full-access` 权限不足，再评估是否改 `-y`）。
         (CliFlavor::Trae, PermissionTier::FullAccess) => &["-s", "danger-full-access"],
     };
     args.iter().map(|s| (*s).to_string()).collect()

@@ -35,7 +35,7 @@
 | `Codex` | `-s read-only` | `-s workspace-write` | `--dangerously-bypass-approvals-and-sandbox` |
 | `Claude` | `--permission-mode plan` | `--permission-mode acceptEdits` | `--dangerously-skip-permissions` |
 | `WorkBuddy` | `--permission-mode plan --sandbox` | `--sandbox` | `-y` |
-| `Trae` | `-s read-only` | `-s workspace-write` | `-s danger-full-access`（未实测，待真机验证） |
+| `Trae` | `-s read-only` | `-s workspace-write` | `-s danger-full-access`（argv 层已实测合法；行为层待权益恢复后确认） |
 
 `GenericCli` 不认识厂商参数（args 原样透传），不在映射表内。
 

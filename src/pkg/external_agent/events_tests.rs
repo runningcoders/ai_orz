@@ -227,3 +227,49 @@ fn trae_todo_list_item_is_known_and_not_tallied_as_unknown() {
     let (_events, tally) = parse_event_stream(CliEventFamily::Trae, line);
     assert_eq!(tally.count, 0);
 }
+
+#[test]
+fn trae_model_reroute_item_is_known_and_not_tallied_as_unknown() {
+    // 2027-01-02 真机样本原文（Auto 模型被平台改道）：
+    // `{"type":"item.completed","item":{"id":"item_0","type":"model_reroute",
+    //   "from_model":"Auto","to_model":"Doubao-Seed-2.1-Turbo__dev",
+    //   "message":"model rerouted: Auto -> Doubao-Seed-2.1-Turbo__dev"}}`
+    let line = r#"{"type":"item.completed","item":{"id":"item_0","type":"model_reroute","from_model":"Auto","to_model":"Doubao-Seed-2.1-Turbo__dev","message":"model rerouted: Auto -> Doubao-Seed-2.1-Turbo__dev"}}"#;
+    let events = parse_event_line(CliEventFamily::Trae, line);
+    assert!(events.is_empty(), "model_reroute 属已知跳过，不产出事件");
+    let (_events, tally) = parse_event_stream(CliEventFamily::Trae, line);
+    assert_eq!(tally.count, 0, "model_reroute 不得计入未知事件");
+}
+
+#[test]
+fn trae_real_failure_sample_has_no_unknown_events() {
+    // 2027-01-02 真机失败样本整段 stdout 原文（JSONL）
+    let stdout = concat!(
+        r#"{"type":"thread.started","thread_id":"01a2d667-2886-7142-84fb-d0b28a27cd04"}"#,
+        "\n",
+        r#"{"type":"turn.started"}"#,
+        "\n",
+        r#"{"type":"item.completed","item":{"id":"item_0","type":"model_reroute","from_model":"Auto","to_model":"Doubao-Seed-2.1-Turbo__dev","message":"model rerouted: Auto -> Doubao-Seed-2.1-Turbo__dev"}}"#,
+        "\n",
+        r#"{"type":"error","message":"会员可使用 CLI 功能，请升级权益 (https://www.trae.cn/pricing?utm_source=traecli&utm_content=login_blocked)"}"#,
+        "\n",
+        r#"{"type":"item.completed","item":{"id":"item_1","type":"error","message":"Automatic continuation of background results is paused after this turn failed. Resolve the error, then send a message to continue."}}"#,
+        "\n",
+        r#"{"type":"turn.failed","error":{"message":"会员可使用 CLI 功能，请升级权益 (https://www.trae.cn/pricing?utm_source=traecli&utm_content=login_blocked)"}}"#
+    );
+    let (events, tally) = parse_event_stream(CliEventFamily::Trae, stdout);
+    assert_eq!(tally.count, 0, "整段真机样本不应有任何未知事件");
+    assert!(tally.samples.is_empty());
+    // 失败语义仍要带出来（两处：顶层 error 与 item error）
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, CliEvent::Failed { message } if message.contains("请升级权益")))
+    );
+    assert!(
+        events
+            .iter()
+            .all(|e| !matches!(e, CliEvent::Unknown { .. })),
+        "真机样本不得落 Unknown"
+    );
+}

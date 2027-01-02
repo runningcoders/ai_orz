@@ -13,10 +13,13 @@
 //!   为 JSONL）：顶层 `type ∈ {thread.started, turn.started, turn.completed,
 //!   turn.failed, item.started, item.updated, item.completed}`；`item` 侧
 //!   `type ∈ {agent_message, reasoning, command_execution, file_change,
-//!   mcp_tool_call, web_search, todo_list, error}`；`turn.completed` 带
+//!   mcp_tool_call, web_search, todo_list, error, model_reroute}`（末项来自
+//!   2027-01-02 真机样本，Auto 模型被平台改道时出现）；`turn.completed` 带
 //!   `last_agent_message` 与 `usage{input_tokens, output_tokens, total_tokens}`；
 //!   `command_execution` 带 `command` / `aggregated_output` / `exit_code`。
-//!   本机未登录（`traecli exec` 报 authentication required），**未做过真机整轮实测**。
+//!   2027-01-02 已拿到真机**失败**样本（`traecli exec --json`，账号无 CLI 会员权益，
+//!   退出码 1，含 `thread.started / turn.started / item.completed(model_reroute) /
+//!   error / turn.failed`）；**成功整轮的真机实测仍未做**（撞会员权益墙）。
 //! - **CodeBuddy**：本机尚未安装该二进制，按仓库既有解析先例（`presets.rs`
 //!   `is_error` / `message.content[]` 注释）与公开文档的 Claude Code `stream-json`
 //!   形态写：`system(subtype=init)` / `assistant(message.content[])` /
@@ -451,7 +454,10 @@ fn parse_trae_item(value: &Value) -> Vec<CliEvent> {
             input: item.get("action").cloned(),
         }],
         // 已知但本模型不承载载荷的 item 类型：跳过，不计未知
-        "todo_list" => Vec::new(),
+        // - todo_list：traex schema 已知
+        // - model_reroute：2027-01-02 真机样本新增（`{"from_model":"Auto",
+        //   "to_model":"Doubao-Seed-2.1-Turbo__dev"}`，Auto 模型被平台改道）
+        "todo_list" | "model_reroute" => Vec::new(),
         "error" => vec![CliEvent::Failed {
             message: error_message(item.get("message"))
                 .or_else(|| {
