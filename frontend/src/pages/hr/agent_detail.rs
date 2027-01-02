@@ -43,7 +43,7 @@ use common::api::{
     UninstallSkillFromAgentRequest, UninstallSkillPackRequest, UninstallToolPackRequest,
     UpdateAgentRequest, UpdateAgentStatusRequest,
 };
-use common::enums::{AgentStatus, AssigneeType, SkillStatus, ThinkingIntensity};
+use common::enums::{AgentStatus, AssigneeType, PermissionTier, SkillStatus, ThinkingIntensity};
 use dioxus::dioxus_core::{Runtime, current_scope_id};
 use dioxus::prelude::*;
 use dioxus_router::{Link, use_navigator};
@@ -324,9 +324,10 @@ fn cli_option_rows(o: &ExternalCliOptions) -> Vec<(String, String)> {
     };
     push_opt(&mut rows, "模型", &o.model);
     push_opt(&mut rows, "推理强度", &o.reasoning_effort);
-    push_opt(&mut rows, "权限模式", &o.permission_mode);
-    push_opt(&mut rows, "沙箱策略", &o.sandbox);
-    push_opt(&mut rows, "审批策略", &o.approval_policy);
+    // 权限档位：平台标准档位（中文 label）；留空时展示生效默认档（WorkspaceWrite），
+    // 与协议层 DEFAULT_PERMISSION_TIER 同口径——前端不另造默认。
+    let tier = o.permission_tier.unwrap_or(PermissionTier::WorkspaceWrite);
+    rows.push(("权限档位".into(), tier.label().to_string()));
     push_opt(&mut rows, "输出格式", &o.output_format);
     if let Some(v) = o.max_turns {
         rows.push(("最大轮次".into(), v.to_string()));
@@ -339,9 +340,6 @@ fn cli_option_rows(o: &ExternalCliOptions) -> Vec<(String, String)> {
     }
     if o.skip_git_repo_check == Some(true) {
         rows.push(("非 Git 仓库".into(), "允许".into()));
-    }
-    if o.dangerously_skip_permissions == Some(true) {
-        rows.push(("跳过权限确认".into(), "是（高危）".into()));
     }
     rows
 }
@@ -3210,6 +3208,83 @@ mod no_chat_input_tests {
                 src.contains(needle),
                 "身体部位配置缺少 {needle}（分组/能力过滤/音色绑定不得退化）"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod permission_tier_rows_tests {
+    use common::api::ExternalCliOptions;
+    use common::enums::PermissionTier;
+
+    /// 生产代码区（`#[cfg(test)]` 之前），避免测试文本自匹配。
+    fn code_region() -> &'static str {
+        include_str!("agent_detail.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or_default()
+    }
+
+    /// 守卫针串一律运行时拼装（写死字面量会让 grep 验收假阳性）。
+    fn needle(parts: &[&str]) -> String {
+        parts.concat()
+    }
+
+    fn tier_row(o: &ExternalCliOptions) -> Option<String> {
+        super::cli_option_rows(o)
+            .into_iter()
+            .find(|(label, _)| label == "权限档位")
+            .map(|(_, value)| value)
+    }
+
+    /// 详情页展示权限档位的中文 label（三档逐一断言），不再出现旧四字段行。
+    #[test]
+    fn detail_shows_tier_label_for_every_tier() {
+        for tier in PermissionTier::ALL {
+            let o = ExternalCliOptions {
+                permission_tier: Some(*tier),
+                ..Default::default()
+            };
+            assert_eq!(tier_row(&o).as_deref(), Some(tier.label()));
+        }
+        // 未配置 ⇒ 展示生效默认档（与协议层 DEFAULT_PERMISSION_TIER 同口径）
+        let unset = ExternalCliOptions::default();
+        assert_eq!(
+            tier_row(&unset).as_deref(),
+            Some(PermissionTier::WorkspaceWrite.label())
+        );
+        // 旧四行标签不得出现
+        let rows = super::cli_option_rows(&ExternalCliOptions::default());
+        let legacy_labels = [
+            needle(&["权限", "模式"]),
+            needle(&["沙箱", "策略"]),
+            needle(&["审批", "策略"]),
+            needle(&["跳过权限", "确认"]),
+        ];
+        for (label, _) in rows {
+            assert!(
+                !legacy_labels.contains(&label),
+                "详情页仍有旧权限行：{label}"
+            );
+        }
+    }
+
+    /// 详情页源码不再引用旧四字段名，也不再出现旧四行的中文标签
+    /// （只看字段名会漏掉「把旧文案贴回生产区」这种回潮）。
+    #[test]
+    fn detail_source_has_no_legacy_permission_fields() {
+        let code = code_region();
+        for n in [
+            needle(&["permission", "_mode"]),
+            needle(&["approval", "_policy"]),
+            needle(&["dangerously", "_skip_permissions"]),
+            needle(&["o.", "sandbox"]),
+            needle(&["\"", "权限", "模式\""]),
+            needle(&["\"", "沙箱", "策略\""]),
+            needle(&["\"", "审批", "策略\""]),
+            needle(&["\"", "跳过权限", "确认", "\""]),
+        ] {
+            assert!(!code.contains(n.as_str()), "详情页仍引用旧权限面：{n}");
         }
     }
 }

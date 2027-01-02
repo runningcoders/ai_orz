@@ -25,6 +25,8 @@
 pub mod a2a;
 pub(crate) mod a2a_parse;
 pub mod cli;
+pub mod events;
+pub mod failure;
 pub mod presets;
 
 use crate::models::agent::ExternalAgentConfig;

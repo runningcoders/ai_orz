@@ -39,3 +39,33 @@ fn user_message_uses_code_then_fallback() {
         "boom"
     );
 }
+
+#[test]
+fn external_cli_failure_codes_are_distinct_and_classified() {
+    let cases = [
+        (ErrorCode::ExternalCliTimeout, "external_cli_timeout"),
+        (
+            ErrorCode::ExternalCliAuthOrQuota,
+            "external_cli_auth_or_quota",
+        ),
+        (ErrorCode::ExternalCliNoOutput, "external_cli_no_output"),
+        (
+            ErrorCode::ExternalCliNonZeroExit,
+            "external_cli_non_zero_exit",
+        ),
+        (
+            ErrorCode::ExternalCliReportedError,
+            "external_cli_reported_error",
+        ),
+    ];
+    for (code, expected_str) in cases {
+        assert_eq!(code.code_str(), expected_str);
+        assert_eq!(code.error_type(), ErrorType::Third);
+        assert_eq!(code.http_status(), 502);
+    }
+    // 分类码互不相同：调用方能只靠 code 判别
+    let mut strs: Vec<&str> = cases.iter().map(|(c, _)| c.code_str()).collect();
+    strs.sort_unstable();
+    strs.dedup();
+    assert_eq!(strs.len(), cases.len());
+}

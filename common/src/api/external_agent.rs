@@ -2,6 +2,7 @@
 //!
 //! 用于创建外部 Agent（Cli/Remote）的 HTTP 请求/响应 DTO。
 
+use crate::enums::PermissionTier;
 use ai_orz_macros::Params;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -10,6 +11,12 @@ use serde::{Deserialize, Serialize};
 ///
 /// 前端按所选下游协议展示不同子集；`pkg::external_agent::presets` 按协议
 /// 翻译成各家真实 argv / env。全部字段可选，留空表示沿用下游默认行为。
+///
+/// # 权限
+///
+/// 只有 `permission_tier` 一个权限字段（平台标准档位，业务层只认它），
+/// 由 `pkg::external_agent::presets::tier_args` 按 CLI 家族翻译成各家参数。
+/// 厂商原始权限参数已从契约里删除（不做兼容读取，也不留推断分支）。
 #[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema, Params)]
 pub struct ExternalCliOptions {
     /// 模型 ID / 别名（`codex -m` / `claude --model` / `codebuddy --model` / `traecli -m`）
@@ -19,15 +26,11 @@ pub struct ExternalCliOptions {
     /// WorkBuddy `CODEBUDDY_CODE_EFFORT_LEVEL`）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
-    /// 权限模式（Claude / WorkBuddy / Trae `--permission-mode`）
+    /// 权限档位（平台标准档位；协议层按 CLI 家族翻译成各家参数）
+    ///
+    /// 未指定时默认「工作区可写」（`WorkspaceWrite`）：最小可用权限，不放行主机。
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub permission_mode: Option<String>,
-    /// 沙箱策略（Codex / Trae `-s`；WorkBuddy `--sandbox` 开关）
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sandbox: Option<String>,
-    /// 审批策略（Codex / Trae `-a/--ask-for-approval`）
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub approval_policy: Option<String>,
+    pub permission_tier: Option<PermissionTier>,
     /// 输出格式：`text` / `json` / `stream-json`（Claude/WorkBuddy）；
     /// Codex/Trae 仅支持 `text`、`json`（json 为 JSONL 事件流）
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -35,7 +38,10 @@ pub struct ExternalCliOptions {
     /// 最大工具轮次（Claude / WorkBuddy `--max-turns`）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_turns: Option<u32>,
-    /// 单次预算上限 USD（Claude / WorkBuddy `--max-budget-usd`）
+    /// 单次预算上限 USD（**仅 Claude** `--max-budget-usd`）
+    ///
+    /// CodeBuddy/WorkBuddy 无该选项（真机 `error: unknown option '--max-budget-usd'` → exit 1），
+    /// `presets.rs` 对 WorkBuddy 不产出该 flag（字段本身保留，填了不报错、被忽略）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_budget_usd: Option<f64>,
     /// 额外可访问目录（各家 `--add-dir`，可多次）
@@ -44,9 +50,6 @@ pub struct ExternalCliOptions {
     /// 允许在非 Git 仓库运行（Codex / Trae `--skip-git-repo-check`）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skip_git_repo_check: Option<bool>,
-    /// 跳过权限确认（高危；WorkBuddy `-p` 默认已带 `-y`）
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dangerously_skip_permissions: Option<bool>,
 }
 
 /// 创建外部 Agent 请求

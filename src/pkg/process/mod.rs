@@ -8,8 +8,13 @@
 //! - 权限边界（Agent 只能管理自己启动的进程）由 Domain 层 ProcessManager 负责
 
 pub mod exec;
+pub mod stream;
 
 pub use exec::{DEFAULT_EXEC_TIMEOUT, ExecOptions, ExecOutput, MAX_EXEC_TIMEOUT, exec};
+pub use stream::{
+    CancelSignal, DRAIN_GRACE, MAX_STREAM_LINE_BYTES, StreamLine, StreamOutcome, StreamSource,
+    cancel_channel, exec_streaming,
+};
 
 use common::constants::utils::current_timestamp_ms;
 use once_cell::sync::OnceCell;

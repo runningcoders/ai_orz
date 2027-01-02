@@ -31,7 +31,7 @@ use common::api::{
     PreviewPresetAgentsResponse, SearchAgentsRequest, SelectAgentCareerRequest,
     StartAgentOffboardRequest, UpdateAgentStatusRequest,
 };
-use common::enums::AgentStatus;
+use common::enums::{AgentStatus, PermissionTier};
 use dioxus_router::Link;
 
 /// Agent kind 对应的 badge 样式和标签
@@ -117,15 +117,13 @@ pub fn HrAgents() -> Element {
     // 归一化 CLI 选项（按所选协议展示不同子集）
     let mut ext_model = use_signal(String::new);
     let mut ext_reasoning_effort = use_signal(String::new);
-    let mut ext_permission_mode = use_signal(String::new);
-    let mut ext_sandbox = use_signal(String::new);
-    let mut ext_approval_policy = use_signal(String::new);
+    // 权限档位：平台标准三档（业务层只认档位，各厂商参数由协议层映射）
+    let mut ext_permission_tier = use_signal(|| PermissionTier::WorkspaceWrite);
     let mut ext_output_format = use_signal(String::new);
     let mut ext_max_turns = use_signal(String::new);
     let mut ext_max_budget_usd = use_signal(String::new);
     let mut ext_add_dirs_str = use_signal(String::new);
     let mut ext_skip_git_repo_check = use_signal(|| false);
-    let mut ext_dangerously_skip_permissions = use_signal(|| false);
     // Remote 配置
     let mut ext_endpoint = use_signal(String::new);
     let mut ext_agent_name = use_signal(String::new);
@@ -150,15 +148,12 @@ pub fn HrAgents() -> Element {
         ext_prompt_template.set(String::new());
         ext_model.set(String::new());
         ext_reasoning_effort.set(String::new());
-        ext_permission_mode.set(String::new());
-        ext_sandbox.set(String::new());
-        ext_approval_policy.set(String::new());
+        ext_permission_tier.set(PermissionTier::WorkspaceWrite);
         ext_output_format.set(String::new());
         ext_max_turns.set(String::new());
         ext_max_budget_usd.set(String::new());
         ext_add_dirs_str.set(String::new());
         ext_skip_git_repo_check.set(false);
-        ext_dangerously_skip_permissions.set(false);
         ext_endpoint.set(String::new());
         ext_agent_name.set(String::new());
         ext_auth_token.set(String::new());
@@ -340,9 +335,7 @@ pub fn HrAgents() -> Element {
             let options = ExternalCliOptions {
                 model: optional(ext_model()),
                 reasoning_effort: optional(ext_reasoning_effort()),
-                permission_mode: optional(ext_permission_mode()),
-                sandbox: optional(ext_sandbox()),
-                approval_policy: optional(ext_approval_policy()),
+                permission_tier: Some(ext_permission_tier()),
                 output_format: optional(ext_output_format()),
                 max_turns: ext_max_turns().trim().parse::<u32>().ok(),
                 max_budget_usd: ext_max_budget_usd().trim().parse::<f64>().ok(),
@@ -356,7 +349,6 @@ pub fn HrAgents() -> Element {
                     (!dirs.is_empty()).then_some(dirs)
                 },
                 skip_git_repo_check: ext_skip_git_repo_check().then_some(true),
-                dangerously_skip_permissions: ext_dangerously_skip_permissions().then_some(true),
             };
 
             let req = CreateExternalAgentRequest {
@@ -1040,6 +1032,30 @@ pub fn HrAgents() -> Element {
                                 oninput: move |e| ext_reasoning_effort.set(e.value()),
                                 placeholder: "low / medium / high / xhigh" }
                         }
+                        // 权限档位：平台标准三档（业务层只认档位，厂商参数由协议层
+                        // `presets::tier_args` 映射；通用 CLI 原样透传、不消费档位）。
+                        div { class: "form-control w-full",
+                            label { class: "label",
+                                span { class: "label-text font-medium", "权限档位" }
+                                span { class: "label-text-alt text-base-content/50", "由协议层转换为各家参数" }
+                            }
+                            select { class: "select select-bordered w-full",
+                                value: "{ext_permission_tier().code()}",
+                                onchange: move |e| {
+                                    if let Some(tier) = PermissionTier::from_code(&e.value()) {
+                                        ext_permission_tier.set(tier);
+                                    }
+                                },
+                                for tier in PermissionTier::ALL.iter() {
+                                    option {
+                                        key: "{tier.code()}",
+                                        value: "{tier.code()}",
+                                        selected: ext_permission_tier() == *tier,
+                                        "{tier.label()}"
+                                    }
+                                }
+                            }
+                        }
                         div { class: "form-control w-full",
                             label { class: "label",
                                 span { class: "label-text font-medium", "输出格式" }
@@ -1065,60 +1081,19 @@ pub fn HrAgents() -> Element {
                         }
                     }
 
-                    // Codex / Trae 族：沙箱 + 审批 + 非 Git 仓库
+                    // Codex / Trae 族：非 Git 仓库（权限改由上面的「权限档位」统一表达）
                     if ext_protocol() == "codex_cli" || ext_protocol() == "trae_cli" {
-                        div { class: "grid grid-cols-1 md:grid-cols-2 gap-3",
-                            div { class: "form-control w-full",
-                                label { class: "label",
-                                    span { class: "label-text font-medium", "沙箱策略" }
-                                }
-                                select { class: "select select-bordered w-full", value: "{ext_sandbox}",
-                                    onchange: move |e| ext_sandbox.set(e.value()),
-                                    option { value: "", "默认" }
-                                    option { value: "read-only", "read-only" }
-                                    option { value: "workspace-write", "workspace-write" }
-                                    option { value: "danger-full-access", "danger-full-access" }
-                                }
-                            }
-                            div { class: "form-control w-full",
-                                label { class: "label",
-                                    span { class: "label-text font-medium", "审批策略" }
-                                }
-                                select { class: "select select-bordered w-full", value: "{ext_approval_policy}",
-                                    onchange: move |e| ext_approval_policy.set(e.value()),
-                                    option { value: "", "默认" }
-                                    option { value: "never", "never" }
-                                    option { value: "on-request", "on-request" }
-                                    option { value: "untrusted", "untrusted" }
-                                }
-                            }
-                            label { class: "label cursor-pointer justify-start gap-2",
-                                input { r#type: "checkbox", class: "checkbox checkbox-sm",
-                                    checked: ext_skip_git_repo_check(),
-                                    onchange: move |e| ext_skip_git_repo_check.set(e.checked()) }
-                                span { class: "label-text", "允许在非 Git 仓库运行" }
-                            }
+                        label { class: "label cursor-pointer justify-start gap-2",
+                            input { r#type: "checkbox", class: "checkbox checkbox-sm",
+                                checked: ext_skip_git_repo_check(),
+                                onchange: move |e| ext_skip_git_repo_check.set(e.checked()) }
+                            span { class: "label-text", "允许在非 Git 仓库运行" }
                         }
                     }
 
-                    // Claude / WorkBuddy 族：权限模式 + 轮次 / 预算
+                    // Claude / WorkBuddy 族：轮次 / 预算（权限改由上面的「权限档位」统一表达）
                     if ext_protocol() == "claude_code_cli" || ext_protocol() == "workbuddy_code_cli" {
                         div { class: "grid grid-cols-1 md:grid-cols-2 gap-3",
-                            div { class: "form-control w-full",
-                                label { class: "label",
-                                    span { class: "label-text font-medium", "权限模式" }
-                                }
-                                select { class: "select select-bordered w-full", value: "{ext_permission_mode}",
-                                    onchange: move |e| ext_permission_mode.set(e.value()),
-                                    option { value: "", "默认" }
-                                    option { value: "default", "default" }
-                                    option { value: "acceptEdits", "acceptEdits" }
-                                    option { value: "auto", "auto" }
-                                    option { value: "dontAsk", "dontAsk" }
-                                    option { value: "plan", "plan" }
-                                    option { value: "bypassPermissions", "bypassPermissions" }
-                                }
-                            }
                             div { class: "form-control w-full",
                                 label { class: "label",
                                     span { class: "label-text font-medium", "最大轮次" }
@@ -1135,15 +1110,6 @@ pub fn HrAgents() -> Element {
                                     oninput: move |e| ext_max_budget_usd.set(e.value()),
                                     r#type: "number", placeholder: "如 1.5" }
                             }
-                        }
-                    }
-
-                    if ext_protocol() != "generic_cli" {
-                        label { class: "label cursor-pointer justify-start gap-2",
-                            input { r#type: "checkbox", class: "checkbox checkbox-sm",
-                                checked: ext_dangerously_skip_permissions(),
-                                onchange: move |e| ext_dangerously_skip_permissions.set(e.checked()) }
-                            span { class: "label-text", "跳过权限确认（高危，仅在隔离环境开启）" }
                         }
                     }
                 }
@@ -1371,6 +1337,69 @@ pub fn HrAgents() -> Element {
                 }
             }
         }
+        }
+    }
+}
+
+#[cfg(test)]
+mod permission_tier_form_tests {
+    /// 生产代码区（`#[cfg(test)]` 之前），避免测试文本自匹配。
+    fn code_region() -> &'static str {
+        include_str!("agents.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or_default()
+    }
+
+    /// 守卫针串一律运行时拼装：写死字面量会让「旧字段名已清零」的 grep 验收
+    /// 在测试源码里假阳性（测试自己也算一次出现）。
+    fn needle(parts: &[&str]) -> String {
+        parts.concat()
+    }
+
+    /// 厂商原始权限字段与旧四控件（沙箱策略 / 审批策略 / 权限模式 / 跳过权限确认）不得回流。
+    #[test]
+    fn legacy_vendor_permission_controls_are_gone() {
+        let code = code_region();
+        let needles = [
+            needle(&["permission", "_mode"]),
+            needle(&["approval", "_policy"]),
+            needle(&["dangerously", "_skip_permissions"]),
+            needle(&["ext_", "sandbox"]),
+            needle(&["\"", "沙箱", "策略\""]),
+            needle(&["\"", "审批", "策略\""]),
+            needle(&["\"", "权限", "模式\""]),
+            needle(&["\"", "跳过权限", "确认", "（高危"]),
+        ];
+        for n in &needles {
+            assert!(!code.contains(n.as_str()), "旧权限控件/字段回流：{n}");
+        }
+    }
+
+    /// 权限表单有且只有一个标准档位 select：选项来自 `PermissionTier::ALL`，
+    /// 值走 `code()`、文案走 `label()`、选中态由 signal 驱动，提交时绑 `permission_tier`。
+    #[test]
+    fn single_tier_select_reads_permission_tier_all() {
+        let code = code_region();
+        assert_eq!(
+            code.matches("PermissionTier::ALL").count(),
+            1,
+            "权限档位 select 的选项必须且只能取自 PermissionTier::ALL"
+        );
+        for n in [
+            needle(&[
+                "let mut ext_permission_tier = use_signal(|| ",
+                "PermissionTier::WorkspaceWrite);",
+            ]),
+            needle(&["value: \"", "{ext_permission_tier().code()}", "\""]),
+            needle(&["\"", "{tier.label()}", "\""]),
+            needle(&["permission_tier: ", "Some(ext_permission_tier()),"]),
+            needle(&[
+                "ext_permission_tier.set(",
+                "PermissionTier::WorkspaceWrite);",
+            ]),
+        ] {
+            assert!(code.contains(n.as_str()), "权限档位表单缺少：{n}");
         }
     }
 }

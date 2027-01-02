@@ -14,6 +14,8 @@ pub mod message;
 pub mod message_channel;
 pub mod ontology;
 pub mod organization;
+/// 外置 CLI 权限档位（业务层标准档位；协议层按 CLI 家族翻译为下游参数）
+pub mod permission_tier;
 pub mod project;
 pub mod provider;
 pub mod skill;
@@ -49,6 +51,7 @@ pub use organization::{
     FederationContractKind, FederationContractState, OrganizationLinkStatus, OrganizationScope,
     OrganizationStatus,
 };
+pub use permission_tier::PermissionTier;
 pub use project::{ProjectKind, ProjectStatus};
 pub use provider::{
     ChatApiFlavor, ModelAccessMode, ModelCapability, ProviderConfigField, ProviderType,
