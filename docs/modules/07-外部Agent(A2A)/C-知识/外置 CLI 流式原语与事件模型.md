@@ -74,13 +74,16 @@ where F: FnMut(&StreamLine)
 `FileChange{paths}`、`Usage{input_tokens,output_tokens,total_tokens}`、
 `Final{text,is_error,session_id}`、`Failed{message}`、`Unknown{raw_type}`。
 
-入口两个：
+入口三个：
 
 - `parse_event_line(family, line) -> Vec<CliEvent>`（空行返回空；非 JSON 行归 `Unknown{raw_type:"<invalid-json>"}`）
-- `parse_event_stream(family, stdout) -> (Vec<CliEvent>, UnknownEventTally)`（未知计数 + 去重留样，样本封顶 8 条）
+- `parse_event_stream(family, stdout) -> (Vec<CliEvent>, UnknownEventTally)`（未知计数 + 去重留样，样本封顶 8 条；有未知时打一条聚合 warn）
+- `CliEventFamily::from_protocol(protocol) -> Option<CliEventFamily>`（只映射 `WorkBuddyCodeCli` → `CodeBuddy`、
+  `TraeCli` → `Trae`，其余协议返回 `None` —— 一期只接两家）
 
 **未知行不报错**：不认识的 `type` / content 块 / item 类型一律归 `CliEvent::Unknown` 并进
-`UnknownEventTally{count, samples}`（「记指标」的载体），绝不中断整段解析。
+`UnknownEventTally{count, samples}`（「记指标」的载体），绝不中断整段解析；
+`UnknownEventTally::warn_if_any` 在整段解析结束时聚合成**一条** warn 留痕（不逐行刷屏）。
 
 **字段来源（拿不准的不猜）**
 
