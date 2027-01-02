@@ -60,13 +60,14 @@
 口径（AMan 2027-01-02 拍板）：旧四个厂商权限字段
 `permission_mode` / `sandbox` / `approval_policy` / `dangerously_skip_permissions`
 **不做兼容、已从 `ExternalCliOptions` 直接删除**（连同注释与推断逻辑），
-`effective_tier` 不再有"从旧字段推断"的分支。现网 18 个 Agent 全是 Local、
-无外置 CLI 实例 ⇒ 无存量数据要迁移；前端由 T4 单同步改。
+现网 18 个 Agent 全是 Local、无外置 CLI 实例 ⇒ 无存量数据要迁移；
+前端由 T4 单同步改。**没有兼容层，也没有任何推断分支**
+（原 `effective_tier` 一并删除）。
 
-`effective_tier(options)` 因此只剩一条规则：
+档位解析只剩一条规则，就写在 `push_cli_options` 里：
 
-1. `permission_tier` 有值 → 用它；
-2. 未指定 → `WorkspaceWrite`（最小可用，不是放行）。
+1. `options.permission_tier` 有值 → 用它；
+2. 未指定 → `DEFAULT_PERMISSION_TIER` = `WorkspaceWrite`（最小可用，不是放行）。
 
 没有第二条路径能让厂商参数绕过档位：契约里根本没有那些键了。
 serde 默认忽略未知键，旧前端发来的旧字段会被丢弃而不会放大档位
@@ -80,6 +81,7 @@ serde 默认忽略未知键，旧前端发来的旧字段会被丢弃而不会�
    默认档（未指定档位）从「全放行」收紧为「工作区可写」（`--sandbox`）。
 2. **旧四字段直接删除**（不兼容）：`permission_mode` / `sandbox` /
    `approval_policy` / `dangerously_skip_permissions` 从 `ExternalCliOptions` 移除，
-   权限参数一律由 `tier_args(flavor, effective_tier(options))` 产出。
+   权限参数一律由 `tier_args(flavor, options.permission_tier.unwrap_or(DEFAULT_PERMISSION_TIER))`
+   产出。
 3. **Trae 默认档新增显式 `-s workspace-write`**（此前无 `-s`，依赖 Trae 自身默认）。
 4. **GenericCli 不受影响**（不产出任何档位参数）。

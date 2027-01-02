@@ -140,16 +140,11 @@ pub const PERMISSIVE_ARGS: &[&str] = &[
     "danger-full-access",
 ];
 
-/// 解析生效权限档位：未指定时默认「工作区可写」（最小可用，不是放行）
+/// 未指定档位时的默认档：工作区可写（最小可用，不是放行）
 ///
-/// 档位是**唯一**权限来源，没有厂商参数兜底/推断路径。默认档的选取原则是
-/// 「能干活但不放行主机」：外包要能在任务目录写产物，所以不给只读；
-/// 也不能因为留空就全放行，所以不给 `FullAccess`。
-pub fn effective_tier(options: &ExternalCliOptions) -> PermissionTier {
-    options
-        .permission_tier
-        .unwrap_or(PermissionTier::WorkspaceWrite)
-}
+/// 取这个值的原则是「能干活但不放行主机」：外包要能在任务目录写产物，
+/// 所以不给只读；也不能因为留空就全放行，所以不给 `FullAccess`。
+pub const DEFAULT_PERMISSION_TIER: PermissionTier = PermissionTier::WorkspaceWrite;
 
 /// 把平台标准权限档位翻译为某家 CLI 的权限参数（纯函数，无兜底臂）
 ///
@@ -231,7 +226,8 @@ fn push_cli_options(
 
     // 权限参数**只**由标准档位映射产出：契约里没有厂商权限字段，
     // 不存在绕过档位把只读配置放大成放行的路径。
-    args.extend(tier_args(flavor, effective_tier(options)));
+    let tier = options.permission_tier.unwrap_or(DEFAULT_PERMISSION_TIER);
+    args.extend(tier_args(flavor, tier));
 
     if let Some(format) = non_empty(options.output_format.as_deref()) {
         match flavor {

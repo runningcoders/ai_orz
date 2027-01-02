@@ -466,22 +466,60 @@ fn full_access_tier_yields_permissive_args_for_every_flavor() {
     }
 }
 
-/// 未指定档位 = 工作区可写（默认档，不是放行）；这是 `effective_tier` 的唯一规则
+/// invocation 参数里是否出现 needle 这段连续窗口
+fn contains_window(haystack: &[String], needle: &[String]) -> bool {
+    needle.is_empty()
+        || haystack
+            .windows(needle.len())
+            .any(|w| w.iter().zip(needle).all(|(a, b)| a == b))
+}
+
+fn invocation_for(flavor: CliFlavor, options: ExternalCliOptions) -> CliInvocation {
+    let mut config = cli_config("whatever");
+    with_options(&mut config, options);
+    match flavor {
+        CliFlavor::Codex => codex_invocation(&config, "任务书").unwrap(),
+        CliFlavor::Claude => claude_code_invocation(&config, "任务书").unwrap(),
+        CliFlavor::WorkBuddy => workbuddy_code_invocation(&config, "任务书").unwrap(),
+        CliFlavor::Trae => trae_invocation(&config, "任务书").unwrap(),
+    }
+}
+
+/// 未指定档位 = 工作区可写（默认档，不是放行）；显式档位原样生效
 #[test]
 fn unspecified_tier_defaults_to_workspace_write() {
-    assert_eq!(
-        effective_tier(&ExternalCliOptions::default()),
-        PermissionTier::WorkspaceWrite
-    );
-    for &tier in PermissionTier::ALL {
-        assert_eq!(
-            effective_tier(&ExternalCliOptions {
-                permission_tier: Some(tier),
-                ..Default::default()
-            }),
-            tier,
-            "显式档位必须原样生效"
+    assert_eq!(DEFAULT_PERMISSION_TIER, PermissionTier::WorkspaceWrite);
+    for &flavor in ALL_CLI_FLAVORS {
+        let inv = invocation_for(flavor, ExternalCliOptions::default());
+        assert!(
+            contains_window(
+                &inv.args,
+                &tier_args(flavor, PermissionTier::WorkspaceWrite)
+            ),
+            "{flavor:?} 未指定档位应产出默认档 workspace_write：{:?}",
+            inv.args
         );
+        for permissive in PERMISSIVE_ARGS {
+            assert!(
+                !inv.args.iter().any(|a| a == permissive),
+                "{flavor:?} 默认档不得产出放行类参数 {permissive}：{:?}",
+                inv.args
+            );
+        }
+        for &tier in PermissionTier::ALL {
+            let inv = invocation_for(
+                flavor,
+                ExternalCliOptions {
+                    permission_tier: Some(tier),
+                    ..Default::default()
+                },
+            );
+            assert!(
+                contains_window(&inv.args, &tier_args(flavor, tier)),
+                "{flavor:?} 显式档位 {tier:?} 未被翻译进 argv：{:?}",
+                inv.args
+            );
+        }
     }
 }
 
@@ -499,8 +537,25 @@ fn vendor_permission_fields_are_gone_from_contract_and_cannot_widen_tier() {
     }"#;
     let options: ExternalCliOptions = serde_json::from_str(json).unwrap();
     assert_eq!(options.permission_tier, None);
-    // 旧字段一个都进不来 → 档位仍是默认 WorkspaceWrite，绝不会被放大成 FullAccess
-    assert_eq!(effective_tier(&options), PermissionTier::WorkspaceWrite);
+    // 旧字段一个都进不来 → 档位仍落默认 WorkspaceWrite，绝不会被放大成 FullAccess
+    for &flavor in ALL_CLI_FLAVORS {
+        let inv = invocation_for(flavor, options.clone());
+        assert!(
+            contains_window(
+                &inv.args,
+                &tier_args(flavor, PermissionTier::WorkspaceWrite)
+            ),
+            "{flavor:?} 带旧字段的请求必须仍走默认档：{:?}",
+            inv.args
+        );
+        for permissive in PERMISSIVE_ARGS {
+            assert!(
+                !inv.args.iter().any(|a| a == permissive),
+                "{flavor:?} 旧字段把档位放大成了放行参数 {permissive}：{:?}",
+                inv.args
+            );
+        }
+    }
 
     // 契约字段集：只有 permission_tier，四个旧字段名不得再出现
     let schema = serde_json::to_value(schemars::schema_for!(ExternalCliOptions)).unwrap();
