@@ -164,10 +164,31 @@ pub fn tier_args(flavor: CliFlavor, tier: PermissionTier) -> Vec<String> {
             &["--permission-mode", "acceptEdits"]
         }
         (CliFlavor::Claude, PermissionTier::FullAccess) => &["--dangerously-skip-permissions"],
+        // WorkBuddy(CodeBuddy) 三档：2027-01-02 真机实测（codebuddy 2.193.0，`-p --output-format text`）。
+        // 矩阵要点：
+        // - `--sandbox` 绝不能出现在权限档里：它是「跑在容器 / E2B 沙箱」开关且带**可选参数**
+        //   （`--sandbox [url]`），会把紧跟其后的 prompt 当成 url 吃掉 → 命令挂死（实测 45s 无输出）。
+        // - 不传档位参数（default）、`--permission-mode plan`、`plan -y` 在非交互 `-p` 下一律拒工具
+        //   （连 Read 都拒）；`acceptEdits` 能写不能读；`--permission-mode auto` 单用等于全放开。
+        // - 所以 ReadOnly / WorkspaceWrite 只有一条实测有效的路：`--permission-mode auto` 配一张
+        //   `--tools` 白名单（`auto` 负责放行工具、`--tools` 负责裁剪集合）。
+        //   实测：`Read,Glob,Grep` → 读通 / 写拒（无 Write 工具）/ Bash 拒（无 Bash 工具）；
+        //         `Read,Glob,Grep,Write,Edit` → 读写通 / Bash 拒。
+        // - `--tools` 是**单值**（逗号分隔），实测不吃紧跟其后的 prompt（`--allowedTools` /
+        //   `--disallowedTools` 才是变长，本轮不产出它们）。
+        // - 只给 `--tools` 不给 `--permission-mode auto` 实测连读也拒（default 档工具要批准）。
+        // 纪律：`--permission-mode auto` 在 CodeBuddy 里单用=全放开，因此这两档**必须**带 `--tools`
+        // 白名单，且白名单不得出现 Write/Edit/Bash——由 `workbuddy_read_only_whitelist_is_closed`
+        // 与 `every_cli_flavor_maps_every_permission_tier` 钉住。
         (CliFlavor::WorkBuddy, PermissionTier::ReadOnly) => {
-            &["--permission-mode", "plan", "--sandbox"]
+            &["--permission-mode", "auto", "--tools", "Read,Glob,Grep"]
         }
-        (CliFlavor::WorkBuddy, PermissionTier::WorkspaceWrite) => &["--sandbox"],
+        (CliFlavor::WorkBuddy, PermissionTier::WorkspaceWrite) => &[
+            "--permission-mode",
+            "auto",
+            "--tools",
+            "Read,Glob,Grep,Write,Edit",
+        ],
         (CliFlavor::WorkBuddy, PermissionTier::FullAccess) => &["-y"],
         (CliFlavor::Trae, PermissionTier::ReadOnly) => &["-s", "read-only"],
         (CliFlavor::Trae, PermissionTier::WorkspaceWrite) => &["-s", "workspace-write"],
@@ -259,8 +280,10 @@ fn push_cli_options(
         args.push(max_turns.to_string());
     }
 
+    // `--max-budget-usd` 只有 Claude 有：CodeBuddy 实测无此选项
+    // （`error: unknown option '--max-budget-usd'` → exit 1），给它发就是必失败。
     if let Some(budget) = options.max_budget_usd
-        && matches!(flavor, CliFlavor::Claude | CliFlavor::WorkBuddy)
+        && matches!(flavor, CliFlavor::Claude)
     {
         args.push("--max-budget-usd".into());
         args.push(budget.to_string());
@@ -276,8 +299,16 @@ fn push_cli_options(
             .flatten()
             .filter_map(|s| non_empty(Some(s)))
         {
-            args.push("--add-dir".into());
-            args.push(dir.to_string());
+            // CodeBuddy 的 `--add-dir <directories...>` 是**变长**参数：空格形式会把紧随其后的
+            // prompt 当目录吃掉（实测输出 `<dir>/Reply with exactly: PONG not found`），
+            // 等号形式 `--add-dir={dir}` 实测正常（多个也可重复给）。
+            // Codex / Claude 的 prompt 走 stdin、不在 argv 尾部，等号形式未实测 → 保持空格形式。
+            if matches!(flavor, CliFlavor::WorkBuddy) {
+                args.push(format!("--add-dir={dir}"));
+            } else {
+                args.push("--add-dir".into());
+                args.push(dir.to_string());
+            }
         }
     }
 
@@ -414,31 +445,45 @@ fn reported_error_detail(value: &Value) -> String {
     value.to_string()
 }
 
+/// 把单个 JSON 值折叠进 `last` / `reported`（数组按元素顺序展开）
+///
+/// 数组这一层是 2027-01-02 真机样本带来的：CodeBuddy `--output-format json` 吐的是
+/// **pretty-printed 的多行 JSON 数组**（173 行，顶层 `[ … ]`，5 个元素），不是单对象
+/// 也不是 JSONL。逐行解析时数组的每一行（`[` / `  {` / `    "type": "message",`）
+/// 都不是完整 JSON，全部静默跳过 → 误报 [`ErrorCode::ExternalCliNoOutput`]。
+fn observe_payload(value: &Value, last: &mut Option<String>, reported: &mut Option<String>) {
+    if let Some(items) = value.as_array() {
+        for item in items {
+            observe_payload(item, last, reported);
+        }
+        return;
+    }
+    if is_error_payload(value) {
+        *reported = Some(reported_error_detail(value));
+        return;
+    }
+    if let Some(text) = extract_final_text(value) {
+        *last = Some(text);
+    }
+}
+
 /// 从 JSON 或 JSONL 事件流中提取最终文本
 ///
 /// 先判 `is_error`（失败自报优先于文本提取）：不论同一份输出里有没有文本，
 /// 只要出现过自报失败就按失败返回，不把错误文本当成交付。
+///
+/// 吃三种形态：单 JSON 对象（Claude `json`）、**多行 JSON 数组**（CodeBuddy `json`，
+/// 末元素是 `{"type":"result","result":…}`）、逐行 JSONL 事件流（`stream-json` / Codex / Trae）。
 fn parse_structured_output(stdout: &str) -> Result<String> {
-    if let Ok(value) = serde_json::from_str::<Value>(stdout) {
-        if is_error_payload(&value) {
-            return Err(super::failure::reported_error(&reported_error_detail(
-                &value,
-            )));
-        }
-        if let Some(text) = extract_final_text(&value) {
-            return Ok(text);
-        }
-    }
     let mut last: Option<String> = None;
     let mut reported: Option<String> = None;
-    for line in stdout.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        if let Ok(value) = serde_json::from_str::<Value>(line) {
-            if is_error_payload(&value) {
-                reported = Some(reported_error_detail(&value));
-                continue;
-            }
-            if let Some(text) = extract_final_text(&value) {
-                last = Some(text);
+    if let Ok(value) = serde_json::from_str::<Value>(stdout) {
+        observe_payload(&value, &mut last, &mut reported);
+    }
+    if reported.is_none() && last.is_none() {
+        for line in stdout.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            if let Ok(value) = serde_json::from_str::<Value>(line) {
+                observe_payload(&value, &mut last, &mut reported);
             }
         }
     }

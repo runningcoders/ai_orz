@@ -34,10 +34,19 @@
 | --- | --- | --- | --- |
 | `Codex` | `-s read-only` | `-s workspace-write` | `--dangerously-bypass-approvals-and-sandbox` |
 | `Claude` | `--permission-mode plan` | `--permission-mode acceptEdits` | `--dangerously-skip-permissions` |
-| `WorkBuddy` | `--permission-mode plan --sandbox` | `--sandbox` | `-y` |
+| `WorkBuddy` | `--permission-mode auto --tools Read,Glob,Grep` | `--permission-mode auto --tools Read,Glob,Grep,Write,Edit` | `-y` |
 | `Trae` | `-s read-only` | `-s workspace-write` | `-s danger-full-access`（argv 层已实测合法；行为层待权益恢复后确认） |
 
 `GenericCli` 不认识厂商参数（args 原样透传），不在映射表内。
+
+### WorkBuddy（CodeBuddy）argv 陷阱（2027-01-02 真机）
+
+- `--max-budget-usd`：**CodeBuddy 无此选项**（`error: unknown option '--max-budget-usd'` → exit 1）
+  ⇒ 只发给 Claude，WorkBuddy 不发（`workbuddy_never_emits_max_budget_usd_but_claude_keeps_it`）。
+- `--add-dir`：变长参数（`<directories...>`），空格形式会把紧随其后的 prompt 当目录吃掉
+  ⇒ WorkBuddy 用等号形式 `--add-dir={dir}`（实测正常；多个可重复给）。`--allowedTools` /
+  `--disallowedTools` 同为变长，本轮不产出它们。
+- `--tools <value>`：单值（逗号分隔），**不吃**紧跟的 prompt——这是上表两档能带白名单的原因。
 
 ### 完整性测试
 
@@ -78,7 +87,14 @@ serde 默认忽略未知键，旧前端发来的旧字段会被丢弃而不会�
 
 1. **WorkBuddy 前缀去掉写死的 `-y`**：`workbuddy_code_invocation` 的前缀由
    `["-p", "-y"]` 改为 `["-p"]`；`-y` 只在 `FullAccess` 档由 `tier_args` 产出。
-   默认档（未指定档位）从「全放行」收紧为「工作区可写」（`--sandbox`）。
+   默认档（未指定档位）从「全放行」收紧为「工作区可写」。
+   **2027-01-02 真机校准（codebuddy 2.193.0）**：`--sandbox` 已从三档全部删除——它是
+   「跑在 Docker/E2B 沙箱里」开关且带可选参数（`--sandbox [url]`），会把紧随其后的 prompt
+   当 url 吃掉 → 命令挂死（实测 45s 无输出）；且 `--permission-mode plan` 在非交互 `-p` 下
+   连 Read 都拒。改为 `--permission-mode auto` + `--tools` 白名单配对：只读档
+   `Read,Glob,Grep`（实测读通/写拒/Bash 拒）、工作区可写档 `Read,Glob,Grep,Write,Edit`
+   （实测读写通/Bash 拒）。因为 `--permission-mode auto` 单用=全放开，两档的「不放行」
+   完全靠白名单裁剪，由单测 `workbuddy_read_only_tier_whitelist_is_closed` 钉住。
 2. **旧四字段直接删除**（不兼容）：`permission_mode` / `sandbox` /
    `approval_policy` / `dangerously_skip_permissions` 从 `ExternalCliOptions` 移除，
    权限参数一律由 `tier_args(flavor, options.permission_tier.unwrap_or(DEFAULT_PERMISSION_TIER))`

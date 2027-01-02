@@ -39,8 +39,13 @@ fn prompt_template_is_not_applied_twice_in_protocol_layer() {
 fn oversized_argv_prompt_spills_to_file() {
     let prompt = "x".repeat(MAX_ARGV_PROMPT_BYTES + 100);
     let inv = workbuddy_code_invocation(&cli_config("codebuddy"), &prompt).unwrap();
-    let arg = &inv.args[4];
-    assert!(arg.starts_with("请先读取以下任务书文件"));
+    assert!(
+        inv.args
+            .iter()
+            .any(|a| a.starts_with("请先读取以下任务书文件")),
+        "oversized prompt must be replaced by a spill instruction：{:?}",
+        inv.args
+    );
     let path = inv
         .prompt_file
         .as_ref()
@@ -79,14 +84,19 @@ fn claude_code_uses_text_output_with_default_write_permission() {
 #[test]
 fn workbuddy_code_uses_argv_prompt_and_minimal_permission() {
     let inv = workbuddy_code_invocation(&cli_config("codebuddy"), "任务书").unwrap();
-    // 默认档 = 工作区可写：`-y`（全放行）已从前缀移除，只留 --sandbox 开关
+    // 默认档 = 工作区可写：`-y`（全放行）已从前缀移除；`--sandbox` 已彻底删除
+    // （它是「跑在容器/E2B 沙箱」开关且带可选参数，会吃掉紧随其后的 prompt → 挂死；
+    //  2027-01-02 真机实测）。默认档改由 `--permission-mode auto` + `--tools` 白名单表达。
     assert_eq!(
         inv.args,
         vec![
             "-p",
             "--output-format",
             "text",
-            "--sandbox",
+            "--permission-mode",
+            "auto",
+            "--tools",
+            "Read,Glob,Grep,Write,Edit",
             "任务书",
             "--extra"
         ]
@@ -94,6 +104,10 @@ fn workbuddy_code_uses_argv_prompt_and_minimal_permission() {
     assert!(
         !inv.args.iter().any(|a| a == "-y"),
         "WorkBuddy 默认档不得产出 -y（放行类参数）"
+    );
+    assert!(
+        !inv.args.iter().any(|a| a.contains("--sandbox")),
+        "WorkBuddy 任何档位都不得出现 --sandbox（吃 prompt + 语义不是权限档）"
     );
     assert_eq!(inv.stdin, None);
 }
@@ -224,13 +238,15 @@ fn workbuddy_options_mapped_to_env_and_flags() {
             "text",
             "--model",
             "claude-sonnet",
-            "--sandbox",
+            "--permission-mode",
+            "auto",
+            "--tools",
+            "Read,Glob,Grep,Write,Edit",
             "--max-turns",
             "20",
-            "--max-budget-usd",
-            "2",
-            "--add-dir",
-            "/tmp/a",
+            // 没有 --max-budget-usd：CodeBuddy 无此选项（真机 `unknown option` → exit 1）
+            // `--add-dir` 走等号形式：空格形式是变长参数会吃掉 prompt
+            "--add-dir=/tmp/a",
             "任务书",
             "--extra",
         ]
@@ -719,4 +735,284 @@ fn trae_json_is_error_true_is_failure() {
     let err = parse_trae_json_output(r#"{"is_error":true,"result":"quota exceeded"}"#)
         .expect_err("is_error must fail");
     assert_eq!(err.code, common::error::ErrorCode::ExternalCliAuthOrQuota);
+}
+
+// ==================== T6：CodeBuddy 真机校准（2027-01-02） ====================
+
+/// WorkBuddy 三档**永不出现** `--sandbox`
+///
+/// 真机实测：`--sandbox [url]` 带可选参数，把紧随其后的 prompt 当 url 吃掉 →
+/// 默认档直接挂死（45s 无输出）；且它的语义是「跑在 Docker/E2B 沙箱里」，
+/// 根本不是权限档位。
+#[test]
+fn workbuddy_never_emits_sandbox_flag() {
+    for &tier in PermissionTier::ALL {
+        let args = tier_args(CliFlavor::WorkBuddy, tier);
+        assert!(
+            !args.iter().any(|a| a.contains("sandbox")),
+            "WorkBuddy {tier:?} 档出现了 sandbox 类参数：{args:?}"
+        );
+        let inv = invocation_for(
+            CliFlavor::WorkBuddy,
+            ExternalCliOptions {
+                permission_tier: Some(tier),
+                ..Default::default()
+            },
+        );
+        assert!(
+            !inv.args.iter().any(|a| a.contains("sandbox")),
+            "WorkBuddy {tier:?} 档 invocation 里出现了 sandbox 类参数：{:?}",
+            inv.args
+        );
+    }
+}
+
+/// WorkBuddy ReadOnly / WorkspaceWrite 两档的 `--tools` 白名单是**闭合**的
+///
+/// 真机实测（codebuddy 2.193.0，`-p --output-format text`）：
+/// - `--permission-mode auto --tools 'Read,Glob,Grep'` → 读通 / 写拒 / Bash 拒
+/// - `--permission-mode auto --tools 'Read,Glob,Grep,Write,Edit'` → 读写通 / Bash 拒
+/// - 而 `--permission-mode auto` **单用**实测放开读+写+Bash（等于全放开）
+///
+/// 由此：这两档的「不放行」完全依赖白名单裁剪——白名单一旦漏进 Write/Edit/Bash
+/// （或 Bash 类），只读档会静默变成放行。本测试钉住这个守卫。
+#[test]
+fn workbuddy_read_only_tier_whitelist_is_closed() {
+    let readonly = tier_args(CliFlavor::WorkBuddy, PermissionTier::ReadOnly);
+    let readonly_tools = workbuddy_tools_whitelist(&readonly);
+    assert!(
+        !readonly_tools.is_empty(),
+        "只读档必须声明 --tools 白名单：{readonly:?}"
+    );
+    for forbidden in [
+        "Write",
+        "Edit",
+        "Bash",
+        "PowerShell",
+        "Agent",
+        "NotebookEdit",
+    ] {
+        assert!(
+            !readonly_tools.contains(&forbidden.to_string()),
+            "只读档白名单不得含 {forbidden}：{readonly_tools:?}"
+        );
+    }
+    assert!(
+        readonly_tools.contains(&"Read".to_string()),
+        "只读档白名单必须含 Read：{readonly_tools:?}"
+    );
+    // `--permission-mode auto` 在 CodeBuddy 里单用=全放开 ⇒ 必须配白名单一起出现
+    assert!(
+        readonly
+            .windows(2)
+            .any(|w| w[0] == "--permission-mode" && w[1] == "auto"),
+        "只读档的权限模式必须显式是 auto：{readonly:?}"
+    );
+
+    let ww = tier_args(CliFlavor::WorkBuddy, PermissionTier::WorkspaceWrite);
+    let ww_tools = workbuddy_tools_whitelist(&ww);
+    assert!(
+        ww_tools.contains(&"Write".to_string()),
+        "工作区可写档必须有 Write：{ww:?}"
+    );
+    assert!(
+        !ww_tools.contains(&"Bash".to_string()),
+        "工作区可写档不得含 Bash（实测白名单裁剪到无 shell）：{ww:?}"
+    );
+}
+
+/// 从 tier_args 里取 `--tools` 的值（逗号分隔 → 集合）
+fn workbuddy_tools_whitelist(args: &[String]) -> Vec<String> {
+    args.windows(2)
+        .find(|w| w[0] == "--tools")
+        .map(|w| w[1].split(',').map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+/// WorkBuddy 不再发 `--max-budget-usd`：CodeBuddy 没有该选项（真机 exit 1）
+/// Claude 保持原样仍发（既有断言 claude_options_mapped_to_print_flags 覆盖）
+#[test]
+fn workbuddy_never_emits_max_budget_usd_but_claude_keeps_it() {
+    let options = ExternalCliOptions {
+        max_budget_usd: Some(2.0),
+        ..Default::default()
+    };
+    let wb = invocation_for(CliFlavor::WorkBuddy, options.clone());
+    assert!(
+        !wb.args.iter().any(|a| a == "--max-budget-usd"),
+        "WorkBuddy 不得发 --max-budget-usd（CodeBuddy 无此选项）：{:?}",
+        wb.args
+    );
+    let claude = invocation_for(CliFlavor::Claude, options);
+    assert!(
+        claude
+            .args
+            .windows(2)
+            .any(|w| w[0] == "--max-budget-usd" && w[1] == "2"),
+        "Claude 必须保留 --max-budget-usd：{:?}",
+        claude.args
+    );
+}
+
+/// WorkBuddy 的 `--add-dir` 走等号形式，且 prompt 仍在 argv 末尾
+///
+/// 真机实测：`--add-dir /tmp/cb_probe 'prompt'` 把 prompt 当目录吃掉
+/// （输出 `/private/tmp/cb_probe/Reply with exactly: PONG not found`）；
+/// `--add-dir=/tmp/cb_probe 'prompt'` 正常返回 PONG。
+#[test]
+fn workbuddy_add_dir_uses_equals_form_and_prompt_stays_last() {
+    let mut config = cli_config("codebuddy");
+    with_options(
+        &mut config,
+        ExternalCliOptions {
+            add_dirs: Some(vec!["/tmp/a".into(), "/tmp/b".into()]),
+            ..Default::default()
+        },
+    );
+    let inv = workbuddy_code_invocation(&config, "任务书").unwrap();
+    assert!(
+        inv.args.iter().any(|a| a == "--add-dir=/tmp/a"),
+        "缺 --add-dir=/tmp/a：{:?}",
+        inv.args
+    );
+    assert!(
+        inv.args.iter().any(|a| a == "--add-dir=/tmp/b"),
+        "缺 --add-dir=/tmp/b：{:?}",
+        inv.args
+    );
+    assert!(
+        !inv.args.iter().any(|a| a == "--add-dir"),
+        "不得再出现空格式 --add-dir（变长参数会吃 prompt）：{:?}",
+        inv.args
+    );
+    // prompt 必须在 argv 最尾部：任何变长参数若排在它之后都会把它吃掉
+    let prompt_pos = inv
+        .args
+        .iter()
+        .position(|a| a == "任务书")
+        .expect("prompt 必须在 argv 里");
+    let extra_pos = inv
+        .args
+        .iter()
+        .position(|a| a == "--extra")
+        .expect("config args 仍在 argv 里");
+    assert!(prompt_pos < extra_pos);
+    // prompt 前面那个参数不能是「可能吃值」的裸 flag
+    assert!(
+        inv.args[..prompt_pos]
+            .last()
+            .is_some_and(|a| a.starts_with("--add-dir=") || !a.starts_with("--")),
+        "prompt 紧前一个参数可疑（可能是变长 flag）：{:?}",
+        inv.args
+    );
+}
+
+/// CodeBuddy `--output-format json` 是 **pretty-printed 多行 JSON 数组**
+///
+/// 真机样本（173 行 / 15.5KB，顶层 `[ … ]`，5 个元素，末元素
+/// `{"type":"result","subtype":"success","is_error":false,"result":"PONG",…}`）。
+/// 旧实现只认「单对象 / 逐行 JSONL」：数组每一行都不是完整 JSON → 全部跳过 →
+/// 误报 `ExternalCliNoOutput`。
+#[test]
+fn pretty_printed_json_array_output_is_parsed() {
+    // 真机样本形状（缩进/字段裁剪，顶层结构与末元素 result 原样）
+    let stdout = r#"[
+  {
+    "type": "message",
+    "role": "user",
+    "content": [
+      {
+        "type": "input_text",
+        "text": "<system-reminder>...</system-reminder>"
+      }
+    ]
+  },
+  {
+    "type": "file-history-snapshot",
+    "messageId": "m1",
+    "snapshot": {}
+  },
+  {
+    "type": "reasoning",
+    "content": [],
+    "rawContent": [
+      {
+        "type": "reasoning_text",
+        "text": "The user wants exactly PONG."
+      }
+    ]
+  },
+  {
+    "type": "message",
+    "role": "assistant",
+    "content": [
+      {
+        "type": "output_text",
+        "text": "PONG"
+      }
+    ]
+  },
+  {
+    "type": "result",
+    "subtype": "success",
+    "is_error": false,
+    "result": "PONG",
+    "session_id": "01a2d689-9414-78d0-ba9e-1884e8891f75",
+    "duration_ms": 2599,
+    "num_turns": 3,
+    "usage": {
+      "input_tokens": 26049,
+      "output_tokens": 17
+    },
+    "permission_denials": []
+  }
+]"#;
+    assert_eq!(
+        parse_structured_output(stdout).unwrap(),
+        "PONG",
+        "pretty JSON 数组里的 result.result 必须被取出（旧实现误报 ExternalCliNoOutput）"
+    );
+    // 同一份形状走 parse_cli_output（output_format=json）也要通
+    let mut config = cli_config("codebuddy");
+    with_options(
+        &mut config,
+        ExternalCliOptions {
+            output_format: Some("json".into()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(parse_cli_output(stdout, &config).unwrap(), "PONG");
+}
+
+/// json 数组里末元素 `is_error:true` → 按失败走，不把错误文本当交付
+#[test]
+fn pretty_printed_json_array_with_is_error_true_fails() {
+    let stdout = r#"[
+  {
+    "type": "message",
+    "role": "assistant",
+    "content": [{"type": "output_text", "text": "partial"}]
+  },
+  {
+    "type": "result",
+    "subtype": "error",
+    "is_error": true,
+    "result": "Invalid API key · Please run /login"
+  }
+]"#;
+    let err = parse_structured_output(stdout).expect_err("is_error=true must fail");
+    assert_eq!(err.code, common::error::ErrorCode::ExternalCliAuthOrQuota);
+}
+
+/// json 数组里没有可交付文本 → 仍是 ExternalCliNoOutput（不改旧分类语义）
+#[test]
+fn pretty_printed_json_array_without_result_is_no_output() {
+    let stdout = r#"[
+  {
+    "type": "file-history-snapshot",
+    "snapshot": {}
+  }
+]"#;
+    let err = parse_structured_output(stdout).expect_err("no delivery text");
+    assert_eq!(err.code, common::error::ErrorCode::ExternalCliNoOutput);
 }

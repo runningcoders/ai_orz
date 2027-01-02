@@ -20,10 +20,13 @@
 //!   2027-01-02 已拿到真机**失败**样本（`traecli exec --json`，账号无 CLI 会员权益，
 //!   退出码 1，含 `thread.started / turn.started / item.completed(model_reroute) /
 //!   error / turn.failed`）；**成功整轮的真机实测仍未做**（撞会员权益墙）。
-//! - **CodeBuddy**：本机尚未安装该二进制，按仓库既有解析先例（`presets.rs`
-//!   `is_error` / `message.content[]` 注释）与公开文档的 Claude Code `stream-json`
-//!   形态写：`system(subtype=init)` / `assistant(message.content[])` /
-//!   `user(message.content[].tool_result)` / `result{is_error, result, session_id, usage}`。
+//! - **CodeBuddy**：2027-01-02 真机实测（codebuddy 2.193.0，`--output-format stream-json`）
+//!   与 Claude Code `stream-json` 同构，实测事件形状：`system`（**3 个 subtype**：
+//!   `init` / `status` / `usage_update`，一次调用 4~5 条）/ `assistant(message.content[])`
+//!   （实测 block：`thinking` / `text` / `tool_use`）/ `user(message.content[].tool_result)`
+//!   （`content` 是**块数组**、`is_error` 挂在块上）/ `result{is_error, result, session_id,
+//!   usage}`。只有 `subtype=="init"` 的 `system` 出 `Lifecycle{SessionInit}`；
+//!   `status` / `usage_update` 归已知跳过（不计 `Unknown`）。
 //!
 //! # 容错契约
 //!
@@ -226,9 +229,7 @@ fn parse_codebuddy_value(value: &Value) -> Vec<CliEvent> {
         return vec![unknown_type(value)];
     };
     match kind {
-        "system" => vec![CliEvent::Lifecycle {
-            phase: LifecyclePhase::SessionInit,
-        }],
+        "system" => codebuddy_system_event(value),
         "assistant" => content_blocks(value, true),
         "user" => content_blocks(value, false),
         "result" => {
@@ -255,6 +256,27 @@ fn parse_codebuddy_value(value: &Value) -> Vec<CliEvent> {
         other => vec![CliEvent::Unknown {
             raw_type: other.to_string(),
         }],
+    }
+}
+
+/// CodeBuddy `system` 事件：2027-01-02 真机实测（codebuddy 2.193.0）有 3 个 subtype
+///
+/// - `init` → `Lifecycle{SessionInit}`（会话初始化的唯一来源）
+/// - `status` / `usage_update` → 已知的辅助事件（本模型不承载载荷）→ 跳过、不计未知
+/// - 其它 subtype → `Unknown{raw_type: "system:<subtype>"}`（新 subtype 仍要能被看见）
+///
+/// 为什么必须分：真机一次调用吐 4~5 条 `system`（init 1 + status 1 + usage_update 2~3），
+/// 旧实现「一条 system 就出一个 SessionInit」会把会话初始化语义放大成 4~5 次。
+fn codebuddy_system_event(value: &Value) -> Vec<CliEvent> {
+    match value.get("subtype").and_then(Value::as_str) {
+        Some("init") => vec![CliEvent::Lifecycle {
+            phase: LifecyclePhase::SessionInit,
+        }],
+        Some("status" | "usage_update") => Vec::new(),
+        Some(other) => vec![CliEvent::Unknown {
+            raw_type: format!("system:{other}"),
+        }],
+        None => vec![unknown_type(value)],
     }
 }
 

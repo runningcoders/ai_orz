@@ -3,7 +3,7 @@
   "schema": 1,
   "note": "机器可读知识库索引，由 `make wiki-index` 重建，请勿手工编辑。path 相对 docs/modules/；status 只从文档显式信号推导，未标注表示需人工确认。",
   "total": 693,
-  "total_bytes": 14716348,
+  "total_bytes": 14718235,
   "modules": [
     {
       "id": "00-总览与架构",
@@ -3510,14 +3510,14 @@
           "path": "07-外部Agent(A2A)/C-知识/外置 CLI 权限档位与映射.md",
           "name": "外置 CLI 权限档位与映射",
           "title": "外置 CLI 权限档位与各 CLI 映射",
-          "bytes": 4632
+          "bytes": 6108
         },
         {
           "tier": "C-知识",
           "path": "07-外部Agent(A2A)/C-知识/外置 CLI 流式原语与事件模型.md",
           "name": "外置 CLI 流式原语与事件模型",
           "title": "外置 CLI 流式执行原语与事件模型",
-          "bytes": 6413
+          "bytes": 6824
         },
         {
           "tier": "C-知识",

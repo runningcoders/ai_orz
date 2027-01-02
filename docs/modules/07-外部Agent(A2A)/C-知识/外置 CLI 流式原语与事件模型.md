@@ -94,12 +94,17 @@ where F: FnMut(&StreamLine)
   web_search, todo_list, error}`；`turn.completed` 带 `last_agent_message` 与
   `usage{input_tokens, output_tokens, total_tokens}`；`command_execution` 带 `command` /
   `aggregated_output` / `exit_code`。
-- **CodeBuddy**：本机尚未安装该二进制，按仓库既有解析先例（`presets.rs` 的 `is_error` 注释
-  与「嵌套 `message.content[].is_error` 不算 CLI 自报失败」口径）与公开文档的 Claude Code
-  `stream-json` 形态写：`system` / `assistant` / `user` / `result{is_error, result, session_id, usage}`。
+- **CodeBuddy**：2027-01-02 真机实测（codebuddy 2.193.0，`--output-format stream-json`），
+  与 Claude Code `stream-json` **同构**。实测：`system` 有 **3 个 subtype**（`init` / `status` /
+  `usage_update`，一次调用 4~5 条，只有 `init` 出 `Lifecycle{SessionInit}`，其余归已知跳过）／
+  `assistant(message.content[])`（block 实测 `thinking` / `text` / `tool_use`）／
+  `user(message.content[].tool_result)`（`content` 是块数组、`is_error` 挂在块上）／
+  `result{is_error, result, session_id, usage}`。
 
-**尚未真机实测**：`traecli exec` 本机报 `TRAE authentication required`（未登录），
-未跑出过一整轮真实事件流；CodeBuddy 二进制未安装。契约核对要等接上真实 CLI 之后。
+**真机实测现状**：CodeBuddy 已实测整轮（2.193.0，`-p --output-format stream-json` 跑出 PONG）；
+Trae 仅拿到真机**失败**样本（账号无 CLI 会员权益），成功整轮待权益恢复。**CodeBuddy 的
+`--output-format json` 是另一条路**：pretty-printed 多行 JSON 数组（不是 JSONL，不走本事件解析，
+由 `presets.rs::parse_structured_output` 处理）。
 
 ## 四、CLI 层薄封装 `run_cli_streaming`
 

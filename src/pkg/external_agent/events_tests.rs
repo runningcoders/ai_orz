@@ -273,3 +273,125 @@ fn trae_real_failure_sample_has_no_unknown_events() {
         "真机样本不得落 Unknown"
     );
 }
+
+/// CodeBuddy `system` 有 3 个 subtype：只有 init 出 SessionInit，其余归已知跳过
+///
+/// 2027-01-02 真机实测（codebuddy 2.193.0，`--output-format stream-json`）一次调用
+/// 吐 4~5 条 system（init 1 + status 1 + usage_update 2~3）。旧实现一条 system 就出
+/// 一个 SessionInit，把「会话初始化」放大成 4~5 次。
+#[test]
+fn codebuddy_only_system_init_emits_session_init() {
+    // 真机样本行（字段裁剪，subtype 原样）
+    let init = r#"{"type":"system","subtype":"init","session_id":"01a2d68b-568c-7909-ba10-e8d18d79acf9","model":"hy4.1-flash","permissionMode":"default"}"#;
+    let status = r#"{"type":"system","subtype":"status","status":null,"session_id":"01a2d68b-568c-7909-ba10-e8d18d79acf9"}"#;
+    let usage = r#"{"type":"system","subtype":"usage_update","session_id":"01a2d68b-568c-7909-ba10-e8d18d79acf9"}"#;
+
+    let init_events = parse_event_line(CliEventFamily::CodeBuddy, init);
+    assert_eq!(init_events.len(), 1, "init 只出一条事件");
+    assert!(matches!(
+        init_events[0],
+        CliEvent::Lifecycle {
+            phase: LifecyclePhase::SessionInit
+        }
+    ));
+
+    for line in [status, usage] {
+        let events = parse_event_line(CliEventFamily::CodeBuddy, line);
+        assert!(
+            events.is_empty(),
+            "status / usage_update 归已知跳过，不得产出事件：{events:?}"
+        );
+    }
+
+    // 整段：只有 1 个 SessionInit，且未知计数为 0
+    let stdout = format!("{init}\n{status}\n{usage}\n{}", init_events_placeholder());
+    let (events, tally) = parse_event_stream(CliEventFamily::CodeBuddy, &stdout);
+    assert_eq!(
+        tally.count, 0,
+        "system subtype 不应落 Unknown：{:?}",
+        tally.samples
+    );
+    let session_inits = events
+        .iter()
+        .filter(|e| {
+            matches!(
+                e,
+                CliEvent::Lifecycle {
+                    phase: LifecyclePhase::SessionInit
+                }
+            )
+        })
+        .count();
+    assert_eq!(session_inits, 1, "一次调用只能有 1 个 SessionInit");
+}
+
+fn init_events_placeholder() -> &'static str {
+    r#"{"type":"result","is_error":false,"result":"PONG"}"#
+}
+
+/// 全新的 system subtype 仍要能被看见（落 Unknown，不计成静默吞掉）
+#[test]
+fn codebuddy_unknown_system_subtype_is_tallied_as_unknown() {
+    let line = r#"{"type":"system","subtype":"brand_new_thing"}"#;
+    let events = parse_event_line(CliEventFamily::CodeBuddy, line);
+    assert_eq!(events.len(), 1);
+    assert!(
+        matches!(&events[0], CliEvent::Unknown { raw_type } if raw_type == "system:brand_new_thing"),
+        "未知 subtype 必须留痕：{events:?}"
+    );
+    let (_events, tally) = parse_event_stream(CliEventFamily::CodeBuddy, line);
+    assert_eq!(tally.count, 1);
+}
+
+/// 缺 subtype 的 system 行 → 落 Unknown（不冒充 SessionInit）
+#[test]
+fn codebuddy_system_without_subtype_is_unknown() {
+    let line = r#"{"type":"system"}"#;
+    let events = parse_event_line(CliEventFamily::CodeBuddy, line);
+    assert!(matches!(&events[0], CliEvent::Unknown { .. }), "{events:?}");
+}
+
+/// 真机 stream-json 整段（init / status / usage_update / assistant thinking / text /
+/// usage_update / result）→ 只有 1 个 SessionInit、0 未知、Final 文本为 PONG
+#[test]
+fn codebuddy_real_stream_sample_has_single_session_init_and_no_unknown() {
+    let stdout = concat!(
+        r#"{"type":"system","subtype":"init","session_id":"s1","model":"hy4.1-flash"}"#,
+        "\n",
+        r#"{"type":"system","subtype":"status","status":null,"session_id":"s1"}"#,
+        "\n",
+        r#"{"type":"system","subtype":"usage_update","session_id":"s1"}"#,
+        "\n",
+        r#"{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"The user wants exactly PONG."}]}}"#,
+        "\n",
+        r#"{"type":"assistant","message":{"content":[{"type":"text","text":"PONG"}]}}"#,
+        "\n",
+        r#"{"type":"system","subtype":"usage_update","session_id":"s1"}"#,
+        "\n",
+        r#"{"type":"result","subtype":"success","is_error":false,"result":"PONG","session_id":"s1"}"#
+    );
+    let (events, tally) = parse_event_stream(CliEventFamily::CodeBuddy, stdout);
+    assert_eq!(tally.count, 0, "真机流不应有未知事件：{:?}", tally.samples);
+    let session_inits = events
+        .iter()
+        .filter(|e| {
+            matches!(
+                e,
+                CliEvent::Lifecycle {
+                    phase: LifecyclePhase::SessionInit
+                }
+            )
+        })
+        .count();
+    assert_eq!(session_inits, 1, "4 条 system 里只有 init 出 SessionInit");
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, CliEvent::Final { text, is_error: false, .. } if text == "PONG"))
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, CliEvent::Thinking { text } if text.contains("PONG")))
+    );
+}

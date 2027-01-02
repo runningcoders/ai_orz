@@ -38,7 +38,10 @@ pub struct ExternalCliOptions {
     /// 最大工具轮次（Claude / WorkBuddy `--max-turns`）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_turns: Option<u32>,
-    /// 单次预算上限 USD（Claude / WorkBuddy `--max-budget-usd`）
+    /// 单次预算上限 USD（**仅 Claude** `--max-budget-usd`）
+    ///
+    /// CodeBuddy/WorkBuddy 无该选项（真机 `error: unknown option '--max-budget-usd'` → exit 1），
+    /// `presets.rs` 对 WorkBuddy 不产出该 flag（字段本身保留，填了不报错、被忽略）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_budget_usd: Option<f64>,
     /// 额外可访问目录（各家 `--add-dir`，可多次）
