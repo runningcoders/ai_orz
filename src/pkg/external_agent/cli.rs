@@ -53,24 +53,24 @@ pub async fn run_cli(agent_id: &str, invocation: &CliInvocation) -> Result<Strin
     })?;
 
     if output.timed_out {
-        return Err(err!(
-            Internal,
-            "Agent {}: CLI command timed out after {} seconds",
+        // 超时分类由 failure 模块统一构造（ErrorCode::ExternalCliTimeout）；
+        // 「超时保已产出输出」不在此处（归 pkg/process 流式原语那一单）。
+        return Err(super::failure::timeout_error(
             agent_id,
-            invocation.timeout_secs
+            invocation.timeout_secs,
         ));
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     if !output.success {
-        return Err(err!(
-            Internal,
-            "Agent {}: CLI command exited with status {:?}: stdout={}, stderr={}",
+        // 非零退出：带 exit_code 与 stderr 摘要的结构化错误，分类按诊断文本
+        // 二次细分（鉴权/限额 → ExternalCliAuthOrQuota，否则 NonZeroExit）。
+        return Err(super::failure::non_zero_exit_error(
             agent_id,
             output.exit_code,
-            stdout.trim(),
-            stderr.trim()
+            &stdout,
+            &stderr,
         ));
     }
     Ok(stdout.trim().to_string())
@@ -79,6 +79,8 @@ pub async fn run_cli(agent_id: &str, invocation: &CliInvocation) -> Result<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+    use common::error::ErrorCode;
+    use serde_json::Value;
 
     #[tokio::test]
     async fn test_run_cli_stdin_prompt() {
@@ -138,5 +140,56 @@ mod tests {
         .await;
         assert!(result.is_ok());
         assert!(!path.exists());
+    }
+
+    fn sh_invocation(script: &str, timeout_secs: u64) -> CliInvocation {
+        CliInvocation {
+            program: "sh".to_string(),
+            args: vec!["-c".to_string(), script.to_string()],
+            stdin: None,
+            work_dir: "/tmp".to_string(),
+            env: vec![],
+            timeout_secs,
+            prompt_file: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn non_zero_exit_is_classified_with_exit_code_and_stderr_snippet() {
+        let err = run_cli("test", &sh_invocation("echo boom >&2; exit 3", 10))
+            .await
+            .expect_err("non-zero exit must be an error");
+        assert_eq!(err.code, ErrorCode::ExternalCliNonZeroExit);
+        let field = err.field.as_ref().expect("non-zero exit must carry field");
+        assert_eq!(field.get("exit_code").and_then(Value::as_i64), Some(3));
+        assert_eq!(
+            field.get("stderr_snippet").and_then(Value::as_str),
+            Some("boom")
+        );
+        assert!(err.msg.contains("exit_code=3"));
+    }
+
+    #[tokio::test]
+    async fn auth_or_quota_failure_is_classified_distinctly() {
+        let err = run_cli(
+            "test",
+            &sh_invocation("echo 'Invalid API key provided' >&2; exit 1", 10),
+        )
+        .await
+        .expect_err("auth failure must be an error");
+        assert_eq!(err.code, ErrorCode::ExternalCliAuthOrQuota);
+        // 细分不代表丢信息：exit_code 仍在
+        let field = err.field.as_ref().expect("field");
+        assert_eq!(field.get("exit_code").and_then(Value::as_i64), Some(1));
+    }
+
+    #[tokio::test]
+    async fn timeout_is_classified_as_timeout() {
+        let err = run_cli("test", &sh_invocation("sleep 5", 1))
+            .await
+            .expect_err("timeout must be an error");
+        assert_eq!(err.code, ErrorCode::ExternalCliTimeout);
+        let field = err.field.as_ref().expect("timeout must carry field");
+        assert_eq!(field.get("timeout_secs").and_then(Value::as_u64), Some(1));
     }
 }

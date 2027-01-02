@@ -2,8 +2,8 @@
   "generated_by": "tools/wiki_index.py",
   "schema": 1,
   "note": "机器可读知识库索引，由 `make wiki-index` 重建，请勿手工编辑。path 相对 docs/modules/；status 只从文档显式信号推导，未标注表示需人工确认。",
-  "total": 691,
-  "total_bytes": 14705339,
+  "total": 692,
+  "total_bytes": 14709533,
   "modules": [
     {
       "id": "00-总览与架构",
@@ -3294,9 +3294,9 @@
       "counts": {
         "A-设计": 3,
         "B-落地方案": 3,
-        "C-知识": 22
+        "C-知识": 23
       },
-      "total": 28,
+      "total": 29,
       "docs": [
         {
           "tier": "A-设计",
@@ -3497,6 +3497,13 @@
           "name": "回调系统",
           "title": "回调系统",
           "bytes": 16788
+        },
+        {
+          "tier": "C-知识",
+          "path": "07-外部Agent(A2A)/C-知识/外置 CLI 失败分类与错误码.md",
+          "name": "外置 CLI 失败分类与错误码",
+          "title": "外置 CLI 失败分类与错误码",
+          "bytes": 4194
         },
         {
           "tier": "C-知识",

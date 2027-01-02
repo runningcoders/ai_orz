@@ -618,3 +618,88 @@ fn legacy_approval_policy_is_not_passed_through() {
     let inv = codex_invocation(&config, "任务书").unwrap();
     assert!(!inv.args.iter().any(|a| a == "-a"));
 }
+
+// ==================== 失败可见：is_error + 无输出分类 ====================
+
+/// Claude 单对象结果带 `is_error: true` → 按失败处理，**不得**把错误文本当交付结果
+#[test]
+fn structured_output_is_error_true_is_failure_not_delivery() {
+    let err = parse_structured_output(
+        r#"{"type":"result","subtype":"error","is_error":true,"result":"Invalid API key · Please run /login"}"#,
+    )
+    .expect_err("is_error=true must fail");
+    assert_eq!(err.code, common::error::ErrorCode::ExternalCliAuthOrQuota);
+    let field = err
+        .field
+        .as_ref()
+        .expect("reported failure must carry field");
+    assert!(
+        field
+            .get("error_snippet")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s.contains("Invalid API key"))
+    );
+}
+
+/// 不命中鉴权/限额的 is_error 归「结构化自报失败」类，同样是失败
+#[test]
+fn structured_output_is_error_without_auth_signal_is_reported_error() {
+    let err = parse_structured_output(
+        r#"{"type":"result","is_error":true,"result":"Error: tool execution aborted"}"#,
+    )
+    .expect_err("is_error=true must fail");
+    assert_eq!(err.code, common::error::ErrorCode::ExternalCliReportedError);
+}
+
+/// is_error:false 的正常结果照旧交付
+#[test]
+fn structured_output_is_error_false_still_delivers() {
+    assert_eq!(
+        parse_structured_output(r#"{"type":"result","is_error":false,"result":"交付文本"}"#)
+            .unwrap(),
+        "交付文本"
+    );
+}
+
+/// JSONL 事件流：中间/末尾出现 is_error:true 即按失败处理
+#[test]
+fn structured_jsonl_is_error_true_is_failure() {
+    let stdout = concat!(
+        "{\"type\":\"thread.started\",\"thread_id\":\"t1\"}\n",
+        "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"先说了一句\"}}\n",
+        "{\"type\":\"result\",\"is_error\":true,\"result\":\"You've hit your usage limit\"}\n"
+    );
+    let err = parse_structured_output(stdout).expect_err("jsonl is_error must fail");
+    assert_eq!(err.code, common::error::ErrorCode::ExternalCliAuthOrQuota);
+}
+
+/// 嵌套在 message.content[] 里的 is_error（工具结果失败）不是 CLI 自报失败
+#[test]
+fn nested_tool_result_is_error_is_not_cli_failure() {
+    let stdout = r#"{"type":"assistant","message":{"content":[{"type":"tool_result","is_error":true,"content":"工具失败"}]}}"#;
+    let err = parse_structured_output(stdout).expect_err("no delivery text");
+    assert_eq!(err.code, common::error::ErrorCode::ExternalCliNoOutput);
+}
+
+/// 正常退出但 stdout 为空（text 格式）→ 「无输出」分类
+#[test]
+fn empty_text_stdout_is_no_output_class() {
+    let config = cli_config("claude");
+    let err = parse_cli_output("   \n ", &config).expect_err("empty stdout must fail");
+    assert_eq!(err.code, common::error::ErrorCode::ExternalCliNoOutput);
+}
+
+/// 结构化输出里找不到任何交付文本 → 「无输出」分类（不是 Internal）
+#[test]
+fn structured_output_without_text_is_no_output_class() {
+    let err = parse_structured_output(r#"{"type":"thread.started"}"#).expect_err("no text");
+    assert_eq!(err.code, common::error::ErrorCode::ExternalCliNoOutput);
+}
+
+/// Trae `--json` 入口同样按 is_error 判失败
+#[test]
+fn trae_json_is_error_true_is_failure() {
+    let err = parse_trae_json_output(r#"{"is_error":true,"result":"quota exceeded"}"#)
+        .expect_err("is_error must fail");
+    assert_eq!(err.code, common::error::ErrorCode::ExternalCliAuthOrQuota);
+}

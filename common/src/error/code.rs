@@ -228,6 +228,34 @@ define_error_codes! {
             message: "模型响应被内容安全策略拦截，请调整你的提问后重试。",
         }
     }
+
+    external_cli {
+        ExternalCliTimeout {
+            type: Third,
+            http: 502,
+            code: "external_cli_timeout",
+        }
+        ExternalCliAuthOrQuota {
+            type: Third,
+            http: 502,
+            code: "external_cli_auth_or_quota",
+        }
+        ExternalCliNoOutput {
+            type: Third,
+            http: 502,
+            code: "external_cli_no_output",
+        }
+        ExternalCliNonZeroExit {
+            type: Third,
+            http: 502,
+            code: "external_cli_non_zero_exit",
+        }
+        ExternalCliReportedError {
+            type: Third,
+            http: 502,
+            code: "external_cli_reported_error",
+        }
+    }
 }
 
 pub use generated::ErrorCode;

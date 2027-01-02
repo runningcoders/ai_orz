@@ -384,38 +384,86 @@ pub fn trae_invocation(config: &ExternalAgentConfig, prompt: &str) -> Result<Cli
 ///
 /// `text` 原样去首尾空白；`json` / `stream-json` 提取最终交付文本
 /// （兼容 Claude/CodeBuddy 单对象、以及 Codex/Trae 的 JSONL 事件流）。
+///
+/// 失败分类（调用方按 [`common::error::ErrorCode`] 判别，不必解析文本）：
+/// - 结构化输出顶层 `is_error: true` → [`ErrorCode::ExternalCliReportedError`]
+///   （诊断文本命中鉴权/限额信号时归 [`ErrorCode::ExternalCliAuthOrQuota`]）——
+///   **错误文本不会被当成交付结果回给调用方**；
+/// - 正常退出但没有可交付文本（空 stdout / 结构化流里找不到结果）→
+///   [`ErrorCode::ExternalCliNoOutput`]。
 pub fn parse_cli_output(stdout: &str, config: &ExternalAgentConfig) -> Result<String> {
     let trimmed = stdout.trim();
     let format = cli_options(config)
         .output_format
         .unwrap_or_else(|| "text".to_string());
     if format == "text" || format.is_empty() {
+        if trimmed.is_empty() {
+            return Err(super::failure::no_output_error(
+                "CLI 正常退出但 stdout 为空（output_format=text）",
+            ));
+        }
         return Ok(trimmed.to_string());
     }
     parse_structured_output(trimmed)
 }
 
-/// 从 JSON 或 JSONL 事件流中提取最终文本
-fn parse_structured_output(stdout: &str) -> Result<String> {
-    if let Ok(value) = serde_json::from_str::<Value>(stdout)
-        && let Some(text) = extract_final_text(&value)
-    {
-        return Ok(text);
-    }
-    let mut last: Option<String> = None;
-    for line in stdout.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        if let Ok(value) = serde_json::from_str::<Value>(line)
-            && let Some(text) = extract_final_text(&value)
+/// 结构化输出是否自报失败（顶层 `is_error == true`）
+///
+/// 只认**顶层** `is_error`：Claude `stream-json` 里 `tool_result` 事件的内容块
+/// 也带 `is_error`（工具执行失败是正常对话的一部分，不是 CLI 本身失败），
+/// 嵌在 `message.content[]` 里而非顶层，不会被误判。
+fn is_error_payload(value: &Value) -> bool {
+    value.get("is_error").and_then(Value::as_bool) == Some(true)
+}
+
+/// 从自报失败的对象里取可读的诊断文本（找不到已知键时退化为对象序列化摘要）
+fn reported_error_detail(value: &Value) -> String {
+    for key in ["result", "error", "message", "content", "output", "text"] {
+        if let Some(text) = value.get(key).and_then(Value::as_str)
+            && !text.trim().is_empty()
         {
-            last = Some(text);
+            return text.trim().to_string();
         }
     }
+    value.to_string()
+}
+
+/// 从 JSON 或 JSONL 事件流中提取最终文本
+///
+/// 先判 `is_error`（失败自报优先于文本提取）：不论同一份输出里有没有文本，
+/// 只要出现过自报失败就按失败返回，不把错误文本当成交付。
+fn parse_structured_output(stdout: &str) -> Result<String> {
+    if let Ok(value) = serde_json::from_str::<Value>(stdout) {
+        if is_error_payload(&value) {
+            return Err(super::failure::reported_error(&reported_error_detail(
+                &value,
+            )));
+        }
+        if let Some(text) = extract_final_text(&value) {
+            return Ok(text);
+        }
+    }
+    let mut last: Option<String> = None;
+    let mut reported: Option<String> = None;
+    for line in stdout.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if let Ok(value) = serde_json::from_str::<Value>(line) {
+            if is_error_payload(&value) {
+                reported = Some(reported_error_detail(&value));
+                continue;
+            }
+            if let Some(text) = extract_final_text(&value) {
+                last = Some(text);
+            }
+        }
+    }
+    if let Some(detail) = reported {
+        return Err(super::failure::reported_error(&detail));
+    }
     last.ok_or_else(|| {
-        err!(
-            Internal,
-            "CLI structured output has no text result: {}",
-            stdout.chars().take(500).collect::<String>()
-        )
+        super::failure::no_output_error(&format!(
+            "结构化输出中未找到交付文本（stdout 摘要：{}）",
+            super::failure::snippet(stdout)
+        ))
     })
 }
 
