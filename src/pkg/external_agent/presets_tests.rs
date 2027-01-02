@@ -77,11 +77,23 @@ fn claude_code_uses_text_output_with_default_write_permission() {
 }
 
 #[test]
-fn workbuddy_code_uses_argv_prompt_and_skip_permissions() {
+fn workbuddy_code_uses_argv_prompt_and_minimal_permission() {
     let inv = workbuddy_code_invocation(&cli_config("codebuddy"), "任务书").unwrap();
+    // 默认档 = 工作区可写：`-y`（全放行）已从前缀移除，只留 --sandbox 开关
     assert_eq!(
         inv.args,
-        vec!["-p", "-y", "--output-format", "text", "任务书", "--extra"]
+        vec![
+            "-p",
+            "--output-format",
+            "text",
+            "--sandbox",
+            "任务书",
+            "--extra"
+        ]
+    );
+    assert!(
+        !inv.args.iter().any(|a| a == "-y"),
+        "WorkBuddy 默认档不得产出 -y（放行类参数）"
     );
     assert_eq!(inv.stdin, None);
 }
@@ -89,9 +101,17 @@ fn workbuddy_code_uses_argv_prompt_and_skip_permissions() {
 #[test]
 fn trae_uses_exec_with_skip_git_repo_check() {
     let inv = trae_invocation(&cli_config("traecli"), "任务书").unwrap();
+    // 默认档 = 工作区可写：统一由 tier_args 产出 `-s workspace-write`
     assert_eq!(
         inv.args,
-        vec!["exec", "--skip-git-repo-check", "任务书", "--extra"]
+        vec![
+            "exec",
+            "--skip-git-repo-check",
+            "-s",
+            "workspace-write",
+            "任务书",
+            "--extra"
+        ]
     );
     assert_eq!(inv.stdin, None);
 }
@@ -129,17 +149,13 @@ fn codex_options_mapped_to_exec_flags() {
             "gpt-5",
             "-c",
             "model_reasoning_effort=\"high\"",
-            "-s",
-            "workspace-write",
-            "-a",
-            "never",
+            "--dangerously-bypass-approvals-and-sandbox",
             "--json",
             "--add-dir",
             "/tmp/a",
             "--add-dir",
             "/tmp/b",
             "--skip-git-repo-check",
-            "--dangerously-bypass-approvals-and-sandbox",
             "--extra",
         ]
     );
@@ -172,8 +188,7 @@ fn claude_options_mapped_to_print_flags() {
             "opus",
             "--effort",
             "high",
-            "--permission-mode",
-            "dontAsk",
+            "--dangerously-skip-permissions",
             "--output-format",
             "json",
             "--max-turns",
@@ -182,7 +197,6 @@ fn claude_options_mapped_to_print_flags() {
             "1.5",
             "--add-dir",
             "/tmp/a",
-            "--dangerously-skip-permissions",
             "--extra",
         ]
     );
@@ -210,13 +224,10 @@ fn workbuddy_options_mapped_to_env_and_flags() {
         inv.args,
         vec![
             "-p",
-            "-y",
             "--output-format",
             "text",
             "--model",
             "claude-sonnet",
-            "--permission-mode",
-            "acceptEdits",
             "--sandbox",
             "--max-turns",
             "20",
@@ -372,4 +383,238 @@ fn workbuddy_does_not_duplicate_y_flag() {
     );
     let inv = workbuddy_code_invocation(&config, "任务书").unwrap();
     assert_eq!(inv.args.iter().filter(|a| a.as_str() == "-y").count(), 1);
+}
+
+// ==================== 权限档位映射完整性 ====================
+
+/// 完整性测试：每个 CLI 家族 × 每个标准档位逐组断言
+///
+/// 参照 `every_tts_provider_maps_standard_voice_style`：漏配（空参数）即失败；
+/// 且**只读档不得产出任何放行类参数**，防漏配退化成默认放行。
+#[test]
+fn every_cli_flavor_maps_every_permission_tier() {
+    for &flavor in ALL_CLI_FLAVORS {
+        for &tier in PermissionTier::ALL {
+            let args = tier_args(flavor, tier);
+            assert!(
+                !args.is_empty(),
+                "CLI 家族 {flavor:?} 的标准档位 {tier:?} 未映射出任何参数（漏配 = 默认放行）"
+            );
+            for arg in &args {
+                assert!(
+                    !arg.is_empty(),
+                    "CLI 家族 {flavor:?} 的标准档位 {tier:?} 产出了空参数"
+                );
+            }
+            if tier == PermissionTier::ReadOnly {
+                for permissive in PERMISSIVE_ARGS {
+                    assert!(
+                        !args.iter().any(|a| a == permissive),
+                        "只读档不得产出放行类参数：{flavor:?} → {args:?} 含 {permissive}"
+                    );
+                }
+            }
+        }
+    }
+    // 4 家族 × 3 档位 = 12 组，逐组已断言
+    assert_eq!(ALL_CLI_FLAVORS.len() * PermissionTier::ALL.len(), 12);
+}
+
+/// 只读档在**真实 invocation** 里也不得出现放行类参数（不只映射函数层面）
+#[test]
+fn read_only_tier_never_yields_permissive_args_in_invocation() {
+    for (flavor, build) in [
+        (
+            CliFlavor::Codex,
+            codex_invocation as fn(&ExternalAgentConfig, &str) -> Result<CliInvocation>,
+        ),
+        (CliFlavor::Claude, claude_code_invocation),
+        (CliFlavor::WorkBuddy, workbuddy_code_invocation),
+        (CliFlavor::Trae, trae_invocation),
+    ] {
+        let mut config = cli_config("whatever");
+        with_options(
+            &mut config,
+            ExternalCliOptions {
+                permission_tier: Some(PermissionTier::ReadOnly),
+                ..Default::default()
+            },
+        );
+        let inv = build(&config, "任务书").unwrap();
+        for permissive in PERMISSIVE_ARGS {
+            assert!(
+                !inv.args.iter().any(|a| a == permissive),
+                "{flavor:?} 只读档产出了放行类参数 {permissive}：{:?}",
+                inv.args
+            );
+        }
+        assert!(
+            inv.args
+                .iter()
+                .any(|a| a == "-s" || a == "--permission-mode"),
+            "{flavor:?} 只读档必须显式声明只读权限：{:?}",
+            inv.args
+        );
+    }
+}
+
+/// 完全放行档必须显式产出放行类参数（否则「完全放行」是静默失效）
+#[test]
+fn full_access_tier_yields_permissive_args_for_every_flavor() {
+    for &flavor in ALL_CLI_FLAVORS {
+        let args = tier_args(flavor, PermissionTier::FullAccess);
+        let has_permissive = args.iter().any(|a| PERMISSIVE_ARGS.iter().any(|p| a == p));
+        assert!(
+            has_permissive,
+            "CLI 家族 {flavor:?} 的完全放行档未产出任何放行类参数：{args:?}"
+        );
+    }
+}
+
+/// 双轨读：permission_tier 有值时优先，旧四字段完全被忽略
+#[test]
+fn explicit_permission_tier_wins_over_legacy_fields() {
+    let options = ExternalCliOptions {
+        permission_tier: Some(PermissionTier::ReadOnly),
+        dangerously_skip_permissions: Some(true),
+        permission_mode: Some("bypassPermissions".into()),
+        sandbox: Some("workspace-write".into()),
+        ..Default::default()
+    };
+    assert_eq!(effective_tier(&options), PermissionTier::ReadOnly);
+}
+
+/// 双轨读：旧四字段的推断规则（无 permission_tier 时）
+#[test]
+fn legacy_fields_infer_tier_by_documented_rules() {
+    // 旧默认（什么都不传）→ 工作区可写
+    assert_eq!(
+        effective_tier(&ExternalCliOptions::default()),
+        PermissionTier::WorkspaceWrite
+    );
+    // dangerously_skip_permissions=true → 完全放行
+    assert_eq!(
+        effective_tier(&ExternalCliOptions {
+            dangerously_skip_permissions: Some(true),
+            ..Default::default()
+        }),
+        PermissionTier::FullAccess
+    );
+    // permission_mode=bypassPermissions → 完全放行
+    assert_eq!(
+        effective_tier(&ExternalCliOptions {
+            permission_mode: Some("bypassPermissions".into()),
+            ..Default::default()
+        }),
+        PermissionTier::FullAccess
+    );
+    // sandbox=read-only → 只读
+    assert_eq!(
+        effective_tier(&ExternalCliOptions {
+            sandbox: Some("read-only".into()),
+            ..Default::default()
+        }),
+        PermissionTier::ReadOnly
+    );
+    // permission_mode=plan → 只读
+    assert_eq!(
+        effective_tier(&ExternalCliOptions {
+            permission_mode: Some("plan".into()),
+            ..Default::default()
+        }),
+        PermissionTier::ReadOnly
+    );
+    // 其余旧默认（workspace-write / acceptEdits）→ 工作区可写
+    assert_eq!(
+        effective_tier(&ExternalCliOptions {
+            permission_mode: Some("acceptEdits".into()),
+            sandbox: Some("workspace-write".into()),
+            ..Default::default()
+        }),
+        PermissionTier::WorkspaceWrite
+    );
+    // approval_policy 不参与档位推断
+    assert_eq!(
+        effective_tier(&ExternalCliOptions {
+            approval_policy: Some("never".into()),
+            ..Default::default()
+        }),
+        PermissionTier::WorkspaceWrite
+    );
+}
+
+/// 旧字段仍可反序列化（前端未改，继续发旧字段）
+#[test]
+fn legacy_options_still_deserialize_and_infer_tier() {
+    let json = r#"{
+        "permission_mode": "bypassPermissions",
+        "sandbox": "workspace-write",
+        "approval_policy": "never",
+        "dangerously_skip_permissions": true
+    }"#;
+    let options: ExternalCliOptions = serde_json::from_str(json).unwrap();
+    assert_eq!(
+        options.permission_mode.as_deref(),
+        Some("bypassPermissions")
+    );
+    assert_eq!(options.sandbox.as_deref(), Some("workspace-write"));
+    assert_eq!(options.approval_policy.as_deref(), Some("never"));
+    assert_eq!(options.dangerously_skip_permissions, Some(true));
+    assert_eq!(options.permission_tier, None);
+    assert_eq!(effective_tier(&options), PermissionTier::FullAccess);
+
+    // 新字段可反序列化，且线缆编码为 snake_case
+    let json = r#"{"permission_tier": "workspace_write"}"#;
+    let options: ExternalCliOptions = serde_json::from_str(json).unwrap();
+    assert_eq!(
+        options.permission_tier,
+        Some(PermissionTier::WorkspaceWrite)
+    );
+}
+
+/// 新写入路径：未设 permission_tier 时序列化不输出该键（保持旧 JSON 形状）
+#[test]
+fn permission_tier_is_skipped_when_none() {
+    let options = ExternalCliOptions::default();
+    let json = serde_json::to_string(&options).unwrap();
+    assert!(!json.contains("permission_tier"));
+    let options = ExternalCliOptions {
+        permission_tier: Some(PermissionTier::ReadOnly),
+        ..Default::default()
+    };
+    let json = serde_json::to_string(&options).unwrap();
+    assert!(json.contains("\"permission_tier\":\"read_only\""));
+}
+
+/// WorkBuddy 前缀不再写死 `-y`：默认档走最小权限路径
+#[test]
+fn workbuddy_prefix_has_no_hardcoded_y() {
+    let inv = workbuddy_code_invocation(&cli_config("codebuddy"), "任务书").unwrap();
+    assert_eq!(inv.args.iter().filter(|a| a.as_str() == "-y").count(), 0);
+    // 完全放行档才产出 -y，且恰好一条
+    let mut config = cli_config("codebuddy");
+    with_options(
+        &mut config,
+        ExternalCliOptions {
+            permission_tier: Some(PermissionTier::FullAccess),
+            ..Default::default()
+        },
+    );
+    let inv = workbuddy_code_invocation(&config, "任务书").unwrap();
+    assert_eq!(inv.args.iter().filter(|a| a.as_str() == "-y").count(), 1);
+}
+
+/// 旧 approval_policy 不再原样透传 `-a`（双轨读、单轨写的行为变更）
+#[test]
+fn legacy_approval_policy_is_not_passed_through() {
+    let mut config = cli_config("codex");
+    with_options(
+        &mut config,
+        ExternalCliOptions {
+            approval_policy: Some("never".into()),
+            ..Default::default()
+        },
+    );
+    let inv = codex_invocation(&config, "任务书").unwrap();
+    assert!(!inv.args.iter().any(|a| a == "-a"));
 }

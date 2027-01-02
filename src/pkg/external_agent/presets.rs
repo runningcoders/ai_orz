@@ -9,6 +9,7 @@
 use super::cli::CliInvocation;
 use crate::models::agent::ExternalAgentConfig;
 use common::api::ExternalCliOptions;
+use common::enums::PermissionTier;
 use common::error::{Result, err};
 use serde_json::Value;
 
@@ -115,11 +116,89 @@ fn toml_string_value(raw: &str) -> Option<String> {
 
 /// 下游 CLI 家族：同一家族的选项翻译口径一致
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CliFlavor {
+pub enum CliFlavor {
     Codex,
     Claude,
     WorkBuddy,
     Trae,
+}
+
+/// 全部 CLI 家族（完整性测试遍历用；新增家族时此处必须同步）
+pub const ALL_CLI_FLAVORS: &[CliFlavor] = &[
+    CliFlavor::Codex,
+    CliFlavor::Claude,
+    CliFlavor::WorkBuddy,
+    CliFlavor::Trae,
+];
+
+/// 「放行类」参数身份集合（完整性测试断言只读档不得出现任一；防漏配变成默认放行）
+pub const PERMISSIVE_ARGS: &[&str] = &[
+    "-y",
+    "--dangerously-skip-permissions",
+    "--dangerously-bypass-approvals-and-sandbox",
+    "bypassPermissions",
+    "danger-full-access",
+];
+
+/// 解析生效权限档位（双轨读的收口）
+///
+/// 规则（文档化）：
+/// 1. `permission_tier` 有值 → 直接使用（新写入路径）；
+/// 2. 否则从旧四字段推断：
+///    a. `dangerously_skip_permissions == true` → `FullAccess`（最高危信号优先）；
+///    b. `permission_mode == "bypassPermissions"` → `FullAccess`；
+///    c. `sandbox == "read-only"` 或 `permission_mode == "plan"` → `ReadOnly`；
+///    d. 其余（含旧默认 Codex `workspace-write` / Claude `acceptEdits`）→ `WorkspaceWrite`。
+///    `approval_policy` 只影响审批节奏、不改变可写范围，不参与档位推断。
+///
+/// ⚠️ 行为变更：旧四字段**不再原样透传**到 argv，统一映射为档位后由
+/// [`tier_args`] 产出参数（单轨写）；`approval_policy` 因此不再透传 `-a`。
+pub fn effective_tier(options: &ExternalCliOptions) -> PermissionTier {
+    if let Some(tier) = options.permission_tier {
+        return tier;
+    }
+    if options.dangerously_skip_permissions == Some(true)
+        || non_empty(options.permission_mode.as_deref()) == Some("bypassPermissions")
+    {
+        return PermissionTier::FullAccess;
+    }
+    if non_empty(options.sandbox.as_deref()) == Some("read-only")
+        || non_empty(options.permission_mode.as_deref()) == Some("plan")
+    {
+        return PermissionTier::ReadOnly;
+    }
+    PermissionTier::WorkspaceWrite
+}
+
+/// 把平台标准权限档位翻译为某家 CLI 的权限参数（纯函数，无兜底臂）
+///
+/// 新增档位 / 新增 CLI 家族时编译器强制在此补映射；测试
+/// `every_cli_flavor_maps_every_permission_tier` 逐组核对防漏配。
+/// 通用 CLI（`GenericCli`）不认识厂商参数，走 `default_invocation` 原样透传 args，
+/// 不在此表内。
+pub fn tier_args(flavor: CliFlavor, tier: PermissionTier) -> Vec<String> {
+    let args: &[&str] = match (flavor, tier) {
+        (CliFlavor::Codex, PermissionTier::ReadOnly) => &["-s", "read-only"],
+        (CliFlavor::Codex, PermissionTier::WorkspaceWrite) => &["-s", "workspace-write"],
+        (CliFlavor::Codex, PermissionTier::FullAccess) => {
+            &["--dangerously-bypass-approvals-and-sandbox"]
+        }
+        (CliFlavor::Claude, PermissionTier::ReadOnly) => &["--permission-mode", "plan"],
+        (CliFlavor::Claude, PermissionTier::WorkspaceWrite) => {
+            &["--permission-mode", "acceptEdits"]
+        }
+        (CliFlavor::Claude, PermissionTier::FullAccess) => &["--dangerously-skip-permissions"],
+        (CliFlavor::WorkBuddy, PermissionTier::ReadOnly) => {
+            &["--permission-mode", "plan", "--sandbox"]
+        }
+        (CliFlavor::WorkBuddy, PermissionTier::WorkspaceWrite) => &["--sandbox"],
+        (CliFlavor::WorkBuddy, PermissionTier::FullAccess) => &["-y"],
+        (CliFlavor::Trae, PermissionTier::ReadOnly) => &["-s", "read-only"],
+        (CliFlavor::Trae, PermissionTier::WorkspaceWrite) => &["-s", "workspace-write"],
+        // Trae 未实测：`-s` 取值沿用 Codex 同形，待真机验证后修正
+        (CliFlavor::Trae, PermissionTier::FullAccess) => &["-s", "danger-full-access"],
+    };
+    args.iter().map(|s| (*s).to_string()).collect()
 }
 
 /// 按协议把 [`ExternalCliOptions`] 翻译成 argv / env
@@ -138,7 +217,6 @@ fn push_cli_options(
             env.push((key.to_string(), value.to_string()));
         }
     };
-    let bypass = options.dangerously_skip_permissions == Some(true);
 
     if let Some(model) = non_empty(options.model.as_deref()) {
         match flavor {
@@ -170,39 +248,9 @@ fn push_cli_options(
         }
     }
 
-    let permission_mode = non_empty(options.permission_mode.as_deref())
-        .or_else(|| (flavor == CliFlavor::Claude && !bypass).then_some("acceptEdits"));
-    if let Some(mode) = permission_mode
-        && matches!(flavor, CliFlavor::Claude | CliFlavor::WorkBuddy)
-    {
-        args.push("--permission-mode".into());
-        args.push(mode.to_string());
-    }
-
-    let sandbox = non_empty(options.sandbox.as_deref())
-        .or_else(|| (flavor == CliFlavor::Codex && !bypass).then_some("workspace-write"));
-    if let Some(sandbox) = sandbox {
-        match flavor {
-            CliFlavor::Codex | CliFlavor::Trae => {
-                args.push("-s".into());
-                args.push(sandbox.to_string());
-            }
-            // WorkBuddy 的 --sandbox 是布尔开关，无三档
-            CliFlavor::WorkBuddy => {
-                if !matches!(sandbox, "off" | "false" | "none") {
-                    args.push("--sandbox".into());
-                }
-            }
-            CliFlavor::Claude => {}
-        }
-    }
-
-    if let Some(policy) = non_empty(options.approval_policy.as_deref())
-        && flavor == CliFlavor::Codex
-    {
-        args.push("-a".into());
-        args.push(policy.to_string());
-    }
+    // 权限参数统一由标准档位映射产出（单轨写）：旧四字段只用于推断档位，
+    // 不再原样透传——防「旧字段绕过档位把只读配置放大成放行」。
+    args.extend(tier_args(flavor, effective_tier(options)));
 
     if let Some(format) = non_empty(options.output_format.as_deref()) {
         match flavor {
@@ -251,15 +299,6 @@ fn push_cli_options(
         && matches!(flavor, CliFlavor::Codex | CliFlavor::Trae)
     {
         args.push("--skip-git-repo-check".into());
-    }
-
-    if bypass {
-        match flavor {
-            CliFlavor::Codex => args.push("--dangerously-bypass-approvals-and-sandbox".into()),
-            CliFlavor::Claude => args.push("--dangerously-skip-permissions".into()),
-            // WorkBuddy 前缀已固定 -y，Trae 未实测，均不重复追加
-            CliFlavor::WorkBuddy | CliFlavor::Trae => {}
-        }
     }
 }
 
@@ -311,15 +350,16 @@ pub fn claude_code_invocation(config: &ExternalAgentConfig, prompt: &str) -> Res
     Ok(CliInvocation { args, ..base })
 }
 
-/// WorkBuddy Code CLI：`codebuddy -p -y --output-format text <prompt>`
+/// WorkBuddy Code CLI：`codebuddy -p --output-format text <prompt>`
 ///
-/// `-p` 非交互、`-y` 允许工具执行（官方 headless 模式必需），prompt 走 argv；
-/// stdin 不接管，避免下游把管道内容当成附加上下文。
+/// `-p` 非交互，prompt 走 argv；stdin 不接管，避免下游把管道内容当成附加上下文。
+/// `-y`（全放行）不再写死在前缀里，只在 `PermissionTier::FullAccess` 时由
+/// [`tier_args`] 产出——默认档走最小权限（工作区可写），不再全放行。
 pub fn workbuddy_code_invocation(
     config: &ExternalAgentConfig,
     prompt: &str,
 ) -> Result<CliInvocation> {
-    let mut prefix = vec!["-p".to_string(), "-y".to_string()];
+    let mut prefix = vec!["-p".to_string()];
     if cli_options(config).output_format.is_none() {
         prefix.extend(["--output-format".to_string(), "text".to_string()]);
     }

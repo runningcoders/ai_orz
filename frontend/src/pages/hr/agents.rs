@@ -340,6 +340,8 @@ pub fn HrAgents() -> Element {
             let options = ExternalCliOptions {
                 model: optional(ext_model()),
                 reasoning_effort: optional(ext_reasoning_effort()),
+                // 新增标准权限档位字段：前端表单暂不暴露，填 None 保持旧字段驱动
+                permission_tier: None,
                 permission_mode: optional(ext_permission_mode()),
                 sandbox: optional(ext_sandbox()),
                 approval_policy: optional(ext_approval_policy()),

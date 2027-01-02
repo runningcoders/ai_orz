@@ -48,5 +48,7 @@ fn provider_build_invocation_uses_vendor_protocol() {
         .unwrap();
     assert_eq!(inv.stdin, None);
     assert!(inv.args.contains(&"外部任务书".to_string()));
-    assert!(inv.args.contains(&"-y".to_string()));
+    // 默认档不再写死 -y（全放行）：走最小权限路径，只留 --sandbox 开关
+    assert!(!inv.args.contains(&"-y".to_string()));
+    assert!(inv.args.contains(&"--sandbox".to_string()));
 }

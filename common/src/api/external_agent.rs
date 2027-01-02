@@ -2,6 +2,7 @@
 //!
 //! 用于创建外部 Agent（Cli/Remote）的 HTTP 请求/响应 DTO。
 
+use crate::enums::PermissionTier;
 use ai_orz_macros::Params;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -10,6 +11,13 @@ use serde::{Deserialize, Serialize};
 ///
 /// 前端按所选下游协议展示不同子集；`pkg::external_agent::presets` 按协议
 /// 翻译成各家真实 argv / env。全部字段可选，留空表示沿用下游默认行为。
+///
+/// # 权限（双轨读、单轨写）
+///
+/// 新写入一律用 `permission_tier`（平台标准档位，业务层只认它）；旧四字段
+/// `permission_mode` / `sandbox` / `approval_policy` / `dangerously_skip_permissions`
+/// 保留只为反序列化兼容（老配置与未改造的前端仍在发），**不再原样透传**，
+/// 由 `pkg::external_agent::presets::effective_tier` 按文档化规则推断档位。
 #[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema, Params)]
 pub struct ExternalCliOptions {
     /// 模型 ID / 别名（`codex -m` / `claude --model` / `codebuddy --model` / `traecli -m`）
@@ -19,13 +27,25 @@ pub struct ExternalCliOptions {
     /// WorkBuddy `CODEBUDDY_CODE_EFFORT_LEVEL`）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
+    /// 权限档位（平台标准档位；协议层按 CLI 家族翻译成各家参数）
+    ///
+    /// 未指定时按旧四字段推断（见 `presets::effective_tier`），默认「工作区可写」。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_tier: Option<PermissionTier>,
     /// 权限模式（Claude / WorkBuddy / Trae `--permission-mode`）
+    ///
+    /// 旧字段（仅反序列化兼容）：有 `permission_tier` 时不参与翻译；
+    /// 无 `permission_tier` 时用于推断档位。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_mode: Option<String>,
     /// 沙箱策略（Codex / Trae `-s`；WorkBuddy `--sandbox` 开关）
+    ///
+    /// 旧字段（仅反序列化兼容），用途同 `permission_mode`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox: Option<String>,
     /// 审批策略（Codex / Trae `-a/--ask-for-approval`）
+    ///
+    /// 旧字段（仅反序列化兼容）：审批策略不改变可写范围，不参与档位推断。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_policy: Option<String>,
     /// 输出格式：`text` / `json` / `stream-json`（Claude/WorkBuddy）；
@@ -44,7 +64,9 @@ pub struct ExternalCliOptions {
     /// 允许在非 Git 仓库运行（Codex / Trae `--skip-git-repo-check`）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skip_git_repo_check: Option<bool>,
-    /// 跳过权限确认（高危；WorkBuddy `-p` 默认已带 `-y`）
+    /// 跳过权限确认（高危；旧字段，仅反序列化兼容）
+    ///
+    /// 为 `true` 时推断为「完全放行」档；有 `permission_tier` 时以档位为准。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dangerously_skip_permissions: Option<bool>,
 }
