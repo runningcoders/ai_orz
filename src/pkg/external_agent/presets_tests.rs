@@ -130,12 +130,10 @@ fn codex_options_mapped_to_exec_flags() {
         ExternalCliOptions {
             model: Some("gpt-5".into()),
             reasoning_effort: Some("high".into()),
-            sandbox: Some("workspace-write".into()),
-            approval_policy: Some("never".into()),
+            permission_tier: Some(PermissionTier::FullAccess),
             output_format: Some("json".into()),
             add_dirs: Some(vec!["/tmp/a".into(), "/tmp/b".into()]),
             skip_git_repo_check: Some(true),
-            dangerously_skip_permissions: Some(true),
             ..Default::default()
         },
     );
@@ -170,12 +168,11 @@ fn claude_options_mapped_to_print_flags() {
         ExternalCliOptions {
             model: Some("opus".into()),
             reasoning_effort: Some("high".into()),
-            permission_mode: Some("dontAsk".into()),
+            permission_tier: Some(PermissionTier::FullAccess),
             output_format: Some("json".into()),
             max_turns: Some(10),
             max_budget_usd: Some(1.5),
             add_dirs: Some(vec!["/tmp/a".into()]),
-            dangerously_skip_permissions: Some(true),
             ..Default::default()
         },
     );
@@ -211,8 +208,7 @@ fn workbuddy_options_mapped_to_env_and_flags() {
         ExternalCliOptions {
             model: Some("claude-sonnet".into()),
             reasoning_effort: Some("medium".into()),
-            permission_mode: Some("acceptEdits".into()),
-            sandbox: Some("on".into()),
+            permission_tier: Some(PermissionTier::WorkspaceWrite),
             max_turns: Some(20),
             max_budget_usd: Some(2.0),
             add_dirs: Some(vec!["/tmp/a".into()]),
@@ -253,8 +249,7 @@ fn trae_options_mapped_to_exec_flags() {
         ExternalCliOptions {
             model: Some("gpt-5".into()),
             reasoning_effort: Some("high".into()),
-            sandbox: Some("workspace-write".into()),
-            approval_policy: Some("never".into()),
+            permission_tier: Some(PermissionTier::WorkspaceWrite),
             output_format: Some("json".into()),
             ..Default::default()
         },
@@ -348,7 +343,7 @@ fn default_write_permission_yields_to_explicit_options() {
     with_options(
         &mut config,
         ExternalCliOptions {
-            sandbox: Some("read-only".into()),
+            permission_tier: Some(PermissionTier::ReadOnly),
             ..Default::default()
         },
     );
@@ -359,7 +354,7 @@ fn default_write_permission_yields_to_explicit_options() {
     with_options(
         &mut config,
         ExternalCliOptions {
-            dangerously_skip_permissions: Some(true),
+            permission_tier: Some(PermissionTier::FullAccess),
             ..Default::default()
         },
     );
@@ -377,7 +372,7 @@ fn workbuddy_does_not_duplicate_y_flag() {
     with_options(
         &mut config,
         ExternalCliOptions {
-            dangerously_skip_permissions: Some(true),
+            permission_tier: Some(PermissionTier::FullAccess),
             ..Default::default()
         },
     );
@@ -471,81 +466,31 @@ fn full_access_tier_yields_permissive_args_for_every_flavor() {
     }
 }
 
-/// 双轨读：permission_tier 有值时优先，旧四字段完全被忽略
+/// 未指定档位 = 工作区可写（默认档，不是放行）；这是 `effective_tier` 的唯一规则
 #[test]
-fn explicit_permission_tier_wins_over_legacy_fields() {
-    let options = ExternalCliOptions {
-        permission_tier: Some(PermissionTier::ReadOnly),
-        dangerously_skip_permissions: Some(true),
-        permission_mode: Some("bypassPermissions".into()),
-        sandbox: Some("workspace-write".into()),
-        ..Default::default()
-    };
-    assert_eq!(effective_tier(&options), PermissionTier::ReadOnly);
-}
-
-/// 双轨读：旧四字段的推断规则（无 permission_tier 时）
-#[test]
-fn legacy_fields_infer_tier_by_documented_rules() {
-    // 旧默认（什么都不传）→ 工作区可写
+fn unspecified_tier_defaults_to_workspace_write() {
     assert_eq!(
         effective_tier(&ExternalCliOptions::default()),
         PermissionTier::WorkspaceWrite
     );
-    // dangerously_skip_permissions=true → 完全放行
-    assert_eq!(
-        effective_tier(&ExternalCliOptions {
-            dangerously_skip_permissions: Some(true),
-            ..Default::default()
-        }),
-        PermissionTier::FullAccess
-    );
-    // permission_mode=bypassPermissions → 完全放行
-    assert_eq!(
-        effective_tier(&ExternalCliOptions {
-            permission_mode: Some("bypassPermissions".into()),
-            ..Default::default()
-        }),
-        PermissionTier::FullAccess
-    );
-    // sandbox=read-only → 只读
-    assert_eq!(
-        effective_tier(&ExternalCliOptions {
-            sandbox: Some("read-only".into()),
-            ..Default::default()
-        }),
-        PermissionTier::ReadOnly
-    );
-    // permission_mode=plan → 只读
-    assert_eq!(
-        effective_tier(&ExternalCliOptions {
-            permission_mode: Some("plan".into()),
-            ..Default::default()
-        }),
-        PermissionTier::ReadOnly
-    );
-    // 其余旧默认（workspace-write / acceptEdits）→ 工作区可写
-    assert_eq!(
-        effective_tier(&ExternalCliOptions {
-            permission_mode: Some("acceptEdits".into()),
-            sandbox: Some("workspace-write".into()),
-            ..Default::default()
-        }),
-        PermissionTier::WorkspaceWrite
-    );
-    // approval_policy 不参与档位推断
-    assert_eq!(
-        effective_tier(&ExternalCliOptions {
-            approval_policy: Some("never".into()),
-            ..Default::default()
-        }),
-        PermissionTier::WorkspaceWrite
-    );
+    for &tier in PermissionTier::ALL {
+        assert_eq!(
+            effective_tier(&ExternalCliOptions {
+                permission_tier: Some(tier),
+                ..Default::default()
+            }),
+            tier,
+            "显式档位必须原样生效"
+        );
+    }
 }
 
-/// 旧字段仍可反序列化（前端未改，继续发旧字段）
+/// 契约里没有厂商权限字段了：发旧字段既不能反序列化进契约，也不能放大权限
+///
+/// serde 默认忽略未知键（前端旧版本发来的键不会 400），但它们**进不了**
+/// `ExternalCliOptions` 的字段集与 JSON Schema，因此不可能影响档位。
 #[test]
-fn legacy_options_still_deserialize_and_infer_tier() {
+fn vendor_permission_fields_are_gone_from_contract_and_cannot_widen_tier() {
     let json = r#"{
         "permission_mode": "bypassPermissions",
         "sandbox": "workspace-write",
@@ -553,26 +498,58 @@ fn legacy_options_still_deserialize_and_infer_tier() {
         "dangerously_skip_permissions": true
     }"#;
     let options: ExternalCliOptions = serde_json::from_str(json).unwrap();
-    assert_eq!(
-        options.permission_mode.as_deref(),
-        Some("bypassPermissions")
-    );
-    assert_eq!(options.sandbox.as_deref(), Some("workspace-write"));
-    assert_eq!(options.approval_policy.as_deref(), Some("never"));
-    assert_eq!(options.dangerously_skip_permissions, Some(true));
     assert_eq!(options.permission_tier, None);
-    assert_eq!(effective_tier(&options), PermissionTier::FullAccess);
+    // 旧字段一个都进不来 → 档位仍是默认 WorkspaceWrite，绝不会被放大成 FullAccess
+    assert_eq!(effective_tier(&options), PermissionTier::WorkspaceWrite);
 
-    // 新字段可反序列化，且线缆编码为 snake_case
-    let json = r#"{"permission_tier": "workspace_write"}"#;
-    let options: ExternalCliOptions = serde_json::from_str(json).unwrap();
+    // 契约字段集：只有 permission_tier，四个旧字段名不得再出现
+    let schema = serde_json::to_value(schemars::schema_for!(ExternalCliOptions)).unwrap();
+    let field_names: Vec<String> = schema
+        .get("properties")
+        .and_then(|p| p.as_object())
+        .expect("JSON Schema 必须有 properties")
+        .keys()
+        .cloned()
+        .collect();
+    assert!(field_names.contains(&"permission_tier".to_string()));
+    for removed in [
+        "permission_mode",
+        "sandbox",
+        "approval_policy",
+        "dangerously_skip_permissions",
+    ] {
+        assert!(
+            !field_names.contains(&removed.to_string()),
+            "旧权限字段 {removed} 仍在契约里（应连注释一起删除）"
+        );
+    }
+    // 序列化也不得吐出旧字段名
+    let serialized = serde_json::to_string(&options).unwrap();
+    for removed in [
+        "permission_mode",
+        "sandbox",
+        "approval_policy",
+        "dangerously_skip_permissions",
+    ] {
+        assert!(!serialized.contains(removed));
+    }
+}
+
+/// 新字段可反序列化，且线缆编码为 snake_case
+#[test]
+fn permission_tier_deserializes_from_snake_case_wire_code() {
+    let options: ExternalCliOptions =
+        serde_json::from_str(r#"{"permission_tier": "workspace_write"}"#).unwrap();
     assert_eq!(
         options.permission_tier,
         Some(PermissionTier::WorkspaceWrite)
     );
+    let options: ExternalCliOptions =
+        serde_json::from_str(r#"{"permission_tier": "read_only"}"#).unwrap();
+    assert_eq!(options.permission_tier, Some(PermissionTier::ReadOnly));
 }
 
-/// 新写入路径：未设 permission_tier 时序列化不输出该键（保持旧 JSON 形状）
+/// 未设 permission_tier 时序列化不输出该键（缺省即默认档 WorkspaceWrite）
 #[test]
 fn permission_tier_is_skipped_when_none() {
     let options = ExternalCliOptions::default();
@@ -602,21 +579,6 @@ fn workbuddy_prefix_has_no_hardcoded_y() {
     );
     let inv = workbuddy_code_invocation(&config, "任务书").unwrap();
     assert_eq!(inv.args.iter().filter(|a| a.as_str() == "-y").count(), 1);
-}
-
-/// 旧 approval_policy 不再原样透传 `-a`（双轨读、单轨写的行为变更）
-#[test]
-fn legacy_approval_policy_is_not_passed_through() {
-    let mut config = cli_config("codex");
-    with_options(
-        &mut config,
-        ExternalCliOptions {
-            approval_policy: Some("never".into()),
-            ..Default::default()
-        },
-    );
-    let inv = codex_invocation(&config, "任务书").unwrap();
-    assert!(!inv.args.iter().any(|a| a == "-a"));
 }
 
 // ==================== 失败可见：is_error + 无输出分类 ====================

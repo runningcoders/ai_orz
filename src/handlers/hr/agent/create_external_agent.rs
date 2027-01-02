@@ -18,7 +18,7 @@ use common::error::{Error, Result, bail_err, err};
 #[register_handler_tool(
     id = "create_external_agent",
     name = "Register External Agent",
-    description = "Register an external agent: kind='cli' (requires command and work_dir; optional args, env, timeout_secs, prompt_template, protocol and normalized options for model/reasoning_effort/permission_tier(read_only|workspace_write|full_access; preferred)/permission_mode/sandbox/approval_policy/output_format/max_turns/max_budget_usd/add_dirs/skip_git_repo_check/dangerously_skip_permissions) or kind='remote' (requires A2A endpoint; optional agent_name for display, auth_token, timeout_secs). Protocol must match kind: cli accepts CLI protocols, remote only accepts 'a2a'. Unlike create_agent, it is not driven by a local model_provider. Returns the new agent's id, name, kind, external_protocol, and created_at.",
+    description = "Register an external agent: kind='cli' (requires command and work_dir; optional args, env, timeout_secs, prompt_template, protocol and normalized options for model/reasoning_effort/permission_tier(read_only|workspace_write|full_access; default workspace_write; the ONLY permission field - vendor params are translated by protocol layer)/output_format/max_turns/max_budget_usd/add_dirs/skip_git_repo_check) or kind='remote' (requires A2A endpoint; optional agent_name for display, auth_token, timeout_secs). Protocol must match kind: cli accepts CLI protocols, remote only accepts 'a2a'. Unlike create_agent, it is not driven by a local model_provider. Returns the new agent's id, name, kind, external_protocol, and created_at.",
     params = "common::api::CreateExternalAgentRequest",
     tags = "agent_management,hr_specialist"
 )]

@@ -55,28 +55,31 @@
 `trae_invocation` 结果上再断言一遍）与
 `full_access_tier_yields_permissive_args_for_every_flavor`。
 
-## 三、旧字段兼容（双轨读、单轨写）
+## 三、权限字段只有一个：`permission_tier`
 
-`ExternalCliOptions` 新增 `permission_tier: Option<PermissionTier>`。旧四字段
+口径（AMan 2027-01-02 拍板）：旧四个厂商权限字段
 `permission_mode` / `sandbox` / `approval_policy` / `dangerously_skip_permissions`
-**保留可反序列化**（前端未改造仍可继续提交），但**不再原样透传**到 argv。
+**不做兼容、已从 `ExternalCliOptions` 直接删除**（连同注释与推断逻辑），
+`effective_tier` 不再有"从旧字段推断"的分支。现网 18 个 Agent 全是 Local、
+无外置 CLI 实例 ⇒ 无存量数据要迁移；前端由 T4 单同步改。
 
-生效档位由 `effective_tier(options)` 收口：
+`effective_tier(options)` 因此只剩一条规则：
 
-1. `permission_tier` 有值 → 直接用它；
-2. 否则从旧字段推断：
-   - `dangerously_skip_permissions == true` → `FullAccess`；
-   - `permission_mode == "bypassPermissions"` → `FullAccess`；
-   - `sandbox == "read-only"` 或 `permission_mode == "plan"` → `ReadOnly`；
-   - 其余（含旧默认 Codex `workspace-write` / Claude `acceptEdits`）→ `WorkspaceWrite`；
-   - `approval_policy` 只影响审批节奏，不改变可写范围，**不参与档位推断**。
+1. `permission_tier` 有值 → 用它；
+2. 未指定 → `WorkspaceWrite`（最小可用，不是放行）。
+
+没有第二条路径能让厂商参数绕过档位：契约里根本没有那些键了。
+serde 默认忽略未知键，旧前端发来的旧字段会被丢弃而不会放大档位
+（守卫单测 `vendor_permission_fields_are_gone_from_contract_and_cannot_widen_tier`
+同时断言 JSON Schema 的 properties 与序列化输出里都不含四个旧字段名）。
 
 ## 四、行为变更（需知会）
 
 1. **WorkBuddy 前缀去掉写死的 `-y`**：`workbuddy_code_invocation` 的前缀由
    `["-p", "-y"]` 改为 `["-p"]`；`-y` 只在 `FullAccess` 档由 `tier_args` 产出。
    默认档（未指定档位）从「全放行」收紧为「工作区可写」（`--sandbox`）。
-2. **旧四字段不再原样透传**：`permission_mode` / `sandbox` 改为先推断档位、再由档位
-   统一产出参数；`approval_policy` 不再透传 `-a`（Codex）。
+2. **旧四字段直接删除**（不兼容）：`permission_mode` / `sandbox` /
+   `approval_policy` / `dangerously_skip_permissions` 从 `ExternalCliOptions` 移除，
+   权限参数一律由 `tier_args(flavor, effective_tier(options))` 产出。
 3. **Trae 默认档新增显式 `-s workspace-write`**（此前无 `-s`，依赖 Trae 自身默认）。
 4. **GenericCli 不受影响**（不产出任何档位参数）。

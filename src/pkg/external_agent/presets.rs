@@ -140,34 +140,15 @@ pub const PERMISSIVE_ARGS: &[&str] = &[
     "danger-full-access",
 ];
 
-/// 解析生效权限档位（双轨读的收口）
+/// 解析生效权限档位：未指定时默认「工作区可写」（最小可用，不是放行）
 ///
-/// 规则（文档化）：
-/// 1. `permission_tier` 有值 → 直接使用（新写入路径）；
-/// 2. 否则从旧四字段推断：
-///    a. `dangerously_skip_permissions == true` → `FullAccess`（最高危信号优先）；
-///    b. `permission_mode == "bypassPermissions"` → `FullAccess`；
-///    c. `sandbox == "read-only"` 或 `permission_mode == "plan"` → `ReadOnly`；
-///    d. 其余（含旧默认 Codex `workspace-write` / Claude `acceptEdits`）→ `WorkspaceWrite`。
-///    `approval_policy` 只影响审批节奏、不改变可写范围，不参与档位推断。
-///
-/// ⚠️ 行为变更：旧四字段**不再原样透传**到 argv，统一映射为档位后由
-/// [`tier_args`] 产出参数（单轨写）；`approval_policy` 因此不再透传 `-a`。
+/// 档位是**唯一**权限来源，没有厂商参数兜底/推断路径。默认档的选取原则是
+/// 「能干活但不放行主机」：外包要能在任务目录写产物，所以不给只读；
+/// 也不能因为留空就全放行，所以不给 `FullAccess`。
 pub fn effective_tier(options: &ExternalCliOptions) -> PermissionTier {
-    if let Some(tier) = options.permission_tier {
-        return tier;
-    }
-    if options.dangerously_skip_permissions == Some(true)
-        || non_empty(options.permission_mode.as_deref()) == Some("bypassPermissions")
-    {
-        return PermissionTier::FullAccess;
-    }
-    if non_empty(options.sandbox.as_deref()) == Some("read-only")
-        || non_empty(options.permission_mode.as_deref()) == Some("plan")
-    {
-        return PermissionTier::ReadOnly;
-    }
-    PermissionTier::WorkspaceWrite
+    options
+        .permission_tier
+        .unwrap_or(PermissionTier::WorkspaceWrite)
 }
 
 /// 把平台标准权限档位翻译为某家 CLI 的权限参数（纯函数，无兜底臂）
@@ -248,8 +229,8 @@ fn push_cli_options(
         }
     }
 
-    // 权限参数统一由标准档位映射产出（单轨写）：旧四字段只用于推断档位，
-    // 不再原样透传——防「旧字段绕过档位把只读配置放大成放行」。
+    // 权限参数**只**由标准档位映射产出：契约里没有厂商权限字段，
+    // 不存在绕过档位把只读配置放大成放行的路径。
     args.extend(tier_args(flavor, effective_tier(options)));
 
     if let Some(format) = non_empty(options.output_format.as_deref()) {

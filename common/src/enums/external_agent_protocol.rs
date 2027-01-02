@@ -19,7 +19,7 @@ pub enum ExternalAgentProtocol {
     CodexCli,
     /// Claude Code CLI：`claude -p --output-format text`，stdin 传 prompt
     ClaudeCodeCli,
-    /// WorkBuddy Code CLI：`codebuddy -p -y --output-format text`，prompt 走 argv
+    /// WorkBuddy Code CLI：`codebuddy -p --output-format text`，prompt 走 argv
     #[serde(rename = "workbuddy_code_cli")]
     WorkBuddyCodeCli,
     /// Trae CLI：`traecli exec --json --skip-git-repo-check`，从 JSON 提取结果文本
