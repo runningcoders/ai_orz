@@ -36,6 +36,9 @@ fn ema_ratio(old_milli: u64, sample_milli: u64) -> u64 {
 }
 
 /// 当前校准比例（字符/token）
+///
+/// 生产路径不再需要直接读它（压缩触发只认模型回报），仅保留给单测按比例构造输入。
+#[cfg(test)]
 pub(crate) fn chars_per_token() -> f64 {
     RATIO_MILLI.load(Ordering::Relaxed) as f64 / 1000.0
 }

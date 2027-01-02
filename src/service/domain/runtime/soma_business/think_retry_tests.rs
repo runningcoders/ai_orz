@@ -635,8 +635,8 @@ fn token_threshold_is_derived_from_single_source() {
         "必须走 text_budget::think_input_token_threshold 单一真相源"
     );
     assert_eq!(
-        p.context_threshold,
-        crate::pkg::text_budget::share::THINK_INPUT_TOKEN_HARD_CAP as u64
+        p.context_threshold, 300_000,
+        "阈值就是模型容量本身，不再叠加任何本地硬顶"
     );
 }
 
@@ -745,8 +745,8 @@ async fn overflow_compaction_is_bounded_by_max_attempts() {
     sys.shutdown();
 }
 
-/// 压缩的整体输入直取模型响应真实 `usage.input_tokens`：发前不按本地估算裁 messages
-/// （旧消息原样保留，只兜上游 1 MiB 字符硬顶；真实 token 达标后下一轮主动压缩）
+/// 压缩的整体输入直取模型响应真实 `usage.input_tokens`：发前不做任何本地裁剪
+/// （旧消息原样保留；真实 token 达标后下一轮主动压缩）
 #[tokio::test]
 async fn compact_request_is_not_trimmed_by_local_estimate() {
     let brain = Arc::new(ScriptBrain::new(vec![
