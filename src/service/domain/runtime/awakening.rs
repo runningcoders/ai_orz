@@ -435,7 +435,7 @@ fn prompt_excerpt(text: &str, max_tokens: usize) -> String {
 ///
 /// 命中时返回**归一后的规范 MIME**（`image/jpg` → `image/jpeg`），调用方必须用它
 /// 构造视觉 part；白名单与上限统一取 `common::mime`，与反射快通道同一事实源。
-fn image_part_admission(
+pub(crate) fn image_part_admission(
     mime: &str,
     size: i64,
     current_images: usize,

@@ -22,7 +22,8 @@ use common::api::voice::AudioChunk;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 use web_sys::{
-    AnalyserNode, AudioBuffer, AudioBufferSourceNode, AudioContext, GainNode, MediaRecorder,
+    AnalyserNode, AudioBuffer, AudioBufferSourceNode, AudioContext, CanvasRenderingContext2d,
+    DisplayMediaStreamConstraints, GainNode, HtmlCanvasElement, HtmlVideoElement, MediaRecorder,
     MediaRecorderOptions, MediaStream, MediaStreamAudioSourceNode, MediaStreamTrack,
 };
 
@@ -50,6 +51,14 @@ pub enum RuntimeError {
     RecorderStopFailed(String),
     /// 读取录制好的音频数据失败
     ClipCollectFailed(String),
+    /// 摄像头授权被拒或设备不可用（视觉采集一路）
+    CameraUnavailable(String),
+    /// 共享屏幕被拒 / 不可用 / 用户取消选择
+    ScreenUnavailable(String),
+    /// 抽帧器搭建失败（创建 video/canvas 元素或拿到 2d 上下文失败）
+    FramePumpFailed(String),
+    /// 单帧抓取失败（drawImage / toBlob 失败）
+    FrameGrabFailed(String),
 }
 
 impl std::fmt::Display for RuntimeError {
@@ -62,6 +71,10 @@ impl std::fmt::Display for RuntimeError {
             Self::RecorderStartFailed(m) => write!(f, "采集器启动失败：{m}"),
             Self::RecorderStopFailed(m) => write!(f, "采集器停止失败：{m}"),
             Self::ClipCollectFailed(m) => write!(f, "音频数据读取失败：{m}"),
+            Self::CameraUnavailable(m) => write!(f, "摄像头不可用：{m}"),
+            Self::ScreenUnavailable(m) => write!(f, "共享屏幕不可用：{m}"),
+            Self::FramePumpFailed(m) => write!(f, "抽帧器搭建失败：{m}"),
+            Self::FrameGrabFailed(m) => write!(f, "抽帧失败：{m}"),
         }
     }
 }
@@ -685,6 +698,307 @@ impl Drop for MicCapture {
     }
 }
 
+// ─────────────────────────── 视觉采集（摄像头 / 共享屏幕） ───────────────────────────
+
+/// 视觉采集句柄（摄像头或共享屏幕，一路；同时最多一路）。
+///
+/// 范式与 `MicCapture` 同构：显式 `release_tracks()` + `tracks_released` 幂等闸 +
+/// `impl Drop` 兜底（Drop 走**同一个** `release_tracks`）。
+/// 与麦克风不同：视觉**没有尾片要等**，释放必须立即（挂断同帧），
+/// 不挂在 `release_mic_after_tail` 的 `RESTART_SETTLE_MS` 之后。
+///
+/// 全部浏览器 API 只在本文件（判据 P8：`capture.rs` 只放纯逻辑状态机）。
+pub struct VisionCapture {
+    stream: MediaStream,
+    source: super::capture::CaptureSource,
+    tracks_released: bool,
+    /// 所有 video track 共用的 `ended` 回调持有者（不 forget：句柄丢弃即释放）
+    onended: Option<Closure<dyn FnMut()>>,
+}
+
+impl VisionCapture {
+    /// 开启摄像头（`getUserMedia({ video: true, audio: false })`）。
+    ///
+    /// ⚠️ 必须在**用户手势**（click）里调用：浏览器权限策略要求。
+    /// `on_ended` 在浏览器侧挂起摄像头 / 拔出设备时触发（每条 video track 都挂）。
+    pub async fn start_camera(on_ended: impl Fn() + 'static) -> Result<Self, RuntimeError> {
+        let window = web_sys::window()
+            .ok_or_else(|| RuntimeError::CameraUnavailable("无 window".to_string()))?;
+        let devices = window
+            .navigator()
+            .media_devices()
+            .map_err(|e| RuntimeError::CameraUnavailable(js_err(e)))?;
+        let constraints = web_sys::MediaStreamConstraints::new();
+        constraints.set_audio(&JsValue::from_bool(false));
+        constraints.set_video(&JsValue::from_bool(true));
+        let stream = wasm_bindgen_futures::JsFuture::from(
+            devices
+                .get_user_media_with_constraints(&constraints)
+                .map_err(|e| RuntimeError::CameraUnavailable(js_err(e)))?,
+        )
+        .await
+        .map_err(|e| RuntimeError::CameraUnavailable(js_err(e)))?
+        .dyn_into::<MediaStream>()
+        .map_err(|e| RuntimeError::CameraUnavailable(js_err(e)))?;
+        Ok(Self::attach(
+            stream,
+            super::capture::CaptureSource::Camera,
+            on_ended,
+        ))
+    }
+
+    /// 开启屏幕共享（`getDisplayMedia({ video: true })`）。
+    ///
+    /// ⚠️ `getDisplayMedia` 必须在**用户手势**内直接调用（不能先 await 别的异步）。
+    /// 用户点浏览器「停止共享」系统条时由 `track.onended` 通知。
+    pub async fn start_screen(on_ended: impl Fn() + 'static) -> Result<Self, RuntimeError> {
+        let window = web_sys::window()
+            .ok_or_else(|| RuntimeError::ScreenUnavailable("无 window".to_string()))?;
+        let devices = window
+            .navigator()
+            .media_devices()
+            .map_err(|e| RuntimeError::ScreenUnavailable(js_err(e)))?;
+        let constraints = DisplayMediaStreamConstraints::new();
+        constraints.set_video(&JsValue::from_bool(true));
+        let stream = wasm_bindgen_futures::JsFuture::from(
+            devices
+                .get_display_media_with_constraints(&constraints)
+                .map_err(|e| RuntimeError::ScreenUnavailable(js_err(e)))?,
+        )
+        .await
+        .map_err(|e| RuntimeError::ScreenUnavailable(js_err(e)))?
+        .dyn_into::<MediaStream>()
+        .map_err(|e| RuntimeError::ScreenUnavailable(js_err(e)))?;
+        Ok(Self::attach(
+            stream,
+            super::capture::CaptureSource::Screen,
+            on_ended,
+        ))
+    }
+
+    /// 拿到流后给每条 video track 挂 `ended` 回调（浏览器停止共享 / 设备拔出）。
+    fn attach(
+        stream: MediaStream,
+        source: super::capture::CaptureSource,
+        on_ended: impl Fn() + 'static,
+    ) -> Self {
+        let cb: Closure<dyn FnMut()> = Closure::new(on_ended);
+        let tracks = stream.get_video_tracks();
+        for i in 0..tracks.length() {
+            if let Ok(track) = tracks.get(i).dyn_into::<MediaStreamTrack>() {
+                track.set_onended(Some(cb.as_ref().unchecked_ref()));
+            }
+        }
+        Self {
+            stream,
+            source,
+            tracks_released: false,
+            onended: Some(cb),
+        }
+    }
+
+    /// 采集中的流（抽帧器挂 `<video srcObject>` 用）
+    pub fn stream(&self) -> &MediaStream {
+        &self.stream
+    }
+
+    /// 停掉流里的全部 video track（释放摄像头 / 共享屏幕占用）。**幂等**：已释放过是 no-op。
+    ///
+    /// 先摘 `onended` 回调再 stop —— 否则 stop 触发的 `ended` 事件会回调状态机，
+    /// 走一遍多余的收尾（虽然幂等，但会把「主动关闭」和「浏览器侧结束」混在一起）。
+    pub fn release_tracks(&mut self) {
+        if self.tracks_released {
+            return;
+        }
+        self.tracks_released = true;
+        let tracks = self.stream.get_video_tracks();
+        for i in 0..tracks.length() {
+            if let Ok(track) = tracks.get(i).dyn_into::<MediaStreamTrack>() {
+                track.set_onended(None);
+            }
+        }
+        self.onended = None;
+        stop_video_tracks(&self.stream);
+        tracing::debug!(
+            source = self.source.label(),
+            "视觉轨道已 stop（摄像头 / 共享屏幕已断开）"
+        );
+    }
+}
+
+impl Drop for VisionCapture {
+    fn drop(&mut self) {
+        // 兜底：任何路径丢弃 `VisionCapture` 都释放轨道（与 MicCapture 同构）
+        self.release_tracks();
+    }
+}
+
+// ─────────────────────────── 视觉抽帧（canvas 640×360 → JPEG q0.5） ───────────────────────────
+
+/// 抽帧输出尺寸：640×360 降采样（v2.1 §6 一级压缩）
+pub const VISION_FRAME_WIDTH: u32 = 640;
+/// 抽帧输出尺寸：640×360 降采样（v2.1 §6 一级压缩）
+pub const VISION_FRAME_HEIGHT: u32 = 360;
+/// JPEG 编码质量（`toBlob('image/jpeg', 0.5)` 的 0.5）
+pub const VISION_JPEG_QUALITY: f64 = 0.5;
+
+/// 视觉抽帧器的浏览器落点：**摄像头与屏幕同一路** —— 一个隐藏 `<video>` 挂
+/// `VisionCapture` 的 stream，一个 640×360 的 `<canvas>` 把当前帧重画再压 JPEG。
+///
+/// 节拍（什么时候抽、抽完上不上行）是纯逻辑 [`super::vision::FrameScheduler`] 的事；
+/// 本结构只回答「**现在抽一帧**」这一件事：返回 JPEG 字节（或 `None` = 视频还没出帧）。
+///
+/// 全部浏览器 API（`<video>` / `<canvas>` / `toBlob` / `ArrayBuffer`）只在本文件；
+/// 浏览器 API 只在此文件（判据 P8）。
+pub struct VisionFramePump {
+    video: HtmlVideoElement,
+    canvas: HtmlCanvasElement,
+    ctx: CanvasRenderingContext2d,
+    source: super::capture::CaptureSource,
+    /// 上一拍还在跑（toBlob + array_buffer 未回）→ 本拍跳过，不叠抽帧
+    in_flight: std::cell::Cell<bool>,
+}
+
+/// 抽帧在飞闸门的 RAII 复位（任何出口都把 `in_flight` 放回 false）
+struct InFlightReset<'a>(&'a std::cell::Cell<bool>);
+impl Drop for InFlightReset<'_> {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
+}
+
+impl VisionFramePump {
+    /// 在流上搭抽帧器（必须在拿到 stream 之后、同一处调用）。
+    ///
+    /// `<video>` 不进 DOM：设 `muted + autoplay + playsinline`，`srcObject = stream`
+    /// 后 `play()`（结果忽略 —— 自动播放策略对 muted video 放行；失败时后续
+    /// `grab_jpeg` 会因 `ready_state < 2` 返回 `None`，不会抛错）。
+    pub fn attach(
+        stream: &MediaStream,
+        source: super::capture::CaptureSource,
+    ) -> Result<Self, RuntimeError> {
+        let window = web_sys::window()
+            .ok_or_else(|| RuntimeError::FramePumpFailed("无 window".to_string()))?;
+        let document = window
+            .document()
+            .ok_or_else(|| RuntimeError::FramePumpFailed("无 document".to_string()))?;
+
+        let video = document
+            .create_element("video")
+            .map_err(|e| {
+                RuntimeError::FramePumpFailed(format!("createElement(video): {}", js_err(e)))
+            })?
+            .dyn_into::<HtmlVideoElement>()
+            .map_err(|e| RuntimeError::FramePumpFailed(format!("video 类型不符: {}", js_err(e))))?;
+        video.set_autoplay(true);
+        video.set_muted(true);
+        {
+            // 父类方法走 AsRef（web-sys 的 extends 会生成 AsRef<Element>）
+            let el: &web_sys::Element = video.as_ref();
+            let _ = el.set_attribute("playsinline", "");
+            let _ = el.set_attribute("style", "display:none");
+        }
+        let media: &web_sys::HtmlMediaElement = video.as_ref();
+        media.set_src_object(Some(stream));
+        let _ = media.play();
+
+        let canvas = document
+            .create_element("canvas")
+            .map_err(|e| {
+                RuntimeError::FramePumpFailed(format!("createElement(canvas): {}", js_err(e)))
+            })?
+            .dyn_into::<HtmlCanvasElement>()
+            .map_err(|e| {
+                RuntimeError::FramePumpFailed(format!("canvas 类型不符: {}", js_err(e)))
+            })?;
+        canvas.set_width(VISION_FRAME_WIDTH);
+        canvas.set_height(VISION_FRAME_HEIGHT);
+        let ctx = canvas
+            .get_context("2d")
+            .map_err(|e| RuntimeError::FramePumpFailed(format!("getContext(2d): {}", js_err(e))))?
+            .ok_or_else(|| RuntimeError::FramePumpFailed("2d 上下文为空".to_string()))?
+            .dyn_into::<CanvasRenderingContext2d>()
+            .map_err(|e| {
+                RuntimeError::FramePumpFailed(format!("2d 上下文类型不符: {}", js_err(e)))
+            })?;
+
+        Ok(Self {
+            video,
+            canvas,
+            ctx,
+            source,
+            in_flight: std::cell::Cell::new(false),
+        })
+    }
+
+    /// 这路抽帧器对应的采集源（摄像头 / 屏幕）
+    pub fn source(&self) -> super::capture::CaptureSource {
+        self.source
+    }
+
+    /// 抽一帧：把 `<video>` 当前画面画进 640×360 的 canvas → `toBlob('image/jpeg', 0.5)`
+    /// → `ArrayBuffer` → 字节。`Ok(None)` = 视频还没出帧（`ready_state < 2` /
+    /// `videoWidth == 0`）或上一拍还在飞（不叠抽）。
+    pub async fn grab_jpeg(&self) -> Result<Option<Vec<u8>>, RuntimeError> {
+        if self.in_flight.replace(true) {
+            return Ok(None);
+        }
+        let _reset = InFlightReset(&self.in_flight);
+
+        let media: &web_sys::HtmlMediaElement = self.video.as_ref();
+        if media.ready_state() < 2 || self.video.video_width() == 0 {
+            return Ok(None);
+        }
+        CanvasRenderingContext2d::draw_image_with_html_video_element_and_dw_and_dh(
+            &self.ctx,
+            &self.video,
+            0.0,
+            0.0,
+            VISION_FRAME_WIDTH as f64,
+            VISION_FRAME_HEIGHT as f64,
+        )
+        .map_err(|e| RuntimeError::FrameGrabFailed(format!("drawImage: {}", js_err(e))))?;
+
+        let blob = self.to_blob_jpeg().await?;
+        let buf = wasm_bindgen_futures::JsFuture::from(blob.array_buffer())
+            .await
+            .map_err(|e| RuntimeError::FrameGrabFailed(format!("array_buffer: {}", js_err(e))))?;
+        Ok(Some(js_sys::Uint8Array::new(&buf).to_vec()))
+    }
+
+    /// `canvas.toBlob(cb, 'image/jpeg', 0.5)` 包成 Promise。
+    ///
+    /// 第三参按 WebIDL 是**数字**（`unrestricted double` quality），不是
+    /// `{ quality }` 选项对象 —— 传对象会被静默忽略，编码回落到浏览器默认
+    /// 质量 0.92（帧体积约 3 倍）。故这里直传 `JsValue::from_f64(...)`。
+    ///
+    /// `toBlob` 失败时浏览器回调 `cb(null)` —— 我们 `resolve(null)`，由调用方
+    /// 判 `is_instance_of::<Blob>()` 转成错误（不静默当空帧上行）。
+    async fn to_blob_jpeg(&self) -> Result<web_sys::Blob, RuntimeError> {
+        let canvas = self.canvas.clone();
+        let promise = js_sys::Promise::new(&mut |resolve, _reject| {
+            let cb = wasm_bindgen::closure::Closure::once_into_js(move |blob: JsValue| {
+                let _ = resolve.call1(&JsValue::NULL, &blob);
+            });
+            // 第三参是数字 quality（不是 { quality } 对象）：传对象会被忽略。
+            let _ = canvas.to_blob_with_type_and_encoder_options(
+                cb.unchecked_ref::<js_sys::Function>(),
+                "image/jpeg",
+                &JsValue::from_f64(VISION_JPEG_QUALITY),
+            );
+        });
+        let value = wasm_bindgen_futures::JsFuture::from(promise)
+            .await
+            .map_err(|e| RuntimeError::FrameGrabFailed(format!("toBlob: {}", js_err(e))))?;
+        if !value.is_instance_of::<web_sys::Blob>() {
+            return Err(RuntimeError::FrameGrabFailed(
+                "toBlob 返回 null（JPEG 编码失败）".to_string(),
+            ));
+        }
+        Ok(value.unchecked_into::<web_sys::Blob>())
+    }
+}
+
 // ─────────────────────────── 语音消息整段录制 ───────────────────────────
 
 /// 单段语音消息录制器（聊天输入区「语音消息」按钮用）。
@@ -822,6 +1136,16 @@ fn stop_stream_tracks(stream: &MediaStream) {
     }
 }
 
+/// 停掉流里的视频轨（立即释放摄像头 / 屏幕共享）
+fn stop_video_tracks(stream: &MediaStream) {
+    let tracks = stream.get_video_tracks();
+    for i in 0..tracks.length() {
+        if let Ok(track) = tracks.get(i).dyn_into::<MediaStreamTrack>() {
+            track.stop();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     /// A14：播放器必须**按 AudioContext 时钟顺序排程**（`start_with_when(start_at)`，
@@ -910,6 +1234,156 @@ mod tests {
         assert!(
             prod.contains("tracks_released: false"),
             "start() 构造的 MicCapture 必须把 tracks_released 初始化为 false"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests_vision {
+    use super::VISION_JPEG_QUALITY;
+
+    /// 视觉采集句柄（VisionCapture）必须与 MicCapture 同构：
+    /// 显式 release_tracks() + `tracks_released` 幂等闸 + `impl Drop` 走同一个 release 函数。
+    /// 另断言：先摘 onended 回调再停轨（避免 stop 触发的 ended 回调把主动关闭和系统结束混起来）。
+    #[test]
+    fn v2_vision_capture_releases_video_tracks_via_drop_and_release() {
+        let prod = include_str!("runtime.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or("");
+        let vc_at = prod
+            .find("pub struct VisionCapture")
+            .expect("必须有 VisionCapture 结构体（视觉采集句柄）");
+        let vc = prod.get(vc_at..).expect("切片必有效");
+
+        // Drop 走同一个 release 函数
+        let drop_at = vc
+            .find("impl Drop for VisionCapture")
+            .expect("VisionCapture 必须有 impl Drop 兜底释放视频轨道");
+        let drop_block = vc.get(drop_at..(drop_at + 300).min(vc.len())).unwrap_or(vc);
+        assert!(
+            drop_block.contains("self.release_tracks()"),
+            "Drop 必须走 release_tracks()（同一份停轨实现 + 幂等闸）"
+        );
+
+        // release_tracks：幂等闸 + 先摘回调再 stop
+        let rel_at = vc
+            .find("pub fn release_tracks(&mut self)")
+            .expect("VisionCapture 必须有显式停轨出口 release_tracks()");
+        let rel_block = vc.get(rel_at..(rel_at + 900).min(vc.len())).unwrap_or(vc);
+        assert!(
+            rel_block.contains("self.tracks_released") && rel_block.contains("return"),
+            "release_tracks 必须有 tracks_released 幂等闸（重复调用不 panic、不重复 stop）"
+        );
+        assert!(
+            rel_block.contains("stop_video_tracks(&self.stream)"),
+            "release_tracks 必须停掉全部 video track（stop_video_tracks）"
+        );
+        let unhook_at = rel_block
+            .find("set_onended(None)")
+            .expect("release_tracks 必须先摘 onended 回调");
+        let stop_at = rel_block
+            .find("stop_video_tracks(&self.stream)")
+            .expect("上面已断言");
+        assert!(
+            unhook_at < stop_at,
+            "必须先摘 onended 回调再 stop（否则 stop 触发的 ended 会回调状态机）"
+        );
+        assert!(
+            vc.contains("tracks_released: false"),
+            "attach() 构造的 VisionCapture 必须把 tracks_released 初始化为 false"
+        );
+
+        // 浏览器 API 落点只在 runtime.rs：getUserMedia(video) / getDisplayMedia
+        let cam_at = vc
+            .find("pub async fn start_camera")
+            .expect("必须有 start_camera（getUserMedia video）");
+        let cam_block = vc.get(cam_at..(cam_at + 1400).min(vc.len())).unwrap_or(vc);
+        assert!(
+            cam_block.contains("set_audio(&JsValue::from_bool(false))")
+                && cam_block.contains("set_video(&JsValue::from_bool(true))"),
+            "start_camera 必须 getUserMedia({{video:true, audio:false}})"
+        );
+        assert!(
+            vc.contains("get_display_media_with_constraints"),
+            "start_screen 必须走 getDisplayMedia（共享屏幕）"
+        );
+        assert!(
+            vc.contains("get_video_tracks()"),
+            "必须遍历 video tracks 挂 onended / 停轨"
+        );
+        assert!(
+            vc.contains("track.set_onended(Some("),
+            "video track 必须挂 onended 回调（浏览器停止共享 / 设备拔出 → 状态机）"
+        );
+    }
+
+    /// JPEG 质量必须真的生效：`HTMLCanvasElement.toBlob(cb, type, quality)` 的
+    /// 第三参按 WebIDL 是**数字**（unrestricted double），传 `{ quality }`
+    /// 选项对象会被静默忽略 → 编码回落浏览器默认 0.92（帧体积约 3 倍）。
+    /// 曾把对象拼装写进来，被验收探针实测证伪（q0.5 34.3KB vs 对象/省略 98.6KB），
+    /// 这条文字断言锁住「第三参是 `f64`」防止再写回对象。
+    #[test]
+    fn v22_vision_to_blob_passes_numeric_quality_not_options_object() {
+        // 质量常量就是 0.5（验收标准 1：toBlob('image/jpeg', 0.5)）
+        assert_eq!(VISION_JPEG_QUALITY, 0.5, "JPEG 质量必须为 0.5");
+
+        let prod = include_str!("runtime.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or("");
+        let at = prod
+            .find("async fn to_blob_jpeg")
+            .expect("必须有 to_blob_jpeg（canvas → JPEG Blob）");
+        let rest = prod.get(at..).expect("at 必在字符边界（ASCII 字面量命中）");
+        let want = rest.len().min(1400);
+        // 中文 3 字节/字：窗口末尾回退到最近的字符边界，别切在字中间
+        let end = (0..=want)
+            .rev()
+            .find(|&i| rest.is_char_boundary(i))
+            .unwrap_or(0);
+        let block = &rest[..end];
+
+        assert!(
+            block.contains("to_blob_with_type_and_encoder_options("),
+            "必须走 to_blob_with_type_and_encoder_options 传 JPEG 质量"
+        );
+        assert!(block.contains("\"image/jpeg\""), "MIME 必须是 image/jpeg");
+        assert!(
+            block.contains("&JsValue::from_f64(VISION_JPEG_QUALITY)"),
+            "第三参必须是数字 quality（JsValue::from_f64），WebIDL 上对象会被忽略"
+        );
+
+        // 反例锁：不得再把质量塞进 { quality } 选项对象
+        assert!(
+            !block.contains("js_sys::Object::new()"),
+            "不得用 js_sys::Object 拼选项对象（toBlob 第三参不是字典）"
+        );
+        assert!(
+            !block.contains("\"quality\""),
+            "不得写 Reflect::set(..., \"quality\", ...) 这种对象拼装"
+        );
+        assert!(
+            !block.contains("Reflect::set("),
+            "to_blob_jpeg 内不得出现 Reflect::set（质量参数不是对象字段）"
+        );
+        assert!(
+            !block.contains("options_value"),
+            "不得再出现 options 拼装变量"
+        );
+
+        // 顺序：type 与 quality 都必须在调用实参里、quality 紧随其后
+        let call_at = block
+            .find("to_blob_with_type_and_encoder_options(")
+            .expect("上面已断言");
+        let call = block.get(call_at..).unwrap_or(block);
+        let type_pos = call.find("\"image/jpeg\"").expect("上面已断言");
+        let quality_pos = call
+            .find("&JsValue::from_f64(VISION_JPEG_QUALITY)")
+            .expect("上面已断言");
+        assert!(
+            type_pos < quality_pos,
+            "实参顺序必须是 (cb, \"image/jpeg\", from_f64(quality))"
         );
     }
 }

@@ -14,10 +14,15 @@ pub mod audio_control;
 pub mod game;
 pub mod message;
 pub mod vision;
+pub mod vision_wire;
 
 #[cfg(test)]
 #[path = "audio_control_tests.rs"]
 mod audio_control_tests;
+
+#[cfg(test)]
+#[path = "vision_wire_tests.rs"]
+mod vision_wire_tests;
 use common::enums::ChannelType;
 use common::error::{Result, err};
 use once_cell::sync::Lazy;

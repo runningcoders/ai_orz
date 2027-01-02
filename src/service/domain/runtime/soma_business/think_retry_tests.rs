@@ -513,25 +513,37 @@ fn token_budget_processor(brain: Arc<dyn ThinkBrain>, threshold: Option<u64>) ->
     p
 }
 
-/// token 前置水位：上下文很短但阈值很低 ⇒ 命中 token 水位，走一次溢出压缩再继续
+/// 真实 token 水位：模型回报的 `usage.input_tokens` 达标后，**下一轮主动压缩**
 ///
-/// 同时钉「先于模型回报」：`last_input_tokens` 恒 0（从未成功过一轮），
-/// 只有发请求前的 `estimate_tokens` 预判能把它拦下来。
+/// 钉「不先于模型回报」：首轮发请求前本地估算已达 203 token（阈值 150），
+/// 但真实回报为 0 ⇒ 不得压缩；第二轮真实回报 150 ⇒ 轮前才触发压缩。
 #[tokio::test]
-async fn preflight_token_watermark_triggers_compaction_before_model_report() {
+async fn real_token_watermark_triggers_compaction_before_next_round() {
     let brain = Arc::new(ScriptBrain::new(vec![
-        Step::Final("<compacted_summary>token水位压缩摘要</compacted_summary>".into()),
-        Step::Final("after token compaction".into()),
+        Step::ToolCallWithUsage(
+            vec![ToolCallRequest {
+                id: "c1".into(),
+                name: "echo".into(),
+                arguments: json!({}),
+            }],
+            None,
+            TokenUsage {
+                input_tokens: 150,
+                ..Default::default()
+            },
+        ),
+        Step::Final("<compacted_summary>真实token水位压缩摘要</compacted_summary>".into()),
+        Step::Final("after real compaction".into()),
     ]));
     let requests = brain.requests();
-    // capacity = 150 ⇒ token 阈值 150（初始 203 token ⇒ 命中）
     let processor = token_budget_processor(brain, Some(150));
     assert_eq!(
         processor.context_threshold, 150,
         "token 阈值由 text_budget::think_input_token_threshold 派生"
     );
 
-    let (sys, actions) = start_with_processor_for_test(processor).await;
+    let (tool, _calls) = EchoToolPort::new();
+    let (sys, actions) = start_with_tool_for_test(processor, Arc::new(tool)).await;
     assert_eq!(
         sys.submit(OrganismSignal::message(message("m1"))),
         SubmitOutcome::Woken(Lane::Think)
@@ -542,14 +554,43 @@ async fn preflight_token_watermark_triggers_compaction_before_model_report() {
     let requests = requests.lock().unwrap();
     assert_eq!(
         requests.len(),
-        2,
-        "token 水位命中 ⇒ 先走一次压缩，再重建对话后 Final 一轮"
+        3,
+        "工具轮 + 一次压缩 + 重建后的最终轮（首轮估算超阈值不得抢跑）"
     );
     assert!(
-        matches!(requests[0].messages.last(), Some(ChatMessage::User { content }) if content.contains("【上下文压缩任务】")),
-        "第 1 次请求应是压缩请求"
+        matches!(requests[1].messages.last(), Some(ChatMessage::User { content }) if content.contains("【上下文压缩任务】")),
+        "第 2 次请求应是压缩请求"
+    );
+    assert!(
+        requests[2].messages.iter().any(|m| matches!(m, ChatMessage::System { content } if content.contains("真实token水位压缩摘要"))),
+        "重建后的对话应带上压缩摘要"
     );
     drop(requests);
+    sys.shutdown();
+}
+
+/// 本地估算远超阈值但模型真实回报未达标 ⇒ 绝不触发压缩（2027-01-02 事故回归）
+///
+/// 事故形态：启发式估算高估真实 token 约 2.4~2.9 倍，真实仅 ~100K / 262K
+/// 就反复压缩。压缩触发必须只信真实 `usage.input_tokens`。
+#[tokio::test]
+async fn preflight_estimate_does_not_trigger_compaction() {
+    let brain = Arc::new(ScriptBrain::new(vec![Step::Final("plain reply".into())]));
+    let requests = brain.requests();
+    let processor = token_budget_processor(brain, Some(150));
+
+    let (sys, actions) = start_with_processor_for_test(processor).await;
+    assert_eq!(
+        sys.submit(OrganismSignal::message(message("m1"))),
+        SubmitOutcome::Woken(Lane::Think)
+    );
+    wait_long(|| has_reply_since(&actions, 0)).await;
+    wait_long(|| !sys.is_active(Lane::Think)).await;
+    assert_eq!(
+        requests.lock().unwrap().len(),
+        1,
+        "真实 token 为 0 ⇒ 估算再高也不得压缩"
+    );
     sys.shutdown();
 }
 
@@ -594,17 +635,17 @@ fn token_threshold_is_derived_from_single_source() {
         "必须走 text_budget::think_input_token_threshold 单一真相源"
     );
     assert_eq!(
-        p.context_threshold,
-        crate::pkg::text_budget::share::THINK_INPUT_TOKEN_HARD_CAP as u64
+        p.context_threshold, 300_000,
+        "阈值就是模型容量本身，不再叠加任何本地硬顶"
     );
 }
 
-/// 工具描述符底座（压缩动不了）单独 ≥ 阈值时不得触发溢出压缩
+/// 工具描述符底座（估算很大）本身不得触发溢出压缩，只看真实 token 回报
 ///
-/// 事故形态：59~125 个工具描述符约 90k~190k 字符，被算进请求估算后每次压缩重建
-/// 都会立刻再次超限，连烧 `MAX_OVERFLOW_COMPACTIONS` 次后误报失败。
+/// 事故形态：59~125 个工具描述符被算进请求估算后，每次压缩重建都会立刻再次
+/// 超限，连烧 `MAX_OVERFLOW_COMPACTIONS` 次后误报失败。
 #[tokio::test]
-async fn tools_baseline_does_not_trigger_overflow_compaction() {
+async fn tools_baseline_without_real_usage_does_not_compact() {
     struct ToolsBaselineContext;
     #[async_trait::async_trait]
     impl crate::service::domain::runtime::soma_business::ThinkContext for ToolsBaselineContext {
@@ -651,41 +692,83 @@ async fn tools_baseline_does_not_trigger_overflow_compaction() {
     sys.shutdown();
 }
 
-/// 压缩后重建对话仍超容量 ⇒ 立即终态退出，不空烧 8 次压缩
+/// 真实 token 持续达标时压缩有界（MAX_OVERFLOW_COMPACTIONS 兜底，不无限空转）
 #[tokio::test]
-async fn compaction_without_progress_terminates_early() {
-    let brain = Arc::new(ScriptBrain::new(vec![Step::Final(format!(
-        "<compacted_summary>{}</compacted_summary>",
-        "字".repeat(200)
-    ))]));
+async fn overflow_compaction_is_bounded_by_max_attempts() {
+    let mut steps = Vec::new();
+    for _ in 0..(MAX_OVERFLOW_COMPACTIONS + 2) {
+        steps.push(Step::ToolCallWithUsage(
+            vec![ToolCallRequest {
+                id: "c1".into(),
+                name: "echo".into(),
+                arguments: json!({}),
+            }],
+            None,
+            TokenUsage {
+                input_tokens: 150,
+                ..Default::default()
+            },
+        ));
+        steps.push(Step::Final(
+            "<compacted_summary>摘要</compacted_summary>".into(),
+        ));
+    }
+    let brain = Arc::new(ScriptBrain::new(steps));
     let requests = brain.requests();
-    let processor = token_budget_processor(brain, Some(150));
+    let mem = Arc::new(MemStub::new());
+    let mut processor = token_budget_processor(brain, Some(150));
+    processor = processor.with_turn_memory(mem.clone());
 
-    let (sys, _actions) = start_with_processor_for_test(processor).await;
+    let (tool, _calls) = EchoToolPort::new();
+    let (sys, _actions) = start_with_tool_for_test(processor, Arc::new(tool)).await;
     assert_eq!(
         sys.submit(OrganismSignal::message(message("m1"))),
         SubmitOutcome::Woken(Lane::Think)
     );
     wait_long(|| !sys.is_active(Lane::Think)).await;
+    let aborts = mem.aborts.lock().unwrap();
+    assert_eq!(aborts.len(), 1, "达上限应以终态失败收尾");
+    assert!(
+        aborts[0]
+            .1
+            .as_deref()
+            .is_some_and(|r| r.contains("上下文溢出压缩达到上限")),
+        "失败原因应指明压缩上限：{:?}",
+        aborts[0].1
+    );
+    drop(aborts);
     assert_eq!(
         requests.lock().unwrap().len(),
-        1,
-        "压缩无进展应一次即止损，不得连烧至上限"
+        2 * MAX_OVERFLOW_COMPACTIONS + 1,
+        "压缩次数应被上限截断"
     );
     sys.shutdown();
 }
 
-/// R7：压缩请求自身超 token 上界 ⇒ 进入压缩循环前就被裁剪（旧消息不再出现在请求里）
+/// 压缩的整体输入直取模型响应真实 `usage.input_tokens`：发前不做任何本地裁剪
+/// （旧消息原样保留；真实 token 达标后下一轮主动压缩）
 #[tokio::test]
-async fn compact_request_is_trimmed_to_token_budget() {
+async fn compact_request_is_not_trimmed_by_local_estimate() {
     let brain = Arc::new(ScriptBrain::new(vec![
+        Step::ToolCallWithUsage(
+            vec![ToolCallRequest {
+                id: "c1".into(),
+                name: "echo".into(),
+                arguments: json!({}),
+            }],
+            None,
+            TokenUsage {
+                input_tokens: 150,
+                ..Default::default()
+            },
+        ),
         Step::Final("<compacted_summary>压缩完成</compacted_summary>".into()),
         Step::Final("done".into()),
     ]));
     let requests = brain.requests();
     let processor = token_budget_processor(brain, Some(150));
-
-    let (sys, actions) = start_with_processor_for_test(processor).await;
+    let (tool, _calls) = EchoToolPort::new();
+    let (sys, actions) = start_with_tool_for_test(processor, Arc::new(tool)).await;
     assert_eq!(
         sys.submit(OrganismSignal::message(message("m1"))),
         SubmitOutcome::Woken(Lane::Think)
@@ -695,40 +778,51 @@ async fn compact_request_is_trimmed_to_token_budget() {
 
     {
         let reqs = requests.lock().unwrap();
-        assert!(reqs.len() >= 2, "token 水位触发压缩 + Final");
-        let compact_req = &reqs[0];
+        assert_eq!(reqs.len(), 3, "工具轮 + 压缩 + Final");
+        let compact_req = &reqs[1];
         assert!(
             matches!(compact_req.messages.last(), Some(ChatMessage::User { content }) if content.contains("【上下文压缩任务】")),
             "压缩指令必须保留在最后"
         );
-        // 原始那条 200 token 的旧 user 消息必须先被丢掉（否则请求仍超上界）
-        // 注意排除最后一条压缩指令（它本身很长，且必须完整保留）
+        // 原始那条 200 字符的旧 user 消息必须原样保留：不再按本地估算提前裁剪
         let head = &compact_req.messages[..compact_req.messages.len().saturating_sub(1)];
         assert!(
-            !head
-                .iter()
+            head.iter()
                 .any(|m| matches!(m, ChatMessage::User { content } if content.len() >= 200)),
-            "超长的旧 user 消息必须已被裁掉：{head:?}"
-        );
-        let before_tokens =
-            crate::service::domain::runtime::soma_business::think_budget::messages_tokens(
-                &compact_req.messages,
-            );
-        // 若旧消息未被裁，估算至少多出 200 token
-        let with_old =
-            crate::service::domain::runtime::soma_business::think_budget::messages_tokens(
-                &[
-                    compact_req.messages.clone(),
-                    vec![ChatMessage::user("字".repeat(200))],
-                ]
-                .concat(),
-            );
-        assert!(
-            with_old - before_tokens >= 200,
-            "裁剪后消息 token 不应再背着 200 token 旧消息：{before_tokens}"
+            "发前不应按本地估算裁掉旧 user 消息：{head:?}"
         );
     }
     sys.shutdown();
+}
+
+/// 带指定工具端口启动 Think 系统（真实 token 触发压缩的用例需要工具回执驱动下一轮）
+async fn start_with_tool_for_test(
+    processor: ThinkProcessor,
+    tool: Arc<dyn crate::service::domain::runtime::soma::ToolPort<OrganismSignal>>,
+) -> (
+    crate::service::domain::runtime::soma::SomaSystem<OrganismSignal, OrganismAction>,
+    Arc<std::sync::Mutex<Vec<OrganismAction>>>,
+) {
+    let (effector, actions) = RecordingEffector::new();
+    let soma = Arc::new(
+        crate::service::domain::runtime::soma::Soma::<OrganismSignal, OrganismAction>::builder()
+            .router(Arc::new(
+                crate::service::domain::runtime::soma_business::OrganismRouter,
+            ))
+            .processor(Lane::Think, Arc::new(processor))
+            .tool(tool)
+            .effector(Arc::new(effector))
+            .build()
+            .expect("soma"),
+    );
+    let sys = crate::service::domain::runtime::soma::SomaSystem::start(
+        "agent-1",
+        "awaken",
+        test_ctx().await,
+        soma,
+    )
+    .expect("start");
+    (sys, actions)
 }
 
 /// 用给定处理器起一个 Think 系统（带 echo 工具端口），返回 (sys, actions)

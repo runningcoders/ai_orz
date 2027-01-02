@@ -44,10 +44,12 @@
 
 use crate::pkg::RequestContext;
 use crate::pkg::adapter::audio_control::decode_control_frame_bytes;
+use crate::pkg::adapter::vision_wire::{VisionWireDecision, classify_uplink};
 use crate::pkg::ws::{FrameAction, FrameTx, WsServerHandler};
 use crate::service::domain::runtime::domain;
 use crate::service::domain::runtime::mode::RuntimeModeOutcome;
 use crate::service::domain::runtime::reflex_audio_bridge::ReflexAudioBridge;
+use crate::service::domain::runtime::soma_business::vision_frame::VisionFrameSource;
 use crate::service::domain::runtime::soma_business::voice::{
     FrameTxSink, VoiceEarHandle, open_voice_ear,
 };
@@ -221,15 +223,44 @@ impl WsServerHandler for CallWsPipe {
         FrameAction::Continue
     }
 
-    /// 二进制帧 = 音频字节（C1 通路，不做文本内联编码）
+    /// 二进制帧：视觉帧（帧头 `[ORZV][kind][payload]`）与音频字节的**协议级分流**
     ///
-    /// `send_audio(...).await` 是**背压点**：耳通道满 ⇒ 本 await 挂起 ⇒ 反压 WS 读循环，
-    /// 而不是丢帧或覆盖（音频丢一帧就少一个字）。
+    /// - 前 4B == `ORZV` 且 len ≥ 5 → 视觉帧：0x02 摄像头 / 0x03 屏幕 → 写本通话帧槽
+    ///   （latest-wins，**同步、绝不 await**，不阻塞音频读循环）；未知 kind / 空 payload /
+    ///   超 `MAX_VISION_IMAGE_BYTES` 内存护栏 → `vision_dropped` 计数后丢弃，不 panic。
+    ///   摄取层**只做协议级校验**，不做 mime 白名单、不看张数（那是 Think 注入消费层的事）。
+    /// - 其余 → 原样走音频通路（C1 通路，不做文本内联编码）：
+    ///   `send_audio(...).await` 是**背压点**：耳通道满 ⇒ 本 await 挂起 ⇒ 反压 WS 读循环，
+    ///   而不是丢帧或覆盖（音频丢一帧就少一个字）。
     async fn on_binary(&self, bytes: Vec<u8>, _tx: Arc<dyn FrameTx>) -> Result<()> {
         if self.closed.load(Ordering::SeqCst) {
             return Ok(());
         }
         let now_ms = self.now_ms();
+        let decision = classify_uplink(&bytes);
+        let uplink: Option<(u8, Vec<u8>)> = match decision {
+            VisionWireDecision::Audio => None,
+            VisionWireDecision::Uplink { kind, payload } => Some((kind, payload.to_vec())),
+            VisionWireDecision::EmptyPayload { .. } | VisionWireDecision::UnknownKind { .. } => {
+                self.ear.slot().stats().add_vision_dropped(1);
+                return Ok(());
+            }
+        };
+        if let Some((kind, payload)) = uplink {
+            let slot = self.ear.slot();
+            if payload.len() as i64 > common::mime::MAX_VISION_IMAGE_BYTES {
+                slot.stats().add_vision_dropped(1);
+                return Ok(());
+            }
+            match VisionFrameSource::from_uplink_kind(kind) {
+                Some(source) => {
+                    slot.vision_frames().put(source, payload, now_ms);
+                    slot.stats().add_vision_frames_in(1);
+                }
+                None => slot.stats().add_vision_dropped(1),
+            }
+            return Ok(());
+        }
         if let Err(error) = self.ear.send_audio(bytes, now_ms).await
             && !self.warned_closed.swap(true, Ordering::SeqCst)
         {
@@ -261,6 +292,8 @@ impl WsServerHandler for CallWsPipe {
             return;
         }
         let voice_id = self.ear.voice_id().to_string();
+        // 挂断即清视觉帧槽：帧是「通话期状态」，不留到通话结束之后
+        self.ear.slot().vision_frames().clear();
         match self.ear.close().await {
             Ok(()) => log_info!(
                 &self.ctx,

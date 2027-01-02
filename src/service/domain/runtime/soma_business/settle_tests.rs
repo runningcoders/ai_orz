@@ -350,7 +350,8 @@ async fn settles_every_pending_memory_across_batches(pool: SqlitePool) {
     let domain = test_domain();
     let agent_id = "agent-settle-multi";
 
-    let long_summary = "沉淀素材".repeat(60);
+    let long_summary =
+        "沉淀素材".repeat((500.0 * crate::pkg::tokens::chars_per_token() / 4.0) as usize + 20);
     for i in 0..3 {
         seed(
             &domain,

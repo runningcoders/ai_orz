@@ -21,6 +21,7 @@ use crate::pkg::RequestContext;
 use crate::pkg::adapter::audio::sniff_audio_container;
 use crate::pkg::adapter::audio_control::AudioControlFrame;
 use crate::service::dao::audio::AsrDao;
+use crate::service::domain::runtime::soma_business::vision_frame::VisionFrameSlots;
 use crate::service::domain::runtime::soma_business::voice::ear::{CallFrameSink, CallStats};
 use crate::service::domain::runtime::soma_business::voice::segmenter::{
     CallPhase, CutOutcome, Segment, Segmenter,
@@ -86,6 +87,8 @@ pub struct VoiceEarSlot {
     tx: mpsc::Sender<VoiceInput>,
     /// 通道读端（`Lane::Voice` 会话 `open()` 时 take；只能取走一次）
     rx: Mutex<Option<mpsc::Receiver<VoiceInput>>>,
+    /// 视觉帧槽（每源 latest-wins 单槽；摄取层只做协议级校验，不做 mime 白名单）
+    vision: VisionFrameSlots,
     /// 槽位作废闸门（被新通话顶替时置位；写端拒绝新字节）
     retired: AtomicBool,
 }
@@ -113,6 +116,7 @@ impl VoiceEarSlot {
             stats: Arc::new(CallStats::default()),
             tx: tx.clone(),
             rx: Mutex::new(Some(rx)),
+            vision: VisionFrameSlots::default(),
             retired: AtomicBool::new(false),
         });
         let handle = VoiceEarHandle {
@@ -140,6 +144,11 @@ impl VoiceEarSlot {
     /// 计数快照
     pub fn stats(&self) -> &Arc<CallStats> {
         &self.stats
+    }
+
+    /// 视觉帧槽（每源 latest-wins 单槽；摄取层只写协议级校验过的帧）
+    pub fn vision_frames(&self) -> &VisionFrameSlots {
+        &self.vision
     }
 
     /// 当前阶段

@@ -24,7 +24,7 @@ fn lexicon_budget_follows_provider_capacity() {
         .map(|i| LexiconTermSummary {
             term_key: format!("term_{i}"),
             display_name: "词条".into(),
-            description: "描".repeat(100),
+            description: "描".repeat((100.0 * crate::pkg::tokens::chars_per_token()) as usize),
         })
         .collect();
     let lexicon = OntologyLexiconSummary {
@@ -68,20 +68,16 @@ fn lexicon_budget_follows_provider_capacity() {
     );
 }
 
-/// 意图区块的逐条 / 摘要上限按 token 判，不按字符判
+/// 意图区块的逐条 / 摘要上限按真实校准的 token 比例判，不按裸字符判
 ///
-/// 同一份内容换语言：拉丁 600 字符 = 150 token（160 预算内，原样留），
-/// CJK 400 字符 = 400 token（超预算，被裁）。角色反转的那一对在摘要上：
-/// 拉丁 2_000 字符 = 500 token（800 预算内，原样留）、CJK 1_200 字符 = 1_200 token（被裁）。
-///
-/// 改前是 `chars().take(150)` / `chars().take(800)`：拉丁 600 字符与 CJK 1_200 字符
-/// 都会被裁 ⇒ 本用例的两条「拉丁原样留」断言改前应红（R66 档②）。
+/// 同一份预算下：短拉丁条目在 160 token 预算内原样留，长 CJK 条目超预算被裁；
+/// 摘要侧拉丁 2_000 字符在 800 token 预算内、5_000 汉字超预算被裁。
 #[test]
 fn intent_section_budget_counts_tokens_not_chars() {
     use crate::models::intent_analysis::IntentAnalysis;
 
     let latin_item = "a".repeat(600);
-    let cjk_item = "字".repeat(400);
+    let cjk_item = "字".repeat(1_000);
     let item_ia = IntentAnalysis {
         intent_type: "Question".into(),
         confidence: 0.9,
@@ -100,11 +96,11 @@ fn intent_section_budget_counts_tokens_not_chars() {
     let section = render(Some(200_000), item_ia.clone());
     assert!(
         section.contains(&latin_item),
-        "拉丁 600 字符 = 150 token，160 token 预算内不该被裁: {section}"
+        "短拉丁条目在 160 token 预算内不该被裁: {section}"
     );
     assert!(
         !section.contains(&cjk_item),
-        "CJK 400 字符 = 400 token，超 160 预算必须被裁: {section}"
+        "长 CJK 条目超 160 预算必须被裁: {section}"
     );
 
     // 容量未配 ⇒ 不裁：同一条 CJK 条目原样保留
@@ -118,14 +114,14 @@ fn intent_section_budget_counts_tokens_not_chars() {
         ..Default::default()
     };
     let latin_summary = "b".repeat(2_000);
-    let cjk_summary = "字".repeat(1_200);
+    let cjk_summary = "字".repeat(5_000);
     assert!(
         render(Some(200_000), summary_ia(latin_summary.clone())).contains(&latin_summary),
-        "拉丁 2_000 字符 = 500 token，800 预算内不该被裁"
+        "2_000 字符在 800 token 预算内不该被裁"
     );
     assert!(
         !render(Some(200_000), summary_ia(cjk_summary.clone())).contains(&cjk_summary),
-        "CJK 1_200 字符 = 1_200 token，超 800 预算必须被裁"
+        "5_000 汉字超 800 预算必须被裁"
     );
 }
 

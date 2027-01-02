@@ -30,11 +30,11 @@ pub mod runtime_observer;
 pub mod settle;
 pub mod signal;
 pub mod think;
-pub(crate) mod think_budget;
 pub mod think_session;
 pub mod tool_port;
 pub mod trace_query;
 pub mod turn_context;
+pub(crate) mod vision_frame;
 pub mod voice;
 
 pub use action::OrganismAction;

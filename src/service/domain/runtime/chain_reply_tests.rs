@@ -431,7 +431,8 @@ fn render_chain_empty_yields_zero_included() {
 #[test]
 fn render_chain_truncates_oversized_head_instead_of_dropping_it() {
     // 链头单条远超预算：必须截断保留，而不是整条丢掉（丢头 = 判据失去语境）
-    let long = "长".repeat(4000);
+    let long = "长"
+        .repeat((test_body_budget() as f64 * crate::pkg::tokens::chars_per_token()) as usize + 500);
     let chain = vec![
         msg("agent-a", "文本消息", &long),
         msg("agent-b", "文本消息", "尾"),
@@ -2383,15 +2384,22 @@ fn pending_budget_is_a_share_of_the_same_pool() {
 /// 只有这种输入才能暴露「固定块不在预算内」——普通短链下所有块都装得下，
 /// 总账缺口会一直静默。
 fn saturated_state_inputs(capacity: u64) -> (Brain, Vec<ChainMessage>, String) {
+    let ratio = crate::pkg::tokens::chars_per_token();
     let mut brain = brain_with_capacity_tokens(capacity);
-    brain.agent_name = "名".repeat(400);
+    brain.agent_name = "名".repeat((400.0 * ratio) as usize);
     brain.memories = (0..3)
-        .map(|i| short_term(&format!("st-{i}"), &"内".repeat(1_000)))
+        .map(|i| short_term(&format!("st-{i}"), &"内".repeat((1_000.0 * ratio) as usize)))
         .collect();
     let messages = (0..MAX_CHAIN_MESSAGES)
-        .map(|_| msg("agent-a", "文本消息", &"链".repeat(400)))
+        .map(|_| {
+            msg(
+                "agent-a",
+                "文本消息",
+                &"链".repeat((400.0 * ratio) as usize),
+            )
+        })
         .collect();
-    (brain, messages, "待".repeat(2_000))
+    (brain, messages, "待".repeat((2_000.0 * ratio) as usize))
 }
 
 /// 护栏（R49/R54 成对）：不接 `render_within` 也必须守住整个 state 的总账
@@ -2401,7 +2409,7 @@ fn saturated_state_inputs(capacity: u64) -> (Brain, Vec<ChainMessage>, String) {
 /// `## 链内消息` 仍要逐块保留（这正是不能走组织器尾块整砍的理由）。
 #[tokio::test]
 async fn state_body_stays_in_its_pool_even_with_heavy_fixed_sections() {
-    const CAPACITY: u64 = 4_000;
+    const CAPACITY: u64 = 2_000;
     let input = input_token_budget(Some(CAPACITY));
     let body_budget = body_token_budget(input);
     let (brain, messages, pending) = saturated_state_inputs(CAPACITY);
@@ -2452,7 +2460,7 @@ async fn state_body_stays_in_its_pool_even_with_heavy_fixed_sections() {
         "反事实必须成立：不扣固定块时 state 会越过正文池（{legacy_tokens} vs {body_budget}）"
     );
 
-    // 第二处缺口：题面是常量，@4000 实测 573 > 骨架份额 500。仅修「固定块」仍会
+    // 第二处缺口：题面按真实校准比例折算，@2000 下仍 > 骨架份额。仅修「固定块」仍会
     // 让「state 用满 87.5% + 题面」越过容量，故 `state_pool_tokens` 必须按题面实测
     // 收紧正文池 —— 本用例钉死收紧确实生效，且总账仍闭合。
     // 题面现在含运行时裁决段，总账必须按**本次**题面算，不能按常量段
@@ -2490,7 +2498,8 @@ fn tiny_capacity_keeps_the_pre_change_split() {
     let views = ChainContextViews::default();
     let question = question_frame_tokens(&instructions);
     let brain = brain_with_quota(1);
-    for input in [90usize, 110, 500, question, question + 1] {
+    // 题面长度随真实校准比例变化：低于题面长度时保持改造前分账
+    for input in [90usize, 110, question.saturating_sub(1)] {
         assert_eq!(
             chain_budget_tokens(&brain, "", &views, &facts, input, 0, &instructions),
             body_token_budget(input),
@@ -2717,9 +2726,12 @@ fn instructions_and_state_carry_the_effective_threshold_for_this_depth() {
     // 动态段确实计入总账：只算常量段会让 state + 题面静默越过 provider 容量
     let facts = triggered_facts();
     let runtime = instructions_for(&facts);
-    assert_eq!(
-        question_frame_tokens(&runtime) - question_frame_tokens(INSTRUCTIONS),
-        estimate_tokens(&decision_frame_note(&facts))
+    // 拼接处的分隔符在向上取整下可能带来 1 token 差
+    let delta = question_frame_tokens(&runtime) - question_frame_tokens(INSTRUCTIONS);
+    let note = estimate_tokens(&decision_frame_note(&facts));
+    assert!(
+        delta.abs_diff(note) <= 1,
+        "动态段必须计入总账：delta={delta} note={note}"
     );
 }
 

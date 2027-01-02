@@ -46,7 +46,8 @@ fn snippet_truncation() {
     assert_eq!(out, short);
     assert!(!truncated);
 
-    let long = "x".repeat(SNIPPET_MAX_TOKENS * 4 + 40);
+    let long = "x"
+        .repeat(SNIPPET_MAX_TOKENS * (crate::pkg::tokens::chars_per_token().ceil() as usize) + 40);
     let (out, truncated) = truncate_snippet(&long);
     assert!(truncated);
     assert!(out.ends_with("..."));

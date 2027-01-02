@@ -47,7 +47,7 @@
 | 文件 | 层级 | 讲什么 | 视图 | 对应知识库模块 |
 |---|---|---|---|---|
 | [ai-orz-architecture.html](./ai-orz-architecture.html) | 容器级总图 | 三级 workspace、四层单向调用、存储与外部系统、认知架构分层 | 主请求路径 / 异步与 Agent 运行时 / 持久化 | 00-总览与架构 |
-| [ai-orz-think-path.html](./ai-orz-think-path.html) | 组件级 | Soma 神经中枢与轨迹（2026-12-29 图引擎下线后重画）：信号进中枢（wake_with_soma 提交 OrganismSignal::Message）→ 门控 → OrganismRouter 分五路（Lane::Think / Reflex / Settle / ReflexBrain / Voice） → 三条慢通路共用 round_runner 轮次内核（ThinkProcessor / run_settle / run_guidance）→ 快通路 ReflexProcessor 常驻会话（ReflexFrameSensor → ReflexProcessor → ReflexOutputEffector）；语音耳器官 VoiceProcessor（Lane::Voice 常驻会话：Utterance → Lane::Think）→ 动作出效应器（ThinkRound 投影 ThinkOutputEffector · Reply 答复路由 RuntimeReplySender 落库前补引用 · VoiceOutputEffector 口：ThinkDelta → 句读 → 流式 TTS）→ SomaTraceObserver 写穿 soma_trace（事件行）→ trace_query 按 (agent, run) 归并 → query_soma_traces → 前端轨迹时间线 · 机制层 soma 不认识业务（8 端口 trait：Guard/Router/Processor/Session/ToolPort/Sensor/Effector/Observer），业务层 soma_business 提供信号·动作·路由 · 旧七相位 / 十分区 ContextKey / GraphRuntime 共享总线 / ActivationBudget 已随 pkg/think_path 整批删除（commit 03f57681） | 五条 Lane（含 Voice）+ 工具就绪即派 / 有界重试与 token 前置水位 / 动作与效应器 / 轨迹链路（2027-01-01 二轮重渲染：18 组件 / 19 连线 / 4 视图 / 19 卡片，evidence revision 4e877b7c） | 02-Agent运行时 |
+| [ai-orz-think-path.html](./ai-orz-think-path.html) | 组件级 | Soma 神经中枢与轨迹（2026-12-29 图引擎下线后重画）：信号进中枢（wake_with_soma 提交 OrganismSignal::Message）→ 门控 → OrganismRouter 分五路（Lane::Think / Reflex / Settle / ReflexBrain / Voice） → 三条慢通路共用 round_runner 轮次内核（ThinkProcessor / run_settle / run_guidance）→ 快通路 ReflexProcessor 常驻会话（ReflexFrameSensor → ReflexProcessor → ReflexOutputEffector）；语音耳器官 VoiceProcessor（Lane::Voice 常驻会话：Utterance → Lane::Think）→ 动作出效应器（ThinkRound 投影 ThinkOutputEffector · Reply 答复路由 RuntimeReplySender 落库前补引用 · VoiceOutputEffector 口：ThinkDelta → 句读 → 流式 TTS）→ SomaTraceObserver 写穿 soma_trace（事件行）→ trace_query 按 (agent, run) 归并 → query_soma_traces → 前端轨迹时间线 · 机制层 soma 不认识业务（8 端口 trait：Guard/Router/Processor/Session/ToolPort/Sensor/Effector/Observer），业务层 soma_business 提供信号·动作·路由 · 旧七相位 / 十分区 ContextKey / GraphRuntime 共享总线 / ActivationBudget 已随 pkg/think_path 整批删除（commit 03f57681） | 五条 Lane（含 Voice）+ 工具就绪即派 / 有界重试与真实 token 水位 / 动作与效应器 / 轨迹链路（2027-01-01 二轮重渲染：18 组件 / 19 连线 / 4 视图 / 19 卡片，evidence revision 4e877b7c） | 02-Agent运行时 |
 | [ai-orz-tools.html](./ai-orz-tools.html) | 组件级 | CoreTool 三协议路由（Builtin / HTTP / MCP）+ **工具壳与子命令**（HTTP / MCP 收敛为「一个壳 + 一组 action」：模型只见 `{action, arguments}`；`help` 是基础指令、本地渲染、不落库、不依赖远端；壳级共享项不可被单个 action 覆盖；schema 为派生字段，写入口必重算；MCP 壳 id = `mcp.{server_id}`，sync 命名冲突整批不写、带别名重放）+ 工具级凭据契约与身份注入 + **动态注入模板**（HTTP `header_injections` / Shell `env_injections`，占位符只认 `{{match.<key>}}` / `{{args.<key>}}`，静态 headers 收窄为纯字面量，同源头冲突配置期全拒）+ 策略判定（脚本注册表：`policy_sets` / `rule_fragments` 双 `kind='script'`，进程级注册表，无静态兜底）与六态授权 + 技能包装配 | 三层调用 / 策略与授权 / 注册与装配 | 06-工具与技能 |
 | [ai-orz-tool-context.html](./ai-orz-tool-context.html) | 组件级 | 工具调用中的上下文（身份）数据流转：声明（`CredentialKind` 的 `UserInfo` / `AgentInfo` 两个非凭据变体 + `field` 白名单 + `binding` 四注入点）→ 解析（`is_identity` 二元分派 + 未命中按来源分叉）→ 注入（`check` 注入 + `base_env` 九键末位硬 insert）→ 使用（git 子进程 4 个 `GIT_*` / commit-msg hook）；另有**对局变量注入**：`{{match.<key>}}` 取 `RequestContext.match_vars`、`{{args.<key>}}` 取调用入参，**不进 base_env / 上下文载体**（Debug 脱敏），HTTP 缺变量跳过该头 / Shell 硬失败 | 四层主链路 / 失败语义分叉 / 注入与优先级 / 落点实证 | 06-工具与技能 |
 | [ai-orz-aop.html](./ai-orz-aop.html) | 组件级 | pkg/aop 六 Trait + Registry 单例 + 23 处注册（10 Sync + 11 Async + 2 走 trait 默认 Sync）+ 3 类 tick 生产者 + context_carrier 贯穿 | 一次事件流转 / 启动顺序 / 生产者与兜底 | 10-异步基建(AOP) |
@@ -65,7 +65,7 @@
 | [ai-orz-infra.html](./ai-orz-infra.html) | 组件级 | 配置 → 连接池与迁移 → 路径与 JSONL（pkg/jsonl：writer + sidecar）→ 向量重建三档 → 后台任务 → 打包发布 | 启动与配置 / 运行期资源 / 构建与发布 | 12-基础设施与部署 |
 | [ai-orz-data-model.html](./ai-orz-data-model.html) | ER 图（表级） | 三族九表：身份 / 工作 / 知识图谱，字段取自现网 SQLite schema（`projects` 含 `kind` 项目类型列：`normal` / `reflex`；`agents` 增 cerebellum_provider_id / ear_provider_id / mouth_provider_id 三列：器官 provider 绑定，NULL 跟随全局默认）| 身份与组织 / 任务与消息 / 知识图谱三件套 | 13-数据模型 |
 | [ai-orz-testing.html](./ai-orz-testing.html) | 组件级 | fmt / clippy / test / docs_lint / inline-test-lint 五道门禁 + 护栏用例 | 门禁组合 / 测试分层 / 文档与索引 | 14-测试 |
-| [ai-orz-voice-call.html](./ai-orz-voice-call.html) | 组件级 | 语音五官：耳朵听（ASR 字节嗅探）· 嘴巴说（TTS SSE 分块）· 2026-12-31 耳/口器官入驻 soma（VoiceProcessor 常驻 Lane::Voice · Utterance → Lane::Think · VoiceOutputEffector 吃 ThinkDelta → 句读 → 复用 tts_stream 流式 TTS · barge-in 取消 Think 通道）· 通话=专注项目下的新任务（一次点击整链 / 上行只发二进制 / 声音开关走 GainNode）· 资源生命周期托管（WS + 周期器 + SSE 统一走 hooks 基建）· **语音面板只对 `call:` 场景可见**（专注 `reflex:` 保留文字输入区），场景快捷按钮态按运行时 mode 校正 · **器官即工具**：耳朵 `listen_audio`（转写回写附件 description，来源 asr）· 嘴巴 `speak_text`（落 mp3 附件，朗读文本写 description，来源 tts）· 器官绑定 ear·mouth provider + 标准音色档位 `VoiceStyle`（协议层 `resolve_tts_voice` 翻译）· 语音消息一等类型 `Audio`（60 秒 / 仅一个音频附件）· 转写划区（`description` = 人工说明 + `[语音转写]` 段）+ `listen_audio` 缓存复用（`force=true` 才重听）+ 资源行注入转写全文（正文已含则只指路） · **拨号在飞离场 `DialFlight`（2026-12-24）**：Dialing 期 abandon → Pending → `land_ok()==true` 落地侧补 `/call/end`；land_err 回 Idle；**通话结束三出口 → `on_call_ended` → 页面壳 replace 回 `agent:<aid>`（清 URL `call:` 后缀）** | 通话主链路 / 音频数据面 / 资源生命周期（2027-01-01 重渲染：19 组件 / 22 连线 / 3 视图 / 9 卡片，evidence revision 4e877b7c；补「空 Run 自循环与资源释放」卡） | 11-前端应用 |
+| [ai-orz-voice-call.html](./ai-orz-voice-call.html) | 组件级 | 语音五官：耳朵听（ASR 字节嗅探）· 嘴巴说（TTS SSE 分块）· 2026-12-31 耳/口器官入驻 soma（VoiceProcessor 常驻 Lane::Voice · Utterance → Lane::Think · VoiceOutputEffector 吃 ThinkDelta → 句读 → 复用 tts_stream 流式 TTS · barge-in 取消 Think 通道）· 通话=专注项目下的新任务（一次点击整链 / 上行只发二进制 / 声音开关走 GainNode）· 资源生命周期托管（WS + 周期器 + SSE 统一走 hooks 基建）· **语音面板只对 `call:` 场景可见**（专注 `reflex:` 保留文字输入区），场景快捷按钮态按运行时 mode 校正 · **器官即工具**：耳朵 `listen_audio`（转写回写附件 description，来源 asr）· 嘴巴 `speak_text`（落 mp3 附件，朗读文本写 description，来源 tts）· 器官绑定 ear·mouth provider + 标准音色档位 `VoiceStyle`（协议层 `resolve_tts_voice` 翻译）· 语音消息一等类型 `Audio`（60 秒 / 仅一个音频附件）· 转写划区（`description` = 人工说明 + `[语音转写]` 段）+ `listen_audio` 缓存复用（`force=true` 才重听）+ 资源行注入转写全文（正文已含则只指路） · **2027-01-02 视觉帧通道（ORZV）**：一条 WS binary 两个魔数分道（前 4B == ORZV → 视觉帧，否则原样走耳 send_audio）· 前端 640×360 q0.5 3s 节拍抽帧 → [ORZV][kind] → 复用 send_binary 出口 · 后端帧槽 latest-wins + Think 直注 ImagePart（不落盘不建 attachment）· 下行 0x01 云端画面预留不实现 · **拨号在飞离场 `DialFlight`（2026-12-24）**：Dialing 期 abandon → Pending → `land_ok()==true` 落地侧补 `/call/end`；land_err 回 Idle；**通话结束三出口 → `on_call_ended` → 页面壳 replace 回 `agent:<aid>`（清 URL `call:` 后缀）** | 通话主链路 / 音频数据面 / 资源生命周期 / 视觉帧通道（2027-01-02 重渲染：19 组件 / 22 连线 / 4 视图 / 10 卡片，evidence revision cae61429；补「视觉帧通道」卡与④视图） | 11-前端应用 |
 
 ## 三、阅读顺序
 
@@ -3207,7 +3207,7 @@ frontend 几何：`properCrossings=0 / resolvedCrossovers=1 / maxBends=3 / route
 
 | 图 | touched | 档位 | 理由 |
 |---|---|---|---|
-| ai-orz-think-path.html | 7 | **真需刷** | 命中本图主语组件且本批重写了它们的行为：`round_runner`（`streamed` 判据两维 + 重试门槛）、`think_session`（重试循环 + 字符水位先于 token 水位）、`neural_brain`（`classify_failure` 出 `Transient`）、`cortex`（`provider` 两口味 `mark_transient` + 两处断流打标）、`soma`（零消费 re-submit 有界止损）；另新增 `think_budget.rs`（压缩上界）。改：revision → `4e877b7c`；subtitle 加「2027-01-01 瞬时失败有界重试 + 输入字符水位补入」；think_session / cortex 组件 sources 补 `think_budget.rs` / `text_budget.rs`；「上下文压缩」卡加第 5 条（字符水位两维 + 单一真相源 + 压缩请求自身同受上界）；**新增第 19 张卡「思考瞬时失败有界重试」6 条**。结构数 **18 组件 / 19 连线 / 4 视图 / 19 卡片**（18→19 卡，组件与连线不变）。 |
+| ai-orz-think-path.html | 7 | **真需刷** | 命中本图主语组件且本批重写了它们的行为：`round_runner`（`streamed` 判据两维 + 重试门槛）、`think_session`（重试循环 + 字符水位先于 token 水位）、`neural_brain`（`classify_failure` 出 `Transient`）、`cortex`（`provider` 两口味 `mark_transient` + 两处断流打标）、`soma`（零消费 re-submit 有界止损）；另加压缩上界（后于 2027-01-02 随 1 MiB 硬顶一并移除）。改：revision → `4e877b7c`；subtitle 加「2027-01-01 瞬时失败有界重试 + 输入字符水位补入」；think_session / cortex 组件 sources 补 `think_budget.rs` / `text_budget.rs`；「上下文压缩」卡加第 5 条（字符水位两维 + 单一真相源 + 压缩请求自身同受上界）；**新增第 19 张卡「思考瞬时失败有界重试」6 条**。结构数 **18 组件 / 19 连线 / 4 视图 / 19 卡片**（18→19 卡，组件与连线不变）。 |
 | ai-orz-voice-call.html | 3 | **真需刷** | 承载域=语音信令 / 音频数据面 / 资源生命周期，本批 F1 + B1 直接重写其行为：`voice/ear.rs`（`IdleSession::run` 先排空 inbox = 自循环切断点）、`voice/mod.rs` + `voice/runtime.rs`（挂断释放麦克风轨道：`MicCapture` Drop / `release_tracks` / 三条收尾路径收口）。改：revision → `4e877b7c`；subtitle 补事故修复三句；**新增第 9 张卡「空 Run 自循环与资源释放」5 条**（含诚实边界「分片只封顶单文件、不控当日总量」）。结构数 **19 组件 / 22 连线 / 3 视图 / 9 卡片**（8→9 卡）。 |
 | ai-orz-architecture.html | 3 | 不刷（抽象层不符） | 命中的 `traces` / `llm` 是容器级总图的一行字概括（「记忆 + soma 轨迹 JSONL」「LLM Providers」）；本批改的是其**内部行为**（分片/查询保序、重试分类、代理口径），总图不承载到该粒度（改它=把子系统细节塞进总图，破坏层级一致性）。 |
 | ai-orz-infra.html | 1 | 机械适配（复核） | 命中 `jsonl/writer.rs`（`append_no_position` 走 `resolve_shard` + 返回分片键）。本图该卡已有的原文「JSONL 超阈值滚动分片，只在行边界切分…换「一轮记录不跨文件」」在 `JsonlShardPolicy::MaxBytes` 下仍是 writer.rs 注释口径（分片只在行边界滚；同一「一轮 trace」不因分片被打断）；语义未变（本批只是让 `append_no_position` 真正生效 + 分片键返回），且本图 evidence revision 40d57819 与本 PR 无关的既有陈旧，本轮未刷，如实登记。 |
@@ -3217,7 +3217,7 @@ frontend 几何：`properCrossings=0 / resolvedCrossovers=1 / maxBends=3 / route
 | 其余 13 张 | 0 | 不刷 | 本批 37 条路径只在 `src/pkg/provider|http|jsonl`、`src/service/domain/runtime/soma*`、`frontend/src/components/voice` 与 3 篇 docs 内；无新包 / 无新表 / 无新配置段 / 无新端点。evidence revision 距 HEAD 复核（`git rev-list --count <rev>..HEAD`）：ae54d4f8 组 7 张 dist 19、voice-call(c5fdabdc) 此前 dist 9、其余 9~47 批，均无「承载域形态级重写」二次命中。 |
 
 **改动明细**：
-- think-path：`meta.repository.revision` → `4e877b7cd55ac2430453f015e832f80c29e84cb6`；subtitle 尾加「2027-01-01 瞬时失败有界重试 + 输入 token 前置水位补入」；`think_session` 组件 sources 补 `think_budget.rs`、`cortex` 组件 sources 补 `text_budget.rs`；「上下文压缩」卡第 5 条现为 token 口径（发请求前 `estimate_tokens` 估算 messages+tools，阈值 `share::THINK_INPUT_BP=10_000` + `THINK_INPUT_TOKEN_HARD_CAP=262_144`、`think_input_token_threshold`、容量未配 ⇒ None ⇒ 不裁、工具底座超容量提前终止、压缩请求 `token_budget` 先扣工具底座再丢最旧非 System）；新增第 19 卡「思考瞬时失败有界重试（2027-01-01 R1）」6 条。
+- think-path：`meta.repository.revision` → `4e877b7cd55ac2430453f015e832f80c29e84cb6`；subtitle 尾加「2027-01-01 瞬时失败有界重试 + 真实 token 水位补入」；`cortex` 组件 sources 补 `text_budget.rs`；「上下文压缩」卡第 5 条改为真实 token 口径（压缩只认模型回报 `usage.input_tokens`，达标后下一轮主动压缩，与运行态百分比同源；阈值 `share::THINK_INPUT_BP=10_000` 容量 100%、`think_input_token_threshold`、容量未配 ⇒ None ⇒ 不启用，不再叠加本地硬顶；本地 `estimate_tokens` 改为真实响应校准的 `chars_per_token` 比例（进程内 EMA 更新，不落盘），压缩整体输入与总结输出直读 `usage.input_tokens` / `usage.output_tokens`，发前不做本地裁剪）；新增第 19 卡「思考瞬时失败有界重试（2027-01-01 R1）」6 条。
 - voice-call：`meta.repository.revision` → `4e877b7c`；subtitle 补「2027-01-01 事故修复」三句；新增第 9 卡「空 Run 自循环与资源释放（2027-01-01 事故修复）」5 条。
 
 **几何指标（新产物 vs 旧产物，archify check 逐项实测）**
@@ -3239,3 +3239,35 @@ frontend 几何：`properCrossings=0 / resolvedCrossovers=1 / maxBends=3 / route
 **未做人眼视觉复核**：以上结论全部来自自动几何度量与门禁 exit code。
 
 **既有腐坏登记**：20 张中多张 evidence `revision` 仍停在早前批（既有，非本批引入）；本轮刷的 2 张 revision = `4e877b7c` 在 feature 分支上（尚未合入 main，属预期）。
+
+### 2027-01-02 增量同步（1 张重渲染：voice-call，revision → `cae61429`）
+
+**判图基数**：`git diff --no-renames --name-only origin/main...HEAD` = **17 条路径**（无 rename；本 PR 全量），`git status --porcelain` 仅文档未提交（图纸笔将单独提交）。逐张与 20 张图 HTML 的 `archify-source-evidence-data` `nodes{}`（`{node_id: [{path}]}`）求交，**逐图重判全部 20 张、不继承上轮结论**。
+
+本轮 touched（求交实测）：voice-call **6**（`frontend/src/components/voice/{call,mod,runtime}.rs`、`frontend/src/hooks/use_web_socket.rs`、`src/handlers/voice/call_session.rs`、`src/service/domain/runtime/soma_business/voice/ear.rs`）；architecture 1（`awakening.rs`，+1/−1）；messaging 1（`awakening.rs`，+1/−1）；其余 17 张 **0**。
+
+| 图 | touched | 档位 | 理由 |
+|---|---|---|---|
+| ai-orz-voice-call.html | 6 | **真需刷** | 承载域=语音五官 / 通话 WS 双向流 / 资源生命周期，本批在承载域新增一条**视觉帧通道**：一侧 WS binary 通道两个魔数分道（ORZV 视觉帧 vs EBML 音频片）、帧槽 latest-wins、Think 直注 ImagePart、前端 640×360 q0.5 3s 节拍抽帧与释放收口。改：revision → `cae61429`；subtitle 补视觉帧通道段；**新增第 10 张卡「视觉帧通道」6 条**；**新增第 4 个视图「④ 视觉帧通道」**（focus panel/uplink/session/stream/hooks）。**结构数 19 组件 / 22 连线 / 4 视图 / 10 卡片**（组件与连线不变）。 |
+| ai-orz-architecture.html | 1 | 不刷（机械适配） | 命中 `awakening.rs`，diff 仅 `image_part_admission` 由私有提为 `pub(crate)`（+1/−1，函数体零改动）。总图该组件语义未变。 |
+| ai-orz-messaging.html | 1 | 不刷（机械适配） | 同上：`awakening.rs` 仅一行可见性变更，消息链路未动。 |
+| 其余 17 张 | 0 | 不刷 | 本批 17 条路径全在 voice 通话相关（前端 voice/ 组件 + 后端 voice / vision_wire / vision_frame）；无新表 / 无新端点 / 无新配置段；`evidence revision` 距 HEAD 复核均早于本批且无「承载域形态级重写」二次命中。 |
+
+**改动明细（voice-call）**：`meta.repository.revision` → `cae6142999d564c933743b95be024c53b322d5d6`；subtitle 尾追加「2027-01-02 视觉帧通道（ORZV）…」段；views 加第 4 个 `vision` 视图；新增第 10 卡（dot=violet，6 条：魔数分道 / 摄取只协议级校验 / 帧槽 latest-wins 不 await / Think 直注共享 4 张预算 / 下行 0x01 预留不实现 / toBlob 第三参数字 + release_vision 早于 release_mic_after_tail）。
+
+**几何指标（新产物 vs 旧产物，archify check 实测）**：**逐项相等** —— properCrossings 0 / maxBends 2 / routesOverSuggestedBends 0 / maxStretch 1.195 / minSegmentPx 24 / minInteriorSegmentPx 123 / desktopReadabilityIssues 0 / ambiguousCorridors 0。
+
+**体积与 sha256 前 16**：voice-call `885,376 → 888,417` B；sha16 `c41fc91ba0b51ce9 → c76f91616667ed6d`。
+
+**门禁（本地实测 exit code）**
+- `archify validate architecture candidate.json --repo-root` → exit 0（0 errors / 0 warnings）
+- `archify finalize architecture candidate.json <out.html> --browser-check --out-dir diagrams-sync-r88/out --repo-root --json` → gates: validate pass · deliver pass · check pass · browser-check pass，diagnostics 0
+- 装产物后 `archify check docs/diagrams/ai-orz-voice-call.html --json` → ok=true；`docs/diagrams/*.json` 收据实测 **0**
+
+**入口三处已同步**：`docs/diagrams/README.md`（voice-call 清单行 + 本节）、`docs/ARCHITECTURE.md`（导航行 + 图清单行）、`docs/index.html`（voice-call 卡片 desc + 一句视觉帧）。
+
+**未做人眼视觉复核**：以上结论全部来自自动几何度量与门禁 exit code。
+
+**既有腐坏登记**：20 张中多张 evidence `revision` 仍停在早前批（既有，非本批引入）；本轮刷的 voice-call revision = `cae61429` 在 feature 分支上（尚未合入 main，属预期）。
+
+**降粒度说明**：先试过「新增组件 + 2 条边」的 r87 版本（20 组件 / 24 连线），门禁全绿但 advisory 明显劣化（resolvedCrossovers 0→5、maxBends 2→4、routesOverSuggestedBends 0→2）⇒ 按 SOP 4.4 降粒度：放弃新增组件与边，语义由卡片 + 视图承接（r88 版本几何逐项与基线相等）。

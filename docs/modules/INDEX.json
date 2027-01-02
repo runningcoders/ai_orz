@@ -3,7 +3,7 @@
   "schema": 1,
   "note": "机器可读知识库索引，由 `make wiki-index` 重建，请勿手工编辑。path 相对 docs/modules/；status 只从文档显式信号推导，未标注表示需人工确认。",
   "total": 690,
-  "total_bytes": 14697294,
+  "total_bytes": 14701071,
   "modules": [
     {
       "id": "00-总览与架构",
@@ -1231,7 +1231,7 @@
           "path": "02-Agent运行时/C-知识/Soma 神经中枢：信号通路 · 器官端口 · 三慢通路.md",
           "name": "Soma 神经中枢：信号通路 · 器官端口 · 三慢通路",
           "title": "Soma 神经中枢：信号通路 · 器官端口 · 三慢通路",
-          "bytes": 14205
+          "bytes": 17982
         },
         {
           "tier": "C-知识",

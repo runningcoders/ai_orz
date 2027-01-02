@@ -73,19 +73,10 @@ pub(crate) mod share {
 
     /// 思考请求的**输入 token** 水位份额（100% of capacity）
     ///
-    /// 与整个上下文容量同口径：发请求前用 [`crate::pkg::tokens::estimate_tokens`]
-    /// 估算本轮输入（messages + tools），先于上游回报的 `last_input_tokens` 触发
-    /// 溢出压缩，避免「请求先把上游撞爆、用量来不及涨」。
+    /// 分母来自模型每轮回报的真实 `usage.input_tokens`（与前端上下文百分比同源），
+    /// 不参与发请求前的估算预判：本地估算已改由真实响应校准，仍只用于裁剪，
+    /// 不做触发判据。
     pub(crate) const THINK_INPUT_BP: u32 = BASIS;
-
-    /// 单次模型请求输入的**保守 token 硬顶**（262_144）
-    ///
-    /// 上游对请求体有 1 MiB 字符硬顶（`Range of input length should be [1, 1048576]`）。
-    /// 统一到 token 口径时按 Latin 最坏情形（4 字符/token）折算为 262_144 token，
-    /// 这样英文长工具描述不会在 token 未超容量时先撞字符硬顶。
-    /// 与 [`THINK_INPUT_BP`] 的关系：`min(capacity 折算, 硬顶)` ——
-    /// 容量未配时返回 `None`（不裁），不是「用硬顶兜底」。
-    pub(crate) const THINK_INPUT_TOKEN_HARD_CAP: usize = 262_144;
 
     /// 轻量落档（`quick_turn`）的原文记账上限（0.6%）
     ///
@@ -107,13 +98,11 @@ pub(crate) fn tokens_of(capacity: Option<u64>, bp: u32) -> Option<usize> {
 
 /// 思考请求输入 token 水位的**唯一入口**（判据 R6 的单一真相源）
 ///
-/// 口径：`min(容量折算 token, 262_144 保守硬顶)`；**容量未配 ⇒ `None` ⇒ 不裁**
-/// （与 [`tokens_of`] 的「未配不猜不裁」同一约定）。
-///
-/// 诚实边界：估算口径见 [`crate::pkg::tokens::estimate_tokens`]，不是精确 tokenizer。
+/// 口径：`容量折算 token`（份额 100%，等价于 `capacity`）；**容量未配 ⇒ `None` ⇒ 不启用**。
+/// 该阈值只与模型回报的真实 `usage.input_tokens` 比较（下一轮主动压缩），
+/// 也作为运行态百分比的分母；不用于发请求前的本地估算触发，也不再叠加任何本地硬顶。
 pub(crate) fn think_input_token_threshold(capacity: Option<u64>) -> Option<usize> {
-    let by_share = tokens_of(capacity, share::THINK_INPUT_BP)?;
-    Some(by_share.min(share::THINK_INPUT_TOKEN_HARD_CAP))
+    tokens_of(capacity, share::THINK_INPUT_BP)
 }
 
 /// 同池总和自校验（编译期，零运行时成本）：abort 摘要的四段
@@ -205,9 +194,9 @@ mod tests {
         assert_eq!(think_input_token_threshold(None), None);
     }
 
-    /// R6：容量已配 ⇒ 按容量折算；超过上游 1 MiB 字符折算硬顶时封顶
+    /// R6：容量已配 ⇒ 按容量折算，不再叠加任何本地硬顶
     #[test]
-    fn think_input_token_threshold_follows_capacity_and_caps_at_hard_cap() {
+    fn think_input_token_threshold_follows_capacity() {
         assert_eq!(
             think_input_token_threshold(Some(200_000)),
             Some(200_000),
@@ -215,14 +204,14 @@ mod tests {
         );
         assert_eq!(
             think_input_token_threshold(Some(300_000)),
-            Some(share::THINK_INPUT_TOKEN_HARD_CAP),
-            "300K token 已超保守硬顶，必须封顶以防英文工具描述撞 1 MiB 字符上限"
+            Some(300_000),
+            "300K 推荐容量必须原样生效（旧 262_144 硬顶已删）"
         );
         assert_eq!(
             think_input_token_threshold(Some(5_000_000)),
-            Some(share::THINK_INPUT_TOKEN_HARD_CAP)
+            Some(5_000_000),
+            "大容量不封顶"
         );
-        assert_eq!(share::THINK_INPUT_TOKEN_HARD_CAP, 262_144);
     }
 
     /// 单份额不越 100%（本模块各组是独立字段、不共池，故无总和硬顶；
