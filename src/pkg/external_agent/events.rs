@@ -450,6 +450,8 @@ fn parse_trae_item(value: &Value) -> Vec<CliEvent> {
             name: "web_search".to_string(),
             input: item.get("action").cloned(),
         }],
+        // 已知但本模型不承载载荷的 item 类型：跳过，不计未知
+        "todo_list" => Vec::new(),
         "error" => vec![CliEvent::Failed {
             message: error_message(item.get("message"))
                 .or_else(|| {

@@ -217,3 +217,13 @@ fn protocol_maps_to_event_family_only_for_phase1_vendors() {
         assert_eq!(CliEventFamily::from_protocol(p), None, "{p:?} 本期不做");
     }
 }
+
+#[test]
+fn trae_todo_list_item_is_known_and_not_tallied_as_unknown() {
+    // todo_list 是 traex schema 里已知的 item 类型：本模型不承载载荷，但不算未知
+    let line = r#"{"type":"item.completed","item":{"id":"i9","type":"todo_list","items":[]}}"#;
+    let events = parse_event_line(CliEventFamily::Trae, line);
+    assert!(events.is_empty());
+    let (_events, tally) = parse_event_stream(CliEventFamily::Trae, line);
+    assert_eq!(tally.count, 0);
+}
