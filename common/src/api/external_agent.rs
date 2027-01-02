@@ -16,8 +16,7 @@ use serde::{Deserialize, Serialize};
 ///
 /// 只有 `permission_tier` 一个权限字段（平台标准档位，业务层只认它），
 /// 由 `pkg::external_agent::presets::tier_args` 按 CLI 家族翻译成各家参数。
-/// 厂商侧权限参数（`permission_mode` / `sandbox` / `approval_policy` /
-/// `dangerously_skip_permissions`）不再出现在契约里，也不做兼容读取。
+/// 厂商原始权限参数已从契约里删除（不做兼容读取，也不留推断分支）。
 #[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema, Params)]
 pub struct ExternalCliOptions {
     /// 模型 ID / 别名（`codex -m` / `claude --model` / `codebuddy --model` / `traecli -m`）
